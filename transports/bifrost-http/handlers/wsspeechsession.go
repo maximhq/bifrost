@@ -189,16 +189,17 @@ func (h *WSSpeechSessionHandler) serve(clientConn *realtimeClientConn, preReqCtx
 	if ctx.Err() != nil {
 		return // The client disconnected during the upgrade.
 	}
+	routing := schemas.BuildRoutingInfo(ctx, req.Provider, req.Model, key)
 	if bifrostErr != nil {
 		bifrostErr.ExtraFields.RequestType = schemas.SpeechStreamRequest
-		bifrostErr.PopulateRoutingInfo(schemas.BuildRoutingInfo(ctx, req.Provider, req.Model, key))
+		bifrostErr.PopulateRoutingInfo(routing)
 		failure = bifrostErr
 		clientConn.writeRealtimeError(failure)
 		return
 	}
 
 	format, sampleRate := speech.AudioFormat()
-	run = &speechSessionRun{clientConn: clientConn, speech: speech, idleTimeout: speechSessionIdleTimeout, text: unit.text}
+	run = &speechSessionRun{clientConn: clientConn, speech: speech, idleTimeout: speechSessionIdleTimeout, text: unit.text, routing: routing}
 	created := &schemas.BifrostSpeechSessionEvent{
 		Type:    schemas.SpeechSessionEventCreated,
 		Session: &schemas.SpeechSessionInfo{ID: session.ID(), Model: string(req.Provider) + "/" + req.Model, ResponseFormat: format, SampleRate: sampleRate},
@@ -333,11 +334,12 @@ func parseSpeechSessionConfig(frame []byte) (*schemas.BifrostSpeechRequest, erro
 type speechSessionRun struct {
 	clientConn  *realtimeClientConn
 	speech      schemas.SpeechSession
-	idleTimeout time.Duration         // how long the client may stay silent
-	chars       atomic.Int64          // characters of text the client sent
-	text        *speechSessionText    // the text the client sent, for the session's log row
-	failure     *schemas.BifrostError // set by relayEvents when the provider ended the session abnormally
-	payload     []byte                // the encoded event being sent
+	idleTimeout time.Duration      // how long the client may stay silent
+	chars       atomic.Int64       // characters of text the client sent
+	text        *speechSessionText // the text the client sent, for the session's log row
+	routing     schemas.RoutingInfo
+	failure     atomic.Pointer[schemas.BifrostError] // first terminal failure from either relay
+	payload     []byte                               // the encoded event being sent
 }
 
 // write sends one event to the client. One goroutine writes at a time, so the encode buffer is reused.
@@ -383,8 +385,17 @@ func readSpeechSessionFrames(client *realtimeClientConn) (<-chan speechSessionFr
 	return frames, func() {
 		close(stop)
 		// fasthttp recycles the hijacked socket when serve returns. Interrupt and join its reader first.
-		_ = client.conn.SetReadDeadline(time.Now())
-		<-done
+		// An in-flight pong handler may refresh the deadline just after we set it.
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			_ = client.conn.SetReadDeadline(time.Now())
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+			}
+		}
 	}
 }
 
@@ -403,6 +414,10 @@ func bufferSpeechSessionSetup(frames <-chan speechSessionFrame, cancel context.C
 				return
 			case frame, ok := <-frames:
 				if !ok || frame.err != nil {
+					if !isExpectedRealtimeRelayShutdown(frame.err) {
+						failure = newRealtimeWireBifrostError(400, "invalid_request_error", "failed to read speech session input")
+						failure.Error.Error = frame.err
+					}
 					cancel()
 					return
 				}
@@ -441,7 +456,7 @@ func (r *speechSessionRun) relayClient(pending []speechSessionFrame, frames <-ch
 				}
 				frame = f
 			case <-idle.C:
-				r.clientConn.writeRealtimeError(newRealtimeWireBifrostError(408, "timeout_error", "the speech session was idle for too long"))
+				r.fail(newRealtimeWireBifrostError(408, "timeout_error", "the speech session was idle for too long"))
 				return nil
 			}
 		}
@@ -484,6 +499,16 @@ func (r *speechSessionRun) relayClient(pending []speechSessionFrame, frames <-ch
 	}
 }
 
+// fail records and sends the first terminal error. A provider can retain its error after Close.
+func (r *speechSessionRun) fail(err *schemas.BifrostError) {
+	failure := *err
+	failure.ExtraFields.RequestType = schemas.SpeechStreamRequest
+	failure.PopulateRoutingInfo(r.routing)
+	if r.failure.CompareAndSwap(nil, &failure) {
+		r.clientConn.writeRealtimeError(&failure)
+	}
+}
+
 func (r *speechSessionRun) billedCharacters() int {
 	if meter, ok := r.speech.(schemas.SpeechSessionInputMeter); ok {
 		return meter.SubmittedCharacters()
@@ -508,9 +533,8 @@ func (r *speechSessionRun) relayEvents() error {
 			return nil
 		}
 	}
-	if r.failure = r.speech.Err(); r.failure != nil {
-		r.clientConn.writeRealtimeError(r.failure)
-		return nil
+	if err := r.speech.Err(); err != nil {
+		r.fail(err)
 	}
 	return nil
 }
@@ -616,7 +640,7 @@ func (u *speechSessionUnit) settleRun(req *schemas.BifrostSpeechRequest, key sch
 	if run != nil {
 		chars = run.billedCharacters()
 		if failure == nil {
-			failure = run.failure
+			failure = run.failure.Load()
 		}
 	}
 	u.settle(req, key, chars, failure)

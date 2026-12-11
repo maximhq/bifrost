@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -86,7 +87,8 @@ func (provider *GnaniProvider) OpenSpeechSession(ctx *schemas.BifrostContext, ke
 		format = "opus"
 	}
 	s := &timbreSession{ctx: sessionCtx, cancel: cancel, commands: make(chan timbreCommand), events: make(chan *schemas.BifrostSpeechSessionEvent), done: make(chan struct{}), format: format, sampleRate: rate}
-	go s.run(*options, conn, connect)
+	providerUtils.SetStreamIdleTimeoutIfEmpty(sessionCtx, provider.networkConfig.StreamIdleTimeoutInSeconds)
+	go s.run(*options, conn, connect, providerUtils.GetStreamIdleTimeout(sessionCtx))
 	return s, nil
 }
 
@@ -192,7 +194,7 @@ func validTimbreBase64(audio string) bool {
 	}
 	padding := strings.Count(audio[len(payload):], "=")
 	length := len(audio) - strings.Count(audio, "\r") - strings.Count(audio, "\n")
-	return padding <= 2 && length%4 == 0
+	return length > 0 && padding <= 2 && length%4 == 0
 }
 
 func (p *timbrePlayback) receive(frame []byte) error {
@@ -274,7 +276,7 @@ type timbreDialResult struct {
 	err  *schemas.BifrostError
 }
 
-func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstream, connect func(*schemas.BifrostContext) (schemas.RealtimeUpstream, *schemas.BifrostError)) {
+func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstream, connect func(*schemas.BifrostContext) (schemas.RealtimeUpstream, *schemas.BifrostError), idleTimeout time.Duration) {
 	p := timbrePlayback{options: options, nextID: 1}
 	incoming := make(chan timbreIncoming)
 	var readers sync.WaitGroup
@@ -325,6 +327,16 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 			p.generation++
 		}
 	}
+	// Only count time spent waiting for an active synthesis. Commands do not reset the
+	// timer, and a queued client event pauses it until the consumer accepts the event.
+	timer := time.NewTimer(idleTimeout)
+	var idle <-chan time.Time
+	stopIdle := func() {
+		timer.Stop()
+		idle = nil
+	}
+	stopIdle()
+	defer timer.Stop()
 	attach(first)
 	defer func() { s.cancel(); detach(); readers.Wait(); close(s.events); close(s.done) }()
 	for {
@@ -355,6 +367,10 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 		if p.ending && p.active == 0 && len(p.queue) == 0 && p.event == nil {
 			p.event = &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventAudioDone, Usage: &schemas.SpeechUsage{InputChars: s.SubmittedCharacters()}}
 		}
+		if p.active != 0 && p.event == nil && idle == nil {
+			timer.Reset(idleTimeout)
+			idle = timer.C
+		}
 		var output chan *schemas.BifrostSpeechSessionEvent
 		reads := incoming
 		if p.event != nil {
@@ -369,6 +385,11 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 		}
 		select {
 		case <-s.ctx.Done():
+			return
+		case <-idle:
+			if s.ctx.Err() == nil {
+				s.failure.Store(providerUtils.NewBifrostTimeoutError("Timbre speech synthesis timed out", providerUtils.ErrStreamIdleTimeout))
+			}
 			return
 		case dial := <-connecting:
 			connecting = nil
@@ -387,6 +408,7 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 			}
 			attach(dial.conn)
 		case err := <-writing:
+			stopIdle()
 			writing = nil
 			if err != nil {
 				if s.ctx.Err() == nil {
@@ -403,6 +425,7 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 			if msg.generation != p.generation {
 				continue
 			}
+			stopIdle()
 			if msg.err != nil {
 				if s.ctx.Err() == nil {
 					s.failure.Store(providerUtils.NewBifrostUpstreamConnectionError("Timbre speech WebSocket closed", msg.err))
@@ -417,6 +440,7 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 			var err error
 			switch {
 			case cmd.kind == schemas.SpeechSessionEventCancel:
+				stopIdle()
 				detach()
 				last := p.nextID - 1
 				if len(p.text) > 0 || (p.active == 0 && len(p.queue) == 0) {
