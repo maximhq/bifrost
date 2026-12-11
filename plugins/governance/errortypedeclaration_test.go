@@ -105,6 +105,35 @@ func TestRefusalsDeclareTheIntendedErrorType(t *testing.T) {
 	}
 }
 
+// Logging reads a 401 declared policy_access_denied as "no caller was accepted" and stores that
+// request's row without its content (refusedUnauthenticated in plugins/logging). So the pair must
+// mark exactly the two identity refusals: the credential-required one built in Evaluate and
+// DecisionAccessNotFound. Another decision answering with the same pair would lose an accepted
+// caller's content; either of these two changing its status would store content nobody was
+// accepted for.
+func TestOnlyIdentityRefusalsAnswer401AccessDenied(t *testing.T) {
+	unauthenticated := func(bifrostErr *schemas.BifrostError) bool {
+		return bifrostErr.StatusCode != nil && *bifrostErr.StatusCode == 401 &&
+			bifrostErr.ExtraFields.ErrorType == schemas.ErrorTypePolicyAccessDenied
+	}
+	for _, decision := range allRefusalDecisions {
+		_, bifrostErr := (&GovernancePlugin{}).decide(nil, &EvaluationResult{Decision: decision})
+		if bifrostErr == nil {
+			t.Fatalf("decision %q must refuse the request with an error", decision)
+		}
+		if got, want := unauthenticated(bifrostErr), decision == DecisionAccessNotFound; got != want {
+			t.Errorf("decision %q answers 401 policy_access_denied = %v, want %v", decision, got, want)
+		}
+	}
+
+	plugin := newAccessTestPlugin(t, buildVKForMCPStamping([]string{"read_file"}), nil)
+	saveClientSettings(t, plugin.live, configstore.ClientConfig{EnforceAuthOnInference: true})
+	_, bifrostErr := plugin.Evaluate(emptyCtx(), &EvaluationRequest{RequestType: schemas.ChatCompletionRequest, Provider: schemas.OpenAI, Model: "gpt-4o"})
+	if bifrostErr == nil || !unauthenticated(bifrostErr) {
+		t.Fatalf("the credential-required refusal must answer 401 policy_access_denied, got %#v", bifrostErr)
+	}
+}
+
 // Type still carries the raw decision, so clients matching on it keep working.
 func TestRefusalStillCarriesRawDecisionInType(t *testing.T) {
 	for _, decision := range allRefusalDecisions {

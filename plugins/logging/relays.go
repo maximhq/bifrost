@@ -158,6 +158,10 @@ func (p *LoggerPlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.
 		marker, evicted = p.probeEvictedRelayPartial(requestID)
 	}
 	policy := p.resolveContentPolicy(ctx)
+	// A call refused with no caller accepted keeps its row and none of what it sent: the body and the
+	// query string go, kept nowhere. The policy itself stands, so the row is hidden only when the
+	// operator's settings hide it, and the refusal's own details stay readable on the row.
+	refused := refusedUnauthenticated(bifrostErr)
 	var entry *logstore.RelayLog
 	switch {
 	case pending != nil:
@@ -248,15 +252,20 @@ func (p *LoggerPlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.
 	entry.ContentHidden = !policy.visible()
 	// Metadata and the matched headers stay when content logging is off, as on LLM and MCP rows:
 	// the operator chose them; only the bodies and the query string are content.
-	if !policy.storeContent {
+	if !policy.storeContent || refused {
 		entry.RequestBody, entry.ResponseBody = nil, nil
 	}
-	if !policy.visible() {
+	if !policy.visible() || refused {
 		// The query string is content: hidden, it is kept in the object only, as the bodies are.
-		if policy.storeContent && strings.Contains(entry.Path, "?") {
+		if policy.storeContent && !refused && strings.Contains(entry.Path, "?") {
 			entry.RetainedPath = schemas.Ptr(entry.Path)
 		}
 		entry.Path = stripQuery(entry.Path)
+	}
+	if refused && evicted && policy.storeContent && policy.hidden {
+		// Under retention the evicted partial kept the query in the row's object, and an update that
+		// names no retained path leaves the stored one. Name the path without its query to replace it.
+		entry.RetainedPath = schemas.Ptr(entry.Path)
 	}
 	if resp != nil && resp.Usage != nil && resp.Usage.Job != nil {
 		// The reply names the relay that started the job; the entry was found by the caller's
@@ -269,7 +278,7 @@ func (p *LoggerPlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.
 	if resp != nil && resp.JobStatusCheck != nil && pending != nil {
 		p.accountRelayStatusCheck(entry, resp)
 	}
-	p.storeOrEnqueueRelayEntry(ctx, relayInjectEntry{entry: entry, reconcile: evicted, dropRequestBody: !policy.storeContent})
+	p.storeOrEnqueueRelayEntry(ctx, relayInjectEntry{entry: entry, reconcile: evicted, dropRequestBody: !policy.storeContent || refused})
 	return resp, bifrostErr, nil
 }
 
@@ -318,7 +327,8 @@ func stripQuery(path string) string {
 // every column PostRelayHook sets after the pending entry is taken, keyed by its database name,
 // so the row ends up as a row written in one shot would. Metadata is left as the partial stored
 // it, as the LLM reconcile leaves it. The bodies are named explicitly so a body the partial
-// stored and the final policy forbids is cleared.
+// stored and the final policy forbids is cleared. dropRequestBody also covers a call refused with no
+// caller accepted, whose row stays visible: its stored query goes with its body.
 func relayLogUpdateColumns(entry *logstore.RelayLog, dropRequestBody bool) map[string]any {
 	if err := entry.SerializeFields(); err != nil {
 		return nil
@@ -379,7 +389,7 @@ func relayLogUpdateColumns(entry *logstore.RelayLog, dropRequestBody bool) map[s
 	if dropRequestBody {
 		updates["request_body"] = nil
 	}
-	if entry.ContentHidden && entry.Path != "" {
+	if (entry.ContentHidden || dropRequestBody) && entry.Path != "" {
 		// The partial stored the full path; the final policy hides the query with the bodies.
 		updates["path"] = stripQuery(entry.Path)
 	}

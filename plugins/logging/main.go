@@ -272,6 +272,20 @@ func dropCapturedInput(entry *logstore.Log) {
 	entry.PassthroughRequestBody = ""
 }
 
+// refusedUnauthenticated reports whether governance refused the request because it accepted no
+// caller for it: nothing was presented where a credential is mandatory (virtual_key_required), or
+// what was presented resolved to nothing (access_not_found). Those are the two refusals governance
+// answers with 401 and declares policy_access_denied; a refusal of a caller it did accept (blocked,
+// over budget, rate limited) is a 402, 403 or 429.
+//
+// The row for such a request records that it was refused and where it came from, and nothing it
+// said: no caller was accepted, so no caller's content policy covers it, and keeping the content
+// would let anyone who can reach the gateway write text of their choosing into the log store.
+func refusedUnauthenticated(err *schemas.BifrostError) bool {
+	return err != nil && err.StatusCode != nil && *err.StatusCode == 401 &&
+		err.ExtraFields.ErrorType == schemas.ErrorTypePolicyAccessDenied
+}
+
 // contentDecisionScope says which layers can still be stamped after a pre-hook runs.
 type contentDecisionScope int
 
@@ -2322,7 +2336,8 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	requestType, provider, originalModelRequested, resolvedModelUsed := bifrost.GetResponseFields(result, bifrostErr)
 	resolvedKeyAlias := bifrost.GetResponseRoutingInfo(result, bifrostErr).ResolvedKeyAlias
 	shouldStoreRaw, _ := ctx.Value(schemas.BifrostContextKeyShouldStoreRawInLogs).(bool)
-	contentLoggingEnabled := p.contentLoggingEnabled(ctx)
+	// A request refused with no caller accepted keeps its row and loses what PreLLMHook captured.
+	contentLoggingEnabled := !refusedUnauthenticated(bifrostErr) && p.contentLoggingEnabled(ctx)
 	guardrailMetadata := guardrailMetadataForLog(ctx, result)
 	if result != nil && guardrailMetadata != nil {
 		result.GetExtraFields().GuardrailDebug = guardrailMetadata.Clone()
@@ -2978,7 +2993,8 @@ func (p *LoggerPlugin) persistCompletedEntry(ctx *schemas.BifrostContext, entry 
 	}
 	policy := p.resolveContentPolicy(ctx)
 	entry.ContentHidden = !policy.visible()
-	attachLogRedactionData(ctx, entry, policy.visible())
+	// The mappings hold the original values, so a refusal with no caller accepted keeps none.
+	attachLogRedactionData(ctx, entry, policy.visible() && !refusedUnauthenticated(entry.ErrorDetailsParsed))
 	p.enqueueLogUpdate(entry, p.makeReconcileCallback())
 }
 
@@ -3142,8 +3158,9 @@ func (p *LoggerPlugin) storeOrEnqueueEntry(ctx *schemas.BifrostContext, entry *l
 	entry.ContentHidden = !policy.visible()
 	// Redaction mappings exist to reveal redacted content on permitted UI
 	// reads; hidden entries serve no content back, so attach only when the
-	// content is actually visible.
-	attachLogRedactionData(ctx, entry, policy.visible())
+	// content is actually visible. They hold the original values, so a row whose
+	// content was dropped because no caller was accepted keeps none either.
+	attachLogRedactionData(ctx, entry, policy.visible() && !refusedUnauthenticated(entry.ErrorDetailsParsed))
 	// An output-monitor guardrail still evaluating the response holds the row at
 	// the writer hand-off (see holdForDeferredGuardrail).
 	entry.DeferredGuardrail, _ = schemas.DeferredGuardrailResultFromContext(ctx)
@@ -4054,8 +4071,8 @@ func (p *LoggerPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.Bi
 	// Resolved once here, after every pre-hook has run. PreMCPHook captured the arguments with
 	// whatever the context said at the time, and governance's PreMCPHook, which stamps the virtual
 	// key's or project's content decision, runs after ours; a decision that turns content off must
-	// take the arguments back out along with the result.
-	contentVisible := p.resolveContentPolicy(ctx).visible()
+	// take the arguments back out along with the result. So must a refusal with no caller accepted.
+	contentVisible := !refusedUnauthenticated(bifrostErr) && p.resolveContentPolicy(ctx).visible()
 	if held, ok := p.provisionalMCPArguments.LoadAndDelete(mcpLogID); ok && contentVisible {
 		entry.ArgumentsParsed = held
 	}

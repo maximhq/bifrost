@@ -714,7 +714,10 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 				Message: message,
 			},
 			// Declared, like every other refusal here: left to ClassifyErrorType, a bare 401 reads
-			// as the provider rejecting Bifrost's key.
+			// as the provider rejecting Bifrost's key. Logging reads 401 with this type as "no caller
+			// was accepted" and stores the row without the request's content (refusedUnauthenticated
+			// in plugins/logging), so the pair is a contract: keep it for this refusal and for
+			// DecisionAccessNotFound, and give no refusal of an accepted caller the same pair.
 			ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied},
 		}
 	}
@@ -834,7 +837,9 @@ func (p *GovernancePlugin) decide(ctx *schemas.BifrostContext, result *Evaluatio
 
 	case DecisionAccessNotFound:
 		// The credential itself did not resolve, so this is a failure to authenticate rather than
-		// a permission the caller lacks.
+		// a permission the caller lacks. Logging reads 401 with this type as "no caller was
+		// accepted" and stores the row without the request's content (see the credential-required
+		// refusal in Evaluate).
 		return result, refusal(result, 401, schemas.ErrorTypePolicyAccessDenied)
 
 	case DecisionAccessBlocked:
