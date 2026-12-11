@@ -1282,6 +1282,13 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 
 	responseModels := make([]ModelDetailsResponse, 0, len(allModels))
 	overrideIndex := map[string]ModelPricingOverrideSummary{}
+	// Take one snapshot per provider for this page. A live canonical slug is
+	// metadata for the advertised name, not a replacement for its routing ID.
+	canonicalByProvider := make(map[schemas.ModelProvider]map[string]string)
+	keys := query.KeyIDs
+	if query.Unfiltered {
+		keys = nil
+	}
 	for _, model := range allModels {
 		details := ModelDetailsResponse{
 			Name:     model.Name,
@@ -1290,7 +1297,18 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		if len(model.AccessibleByKeys) > 0 {
 			details.AccessibleByKeys = model.AccessibleByKeys
 		}
-		capabilities := modelCatalog.GetModelCapabilityEntryForModel(model.Name, model.Provider)
+		targets, ok := canonicalByProvider[model.Provider]
+		if !ok {
+			targets = modelCatalog.LiveCanonicalSlugs(model.Provider, query.Unfiltered, keys)
+			canonicalByProvider[model.Provider] = targets
+		}
+		var capabilities *modelcatalog.PricingEntry
+		if target := targets[model.Name]; target != "" {
+			capabilities = modelCatalog.GetPricingEntryForModel(target, model.Provider)
+		}
+		if capabilities == nil {
+			capabilities = modelCatalog.GetModelCapabilityEntryForModel(model.Name, model.Provider)
+		}
 		if capabilities != nil {
 			details.ContextLength = capabilities.ContextLength
 			details.MaxInputTokens = capabilities.MaxInputTokens

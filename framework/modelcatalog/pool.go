@@ -6,6 +6,7 @@ package modelcatalog
 
 import (
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/modelcatalog/live"
 )
 
 // UpsertLive caches one (provider, keyID, unfiltered) list-models response.
@@ -22,8 +23,7 @@ func (mc *ModelCatalog) UpsertLiveFromResponse(provider schemas.ModelProvider, k
 	if resp == nil {
 		return
 	}
-	models, created := extractModelIDs(resp, provider)
-	mc.live.Upsert(provider, keyID, unfiltered, models, created)
+	mc.live.UpsertEntry(provider, keyID, unfiltered, extractLiveEntry(resp, provider))
 }
 
 // LiveGeneration returns the live cache's invalidation counter for the
@@ -43,8 +43,7 @@ func (mc *ModelCatalog) UpsertLiveFromResponseIfCurrent(provider schemas.ModelPr
 	if resp == nil {
 		return false
 	}
-	models, created := extractModelIDs(resp, provider)
-	return mc.live.UpsertIfCurrent(provider, keyID, unfiltered, models, created, gen)
+	return mc.live.UpsertEntryIfCurrent(provider, keyID, unfiltered, extractLiveEntry(resp, provider), gen)
 }
 
 // InvalidateLive drops both filtered + unfiltered live entries for one key.
@@ -126,33 +125,42 @@ func (mc *ModelCatalog) ConfiguredProviders() []schemas.ModelProvider {
 	return mc.keyconf.Providers()
 }
 
-// extractModelIDs flattens a list-models response into bare model
+// extractLiveEntry flattens a list-models response into bare model
 // identifiers, filtering entries whose ID prefix doesn't match the
-// requested provider. It also returns the creation time each model reports,
-// in Unix seconds; models without one are absent.
-func extractModelIDs(resp *schemas.BifrostListModelsResponse, provider schemas.ModelProvider) ([]string, map[string]int64) {
+// requested provider. It retains provider-reported creation times and canonical alias targets.
+func extractLiveEntry(resp *schemas.BifrostListModelsResponse, provider schemas.ModelProvider) live.Entry {
 	if resp == nil {
-		return nil, nil
+		return live.Entry{}
 	}
 	seen := make(map[string]struct{}, len(resp.Data))
-	out := make([]string, 0, len(resp.Data))
-	var created map[string]int64
+	entry := live.Entry{Models: make([]string, 0, len(resp.Data))}
 	for _, m := range resp.Data {
 		parsedProvider, parsedModel := schemas.ParseModelString(m.ID, "")
 		if parsedProvider != "" && parsedProvider != provider {
 			continue
 		}
-		if m.Created != nil && *m.Created > created[parsedModel] {
-			if created == nil {
-				created = make(map[string]int64)
+		if m.Created != nil && *m.Created > entry.Created[parsedModel] {
+			if entry.Created == nil {
+				entry.Created = make(map[string]int64)
 			}
-			created[parsedModel] = *m.Created
+			entry.Created[parsedModel] = *m.Created
 		}
 		if _, ok := seen[parsedModel]; ok {
 			continue
 		}
 		seen[parsedModel] = struct{}{}
-		out = append(out, parsedModel)
+		entry.Models = append(entry.Models, parsedModel)
+		if m.CanonicalSlug != nil && *m.CanonicalSlug != "" && *m.CanonicalSlug != parsedModel {
+			if entry.CanonicalSlugs == nil {
+				entry.CanonicalSlugs = make(map[string]string)
+			}
+			entry.CanonicalSlugs[parsedModel] = *m.CanonicalSlug
+		}
 	}
-	return out, created
+	return entry
+}
+
+// LiveCanonicalSlugs returns the native targets advertised in the selected key listings.
+func (mc *ModelCatalog) LiveCanonicalSlugs(provider schemas.ModelProvider, unfiltered bool, keys []string) map[string]string {
+	return mc.live.CanonicalSlugs(provider, unfiltered, keys)
 }

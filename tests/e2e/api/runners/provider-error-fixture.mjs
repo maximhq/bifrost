@@ -124,12 +124,18 @@ const server = http.createServer((req, res) => {
 		res.writeHead(status, { "Content-Type": "application/json", ...headers });
 		res.end(body);
 	};
+	// A catalog run gets its own model IDs so it can seed and remove pricing safely.
+	const catalogRun = /^Bearer nace-catalog-([a-zA-Z0-9._-]+)$/.exec(req.headers.authorization || "")?.[1];
+	const canonical = "drex-max-v2-" + catalogRun;
+	const nativeAlias = "drex-latest-" + catalogRun;
+	if (req.method === "GET" && path === "/v1/models" && (catalogRun || req.headers.authorization === "Bearer nace-fixture")) {
+		const models = [{ name: "drex-max-v2" }, { name: "drex-latest", alias_for: "drex-max-v2" }];
+		if (catalogRun) models.push({ name: canonical }, { name: nativeAlias, alias_for: canonical });
+		return send(200, {}, JSON.stringify({ models }));
+	}
 	// A fresh gateway downloads a pricing datasheet and a model-parameters datasheet on first start, and the model
 	// catalog decides which request types a model supports (gpt-5-pro is Responses-only, so a chat request to it is
 	// converted). Serving both from here keeps the run offline and the result independent of a remote file.
-	if (req.method === "GET" && path === "/v1/models" && req.headers.authorization === "Bearer nace-fixture") {
-		return send(200, {}, JSON.stringify({ models: [{ name: "drex-max-v2" }, { name: "drex-latest", alias_for: "drex-max-v2" }] }));
-	}
 	if (req.method === "GET" && path === "/pricing.json") {
 		return send(200, {}, JSON.stringify({
 			"upstream-usage-truncated": { provider: "openai", mode: "chat", input_cost_per_token: 0.001, output_cost_per_token: 0.002 },
@@ -221,6 +227,9 @@ const server = http.createServer((req, res) => {
 		const model = typeof parsed.model === "string" ? parsed.model : "";
 		hits[model] = (hits[model] || 0) + 1;
 		if (path === "/v1/systemone") {
+			if (catalogRun && model === nativeAlias && parsed.questions?.greeting?.type === "noul") {
+				return send(200, {}, JSON.stringify({ model: canonical, answers: { greeting: { type: "noul", noul: 0.9 } } }));
+			}
 			if (req.headers.authorization !== "Bearer nace-fixture" || model !== "drex-max-v2" || parsed.questions?.complexity_tier?.type !== "choice") {
 				return send(400, {}, errorBody("unexpected Nace classification request", "invalid_request_error", "bad_request"));
 			}
