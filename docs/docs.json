@@ -2141,6 +2141,7 @@
             "item": "Open Source",
             "icon": "rocket",
             "pages": [
+              "changelogs/v2.9.1",
               "changelogs/v2.9.0",
               "changelogs/v2.8.0",
               {
@@ -2392,6 +2393,7 @@
             "item": "Enterprise",
             "icon": "building",
             "pages": [
+              "changelogs/ent-v2.9.1",
               "changelogs/ent-v2.9.0",
               "changelogs/ent-v2.8.0",
               {
