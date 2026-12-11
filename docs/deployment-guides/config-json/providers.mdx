@@ -93,23 +93,6 @@ Leave `value` empty and set `oauth_key_config` to have Bifrost request the acces
 
 The full field reference with the JWT bearer example is in [Custom Providers → Authentication](/providers/custom-providers#authentication-oauth-minted-keys).
 
-Local agents work through the same mechanism: an agent daemon on the same host that speaks OpenAI Chat Completions (for example AtomCode on `127.0.0.1:8080`) only needs `base_url` pointed at it, with `default_request_timeout_in_seconds` raised well above the default — agent turns regularly run past 60 seconds, which a gateway timeout would cut off mid-generation.
-
-```json
-{
-  "providers": {
-    "atomcode": {
-      "type": "openai",
-      "keys": [{ "name": "atomcode-local", "models": ["*"], "weight": 1.0 }],
-      "network_config": {
-        "base_url": "http://127.0.0.1:8080/v1",
-        "default_request_timeout_in_seconds": 600
-      }
-    }
-  }
-}
-```
-
 Per-provider `network_config` options (applies to all standard providers):
 
 | Field | Type | Description |
@@ -951,6 +934,40 @@ These providers use `aliases` to map logical model names to provider-specific ID
           "replicate_key_config": {
             "use_deployments_endpoint": false
           }
+        }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+<Tab title="Local agent daemon">
+
+An agent daemon on the same host that speaks OpenAI Chat Completions can be wired as a custom provider on the `openai` base. No API key is needed (`is_key_less: true`), and `base_url` must **not** include `/v1` — Bifrost appends `/v1/chat/completions` itself.
+
+Use a port other than `8080` (Bifrost's own default) to avoid a clash on the same host.
+
+For long non-streaming calls, raise `default_request_timeout_in_seconds` above the default of 300 — agent turns can run well past that. For streaming, the request timeout only covers connection and header wait; the body is governed by `stream_idle_timeout_in_seconds`.
+
+```json
+{
+  "providers": {
+    "local-agent": {
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "is_key_less": true
+      },
+      "network_config": {
+        "base_url": "http://127.0.0.1:8081",
+        "default_request_timeout_in_seconds": 600
+      },
+      "keys": [
+        {
+          "name": "local-agent-key",
+          "value": "",
+          "models": ["*"],
+          "weight": 1.0
         }
       ]
     }
