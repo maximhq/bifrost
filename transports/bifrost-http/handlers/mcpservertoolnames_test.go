@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -19,6 +20,7 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // x-bf-mcp-tool-names: server lists a /mcp/<slug> client's tools by the names their own server gave
@@ -138,4 +140,108 @@ func TestMCPGateway_ServerToolNamesHeader(t *testing.T) {
 			assert.Contains(t, string(body), mcpToolNamesHeader, "%s with %q", tc.path, tc.value)
 		}
 	})
+}
+
+// benchToolExecutor answers GetAvailableMCPTools with a fixed list: what the caller may see.
+type benchToolExecutor struct{ tools []schemas.ChatTool }
+
+func (e benchToolExecutor) GetAvailableMCPTools(context.Context) []schemas.ChatTool { return e.tools }
+func (benchToolExecutor) GetMCPServerInstructions(context.Context) string           { return "" }
+func (benchToolExecutor) ExecuteChatMCPTool(context.Context, *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+	return nil, nil
+}
+func (benchToolExecutor) ExecuteResponsesMCPTool(context.Context, *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError) {
+	return nil, nil
+}
+
+// benchToolsList builds a handler whose index holds alpha's n tools (each with its server-given alias,
+// as install indexes them), the tools/list page mcp-go would hand narrowListedTools, and the request
+// context. On "page" the context carries only the gateway client, as in a list with no include list;
+// on "slug" it also carries the include list admission stamps for /mcp/alpha (alpha-*), which is
+// what every /mcp/<slug> request has.
+func benchToolsList(n int, shape string) (*MCPServerHandler, []mcp.Tool, *schemas.BifrostContext) {
+	index := &gatewayToolIndex{aliases: map[string][]gatewayToolAlias{}}
+	page := make([]mcp.Tool, n)
+	available := make([]schemas.ChatTool, n)
+	for i := range page {
+		bare := fmt.Sprintf("tool%d", i)
+		name := "alpha-" + bare
+		page[i] = mcp.Tool{Name: name}
+		available[i] = schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: name}}
+		index.aliases[bare] = append(index.aliases[bare], gatewayToolAlias{name: name, client: "alpha"})
+	}
+	h := &MCPServerHandler{toolExecutor: benchToolExecutor{tools: available}}
+	h.toolIndex.Store(index)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyMCPGatewayClient, "alpha")
+	if shape == "slug" {
+		ctx.SetValue(schemas.MCPContextKeyIncludeTools, []string{"alpha-*"})
+	}
+	return h, page, ctx
+}
+
+// benchNarrowListedTools runs narrowListedTools on a fresh view of page each iteration. Nothing edits
+// page itself: a list with no include list is left as it is, and a narrowed one is rebuilt into a new
+// slice before any rename.
+func benchNarrowListedTools(b *testing.B, h *MCPServerHandler, page []mcp.Tool, ctx *schemas.BifrostContext) *mcp.ListToolsResult {
+	result := &mcp.ListToolsResult{}
+	b.ReportAllocs()
+	for b.Loop() {
+		result.Tools = page
+		h.narrowListedTools(ctx, nil, nil, result)
+	}
+	return result
+}
+
+// tools/list on /mcp/alpha without x-bf-mcp-tool-names.
+func BenchmarkMCPGateway_ToolsListOff(b *testing.B) {
+	for _, shape := range []string{"page", "slug"} {
+		for _, n := range []int{10, 100, 1000} {
+			b.Run(fmt.Sprintf("%s/tools=%d", shape, n), func(b *testing.B) {
+				h, page, ctx := benchToolsList(n, shape)
+				result := benchNarrowListedTools(b, h, page, ctx)
+				if len(result.Tools) != n || result.Tools[0].Name != "alpha-tool0" {
+					b.Fatalf("listed %d tools, first %s", len(result.Tools), result.Tools[0].Name)
+				}
+			})
+		}
+	}
+}
+
+// tools/list on /mcp/alpha with x-bf-mcp-tool-names: server.
+func BenchmarkMCPGateway_ToolsListServerNames(b *testing.B) {
+	for _, n := range []int{10, 100, 1000} {
+		b.Run(fmt.Sprintf("slug/tools=%d", n), func(b *testing.B) {
+			h, page, ctx := benchToolsList(n, "slug")
+			ctx.SetValue(schemas.BifrostContextKeyMCPServerToolNames, true)
+			result := benchNarrowListedTools(b, h, page, ctx)
+			if len(result.Tools) != n || result.Tools[0].Name != "tool0" {
+				b.Fatalf("listed %d tools, first %s", len(result.Tools), result.Tools[0].Name)
+			}
+		})
+	}
+}
+
+// The header check every /mcp request runs.
+func BenchmarkMCPGateway_ApplyToolNamesHeader(b *testing.B) {
+	for _, value := range []string{"", mcpToolNamesServer} {
+		name := "none"
+		if value != "" {
+			name = value
+		}
+		b.Run(name, func(b *testing.B) {
+			var req fasthttp.RequestCtx
+			if value != "" {
+				req.Request.Header.Set(mcpToolNamesHeader, value)
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyMCPGatewayClient, "alpha")
+			b.ReportAllocs()
+			for b.Loop() {
+				if refusal := applyToolNamesHeader(&req, ctx); refusal != nil {
+					b.Fatal(refusal.message)
+				}
+			}
+		})
+	}
 }

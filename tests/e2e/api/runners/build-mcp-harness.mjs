@@ -14126,6 +14126,64 @@ const EP89 = folder("EP-89 Code mode catalogue and pointer on a Virtual MCP slug
   deleteClient("EP-89", "ep-89-alpha"),
 ]);
 
+// EP-90: x-bf-mcp-tool-names. "server" lists a /mcp/<slug> client's tools by the names their own server gave them;
+// a name that is also another tool's full name keeps its full name, so every listed name is callable.
+const toolNames = (value) => ({ key: "x-bf-mcp-tool-names", value });
+const EP90_SLUG_ONLY = "x-bf-mcp-tool-names: server is only served on /mcp/<slug> for a single MCP client";
+const echoed = (tool) => A.custom(`content is ${tool}'s echo`, [
+  "var r = pm.response.json().result;",
+  `pm.expect(r && r.content, 'body: ' + pm.response.text()).to.eql([{ type: 'text', text: ${lit(`${tool}:{"text":"hi"}`)} }]);`,
+  "pm.expect(r).to.not.have.property('isError');",
+]);
+const EP90 = folder("EP-90 x-bf-mcp-tool-names lists a slug's tools by their server-given names", `Setup: alpha (echo, add) and beta (echo, alpha-echo) registered as HTTP clients alpha and beta, auth none, tools_to_execute ["*"], allow_by_default false; beta's alpha-echo is installed as beta-alpha-echo, so its server-given name is alpha's full name; a VK with no mcp_configs, attached to the virtual MCP "ep90team" (slug ep90team) over alpha ["echo"]; anonymous callers otherwise (enforce_auth_on_inference off). tools/list and tools/call on /mcp/alpha and /mcp/beta with no header, prefixed, server and an unknown value, with x-bf-mcp-include-tools alpha-echo alongside server (against the same request without it), and server on /mcp and on the Virtual MCP's slug.`, [
+  ...freshServer("EP-90", "alpha", ["echo", "add"]),
+  ...freshServer("EP-90", "beta", ["echo", "alpha-echo"]),
+  createClient("EP-90", httpClient("ep-90-alpha", "alpha", "alpha", { tools_to_execute: ["*"], allow_by_default: false }), "setup: register client alpha"),
+  createClient("EP-90", httpClient("ep-90-beta", "beta", "beta", { tools_to_execute: ["*"], allow_by_default: false }), "setup: register client beta"),
+  vkCreate("EP-90", "setup: create a VK with no mcp_configs", { name: "EP-90 key" }, "ep90_vk"),
+  request("EP-90", "setup: create the virtual MCP ep90team over alpha's echo", "POST", "/api/mcp/virtual-mcps", {
+    body: { name: "ep90team", tools: [{ mcp_client_id: "ep-90-alpha", tool_names: ["echo"] }] },
+    asserts: [A.status(201)], extraTests: ["pm.collectionVariables.set('ep90_vmcp', pm.response.json().virtual_mcp.id);"],
+  }),
+  request("EP-90", "setup: attach ep90team to the VK", "POST", "/api/mcp/virtual-mcps/{{ep90_vmcp}}/virtual-keys/{{ep90_vk_id}}", { asserts: [A.status(200)] }),
+  list("EP-90", "control: /mcp/alpha with no header lists the prefixed names", "/mcp/alpha", [], [A.status(200), toolSetIs(["alpha-add", "alpha-echo"])]),
+  list("EP-90", "/mcp/alpha with prefixed lists the prefixed names", "/mcp/alpha", [toolNames("prefixed")], [A.status(200), toolSetIs(["alpha-add", "alpha-echo"])]),
+  list("EP-90", "/mcp/alpha with server lists the server's own names", "/mcp/alpha", [toolNames("server")], [A.status(200), toolSetIs(["add", "echo"])]),
+  rpc("EP-90", "echo on /mcp/alpha with server runs alpha's echo", call("echo", { text: "hi" }), { path: "/mcp/alpha", headers: [MCP_ACCEPT, toolNames("server")], asserts: [A.status(200), echoed("echo")] }),
+  mockCalls("EP-90", "alpha", "echo", 1),
+  mockCalls("EP-90", "beta", "echo", 0),
+  rpc("EP-90", "alpha-echo on /mcp/alpha with server still runs alpha's echo", call("alpha-echo", { text: "hi" }), { path: "/mcp/alpha", headers: [MCP_ACCEPT, toolNames("server")], asserts: [A.status(200), echoed("echo")] }),
+  mockCalls("EP-90", "alpha", "echo", 2),
+  list("EP-90", "control: /mcp/beta with no header lists the prefixed names", "/mcp/beta", [], [A.status(200), toolSetIs(["beta-alpha-echo", "beta-echo"])]),
+  list("EP-90", "/mcp/beta with server: alpha-echo, alpha's full name, keeps its full name", "/mcp/beta", [toolNames("server")], [A.status(200), toolSetIs(["beta-alpha-echo", "echo"])]),
+  rpc("EP-90", "beta-alpha-echo on /mcp/beta with server runs beta's alpha-echo", call("beta-alpha-echo", { text: "hi" }), { path: "/mcp/beta", headers: [MCP_ACCEPT, toolNames("server")], asserts: [A.status(200), echoed("alpha-echo")] }),
+  mockCalls("EP-90", "beta", "alpha-echo", 1),
+  mockCalls("EP-90", "alpha", "echo", 2),
+  // On /mcp/<slug> admission stamps the slug's served tools as the include list, in place of any the caller sent, so
+  // every slug request takes the narrowed branch. With include-tools set too, server lists the same tools as the
+  // same request without it, renamed.
+  ...["alpha-echo"].flatMap((tools) => [
+    list("EP-90", `control: /mcp/alpha with include-tools ${tools} and no tool-names header`, "/mcp/alpha", [inc("tools", tools)], [A.status(200), A.custom("record the prefixed names", [
+      "var names = pm.response.json().result.tools.map(function (t) { return t.name; }).sort();",
+      "pm.expect(names.length, 'body: ' + pm.response.text()).to.be.above(0);",
+      `pm.collectionVariables.set(${lit(`ep90_inc_${tools}`)}, JSON.stringify(names));`,
+    ])]),
+    list("EP-90", `/mcp/alpha with include-tools ${tools} and server lists the same tools by their server-given names`, "/mcp/alpha", [toolNames("server"), inc("tools", tools)], [A.status(200), A.custom("the control's names without alpha-", [
+      `var want = JSON.parse(pm.collectionVariables.get(${lit(`ep90_inc_${tools}`)})).map(function (n) { return n.replace(/^alpha-/, ''); }).sort();`,
+      "var names = pm.response.json().result.tools.map(function (t) { return t.name; }).sort();",
+      "pm.expect(names, 'body: ' + pm.response.text()).to.eql(want);",
+    ])]),
+  ]),
+  list("EP-90", "server on /mcp is refused", "/mcp", [toolNames("server")], [A.status(400), A.msgEquals(EP90_SLUG_ONLY)]),
+  list("EP-90", "control: /mcp/ep90team with the VK and no header lists alpha-echo", "/mcp/ep90team", [vkKey("ep90_vk")], [A.status(200), toolSetIs(["alpha-echo"])]),
+  list("EP-90", "server on the Virtual MCP's slug /mcp/ep90team is refused", "/mcp/ep90team", [vkKey("ep90_vk"), toolNames("server")], [A.status(400), A.msgEquals(EP90_SLUG_ONLY)]),
+  list("EP-90", "an unknown value is refused", "/mcp/alpha", [toolNames("bare")], [A.status(400), A.msgEquals("invalid x-bf-mcp-tool-names \"bare\": must be \"prefixed\" or \"server\"")]),
+  request("EP-90", "teardown: delete the virtual MCP ep90team", "DELETE", "/api/mcp/virtual-mcps/{{ep90_vmcp}}", { asserts: [A.status(200)] }),
+  vkDelete("EP-90", "teardown: delete the VK", "ep90_vk"),
+  deleteClient("EP-90", "ep-90-beta"),
+  deleteClient("EP-90", "ep-90-alpha"),
+]);
+
 // set37_c is declared in the runner's config.json; it dials fleet server set37, which only this test creates, so until
 // then it has no tools and no catalogue or pointer names it. The test narrows to it with include-clients, so a client
 // another test left behind cannot change what it reads, and deletes it at the end.
@@ -15252,7 +15310,7 @@ const collection = {
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
-    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
+    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, EP90, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),

@@ -688,7 +688,6 @@ func (h *MCPServerHandler) narrowListedTools(ctx context.Context, _ any, _ *mcp.
 	if !narrowed {
 		dropRefusalTools(index, result) // a narrowed list keeps only Bifrost's own names
 	}
-	defer listServerToolNames(ctx, index, result)
 	callerCtx := withCallerCapabilities(ctx)
 	var available []schemas.ChatTool
 	listsCatalogue := slices.ContainsFunc(result.Tools, func(tool mcp.Tool) bool { return tool.Name == coremcp.ToolTypeListToolFiles })
@@ -725,6 +724,12 @@ func (h *MCPServerHandler) narrowListedTools(ctx context.Context, _ any, _ *mcp.
 		result.Tools = kept
 	}
 	applyAppTools(callerCtx, index, result)
+	// Only a /mcp/<slug> request for one client may ask for server-given names, and admission always
+	// stamps that slug's tools as the include list, so only a narrowed request reads the flag: a list
+	// with no include list (the early return above) never looks it up.
+	if narrowed && wantsServerToolNames(ctx) {
+		listServerToolNames(ctx, index, result)
+	}
 }
 
 // indexServerTypesOnSlug records the clients whose own /mcp/<slug> overrides code mode, and whether the

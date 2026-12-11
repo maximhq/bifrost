@@ -207,4 +207,5 @@ All new migrations add tables, nullable columns or indexes and never rewrite exi
 - [#9788](https://github.com/maximhq/bifrost/issues/9788) - [Bug]: ElevenLabs speech with_timestamps returns null char_start_times_ms / char_end_times_ms
 - [#9846](https://github.com/maximhq/bifrost/issues/9846) - [Feature]: Add option to show stop reason as a column.
 - [#10026](https://github.com/maximhq/bifrost/issues/10026) - [Bug]: prompt_cache auto_inject checks r.Model, not the canonical model
+- [#10113](https://github.com/maximhq/bifrost/issues/10113) - [Feature]: list a server's tools by their own names on `/mcp/<slug>`
 - [#10132](https://github.com/maximhq/bifrost/issues/10132) - [Bug]: Updating the budget of a config.json virtual key fails with "invalid reset duration format: "

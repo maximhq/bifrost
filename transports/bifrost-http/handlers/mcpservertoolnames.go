@@ -26,9 +26,12 @@ const (
 // that serves one MCP client: on /mcp and on a Virtual MCP, tools of several servers may share a
 // name, so the request is refused rather than served names that would not say which tool they are.
 func applyToolNamesHeader(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext) *mcpRefusal {
-	value := string(ctx.Request.Header.Peek(mcpToolNamesHeader))
-	switch value {
-	case "", mcpToolNamesPrefixed:
+	raw := ctx.Request.Header.Peek(mcpToolNamesHeader)
+	if len(raw) == 0 {
+		return nil
+	}
+	switch string(raw) { // compared without copying raw
+	case mcpToolNamesPrefixed:
 		return nil
 	case mcpToolNamesServer:
 		if client, _ := bifrostCtx.Value(schemas.BifrostContextKeyMCPGatewayClient).(string); client == "" {
@@ -37,7 +40,13 @@ func applyToolNamesHeader(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostC
 		bifrostCtx.SetValue(schemas.BifrostContextKeyMCPServerToolNames, true)
 		return nil
 	}
-	return &mcpRefusal{status: fasthttp.StatusBadRequest, message: fmt.Sprintf("invalid %s %q: must be %q or %q", mcpToolNamesHeader, value, mcpToolNamesPrefixed, mcpToolNamesServer)}
+	return &mcpRefusal{status: fasthttp.StatusBadRequest, message: fmt.Sprintf("invalid %s %q: must be %q or %q", mcpToolNamesHeader, raw, mcpToolNamesPrefixed, mcpToolNamesServer)}
+}
+
+// wantsServerToolNames reports whether the request asked for server-given names (applyToolNamesHeader).
+func wantsServerToolNames(ctx context.Context) bool {
+	wants, _ := ctx.Value(schemas.BifrostContextKeyMCPServerToolNames).(bool)
+	return wants
 }
 
 // listServerToolNames renames, in a tools/list answer for a request that asked for server-given
@@ -45,9 +54,10 @@ func applyToolNamesHeader(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostC
 // when tools/call resolves it back to that tool (resolveToolAlias), so every listed name is callable:
 // a server-given name that is also another tool's exact name keeps its full name, since exact names
 // win. Tools that are not the client's own (code-mode tools) keep their names. Runs after every
-// filter, which all match Bifrost's prefixed names.
+// filter, which all match Bifrost's prefixed names. narrowListedTools calls it only when wantsServerToolNames
+// is set, so a tools/list without the header never enters it.
 func listServerToolNames(ctx context.Context, index *gatewayToolIndex, result *mcp.ListToolsResult) {
-	if wants, _ := ctx.Value(schemas.BifrostContextKeyMCPServerToolNames).(bool); !wants || index == nil {
+	if index == nil {
 		return
 	}
 	client, _ := ctx.Value(schemas.BifrostContextKeyMCPGatewayClient).(string)
