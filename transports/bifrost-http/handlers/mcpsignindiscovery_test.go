@@ -33,6 +33,7 @@ type signInMCPManager struct {
 	headers      []map[string]string
 	duringVerify func()
 	verifyErr    error
+	savedRefresh bool
 }
 
 // IsMCPCredentialActionAllowedOnOthers answers as the gateway does: every caller may act on any
@@ -41,9 +42,10 @@ func (*signInMCPManager) IsMCPCredentialActionAllowedOnOthers(*fasthttp.RequestC
 	return true
 }
 
-func (m *signInMCPManager) VerifyPerUserOAuthConnection(_ context.Context, config *schemas.MCPClientConfig, accessToken string) (*schemas.MCPDiscovery, error) {
+func (m *signInMCPManager) VerifyPerUserOAuthConnection(ctx context.Context, config *schemas.MCPClientConfig, accessToken string) (*schemas.MCPDiscovery, error) {
 	m.mu.Lock()
 	m.tokens = append(m.tokens, accessToken)
+	m.savedRefresh = ctx.Value(schemas.BifrostContextKeyMCPSavedSessionRefresh) == true
 	hook := m.duringVerify
 	m.mu.Unlock()
 	if hook != nil {
@@ -55,9 +57,10 @@ func (m *signInMCPManager) VerifyPerUserOAuthConnection(_ context.Context, confi
 	return signInDiscovery(config.Name), nil
 }
 
-func (m *signInMCPManager) VerifyHeadersConnection(_ context.Context, config *schemas.MCPClientConfig, headers map[string]string) (*schemas.MCPDiscovery, error) {
+func (m *signInMCPManager) VerifyHeadersConnection(ctx context.Context, config *schemas.MCPClientConfig, headers map[string]string) (*schemas.MCPDiscovery, error) {
 	m.mu.Lock()
 	m.headers = append(m.headers, headers)
+	m.savedRefresh = ctx.Value(schemas.BifrostContextKeyMCPSavedSessionRefresh) == true
 	hook := m.duringVerify
 	m.mu.Unlock()
 	if hook != nil {
