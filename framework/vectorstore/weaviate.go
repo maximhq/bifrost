@@ -30,6 +30,8 @@ import (
 	"github.com/weaviate/weaviate-go-client/v6/types"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Default values for Weaviate vector index configuration
@@ -47,7 +49,11 @@ const (
 	weaviateDefaultGRPCPort = "50051"
 	// weaviateDefaultStartupTimeout bounds the client's startup checks when no timeout is configured.
 	weaviateDefaultStartupTimeout = 10 * time.Second
-	weaviateGetChunksBatch        = 1000
+	// weaviateGetChunksBatch is the most ids GetChunks reads in one request.
+	weaviateGetChunksBatch = 100
+	// weaviateGRPCProbeClass is the collection the startup gRPC check reads. It
+	// need not exist: any answer from the server shows gRPC is reachable.
+	weaviateGRPCProbeClass = "BifrostGrpcProbe"
 	// weaviateNotEqual is the server's not-equal operator (Filters_OPERATOR_NOT_EQUAL
 	// in Weaviate's gRPC protocol), which the client does not export.
 	weaviateNotEqual = filter.Operator(2)
@@ -346,8 +352,12 @@ func (s *WeaviateStore) GetChunk(ctx context.Context, className string, id strin
 	}, nil
 }
 
-// GetChunks returns the objects with the given ids in one read. Ids with no
-// object are left out, as on the other backends.
+// GetChunks returns the objects with the given ids. Ids with no object are
+// left out, as on the other backends. The ids are read in batches of
+// weaviateGetChunksBatch, and each batch comes back as one gRPC message, which
+// the server caps (GRPC_MAX_MESSAGE_SIZE, 100 MB by default): a batch whose
+// objects do not fit is read again in halves, down to one id per read. A
+// single object over the cap cannot be read.
 func (s *WeaviateStore) GetChunks(ctx context.Context, className string, ids []string) ([]SearchResult, error) {
 	// Requested ids, in the caller's order and with repeats; each distinct id
 	// is read once.
@@ -369,21 +379,25 @@ func (s *WeaviateStore) GetChunks(ctx context.Context, className string, ids []s
 		return []SearchResult{}, nil
 	}
 
-	// A read returns at most QUERY_MAXIMUM_RESULTS objects (10,000 by
-	// default), so the ids are read in batches below that.
 	handle := s.client.Collections.Use(className)
 	byID := make(map[uuid.UUID]map[string]any, len(unique))
 	for start := 0; start < len(unique); start += weaviateGetChunksBatch {
 		batch := unique[start:min(start+weaviateGetChunksBatch, len(unique))]
-		res, err := handle.Query.OverAll(ctx, query.OverAll{
-			Filter: filter.Cond{Target: filter.UUID, Operator: filter.ContainsAny, Value: batch},
-			Limit:  len(batch),
+		err := weaviateReadInHalves(batch, func(ids []uuid.UUID) error {
+			res, err := handle.Query.OverAll(ctx, query.OverAll{
+				Filter: filter.Cond{Target: filter.UUID, Operator: filter.ContainsAny, Value: ids},
+				Limit:  len(ids),
+			})
+			if err != nil {
+				return err
+			}
+			for _, obj := range res.Objects {
+				byID[obj.UUID] = weaviateReadProperties(obj.Properties)
+			}
+			return nil
 		})
 		if err != nil {
 			return nil, s.readError(ctx, className, err)
-		}
-		for _, obj := range res.Objects {
-			byID[obj.UUID] = weaviateReadProperties(obj.Properties)
 		}
 	}
 
@@ -403,6 +417,22 @@ func (s *WeaviateStore) GetChunks(ctx context.Context, className string, ids []s
 		out = append(out, SearchResult{ID: objectID.String(), Properties: props})
 	}
 	return out, nil
+}
+
+// weaviateReadInHalves reads ids with read. A read the server refuses with
+// ResourceExhausted, as it does a reply over its gRPC message size, is made
+// again as two reads of half the ids each, until a read holds one id; that
+// read's error, like any other error, is returned.
+func weaviateReadInHalves(ids []uuid.UUID, read func(ids []uuid.UUID) error) error {
+	err := read(ids)
+	if err == nil || len(ids) < 2 || status.Code(err) != codes.ResourceExhausted {
+		return err
+	}
+	half := len(ids) / 2
+	if err := weaviateReadInHalves(ids[:half], read); err != nil {
+		return err
+	}
+	return weaviateReadInHalves(ids[half:], read)
 }
 
 // readError maps a read's error. Weaviate answers a read of a collection that
@@ -630,6 +660,8 @@ type weaviateDeleteRound func(ctx context.Context) (matches int64, failed map[uu
 // exact up to limit and limit+1 above it. Objects that fail match again in the
 // next round, so the loop goes on only while a round removes something:
 //   - matches <= failed: the round removed nothing and was not capped; done.
+//   - matches == 1 and nothing failed: a capped round reports at least two
+//     matches, so the count is exact and the one match is gone; done.
 //   - matches == failed+1: either an uncapped round that removed one object
 //     (the next round then has matches == failed and ends), or a capped round
 //     that removed nothing, which leaves the same objects for the next round.
@@ -647,7 +679,7 @@ func weaviateDeleteUntilDone(ctx context.Context, round weaviateDeleteRound) ([]
 			failures[id] = failure.Error()
 		}
 		failed := int64(len(failedIDs))
-		if matches <= failed {
+		if matches <= failed || (matches == 1 && failed == 0) {
 			return weaviateDeleteFailures(failures), nil
 		}
 		if matches == failed+1 {
@@ -696,7 +728,8 @@ func newWeaviateStore(ctx context.Context, config *WeaviateConfig, logger schema
 	}
 
 	// Building the client reads the server's metadata (and fetches a first
-	// token for OIDC); gRPC connects on the first call.
+	// token for OIDC); gRPC connects on the first call, which
+	// checkWeaviateGRPC makes before the store is returned.
 	startupTimeout := weaviateDefaultStartupTimeout
 	if config.Timeout > 0 {
 		startupTimeout = time.Duration(config.Timeout)
@@ -730,6 +763,10 @@ func newWeaviateStore(ctx context.Context, config *WeaviateConfig, logger schema
 		_ = client.Close()
 		return nil, err
 	}
+	if err := checkWeaviateGRPC(startupCtx, client); err != nil {
+		_ = client.Close()
+		return nil, err
+	}
 
 	return &WeaviateStore{
 		client:      client,
@@ -737,6 +774,30 @@ func newWeaviateStore(ctx context.Context, config *WeaviateConfig, logger schema
 		vectorIndex: vectorConfig,
 		logger:      logger,
 	}, nil
+}
+
+// checkWeaviateGRPC makes one gRPC read, so an endpoint that is wrong or
+// unreachable fails startup instead of every later read and write. The
+// metadata read is REST and does not show it. The read names a collection
+// that need not exist: an answer from Weaviate, an error included, passes.
+// No connection, no answer within the startup timeout, or an endpoint that
+// does not serve Weaviate's gRPC API fails.
+func checkWeaviateGRPC(ctx context.Context, client *weaviate.Client) error {
+	_, err := client.Collections.Use(weaviateGRPCProbeClass).Query.OverAll(ctx, query.OverAll{
+		Limit:            1,
+		ReturnProperties: []string{},
+	})
+	if err == nil {
+		return nil
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.Unimplemented:
+		return fmt.Errorf("failed to reach weaviate over gRPC (check grpc_config and that the gRPC port is open): %w", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return fmt.Errorf("failed to reach weaviate over gRPC (check grpc_config and that the gRPC port is open): %w", err)
+	}
+	return nil
 }
 
 // checkWeaviateServerVersion refuses servers that send some object ids over
@@ -1076,7 +1137,8 @@ func weaviateAuthOption(ctx context.Context, config *WeaviateConfig, oidc weavia
 // document (href); the token endpoint is that document's token_endpoint, as in
 // the Weaviate clients. Every request, the discovery reads, the first token
 // and each refresh, goes through an HTTP client bounded by the endpoint's
-// timeout. The configured headers go to Weaviate only, never to the issuer.
+// timeout. The configured headers go to Weaviate only, never to the issuer,
+// and the request that carries them follows no redirect to another origin.
 // Scopes follow the Weaviate clients: offline_access, the configured scopes,
 // the server's scopes, and "<client id>/.default" for Microsoft Entra.
 func weaviateOIDCTokenSource(ctx context.Context, oidc weaviateOIDCEndpoint, clientSecret string, scopes []string, username, password string) (oauth2.TokenSource, error) {
@@ -1136,7 +1198,9 @@ func weaviateOIDCTokenSource(ctx context.Context, oidc weaviateOIDCEndpoint, cli
 }
 
 // weaviateGetJSON GETs url with the given headers (nil sends none) and decodes
-// a JSON body of at most 1 MiB into out. Anything but 200 is an error.
+// a JSON body of at most 1 MiB into out. Anything but 200 is an error. A
+// request with headers follows redirects within its own scheme and host only;
+// a redirect elsewhere is not followed, so it ends as that HTTP status.
 func weaviateGetJSON(ctx context.Context, client *http.Client, url string, header http.Header, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -1144,6 +1208,17 @@ func weaviateGetJSON(ctx context.Context, client *http.Client, url string, heade
 	}
 	if header != nil {
 		req.Header = header.Clone()
+		sameOrigin := *client
+		sameOrigin.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			if next.URL.Scheme != via[0].URL.Scheme || next.URL.Host != via[0].URL.Host {
+				return http.ErrUseLastResponse
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}
+		client = &sameOrigin
 	}
 	resp, err := client.Do(req)
 	if err != nil {

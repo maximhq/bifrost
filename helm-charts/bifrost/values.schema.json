@@ -7185,7 +7185,33 @@
                     "clientSecretKey": { "type": "string", "description": "Key in existingSecret holding the client secret" },
                     "passwordKey": { "type": "string", "description": "Key in existingSecret holding the password" }
                   },
-                  "additionalProperties": false
+                  "additionalProperties": false,
+                  "allOf": [
+                    {
+                      "if": { "minProperties": 1 },
+                      "then": {
+                        "anyOf": [
+                          { "$ref": "#/$defs/weaviateAuthBearerToken" },
+                          { "$ref": "#/$defs/weaviateAuthClientSecret" },
+                          { "allOf": [{ "$ref": "#/$defs/weaviateAuthUsername" }, { "$ref": "#/$defs/weaviateAuthPassword" }] }
+                        ]
+                      }
+                    },
+                    {
+                      "if": { "$ref": "#/$defs/weaviateAuthBearerToken" },
+                      "then": {
+                        "not": {
+                          "anyOf": [
+                            { "$ref": "#/$defs/weaviateAuthClientSecret" },
+                            { "$ref": "#/$defs/weaviateAuthUsername" },
+                            { "$ref": "#/$defs/weaviateAuthPassword" }
+                          ]
+                        }
+                      }
+                    },
+                    { "if": { "$ref": "#/$defs/weaviateAuthUsername" }, "then": { "$ref": "#/$defs/weaviateAuthPassword" } },
+                    { "if": { "$ref": "#/$defs/weaviateAuthPassword" }, "then": { "$ref": "#/$defs/weaviateAuthUsername" } }
+                  ]
                 }
               },
               "allOf": [
@@ -7209,20 +7235,17 @@
                     "anyOf": [
                       { "required": ["apiKey"], "properties": { "apiKey": { "pattern": "\\S" } } },
                       { "required": ["existingSecret"], "properties": { "existingSecret": { "pattern": "\\S" } } },
-                      {
-                        "required": ["auth"],
-                        "properties": {
-                          "auth": {
-                            "anyOf": [
-                              { "required": ["bearerToken"], "properties": { "bearerToken": { "pattern": "\\S" } } },
-                              { "required": ["clientSecret"], "properties": { "clientSecret": { "pattern": "\\S" } } },
-                              { "required": ["username", "password"], "properties": { "username": { "pattern": "\\S" }, "password": { "pattern": "\\S" } } },
-                              { "required": ["existingSecret"], "properties": { "existingSecret": { "pattern": "\\S" } } }
-                            ]
-                          }
-                        }
-                      }
+                      { "required": ["auth"], "properties": { "auth": { "minProperties": 1 } } }
                     ]
+                  }
+                },
+                {
+                  "if": { "required": ["auth"], "properties": { "auth": { "minProperties": 1 } } },
+                  "then": {
+                    "properties": {
+                      "apiKey": { "not": { "pattern": "\\S" } },
+                      "existingSecret": { "not": { "pattern": "\\S" } }
+                    }
                   }
                 }
               ]
@@ -7237,7 +7260,9 @@
                 "maxConnections": { "type": "integer", "minimum": 0 },
                 "vectorCacheMaxObjects": { "type": "integer", "minimum": 0 }
               },
-              "additionalProperties": false
+              "additionalProperties": false,
+              "if": { "properties": { "type": { "const": "flat" } }, "required": ["type"] },
+              "then": { "not": { "anyOf": [{ "required": ["ef"] }, { "required": ["efConstruction"] }, { "required": ["maxConnections"] }] } }
             },
             "compression": {
               "type": "object",
@@ -7251,7 +7276,29 @@
                 "centroids": { "type": "integer", "minimum": 0 }
               },
               "required": ["type"],
-              "additionalProperties": false
+              "additionalProperties": false,
+              "allOf": [
+                {
+                  "if": { "properties": { "type": { "const": "none" } } },
+                  "then": { "not": { "anyOf": [{ "required": ["bits"] }, { "required": ["rescoreLimit"] }, { "required": ["trainingLimit"] }, { "required": ["segments"] }, { "required": ["centroids"] }] } }
+                },
+                {
+                  "if": { "properties": { "type": { "const": "rq" } } },
+                  "then": { "not": { "anyOf": [{ "required": ["trainingLimit"] }, { "required": ["segments"] }, { "required": ["centroids"] }] } }
+                },
+                {
+                  "if": { "properties": { "type": { "const": "bq" } } },
+                  "then": { "not": { "anyOf": [{ "required": ["bits"] }, { "required": ["trainingLimit"] }, { "required": ["segments"] }, { "required": ["centroids"] }] } }
+                },
+                {
+                  "if": { "properties": { "type": { "const": "sq" } } },
+                  "then": { "not": { "anyOf": [{ "required": ["bits"] }, { "required": ["segments"] }, { "required": ["centroids"] }] } }
+                },
+                {
+                  "if": { "properties": { "type": { "const": "pq" } } },
+                  "then": { "not": { "anyOf": [{ "required": ["bits"] }, { "required": ["rescoreLimit"] }] } }
+                }
+              ]
             },
             "replicas": {
               "type": "integer",
@@ -7280,6 +7327,16 @@
             "affinity": {
               "type": "object",
               "description": "Affinity rules for the Weaviate pod assignment"
+            }
+          },
+          "if": {
+            "properties": { "compression": { "properties": { "type": { "enum": ["pq", "sq"] } }, "required": ["type"] } },
+            "required": ["compression"]
+          },
+          "then": {
+            "not": {
+              "properties": { "vectorIndex": { "properties": { "type": { "const": "flat" } }, "required": ["type"] } },
+              "required": ["vectorIndex"]
             }
           }
         },
@@ -7748,6 +7805,32 @@
     }
   },
   "$defs": {
+    "weaviateAuthBearerToken": {
+      "description": "A Weaviate auth block that sets a bearer token, as a value or as a key of its existingSecret.",
+      "anyOf": [
+        { "required": ["bearerToken"], "properties": { "bearerToken": { "pattern": "\\S" } } },
+        { "required": ["existingSecret", "bearerTokenKey"], "properties": { "existingSecret": { "pattern": "\\S" }, "bearerTokenKey": { "pattern": "\\S" } } }
+      ]
+    },
+    "weaviateAuthClientSecret": {
+      "description": "A Weaviate auth block that sets an OIDC client secret, as a value or as a key of its existingSecret.",
+      "anyOf": [
+        { "required": ["clientSecret"], "properties": { "clientSecret": { "pattern": "\\S" } } },
+        { "required": ["existingSecret", "clientSecretKey"], "properties": { "existingSecret": { "pattern": "\\S" }, "clientSecretKey": { "pattern": "\\S" } } }
+      ]
+    },
+    "weaviateAuthPassword": {
+      "description": "A Weaviate auth block that sets an OIDC password, as a value or as a key of its existingSecret.",
+      "anyOf": [
+        { "required": ["password"], "properties": { "password": { "pattern": "\\S" } } },
+        { "required": ["existingSecret", "passwordKey"], "properties": { "existingSecret": { "pattern": "\\S" }, "passwordKey": { "pattern": "\\S" } } }
+      ]
+    },
+    "weaviateAuthUsername": {
+      "description": "A Weaviate auth block that sets an OIDC username.",
+      "required": ["username"],
+      "properties": { "username": { "pattern": "\\S" } }
+    },
     "modelRouter": {
       "type": "object",
       "description": "One model router: an id, a name and a description beside the settings of governance.complexityAnalyzerConfig, whose definitions these properties reuse; the model each tier gets; and the routing that decides which requests it takes.",

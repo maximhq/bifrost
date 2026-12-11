@@ -28,7 +28,7 @@ services:
         ipv4_address: 172.38.0.11
 
   weaviate:
-    image: cr.weaviate.io/semitechnologies/weaviate:1.41.1@sha256:a62665bb036f04e23fbc49689e068896e7162e35419d700b955469916ed386eb
+    image: cr.weaviate.io/semitechnologies/weaviate:1.41.3@sha256:e300d41faf1cff599b567b3120c658a5bb7edc7eef8334951316cafb2ae814c2
     command:
         - --host
         - 0.0.0.0

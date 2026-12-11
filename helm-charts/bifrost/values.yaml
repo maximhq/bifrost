@@ -2550,7 +2550,7 @@ vectorStore:
       # then uses https and the cluster's gRPC endpoint. scheme is ignored; grpcHost and
       # grpcSecured must be unset (rendering fails if either is set, grpcSecured: false
       # included).
-      cloud: false
+      # cloud: true
       scheme: http
       host: ""
       apiKey: ""
@@ -2608,7 +2608,7 @@ vectorStore:
 
     image:
       repository: semitechnologies/weaviate
-      tag: "1.41.1"
+      tag: "1.41.3"
 
     persistence:
       enabled: true

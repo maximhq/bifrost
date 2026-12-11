@@ -28,6 +28,9 @@ import (
 	"github.com/weaviate/weaviate-go-client/v6/data"
 	"github.com/weaviate/weaviate-go-client/v6/query/filter"
 	"github.com/weaviate/weaviate-go-client/v6/types"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Test constants
@@ -1230,7 +1233,7 @@ func TestWeaviateStore_ReadErrorIsNotFoundOnlyForAMissingCollection(t *testing.T
 	defer srv.Close()
 
 	ctx := context.Background()
-	store, err := newWeaviateStore(ctx, &WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar(strings.TrimPrefix(srv.URL, "http://"))}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	store, err := newWeaviateStore(ctx, &WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar(strings.TrimPrefix(srv.URL, "http://")), GrpcConfig: weaviateStubGRPC(t)}, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	require.NoError(t, err)
 
 	readErr := fmt.Errorf("could not find class in schema")
@@ -1558,6 +1561,9 @@ func TestWeaviateDeleteUntilDone(t *testing.T) {
 	}{
 		"one clean round":                     {[]reply{{3, nil}, {0, nil}}, 2, nil},
 		"nothing matches":                     {[]reply{{0, nil}}, 1, nil},
+		"a single match is exact":             {[]reply{{1, nil}}, 1, nil},
+		"one match that fails":                {[]reply{{1, fail(0)}}, 1, []int{0}},
+		"two matches need a second round":     {[]reply{{2, nil}, {0, nil}}, 2, nil},
 		"every object fails uncapped":         {[]reply{{3, fail(0, 1, 2)}}, 1, []int{0, 1, 2}},
 		"uncapped round removes one":          {[]reply{{3, fail(0, 1)}, {2, fail(0, 1)}}, 2, []int{0, 1}},
 		"every capped round fails everything": {[]reply{{5, fail(0, 1, 2, 3)}, {5, fail(0, 1, 2, 3)}, {5, fail(0, 1, 2, 3)}}, 2, []int{0, 1, 2, 3}},
@@ -1671,9 +1677,10 @@ func TestWeaviateStoreSendsIntegrationHeader(t *testing.T) {
 			defer server.Close()
 
 			config := WeaviateConfig{
-				Scheme:  "http",
-				Host:    schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
-				Headers: tt.headers,
+				Scheme:     "http",
+				Host:       schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
+				GrpcConfig: weaviateStubGRPC(t),
+				Headers:    tt.headers,
 			}
 			var before map[string]string
 			if tt.headers != nil {
@@ -1724,11 +1731,133 @@ func weaviateStubServer(t *testing.T, listen string, version string, next http.H
 	return server
 }
 
+// weaviateStubGRPC starts a gRPC server that answers every call with an
+// error, as Weaviate answers a read of a collection it does not hold, and
+// returns the grpc_config naming it. A stub REST server has no gRPC port of
+// its own, and the store checks gRPC at startup.
+func weaviateStubGRPC(t *testing.T) *WeaviateGrpcConfig {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer(grpc.UnknownServiceHandler(func(any, grpc.ServerStream) error {
+		return status.Error(codes.Unknown, "could not find class in schema")
+	}))
+	go func() { _ = server.Serve(ln) }()
+	t.Cleanup(server.Stop)
+	return &WeaviateGrpcConfig{Host: schemas.NewSecretVar(ln.Addr().String())}
+}
+
+// A gRPC endpoint that cannot serve Weaviate's reads and writes fails at
+// startup, although the REST endpoint answers: a closed port, a port that
+// does not speak gRPC, and a gRPC server that is not Weaviate.
+func TestWeaviateStoreChecksGRPCAtStartup(t *testing.T) {
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	rest := weaviateStubServer(t, "", "1.41.1", nil)
+	defer rest.Close()
+	restHost := strings.TrimPrefix(rest.URL, "http://")
+
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	closedAddr := closed.Addr().String()
+	require.NoError(t, closed.Close())
+
+	other, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	otherServer := grpc.NewServer()
+	go func() { _ = otherServer.Serve(other) }()
+	defer otherServer.Stop()
+
+	for name, grpcHost := range map[string]string{
+		"closed port":           closedAddr,
+		"not a gRPC port":       restHost,
+		"gRPC but not Weaviate": other.Addr().String(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			started := time.Now()
+			store, err := newWeaviateStore(context.Background(), &WeaviateConfig{
+				Scheme:     "http",
+				Host:       schemas.NewSecretVar(restHost),
+				Timeout:    schemas.Duration(2 * time.Second),
+				GrpcConfig: &WeaviateGrpcConfig{Host: schemas.NewSecretVar(grpcHost)},
+			}, logger)
+			require.ErrorContains(t, err, "failed to reach weaviate over gRPC")
+			assert.Nil(t, store)
+			assert.Less(t, time.Since(started), 5*time.Second)
+		})
+	}
+
+	t.Run("an answering gRPC endpoint passes", func(t *testing.T) {
+		store, err := newWeaviateStore(context.Background(), &WeaviateConfig{
+			Scheme:     "http",
+			Host:       schemas.NewSecretVar(restHost),
+			GrpcConfig: weaviateStubGRPC(t),
+		}, logger)
+		require.NoError(t, err)
+		require.NoError(t, store.Close(context.Background(), ""))
+	})
+}
+
+// A read the server refuses for its size is made again in halves, down to
+// one id; any other error, and a refused read of one id, is returned.
+func TestWeaviateReadInHalves(t *testing.T) {
+	ids := make([]uuid.UUID, 10)
+	for i := range ids {
+		ids[i] = uuid.New()
+	}
+	tooLarge := status.Error(codes.ResourceExhausted, "trying to send message larger than max")
+
+	for name, tc := range map[string]struct {
+		fits      int
+		wantReads []int
+	}{
+		"everything fits":     {10, []int{10}},
+		"half fits":           {5, []int{10, 5, 5}},
+		"three fit":           {3, []int{10, 5, 2, 3, 5, 2, 3}},
+		"only single ids fit": {1, []int{10, 5, 2, 1, 1, 3, 1, 2, 1, 1, 5, 2, 1, 1, 3, 1, 2, 1, 1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var reads []int
+			var read []uuid.UUID
+			err := weaviateReadInHalves(ids, func(batch []uuid.UUID) error {
+				reads = append(reads, len(batch))
+				if len(batch) > tc.fits {
+					return fmt.Errorf("over all: grpc: %w", tooLarge)
+				}
+				read = append(read, batch...)
+				return nil
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantReads, reads)
+			assert.Equal(t, ids, read, "every id is read once, in order")
+		})
+	}
+
+	t.Run("one id that does not fit is an error", func(t *testing.T) {
+		reads := 0
+		err := weaviateReadInHalves(ids[:4], func(batch []uuid.UUID) error {
+			reads++
+			return tooLarge
+		})
+		assert.ErrorIs(t, err, tooLarge)
+		assert.Equal(t, 3, reads, "4 ids, 2, then 1: the first single id ends the read")
+	})
+
+	t.Run("another error is not retried", func(t *testing.T) {
+		reads := 0
+		err := weaviateReadInHalves(ids, func([]uuid.UUID) error {
+			reads++
+			return status.Error(codes.Unavailable, "down")
+		})
+		assert.Equal(t, codes.Unavailable, status.Code(err))
+		assert.Equal(t, 1, reads)
+	})
+}
+
 func TestWeaviateStoreRefusesUnsupportedServerVersions(t *testing.T) {
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 	for version, ok := range map[string]bool{"1.38.7": false, "1.32.4": false, "1.38.8": true} {
 		server := weaviateStubServer(t, "", version, nil)
-		config := WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://"))}
+		config := WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")), GrpcConfig: weaviateStubGRPC(t)}
 		_, err := newWeaviateStore(context.Background(), &config, logger)
 		server.Close()
 		if ok {
@@ -1750,7 +1879,7 @@ func TestWeaviateStoreReachesIPv6Hosts(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"version":"1.41.1"}`))
 	})
-	config := WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://"))}
+	config := WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")), GrpcConfig: weaviateStubGRPC(t)}
 	_, err := newWeaviateStore(context.Background(), &config, bifrost.NewDefaultLogger(schemas.LogLevelInfo))
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(got, "[::1]:"), "host %q", got)
@@ -1807,9 +1936,10 @@ func TestWeaviateStoreOIDCGrants(t *testing.T) {
 		})
 		defer server.Close()
 		config := WeaviateConfig{
-			Scheme: "http",
-			Host:   schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
-			Auth:   &WeaviateAuthConfig{Username: schemas.NewSecretVar("user"), Password: schemas.NewSecretVar(" pass word ")},
+			Scheme:     "http",
+			Host:       schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
+			GrpcConfig: weaviateStubGRPC(t),
+			Auth:       &WeaviateAuthConfig{Username: schemas.NewSecretVar("user"), Password: schemas.NewSecretVar(" pass word ")},
 		}
 		store, err := newWeaviateStore(context.Background(), &config, logger)
 		require.NoError(t, err)
@@ -1833,10 +1963,11 @@ func TestWeaviateStoreOIDCGrants(t *testing.T) {
 		defer server.Close()
 		defer close(release)
 		config := WeaviateConfig{
-			Scheme:  "http",
-			Host:    schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
-			Timeout: schemas.Duration(300 * time.Millisecond),
-			Auth:    &WeaviateAuthConfig{ClientSecret: schemas.NewSecretVar("secret")},
+			Scheme:     "http",
+			Host:       schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
+			GrpcConfig: weaviateStubGRPC(t),
+			Timeout:    schemas.Duration(300 * time.Millisecond),
+			Auth:       &WeaviateAuthConfig{ClientSecret: schemas.NewSecretVar("secret")},
 		}
 		start := time.Now()
 		_, err := newWeaviateStore(context.Background(), &config, logger)
@@ -1853,9 +1984,10 @@ func TestWeaviateStoreOIDCGrants(t *testing.T) {
 		})
 		defer server.Close()
 		config := WeaviateConfig{
-			Scheme: "http",
-			Host:   schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
-			Auth:   &WeaviateAuthConfig{ClientSecret: schemas.NewSecretVar("secret"), Scopes: []string{"extra"}},
+			Scheme:     "http",
+			Host:       schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
+			GrpcConfig: weaviateStubGRPC(t),
+			Auth:       &WeaviateAuthConfig{ClientSecret: schemas.NewSecretVar("secret"), Scopes: []string{"extra"}},
 		}
 		store, err := newWeaviateStore(context.Background(), &config, logger)
 		require.NoError(t, err)
@@ -1875,15 +2007,75 @@ func TestWeaviateStoreOIDCGrants(t *testing.T) {
 			})
 		defer server.Close()
 		config := WeaviateConfig{
-			Scheme:  "http",
-			Host:    schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
-			Headers: map[string]string{"X-Module-Key": "module-secret"},
-			Auth:    &WeaviateAuthConfig{ClientSecret: schemas.NewSecretVar("secret")},
+			Scheme:     "http",
+			Host:       schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
+			GrpcConfig: weaviateStubGRPC(t),
+			Headers:    map[string]string{"X-Module-Key": "module-secret"},
+			Auth:       &WeaviateAuthConfig{ClientSecret: schemas.NewSecretVar("secret")},
 		}
 		store, err := newWeaviateStore(context.Background(), &config, logger)
 		require.NoError(t, err)
 		defer store.Close(context.Background(), "")
 		assert.Empty(t, issuerHeader)
+	})
+
+	t.Run("the configured headers follow no redirect to another origin", func(t *testing.T) {
+		var elsewhereHeader string
+		elsewhereCalled := false
+		elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			elsewhereCalled = true
+			elsewhereHeader = r.Header.Get("X-Module-Key")
+			http.NotFound(w, r)
+		}))
+		defer elsewhere.Close()
+
+		for name, tc := range map[string]struct {
+			location func(base string) string
+			err      string
+		}{
+			"another host": {func(string) string { return elsewhere.URL + "/v1/.well-known/openid-configuration" }, "openid configuration: HTTP 307"},
+			"same origin":  {func(base string) string { return base + "/moved/openid-configuration" }, ""},
+		} {
+			t.Run(name, func(t *testing.T) {
+				elsewhereCalled, elsewhereHeader = false, ""
+				var movedHeader string
+				var server *httptest.Server
+				server = weaviateStubServer(t, "", "1.41.1", func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/v1/.well-known/openid-configuration":
+						http.Redirect(w, r, tc.location(server.URL), http.StatusTemporaryRedirect)
+					case "/moved/openid-configuration":
+						movedHeader = r.Header.Get("X-Module-Key")
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = fmt.Fprintf(w, `{"href":%q,"clientId":"bifrost-client"}`, server.URL+"/issuer/.well-known/openid-configuration")
+					case "/issuer/.well-known/openid-configuration":
+						serveTokenEndpoint(w, r, server.URL)
+					case "/token":
+						issue(w)
+					default:
+						http.NotFound(w, r)
+					}
+				})
+				defer server.Close()
+				config := WeaviateConfig{
+					Scheme:     "http",
+					Host:       schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
+					GrpcConfig: weaviateStubGRPC(t),
+					Headers:    map[string]string{"X-Module-Key": "module-secret"},
+					Auth:       &WeaviateAuthConfig{ClientSecret: schemas.NewSecretVar("secret")},
+				}
+				store, err := newWeaviateStore(context.Background(), &config, logger)
+				if tc.err != "" {
+					require.ErrorContains(t, err, tc.err)
+				} else {
+					require.NoError(t, err)
+					defer store.Close(context.Background(), "")
+					assert.Equal(t, "module-secret", movedHeader)
+				}
+				assert.False(t, elsewhereCalled, "the other origin is never requested")
+				assert.Empty(t, elsewhereHeader)
+			})
+		}
 	})
 
 	for name, tc := range map[string]struct {
@@ -1913,9 +2105,10 @@ func TestWeaviateStoreOIDCGrants(t *testing.T) {
 				"password":           {Username: schemas.NewSecretVar("user"), Password: schemas.NewSecretVar("pass")},
 			} {
 				config := WeaviateConfig{
-					Scheme: "http",
-					Host:   schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
-					Auth:   auth,
+					Scheme:     "http",
+					Host:       schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
+					GrpcConfig: weaviateStubGRPC(t),
+					Auth:       auth,
 				}
 				_, err := newWeaviateStore(context.Background(), &config, logger)
 				assert.ErrorContains(t, err, tc.err, grant)

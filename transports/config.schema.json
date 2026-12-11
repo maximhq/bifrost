@@ -12395,6 +12395,16 @@
           },
           "additionalProperties": false,
           "dependentRequired": { "username": ["password"], "password": ["username"] },
+          "allOf": [
+            {
+              "if": { "required": ["username"], "properties": { "username": { "pattern": "\\S" } } },
+              "then": { "properties": { "password": { "pattern": "\\S" } } }
+            },
+            {
+              "if": { "required": ["password"], "properties": { "password": { "pattern": "\\S" } } },
+              "then": { "properties": { "username": { "pattern": "\\S" } } }
+            }
+          ],
           "if": { "required": ["bearer_token"] },
           "then": { "not": { "anyOf": [{ "required": ["client_secret"] }, { "required": ["username"] }, { "required": ["password"] }] } }
         },

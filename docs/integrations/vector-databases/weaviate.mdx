@@ -17,8 +17,8 @@ Weaviate is a production-ready vector database solution that provides advanced q
 
 ### Requirements
 
-- Weaviate **1.38.8 or later** (1.37.15 or later on the 1.37 line; Bifrost's compose files and Helm chart pin 1.41.1). Older servers send some object IDs in a form the client cannot read, so Bifrost refuses them at startup.
-- The gRPC port must be reachable from Bifrost. Without `grpc_config.host` Bifrost uses the REST host on port **50051**, or `grpc-<host>:443` for a Weaviate Cloud host (`*.weaviate.cloud`, `*.weaviate.network`, `*.weaviate.io`).
+- Weaviate **1.38.8 or later** (1.37.15 or later on the 1.37 line; Bifrost's compose files and Helm chart pin 1.41.3). Older servers send some object IDs in a form the client cannot read, so Bifrost refuses them at startup.
+- The gRPC port must be reachable from Bifrost. Without `grpc_config.host` Bifrost uses the REST host on port **50051**, or `grpc-<host>:443` for a Weaviate Cloud host (`*.weaviate.cloud`, `*.weaviate.network`, `*.weaviate.io`). Bifrost makes one gRPC read at startup and does not start when the endpoint is unreachable or is not Weaviate's gRPC port.
 
 ### Setup & Installation
 
@@ -37,7 +37,7 @@ docker run -d \
   -e QUERY_DEFAULTS_LIMIT=25 \
   -e AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED='true' \
   -e PERSISTENCE_DATA_PATH='/var/lib/weaviate' \
-  cr.weaviate.io/semitechnologies/weaviate:1.41.1
+  cr.weaviate.io/semitechnologies/weaviate:1.41.3
 ```
 
 ### Configuration Options

@@ -1549,9 +1549,10 @@ false
 {{- if .scopes }}
 {{- $_ := set $auth "scopes" .scopes }}
 {{- end }}
-{{- if $auth }}
-{{- $_ := set $weaviateConfig "auth" $auth }}
+{{- if not (or (hasKey $auth "bearer_token") (hasKey $auth "client_secret") (and (hasKey $auth "username") (hasKey $auth "password"))) }}
+{{- fail "vectorStore.weaviate.external.auth sets no credential: set bearerToken, clientSecret, or username with password (as values, or as bearerTokenKey, clientSecretKey or passwordKey of auth.existingSecret), or remove auth" }}
 {{- end }}
+{{- $_ := set $weaviateConfig "auth" $auth }}
 {{- end }}
 {{- end }}
 {{- with .Values.vectorStore.weaviate.vectorIndex }}

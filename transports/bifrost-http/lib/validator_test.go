@@ -4691,6 +4691,7 @@ func TestSchemaVectorStoreTypes(t *testing.T) {
 			"cloud with oidc password":    `{"cloud": true, "host": "abc.weaviate.cloud", "auth": {"username": "u", "password": "env.WEAVIATE_PASSWORD", "client_secret": "s"}}`,
 			"cloud with client secret":    `{"cloud": true, "host": "abc.weaviate.cloud", "auth": {"client_secret": "env.WEAVIATE_CLIENT_SECRET", "scopes": ["openid"]}}`,
 			"cloud key with scopes only":  `{"cloud": true, "host": "abc.weaviate.cloud", "api_key": "k", "auth": {"scopes": ["openid"]}}`,
+			"client secret, blank pair":   `{"cloud": true, "host": "abc.weaviate.cloud", "auth": {"client_secret": "s", "username": "", "password": ""}}`,
 			"cloud false needs no change": `{"cloud": false, "scheme": "http", "host": "localhost:8080"}`,
 		} {
 			if err := validateConfig(t, compiled, cloud(config)); err != nil {
@@ -4714,6 +4715,9 @@ func TestSchemaVectorStoreTypes(t *testing.T) {
 			"bearer token with client secret":   `{"scheme": "https", "host": "abc.weaviate.cloud", "auth": {"bearer_token": "t", "client_secret": "s"}}`,
 			"username without password":         `{"scheme": "https", "host": "abc.weaviate.cloud", "auth": {"username": "u"}}`,
 			"password without username":         `{"scheme": "https", "host": "abc.weaviate.cloud", "auth": {"password": "p"}}`,
+			"blank password with a username":    `{"scheme": "https", "host": "abc.weaviate.cloud", "auth": {"client_secret": "s", "username": "u", "password": "  "}}`,
+			"blank username with a password":    `{"scheme": "https", "host": "abc.weaviate.cloud", "auth": {"client_secret": "s", "username": "", "password": "p"}}`,
+			"cloud blank password, username":    `{"cloud": true, "host": "abc.weaviate.cloud", "auth": {"client_secret": "s", "username": "u", "password": ""}}`,
 		} {
 			if err := validateConfig(t, compiled, cloud(config)); err == nil {
 				t.Errorf("%s must be rejected", name)
