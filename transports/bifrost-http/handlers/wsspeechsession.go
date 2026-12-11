@@ -246,11 +246,13 @@ func (h *WSSpeechSessionHandler) dialer(providerKey schemas.ModelProvider, key s
 	if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(providerKey)); ok {
 		proxyConfig = stored.Config.ProxyConfig
 	}
-	return func(_ *schemas.BifrostContext, url string, headers map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
-		upstream, err := h.pool.Get(bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: url}, mapToHTTPHeader(headers), proxyConfig)
+	return func(ctx *schemas.BifrostContext, url string, headers map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+		upstream, err := h.pool.GetContext(ctx, bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: url}, mapToHTTPHeader(headers), proxyConfig)
 		if err != nil {
 			// Only the status reaches the client; the URL and body stay in the server log.
-			logger.Warn("speech session dial failed: %v", err)
+			if ctx.Err() == nil {
+				logger.Warn("speech session dial failed: %v", err)
+			}
 			return nil, newRealtimeWireBifrostError(502, "server_error", "failed to open the speech session at the provider")
 		}
 		return &speechSessionUpstream{UpstreamConn: upstream, pool: h.pool}, nil

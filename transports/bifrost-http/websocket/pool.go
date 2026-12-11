@@ -1,6 +1,7 @@
 package websocket
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -61,6 +62,14 @@ func NewPool(config *schemas.WSPoolConfig) *Pool {
 // new connection is dialed; idle connections were already dialed under
 // whatever proxy configuration was in effect at the time.
 func (p *Pool) Get(key PoolKey, headers http.Header, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
+	return p.GetContext(context.Background(), key, headers, proxyConfig)
+}
+
+// GetContext lets the caller cancel a new upstream handshake.
+func (p *Pool) GetContext(ctx context.Context, key PoolKey, headers http.Header, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -86,6 +95,10 @@ func (p *Pool) Get(key PoolKey, headers http.Header, proxyConfig *schemas.ProxyC
 		p.mu.Lock()
 		p.inFlight++
 		p.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			p.Return(conn)
+			return nil, err
+		}
 		return conn, nil
 	}
 
@@ -103,7 +116,7 @@ func (p *Pool) Get(key PoolKey, headers http.Header, proxyConfig *schemas.ProxyC
 	p.inFlight++
 	p.mu.Unlock()
 
-	conn, err := p.dial(key, headers, proxyConfig)
+	conn, err := p.dial(ctx, key, headers, proxyConfig)
 	if err != nil {
 		p.mu.Lock()
 		p.inFlight--
@@ -183,8 +196,8 @@ func (p *Pool) Close() {
 
 // dial establishes a new WebSocket connection to the upstream endpoint
 // identified by key, forwarding the supplied HTTP headers during the handshake.
-func (p *Pool) dial(key PoolKey, headers http.Header, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
-	wsConn, resp, err := Dial(key.Endpoint, headers, proxyConfig)
+func (p *Pool) dial(ctx context.Context, key PoolKey, headers http.Header, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
+	wsConn, resp, err := dialContext(ctx, key.Endpoint, headers, proxyConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial upstream websocket %s: %w", key.Endpoint, wrapHandshakeError(resp, err))
 	}
