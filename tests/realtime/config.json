@@ -2,6 +2,11 @@
   "$schema": "../../transports/config.schema.json",
   "setup_token": "bifrost-realtime-setup-token",
   "providers": {
+    "gnani": {
+      "keys": [
+        { "name": "gnani-realtime", "value": "env.GNANI_API_KEY", "models": ["timbre-v2.5", "timbre-v3.0"], "weight": 1 }
+      ]
+    },
     "openai": {
       "keys": [
         {
