@@ -1789,14 +1789,27 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 	}
 }
 
-// marshalGeminiToolParameters marshals tool parameters, bounding recursive maps that
-// Gemini and Vertex both reject.
+// marshalGeminiToolParameters marshals tool parameters for Gemini's parametersJsonSchema,
+// dropping an explicit empty root required and bounding recursive maps that Gemini and
+// Vertex both reject.
 func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flattenRoot, bound bool) (json.RawMessage, error) {
-	raw, err := providerUtils.MarshalSorted(schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0))
+	params = schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0)
+	raw, err := providerUtils.MarshalSorted(withoutEmptyRootRequired(params))
 	if err != nil || !bound {
 		return raw, err
 	}
 	return schemas.BoundRecursiveToolSchemaMaps(raw), nil
+}
+
+// withoutEmptyRootRequired returns params without an explicit empty root required, copying
+// rather than mutating. Gemini has no strict mode that needs it, so it is omitted as before.
+func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.ToolFunctionParameters {
+	if params == nil || params.Required == nil || len(params.Required) > 0 {
+		return params
+	}
+	cp := *params
+	cp.Required = nil
+	return &cp
 }
 
 // boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.
