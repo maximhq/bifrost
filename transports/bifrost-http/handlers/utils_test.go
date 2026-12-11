@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
 
@@ -494,5 +496,38 @@ func TestPeriodLocationRejectsLocal(t *testing.T) {
 	}
 	if got := periodLocation("Asia/Kolkata"); got.String() != "Asia/Kolkata" {
 		t.Fatalf("periodLocation(\"Asia/Kolkata\") = %v, want Asia/Kolkata", got)
+	}
+}
+
+// Histograms take the zone their days split in from ?timezone=, reject a zone they cannot load
+// instead of counting UTC days under another zone's labels, and keep UTC when none is sent.
+func TestHistogramTimezone(t *testing.T) {
+	cases := []struct {
+		query   string
+		want    string
+		wantErr bool
+	}{
+		{"", "", false},
+		{"timezone=UTC", "UTC", false},
+		{"timezone=America/New_York", "America/New_York", false},
+		{"timezone=Asia/Kolkata", "Asia/Kolkata", false},
+		{"timezone=Local", "", true},
+		{"timezone=Mars/Olympus_Mons", "", true},
+	}
+	for _, c := range cases {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.SetRequestURI("/api/logs/histogram/cost?" + c.query)
+		err := setHistogramTimezone(ctx)
+		if c.wantErr {
+			require.Error(t, err, c.query)
+			continue
+		}
+		require.NoError(t, err, c.query)
+		loc := logstore.BucketLocation(ctx)
+		if c.want == "" {
+			require.Equal(t, time.UTC, loc, c.query)
+		} else {
+			require.Equal(t, c.want, loc.String(), c.query)
+		}
 	}
 }

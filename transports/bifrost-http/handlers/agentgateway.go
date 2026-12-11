@@ -651,6 +651,9 @@ func (h *AgentGatewayHandler) historyHistogram(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	filter, _, err := parseAgentHistorySearch(ctx)
+	if err == nil {
+		err = setHistogramTimezone(ctx)
+	}
 	if err != nil {
 		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
