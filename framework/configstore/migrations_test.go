@@ -7002,6 +7002,7 @@ func targetTablesMigrationDBs(t *testing.T) []namedDB {
 	t.Helper()
 	sqliteDB, err := gorm.Open(sqlite.Open("file:"+t.TempDir()+"/config.db?_foreign_keys=1"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
+	closeDBOnCleanup(t, sqliteDB)
 	dbs := []namedDB{{"sqlite", sqliteDB}}
 
 	const schema = "configstore_target_pk_test"
@@ -7036,6 +7037,14 @@ func targetTablesMigrationDBs(t *testing.T) []namedDB {
 		}
 	}
 	return dbs
+}
+
+// closeDBOnCleanup closes db's pool when the test ends.
+func closeDBOnCleanup(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 }
 
 func newMigrationTestStore(db *gorm.DB) *RDBConfigStore {
@@ -7153,6 +7162,7 @@ func TestMigrationAddTargetTablesPrimaryKey(t *testing.T) {
 // migration chain must leave every table with a primary key.
 func TestTriggerMigrations_EveryTableHasPrimaryKey(t *testing.T) {
 	_, sqliteDB := setupFullMigrationDB(t)
+	closeDBOnCleanup(t, sqliteDB)
 	var sqliteKeyless []string
 	require.NoError(t, sqliteDB.Raw(`SELECT m.name FROM sqlite_master m
 		WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'
