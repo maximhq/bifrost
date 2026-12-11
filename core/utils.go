@@ -44,6 +44,7 @@ var dynamicallyConfigurableProviders = []schemas.ModelProvider{
 	schemas.Gemini,
 	schemas.Groq,
 	schemas.HuggingFace,
+	schemas.AssetFeed,
 	schemas.Kimchi,
 	schemas.MiniMax,
 	schemas.Mistral,
