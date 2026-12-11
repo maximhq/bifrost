@@ -2805,10 +2805,11 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			entry.Status = logStatusForError(entry.ErrorDetailsParsed)
 		}
 		// The final chunk carries the completed response whether or not the accumulator ran,
-		// so its ID is read here once for every branch above. A stream that ends in an error
-		// chunk, or whose final chunk names no ID, keeps the one buildCompleteLogEntryFromPending
-		// copied from its earlier chunks.
-		if isFinalChunk {
+		// so its ID is read here once for every branch above. An error ends the row too, and the
+		// chunk it arrives with can be the first to name the response. A terminal call whose
+		// response names no ID keeps the one buildCompleteLogEntryFromPending copied from its
+		// earlier chunks.
+		if isFinalChunk || bifrostErr != nil {
 			applyProviderResponseID(entry, result)
 		}
 		applySpeechSessionInput(entry, result, contentLoggingEnabled)
