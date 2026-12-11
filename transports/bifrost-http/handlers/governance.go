@@ -77,6 +77,10 @@ type GovernanceManager interface {
 	// ReloadEntityLinks re-reads every stored link between records, after a write to the link table
 	// that names no single holder.
 	ReloadEntityLinks(ctx context.Context) error
+	// ReloadEntity and RemoveEntity bring a written record of a type without its own routes into
+	// memory, or drop a deleted one.
+	ReloadEntity(ctx context.Context, entityType, id string) error
+	RemoveEntity(ctx context.Context, entityType, id string) error
 	ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error)
 	RemoveCustomer(ctx context.Context, id string) error
 	ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error)
@@ -443,7 +447,9 @@ type CreateVirtualKeyRequest struct {
 	CustomerID *string `json:"customer_id,omitempty"` // Mutually exclusive with TeamID and BusinessUnitID
 	// BusinessUnitID is the third owner a key can have. Business units are an enterprise table this
 	// handler does not model, so the id is stored as given; whoever owns business units validates it.
-	BusinessUnitID    *string                 `json:"business_unit_id,omitempty"`
+	BusinessUnitID *string `json:"business_unit_id,omitempty"`
+	// Owner names the owning record of any entity type, in place of the per-kind fields above.
+	Owner             *VirtualKeyOwnerRef     `json:"owner,omitempty"`
 	Budgets           []CreateBudgetRequest   `json:"budgets,omitempty"` // Multi-budget: each must have a unique reset_duration
 	RateLimit         *CreateRateLimitRequest `json:"rate_limit,omitempty"`
 	IsActive          *bool                   `json:"is_active,omitempty"`
@@ -516,16 +522,18 @@ type UpdateVirtualKeyRequest struct {
 		MCPClientName  string            `json:"mcp_client_name" validate:"required"`
 		ToolsToExecute schemas.WhiteList `json:"tools_to_execute,omitempty"`
 	} `json:"mcp_configs,omitempty"`
-	TeamID            schemas.OptionalJSON[string] `json:"team_id,omitempty"`
-	CustomerID        schemas.OptionalJSON[string] `json:"customer_id,omitempty"`
-	BusinessUnitID    schemas.OptionalJSON[string] `json:"business_unit_id,omitempty"`
-	Budgets           []CreateBudgetRequest        `json:"budgets,omitempty"` // Multi-budget: replaces all VK-level budgets
-	RateLimit         *UpdateRateLimitRequest      `json:"rate_limit,omitempty"`
-	IsActive          *bool                        `json:"is_active,omitempty"`
-	CalendarAligned   *bool                        `json:"calendar_aligned,omitempty"`    // When true, all budgets reset at clean calendar boundaries
-	AllowAllProviders *bool                        `json:"allow_all_providers,omitempty"` // When true, all providers are allowed; nil means leave unchanged
-	ResetBudgetUsage  *bool                        `json:"reset_budget_usage,omitempty"`
-	ExpiresAt         *string                      `json:"expires_at,omitempty"` // RFC3339 timestamp sets a new expiry, "" clears it, omitted leaves it unchanged
+	TeamID         schemas.OptionalJSON[string] `json:"team_id,omitempty"`
+	CustomerID     schemas.OptionalJSON[string] `json:"customer_id,omitempty"`
+	BusinessUnitID schemas.OptionalJSON[string] `json:"business_unit_id,omitempty"`
+	// Owner names the owning record of any entity type; null removes the owner.
+	Owner             schemas.OptionalJSON[VirtualKeyOwnerRef] `json:"owner,omitempty"`
+	Budgets           []CreateBudgetRequest                    `json:"budgets,omitempty"` // Multi-budget: replaces all VK-level budgets
+	RateLimit         *UpdateRateLimitRequest                  `json:"rate_limit,omitempty"`
+	IsActive          *bool                                    `json:"is_active,omitempty"`
+	CalendarAligned   *bool                                    `json:"calendar_aligned,omitempty"`    // When true, all budgets reset at clean calendar boundaries
+	AllowAllProviders *bool                                    `json:"allow_all_providers,omitempty"` // When true, all providers are allowed; nil means leave unchanged
+	ResetBudgetUsage  *bool                                    `json:"reset_budget_usage,omitempty"`
+	ExpiresAt         *string                                  `json:"expires_at,omitempty"` // RFC3339 timestamp sets a new expiry, "" clears it, omitted leaves it unchanged
 	// DeleteAfterExpire is tri-state on the wire: omitted leaves the current value, null
 	// clears it back to inheriting client.delete_expired_virtual_keys, true/false set it.
 	// A value requires an expiry.
@@ -618,6 +626,26 @@ func applyVirtualKeyDeleteAfterExpireUpdate(vk *configstoreTables.TableVirtualKe
 func applyVirtualKeyOwnershipUpdate(vk *configstoreTables.TableVirtualKey, req *UpdateVirtualKeyRequest) error {
 	if namedVirtualKeyOwners(req) > 1 {
 		return errVirtualKeyDualAssociation
+	}
+	if req.Owner.Set {
+		if req.TeamID.Set || req.CustomerID.Set || req.BusinessUnitID.Set {
+			return errVirtualKeyDualAssociation
+		}
+		vk.TeamID, vk.CustomerID, vk.BusinessUnitID = nil, nil, nil
+		if vk.OwnerType != nil && *vk.OwnerType != "user" {
+			vk.OwnerType, vk.OwnerID = nil, nil
+		}
+		if req.Owner.Null {
+			return nil
+		}
+		custom, err := ownerRefToColumns(&req.Owner.Value, &vk.TeamID, &vk.CustomerID, &vk.BusinessUnitID)
+		if err != nil {
+			return err
+		}
+		if custom != nil {
+			vk.OwnerType, vk.OwnerID = new(custom.Type), new(custom.ID)
+		}
+		return nil
 	}
 	switch {
 	case optionalJSONStringHasValue(req.TeamID):
@@ -2435,6 +2463,24 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, errVirtualKeyDualAssociation.Error())
 		return
 	}
+	var customOwner *VirtualKeyOwnerRef
+	if req.Owner != nil {
+		if virtualKeyOwnerCount(req.TeamID, req.CustomerID, req.BusinessUnitID) > 0 {
+			SendError(ctx, 400, errVirtualKeyDualAssociation.Error())
+			return
+		}
+		var err error
+		if customOwner, err = ownerRefToColumns(req.Owner, &req.TeamID, &req.CustomerID, &req.BusinessUnitID); err != nil {
+			SendError(ctx, 400, err.Error())
+			return
+		}
+		if customOwner != nil {
+			if _, err := h.configStore.GetEntity(ctx, customOwner.Type, customOwner.ID); err != nil {
+				SendError(ctx, 400, "owner record not found")
+				return
+			}
+		}
+	}
 	// Validate budgets if provided
 	if len(req.Budgets) > 0 {
 		seenDurations := make(map[string]bool)
@@ -2503,6 +2549,8 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 			TeamID:            req.TeamID,
 			CustomerID:        req.CustomerID,
 			BusinessUnitID:    req.BusinessUnitID,
+			OwnerType:         ownerTypeOf(customOwner),
+			OwnerID:           ownerIDOf(customOwner),
 			IsActive:          isActive,
 			CalendarAligned:   req.CalendarAligned,
 			AllowAllProviders: req.AllowAllProviders,
@@ -2991,10 +3039,15 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 			vk.Metadata = *req.Metadata
 		}
 		if err := applyVirtualKeyOwnershipUpdate(vk, &req); err != nil {
-			if errors.Is(err, errVirtualKeyDualAssociation) {
+			if errors.Is(err, errVirtualKeyDualAssociation) || errors.Is(err, errInvalidVirtualKeyOwner) {
 				return &badRequestError{err: err}
 			}
 			return err
+		}
+		if req.Owner.Set && !req.Owner.Null && !isColumnOwner(req.Owner.Value.Type) {
+			if _, err := h.configStore.GetEntity(ctx, req.Owner.Value.Type, req.Owner.Value.ID, tx); err != nil {
+				return &badRequestError{err: errors.New("owner record not found")}
+			}
 		}
 		if req.IsActive != nil {
 			vk.IsActive = req.IsActive
@@ -6314,4 +6367,57 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 		"provider_configs": vk.ProviderConfigs,
 		"model_configs":    models,
 	})
+}
+
+// VirtualKeyOwnerRef names a key's owning record by entity type and id.
+type VirtualKeyOwnerRef struct {
+	Type string `json:"type"`
+	ID   string `json:"id"`
+}
+
+// errInvalidVirtualKeyOwner refuses an owner without a type and id, or a user, whom another route assigns.
+var errInvalidVirtualKeyOwner = errors.New("owner needs a type and an id, and users are assigned through the user routes")
+
+// ownerRefToColumns sets the owner column for a team, customer or business unit, and returns the
+// owner itself for any other type, which only the owner pair can name.
+func ownerRefToColumns(owner *VirtualKeyOwnerRef, teamID, customerID, businessUnitID **string) (*VirtualKeyOwnerRef, error) {
+	if owner == nil {
+		return nil, nil
+	}
+	ownerType, id := strings.TrimSpace(owner.Type), strings.TrimSpace(owner.ID)
+	if ownerType == "" || id == "" || ownerType == "user" {
+		return nil, errInvalidVirtualKeyOwner
+	}
+	switch ownerType {
+	case configstoreTables.EntityTypeTeam:
+		*teamID = &id
+	case configstoreTables.EntityTypeCustomer:
+		*customerID = &id
+	case schemas.EntityTypeBusinessUnit:
+		*businessUnitID = &id
+	default:
+		return &VirtualKeyOwnerRef{Type: ownerType, ID: id}, nil
+	}
+	return nil, nil
+}
+
+// isColumnOwner reports whether an owner of this type is stored in an owner column.
+func isColumnOwner(ownerType string) bool {
+	return ownerType == configstoreTables.EntityTypeTeam || ownerType == configstoreTables.EntityTypeCustomer || ownerType == schemas.EntityTypeBusinessUnit
+}
+
+// ownerTypeOf returns the owner pair type of an owner without a column.
+func ownerTypeOf(owner *VirtualKeyOwnerRef) *string {
+	if owner == nil {
+		return nil
+	}
+	return new(owner.Type)
+}
+
+// ownerIDOf returns the owner pair id of an owner without a column.
+func ownerIDOf(owner *VirtualKeyOwnerRef) *string {
+	if owner == nil {
+		return nil
+	}
+	return new(owner.ID)
 }

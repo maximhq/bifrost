@@ -808,3 +808,9 @@ func TestRelayLogsFilterDataResolvesDeletedVirtualKeys(t *testing.T) {
 
 // ReloadEntityLinks is a no-op: these tests write no entity links.
 func (m *relayChangeRecorder) ReloadEntityLinks(context.Context) error { return nil }
+
+// ReloadEntity is a no-op: these tests write no entity records.
+func (m *relayChangeRecorder) ReloadEntity(context.Context, string, string) error { return nil }
+
+// RemoveEntity is a no-op: these tests delete no entity records.
+func (m *relayChangeRecorder) RemoveEntity(context.Context, string, string) error { return nil }

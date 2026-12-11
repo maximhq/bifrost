@@ -31,9 +31,12 @@ type VirtualKey struct {
 	TeamID                 string
 	CustomerID             string
 	BusinessUnitID         string
-	CreatedByUserID        string
-	RateLimitID            string
-	BudgetIDs              []string
+	// OwnerType and OwnerID are the key's owner pair: the same owner as the column above for a team,
+	// customer or business unit, and the only name of any other owner (a user, a record of another type).
+	OwnerType, OwnerID string
+	CreatedByUserID    string
+	RateLimitID        string
+	BudgetIDs          []string
 	// Grants is the key's grant set, the one copy every key granted the same things shares (the
 	// store interns it as the key publishes).
 	Grants *GrantSet
@@ -121,6 +124,31 @@ func VirtualKeyIDsByCustomers(ctx context.Context, db *gorm.DB, customerIDs []st
 	return virtualKeyIDsWhere(ctx, db, "customer_id", customerIDs)
 }
 
+// VirtualKeyEntityOwner is the entity record that owns a key through its owner pair alone, "" when
+// none does: a key a column names an owner for, owned by a user, or unowned.
+func VirtualKeyEntityOwner(k *VirtualKey) string {
+	if k.OwnerType == "user" {
+		return ""
+	}
+	return ownerPairEntityKey(&k.OwnerType, &k.OwnerID)
+}
+
+// VirtualKeyIDsByEntities returns the IDs of the virtual keys these records own through the owner
+// pair, for a record's refresh.
+func VirtualKeyIDsByEntities(ctx context.Context, db *gorm.DB, keys []string) ([]string, error) {
+	var out []string
+	for entityType, ids := range idsByType(keys) {
+		var found []string
+		q := db.WithContext(ctx).Model(&tables.TableVirtualKey{})
+		if err := q.Where("owner_type = ?", entityType).Where(queryscope.InStrings(q, "owner_id", ids)).Pluck("id", &found).Error; err != nil {
+			return nil, err
+		}
+		out = append(out, found...)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // virtualKeyIDsWhere returns the IDs of the virtual keys whose column is one of ids, which bind as
 // one argument.
 func virtualKeyIDsWhere(ctx context.Context, db *gorm.DB, column string, ids []string) ([]string, error) {
@@ -148,6 +176,8 @@ func VirtualKeyFromTable(t *tables.TableVirtualKey, budgetIDs []string, virtualM
 		TeamID:                deref(t.TeamID),
 		CustomerID:            deref(t.CustomerID),
 		BusinessUnitID:        deref(t.BusinessUnitID),
+		OwnerType:             deref(t.OwnerType),
+		OwnerID:               deref(t.OwnerID),
 		CreatedByUserID:       deref(t.CreatedByUserID),
 		RateLimitID:           deref(t.RateLimitID),
 		BudgetIDs:             budgetIDs,

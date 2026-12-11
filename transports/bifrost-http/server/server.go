@@ -957,6 +957,21 @@ func (s *BifrostHTTPServer) ReloadEntityLinks(ctx context.Context) error {
 	}
 	return s.Config.LiveStore.RefreshKind(ctx, livestore.KindEntityLink)
 }
+// ReloadEntity brings a written record into memory, with the budgets and rate limit it holds and the
+// keys it owns through the owner pair.
+func (s *BifrostHTTPServer) ReloadEntity(ctx context.Context, entityType, id string) error {
+	return s.refreshRow(ctx, livestore.KindEntity, registry.EntityKey(entityType, id))
+}
+
+// RemoveEntity drops a deleted record from memory without reading it: its limits go with it, the keys
+// it owned are re-read with the owner cleared, and its links are re-read, since the delete removed them.
+func (s *BifrostHTTPServer) RemoveEntity(ctx context.Context, entityType, id string) error {
+	if err := s.removeRecord(ctx, livestore.KindEntity, registry.EntityKey(entityType, id)); err != nil {
+		return err
+	}
+	return s.ReloadEntityLinks(ctx)
+}
+
 
 // ReloadCustomer brings a written customer into memory and returns its row as the database holds
 // it, as ReloadVirtualKey returns a key's. The row is read first through lib.ReadDBRowWithRetries

@@ -26,7 +26,8 @@ func (gs *LocalGovernanceStore) SetEntityLimitReader(read EntityLimitReader) {
 }
 
 // EntityLimits returns the limits a record holds directly, named after the record: a team's and a
-// customer's from their collections, any other type's from the deployment's EntityLimitReader.
+// customer's from their collections, any other type's from the Entities collection (the limits its
+// owner pair names) or, for a type a deployment keeps in a table of its own, its EntityLimitReader.
 func (gs *LocalGovernanceStore) EntityLimits(_ context.Context, ref entitygraph.Ref) (budgets []schemas.Limit, rateLimits []schemas.Limit) {
 	var name, rateLimitID string
 	var budgetIDs []string
@@ -44,6 +45,10 @@ func (gs *LocalGovernanceStore) EntityLimits(_ context.Context, ref entitygraph.
 		}
 		name, budgetIDs, rateLimitID = customer.Name, customer.BudgetIDs, customer.RateLimitID
 	default:
+		if record, ok := gs.live.Collections.Entities.Get(registry.EntityKey(ref.Type, ref.ID)); ok && (len(record.BudgetIDs) > 0 || record.RateLimitID != "") {
+			name, budgetIDs, rateLimitID = record.Name, record.BudgetIDs, record.RateLimitID
+			break
+		}
 		read := gs.entityLimitReader.Load()
 		if read == nil {
 			return nil, nil
@@ -78,7 +83,8 @@ func (gs *LocalGovernanceStore) ChainLimits(ctx context.Context, owner entitygra
 }
 
 // VirtualKeyOwner names the record that owns a key: its team, customer or business unit, whichever
-// is set, in that order. False for a key no record owns.
+// column is set, in that order, or else the record its owner pair names. False for a key no record
+// owns, including one a user owns.
 func VirtualKeyOwner(vk *registry.VirtualKey) (entitygraph.Ref, bool) {
 	switch {
 	case vk == nil:
@@ -89,6 +95,8 @@ func VirtualKeyOwner(vk *registry.VirtualKey) (entitygraph.Ref, bool) {
 		return entitygraph.Ref{Type: schemas.EntityTypeCustomer, ID: vk.CustomerID}, true
 	case vk.BusinessUnitID != "":
 		return entitygraph.Ref{Type: schemas.EntityTypeBusinessUnit, ID: vk.BusinessUnitID}, true
+	case vk.OwnerType != "" && vk.OwnerType != "user" && vk.OwnerID != "":
+		return entitygraph.Ref{Type: vk.OwnerType, ID: vk.OwnerID}, true
 	}
 	return entitygraph.Ref{}, false
 }
