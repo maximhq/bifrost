@@ -54,7 +54,7 @@ Azure requires an endpoint URL, deployment mappings, and authentication configur
   The `aliases` field (mapping model names to Azure deployment IDs) requires
   **v1.5.0-prerelease2 or later**. On v1.4.x, use `deployments` inside
   `azure_key_config` instead - see the [v1.5.0 Migration
-  Guide](/migration-guides/v1.5.0#breaking-change-9-provider-deployments-removed-migrate-to-aliases)
+  Guide](/migration-guides/v1.5.0#breaking-change-10-provider-deployments-removed-migrate-to-aliases)
   for details.
 </Note>
 
@@ -974,7 +974,7 @@ resp, err := client.ImageGenerationRequest(schemas.NewBifrostContext(ctx, schema
 ## Response Conversion
 
 - **Non-streaming**: Azure responses are unmarshaled directly into `BifrostImageGenerationResponse` since Bifrost's response schema is a superset of OpenAI's format. All fields are passed through as-is.
-- **Streaming**: Azure streaming responses use Server-Sent Events (SSE) format with the same event types as OpenAI (see [OpenAI Image Generation Streaming](/providers/supported-providers/openai#streaming)).
+- **Streaming**: Azure streaming responses use Server-Sent Events (SSE) format with the same event types as OpenAI (see [OpenAI Image Generation Streaming](/providers/supported-providers/openai#7-image-generation)).
 
 ## Streaming
 
@@ -1053,7 +1053,7 @@ Lists available models/deployments configured in the Azure key. Response include
 
 # 8. Video Generation
 
-Azure routes video generation to OpenAI's Sora models via the Azure OpenAI-compatible endpoint. All parameters are identical to [OpenAI Video Generation](/providers/supported-providers/openai#video-generation).
+Azure routes video generation to OpenAI's Sora models via the Azure OpenAI-compatible endpoint. All parameters are identical to [OpenAI Video Generation](/providers/supported-providers/openai#13-video-generation).
 
 **Supported Operations**
 

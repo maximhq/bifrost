@@ -53,7 +53,7 @@ Vertex AI requires Google Cloud project configuration and authentication credent
   The `aliases` field (mapping model names to fine-tuned model IDs or endpoint
   identifiers) requires **v1.5.0-prerelease2 or later**. On v1.4.x, use
   `deployments` inside `vertex_key_config` instead - see the [v1.5.0 Migration
-  Guide](/migration-guides/v1.5.0#breaking-change-9-provider-deployments-removed-migrate-to-aliases)
+  Guide](/migration-guides/v1.5.0#breaking-change-10-provider-deployments-removed-migrate-to-aliases)
   for details.
 </Note>
 
@@ -1517,7 +1517,7 @@ Bifrost reads every Model Garden page before filtering, and applies `page_size` 
 
 ## Video Generation
 
-Vertex AI routes video generation through Gemini's Veo models using the `predictLongRunning` endpoint. All parameters are identical to [Gemini Video Generation](/providers/supported-providers/gemini#video-generation).
+Vertex AI routes video generation through Gemini's Veo models using the `predictLongRunning` endpoint. All parameters are identical to [Gemini Video Generation](/providers/supported-providers/gemini#11-video-generation).
 
 <Note>
   Only Veo models are supported (e.g., `veo-2.0-generate-001`). Passing a
