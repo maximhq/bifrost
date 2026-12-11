@@ -107,7 +107,7 @@ test("Baseten rows stay with baseten and Hugging Face Baseten rows with huggingf
 
 test("UncensoredLabs rows stay with uncensoredlabs even when model ids contain deepseek", () => {
   const withUncensoredLabs = makeMatchProvider((p) => ["openai", "deepseek", "uncensoredlabs"].includes(p));
-  const folder = "418. UncensoredLabs provider (uncensoredlabs provider)";
+  const folder = "451. UncensoredLabs provider (uncensoredlabs provider)";
   const chatRow = {
     name: "/v1/chat/completions - answer through the UncensoredLabs chat API - uncensoredlabs/deepseek-v4.1-flash-fast",
     request: { url: { raw: "{{baseUrl}}/v1/chat/completions" } },

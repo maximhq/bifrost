@@ -842,7 +842,7 @@ test("UncensoredLabs rows run only in the uncensoredlabs partition", () => {
       info: { name: "providers" },
       item: [
         {
-          name: "418. UncensoredLabs provider (uncensoredlabs provider)",
+          name: "451. UncensoredLabs provider (uncensoredlabs provider)",
           item: [
             post("uncensoredlabs-chat", "http://localhost:8080/v1/chat/completions", "uncensoredlabs/deepseek-v4.1-flash-fast"),
             { name: "uncensoredlabs-models", request: { method: "GET", url: "http://localhost:8080/v1/models?provider=uncensoredlabs" } },

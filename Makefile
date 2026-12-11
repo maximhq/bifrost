@@ -2238,13 +2238,7 @@ NEWMAN_HTMLEXTRA_VERSION ?= 1.23.1
 # Every provider fork the harness knows how to run. Also the provider set the
 # status table lists, including the deferred cache-parity pass, so it lives in
 # one place rather than being restated per newman invocation.
-HARNESS_PROVIDERS := openai anthropic bedrock bedrock_mantle gemini vertex azure passthrough openrouter huggingface groq xai mistral cohere deepseek baseten uncensoredlabs
-
-# Providers covered by tests/e2e/api/runners/run-stream-cancellation.mjs (streamCases).
-# Scoped PROVIDER=<name> runs outside this set skip stream-cancellation probes instead of
-# exiting 2 with "no cases selected", while full sweeps (empty PROVIDER) and every supported
-# provider still run them and surface any failure via STREAM_CANCEL_EXIT.
-STREAM_CANCEL_PROVIDERS := openai anthropic bedrock gemini vertex azure
+HARNESS_PROVIDERS := openai anthropic bedrock bedrock_mantle gemini vertex azure passthrough openrouter huggingface groq xai mistral cohere deepseek baseten
 
 # Second parallelism axis. Each provider fork is sharded again by modality class so the run is not
 # bound by one provider's whole sequential item list: openai alone is ~1264 requests, and its
@@ -3405,20 +3399,9 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 	: "prints normally to a restored main screen."; \
 	say "$(GREEN)Newman finished. Reports: tmp/newman-report.{json,html} + tmp/newman-cli.log$(NC)"; \
 	STREAM_CANCEL_EXIT=0; \
-	PROVIDER_LC=$$(printf '%s' "$(PROVIDER)" | tr '[:upper:]' '[:lower:]'); \
-	PROVIDER_HAS_STREAM_CANCEL=0; \
-	if [ -z "$$PROVIDER_LC" ]; then \
-		PROVIDER_HAS_STREAM_CANCEL=1; \
-	else \
-		for sp in $(STREAM_CANCEL_PROVIDERS); do \
-			if [ "$$sp" = "$$PROVIDER_LC" ]; then PROVIDER_HAS_STREAM_CANCEL=1; break; fi; \
-		done; \
-	fi; \
 	if [ -n "$(HARNESS_MAX_REQUESTS)" ]; then \
 		say "$(YELLOW)Skipping stream cancellation probes: their request count is not known before they run, so they are never sent under HARNESS_MAX_REQUESTS.$(NC)"; \
-	elif [ "$$PROVIDER_HAS_STREAM_CANCEL" != "1" ]; then \
-		say "$(YELLOW)Skipping stream cancellation probes: PROVIDER=$(PROVIDER) has no cases in run-stream-cancellation.mjs.$(NC)"; \
-	elif [ -z "$(SKIP_STREAM_CANCEL)" ] && [ -z "$(RERUN_FAILED)" ] && { [ -z "$(FOLDER)" ] || printf '%s' "$(FOLDER)" | grep -qi 'stream'; }; then \
+	elif [ -z "$(SKIP_STREAM_CANCEL)" ] && [ -z "$(RERUN_FAILED)" ] && [ "$(PROVIDER)" != "passthrough" ] && { [ -z "$(FOLDER)" ] || printf '%s' "$(FOLDER)" | grep -qi 'stream'; }; then \
 		say "$(CYAN)Running stream cancellation probes...$(NC)"; \
 		$(USE_NODE); node tests/e2e/api/runners/run-stream-cancellation.mjs \
 			--base-url "$$BASE_URL_VAL" \
