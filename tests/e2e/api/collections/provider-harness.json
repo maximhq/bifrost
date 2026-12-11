@@ -392358,6 +392358,117 @@
           ]
         }
       ]
+    },
+    {
+      "name": "451. Mistral non-streaming thinking content arrays normalize to reasoning and text (#9184 / PR #11055) (mistral-nonstream-thinking)",
+      "description": "Pins #9184 on the live wire. A non-streaming Mistral reasoning answer arrives as a message.content block array with a thinking block before a text block. Bifrost used to decode that array straight into the chat message, so clients got an empty thinking block and no flattened answer, and /v1/responses lost the reasoning item. Both routes now return a string answer with the reasoning kept separately.",
+      "item": [
+        {
+          "name": "mistral/zai-glm-5-3 /v1/chat/completions non-streaming thinking array becomes reasoning and string content - #9184",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.text() || '';",
+                  "pm.test('request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'request failed: ' + body).to.equal(200);",
+                  "});",
+                  "pm.test('answer content is a string, not a block array', function () {",
+                  "  var message = pm.response.json().choices[0].message;",
+                  "  pm.expect(message.content, 'content: ' + JSON.stringify(message.content)).to.be.a('string');",
+                  "  pm.expect(message.content, 'content: ' + JSON.stringify(message.content)).to.match(/391/);",
+                  "});",
+                  "pm.test('reasoning is kept out of the answer', function () {",
+                  "  var message = pm.response.json().choices[0].message;",
+                  "  pm.expect(message.reasoning, 'reasoning: ' + JSON.stringify(message.reasoning)).to.be.a('string');",
+                  "  pm.expect(message.reasoning.length, 'reasoning: ' + JSON.stringify(message.reasoning)).to.be.above(0);",
+                  "  pm.expect(message.content, 'content leaked reasoning: ' + message.content).to.not.include('thinking');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"mistral/zai-glm-5-3\",\"max_tokens\":256,\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 times 23? Answer with the number only.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "mistral/zai-glm-5-3 /v1/responses keeps the reasoning item and a string message - #9184",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.text() || '';",
+                  "pm.test('request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'request failed: ' + body).to.equal(200);",
+                  "});",
+                  "pm.test('output carries a reasoning item before the message', function () {",
+                  "  var output = pm.response.json().output || [];",
+                  "  var types = output.map(function (item) { return item.type; });",
+                  "  pm.expect(types, 'output types: ' + JSON.stringify(types)).to.include('reasoning');",
+                  "  pm.expect(types.indexOf('reasoning'), 'output types: ' + JSON.stringify(types)).to.be.below(types.indexOf('message'));",
+                  "});",
+                  "pm.test('message text is a string', function () {",
+                  "  var message = (pm.response.json().output || []).filter(function (item) { return item.type === 'message'; })[0];",
+                  "  pm.expect(message, 'no message item: ' + body).to.be.an('object');",
+                  "  var text = (message.content || [])[0] || {};",
+                  "  pm.expect(text.text, 'text: ' + JSON.stringify(text)).to.be.a('string');",
+                  "  pm.expect(text.text, 'text: ' + JSON.stringify(text)).to.match(/391/);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"mistral/zai-glm-5-3\",\"max_output_tokens\":256,\"input\":\"What is 17 times 23? Answer with the number only.\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
