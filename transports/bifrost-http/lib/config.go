@@ -1367,9 +1367,11 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	loadRelaysConfig(ctx, config, &configData)
 	// 8. Governance config
 	loadGovernanceConfig(ctx, config, &configData)
-	// 8a. Model routers
+	// 8a. Virtual MCPs (after these MCP clients and governance, whose virtual keys they attach to)
+	loadVirtualMCPsConfig(ctx, config, &configData)
+	// 8b. Model routers
 	syncModelRoutersFromFile(ctx, config, &configData)
-	// 8b. Agent Gateway registrations (after governance so file-declared virtual
+	// 8c. Agent Gateway registrations (after governance so file-declared virtual
 	// keys exist before agent grants referencing them are written)
 	loadAgentsConfig(ctx, config, &configData)
 	// 9. Auth config
@@ -2948,20 +2950,28 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 		fileMCPSettings = &configData.MCP.MCPConfig
 	}
 	applyMCPGlobalSettingsToClientConfig(ctx, config, fileMCPSettings, configData.isConfigJSONSourceOfTruth() && configData.sectionPresent("mcp"))
+}
 
-	// Reconcile Virtual MCPs declared under mcp.virtual_mcps. This runs after client configs are
-	// synced so tool specs can resolve their source MCP clients by name. forceFileSync makes
-	// config.json authoritative for the virtual_mcps subsection.
-	if configData.MCP != nil {
-		forceFileSync := configData.isConfigJSONSourceOfTruth() && configData.mcpSectionPresent("virtual_mcps")
-		config.rememberFileVirtualMCPs(configData.MCP.VirtualMCPs)
-		if err := reconcileVirtualMCPsConfig(ctx, config.ConfigStore, configData.MCP.VirtualMCPs, forceFileSync); err != nil {
-			logger.Warn("failed to reconcile virtual MCPs from config.json: %v", err)
-		}
-		if forceFileSync {
-			if err := pruneVirtualMCPsConfigToFile(ctx, config.ConfigStore, configData.MCP.VirtualMCPs); err != nil {
-				logger.Warn("failed to prune virtual MCPs from config.json source of truth: %v", err)
-			}
+// loadVirtualMCPsConfig reconciles the Virtual MCPs declared under mcp.virtual_mcps. It runs
+// after the MCP clients those declarations bundle (step 6) and after governance (step 8),
+// because tool specs resolve their clients by name and a declaration attaches to the virtual
+// keys it names through an assignment row with a foreign key to the key row.
+func loadVirtualMCPsConfig(ctx context.Context, config *Config, configData *ConfigData) {
+	// Without a config store there is nowhere to reconcile to, and the remembered
+	// declarations would never be read: the reader that replays them also returns
+	// early on a nil store.
+	if configData.MCP == nil || config.ConfigStore == nil {
+		return
+	}
+	// forceFileSync makes config.json authoritative for the virtual_mcps subsection.
+	forceFileSync := configData.isConfigJSONSourceOfTruth() && configData.mcpSectionPresent("virtual_mcps")
+	config.rememberFileVirtualMCPs(configData.MCP.VirtualMCPs)
+	if err := reconcileVirtualMCPsConfig(ctx, config.ConfigStore, configData.MCP.VirtualMCPs, forceFileSync); err != nil {
+		logger.Warn("failed to reconcile virtual MCPs from config.json: %v", err)
+	}
+	if forceFileSync {
+		if err := pruneVirtualMCPsConfigToFile(ctx, config.ConfigStore, configData.MCP.VirtualMCPs); err != nil {
+			logger.Warn("failed to prune virtual MCPs from config.json source of truth: %v", err)
 		}
 	}
 }
