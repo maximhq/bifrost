@@ -13,3 +13,4 @@
   <Warning>
   Behaviour change for Go SDK users passing a `nil` `*schemas.BifrostContext`: nil-context requests no longer inherit values from `bifrost.ctx` or the `Init` parent context (`BifrostContextKeyVirtualKey`, `BifrostContextKeyAPIKeyName`, `BifrostContextKeyAPIKeyID`, `BifrostContextKeyAvailableProviders`, or custom plugin keys). Pass an explicit `*schemas.BifrostContext` when sharing key selection, governance, or custom values across calls.
   </Warning>
+- fix: anthropic - optional upstream error codes survive shared HTTP error parsing (thanks [@lmvdz](https://github.com/lmvdz)!)
