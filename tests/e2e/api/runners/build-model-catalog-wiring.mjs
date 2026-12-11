@@ -31,15 +31,20 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_OUT = join(HERE, "..", "collections", "bifrost-model-catalog-wiring.postman_collection.json");
 
-// Each entry generates every per-provider scenario against a custom provider
-// whose base_provider_type is `type`. Key values use Bifrost's `env.<NAME>`
+// Each entry runs the applicable catalog scenarios. A standard-only provider uses its native name.
+// Custom providers use `type` as their base_provider_type. Key values use Bifrost's `env.<NAME>`
 // resolution: the credential is read from the Bifrost process env at request
 // time, so the collection carries no secret and the runner injects nothing.
 // base_url is omitted — the base provider type's default applies.
+const GNANI = {
+  type: "gnani", keyEnv: "GNANI_API_KEY", modelA: "evon-v3.5", inferenceModel: "evon-v3.5",
+  standardOnly: true, requiredVars: ["gnaniConfigured"], hasBaseModel: false,
+};
 const PROVIDERS = [
   { type: "openai", keyEnv: "OPENAI_API_KEY", modelA: "gpt-4o", modelB: "gpt-4o-mini", inferenceModel: "gpt-4o-mini" },
   { type: "anthropic", keyEnv: "ANTHROPIC_API_KEY", modelA: "claude-sonnet-4-5", modelB: "claude-haiku-4-5", inferenceModel: "claude-haiku-4-5" },
   { type: "gemini", keyEnv: "GEMINI_API_KEY", modelA: "gemini-2.5-flash", modelB: "gemini-2.5-flash-lite", inferenceModel: "gemini-2.5-flash-lite" },
+  GNANI,
 ];
 
 // --------------------------------------------------------------------------- //
@@ -295,7 +300,7 @@ function expandScenario(sc) {
     name: sc.title,
     description: sc.description,
     item: [...items, { name: "Cleanup", item: [cleanupItem] }],
-    event: events(folderPrerequest(sc.requiredVars || []), null),
+    event: events(folderPrerequest(sc.requiredVars || provider.requiredVars || []), null),
   };
 }
 
@@ -306,7 +311,9 @@ function expandScenario(sc) {
 function scenariosFor(provider) {
   const p = provider.type;
   const MODEL_A = provider.modelA;
-  const MODEL_B = provider.modelB;
+  // A second key can expose the same upstream model through its own alias when only one model is advertised.
+  const MODEL_B = provider.modelB || `catwiring-${p}-sibling`;
+  const secondModelKey = (id) => key({ id, models: [MODEL_B], aliases: provider.modelB ? {} : { [MODEL_B]: MODEL_A } });
   const INFERENCE_MODEL = provider.inferenceModel;
   const ALIAS = `catwiring-alias-${p}-{{run_id}}`;
   // Collection variable holding the live model captured for the blacklist
@@ -332,7 +339,7 @@ function scenariosFor(provider) {
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] })] },
         { type: "assertModels", subset: [MODEL_A], waitSeconds: 2, label: "initial model gated in" },
-        { type: "updateKey", key: key({ id: "k1", models: [MODEL_B] }) },
+        { type: "updateKey", key: secondModelKey("k1") },
         { type: "assertModels", subset: [MODEL_B], absent: [MODEL_A], waitSeconds: 2, label: "new model gated in, old gated out" },
         { type: "cleanup" },
       ],
@@ -356,7 +363,7 @@ function scenariosFor(provider) {
       title: `Deleting one key leaves sibling models intact (${p})`,
       description: "With two keys gating distinct models, deleting one removes only its models; the sibling's survive.",
       steps: [
-        { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] }), key({ id: "k2", models: [MODEL_B] })] },
+        { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] }), secondModelKey("k2")] },
         { type: "assertModels", superset: [MODEL_A, MODEL_B], waitSeconds: 2, label: "both keys' models present" },
         { type: "deleteKey", id: "k1" },
         { type: "assertModels", subset: [MODEL_B], absent: [MODEL_A], waitSeconds: 2, label: "sibling model survives delete" },
@@ -397,7 +404,7 @@ function scenariosFor(provider) {
         { type: "addProvider", keys: [key({ id: "k1", models: ["*"] })] },
         { type: "captureModel", varName: BL_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" },
         { type: "updateKey", key: key({ id: "k1", models: ["*"], blacklisted: [`{{${BL_VAR}}}`] }) },
-        { type: "assertModels", absentVars: [BL_VAR], nonEmpty: true, waitSeconds: 2, label: "blacklisted model gated out, catalog still populated" },
+        { type: "assertModels", absentVars: [BL_VAR], nonEmpty: !!provider.modelB, waitSeconds: 2, label: "blacklisted model gated out, catalog still populated" },
         { type: "cleanup" },
       ],
     },
@@ -406,7 +413,7 @@ function scenariosFor(provider) {
       title: `Catalog aggregates the union across enabled keys (${p})`,
       description: "Two keys gating distinct models both contribute: the catalog lists the union of their allow-lists.",
       steps: [
-        { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] }), key({ id: "k2", models: [MODEL_B] })] },
+        { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] }), secondModelKey("k2")] },
         { type: "assertModels", superset: [MODEL_A, MODEL_B], waitSeconds: 2, label: "catalog lists union of both keys' models" },
         { type: "cleanup" },
       ],
@@ -430,12 +437,13 @@ function scenariosFor(provider) {
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] })] },
         { type: "assertBaseModels", model: MODEL_A, waitSeconds: 1, label: "base name listed while key allows it" },
-        { type: "updateKey", key: key({ id: "k1", models: [MODEL_B] }) },
+        { type: "updateKey", key: secondModelKey("k1") },
         { type: "assertBaseModels", model: MODEL_A, waitSeconds: 1, label: "base name still listed after key change" },
         { type: "cleanup" },
       ],
     },
-  ].map((sc) => ({ ...sc, provider }));
+  ].filter((sc) => provider.hasBaseModel !== false || sc.id !== `${p}-base-models-stable`)
+    .map((sc) => ({ ...sc, provider }));
 }
 
 // Scenarios whose wiring is base-type independent run once instead of per
@@ -445,8 +453,7 @@ const GLOBAL_SCENARIOS = [
     id: "gnani-pattern-alias",
     title: "Gnani lists concrete aliases for supported models",
     description: "Create the native provider with a restricted key. Only the alias targeting Evon appears in its model list. Updating the key replaces the alias with the model itself.",
-    provider: { type: "gnani", keyEnv: "GNANI_API_KEY", standardOnly: true },
-    requiredVars: ["gnaniConfigured"],
+    provider: GNANI,
     steps: [
       { type: "addProvider", keys: [key({ id: "k1", models: ["catalog-evon", "catalog-unknown"], aliases: { "regex:^catalog-(.+)$": "$1-v3.5" } })] },
       { type: "assertModels", subset: ["catalog-evon"], label: "management catalog includes the configured alias" },

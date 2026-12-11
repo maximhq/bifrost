@@ -1094,6 +1094,20 @@ test("routing-wiring: the alias-collision case checks each key's alias target on
 
 // With two equal keys, n samples all land on one key one run in 2^(n-1): 8 samples fail one run in
 // 128, 24 about one in eight million.
+test("routing-wiring: a Gnani key refusal identifies the exact model and provider without a selected key", () => {
+  const row = requestsIn("Gnani routes a concrete regex alias").find((item) => item.name.includes("key rejects a direct request"));
+  const check = new Function("pm", listenScript(row, "test"));
+  const expected = { type: "no_key_supports_model", error: { message: "no keys found that support model: evon-v3.5" }, extra_fields: { provider: "gnani", routing_info: {} } };
+  function verify(body, headerKey) {
+    check({ response: { code: 400, json: () => body, headers: { get: () => headerKey } }, test: (_, assertion) => assertion() });
+  }
+  verify(expected);
+  assert.throws(() => verify({ ...expected, error: { message: "no keys found that support model: another" } }), /error message/);
+  assert.throws(() => verify({ ...expected, extra_fields: { provider: "openai" } }), /error provider/);
+  assert.throws(() => verify({ ...expected, extra_fields: { provider: "gnani", routing_info: { key: "selected" } } }), /unexpected selected key/);
+  assert.throws(() => verify(expected, "selected"), /unexpected selected key/);
+});
+
 test("routing-wiring: the weighted key split takes enough samples that a fair split shows both keys", () => {
   const samples = requestsIn("Both keys serve under weighted key selection").filter((item) => / sample \d+\/\d+ /.test(item.name));
   assert.ok(samples.length >= 24, `only ${samples.length} samples`);

@@ -323,23 +323,32 @@ const sdkRouteProviderOf = (item, ancestorNames) => {
   return route[2] ? undefined : route[1];
 };
 
+function hasGnaniModel(body) {
+  if (body?.mode === "formdata") {
+    return body.formdata?.some((field) => !field.disabled && field.key === "model" &&
+      typeof field.value === "string" && field.value.startsWith("gnani/"));
+  }
+  if ((body?.mode && body.mode !== "raw") || typeof body?.raw !== "string" || !body.raw.includes("gnani")) return false;
+  try {
+    const model = JSON.parse(body.raw)?.model;
+    return typeof model === "string" && model.startsWith("gnani/");
+  } catch {
+    return false;
+  }
+}
+
 // The `provider` override exists for --plan, which sizes every (provider, class) cell in one pass
 // and so must evaluate this predicate once per provider in the roster. Defaulting to the global
 // keeps every normal call site unchanged, and routing the collision rules through the parameter
 // rather than the global is what keeps the planner's cells identical to the shards' own selection.
 const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   if (!provider) return true;
-  // A Gnani model or its numbered harness folder identifies the upstream even if a prompt names another provider.
-  const body = item.request?.body;
-  const isGnani = (ancestorNames || []).some((name) => /^\d+\. Gnani AI\b/.test(name)) ||
-    ((!body?.mode || body.mode === "raw") && /"model"\s*:\s*"gnani\//.test(body?.raw || "")) ||
-    (body?.mode === "formdata" && body.formdata?.some((field) => !field.disabled && field.key === "model" && typeof field.value === "string" && field.value.startsWith("gnani/")));
-  if (isGnani || provider === "gnani") return isGnani && provider === "gnani";
-  // A request that names a known provider in a "provider" form field belongs to that provider
-  // only. Its URL can match another provider's route keyword (an Azure upload posts to
-  // /openai/v1/files), and that keyword must not pull it into the other partition.
+  // A provider explicitly selected by a form or query takes precedence over route and folder names.
   const declared = declaredProviderOf(item);
-  if (declared && Object.hasOwn(PROVIDER_KEYWORDS, declared)) return declared === provider;
+  if (declared === "gnani" || (declared && Object.hasOwn(PROVIDER_KEYWORDS, declared))) return declared === provider;
+  // Prompts and metadata can name another provider. Only the actual model or a Gnani folder identifies this shard.
+  const isGnani = (ancestorNames || []).some((name) => /^\d+\. Gnani AI\b/.test(name)) || hasGnaniModel(item.request?.body);
+  if (isGnani || provider === "gnani") return isGnani && provider === "gnani";
   // A request on a provider SDK route (/genai, /openai) whose body names its model or agent with
   // another provider's prefix runs on that provider: the route only picks the wire shape. The
   // route keyword must not pull it into the route's own partition, and the prefix decides.
@@ -655,7 +664,8 @@ const sliceKeepingSerialFolders = (matched, serialKeyOf) => {
 // request or a narrow FEATURE would otherwise replay it without its setup, or change the gateway
 // and never run the cleanup that puts it back.
 const withWholeSerialFolders = (selected, entries, serialKeyOf) => {
-  const wanted = new Set(selected.map((item) => serialKeyOf.get(item)).filter(Boolean));
+  // Independent requests share the serial pass for rate limiting, without a setup or cleanup dependency.
+  const wanted = new Set(selected.map((item) => serialKeyOf.get(item)).filter((key) => key && !key.toLowerCase().includes("[independent]")));
   if (!wanted.size) return selected;
   const have = new Set(selected);
   const pulled = entries.map(({ item }) => item).filter((item) => wanted.has(serialKeyOf.get(item)) && !have.has(item));

@@ -837,11 +837,29 @@ test("Gnani folder and model take precedence over provider names in prompts", ()
     body: { mode: "formdata", formdata: [{ key: "model", value: "openai/whisper-1", disabled: true }, { key: "model", value: "gnani/prisma-v3.0" }] } } };
   const openai = { name: "OpenAI using raw JSON", request: { method: "POST", url: "http://localhost/openai/v1/chat/completions",
     body: { mode: "raw", raw: JSON.stringify({ model: "openai/gpt-4o" }), formdata: upload.request.body.formdata } } };
-  const collection = { info: { name: "providers" }, item: [item, upload, openai, { name: "451. Gnani AI", item: [list] }] };
+  openai.request.body.raw = JSON.stringify({ metadata: { model: "gnani/evon-v3.5" }, model: "openai/gpt-4o" });
+  const models = { name: "Model list", request: { method: "GET", url: { raw: "http://localhost/v1/models?provider=gnani" } } };
+  const disabledQuery = { name: "Inactive query", request: { method: "GET", url: {
+    raw: "http://localhost/v1/models?provider=gnani", query: [{ key: "provider", value: "gnani", disabled: true }],
+  } } };
+  const collection = { info: { name: "providers" }, item: [item, upload, openai, models, disabledQuery, { name: "451. Gnani AI", item: [list] }] };
   writeFileSync(source, JSON.stringify(collection));
-  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Evon", "List Evon", "Prisma"]);
+  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Evon", "List Evon", "Model list", "Prisma"]);
   assert.deepEqual(runFilter(["--provider", "openai"], { source }), [openai.name]);
   assert.deepEqual(runFilter(["--provider", "openrouter"], { source }), []);
+});
+
+test("independent Gnani requests run serially within the selected feature", () => {
+  const source = join(WORK, "source-independent.json");
+  const folder = { name: "451. Gnani AI [SERIAL] [INDEPENDENT]", item: [
+    { name: "Evon web search", request: { method: "POST", url: "http://localhost/v1/chat/completions" } },
+    { name: "Prisma transcription", request: { method: "POST", url: "http://localhost/v1/audio/transcriptions" } },
+  ] };
+  writeFileSync(source, JSON.stringify({ info: { name: "providers" }, item: [folder] }));
+  const scoped = ["--provider", "gnani", "--feature", "audio"];
+  assert.deepEqual(runFilter([...scoped, "--only-serial"], { source }), ["Prisma transcription"]);
+  assert.deepEqual(runFilter([...scoped, "--exclude-serial"], { source }), []);
+  assert.deepEqual(runFilter([...scoped, "--shard", "2/2"], { source }), []);
 });
 
 test("an explicit Gnani run requires a key or the configured-gateway override", () => {

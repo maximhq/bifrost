@@ -1026,15 +1026,18 @@ BIFROST_BASE_URL=http://localhost:8080 ./runners/individual/run-newman-extra-fie
 ./run-newman-openai-integration.sh --env azure   # Test Azure-specific paths
 ```
 
+Provider harness folders marked `[SERIAL] [INDEPENDENT]` run selected requests one at a time. Feature filters keep their normal scope. A plain `[SERIAL]` folder includes its setup and cleanup whenever any request in it is selected.
+
 ### Model Catalog Wiring Tests
 
 These tests cover the path **HTTP mutation → config write → server-side catalog
 hook → read endpoint**: the wiring that keeps the model catalog (`/api/models`,
 `/api/models/details`) in sync with provider and key changes made through the
-management API. Each scenario stands up an isolated custom provider backed by a
-real upstream, drives a sequence of mutations, and asserts the catalog reflects each one.
+management API. Each scenario creates its provider, changes its configuration, and
+checks the catalog after each change. OpenAI, Anthropic and Gemini use custom
+providers. Gnani uses its standard provider name.
 
-What it covers, one scenario per contract, each run once for OpenAI, Anthropic and Gemini:
+The following contracts run for each configured provider:
 
 - **Add provider + key**: a gated key surfaces its allowed model.
 - **Update key model set**: changing a key's allow-list re-gates the catalog.
@@ -1049,7 +1052,7 @@ What it covers, one scenario per contract, each run once for OpenAI, Anthropic a
 
 And once, on one base type:
 
-- **Native Gnani provider**: a regex alias lists only its supported Evon target, and changing the key or deleting the provider updates the catalog.
+- **Native Gnani provider**: a regex alias lists only its supported Evon target. The per-provider matrix also uses a second key with an alias of Evon for cases requiring two distinct catalog names. Evon has no base-model row in the pricing datasheet, so the base-model stability case runs for the other three providers.
 - **Keyless provider**: the provider is listed but contributes no catalog rows.
 - **Unreachable list-models upstream**: discovery failing keeps the keys' allow-listed models.
 - **Disallowed list-models**: with `list_models` not allowed, discovery never runs and only explicit allow-lists surface.
@@ -1074,11 +1077,9 @@ Requirements:
 
 Notes:
 
-- The Gnani case uses the standard provider name and requires a clean instance.
-  Set `GNANI_API_KEY` on its process and the runner, or `GNANI_CONFIGURED=1` on the runner when the server already has the environment variable.
-- Custom resources are named `catwiring-openai-<scenario>-<run-id>`, where the
-  run-id is built once per run from `e2e_seed_prefix` plus a timestamp nonce, so
-  parallel runs never collide and a failed run leaves no blocking state.
+- Give each parallel run its own clean server. Gnani setup and cleanup both address the fixed provider name `gnani`.
+  Set `GNANI_API_KEY` on its server and runner, or set `GNANI_CONFIGURED=1` on the runner when the server already has the environment variable.
+- The custom providers use run-scoped names, such as `catwiring-openai-<scenario>-<run-id>`.
 - The catalog's live-model cache is populated asynchronously by the key hooks, so
   every post-mutation catalog read polls with exponential backoff (up to 8 attempts)
   instead of asserting immediately. The alias inference request is sent once, after

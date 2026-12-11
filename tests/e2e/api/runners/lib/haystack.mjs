@@ -60,10 +60,13 @@ export function declaredProviderOf(item) {
   let value = named(fields);
   if (value === undefined) {
     const url = request?.url;
-    if (url && typeof url === "object") {
+    if (Array.isArray(url?.query)) {
       value = named(url.query);
-    } else if (typeof url === "string" && url.includes("?")) {
-      value = new URLSearchParams(url.slice(url.indexOf("?") + 1)).get("provider") ?? undefined;
+    } else {
+      const raw = typeof url === "string" ? url : url?.raw;
+      if (typeof raw === "string" && raw.includes("?")) {
+        value = new URLSearchParams(raw.slice(raw.indexOf("?") + 1)).get("provider") ?? undefined;
+      }
     }
   }
   return value ? value.trim().toLowerCase() : undefined;

@@ -261,6 +261,16 @@ function routeAssertLines(sid, step, jsNameOf) {
     lines.push(`var expectedSubstr = pm.variables.replaceIn(${JSON.stringify(step.expectErrorSubstr)});`);
     lines.push("if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }");
   }
+  if (step.expectErrorMessage != null) {
+    lines.push(`if (msg !== ${JSON.stringify(step.expectErrorMessage)}) { throw new Error('error message=' + msg); }`);
+  }
+  if (step.expectErrorProviderRef != null) {
+    lines.push(`if ((body.extra_fields || {}).provider !== ${jsNameOf(step.expectErrorProviderRef)}) { throw new Error('error provider=' + (body.extra_fields || {}).provider); }`);
+  }
+  if (step.expectNoSelectedKey) {
+    lines.push("var ri = (body.extra_fields || {}).routing_info || {};");
+    lines.push("if (ri.key || pm.response.headers.get('x-bifrost-routing-info-key')) { throw new Error('unexpected selected key: ' + JSON.stringify(ri)); }");
+  }
   if (step.expectErrorType) {
     lines.push(`if (body.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + body.type + ' expected ${step.expectErrorType}'); }`);
   }
@@ -925,7 +935,7 @@ const SCENARIOS = [
         key({ id: "k1", models: ["catwiring-{{run_id}}-evon"], aliases: { "regex:^catwiring-{{run_id}}-(.+)$": "$1-v3.5" } }),
       ] },
       { type: "route", model: "catwiring-{{run_id}}-evon", useVk: false, expectStatus: 200, expectKeyId: "k1", expectResolvedModelId: PROVIDERS.gnani.model, label: "key serves the expanded alias" },
-      { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 400, expectErrorType: "no_key_supports_model", expectErrorSubstr: "no keys found that support model", label: "key rejects a direct request for the target" },
+      { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 400, expectErrorType: "no_key_supports_model", expectErrorMessage: `no keys found that support model: ${PROVIDERS.gnani.model}`, expectErrorProviderRef: "self", expectNoSelectedKey: true, label: "key rejects a direct request for the target" },
       { type: "cleanup" },
     ],
   },
