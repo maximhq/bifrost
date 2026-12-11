@@ -659,7 +659,7 @@ func (s *RDBLogStore) GetRelayHistogram(ctx context.Context, filters RelayLogFil
 			COALESCE(AVG(latency), 0) as avg_latency,
 			COALESCE(SUM(billed_units), 0) as total_units,
 			COALESCE(SUM(bytes_out), 0) as total_bytes_out
-		`, unixBucketExpr(s.db.Dialector.Name(), bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(s.db.Dialector.Name(), "timestamp"))
 	if err := query.Select(selectClause).Group("bucket_timestamp").Order("bucket_timestamp ASC").Find(&results).Error; err != nil {
 		return nil, fmt.Errorf("failed to get relay histogram: %w", err)
 	}
@@ -670,7 +670,7 @@ func (s *RDBLogStore) GetRelayHistogram(ctx context.Context, filters RelayLogFil
 			Cost: r.Cost, AvgLatency: r.AvgLatency, Units: r.Units, BytesOut: r.BytesOut,
 		}
 	}
-	all := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	all := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 	if len(all) == 0 {
 		buckets := make([]RelayHistogramBucket, 0, len(results))
 		for _, r := range results {

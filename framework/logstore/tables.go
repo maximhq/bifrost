@@ -3284,6 +3284,7 @@ type DashboardMeta struct {
 	BucketSizeSeconds int64      `json:"bucket_size_seconds"`  // Width of every histogram bucket, derived from the time range
 	StartTime         *time.Time `json:"start_time,omitempty"` // Resolved start of the queried range (from start_time/end_time or period)
 	EndTime           *time.Time `json:"end_time,omitempty"`   // Resolved end of the queried range
+	Timezone          string     `json:"timezone"`             // IANA zone day and longer buckets start at midnight in
 }
 
 // DashboardOverview holds the Overview tab metrics.

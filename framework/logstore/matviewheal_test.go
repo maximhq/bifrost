@@ -127,6 +127,7 @@ func TestMatViewStaleShapeFallsBackAndSelfHeals(t *testing.T) {
 	// REFRESH succeeds on the stale shape - readiness alone cannot detect it.
 	require.NoError(t, db.Exec("REFRESH MATERIALIZED VIEW mv_logs_hourly").Error)
 	store.matViewsReady.Store(true)
+	store.matViewHourGrid.Store(1) // read the view whatever the session TimeZone, so the stale shape is hit
 	holdMatViewHeal(store)
 
 	hist, err := store.GetHistogram(ctx, SearchFilters{}, 3600)

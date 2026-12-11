@@ -114,6 +114,8 @@ type RDBLogStore struct {
 	db            *gorm.DB
 	logger        schemas.Logger
 	matViewsReady atomic.Bool
+	// matViewHourGrid caches whether mv_logs_hourly hours start on whole UTC hours: 0 unknown, 1 yes, 2 no.
+	matViewHourGrid atomic.Int32
 	// matViewMaintenanceDisabled records that matview_refresh_interval resolved
 	// to disabled, so the self-heal path must not recreate the views either.
 	matViewMaintenanceDisabled bool
@@ -140,28 +142,6 @@ type RDBLogStore struct {
 	maintenanceCancel context.CancelFunc
 	maintenanceClosed bool
 	maintenanceWG     sync.WaitGroup
-}
-
-// generateBucketTimestamps generates all bucket timestamps for a time range.
-// It aligns the start time to bucket boundaries and generates timestamps up to (but not exceeding) the end time.
-func generateBucketTimestamps(startTime, endTime *time.Time, bucketSizeSeconds int64) []int64 {
-	if startTime == nil || endTime == nil || bucketSizeSeconds <= 0 {
-		return nil
-	}
-
-	startUnix := startTime.Unix()
-	endUnix := endTime.Unix()
-
-	// Align start time to bucket boundary
-	alignedStart := (startUnix / bucketSizeSeconds) * bucketSizeSeconds
-
-	// Generate all bucket timestamps
-	var timestamps []int64
-	for ts := alignedStart; ts <= endUnix; ts += bucketSizeSeconds {
-		timestamps = append(timestamps, ts)
-	}
-
-	return timestamps
 }
 
 // ScopedDB returns the underlying DB bound to ctx with any QueryScope
@@ -2406,7 +2386,7 @@ func (s *RDBLogStore) GetHistogram(ctx context.Context, filters SearchFilters, b
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600 // Default to 1 hour
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 && bucketSizeSeconds%3600 == 0 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) && bucketSizeSeconds%3600 == 0 {
 		if res, err := s.getHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -2436,7 +2416,7 @@ func (s *RDBLogStore) GetHistogram(ctx context.Context, filters SearchFilters, b
 			SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success,
 			SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error_count,
       		SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) as cancelled_count
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -2468,7 +2448,7 @@ func (s *RDBLogStore) GetHistogram(ctx context.Context, filters SearchFilters, b
 	}
 
 	// Generate all bucket timestamps for the time range
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	// If no time range specified, just return what we have from the query
 	if len(allTimestamps) == 0 {
@@ -2520,7 +2500,7 @@ func (s *RDBLogStore) GetTokenHistogram(ctx context.Context, filters SearchFilte
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600 // Default to 1 hour
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getTokenHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -2547,7 +2527,7 @@ func (s *RDBLogStore) GetTokenHistogram(ctx context.Context, filters SearchFilte
 			COALESCE(SUM(completion_tokens), 0) as completion_tokens,
 			COALESCE(SUM(total_tokens), 0) as total_tokens,
 			COALESCE(SUM(cached_read_tokens), 0) as cached_read_tokens
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -2579,7 +2559,7 @@ func (s *RDBLogStore) GetTokenHistogram(ctx context.Context, filters SearchFilte
 	}
 
 	// Generate all bucket timestamps for the time range
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	// If no time range specified, just return what we have from the query
 	if len(allTimestamps) == 0 {
@@ -2655,7 +2635,7 @@ func (s *RDBLogStore) GetThroughputHistogram(ctx context.Context, filters Search
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600 // Default to 1 hour
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getThroughputHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -2689,7 +2669,7 @@ func (s *RDBLogStore) GetThroughputHistogram(ctx context.Context, filters Search
 			COALESCE(SUM(completion_tokens), 0) as completion_tokens,
 			COALESCE(SUM(latency), 0) as sum_latency,
 			COUNT(*) as total_requests
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -2718,7 +2698,7 @@ func (s *RDBLogStore) GetThroughputHistogram(ctx context.Context, filters Search
 		}
 	}
 
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 	if len(allTimestamps) == 0 {
 		buckets := make([]ThroughputHistogramBucket, len(results))
 		for i, r := range results {
@@ -2745,7 +2725,7 @@ func (s *RDBLogStore) GetProviderThroughputHistogram(ctx context.Context, filter
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getProviderThroughputHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -2774,7 +2754,7 @@ func (s *RDBLogStore) GetProviderThroughputHistogram(ctx context.Context, filter
 			COALESCE(SUM(completion_tokens), 0) as completion_tokens,
 			COALESCE(SUM(latency), 0) as sum_latency,
 			COUNT(*) as total_requests
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -2809,7 +2789,7 @@ func (s *RDBLogStore) GetProviderThroughputHistogram(ctx context.Context, filter
 	}
 	sort.Strings(providers)
 
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 	if len(allTimestamps) == 0 {
 		buckets := make([]ProviderThroughputHistogramBucket, 0, len(bucketMap))
 		for _, bucket := range bucketMap {
@@ -2841,7 +2821,7 @@ func (s *RDBLogStore) GetCostHistogram(ctx context.Context, filters SearchFilter
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600 // Default to 1 hour
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getCostHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -2866,7 +2846,7 @@ func (s *RDBLogStore) GetCostHistogram(ctx context.Context, filters SearchFilter
 			%s as bucket_timestamp,
 			model,
 			COALESCE(SUM(cost), 0) as total_cost
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -2901,7 +2881,7 @@ func (s *RDBLogStore) GetCostHistogram(ctx context.Context, filters SearchFilter
 	}
 
 	// Generate all bucket timestamps for the time range
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	// If no time range specified, just return what we have from the query
 	if len(allTimestamps) == 0 {
@@ -2949,7 +2929,7 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600 // Default to 1 hour
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getModelHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -2981,7 +2961,7 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 			SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success,
 			SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error_count,
       		SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) as cancelled_count
-		`, unixBucketExpr(dialect, bucketSizeSeconds), groupSelect)
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"), groupSelect)
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -3029,7 +3009,7 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 	}
 
 	// Generate all bucket timestamps for the time range
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	// If no time range specified, just return what we have from the query
 	if len(allTimestamps) == 0 {
@@ -3096,7 +3076,7 @@ func (s *RDBLogStore) GetLatencyHistogram(ctx context.Context, filters SearchFil
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getLatencyHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -3149,7 +3129,7 @@ func (s *RDBLogStore) getLatencyHistogramClickHouse(ctx context.Context, baseQue
 		quantile(0.95)(overhead_latency) as p95_overhead,
 		quantile(0.99)(overhead_latency) as p99_overhead,
 		COUNT(*) as total_requests
-	`, unixBucketExpr("clickhouse", bucketSizeSeconds))
+	`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("clickhouse", "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -3177,7 +3157,7 @@ func (s *RDBLogStore) getLatencyHistogramClickHouse(ctx context.Context, baseQue
 		}
 	}
 
-	return s.buildLatencyHistogramResult(computedBuckets, orderedKeys, filters, bucketSizeSeconds)
+	return s.buildLatencyHistogramResult(ctx, computedBuckets, orderedKeys, filters, bucketSizeSeconds)
 }
 
 // getLatencyHistogramPercentileCont uses database-level percentile_cont for PostgreSQL.
@@ -3197,7 +3177,7 @@ func (s *RDBLogStore) getLatencyHistogramPercentileCont(ctx context.Context, bas
 	}
 
 	selectClause := fmt.Sprintf(`
-		CAST(FLOOR(EXTRACT(EPOCH FROM timestamp) / %d) * %d AS BIGINT) as bucket_timestamp,
+		%s as bucket_timestamp,
 		AVG(latency) as avg_latency,
 		percentile_cont(0.90) WITHIN GROUP (ORDER BY latency) as p90_latency,
 		percentile_cont(0.95) WITHIN GROUP (ORDER BY latency) as p95_latency,
@@ -3207,7 +3187,7 @@ func (s *RDBLogStore) getLatencyHistogramPercentileCont(ctx context.Context, bas
 		percentile_cont(0.95) WITHIN GROUP (ORDER BY overhead_latency) as p95_overhead,
 		percentile_cont(0.99) WITHIN GROUP (ORDER BY overhead_latency) as p99_overhead,
 		COUNT(*) as total_requests
-	`, bucketSizeSeconds, bucketSizeSeconds)
+	`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("postgres", "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -3235,7 +3215,7 @@ func (s *RDBLogStore) getLatencyHistogramPercentileCont(ctx context.Context, bas
 		}
 	}
 
-	return s.buildLatencyHistogramResult(computedBuckets, orderedKeys, filters, bucketSizeSeconds)
+	return s.buildLatencyHistogramResult(ctx, computedBuckets, orderedKeys, filters, bucketSizeSeconds)
 }
 
 // getLatencyHistogramSQLite uses Go-based percentile computation for SQLite
@@ -3248,8 +3228,8 @@ func (s *RDBLogStore) getLatencyHistogramSQLite(ctx context.Context, baseQuery *
 	}
 
 	selectClause := fmt.Sprintf(
-		`(CAST(strftime('%%s', timestamp) AS INTEGER) / %d) * %d as bucket_timestamp, latency, overhead_latency`,
-		bucketSizeSeconds, bucketSizeSeconds,
+		`%s as bucket_timestamp, latency, overhead_latency`,
+		newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("sqlite", "timestamp"),
 	)
 
 	if err := baseQuery.
@@ -3280,7 +3260,7 @@ func (s *RDBLogStore) getLatencyHistogramSQLite(ctx context.Context, baseQuery *
 		computedBuckets[ts] = bd.toBucket(ts)
 	}
 
-	return s.buildLatencyHistogramResult(computedBuckets, orderedKeys, filters, bucketSizeSeconds)
+	return s.buildLatencyHistogramResult(ctx, computedBuckets, orderedKeys, filters, bucketSizeSeconds)
 }
 
 // latencyHistogramBucketData accumulates per-bucket latency and overhead values
@@ -3333,8 +3313,8 @@ func (s *RDBLogStore) getLatencyHistogramMySQL(ctx context.Context, baseQuery *g
 	}
 
 	selectClause := fmt.Sprintf(
-		`(FLOOR(UNIX_TIMESTAMP(timestamp) / %d) * %d) as bucket_timestamp, latency, overhead_latency`,
-		bucketSizeSeconds, bucketSizeSeconds,
+		`%s as bucket_timestamp, latency, overhead_latency`,
+		newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("mysql", "timestamp"),
 	)
 
 	if err := baseQuery.
@@ -3365,12 +3345,12 @@ func (s *RDBLogStore) getLatencyHistogramMySQL(ctx context.Context, baseQuery *g
 		computedBuckets[ts] = bd.toBucket(ts)
 	}
 
-	return s.buildLatencyHistogramResult(computedBuckets, orderedKeys, filters, bucketSizeSeconds)
+	return s.buildLatencyHistogramResult(ctx, computedBuckets, orderedKeys, filters, bucketSizeSeconds)
 }
 
 // buildLatencyHistogramResult fills in bucket timestamps for the time range and returns the result.
-func (s *RDBLogStore) buildLatencyHistogramResult(computedBuckets map[int64]LatencyHistogramBucket, orderedKeys []int64, filters SearchFilters, bucketSizeSeconds int64) (*LatencyHistogramResult, error) {
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+func (s *RDBLogStore) buildLatencyHistogramResult(ctx context.Context, computedBuckets map[int64]LatencyHistogramBucket, orderedKeys []int64, filters SearchFilters, bucketSizeSeconds int64) (*LatencyHistogramResult, error) {
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	if len(allTimestamps) == 0 {
 		buckets := make([]LatencyHistogramBucket, 0, len(computedBuckets))
@@ -4086,7 +4066,7 @@ func (s *RDBLogStore) GetProviderCostHistogram(ctx context.Context, filters Sear
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getProviderCostHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -4109,7 +4089,7 @@ func (s *RDBLogStore) GetProviderCostHistogram(ctx context.Context, filters Sear
 			%s as bucket_timestamp,
 			provider,
 			COALESCE(SUM(cost), 0) as total_cost
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -4141,7 +4121,7 @@ func (s *RDBLogStore) GetProviderCostHistogram(ctx context.Context, filters Sear
 		providers = append(providers, provider)
 	}
 
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	if len(allTimestamps) == 0 {
 		buckets := make([]ProviderCostHistogramBucket, 0, len(bucketMap))
@@ -4183,7 +4163,7 @@ func (s *RDBLogStore) GetProviderTokenHistogram(ctx context.Context, filters Sea
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getProviderTokenHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -4209,7 +4189,7 @@ func (s *RDBLogStore) GetProviderTokenHistogram(ctx context.Context, filters Sea
 			COALESCE(SUM(prompt_tokens), 0) as prompt_tokens,
 			COALESCE(SUM(completion_tokens), 0) as completion_tokens,
 			COALESCE(SUM(total_tokens), 0) as total_tokens
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -4249,7 +4229,7 @@ func (s *RDBLogStore) GetProviderTokenHistogram(ctx context.Context, filters Sea
 		providers = append(providers, provider)
 	}
 
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	if len(allTimestamps) == 0 {
 		buckets := make([]ProviderTokenHistogramBucket, 0, len(bucketMap))
@@ -4292,7 +4272,7 @@ func (s *RDBLogStore) GetProviderLatencyHistogram(ctx context.Context, filters S
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getProviderLatencyHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -4339,7 +4319,7 @@ func (s *RDBLogStore) getProviderLatencyHistogramClickHouse(ctx context.Context,
 		quantile(0.95)(latency) as p95_latency,
 		quantile(0.99)(latency) as p99_latency,
 		COUNT(*) as total_requests
-	`, unixBucketExpr("clickhouse", bucketSizeSeconds))
+	`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("clickhouse", "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -4382,7 +4362,7 @@ func (s *RDBLogStore) getProviderLatencyHistogramClickHouse(ctx context.Context,
 		providers = append(providers, provider)
 	}
 
-	return s.buildProviderLatencyHistogramResult(computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
+	return s.buildProviderLatencyHistogramResult(ctx, computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
 }
 
 // getProviderLatencyHistogramPercentileCont uses database-level percentile_cont for PostgreSQL.
@@ -4399,14 +4379,14 @@ func (s *RDBLogStore) getProviderLatencyHistogramPercentileCont(ctx context.Cont
 	}
 
 	selectClause := fmt.Sprintf(`
-		CAST(FLOOR(EXTRACT(EPOCH FROM timestamp) / %d) * %d AS BIGINT) as bucket_timestamp,
+		%s as bucket_timestamp,
 		provider,
 		AVG(latency) as avg_latency,
 		percentile_cont(0.90) WITHIN GROUP (ORDER BY latency) as p90_latency,
 		percentile_cont(0.95) WITHIN GROUP (ORDER BY latency) as p95_latency,
 		percentile_cont(0.99) WITHIN GROUP (ORDER BY latency) as p99_latency,
 		COUNT(*) as total_requests
-	`, bucketSizeSeconds, bucketSizeSeconds)
+	`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("postgres", "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -4449,7 +4429,7 @@ func (s *RDBLogStore) getProviderLatencyHistogramPercentileCont(ctx context.Cont
 		providers = append(providers, provider)
 	}
 
-	return s.buildProviderLatencyHistogramResult(computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
+	return s.buildProviderLatencyHistogramResult(ctx, computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
 }
 
 // getProviderLatencyHistogramSQLite uses Go-based percentile computation for SQLite
@@ -4462,8 +4442,8 @@ func (s *RDBLogStore) getProviderLatencyHistogramSQLite(ctx context.Context, bas
 	}
 
 	selectClause := fmt.Sprintf(
-		`(CAST(strftime('%%s', timestamp) AS INTEGER) / %d) * %d as bucket_timestamp, provider, latency`,
-		bucketSizeSeconds, bucketSizeSeconds,
+		`%s as bucket_timestamp, provider, latency`,
+		newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("sqlite", "timestamp"),
 	)
 
 	if err := baseQuery.
@@ -4520,7 +4500,7 @@ func (s *RDBLogStore) getProviderLatencyHistogramSQLite(ctx context.Context, bas
 		}
 	}
 
-	return s.buildProviderLatencyHistogramResult(computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
+	return s.buildProviderLatencyHistogramResult(ctx, computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
 }
 
 // getProviderLatencyHistogramMySQL uses Go-based percentile computation for MySQL
@@ -4533,8 +4513,8 @@ func (s *RDBLogStore) getProviderLatencyHistogramMySQL(ctx context.Context, base
 	}
 
 	selectClause := fmt.Sprintf(
-		`(FLOOR(UNIX_TIMESTAMP(timestamp) / %d) * %d) as bucket_timestamp, provider, latency`,
-		bucketSizeSeconds, bucketSizeSeconds,
+		`%s as bucket_timestamp, provider, latency`,
+		newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("mysql", "timestamp"),
 	)
 
 	if err := baseQuery.
@@ -4591,12 +4571,12 @@ func (s *RDBLogStore) getProviderLatencyHistogramMySQL(ctx context.Context, base
 		}
 	}
 
-	return s.buildProviderLatencyHistogramResult(computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
+	return s.buildProviderLatencyHistogramResult(ctx, computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
 }
 
 // buildProviderLatencyHistogramResult fills in bucket timestamps and returns the result.
-func (s *RDBLogStore) buildProviderLatencyHistogramResult(computedBuckets map[int64]*ProviderLatencyHistogramBucket, orderedBuckets []int64, providers []string, filters SearchFilters, bucketSizeSeconds int64) (*ProviderLatencyHistogramResult, error) {
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+func (s *RDBLogStore) buildProviderLatencyHistogramResult(ctx context.Context, computedBuckets map[int64]*ProviderLatencyHistogramBucket, orderedBuckets []int64, providers []string, filters SearchFilters, bucketSizeSeconds int64) (*ProviderLatencyHistogramResult, error) {
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	if len(allTimestamps) == 0 {
 		buckets := make([]ProviderLatencyHistogramBucket, 0, len(computedBuckets))
@@ -4657,7 +4637,7 @@ func (s *RDBLogStore) GetDimensionCostHistogram(ctx context.Context, filters Sea
 		dimValueExpr = fmt.Sprintf("COALESCE(%s, '')", dimCol)
 		groupCol = dimCol
 	}
-	if !src.Bucketed && dialect == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if !src.Bucketed && dialect == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getDimensionCostHistogramFromMatView(ctx, filters, bucketSizeSeconds, dimension); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -4668,7 +4648,7 @@ func (s *RDBLogStore) GetDimensionCostHistogram(ctx context.Context, filters Sea
 	baseQuery = applyDimensionCeiling(ctx, baseQuery, src, dimCol)
 	baseQuery = baseQuery.Where("cost IS NOT NULL AND cost > 0")
 
-	bucketExpr := unixBucketExpr(dialect, bucketSizeSeconds)
+	bucketExpr := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp")
 
 	var results []struct {
 		BucketTimestamp int64   `gorm:"column:bucket_timestamp"`
@@ -4704,7 +4684,7 @@ func (s *RDBLogStore) GetDimensionCostHistogram(ctx context.Context, filters Sea
 	}
 
 	dimValues := sortedStringKeys(dimSet)
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	// If no time range specified, build buckets directly from query results
 	if len(allTimestamps) == 0 {
@@ -4760,7 +4740,7 @@ func (s *RDBLogStore) GetDimensionTokenHistogram(ctx context.Context, filters Se
 		dimValueExpr = fmt.Sprintf("COALESCE(%s, '')", dimCol)
 		groupCol = dimCol
 	}
-	if !src.Bucketed && dialect == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if !src.Bucketed && dialect == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getDimensionTokenHistogramFromMatView(ctx, filters, bucketSizeSeconds, dimension); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -4770,7 +4750,7 @@ func (s *RDBLogStore) GetDimensionTokenHistogram(ctx context.Context, filters Se
 	baseQuery = baseQuery.Where("status IN ?", terminalLogStatuses)
 	baseQuery = applyDimensionCeiling(ctx, baseQuery, src, dimCol)
 
-	bucketExpr := unixBucketExpr(dialect, bucketSizeSeconds)
+	bucketExpr := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp")
 
 	var results []struct {
 		BucketTimestamp  int64  `gorm:"column:bucket_timestamp"`
@@ -4818,7 +4798,7 @@ func (s *RDBLogStore) GetDimensionTokenHistogram(ctx context.Context, filters Se
 	}
 
 	dimValues := sortedStringKeys(dimSet)
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	// If no time range specified, build buckets directly from query results
 	if len(allTimestamps) == 0 {
@@ -4883,7 +4863,7 @@ func (s *RDBLogStore) GetDimensionLatencyHistogram(ctx context.Context, filters 
 		dimValueExpr = fmt.Sprintf("COALESCE(%s, '')", dimCol)
 		groupCol = dimCol
 	}
-	if !src.Bucketed && s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if !src.Bucketed && s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getDimensionLatencyHistogramFromMatView(ctx, filters, bucketSizeSeconds, dimension); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -4895,7 +4875,7 @@ func (s *RDBLogStore) GetDimensionLatencyHistogram(ctx context.Context, filters 
 	baseQuery = applyDimensionCeiling(ctx, baseQuery, src, dimCol)
 	baseQuery = baseQuery.Where("latency IS NOT NULL")
 
-	bucketExpr := unixBucketExpr(dialect, bucketSizeSeconds)
+	bucketExpr := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp")
 
 	var results []struct {
 		BucketTimestamp int64   `gorm:"column:bucket_timestamp"`
@@ -4934,7 +4914,7 @@ func (s *RDBLogStore) GetDimensionLatencyHistogram(ctx context.Context, filters 
 	}
 
 	dimValues := sortedStringKeys(dimSet)
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	// If no time range specified, build buckets directly from query results
 	if len(allTimestamps) == 0 {
@@ -6476,7 +6456,7 @@ func (s *RDBLogStore) GetAgentHistogram(ctx context.Context, filter AgentLogHist
 			COUNT(*) as count,
 			SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success,
 			SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error
-		`, unixBucketExpr(s.db.Dialector.Name(), bucketSizeSeconds))
+		`, newBucketGrid(ctx, filter.StartTime, filter.EndTime, bucketSizeSeconds).expr(s.db.Dialector.Name(), "timestamp"))
 	if err := query.Select(selectClause).Group("bucket_timestamp").Order("bucket_timestamp ASC").Find(&results).Error; err != nil {
 		return nil, fmt.Errorf("failed to get Agent histogram: %w", err)
 	}
@@ -6493,7 +6473,7 @@ func (s *RDBLogStore) GetAgentHistogram(ctx context.Context, filter AgentLogHist
 
 	// Without a time range (an identifier-only timeline search) there is no
 	// window to fill, so the populated buckets are returned as they are.
-	allTimestamps := generateBucketTimestamps(filter.StartTime, filter.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filter.StartTime, filter.EndTime, bucketSizeSeconds).timestamps(filter.StartTime, filter.EndTime)
 	if len(allTimestamps) == 0 {
 		buckets := make([]AgentHistogramBucket, 0, len(results))
 		for _, r := range results {
@@ -6982,7 +6962,7 @@ func (s *RDBLogStore) GetMCPHistogram(ctx context.Context, filters MCPToolLogSea
 			SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success,
 			SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error,
 			SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) as cancelled
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -7007,7 +6987,7 @@ func (s *RDBLogStore) GetMCPHistogram(ctx context.Context, filters MCPToolLogSea
 		}{Count: r.Count, Success: r.Success, Error: r.Error, Cancelled: r.Cancelled}
 	}
 
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	if len(allTimestamps) == 0 {
 		buckets := make([]MCPHistogramBucket, len(results))
@@ -7097,7 +7077,7 @@ func (s *RDBLogStore) GetMCPCostHistogram(ctx context.Context, filters MCPToolLo
 	selectClause := fmt.Sprintf(`
 			%s as bucket_timestamp,
 			COALESCE(SUM(cost), 0) as total_cost
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -7112,7 +7092,7 @@ func (s *RDBLogStore) GetMCPCostHistogram(ctx context.Context, filters MCPToolLo
 		resultMap[r.BucketTimestamp] = r.TotalCost
 	}
 
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	if len(allTimestamps) == 0 {
 		buckets := make([]MCPCostHistogramBucket, len(results))
