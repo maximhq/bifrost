@@ -1,2 +1,1 @@
-- chore: share custom label filtering and context dimension helpers with the OTel plugin
-- chore: upgraded core to v1.19.0 and framework to v1.16.0
+- chore: upgraded core to v1.20.0 and framework to v1.17.0

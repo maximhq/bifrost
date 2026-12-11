@@ -1252,6 +1252,7 @@
 		"filters": "필터",
 		"hideFilters": "필터 숨기기",
 		"noResults": "결과 없음",
+		"unassigned": "미할당",
 		"searchOrAddAStopReason": "중지 이유 검색 또는 추가",
 		"toolCalls": "도구 호출",
 		"searchOrAddAFunctionName": "함수 이름 검색 또는 추가",

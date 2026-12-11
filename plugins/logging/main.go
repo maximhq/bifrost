@@ -1427,6 +1427,7 @@ type LoggerPlugin struct {
 	writerConfig              logstore.WriterConfig          // Resolved async writer queue and batch settings
 	writeQueue                chan *writeQueueEntry          // Buffered channel for batch write queue
 	closed                    atomic.Bool                    // Set during cleanup to prevent sends on closed writeQueue
+	queuedLogBytes            atomic.Int64                   // Serialized bytes of log rows in writeQueue, capped at writer max_batch_bytes (see sendLogToQueue)
 	deferredUsageSem          chan struct{}                  // Limits concurrent deferred usage DB updates
 	deferredUsageWatchSem     chan struct{}                  // Caps goroutines parked on a deferred-usage channel (see scheduleDeferredUsageUpdate)
 	heldGuardrailRows         sync.Map                       // Maps log ID -> *writeQueueEntry held until its output-monitor guardrail result or safeguard verdicts land
@@ -3096,6 +3097,7 @@ drainQueue:
 	for {
 		select {
 		case entry := <-p.writeQueue:
+			p.queuedLogBytes.Add(-entry.queuedBytes)
 			batch = append(batch, entry)
 		default:
 			break drainQueue
