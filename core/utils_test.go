@@ -1334,8 +1334,8 @@ func TestNewBifrostCtxDoneErrorClassifiesDeadline(t *testing.T) {
 	if bifrostErr.ExtraFields.TimeoutSource != schemas.TimeoutSourceBifrostContextDeadline {
 		t.Fatalf("timeout source = %q", bifrostErr.ExtraFields.TimeoutSource)
 	}
-	if bifrostErr.ExtraFields.UpstreamResponseReceived == nil || *bifrostErr.ExtraFields.UpstreamResponseReceived {
-		t.Fatal("expected upstream_response_received=false")
+	if bifrostErr.ExtraFields.UpstreamResponseReceived != nil {
+		t.Fatal("waiting for the worker does not establish whether upstream answered")
 	}
 	if bifrostErr.ExtraFields.ElapsedMS <= 0 {
 		t.Fatalf("elapsed_ms = %d, want a positive request duration", bifrostErr.ExtraFields.ElapsedMS)

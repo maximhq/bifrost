@@ -3617,7 +3617,7 @@ func (provider *AnthropicProvider) PassthroughStream(
 			}, latency)
 		}
 		if errors.Is(err, fasthttp.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, providerUtils.ClassifyTransportError(ctx, 0, err, latency)
+			return nil, providerUtils.ClassifyTransportError(ctx, activeClient.ReadTimeout, err, latency)
 		}
 		return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderDoRequest, err), latency)
 	}

@@ -293,6 +293,15 @@
 		},
 		"detail": {
 			"timeoutDiagnostics": {
+				"title": "タイムアウト診断",
+				"sources": {
+					"bifrostContextDeadline": "Bifrost コンテキストの期限",
+					"bifrostHTTPClient": "Bifrost HTTP クライアントのタイムアウト",
+					"upstreamConnectionTimeout": "上流接続のタイムアウト",
+					"upstreamConnectionError": "上流接続エラー",
+					"upstreamHTTP504": "上流からの HTTP 504",
+					"unknown": "タイムアウトの発生元は不明"
+				},
 				"source": "タイムアウトの発生元",
 				"elapsed": "経過時間",
 				"configured": "設定されたタイムアウト",

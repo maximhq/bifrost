@@ -3885,7 +3885,7 @@ func (provider *AzureProvider) PassthroughStream(
 			}, latency)
 		}
 		if errors.Is(err, fasthttp.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, providerUtils.ClassifyTransportError(ctx, 0, err, latency)
+			return nil, providerUtils.ClassifyTransportError(ctx, activeClient.ReadTimeout, err, latency)
 		}
 		// Request failed before the first response byte (server closed an idle/pooled connection,
 		// broken pipe, connection refused, DNS failure, etc.). Surface as a retriable upstream

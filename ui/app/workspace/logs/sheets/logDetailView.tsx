@@ -757,7 +757,7 @@ export function LogDetailView({
 	};
 
 	if (!log) return null;
-	const timeoutDetails = getTimeoutDetails(log.error_details);
+	const timeoutDetails = getTimeoutDetails(log.error_details, getLocale());
 
 	const selectedPromptDisplayName = resolvedSelectedPromptName ?? log.selected_prompt_name ?? "";
 
@@ -2614,6 +2614,25 @@ export function LogDetailView({
 							)}
 					</div>
 				</details>
+				{timeoutDetails.length > 0 && (
+					<div className="bg-card space-y-3 rounded-sm border p-4">
+						<BlockHeader title={t("logs.detail.timeoutDiagnostics.title")} />
+						<dl className="space-y-1 text-sm" data-testid="logdetails-timeout-diagnostics">
+							{timeoutDetails.map(({ label, value }) => (
+								<div key={label} className="flex flex-wrap gap-x-2">
+									<dt className="font-medium">{t(label)}</dt>
+									<dd>
+										{label === "logs.detail.timeoutDiagnostics.source"
+											? t(value)
+											: typeof value === "boolean"
+												? t(value ? "yes" : "no", { ns: "common" })
+												: value}
+									</dd>
+								</div>
+							))}
+						</dl>
+					</div>
+				)}
 				<Tabs key={log.id} value={activeTab} onValueChange={setTabParam} className="gap-2">
 					<TabsList className="bg-muted/60 h-10 w-fit">
 						{showBatchDetailsTab && (
@@ -3302,7 +3321,7 @@ export function LogDetailView({
 							</CollapsibleBox>
 						)}
 
-						{(displayErrorMessage || log.error_details?.error.error != null || log.status === "error" || timeoutDetails.length > 0) && (
+						{(displayErrorMessage || log.error_details?.error.error != null || log.status === "error") && (
 							<LogErrorCard
 								message={
 									displayErrorMessage ??
@@ -3322,18 +3341,7 @@ export function LogDetailView({
 											: JSON.stringify(log.error_details.error.error, null, 2)
 										: null
 								}
-							>
-								{timeoutDetails.length > 0 && (
-									<dl className="mt-3 space-y-1 text-sm" data-testid="logdetails-timeout-diagnostics">
-										{timeoutDetails.map(({ label, value }) => (
-											<div key={label} className="flex flex-wrap gap-x-2">
-												<dt className="font-medium">{t(label)}</dt>
-												<dd>{typeof value === "boolean" ? t(value ? "yes" : "no", { ns: "common" }) : value}</dd>
-											</div>
-										))}
-									</dl>
-								)}
-							</LogErrorCard>
+							/>
 						)}
 					</TabsContent>
 

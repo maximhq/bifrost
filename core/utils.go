@@ -371,7 +371,6 @@ func newBifrostCtxDoneError(ctx *schemas.BifrostContext, stage string) *schemas.
 			bifrostErr.ExtraFields.ElapsedMS = elapsedMS
 			bifrostErr.ExtraFields.Latency = elapsedMS
 		}
-		bifrostErr.ExtraFields.UpstreamResponseReceived = schemas.Ptr(false)
 	}
 	return bifrostErr
 }

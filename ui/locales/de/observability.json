@@ -298,6 +298,15 @@
 		},
 		"detail": {
 			"timeoutDiagnostics": {
+				"title": "Zeitüberschreitungsdiagnose",
+				"sources": {
+					"bifrostContextDeadline": "Frist des Bifrost-Kontexts",
+					"bifrostHTTPClient": "Zeitüberschreitung des Bifrost-HTTP-Clients",
+					"upstreamConnectionTimeout": "Zeitüberschreitung der Upstream-Verbindung",
+					"upstreamConnectionError": "Fehler der Upstream-Verbindung",
+					"upstreamHTTP504": "HTTP 504 vom Upstream",
+					"unknown": "Unbekannte Ursache der Zeitüberschreitung"
+				},
 				"source": "Ursprung des Timeouts",
 				"elapsed": "Verstrichene Zeit",
 				"configured": "Konfiguriertes Timeout",

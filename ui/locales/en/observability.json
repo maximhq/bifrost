@@ -300,6 +300,15 @@
 		},
 		"detail": {
 			"timeoutDiagnostics": {
+				"title": "Timeout diagnostics",
+				"sources": {
+					"bifrostContextDeadline": "Bifrost context deadline",
+					"bifrostHTTPClient": "Bifrost HTTP client timeout",
+					"upstreamConnectionTimeout": "Upstream connection timeout",
+					"upstreamConnectionError": "Upstream connection error",
+					"upstreamHTTP504": "Upstream HTTP 504",
+					"unknown": "Unknown timeout source"
+				},
 				"source": "Timeout source",
 				"elapsed": "Elapsed",
 				"configured": "Configured timeout",

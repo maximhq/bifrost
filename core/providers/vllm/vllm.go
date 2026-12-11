@@ -643,7 +643,7 @@ func (provider *VLLMProvider) TranscriptionStream(ctx *schemas.BifrostContext, p
 				}, latency)
 			}
 			if errors.Is(err, fasthttp.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
-				return nil, providerUtils.ClassifyTransportError(ctx, 0, err, latency)
+				return nil, providerUtils.ClassifyTransportError(ctx, provider.streamingClient.ReadTimeout, err, latency)
 			}
 			return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err), latency)
 		}

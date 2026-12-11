@@ -390,7 +390,7 @@ func SetErrorLatency(bifrostErr *schemas.BifrostError, latency time.Duration) *s
 	return bifrostErr
 }
 
-func setTimeoutMetadata(bifrostErr *schemas.BifrostError, source schemas.TimeoutSource, configuredSeconds int, elapsed time.Duration, responseReceived bool) *schemas.BifrostError {
+func setTimeoutMetadata(bifrostErr *schemas.BifrostError, source schemas.TimeoutSource, configuredSeconds int, elapsed time.Duration) *schemas.BifrostError {
 	if bifrostErr == nil {
 		return nil
 	}
@@ -398,7 +398,16 @@ func setTimeoutMetadata(bifrostErr *schemas.BifrostError, source schemas.Timeout
 	bifrostErr.ExtraFields.ConfiguredTimeoutSeconds = configuredSeconds
 	bifrostErr.ExtraFields.ElapsedMS = elapsed.Milliseconds()
 	bifrostErr.ExtraFields.Latency = elapsed.Milliseconds()
-	bifrostErr.ExtraFields.UpstreamResponseReceived = schemas.Ptr(responseReceived)
+	if bifrostErr.Error != nil {
+		err := bifrostErr.Error.Error
+		if _, received := errors.AsType[*upstreamResponseTimeout](err); received {
+			bifrostErr.ExtraFields.UpstreamResponseReceived = schemas.Ptr(true)
+		} else if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "dial" {
+			bifrostErr.ExtraFields.UpstreamResponseReceived = schemas.Ptr(false)
+		} else if _, dns := errors.AsType[*net.DNSError](err); dns {
+			bifrostErr.ExtraFields.UpstreamResponseReceived = schemas.Ptr(false)
+		}
+	}
 	return bifrostErr
 }
 
@@ -446,7 +455,7 @@ func ClassifyTransportError(ctx context.Context, clientTimeout time.Duration, er
 	_, dnsFailure := errors.AsType[*net.DNSError](err)
 	if networkOperation || dnsFailure {
 		bifrostErr := NewBifrostUpstreamConnectionError(schemas.ErrProviderNetworkError, err)
-		return setTimeoutMetadata(bifrostErr, schemas.TimeoutSourceUpstreamDisconnect, configuredSeconds, elapsed, false)
+		return setTimeoutMetadata(bifrostErr, schemas.TimeoutSourceUpstreamDisconnect, configuredSeconds, elapsed)
 	}
 	return SetErrorLatency(NewBifrostUpstreamConnectionError(schemas.ErrProviderDoRequest, err), elapsed)
 }
@@ -454,7 +463,7 @@ func ClassifyTransportError(ctx context.Context, clientTimeout time.Duration, er
 // Keep the existing 504 and retry semantics while recording the cause separately.
 func classifiedTimeout(source schemas.TimeoutSource, err error, configuredSeconds int, elapsed time.Duration) *schemas.BifrostError {
 	bifrostErr := NewBifrostTimeoutError(source.SafeMessage(), err)
-	return setTimeoutMetadata(bifrostErr, source, configuredSeconds, elapsed, false)
+	return setTimeoutMetadata(bifrostErr, source, configuredSeconds, elapsed)
 }
 
 // makeRequestWithDoFunc is the shared core behind MakeRequestWithContext and
@@ -3034,11 +3043,15 @@ func handleProviderAPIError(resp *fasthttp.Response, errorResp any) *schemas.Bif
 			}
 		}
 
+		message := err.Error()
+		if statusCode == http.StatusGatewayTimeout {
+			message = schemas.TimeoutSourceUpstreamHTTP504.SafeMessage()
+		}
 		return &schemas.BifrostError{
 			IsBifrostError: false,
 			StatusCode:     &statusCode,
 			Error: &schemas.ErrorField{
-				Message: err.Error(),
+				Message: message,
 			},
 			ExtraFields: schemas.BifrostErrorExtraFields{
 				RawResponse: rawErrorResponse,
@@ -3119,8 +3132,13 @@ func handleProviderAPIError(resp *fasthttp.Response, errorResp any) *schemas.Bif
 		}
 	}
 
-	// Not HTML either - return raw response as error message
-	message := fmt.Sprintf("provider API error: %s", string(decodedBody))
+	// Keep an unparsed 504 body in RawResponse so the client and the
+	// content-only logging policy can use a safe message without guessing
+	// whether a provider-supplied message was parsed from JSON.
+	message := schemas.TimeoutSourceUpstreamHTTP504.SafeMessage()
+	if statusCode != http.StatusGatewayTimeout {
+		message = fmt.Sprintf("provider API error: %s", string(decodedBody))
+	}
 	return &schemas.BifrostError{
 		IsBifrostError: false,
 		StatusCode:     &statusCode,

@@ -59,30 +59,39 @@ function syntheticLog(id: string, fallbackIndex: number, status: string, parent?
   };
 }
 
-test("should display attributed timeout details in an error log", async ({ page, logsPage }) => {
-  const log = {
-    ...syntheticLog(`synthetic-timeout-${Date.now()}`, 0, "error"),
-    error_details: {
-      is_bifrost_error: true,
-      status_code: 504,
-      error: { message: "upstream connection or proxy timed out before a response was received" },
-      extra_fields: {
-        timeout_source: "upstream_connection_timeout",
-        elapsed_ms: 27000,
-        configured_timeout_seconds: 600,
-        upstream_response_received: false,
+for (const scenario of [
+  { object: "chat.completion", locale: "en", source: "Upstream connection timeout", elapsed: "27.00 s (27,000 ms)", no: "No" },
+  { object: "container_create", locale: "de", source: "Zeitüberschreitung der Upstream-Verbindung", elapsed: "27,00 s (27.000 ms)", no: "Nein" },
+  { object: "batch_create", locale: "en", source: "Upstream connection timeout", elapsed: "27.00 s (27,000 ms)", no: "No" },
+]) {
+  test(`should display attributed timeout details for ${scenario.object}`, async ({ page, logsPage }) => {
+    await page.addInitScript((locale) => localStorage.setItem("bifrost.locale", locale), scenario.locale);
+    const log = {
+      ...syntheticLog(`synthetic-timeout-${Date.now()}`, 0, "error"),
+      object: scenario.object,
+      error_details: {
+        is_bifrost_error: true,
+        status_code: 504,
+        error: { message: "upstream connection or proxy timed out before a response was received" },
+        extra_fields: {
+          timeout_source: "upstream_connection_timeout",
+          elapsed_ms: 27000,
+          configured_timeout_seconds: 600,
+          upstream_response_received: false,
+        },
       },
-    },
-  };
-  await mockLogs(page, log, {});
-  await page.goto(`/workspace/logs?selected_log=${log.id}`, { waitUntil: "domcontentloaded" });
+    };
+    await mockLogs(page, log, {});
+    await page.goto(`/workspace/logs?selected_log=${log.id}`, { waitUntil: "domcontentloaded" });
 
-  const details = logsPage.logDetailSheet.getByTestId("logdetails-timeout-diagnostics");
-  await expect(details.getByText("upstream_connection_timeout", { exact: true })).toBeVisible();
-  await expect(details.getByText("27.00 s (27000 ms)", { exact: true })).toBeVisible();
-  await expect(details.getByText("600 s", { exact: true })).toBeVisible();
-  await expect(details.getByText("No", { exact: true })).toBeVisible();
-});
+    const details = logsPage.logDetailSheet.getByTestId("logdetails-timeout-diagnostics");
+    await expect(details).toHaveCount(1);
+    await expect(details.getByText(scenario.source, { exact: true })).toBeVisible();
+    await expect(details.getByText(scenario.elapsed, { exact: true })).toBeVisible();
+    await expect(details.getByText("600 s", { exact: true })).toBeVisible();
+    await expect(details.getByText(scenario.no, { exact: true })).toBeVisible();
+  });
+}
 
 test.describe("LLM Logs", () => {
   test.use({ viewport: { width: 1440, height: 900 } });

@@ -298,6 +298,15 @@
 		},
 		"detail": {
 			"timeoutDiagnostics": {
+				"title": "Diagnóstico del tiempo de espera",
+				"sources": {
+					"bifrostContextDeadline": "Plazo del contexto de Bifrost",
+					"bifrostHTTPClient": "Tiempo de espera del cliente HTTP de Bifrost",
+					"upstreamConnectionTimeout": "Tiempo de espera de la conexión con el proveedor",
+					"upstreamConnectionError": "Error de conexión con el proveedor",
+					"upstreamHTTP504": "HTTP 504 del proveedor",
+					"unknown": "Origen del tiempo de espera desconocido"
+				},
 				"source": "Origen del tiempo de espera",
 				"elapsed": "Tiempo transcurrido",
 				"configured": "Tiempo de espera configurado",

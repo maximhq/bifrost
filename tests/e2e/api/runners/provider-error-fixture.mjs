@@ -29,7 +29,9 @@ const completionResponse = (model, extraUsage = {}) => ({
 const behaviours = {
 	"upstream-400-detail": () => ({ status: 400, headers: {}, body: JSON.stringify({ detail: 'Error: 400 - Bad Request - {"object":"error","message":"The input exceeds context length.","type":"BadRequestError","code":400}' }) }),
 	"upstream-500": () => ({ status: 500, headers: {}, body: errorBody("internal server error", "server_error", "internal_error") }),
-	"upstream-504": () => ({ status: 504, headers: { "Retry-After": "7" }, body: errorBody("Model generation exceeded the upstream deadline; try again", "server_error", "gateway_timeout") }),
+	"upstream-504": () => ({ status: 504, headers: { "Retry-After": "7" }, body: errorBody("provider API error: model generation exceeded the upstream deadline. Try again.", "server_error", "gateway_timeout") }),
+	"upstream-504-plain": () => ({ status: 504, headers: { "Content-Type": "text/plain" }, body: "fixture internal diagnostic marker" }),
+	"upstream-stalled-body": () => ({ ...completionResponse("upstream-stalled-body"), stallBody: true }),
 	"upstream-503": () => ({ status: 503, headers: {}, body: errorBody("service unavailable", "server_error", "service_unavailable") }),
 	"upstream-429": () => ({ status: 429, headers: { "Retry-After": "7" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
 	"upstream-429-ms": () => ({ status: 429, headers: { "retry-after-ms": "2500" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
@@ -287,6 +289,14 @@ const server = http.createServer((req, res) => {
 		}
 		const r = behaviour();
 		const answer = () => {
+			if (r.stallBody) {
+				res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(r.body) });
+				res.write(r.body.slice(0, 12));
+				// The error-fixture gateway's client deadline is 10 seconds.
+				const timer = setTimeout(() => res.end(r.body.slice(12)), 12_000);
+				res.once("close", () => clearTimeout(timer));
+				return;
+			}
 			if (r.cut) {
 				if (parsed.stream !== true) {
 					return req.socket.destroy();

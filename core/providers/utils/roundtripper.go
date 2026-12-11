@@ -201,7 +201,7 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 		hc.ReleaseReader(br)
 		if err != nil {
 			hc.CloseConn(cc)
-			return false, watcher.classify(err)
+			return false, recordTimeoutAfterResponse(watcher.classify(err))
 		}
 		// The watcher must not outlive our ownership of the socket: once the
 		// connection is pooled, a late cancellation would close a connection
@@ -209,7 +209,7 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 		watcher.stop()
 		if watcher.wasCancelled() {
 			hc.CloseConn(cc)
-			return false, watcher.cancelErr()
+			return false, recordTimeoutAfterResponse(watcher.cancelErr())
 		}
 		if testHookBeforeConnRelease != nil {
 			testHookBeforeConnRelease()
@@ -237,7 +237,7 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 	if watcher.wasCancelled() {
 		hc.ReleaseReader(br)
 		hc.CloseConn(cc)
-		return false, watcher.cancelErr()
+		return false, recordTimeoutAfterResponse(watcher.cancelErr())
 	}
 	if err = conn.SetDeadline(time.Time{}); err != nil {
 		hc.ReleaseReader(br)
@@ -279,6 +279,19 @@ func deadlineFor(timeout time.Duration, ctx context.Context) time.Time {
 		deadline = ctxDeadline
 	}
 	return deadline
+}
+
+// upstreamResponseTimeout records that the final response headers were parsed
+// before the timeout. Callers can still match the original error using errors.Is.
+type upstreamResponseTimeout struct{ error }
+
+func (e *upstreamResponseTimeout) Unwrap() error { return e.error }
+
+func recordTimeoutAfterResponse(err error) error {
+	if errors.Is(err, fasthttp.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		return &upstreamResponseTimeout{err}
+	}
+	return err
 }
 
 // readResponseHeaders parses the status line and headers, skipping 1xx interim

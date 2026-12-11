@@ -105,6 +105,23 @@ func TestTimeoutErrorDetailsSuppressUpstreamMessageWithoutOptIn(t *testing.T) {
 	}
 }
 
+func TestTimeoutErrorDetailsKeepParsedHTTP504WithContentLogging(t *testing.T) {
+	err := errorWithRawPayloads()
+	err.ExtraFields.TimeoutSource = schemas.TimeoutSourceUpstreamHTTP504
+	err.Error.Message = "generation timed out; reduce max_tokens"
+	err.Error.Error = errors.New("upstream internal diagnostic")
+	err.Error.Param = "raw parameter"
+
+	sanitized := sanitizeErrorForLogging(err, true, false)
+	if sanitized.Error.Message != err.Error.Message {
+		t.Fatalf("parsed provider message was changed to %q", sanitized.Error.Message)
+	}
+	if sanitized.ExtraFields.RawRequest != nil || sanitized.ExtraFields.RawResponse != nil ||
+		sanitized.Error.Error != nil || sanitized.Error.Param != nil {
+		t.Fatal("raw diagnostics must be omitted when raw storage is disabled")
+	}
+}
+
 func TestTimeoutErrorDetailsHonorRawStorageOptIn(t *testing.T) {
 	err := errorWithRawPayloads()
 	err.Error.Error = errors.New("upstream timeout while generating model output")

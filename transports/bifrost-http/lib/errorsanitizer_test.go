@@ -148,7 +148,7 @@ func TestSanitizeBifrostTimeoutErrorKeepsMetadataAndHidesCause(t *testing.T) {
 }
 
 func TestSanitizeUpstreamHTTP504KeepsProviderMessage(t *testing.T) {
-	const hint = "Model generation exceeded the limit; try again"
+	const hint = "provider API error: generation timed out; reduce max_tokens"
 	err := &schemas.BifrostError{
 		Error: &schemas.ErrorField{Message: hint, Error: errors.New("raw upstream detail")},
 		ExtraFields: schemas.BifrostErrorExtraFields{

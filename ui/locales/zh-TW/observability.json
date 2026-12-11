@@ -296,6 +296,15 @@
 		},
 		"detail": {
 			"timeoutDiagnostics": {
+				"title": "逾時診斷",
+				"sources": {
+					"bifrostContextDeadline": "Bifrost 內容截止時間",
+					"bifrostHTTPClient": "Bifrost HTTP 用戶端逾時",
+					"upstreamConnectionTimeout": "上游連線逾時",
+					"upstreamConnectionError": "上游連線錯誤",
+					"upstreamHTTP504": "上游 HTTP 504",
+					"unknown": "逾時來源不明"
+				},
 				"source": "逾時來源",
 				"elapsed": "經過時間",
 				"configured": "設定的逾時時間",

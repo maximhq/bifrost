@@ -2577,7 +2577,7 @@ type BifrostErrorExtraFields struct {
 	TimeoutSource             TimeoutSource         `json:"timeout_source,omitempty"`
 	ConfiguredTimeoutSeconds  int                   `json:"configured_timeout_seconds,omitempty"`
 	ElapsedMS                 int64                 `json:"elapsed_ms,omitempty"`
-	UpstreamResponseReceived  *bool                 `json:"upstream_response_received,omitempty"`
+	UpstreamResponseReceived  *bool                 `json:"upstream_response_received,omitempty"` // nil when response receipt cannot be established
 	KeyStatuses               []KeyStatus           `json:"key_statuses,omitempty"`
 	FallbackAttempts          []FallbackAttempt     `json:"fallback_attempts,omitempty"` // fallbacks that failed or were skipped, set when the primary's error is returned after the chain ran out
 	MCPAuthRequired           *MCPAuthRequiredError `json:"mcp_auth_required,omitempty"` // Set when a per-user MCP tool requires the caller to complete an inline auth flow (OAuth or headers)
@@ -2620,9 +2620,9 @@ func (source TimeoutSource) SafeMessage() string {
 	case TimeoutSourceBifrostHTTPClient:
 		return "Bifrost HTTP client reached the configured provider timeout"
 	case TimeoutSourceUpstreamConnection:
-		return "upstream connection or proxy timed out before a response was received"
+		return "upstream connection or proxy timed out"
 	case TimeoutSourceUpstreamDisconnect:
-		return "upstream connection or proxy failed before a response was received"
+		return "upstream connection or proxy failed"
 	case TimeoutSourceUpstreamHTTP504:
 		return "upstream returned HTTP 504 Gateway Timeout"
 	default:

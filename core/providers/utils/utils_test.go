@@ -5124,3 +5124,18 @@ func TestHandleProviderAPIError_ClassifiesUpstreamHTTP504(t *testing.T) {
 		t.Fatalf("expected provider message, got %#v", bifrostErr.Error)
 	}
 }
+
+func TestHandleProviderAPIErrorDoesNotCopyUnparsedHTTP504BodyIntoMessage(t *testing.T) {
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(resp)
+	resp.SetStatusCode(fasthttp.StatusGatewayTimeout)
+	resp.SetBodyString("private upstream diagnostic detail")
+
+	bifrostErr := HandleProviderAPIError(resp, &struct{ Message string }{})
+	if got := bifrostErr.Error.Message; got != schemas.TimeoutSourceUpstreamHTTP504.SafeMessage() {
+		t.Fatalf("expected a generic 504 message, got %q", got)
+	}
+	if bifrostErr.ExtraFields.RawResponse != "private upstream diagnostic detail" {
+		t.Fatalf("raw diagnostic was not kept in RawResponse: %+v", bifrostErr)
+	}
+}

@@ -310,6 +310,15 @@
 		},
 		"detail": {
 			"timeoutDiagnostics": {
+				"title": "Диагностика тайм-аута",
+				"sources": {
+					"bifrostContextDeadline": "Срок действия контекста Bifrost",
+					"bifrostHTTPClient": "Тайм-аут HTTP-клиента Bifrost",
+					"upstreamConnectionTimeout": "Тайм-аут соединения с поставщиком",
+					"upstreamConnectionError": "Ошибка соединения с поставщиком",
+					"upstreamHTTP504": "HTTP 504 от поставщика",
+					"unknown": "Неизвестный источник тайм-аута"
+				},
 				"source": "Источник тайм-аута",
 				"elapsed": "Прошло времени",
 				"configured": "Настроенный тайм-аут",

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -337,10 +338,12 @@ func TestMakeRequestWithDoFunc_ClassifiesTimeoutSources(t *testing.T) {
 		wantSource       schemas.TimeoutSource
 		wantBifrostError bool
 		wantStatus       int
+		wantNoResponse   bool
 	}{
 		{name: "early fasthttp timeout", err: fasthttp.ErrTimeout, wantSource: schemas.TimeoutSourceUnknown, wantBifrostError: true, wantStatus: 504},
 		{name: "upstream proxy timeout", err: upstreamTimeoutError{}, wantSource: schemas.TimeoutSourceUpstreamConnection, wantBifrostError: true, wantStatus: 504},
 		{name: "upstream disconnect", err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}, wantSource: schemas.TimeoutSourceUpstreamDisconnect, wantBifrostError: false, wantStatus: 502},
+		{name: "dial failure", err: &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host"}}, wantSource: schemas.TimeoutSourceUpstreamDisconnect, wantBifrostError: false, wantStatus: 502, wantNoResponse: true},
 		{name: "unattributed deadline", err: context.DeadlineExceeded, wantSource: schemas.TimeoutSourceUnknown, wantBifrostError: true, wantStatus: 504},
 	}
 
@@ -357,8 +360,12 @@ func TestMakeRequestWithDoFunc_ClassifiesTimeoutSources(t *testing.T) {
 			if bifrostErr.ExtraFields.ConfiguredTimeoutSeconds != 600 {
 				t.Fatalf("configured timeout = %d, want 600", bifrostErr.ExtraFields.ConfiguredTimeoutSeconds)
 			}
-			if bifrostErr.ExtraFields.UpstreamResponseReceived == nil || *bifrostErr.ExtraFields.UpstreamResponseReceived {
-				t.Fatal("expected upstream_response_received=false")
+			got := bifrostErr.ExtraFields.UpstreamResponseReceived
+			if tt.wantNoResponse && (got == nil || *got) {
+				t.Fatal("expected confirmed dial failure to record upstream_response_received=false")
+			}
+			if !tt.wantNoResponse && got != nil {
+				t.Fatal("expected unknown response receipt with no transport phase evidence")
 			}
 			if bifrostErr.IsBifrostError != tt.wantBifrostError {
 				t.Fatalf("IsBifrostError = %v, want %v", bifrostErr.IsBifrostError, tt.wantBifrostError)
@@ -1049,6 +1056,51 @@ func TestContextTransport_CloseWithErrorInterruptsBlockedRead(t *testing.T) {
 	resp2.CloseBodyStream() //nolint:errcheck
 	if got := srv.accepted.Load(); got != 2 {
 		t.Fatalf("connections accepted = %d, want 2 (discarded connection must not be pooled)", got)
+	}
+}
+
+func TestMakeRequestWithContext_TimeoutAfterUpstreamHeaders(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("partial response"))
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+
+	client := &fasthttp.Client{
+		ReadTimeout: 250 * time.Millisecond,
+		Transport:   NewContextTransport(),
+	}
+	req := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(req)
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(resp)
+	req.SetRequestURI(server.URL)
+
+	_, bifrostErr, wait := MakeRequestWithContext(context.Background(), client, req, resp)
+	defer wait()
+	if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("expected HTTP 504 after the partial body, got %+v", bifrostErr)
+	}
+	if got := bifrostErr.ExtraFields.UpstreamResponseReceived; got == nil || !*got {
+		t.Fatalf("expected the parsed upstream headers to count as a response, got %v", got)
+	}
+}
+
+func TestMakeRequestWithDoFunc_OmitsUnknownResponseReceipt(t *testing.T) {
+	_, bifrostErr, wait := makeRequestWithDoFunc(context.Background(), 30*time.Second, func() error {
+		return fasthttp.ErrTimeout
+	})
+	defer wait()
+	if bifrostErr == nil {
+		t.Fatal("expected a timeout")
+	}
+	if bifrostErr.ExtraFields.UpstreamResponseReceived != nil {
+		t.Fatal("a transport timeout alone does not establish whether a response arrived")
 	}
 }
 
