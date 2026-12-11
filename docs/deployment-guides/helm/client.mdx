@@ -132,7 +132,7 @@ bifrost:
 
 ## Provider User-Agent
 
-Requests to provider APIs carry a `bifrost/<version>` User-Agent, so a provider can tell the traffic comes from Bifrost. A provider that sets its own User-Agent keeps it. The same applies to [relay](/relays/configuration) requests (`/relay/*`) whose caller sends no User-Agent, and to remote files Bifrost downloads to pass inline to a provider (Bedrock, Anthropic on Vertex).
+Requests to provider APIs carry a `bifrost/<version>` User-Agent, so a provider can tell the traffic comes from Bifrost. A provider that sets its own User-Agent keeps it. The same applies to [relay](/relays/configuration) requests (`/relay/*`) whose caller sends no User-Agent. Remote files Bifrost downloads to pass inline to a provider are sent with their own `bifrost-fetch/1` User-Agent, which this setting does not change.
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
