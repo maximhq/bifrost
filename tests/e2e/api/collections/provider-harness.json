@@ -392360,7 +392360,7 @@
       ]
     },
     {
-      "name": "451. SaladCloud paginated model discovery (PR #3436)",
+      "name": "451. SaladCloud inference and paginated model discovery (PR #3436)",
       "description": "Verifies that SaladCloud filters unsupported models before pagination. Even with a one-entry page, the only supported model is returned and there is no remaining page. The Go provider fixture deterministically orders an unsupported upstream model first.",
       "item": [
         {
@@ -392408,6 +392408,231 @@
               ]
             }
           }
+        },
+        {
+          "name": "saladcloud/qwen3.6-35b-a3b chat/completions unary reasoning off - #5859",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"saladcloud/qwen3.6-35b-a3b\",\n  \"stream\": false,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with one word: OK.\"\n    }\n  ],\n  \"reasoning_effort\": \"none\",\n  \"max_completion_tokens\": 80\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('SaladCloud returns HTTP 200', function () {",
+                  "  pm.expect(pm.response.code, text).to.eql(200);",
+                  "});",
+                  "var result = pm.response.json();",
+                  "pm.test('SaladCloud returns completion content', function () {",
+                  "  pm.expect(result.choices[0].message.content, text).to.be.a('string').and.not.be.empty;",
+                  "});",
+                  "var rr = (result.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "pm.test('reasoning off is translated to SaladCloud template settings', function () {",
+                  "  pm.expect(rr, text).to.be.an('object');",
+                  "  pm.expect(rr.chat_template_kwargs.enable_thinking, text).to.eql(false);",
+                  "  pm.expect(rr, text).not.to.have.property('reasoning_effort');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "saladcloud/qwen3.6-35b-a3b chat/completions stream reasoning off - #5859",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"saladcloud/qwen3.6-35b-a3b\",\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with one word: OK.\"\n    }\n  ],\n  \"reasoning_effort\": \"none\",\n  \"max_completion_tokens\": 80\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('SaladCloud returns HTTP 200', function () {",
+                  "  pm.expect(pm.response.code, text).to.eql(200);",
+                  "});",
+                  "var frames = [];",
+                  "text.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var value = line.slice(5).trim();",
+                  "  if (value && value !== '[DONE]') { frames.push(JSON.parse(value)); }",
+                  "});",
+                  "pm.test('SaladCloud stream has content and terminates', function () {",
+                  "  pm.expect(frames.some(function (f) { return (f.choices || []).some(function (c) { return !!(c.delta && c.delta.content); }); }), text).to.eql(true);",
+                  "  pm.expect(text, text).to.include('data: [DONE]');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "saladcloud/qwen3.6-35b-a3b responses unary reasoning off - #5859",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"saladcloud/qwen3.6-35b-a3b\",\n  \"stream\": false,\n  \"input\": \"Reply with one word: OK.\",\n  \"reasoning\": {\n    \"effort\": \"none\"\n  },\n  \"max_output_tokens\": 80\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('SaladCloud returns HTTP 200', function () {",
+                  "  pm.expect(pm.response.code, text).to.eql(200);",
+                  "});",
+                  "var result = pm.response.json();",
+                  "pm.test('SaladCloud returns completion content', function () {",
+                  "  pm.expect(result.object, text).to.eql('response');",
+                  "  pm.expect(result.output.some(function (o) { return (o.content || []).some(function (c) { return c.type === 'output_text' && !!c.text; }); }), text).to.eql(true);",
+                  "});",
+                  "var rr = (result.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "pm.test('reasoning off is translated to SaladCloud template settings', function () {",
+                  "  pm.expect(rr, text).to.be.an('object');",
+                  "  pm.expect(rr.chat_template_kwargs.enable_thinking, text).to.eql(false);",
+                  "  pm.expect(rr, text).not.to.have.property('reasoning_effort');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "saladcloud/qwen3.6-35b-a3b responses stream reasoning off - #5859",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"saladcloud/qwen3.6-35b-a3b\",\n  \"stream\": true,\n  \"input\": \"Reply with one word: OK.\",\n  \"reasoning\": {\n    \"effort\": \"none\"\n  },\n  \"max_output_tokens\": 80\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('SaladCloud returns HTTP 200', function () {",
+                  "  pm.expect(pm.response.code, text).to.eql(200);",
+                  "});",
+                  "var frames = [];",
+                  "text.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var value = line.slice(5).trim();",
+                  "  if (value && value !== '[DONE]') { frames.push(JSON.parse(value)); }",
+                  "});",
+                  "pm.test('SaladCloud stream has content and terminates', function () {",
+                  "  pm.expect(frames.some(function (f) { return f.type === 'response.output_text.delta' && !!f.delta; }), text).to.eql(true);",
+                  "  pm.expect(frames.some(function (f) { return f.type === 'response.completed'; }), text).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
         }
       ]
     }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -202,6 +203,53 @@ func TestSaladCloudReasoningPreservesExplicitEnableThinking(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("mock server did not receive the request")
+	}
+}
+
+func TestSaladCloudReasoningWithTypedChatTemplateKwargs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		kwargs map[string]bool
+		want   bool
+	}{
+		{"translate effort none", map[string]bool{"preserve_thinking": true}, false},
+		{"preserve explicit true", map[string]bool{"enable_thinking": true}, true},
+		{"preserve explicit false", map[string]bool{"enable_thinking": false}, false},
+		{"typed nil map", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, bodyCh := newCapturedSaladCloudChatServer(t)
+			defer server.Close()
+			provider := newTestSaladCloudProvider(t, server.URL)
+			request := newReasoningDisabledRequest()
+			original := maps.Clone(tc.kwargs)
+			request.Params.ExtraParams = map[string]interface{}{saladCloudChatTemplateKwargsKeyForTest: tc.kwargs}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if _, err := provider.ChatCompletion(ctx, testSaladCloudKey(), request); err != nil {
+				t.Fatalf("ChatCompletion: %v", err)
+			}
+			select {
+			case body := <-bodyCh:
+				got, _ := body[saladCloudChatTemplateKwargsKeyForTest].(map[string]interface{})
+				if got["enable_thinking"] != tc.want {
+					t.Fatalf("enable_thinking = %#v; want %v", got["enable_thinking"], tc.want)
+				}
+				for key, value := range original {
+					if got[key] != value {
+						t.Fatalf("kwargs[%s] = %#v; want %v", key, got[key], value)
+					}
+				}
+				if _, found := body["reasoning_effort"]; found {
+					t.Fatal("reasoning_effort leaked to Salad Cloud")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("mock server did not receive the request")
+			}
+			if !maps.Equal(tc.kwargs, original) || request.Params.Reasoning == nil {
+				t.Fatal("ChatCompletion mutated caller parameters")
+			}
+		})
 	}
 }
 

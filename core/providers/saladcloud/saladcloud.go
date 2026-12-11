@@ -43,6 +43,13 @@ func prepareSaladCloudChatRequest(request *schemas.BifrostChatRequest) *schemas.
 				customKwargs["enable_thinking"] = isSaladCloudThinkingEnabled(params.Reasoning)
 			}
 			params.ExtraParams[saladCloudChatTemplateKwargsKey] = customKwargs
+		} else if customKwargs, ok := existingKwargs.(map[string]bool); ok {
+			if _, hasCustomEnableThinking := customKwargs["enable_thinking"]; !hasCustomEnableThinking {
+				copied := make(map[string]bool, len(customKwargs)+1)
+				maps.Copy(copied, customKwargs)
+				copied["enable_thinking"] = isSaladCloudThinkingEnabled(params.Reasoning)
+				params.ExtraParams[saladCloudChatTemplateKwargsKey] = copied
+			}
 		}
 	} else {
 		params.ExtraParams[saladCloudChatTemplateKwargsKey] = map[string]interface{}{
