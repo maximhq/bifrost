@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/bytedance/sonic"
 	bifrost "github.com/maximhq/bifrost/core"
@@ -713,6 +714,55 @@ func TestXAITranscriptionJSONErrorOn200(t *testing.T) {
 			assert.Equal(t, tc.message, bifrostErr.Error.Message)
 		})
 	}
+}
+
+// A 4xx from /v1/stt carries xAI's {"code","error"} body, which the shared OpenAI
+// transcription handler does not read. The message and code come from that body,
+// as they do for speech through ParseXAIError.
+func TestXAITranscriptionError(t *testing.T) {
+	t.Parallel()
+
+	provider := newXAITestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"code":"Client specified an invalid argument","error":"Unsupported audio format"}`))
+	})
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bifrostErr := provider.Transcription(ctx, schemas.Key{Value: *schemas.NewSecretVar("xai-test")}, &schemas.BifrostTranscriptionRequest{
+		Model: "grok-voice-transcribe-2.0",
+		Input: &schemas.TranscriptionInput{File: []byte("RIFF\x00\x00\x00\x00WAVEfake"), Filename: "a.wav"},
+	})
+	require.Nil(t, resp)
+	require.NotNil(t, bifrostErr)
+	require.NotNil(t, bifrostErr.StatusCode)
+	assert.Equal(t, http.StatusBadRequest, *bifrostErr.StatusCode)
+	require.NotNil(t, bifrostErr.Error)
+	assert.Equal(t, "Unsupported audio format", bifrostErr.Error.Message)
+	require.NotNil(t, bifrostErr.Error.Code)
+	assert.Equal(t, "Client specified an invalid argument", *bifrostErr.Error.Code)
+}
+
+// An error inside a 200 on the staged large-payload path keeps the measured latency,
+// as the same error does on the buffered path.
+func TestXAITranscriptionLargePayloadJSONErrorOn200KeepsLatency(t *testing.T) {
+	t.Parallel()
+
+	provider := newXAITestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		time.Sleep(20 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":"Some resource has been exhausted","error":"quota used up"}`))
+	})
+	staged := "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngrok-voice-transcribe-2.0\r\n" +
+		"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\x00\x00\x00\x00WAVEfake\r\n--b--\r\n"
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	stageLargePayload(ctx, staged, "multipart/form-data; boundary=b")
+	resp, bifrostErr := provider.Transcription(ctx, schemas.Key{Value: *schemas.NewSecretVar("xai-test")}, &schemas.BifrostTranscriptionRequest{Model: "grok-voice-transcribe-2.0"})
+	require.Nil(t, resp)
+	require.NotNil(t, bifrostErr)
+	assert.Equal(t, "quota used up", bifrostErr.Error.Message)
+	assert.GreaterOrEqual(t, bifrostErr.ExtraFields.Latency, int64(20))
 }
 
 // /v1/stt only answers xAI's JSON, so a plain-text format would put that body in the

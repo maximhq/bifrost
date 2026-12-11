@@ -3372,6 +3372,7 @@ func HandleOpenAITranscriptionRequest(
 				// and reports usage as duration) decode it the same way as the normal path.
 				var bifrostErr *schemas.BifrostError
 				if _, rawResponse, bifrostErr = customResponseHandler(lpResult.ResponseBody, response, nil, false, sendBackRawResponse); bifrostErr != nil {
+					bifrostErr.ExtraFields.Latency = lpResult.Latency
 					return nil, bifrostErr
 				}
 			} else if err := sonic.Unmarshal(lpResult.ResponseBody, response); err != nil {

@@ -69,3 +69,29 @@ func errorInSuccessfulBody(body []byte) *schemas.BifrostError {
 		Error:          errField,
 	}
 }
+
+// withXAIErrorShape fills the message and code of an error the shared OpenAI handlers
+// parsed from an xAI {"code","error"} body. ParseOpenAIError reads only OpenAI's nested
+// {"error":{"message",...}} envelope, so on that shape it leaves no code and a message
+// of the whole body. Errors that already carry a code, or another body, pass unchanged.
+func withXAIErrorShape(bifrostErr *schemas.BifrostError) *schemas.BifrostError {
+	if bifrostErr == nil || bifrostErr.IsBifrostError || (bifrostErr.Error != nil && bifrostErr.Error.Code != nil) {
+		return bifrostErr
+	}
+	body, ok := bifrostErr.ExtraFields.RawResponse.(map[string]interface{})
+	if !ok {
+		return bifrostErr
+	}
+	message, _ := body["error"].(string)
+	if message == "" {
+		return bifrostErr
+	}
+	if bifrostErr.Error == nil {
+		bifrostErr.Error = &schemas.ErrorField{}
+	}
+	bifrostErr.Error.Message = message
+	if code, _ := body["code"].(string); code != "" {
+		bifrostErr.Error.Code = schemas.Ptr(code)
+	}
+	return bifrostErr
+}

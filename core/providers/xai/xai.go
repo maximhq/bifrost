@@ -448,7 +448,7 @@ func (provider *XAIProvider) Transcription(ctx *schemas.BifrostContext, key sche
 	if guard != nil && guard.err != nil {
 		return nil, providerUtils.NewBifrostBadRequestError(guard.err.Error())
 	}
-	return response, bifrostErr
+	return response, withXAIErrorShape(bifrostErr)
 }
 
 // TranscriptionStream is not supported by the xAI provider.
