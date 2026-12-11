@@ -71,7 +71,7 @@ func (t DecisionType) IsQuestionType() bool {
 type DecisionInput struct {
 	Text       *string
 	Messages   []DecisionInputMessage
-	Structured interface{}
+	Structured interface{} // JSON objects decoded from the wire are json.RawMessage.
 }
 
 // IsEmpty reports whether no member is set, that is, whether the input is an
@@ -190,8 +190,10 @@ func (in *DecisionInput) UnmarshalJSON(data []byte) error {
 		in.Messages = messages
 		return nil
 	case '{':
-		var structured map[string]interface{}
-		if err := Unmarshal(trimmed, &structured); err != nil {
+		// A structured decision input carries prompt order and JSON number
+		// precision through to the provider.
+		var structured json.RawMessage
+		if err := json.Unmarshal(trimmed, &structured); err != nil {
 			return err
 		}
 		in.Structured = structured

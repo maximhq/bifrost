@@ -2,9 +2,13 @@ package typesafe
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
+	"maps"
+	"slices"
 
 	"github.com/bytedance/sonic"
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
 )
 
@@ -21,6 +25,10 @@ type TypesafeQuestion struct {
 	Type         string      `json:"type"`
 	Instructions interface{} `json:"instructions,omitempty"` // string, object, array, or absent
 	Criteria     interface{} `json:"criteria,omitempty"`     // map for noul/choice, ordered array for score; null descriptions allowed
+
+	// Zero position means the question came from an unordered Go map.
+	position    int
+	choiceOrder []string
 }
 
 // UnmarshalJSON decodes a question, reading "kind" as the type when "type" is
@@ -39,17 +47,99 @@ func (q *TypesafeQuestion) UnmarshalJSON(data []byte) error {
 	if q.Type == "" {
 		q.Type = decoded.Kind
 	}
+	if q.Type == TypesafeQuestionTypeChoice {
+		raw := gjson.GetBytes(data, "criteria")
+		if raw.IsObject() {
+			raw.ForEach(func(key, _ gjson.Result) bool {
+				q.choiceOrder = append(q.choiceOrder, key.String())
+				return true
+			})
+		}
+	}
 	return nil
+}
+
+// MarshalJSON writes choice labels in caller order while keeping Criteria
+// usable as an ordinary Go map.
+func (q TypesafeQuestion) MarshalJSON() ([]byte, error) {
+	type alias TypesafeQuestion
+	if criteria, ok := q.Criteria.(map[string]any); ok && len(q.choiceOrder) > 0 {
+		q.Criteria = q.orderedChoices(criteria)
+	}
+	return schemas.MarshalSorted(alias(q))
+}
+
+func (q TypesafeQuestion) orderedChoices(criteria map[string]any) *schemas.OrderedMap {
+	ordered := schemas.NewOrderedMapWithCapacity(len(criteria))
+	for _, key := range q.choiceOrder {
+		if description, ok := criteria[key]; ok {
+			ordered.Set(key, description)
+		}
+	}
+	if ordered.Len() < len(criteria) {
+		for _, key := range slices.Sorted(maps.Keys(criteria)) {
+			if _, exists := ordered.Get(key); !exists {
+				ordered.Set(key, criteria[key])
+			}
+		}
+	}
+	return ordered
+}
+
+// TypesafeQuestions keeps JSON question order while supporting map lookup.
+// Go maps without an input order fall back to alphabetical order.
+type TypesafeQuestions map[string]TypesafeQuestion
+
+func (q *TypesafeQuestions) UnmarshalJSON(data []byte) error {
+	var questions map[string]TypesafeQuestion
+	if err := sonic.Unmarshal(data, &questions); err != nil {
+		return err
+	}
+	position := 0
+	gjson.ParseBytes(data).ForEach(func(key, _ gjson.Result) bool {
+		name := key.String()
+		question, ok := questions[name]
+		if ok {
+			position++
+			question.position = position
+			questions[name] = question
+		}
+		return true
+	})
+	*q = questions
+	return nil
+}
+
+func (q TypesafeQuestions) namesInOrder() []string {
+	names := slices.Collect(maps.Keys(q))
+	slices.SortFunc(names, func(a, b string) int {
+		if order := cmp.Compare(q[a].position, q[b].position); order != 0 {
+			return order
+		}
+		return cmp.Compare(a, b)
+	})
+	return names
+}
+
+func (q TypesafeQuestions) MarshalJSON() ([]byte, error) {
+	if q == nil {
+		return []byte("null"), nil
+	}
+	ordered := schemas.NewOrderedMapWithCapacity(len(q))
+	for _, name := range q.namesInOrder() {
+		ordered.Set(name, q[name])
+	}
+	return ordered.MarshalJSON()
 }
 
 // TypesafeDecisionRequest is the body of POST /v1/systemone.
 type TypesafeDecisionRequest struct {
-	State       interface{}                 `json:"state"`
-	Model       string                      `json:"model"`
-	Questions   map[string]TypesafeQuestion `json:"questions"`
-	Assets      map[string]TypesafeAsset    `json:"assets,omitempty"` // images keyed by the reference written where each belongs
-	ExtraParams map[string]interface{}      `json:"-"`                // native extensions, merged onto the wire by the provider
-	stateSet    bool                        // "state" key present on decode; keeps an explicit null distinct from absent
+	State       interface{}              `json:"state"`
+	Model       string                   `json:"model"`
+	Questions   TypesafeQuestions        `json:"questions"`
+	Assets      map[string]TypesafeAsset `json:"assets,omitempty"` // images keyed by the reference written where each belongs
+	ExtraParams map[string]interface{}   `json:"-"`                // native extensions, merged onto the wire by the provider
+	stateSet    bool                     // "state" key present on decode; keeps an explicit null distinct from absent
 }
 
 // TypesafeAsset is one image of a systemone request: base64 in DataBase64, or,
@@ -85,6 +175,9 @@ func (r *TypesafeDecisionRequest) UnmarshalJSON(data []byte) error {
 		name := key.String()
 		if name == "state" {
 			r.stateSet = true
+			if value.IsObject() || value.IsArray() {
+				r.State = json.RawMessage(value.Raw)
+			}
 		}
 		if typesafeDecisionRequestKnownFields[name] {
 			return true

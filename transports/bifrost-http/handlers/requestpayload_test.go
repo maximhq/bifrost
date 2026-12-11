@@ -4,17 +4,25 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic"
+	"github.com/fasthttp/router"
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -23,6 +31,74 @@ import (
 
 type loginDecodeConfigStore struct {
 	configstore.ConfigStore
+}
+
+func TestDecisionRoutesPreserveSystemOneOrder(t *testing.T) {
+	captured := make(chan []byte, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != "POST" || r.URL.Path != "/v1/systemone" {
+			t.Errorf("unexpected upstream request: %s %s, read error %v", r.Method, r.URL.Path, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		captured <- body
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"model":"jev-latest","answers":{"z_step":{"type":"choice","choice":"proceed"},"a_confirm":{"type":"noul","noul":0.9}}}`)
+	}))
+	defer upstream.Close()
+	network := schemas.DefaultNetworkConfig
+	network.BaseURL, network.AllowPrivateNetwork = upstream.URL, true
+	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.Typesafe: {NetworkConfig: &network},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.Typesafe: {{Value: *schemas.NewSecretVar("test-key"), Models: schemas.WhiteList{"*"}, Weight: 1}},
+	})
+	clientSettings := *cfg.ClientSettings()
+	clientSettings.AllowPerRequestRawOverride = true
+	libtest.WithSettings(t, cfg, libtest.Settings{Client: &clientSettings})
+	logger := bifrost.NewNoOpLogger()
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: logger})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	handler, err := NewInferenceHandler(nil, client, cfg)
+	require.NoError(t, err)
+	routes := router.New()
+	handler.RegisterRoutes(routes)
+	integrations.NewTypesafeRouter(client, cfg, nil, logger).RegisterRoutes(routes)
+
+	const state = `{"zulu":{"z_nested":9007199254740993,"a_nested":2},"alpha":"turn 3"}`
+	const nativeQuestions = `{"z_step":{"type":"choice","criteria":{"proceed":"first","change_same_topic":"same","change_new_topic":null}},"a_confirm":{"type":"noul"}}`
+	const unifiedQuestions = `[{"type":"choice","name":"z_step","choices":[{"value":"proceed","description":"first"},{"value":"change_same_topic","description":"same"},{"value":"change_new_topic"}]},{"type":"predicate","name":"a_confirm"}]`
+	for _, tc := range []struct{ name, path, body string }{
+		{"native", "/typesafe/v1/systemone", `{"model":"typesafe/jev-latest","state":` + state + `,"questions":` + nativeQuestions + `}`},
+		{"unified", "/v1/decisions", `{"model":"typesafe/jev-latest","input":` + state + `,"questions":` + unifiedQuestions + `}`},
+		{"legacy", "/v1/decisions", `{"model":"typesafe/jev-latest","state":` + state + `,"questions":` + strings.ReplaceAll(nativeQuestions, `"type":`, `"kind":`) + `}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ctx fasthttp.RequestCtx
+			ctx.Request.SetRequestURI(tc.path)
+			ctx.Request.Header.SetMethod(http.MethodPost)
+			ctx.Request.Header.SetContentType("application/json")
+			ctx.Request.Header.Set("x-bf-send-back-raw-request", "true")
+			ctx.Request.SetBodyString(tc.body)
+			routes.Handler(&ctx)
+			require.Equal(t, http.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+			select {
+			case body := <-captured:
+				assert.Equal(t, state, gjson.GetBytes(body, "state").Raw)
+				assert.Equal(t, nativeQuestions, gjson.GetBytes(body, "questions").Raw)
+			default:
+				t.Fatal("upstream did not receive the request")
+			}
+			if tc.name != "native" {
+				wire := gjson.GetBytes(ctx.Response.Body(), "extra_fields.raw_request")
+				assert.Equal(t, state, wire.Get("state").Raw)
+				assert.Equal(t, nativeQuestions, wire.Get("questions").Raw)
+			}
+		})
+	}
 }
 
 func TestSessionLoginInvalidPayloadDoesNotExposeDecoderDetails(t *testing.T) {
@@ -967,7 +1043,7 @@ func TestPrepareChatAndResponsesRequestPromptCacheOptions(t *testing.T) {
 }
 
 // TestPrepareDecisionMapFormRequestNormalizes pins that a map-form body
-// becomes the normalized request: questions sorted by name and named after
+// becomes the normalized request: questions in wire order and named after
 // their keys, noul as predicate keeping its criteria, options as choices, and
 // score levels labelled by index, with the state as the input.
 func TestPrepareDecisionMapFormRequestNormalizes(t *testing.T) {
@@ -981,9 +1057,9 @@ func TestPrepareDecisionMapFormRequestNormalizes(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, schemas.Typesafe, req.Provider)
-	assert.Equal(t, map[string]any{"ticket": "refund"}, req.Input.Structured)
+	assert.Equal(t, json.RawMessage(`{"ticket":"refund"}`), req.Input.Structured)
 	require.Len(t, req.Questions, 3)
-	angry, category, urgency := req.Questions[0], req.Questions[1], req.Questions[2]
+	urgency, angry, category := req.Questions[0], req.Questions[1], req.Questions[2]
 	assert.Equal(t, "angry", *angry.Name)
 	assert.Equal(t, schemas.DecisionTypePredicate, angry.Type)
 	assert.Equal(t, &schemas.DecisionCriteria{True: schemas.NewDecisionText("upset")}, angry.Criteria)
@@ -1019,7 +1095,7 @@ func TestPrepareDecisionRequestReadsNormalizedBody(t *testing.T) {
 			assert.Equal(t, schemas.DecisionInputPartTypeImage, input.NonTextPartType())
 		}},
 		"structured": {`{"ticket":"refund"}`, func(t *testing.T, input schemas.DecisionInput) {
-			assert.Equal(t, map[string]interface{}{"ticket": "refund"}, input.Structured)
+			assert.Equal(t, json.RawMessage(`{"ticket":"refund"}`), input.Structured)
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {

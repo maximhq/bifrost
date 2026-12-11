@@ -688,8 +688,8 @@ type DecisionHandlerRequest struct {
 // package. It stays served for callers written against it; new callers send
 // DecisionHandlerRequest.
 type DecisionMapFormRequest struct {
-	State     interface{}                          `json:"state"`
-	Questions map[string]typesafe.TypesafeQuestion `json:"questions"`
+	State     interface{}                `json:"state"`
+	Questions typesafe.TypesafeQuestions `json:"questions"`
 	BifrostParams
 }
 
@@ -1578,8 +1578,12 @@ func prepareDecisionMapFormRequest(ctx *fasthttp.RequestCtx, config *lib.Config)
 	}
 	// An explicit null state is SDK-valid and forwarded; only an absent key is
 	// rejected here.
-	if req.State == nil && !gjson.GetBytes(ctx.PostBody(), "state").Exists() {
+	state := gjson.GetBytes(ctx.PostBody(), "state")
+	if req.State == nil && !state.Exists() {
 		return nil, fmt.Errorf("state is required for decision")
+	}
+	if state.IsObject() || state.IsArray() {
+		req.State = json.RawMessage(state.Raw)
 	}
 	if len(req.Questions) == 0 {
 		return nil, fmt.Errorf("questions are required for decision")

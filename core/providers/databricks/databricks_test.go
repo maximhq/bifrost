@@ -1763,7 +1763,9 @@ func TestDatabricksDecisionSendsAIDecideBody(t *testing.T) {
 	})
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	resp, bErr := provider.Decision(ctx, newDatabricksDecisionKey(t, server), newDatabricksDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("Checkout is down for every customer.")}))
+	request := newDatabricksDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("Checkout is down for every customer.")})
+	slices.Reverse(request.Questions[1].Choices)
+	resp, bErr := provider.Decision(ctx, newDatabricksDecisionKey(t, server), request)
 	if bErr != nil {
 		t.Fatalf("Decision returned an error: %v", bErr.Error)
 	}
@@ -1792,6 +1794,21 @@ func TestDatabricksDecisionSendsAIDecideBody(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotBody, wantBody) {
 		t.Errorf("sent body = %s, want no model and the pinned version", sent.body)
+	}
+	keys := func(object gjson.Result) []string {
+		var names []string
+		object.ForEach(func(key, _ gjson.Result) bool {
+			names = append(names, key.String())
+			return true
+		})
+		return names
+	}
+	questions := gjson.GetBytes(sent.body, "questions")
+	if got := keys(questions); !slices.Equal(got, []string{"escalate", "team", "severity"}) {
+		t.Errorf("question order = %q, want escalate, team, severity", got)
+	}
+	if got := keys(questions.Get("team.criteria")); !slices.Equal(got, []string{"engineering", "billing"}) {
+		t.Errorf("choice order = %q, want engineering, billing", got)
 	}
 
 	if resp.Model != "ai_decide" {

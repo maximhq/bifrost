@@ -87,12 +87,13 @@ func ToTypesafeDecisionRequest(request *schemas.BifrostDecisionRequest) (*Typesa
 		return nil, providerUtils.InvalidRequestErrorf("%s", err.Error())
 	}
 
-	questions := make(map[string]TypesafeQuestion, len(request.Questions))
+	questions := make(TypesafeQuestions, len(request.Questions))
 	for i, question := range request.Questions {
 		native, err := toTypesafeQuestion(names[i], question)
 		if err != nil {
 			return nil, err
 		}
+		native.position = i + 1
 		questions[names[i]] = *native
 	}
 
@@ -237,6 +238,7 @@ func toTypesafeQuestion(name string, question schemas.DecisionQuestion) (*Typesa
 		var options interface{}
 		if question.Choices != nil {
 			descriptions := make(map[string]any, len(question.Choices))
+			native.choiceOrder = make([]string, 0, len(question.Choices))
 			for i, choice := range question.Choices {
 				option, err := choice.Key()
 				if err != nil {
@@ -246,6 +248,7 @@ func toTypesafeQuestion(name string, question schemas.DecisionQuestion) (*Typesa
 					return nil, providerUtils.InvalidRequestErrorf("question %q has more than one choice %q", name, option)
 				}
 				descriptions[option] = choice.Description.Value()
+				native.choiceOrder = append(native.choiceOrder, option)
 			}
 			options = descriptions
 		}
@@ -607,18 +610,13 @@ func ToBifrostDecisionInput(state interface{}) schemas.DecisionInput {
 }
 
 // ToBifrostDecisionQuestions normalizes Typesafe's named questions into a list
-// sorted by name, each keeping its name: noul becomes predicate and keeps its
-// criteria, choice options become choices sorted by option, and score levels
+// in the caller's order, each keeping its name: noul becomes predicate and keeps
+// its criteria, choice options keep their order, and score levels
 // become levels labelled by their index. Only a structural problem is
 // rejected here (an unknown type, or criteria of the wrong shape); the
 // provider that serves the request validates the rest.
 func ToBifrostDecisionQuestions(questions map[string]TypesafeQuestion) ([]schemas.DecisionQuestion, error) {
-	names := make([]string, 0, len(questions))
-	for name := range questions {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
+	names := TypesafeQuestions(questions).namesInOrder()
 	normalized := make([]schemas.DecisionQuestion, 0, len(names))
 	for _, name := range names {
 		question := questions[name]
@@ -642,11 +640,7 @@ func ToBifrostDecisionQuestions(questions map[string]TypesafeQuestion) ([]schema
 				if !ok {
 					return nil, providerUtils.InvalidRequestErrorf("question %q criteria must be a map of descriptions", name)
 				}
-				keys := make([]string, 0, len(options))
-				for option := range options {
-					keys = append(keys, option)
-				}
-				sort.Strings(keys)
+				keys := question.orderedChoices(options).Keys()
 				converted.Choices = make([]schemas.DecisionChoice, 0, len(keys))
 				for _, option := range keys {
 					description, err := toDecisionText(options[option], "question %q criteria description for %q must be a string, object, or array", name, option)

@@ -2023,7 +2023,7 @@ func TestTypesafeAssetsRoundTrip(t *testing.T) {
 		t.Fatalf("input messages = %d, want 1", len(shared.Input.Messages))
 	}
 	parts := shared.Input.Messages[0].Content.Parts
-	if len(parts) != 4 || parts[0].Type != schemas.DecisionInputPartTypeText || !reflect.DeepEqual(parts[0].Text.Value(), map[string]interface{}{"camera": "r-cam"}) {
+	if len(parts) != 4 || parts[0].Type != schemas.DecisionInputPartTypeText || !reflect.DeepEqual(parts[0].Text.Value(), json.RawMessage(`{"camera": "r-cam"}`)) {
 		t.Fatalf("state part = %+v", parts)
 	}
 	for i, want := range []string{"r-cam", "r-palm", "r-thumb"} {
