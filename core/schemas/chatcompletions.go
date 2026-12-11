@@ -847,8 +847,8 @@ func (t *ToolFunctionParameters) HasRootProperties() bool {
 // Materialize returns parameters whose typed fields describe the schema. Raw
 // parameters are decoded into a new value; any other value is returned as is.
 // Root members the typed fields cannot hold (minProperties, $schema, vendor keys,
-// an enum that is not a list of strings) are kept as raw JSON and written back by
-// MarshalJSON, so a rewrite of the typed fields does not drop them. Decoding gives
+// an enum that is not a list of strings, a list of types) are kept as raw JSON and
+// written back by MarshalJSON, so a rewrite of the typed fields does not drop them. Decoding gives
 // up the raw passthrough, so callers use it only for a schema they must rewrite.
 func (t *ToolFunctionParameters) Materialize() (*ToolFunctionParameters, error) {
 	raw := t.RawJSON()
@@ -866,10 +866,39 @@ func (t *ToolFunctionParameters) Materialize() (*ToolFunctionParameters, error) 
 	return &typed, nil
 }
 
+// RewriteKeptMembers returns parameters whose kept root members, the ones Materialize
+// keeps as written because no typed field holds them, are what rewrite makes of them.
+// rewrite receives the members as a JSON object and reports whether it changed them.
+// Parameters without kept members, or a rewrite that changes nothing or does not return
+// an object, are returned as is. Otherwise the result is a shallow copy, so the caller's
+// parameters are not changed.
+func (t *ToolFunctionParameters) RewriteKeptMembers(rewrite func(object []byte) ([]byte, bool)) (*ToolFunctionParameters, bool) {
+	members := t.unmodeled()
+	if len(members) == 0 {
+		return t, false
+	}
+	object := make([]byte, 0, len(members)+2)
+	object = append(append(append(object, '{'), members...), '}')
+	rewritten, changed := rewrite(object)
+	if !changed {
+		return t, false
+	}
+	rewritten = bytes.TrimSpace(rewritten)
+	if len(rewritten) < 2 || rewritten[0] != '{' || !json.Valid(rewritten) {
+		return t, false
+	}
+	out := *t
+	extra := *t.extra
+	extra.unmodeledMembers = bytes.TrimSpace(rewritten[1 : len(rewritten)-1])
+	out.extra = &extra
+	return &out, true
+}
+
 // splitRawRootMembers prepares a raw schema for the typed decode. It returns the
 // document to decode, and the root members to keep as written as a comma-separated
-// member list, or nil when there are none. Members without a typed field, and an
-// enum that is not a list of strings, are kept and left out of the decode. A
+// member list, or nil when there are none. Members without a typed field, and the
+// modeled ones their typed field cannot hold (see rawMemberKept), are kept and left
+// out of the decode. A
 // boolean member of a root oneOf, anyOf or allOf, which an OrderedMap cannot hold,
 // is decoded as its object form: {} for true, and {"not":{}} for false, which
 // FlattenRootComposition reads as a member that never matches. The document is
@@ -878,14 +907,14 @@ func splitRawRootMembers(object json.RawMessage) (decode, unmodeled []byte) {
 	root := gjson.ParseBytes(object)
 	rewrite := false
 	root.ForEach(func(key, value gjson.Result) bool {
-		rewrite = rawEnumKept(key.Str, value) || hasBooleanCompositionMember(key.Str, value)
+		rewrite = rawMemberKept(key.Str, value) || hasBooleanCompositionMember(key.Str, value)
 		return !rewrite
 	})
 	var members []byte
 	root.ForEach(func(key, value gjson.Result) bool {
 		_, modeled := toolFunctionParametersKeys[key.Str]
 		switch {
-		case !modeled || rawEnumKept(key.Str, value):
+		case !modeled || rawMemberKept(key.Str, value):
 			unmodeled = appendJSONMember(unmodeled, key.Raw, value.Raw)
 		case rewrite && hasBooleanCompositionMember(key.Str, value):
 			members = appendJSONMember(members, key.Raw, objectCompositionMembers(value))
@@ -913,21 +942,25 @@ func appendJSONMember(members []byte, key, value string) []byte {
 	return append(members, value...)
 }
 
-// rawEnumKept reports whether a root member is an enum that the typed Enum field,
-// a list of strings, cannot hold. JSON Schema allows enum values of any type.
-func rawEnumKept(key string, value gjson.Result) bool {
-	if key != "enum" {
-		return false
+// rawMemberKept reports whether a modeled root member is one its typed field cannot
+// hold: an enum that is not a list of strings, since JSON Schema allows enum values of
+// any type, or a type that is not a single string, such as ["object","null"].
+func rawMemberKept(key string, value gjson.Result) bool {
+	switch key {
+	case "type":
+		return value.Type != gjson.String
+	case "enum":
+		if !value.IsArray() {
+			return true
+		}
+		kept := false
+		value.ForEach(func(_, element gjson.Result) bool {
+			kept = element.Type != gjson.String
+			return !kept
+		})
+		return kept
 	}
-	if !value.IsArray() {
-		return true
-	}
-	kept := false
-	value.ForEach(func(_, element gjson.Result) bool {
-		kept = element.Type != gjson.String
-		return !kept
-	})
-	return kept
+	return false
 }
 
 // hasBooleanCompositionMember reports whether a root oneOf, anyOf or allOf has a
@@ -1031,10 +1064,18 @@ func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 	if members := t.unmodeled(); len(members) > 0 {
-		// The only modeled key a member list can hold is an enum the typed field could not;
-		// a typed Enum set since then replaces it.
+		// The only modeled keys a member list can hold are an enum or a type the typed
+		// field could not; a typed value set since then replaces it.
 		if len(t.Enum) > 0 {
 			members = withoutJSONMember(members, "enum")
+		}
+		if t.Type != "" {
+			members = withoutJSONMember(members, "type")
+		} else if gjson.Get("{"+string(members)+"}", "type").Exists() {
+			// The typed field always writes "type", so an empty one would sit beside the kept list.
+			if trimmed, err := sjson.DeleteBytes(data, "type"); err == nil {
+				data = trimmed
+			}
 		}
 		data = appendObjectMembers(data, members)
 	}
@@ -1224,7 +1265,7 @@ func (t *ToolFunctionParameters) hasDefinedSchemaFields() bool {
 	if t == nil {
 		return false
 	}
-	if t.Type != "" || t.Description != nil || len(t.Required) > 0 || t.AdditionalProperties != nil || len(t.Enum) > 0 {
+	if t.Type != "" || t.Description != nil || t.Required != nil || t.AdditionalProperties != nil || len(t.Enum) > 0 {
 		return true
 	}
 	if t.Properties != nil || t.Defs != nil || t.Definitions != nil || t.Ref != nil {

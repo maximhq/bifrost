@@ -1,6 +1,7 @@
 package schemas
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
@@ -273,6 +274,31 @@ func TestFlattenRootCompositionBooleanMembers(t *testing.T) {
 	}
 }
 
+// A false allOf member forbids every value, so the schema can never be satisfied. It cannot be
+// flattened into an object schema that keeps that meaning, so flattening reports it.
+func TestFlattenRootCompositionFalseAllOfMember(t *testing.T) {
+	for name, schema := range map[string]string{
+		"raw false":    `{"type":"object","allOf":[false,{"properties":{"q":{"type":"string"}},"required":["q"]}]}`,
+		"typed not {}": `{"type":"object","allOf":[{"not":{}},{"properties":{"q":{"type":"string"}},"required":["q"]}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			params, err := NewRawToolFunctionParameters([]byte(schema))
+			if err != nil {
+				t.Fatalf("raw: %v", err)
+			}
+			if _, err := FlattenRootComposition(params); err == nil || !strings.Contains(err.Error(), "never") {
+				t.Fatalf("expected an error that the schema never matches, got %v", err)
+			}
+			var typed ToolFunctionParameters
+			if err := Unmarshal([]byte(schema), &typed); err == nil {
+				if _, err := FlattenRootComposition(&typed); err == nil || !strings.Contains(err.Error(), "never") {
+					t.Fatalf("typed: expected an error that the schema never matches, got %v", err)
+				}
+			}
+		})
+	}
+}
+
 // A $ref is a URI fragment holding a JSON Pointer: generic type names arrive percent-encoded
 // (typescript-json-schema writes Foo<Bar> as Foo%3CBar%3E) and "/" and "~" as ~1 and ~0.
 func TestFlattenRootCompositionDecodesRefPointers(t *testing.T) {
@@ -378,6 +404,7 @@ func BenchmarkFlattenRootComposition(b *testing.B) {
 func TestBoundRecursiveToolSchemaMaps(t *testing.T) {
 	for _, tc := range []struct {
 		name, input, path, want string
+		exact                   map[string]string // gjson path -> the number exactly as written
 	}{
 		{
 			name:  "ordinary shared reference",
@@ -412,19 +439,31 @@ func TestBoundRecursiveToolSchemaMaps(t *testing.T) {
 		{
 			name:  "integer beyond float64 precision",
 			input: `{"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"id":{"const":9007199254740993},"r":{"$ref":"#/$defs/R"}}}`,
+			path:  "properties.r.anyOf.1.additionalProperties.anyOf.0.type", want: "string",
+			exact: map[string]string{"properties.id.const": "9007199254740993"},
 		},
 		{
 			name:  "decimal beyond float64 precision",
 			input: `{"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"id":{"const":9007199254740993.0},"r":{"$ref":"#/$defs/R"}}}`,
+			path:  "properties.r.anyOf.1.additionalProperties.anyOf.0.type", want: "string",
+			exact: map[string]string{"properties.id.const": "9007199254740993.0"},
 		},
 		{
 			name:  "exponent beyond float64 precision",
 			input: `{"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"id":{"const":9.007199254740993e15},"r":{"$ref":"#/$defs/R"}}}`,
+			path:  "properties.r.anyOf.1.additionalProperties.anyOf.0.type", want: "string",
+			exact: map[string]string{"properties.id.const": "9.007199254740993e15"},
+		},
+		{
+			name:  "number beyond float64 precision in an unused definition",
+			input: `{"$defs":{"Unused":{"const":9007199254740993.0},"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"r":{"$ref":"#/$defs/R"}}}`,
+			path:  "properties.r.anyOf.1.additionalProperties.anyOf.0.type", want: "string",
 		},
 		{
 			name:  "decimals that float64 writes back the same",
 			input: `{"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"ratio":{"type":"number","minimum":0.1,"maximum":1.50,"multipleOf":1e-3},"r":{"$ref":"#/$defs/R"}}}`,
 			path:  "properties.r.anyOf.1.additionalProperties.anyOf.0.type", want: "string",
+			exact: map[string]string{"properties.ratio.minimum": "0.1", "properties.ratio.maximum": "1.50", "properties.ratio.multipleOf": "1e-3"},
 		},
 		{
 			name:  "zod json value recursing through items and additionalProperties",
@@ -454,6 +493,11 @@ func TestBoundRecursiveToolSchemaMaps(t *testing.T) {
 			if got := gjson.GetBytes(out, tc.path).String(); got != tc.want {
 				t.Fatalf("%s = %q, want %q", tc.path, got, tc.want)
 			}
+			for path, want := range tc.exact {
+				if got := gjson.GetBytes(out, path).Raw; got != want {
+					t.Fatalf("%s = %s, want %s exactly: %s", path, got, want, out)
+				}
+			}
 		})
 	}
 }
@@ -463,6 +507,19 @@ func TestBoundRecursiveToolSchemaMapsBudget(t *testing.T) {
 	raw := []byte(`{"properties":{"recursive":{"$ref":"#/$defs/R"},"large":` + nested + `},"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}}}`)
 	if out := BoundRecursiveToolSchemaMaps(raw); string(out) != string(raw) {
 		t.Fatalf("schema exceeding the depth budget should pass through unchanged, got %s", out)
+	}
+}
+
+// BenchmarkBoundRecursiveToolSchemaMaps measures the rewrite Gemini runs on a schema with a
+// recursive map: a zod JSON value type beside ordinary properties with numeric bounds.
+func BenchmarkBoundRecursiveToolSchemaMaps(b *testing.B) {
+	raw := []byte(`{"$defs":{"__schema0":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"},{"type":"array","items":{"$ref":"#/$defs/__schema0"}},{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"$ref":"#/$defs/__schema0"}}]}},` +
+		`"properties":{"value":{"$ref":"#/$defs/__schema0"},"limit":{"type":"integer","minimum":1,"maximum":100},"ratio":{"type":"number","minimum":0.1,"maximum":1.5},"query":{"type":"string","description":"Search query"}},"required":["value"],"type":"object"}`)
+	b.ReportAllocs()
+	for b.Loop() {
+		if out := BoundRecursiveToolSchemaMaps(raw); bytes.Contains(out, []byte(`"$ref"`)) {
+			b.Fatal("schema was not bounded")
+		}
 	}
 }
 

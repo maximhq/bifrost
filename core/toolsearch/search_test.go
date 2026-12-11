@@ -36,6 +36,18 @@ func TestSearchRanksByBM25(t *testing.T) {
 	assert.Len(t, search(catalog(), "weather", 1), 1)
 }
 
+// Parameter names are indexed whether the schema is typed or raw from the Go SDK.
+func TestToolDocumentIndexesRawParameterNames(t *testing.T) {
+	params, err := schemas.NewRawToolFunctionParameters([]byte(`{"type":"object","properties":{"postcode":{"type":"string"}}}`))
+	assert.NoError(t, err)
+	tool := schemas.ResponsesTool{
+		Type:                  schemas.ResponsesToolTypeFunction,
+		Name:                  schemas.Ptr("lookup_address"),
+		ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: params},
+	}
+	assert.Contains(t, toolDocument(&tool), "postcode")
+}
+
 func TestSearchFallsBackToRegex(t *testing.T) {
 	assert.Equal(t, []string{"send_email"}, searchNames(search(catalog(), "^send_", 5)))
 	assert.Empty(t, search(catalog(), "zzz", 5))

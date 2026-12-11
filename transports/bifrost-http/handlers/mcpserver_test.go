@@ -107,6 +107,20 @@ func TestConvertToolFunctionParametersToMCPInputSchemaPreservesRootComposition(t
 	}
 }
 
+// Raw parameters from the Go SDK carry the schema as bytes, not in the typed fields, so
+// tools/list must decode them rather than list the tool with no type or properties.
+func TestConvertToolFunctionParametersToMCPInputSchemaReadsRawParameters(t *testing.T) {
+	params, err := schemas.NewRawToolFunctionParameters([]byte(`{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}`))
+	require.NoError(t, err)
+
+	got := convertToolFunctionParametersToMCPInputSchema(params)
+	assert.Equal(t, "object", got.Type)
+	assert.Equal(t, []string{"city"}, got.Required)
+	city, err := json.Marshal(got.Properties["city"])
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"type":"string"}`, string(city))
+}
+
 // Forwarding upstream MCP `instructions` on the gateway's own initialize response.
 
 // fakeInstructionsToolManager reports a fixed aggregate and records the context it was asked

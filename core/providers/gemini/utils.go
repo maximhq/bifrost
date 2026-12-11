@@ -1817,7 +1817,22 @@ func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flatten
 
 // withoutEmptyRootRequired returns params without an explicit empty root required, copying
 // rather than mutating. Gemini has no strict mode that needs it, so it is omitted as before.
+// Raw parameters from the Go SDK are checked without decoding them and stay raw.
 func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.ToolFunctionParameters {
+	if raw := params.RawJSON(); raw != nil {
+		required := providerUtils.GetJSONField(raw, "required")
+		if !required.IsArray() || required.Get("#").Int() > 0 {
+			return params
+		}
+		trimmed, err := providerUtils.DeleteJSONField(raw, "required")
+		if err != nil {
+			return params
+		}
+		if rewritten, err := schemas.NewRawToolFunctionParameters(trimmed); err == nil {
+			return rewritten
+		}
+		return params
+	}
 	if params == nil || params.Required == nil || len(params.Required) > 0 {
 		return params
 	}

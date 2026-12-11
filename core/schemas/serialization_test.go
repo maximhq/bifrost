@@ -1149,6 +1149,15 @@ func TestToolFunctionParameters_RawJSON(t *testing.T) {
 	filled.Type = "object"
 	assert.Nil(t, filled.RawJSON(), "typed fields set after construction win")
 
+	// An explicit empty required is a typed field too: [] is kept for strict zero-argument tools.
+	emptyRequired, err := NewRawToolFunctionParameters([]byte(`{}`))
+	require.NoError(t, err)
+	emptyRequired.Required = []string{}
+	assert.Nil(t, emptyRequired.RawJSON(), "an explicit empty required set after construction wins")
+	out, err := Marshal(emptyRequired)
+	require.NoError(t, err)
+	assert.Equal(t, `[]`, gjson.GetBytes(out, "required").Raw, "explicit empty required lost: %s", out)
+
 	var missing *ToolFunctionParameters
 	assert.Nil(t, missing.RawJSON())
 }
@@ -1213,6 +1222,29 @@ func TestToolFunctionParameters_KeptEnum(t *testing.T) {
 		assert.Equal(t, 1, strings.Count(string(out), `"enum"`), "enum written twice: %s", out)
 		assert.Equal(t, `["b"]`, gjson.GetBytes(out, "enum").Raw, "typed enum lost: %s", out)
 	})
+}
+
+// A root type the typed field cannot hold (a list of types) is kept as written, like
+// an enum that is not a list of strings, and a typed Type set afterwards replaces it.
+// Like a kept enum, the kept member is written after the typed fields.
+func TestToolFunctionParameters_KeptType(t *testing.T) {
+	const schema = `{"type":["object","null"],"properties":{"q":{"type":"string"}},"anyOf":[{"required":["q"]}]}`
+	raw, err := NewRawToolFunctionParameters([]byte(schema))
+	require.NoError(t, err)
+	typed, err := raw.Materialize()
+	require.NoError(t, err)
+	assert.Empty(t, typed.Type)
+
+	out, err := Marshal(typed)
+	require.NoError(t, err)
+	assert.Equal(t, `{"properties":{"q":{"type":"string"}},"anyOf":[{"required":["q"]}],"type":["object","null"]}`, string(out),
+		"a list of types must survive the decode, written once")
+
+	typed.Type = "object"
+	out, err = Marshal(typed)
+	require.NoError(t, err)
+	assert.NotContains(t, string(out), `["object","null"]`, "the kept type is written beside the typed one: %s", out)
+	assert.Equal(t, `"object"`, gjson.GetBytes(out, "type").Raw, "typed type lost: %s", out)
 }
 
 func TestToolFunctionParameters_RawJSONValidation(t *testing.T) {
