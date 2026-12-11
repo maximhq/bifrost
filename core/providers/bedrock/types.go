@@ -784,7 +784,8 @@ type BedrockGuardrailTraceDetail struct {
 
 // BedrockCountTokensRequest represents a Bedrock CountTokens API request
 type BedrockCountTokensRequest struct {
-	Input struct {
+	ModelID string `json:"-"` // From URL path
+	Input   struct {
 		Converse    *BedrockConverseRequest             `json:"converse,omitempty"`
 		InvokeModel *BedrockCountTokensInvokeModelInput `json:"invokeModel,omitempty"`
 	} `json:"input"`

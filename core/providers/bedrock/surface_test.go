@@ -119,6 +119,37 @@ func TestHasBedrockCrossRegionPrefix(t *testing.T) {
 	}
 }
 
+// AWS CountTokens takes only a foundation-model id, so a cross-region profile id is
+// counted as the model it routes to.
+func TestBedrockFoundationModelID(t *testing.T) {
+	cases := []struct {
+		model string
+		want  string
+	}{
+		{"global.anthropic.claude-sonnet-4-6", "anthropic.claude-sonnet-4-6"},
+		{"us.anthropic.claude-opus-4-8", "anthropic.claude-opus-4-8"},
+		{"eu.amazon.nova-pro-v1:0", "amazon.nova-pro-v1:0"},
+		{"apac.anthropic.claude-3-5-sonnet-20241022-v2:0", "anthropic.claude-3-5-sonnet-20241022-v2:0"},
+		{"au.anthropic.claude-opus-4-6-v1", "anthropic.claude-opus-4-6-v1"},
+		{"jp.anthropic.claude-haiku-4-5-20251001-v1:0", "anthropic.claude-haiku-4-5-20251001-v1:0"},
+		{"us-gov.anthropic.claude-opus-4-8", "anthropic.claude-opus-4-8"},
+		{"in.openai.gpt-5.6-luna", "openai.gpt-5.6-luna"},
+		// The Bifrost region prefix stays in front of the foundation id.
+		{"us-west-2/global.anthropic.claude-sonnet-4-6", "us-west-2/anthropic.claude-sonnet-4-6"},
+		// Already a foundation id, or not a model id at all: unchanged.
+		{"anthropic.claude-sonnet-4-6", "anthropic.claude-sonnet-4-6"},
+		{"us-west-2/anthropic.claude-sonnet-4-6", "us-west-2/anthropic.claude-sonnet-4-6"},
+		{"openai.gpt-5.6-luna", "openai.gpt-5.6-luna"},
+		{"3dnkdwuaalc7", "3dnkdwuaalc7"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := bedrockFoundationModelID(tc.model); got != tc.want {
+			t.Errorf("bedrockFoundationModelID(%q) = %q, want %q", tc.model, got, tc.want)
+		}
+	}
+}
+
 func TestResolveBedrockSurface(t *testing.T) {
 	cases := []struct {
 		name       string

@@ -381499,6 +381499,568 @@
           }
         }
       ]
+    },
+    {
+      "name": "451. Bedrock count-tokens counts Claude Code's invokeModel body (bedrock count tokens)",
+      "description": "AWS CountTokens takes a converse or an invokeModel input. Claude Code counts with CountTokensCommand and an invokeModel body, which /bedrock/model/{id}/count-tokens refused (400 'input.converse is required'). The route now decodes it the way the invoke route does. Three more faults kept AWS from counting what it can: Bifrost sent the cross-region profile id, which AWS never counts, so every count fell back to a byte estimate (122 for a body AWS counts as 587); and AWS's count refuses output_config.effort and a tool's eager_input_streaming, which Bifrost adds for adaptive thinking and tools. Counts now go to the foundation-model id without those two fields, on every route that reaches Bedrock. Ranges bracket the exact counts AWS gave on 2026-12-09; a byte estimate lands below them. Models AWS cannot count (Claude 4.8 and 5.x, Nova) still get an estimate. AWS's count also validates thinking signatures, so a foreign one is refused and Bifrost's strip-and-retry heals it, which the signature row pins through its log row.",
+      "item": [
+        {
+          "name": "global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a Claude Code invokeModel body exactly - bedrock count tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var count = null;",
+                  "try { count = pm.response.json().inputTokens; } catch (e) { count = null; }",
+                  "pm.test('global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a Claude Code invokeModel body exactly - bedrock count tokens: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a Claude Code invokeModel body exactly - bedrock count tokens: AWS counted it (605), not a byte estimate (about 140)', function () {",
+                  "  pm.expect(count, 'inputTokens missing: ' + txt.slice(0, 400)).to.be.a('number');",
+                  "  pm.expect(count, 'got ' + count + ', want 550-660: ' + txt.slice(0, 400)).to.be.within(550, 660);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": {\n    \"invokeModel\": {\n      \"body\": \"eyJhbnRocm9waWNfdmVyc2lvbiI6ImJlZHJvY2stMjAyMy0wNS0zMSIsIm1heF90b2tlbnMiOjEsInN5c3RlbSI6W3sidHlwZSI6InRleHQiLCJ0ZXh0IjoiWW91IGFyZSBDbGF1ZGUgQ29kZS4ifV0sInRvb2xzIjpbeyJuYW1lIjoiQmFzaCIsImRlc2NyaXB0aW9uIjoiUnVuIGEgc2hlbGwgY29tbWFuZCIsImlucHV0X3NjaGVtYSI6eyJ0eXBlIjoib2JqZWN0IiwicHJvcGVydGllcyI6eyJjb21tYW5kIjp7InR5cGUiOiJzdHJpbmcifX0sInJlcXVpcmVkIjpbImNvbW1hbmQiXX19XSwidGhpbmtpbmciOnsidHlwZSI6ImFkYXB0aXZlIn0sIm1lc3NhZ2VzIjpbeyJyb2xlIjoidXNlciIsImNvbnRlbnQiOiJIZWxsbyB0aGVyZSwgaG93IGFyZSB5b3UgZG9pbmcgdG9kYXk/In1dfQ==\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-4-6/count-tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-4-6",
+                "count-tokens"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a Claude Code invokeModel body on a foundation id - bedrock count tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var count = null;",
+                  "try { count = pm.response.json().inputTokens; } catch (e) { count = null; }",
+                  "pm.test('anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a Claude Code invokeModel body on a foundation id - bedrock count tokens: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a Claude Code invokeModel body on a foundation id - bedrock count tokens: AWS counted it (605)', function () {",
+                  "  pm.expect(count, 'inputTokens missing: ' + txt.slice(0, 400)).to.be.a('number');",
+                  "  pm.expect(count, 'got ' + count + ', want 550-660: ' + txt.slice(0, 400)).to.be.within(550, 660);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": {\n    \"invokeModel\": {\n      \"body\": \"eyJhbnRocm9waWNfdmVyc2lvbiI6ImJlZHJvY2stMjAyMy0wNS0zMSIsIm1heF90b2tlbnMiOjEsInN5c3RlbSI6W3sidHlwZSI6InRleHQiLCJ0ZXh0IjoiWW91IGFyZSBDbGF1ZGUgQ29kZS4ifV0sInRvb2xzIjpbeyJuYW1lIjoiQmFzaCIsImRlc2NyaXB0aW9uIjoiUnVuIGEgc2hlbGwgY29tbWFuZCIsImlucHV0X3NjaGVtYSI6eyJ0eXBlIjoib2JqZWN0IiwicHJvcGVydGllcyI6eyJjb21tYW5kIjp7InR5cGUiOiJzdHJpbmcifX0sInJlcXVpcmVkIjpbImNvbW1hbmQiXX19XSwidGhpbmtpbmciOnsidHlwZSI6ImFkYXB0aXZlIn0sIm1lc3NhZ2VzIjpbeyJyb2xlIjoidXNlciIsImNvbnRlbnQiOiJIZWxsbyB0aGVyZSwgaG93IGFyZSB5b3UgZG9pbmcgdG9kYXk/In1dfQ==\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/anthropic.claude-sonnet-4-6/count-tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "anthropic.claude-sonnet-4-6",
+                "count-tokens"
+              ]
+            }
+          }
+        },
+        {
+          "name": "global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts an invokeModel body with tool search and context management - bedrock count tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var count = null;",
+                  "try { count = pm.response.json().inputTokens; } catch (e) { count = null; }",
+                  "pm.test('global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts an invokeModel body with tool search and context management - bedrock count tokens: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts an invokeModel body with tool search and context management - bedrock count tokens: AWS counted it (754)', function () {",
+                  "  pm.expect(count, 'inputTokens missing: ' + txt.slice(0, 400)).to.be.a('number');",
+                  "  pm.expect(count, 'got ' + count + ', want 700-810: ' + txt.slice(0, 400)).to.be.within(700, 810);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": {\n    \"invokeModel\": {\n      \"body\": \"eyJhbnRocm9waWNfdmVyc2lvbiI6ImJlZHJvY2stMjAyMy0wNS0zMSIsIm1heF90b2tlbnMiOjEsImFudGhyb3BpY19iZXRhIjpbInRvb2wtc2VhcmNoLXRvb2wtMjAyNS0xMC0xOSIsImNvbnRleHQtbWFuYWdlbWVudC0yMDI1LTA2LTI3Il0sImNvbnRleHRfbWFuYWdlbWVudCI6eyJlZGl0cyI6W3sidHlwZSI6ImNsZWFyX3RoaW5raW5nXzIwMjUxMDE1Iiwia2VlcCI6ImFsbCJ9XX0sInRoaW5raW5nIjp7InR5cGUiOiJhZGFwdGl2ZSJ9LCJ0b29scyI6W3sidHlwZSI6InRvb2xfc2VhcmNoX3Rvb2xfcmVnZXhfMjAyNTExMTkiLCJuYW1lIjoidG9vbF9zZWFyY2hfdG9vbF9yZWdleCJ9LHsibmFtZSI6IkJhc2giLCJkZXNjcmlwdGlvbiI6IlJ1biIsImlucHV0X3NjaGVtYSI6eyJ0eXBlIjoib2JqZWN0In0sImRlZmVyX2xvYWRpbmciOnRydWV9XSwibWVzc2FnZXMiOlt7InJvbGUiOiJ1c2VyIiwiY29udGVudCI6IkhlbGxvIHRoZXJlIn1dfQ==\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-4-6/count-tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-4-6",
+                "count-tokens"
+              ]
+            }
+          }
+        },
+        {
+          "name": "global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/count-tokens answers an invokeModel body AWS cannot count - bedrock count tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var count = null;",
+                  "try { count = pm.response.json().inputTokens; } catch (e) { count = null; }",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/count-tokens answers an invokeModel body AWS cannot count - bedrock count tokens: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/count-tokens answers an invokeModel body AWS cannot count - bedrock count tokens: a count comes back (an estimate while AWS cannot count Claude 5)', function () {",
+                  "  pm.expect(count, 'inputTokens missing: ' + txt.slice(0, 400)).to.be.a('number');",
+                  "  pm.expect(count, 'got ' + count + ', want 1-2000: ' + txt.slice(0, 400)).to.be.within(1, 2000);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": {\n    \"invokeModel\": {\n      \"body\": \"eyJhbnRocm9waWNfdmVyc2lvbiI6ImJlZHJvY2stMjAyMy0wNS0zMSIsIm1heF90b2tlbnMiOjEsInN5c3RlbSI6W3sidHlwZSI6InRleHQiLCJ0ZXh0IjoiWW91IGFyZSBDbGF1ZGUgQ29kZS4ifV0sInRvb2xzIjpbeyJuYW1lIjoiQmFzaCIsImRlc2NyaXB0aW9uIjoiUnVuIGEgc2hlbGwgY29tbWFuZCIsImlucHV0X3NjaGVtYSI6eyJ0eXBlIjoib2JqZWN0IiwicHJvcGVydGllcyI6eyJjb21tYW5kIjp7InR5cGUiOiJzdHJpbmcifX0sInJlcXVpcmVkIjpbImNvbW1hbmQiXX19XSwidGhpbmtpbmciOnsidHlwZSI6ImFkYXB0aXZlIn0sIm1lc3NhZ2VzIjpbeyJyb2xlIjoidXNlciIsImNvbnRlbnQiOiJIZWxsbyB0aGVyZSwgaG93IGFyZSB5b3UgZG9pbmcgdG9kYXk/In1dfQ==\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-5-5/count-tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-5-5",
+                "count-tokens"
+              ]
+            }
+          }
+        },
+        {
+          "name": "global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens heals an invokeModel body replaying a foreign thinking signature - bedrock count tokens",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('countTokensSignatureId', 'count-tokens-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var count = null;",
+                  "try { count = pm.response.json().inputTokens; } catch (e) { count = null; }",
+                  "pm.test('global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens heals an invokeModel body replaying a foreign thinking signature - bedrock count tokens: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens heals an invokeModel body replaying a foreign thinking signature - bedrock count tokens: AWS counted the history without the refused block (51)', function () {",
+                  "  pm.expect(count, 'inputTokens missing: ' + txt.slice(0, 400)).to.be.a('number');",
+                  "  pm.expect(count, 'got ' + count + ', want 40-70: ' + txt.slice(0, 400)).to.be.within(40, 70);",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Bounded: thirty reads a second apart.",
+                  "var requestId = pm.variables.get('countTokensSignatureId');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens heals an invokeModel body replaying a foreign thinking signature - bedrock count tokens: healed by one strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'AWS refuses the foreign signature, so the count needs exactly one stripped retry').to.equal(1);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens heals an invokeModel body replaying a foreign thinking signature - bedrock count tokens: log row appeared', function () { pm.expect.fail('log ' + requestId + ' never appeared: ' + (err ? String(err) : (res.code + ' ' + res.text()))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{countTokensSignatureId}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": {\n    \"invokeModel\": {\n      \"body\": \"eyJhbnRocm9waWNfdmVyc2lvbiI6ImJlZHJvY2stMjAyMy0wNS0zMSIsIm1heF90b2tlbnMiOjEsInRoaW5raW5nIjp7InR5cGUiOiJhZGFwdGl2ZSJ9LCJtZXNzYWdlcyI6W3sicm9sZSI6InVzZXIiLCJjb250ZW50IjoiaGkifSx7InJvbGUiOiJhc3Npc3RhbnQiLCJjb250ZW50IjpbeyJ0eXBlIjoidGhpbmtpbmciLCJ0aGlua2luZyI6ImhtbSIsInNpZ25hdHVyZSI6IkFBQUFib2d1cyJ9LHsidHlwZSI6InRleHQiLCJ0ZXh0IjoiaGVsbG8ifV19LHsicm9sZSI6InVzZXIiLCJjb250ZW50IjoiYWdhaW4ifV19\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-4-6/count-tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-4-6",
+                "count-tokens"
+              ]
+            }
+          }
+        },
+        {
+          "name": "global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a converse body with a tool exactly - bedrock count tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var count = null;",
+                  "try { count = pm.response.json().inputTokens; } catch (e) { count = null; }",
+                  "pm.test('global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a converse body with a tool exactly - bedrock count tokens: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a converse body with a tool exactly - bedrock count tokens: AWS counted it (587), not a byte estimate (122)', function () {",
+                  "  pm.expect(count, 'inputTokens missing: ' + txt.slice(0, 400)).to.be.a('number');",
+                  "  pm.expect(count, 'got ' + count + ', want 530-640: ' + txt.slice(0, 400)).to.be.within(530, 640);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": {\n    \"converse\": {\n      \"system\": [\n        {\n          \"text\": \"You are Claude Code.\"\n        }\n      ],\n      \"messages\": [\n        {\n          \"role\": \"user\",\n          \"content\": [\n            {\n              \"text\": \"Hello there, how are you doing today?\"\n            }\n          ]\n        }\n      ],\n      \"toolConfig\": {\n        \"tools\": [\n          {\n            \"toolSpec\": {\n              \"name\": \"Bash\",\n              \"description\": \"Run a shell command\",\n              \"inputSchema\": {\n                \"json\": {\n                  \"type\": \"object\",\n                  \"properties\": {\n                    \"command\": {\n                      \"type\": \"string\"\n                    }\n                  },\n                  \"required\": [\n                    \"command\"\n                  ]\n                }\n              }\n            }\n          }\n        ]\n      }\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-4-6/count-tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-4-6",
+                "count-tokens"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a converse body with adaptive thinking - bedrock count tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var count = null;",
+                  "try { count = pm.response.json().inputTokens; } catch (e) { count = null; }",
+                  "pm.test('anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a converse body with adaptive thinking - bedrock count tokens: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a converse body with adaptive thinking - bedrock count tokens: AWS counted it (44) instead of refusing output_config.effort', function () {",
+                  "  pm.expect(count, 'inputTokens missing: ' + txt.slice(0, 400)).to.be.a('number');",
+                  "  pm.expect(count, 'got ' + count + ', want 38-52: ' + txt.slice(0, 400)).to.be.within(38, 52);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": {\n    \"converse\": {\n      \"messages\": [\n        {\n          \"role\": \"user\",\n          \"content\": [\n            {\n              \"text\": \"Hello there\"\n            }\n          ]\n        }\n      ],\n      \"additionalModelRequestFields\": {\n        \"thinking\": {\n          \"type\": \"adaptive\"\n        }\n      }\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/anthropic.claude-sonnet-4-6/count-tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "anthropic.claude-sonnet-4-6",
+                "count-tokens"
+              ]
+            }
+          }
+        },
+        {
+          "name": "us.amazon.nova-pro-v1:0 /bedrock/model/{id}/count-tokens still answers a model AWS cannot count - bedrock count tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var count = null;",
+                  "try { count = pm.response.json().inputTokens; } catch (e) { count = null; }",
+                  "pm.test('us.amazon.nova-pro-v1:0 /bedrock/model/{id}/count-tokens still answers a model AWS cannot count - bedrock count tokens: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('us.amazon.nova-pro-v1:0 /bedrock/model/{id}/count-tokens still answers a model AWS cannot count - bedrock count tokens: a count comes back (an estimate)', function () {",
+                  "  pm.expect(count, 'inputTokens missing: ' + txt.slice(0, 400)).to.be.a('number');",
+                  "  pm.expect(count, 'got ' + count + ', want 1-200: ' + txt.slice(0, 400)).to.be.within(1, 200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": {\n    \"converse\": {\n      \"messages\": [\n        {\n          \"role\": \"user\",\n          \"content\": [\n            {\n              \"text\": \"Hello there\"\n            }\n          ]\n        }\n      ]\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/us.amazon.nova-pro-v1:0/count-tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "us.amazon.nova-pro-v1:0",
+                "count-tokens"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens refuses a body with neither input form - bedrock count tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('[EXPECT-400] global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens refuses a body with neither input form - bedrock count tokens: refused as the caller input', function () {",
+                  "  pm.expect(pm.response.code, 'want 400: ' + txt.slice(0, 400)).to.eql(400);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": {}\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-4-6/count-tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-4-6",
+                "count-tokens"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-4-6 /anthropic/v1/messages/count_tokens counts thinking and a tool exactly - bedrock count tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var count = null;",
+                  "try { count = pm.response.json().input_tokens; } catch (e) { count = null; }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-4-6 /anthropic/v1/messages/count_tokens counts thinking and a tool exactly - bedrock count tokens: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-4-6 /anthropic/v1/messages/count_tokens counts thinking and a tool exactly - bedrock count tokens: AWS counted it (605), not a byte estimate', function () {",
+                  "  pm.expect(count, 'input_tokens missing: ' + txt.slice(0, 400)).to.be.a('number');",
+                  "  pm.expect(count, 'got ' + count + ', want 550-660: ' + txt.slice(0, 400)).to.be.within(550, 660);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-4-6\",\n  \"system\": [\n    {\n      \"type\": \"text\",\n      \"text\": \"You are Claude Code.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"name\": \"Bash\",\n      \"description\": \"Run a shell command\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"command\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"command\"\n        ]\n      }\n    }\n  ],\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Hello there, how are you doing today?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages/count_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages",
+                "count_tokens"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses/input_tokens counts reasoning and a tool exactly - bedrock count tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var count = null;",
+                  "try { count = pm.response.json().input_tokens; } catch (e) { count = null; }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses/input_tokens counts reasoning and a tool exactly - bedrock count tokens: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses/input_tokens counts reasoning and a tool exactly - bedrock count tokens: AWS counted it (605), not a byte estimate', function () {",
+                  "  pm.expect(count, 'input_tokens missing: ' + txt.slice(0, 400)).to.be.a('number');",
+                  "  pm.expect(count, 'got ' + count + ', want 550-660: ' + txt.slice(0, 400)).to.be.within(550, 660);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-4-6\",\n  \"instructions\": \"You are Claude Code.\",\n  \"input\": \"Hello there, how are you doing today?\",\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"Bash\",\n      \"description\": \"Run a shell command\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"command\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"command\"\n        ]\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/input_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "input_tokens"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

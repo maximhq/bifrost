@@ -4318,7 +4318,8 @@ func (provider *BedrockProvider) getModelPathAndRegion(ctx *schemas.BifrostConte
 // search) is counted with that same native Anthropic body under "invokeModel",
 // so the count matches what the model will be billed for and the Converse
 // converter never sees features it cannot express. Everything else keeps the
-// Converse shape.
+// Converse shape. Fields CountTokens refuses but the inference APIs accept are
+// dropped (dropCountTokensRefusedFields).
 func (provider *BedrockProvider) buildCountTokensBody(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) ([]byte, error) {
 	countTokensReq := &BedrockCountTokensRequest{}
 	if responsesUsesAnthropicInvokePath(ctx, request) {
@@ -4330,6 +4331,9 @@ func (provider *BedrockProvider) buildCountTokensBody(ctx *schemas.BifrostContex
 		if bifrostErr != nil {
 			return nil, fmt.Errorf("build InvokeModel body for count-tokens: %s", bifrostErr.Error.Message)
 		}
+		if body, err = dropCountTokensRefusedFields(body, "output_config"); err != nil {
+			return nil, err
+		}
 		countTokensReq.Input.InvokeModel = &BedrockCountTokensInvokeModelInput{Body: body}
 		return providerUtils.MarshalSorted(countTokensReq)
 	}
@@ -4338,7 +4342,11 @@ func (provider *BedrockProvider) buildCountTokensBody(ctx *schemas.BifrostContex
 		return nil, err
 	}
 	countTokensReq.Input.Converse = converseReq
-	return providerUtils.MarshalSorted(countTokensReq)
+	body, err := providerUtils.MarshalSorted(countTokensReq)
+	if err != nil {
+		return nil, err
+	}
+	return dropCountTokensRefusedFields(body, "input.converse.additionalModelRequestFields.output_config")
 }
 
 func (provider *BedrockProvider) CountTokens(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
@@ -4356,8 +4364,14 @@ func (provider *BedrockProvider) CountTokens(ctx *schemas.BifrostContext, key sc
 		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderRequestMarshal, err)
 	}
 
-	// Format the path with proper model identifier
-	path, _ := provider.getModelPathAndRegion(ctx, "count-tokens", request.Model, key)
+	// AWS counts only under a foundation-model id and refuses every inference profile
+	// ("doesn't support counting tokens"), so a cross-region id is counted as the model it
+	// routes to. An ARN hides its model, so it keeps its own path.
+	countModel := request.Model
+	if resolveBedrockARN(ctx, key) == "" {
+		countModel = bedrockFoundationModelID(request.Model)
+	}
+	path, _ := provider.getModelPathAndRegion(ctx, "count-tokens", countModel, key)
 
 	// Send the request
 	responseBody, latency, providerResponseHeaders, bifrostErr := provider.completeRequest(ctx, jsonData, path, key, request.Model)
