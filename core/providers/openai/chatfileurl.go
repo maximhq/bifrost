@@ -168,7 +168,7 @@ func resolveChatFileURLs(
 			mediaType, encoded, err := fetchURL(fetchCtx, *file.FileURL)
 			if err != nil {
 				return fmt.Errorf("failed to fetch document at %s for messages[%d].content[%d]: %w",
-					*file.FileURL, i, j, err)
+					providerUtils.RedactURLForError(*file.FileURL), i, j, err)
 			}
 
 			fileData, filename := buildChatFileFromFetch(mediaType, encoded, *file.FileURL)

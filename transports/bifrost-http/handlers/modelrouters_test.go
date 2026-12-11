@@ -19,6 +19,7 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/complexity/suggest"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"gorm.io/gorm"
 )
 
@@ -946,7 +947,7 @@ func TestModelRouterReloadFailures(t *testing.T) {
 		{"reset", h.resetModelRouter, "", support, "Model router reset", func(t *testing.T) {
 			assert.Equal(t, builtIn.Normalized().Keywords, read(t, "support").Keywords, "the built-in phrases are stored")
 		}},
-		{"delete", h.deleteModelRouter, "", support, "", func(t *testing.T) {
+		{"delete", h.deleteModelRouter, "", support, "Model router deleted", func(t *testing.T) {
 			_, err := store.GetModelRouter(context.Background(), "support")
 			assert.ErrorIs(t, err, configstore.ErrNotFound, "the router is deleted")
 			assert.Equal(t, []string{"support"}, manager.removedRouters)
@@ -957,13 +958,8 @@ func TestModelRouterReloadFailures(t *testing.T) {
 			status, body := call(t, step.handler, step.body, step.params)
 			assert.Equal(t, fasthttp.StatusInternalServerError, status, "%v", body)
 			message := modelRouterErrorMessage(body)
-			if step.saved != "" {
-				assert.Equal(t, step.saved+" in database but failed to reload in-memory state", message)
-				assert.NotContains(t, message, "plugin is restarting", "the answer carries no error text")
-			} else {
-				assert.Contains(t, message, "plugin is restarting", "the answer says why the router is not served")
-				assert.Contains(t, message, "please restart bifrost to sync with the database")
-			}
+			assert.Equal(t, step.saved+" in database but failed to reload in-memory state", message)
+			assert.NotContains(t, message, "plugin is restarting", "the answer carries no error text")
 			step.stored(t)
 		})
 	}
@@ -1293,23 +1289,28 @@ func supportRouterWithFailingReadBack(t *testing.T, readBackErr error, failReadB
 
 // TestModelRouterWritesAnswerARouterGoneOrUnreadableOnReadBackAsAReadDoes checks every router write
 // whose read-back finds the router gone or stored in a form this version cannot read: it answers
-// 404 or 409 after one read, as reading the router does, and records the write's change.
+// 404 or 409, as reading the router does, and records the write's change. A router stored in a form
+// this version cannot read is answered after one read, since reading it again cannot change it. A
+// router not found is read again lib.DBLookupMaxRetries times first, as every read-back of a row it
+// does not find is (lib.ReadDBRowWithRetries): it cannot tell a row deleted since the write from one
+// this database does not show yet.
 func TestModelRouterWritesAnswerARouterGoneOrUnreadableOnReadBackAsAReadDoes(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		err    error
-		status int
+		name      string
+		err       error
+		status    int
+		readBacks int
 	}{
-		{"gone", configstore.ErrNotFound, fasthttp.StatusNotFound},
-		{"unreadable", fmt.Errorf("%w: model router %q simple phrases", configstore.ErrConfigUnreadable, "support"), fasthttp.StatusConflict},
+		{"gone", configstore.ErrNotFound, fasthttp.StatusNotFound, 1 + lib.DBLookupMaxRetries},
+		{"unreadable", fmt.Errorf("%w: model router %q simple phrases", configstore.ErrConfigUnreadable, "support"), fasthttp.StatusConflict, 1},
 	} {
 		for _, route := range modelRouterWriteRoutes {
 			t.Run(tc.name+"/"+route.event, func(t *testing.T) {
 				h, failing := supportRouterWithFailingReadBack(t, tc.err, 100)
 				ctx := runWithParams(route.handler(h), route.body, route.params)
 				requireStatus(t, ctx, tc.status)
-				if failing.readBacks != 1 {
-					t.Fatalf("read the router back %d times, want once", failing.readBacks)
+				if failing.readBacks != tc.readBacks {
+					t.Fatalf("read the router back %d times, want %d", failing.readBacks, tc.readBacks)
 				}
 				if changes := liveAuditChanges(ctx); len(changes) != 1 || changes[0].EventName != route.event {
 					t.Fatalf("want one %s change, got %+v", route.event, changes)
