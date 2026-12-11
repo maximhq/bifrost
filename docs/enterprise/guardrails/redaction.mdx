@@ -43,6 +43,8 @@ Noma Security uses **Noma-controlled, Bifrost-applied redaction**. The Runtime P
 
 Dash Security uses **provider-managed transformation**. A **Redact data** action in a Dash Interactions policy returns the masked prompt or response text, and Bifrost applies it to the request or response. Dash profiles do not expose Bifrost `action`, strategy, or mode settings. See [Dash Security](/integrations/guardrails/dash-security).
 
+Wingback uses **provider-managed transformation**. A **Mask** action in the protection group attached to your Wingback integration returns the masked prompt, response, or tool content, and Bifrost applies it to the request or response. Wingback profiles do not expose Bifrost `action`, strategy, or mode settings. See [Wingback](/integrations/guardrails/wingback).
+
 ## Actions
 
 The `action` field controls what happens when the provider finds sensitive text.

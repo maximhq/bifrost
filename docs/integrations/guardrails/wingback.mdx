@@ -1,0 +1,205 @@
+---
+title: "Wingback"
+description: "Use Wingback protection groups with Bifrost Enterprise to monitor, mask, or block sensitive data in LLM prompts, responses, and MCP tool calls."
+icon: "/media/wingback-logo-nav.svg"
+---
+
+## Overview
+
+Bifrost Enterprise supports **Wingback** as a third-party guardrail provider for LLM prompts, model responses, and MCP tool calls.
+
+Wingback owns the policy. You choose the entities and policies to detect in a **protection group** in the Wingback console, attach it to your Bifrost integration, and set the integration's mode. Attach a Wingback profile to a Bifrost rule to choose which traffic Wingback checks. Bifrost then enforces Wingback's decision inline.
+
+| Wingback outcome | Bifrost behavior |
+|------------------|------------------|
+| **Allow** | The request or response continues unchanged. |
+| **Detection in Monitor mode** | The request or response continues unchanged. Bifrost logs the detection with the entity types Wingback found, for example `EMAIL_ADDRESS`, and the finding appears in Wingback's Security Center. |
+| **Mask** | Bifrost replaces the content with the redacted copy Wingback returns, for example `My email is <EMAIL_ADDRESS>`. |
+| **Block** | Bifrost rejects the request, or replaces the response, with a guardrail intervention. |
+
+<Note>
+  If Wingback can't be reached, times out, or returns no usable decision, the rule's **Block when guardrail is unavailable** setting decides whether the traffic is blocked or let through. See [Provider Failures](/enterprise/guardrails#provider-failures).
+</Note>
+
+## Prerequisites
+
+- Bifrost Enterprise with guardrails enabled
+- A Wingback tenant with permission to manage **AI Runtime** > **Gateway** and to view findings in **Security Center**
+- Network egress from Bifrost to `https://api.wingback.ai` over HTTPS
+
+## Set Up Wingback
+
+### Create the Bifrost Integration
+
+1. Sign in at [platform.wingback.ai](https://platform.wingback.ai) and open **AI Runtime** > **Gateway** > **External Gateways**.
+2. Click **Add external gateway** and select **Bifrost**.
+3. Enter a descriptive **Name**, for example `Production Bifrost`.
+4. Choose the **Mode**:
+   - **Monitor** scans traffic and records findings without changing it. Start here while you validate your setup.
+   - **Enforce** applies the protection group's actions: matching content is masked or blocked.
+5. Under **Protect with**, attach the protection group with the policies and entities you want on this traffic, such as email addresses or government IDs.
+6. Optionally set **Gateway UI URL** to your Bifrost dashboard URL. Findings in Wingback then link back to Bifrost with **Open in Gateway**.
+7. Set the key expiry your security policy requires, finish creating the integration, and copy the one-time **integration API key**. Store it in your secrets manager.
+
+The integration API key decides the tenant, mode, and protection group for every check, so you can switch between Monitor and Enforce in Wingback without changing Bifrost.
+
+<Tip>
+  Use **Test connectivity** from the integration's menu to check Wingback's detection pipeline for your tenant before you connect Bifrost.
+</Tip>
+
+## How It Works
+
+1. Create a Bifrost provider configuration with `provider_name: "wingback"`.
+2. Attach it to a guardrail rule that applies to `input`, `output`, or `both`, or to an MCP rule.
+3. Bifrost sends Wingback a check through the Wingback Guard API (`POST <base_url>/guard`) at each stage the rule covers:
+   - **Prompt:** before the model call, Bifrost sends the conversation within the rule's history setting, including tool calls, tool results, and the tools the request declares.
+   - **Response:** after the model call, Bifrost sends the completed response, including its tool calls.
+   - **MCP tool call:** before an MCP tool runs, Bifrost sends the tool call and its arguments. After the tool returns, an MCP rule's output stage sends the tool result.
+4. Wingback evaluates the protection group attached to the integration and returns allow, mask, or block. Bifrost applies the decision to the matching prompt, response, or tool call.
+
+When Wingback blocks, Bifrost returns HTTP `400` with `type: "guardrail_intervention"`. An input rule stops the request before it reaches the model. A blocked stream ends with the same error.
+
+### Streaming Responses
+
+For streaming requests, an output rule with Wingback holds the response until generation completes. Wingback checks the complete response once. Bifrost then releases the allowed or masked response, or ends the stream with the guardrail intervention. See [Streaming Output Guardrails](/enterprise/guardrails#streaming-output-guardrails).
+
+### Matching Findings to Bifrost Logs
+
+Each check carries a request ID made from the Bifrost request ID and a short suffix, so several checks for one request stay distinct. Bifrost records that request ID with each Wingback decision in its guardrail logs.
+
+Each check also carries labels with the Bifrost request ID, the ID and name of the authenticated Bifrost user behind the request, and the model and provider.
+
+## Configuration Fields
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `api_key` | string | Yes | - | Integration API key of your Wingback Bifrost integration. Supports `env.WINGBACK_API_KEY`. |
+| `base_url` | string | No | `https://api.wingback.ai/connectors/v1` | Wingback Guard API base URL. Bifrost sends checks to `<base_url>/guard` and verifies the key at `<base_url>/guard/verify`. Supports `env.WINGBACK_BASE_URL`. Changing it on a saved profile requires re-entering `api_key`. |
+| `timeout` | integer | No | `30` | Seconds Bifrost waits for each Wingback check. The rule's timeout still bounds the whole evaluation. |
+
+## Configure Bifrost
+
+<Tabs group="wingback-config">
+<Tab title="Web UI">
+
+1. Go to **Guardrails** > **Providers**.
+2. Select **Wingback** and click **Add new configuration**.
+3. Enter a descriptive **Name**.
+4. Paste the **API Key** of your Wingback integration. Leave **Base URL** at its default unless Wingback gives you a different endpoint.
+5. Optionally change **Timeout (seconds)**. It defaults to `30`.
+6. Turn on **Enabled** and click **Verify and Save**. Verification checks the API key with Wingback.
+7. Under **Guardrails** > **Rules**, attach the saved Wingback profile to an input, output, or both-phase rule, or to an MCP rule.
+
+</Tab>
+<Tab title="API">
+
+Create the Wingback provider configuration with the management API:
+
+```bash
+curl -X POST http://localhost:8080/api/guardrails/wingback \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "wingback-production",
+    "enabled": true,
+    "config": {
+      "api_key": "env.WINGBACK_API_KEY",
+      "timeout": 30
+    }
+  }'
+```
+
+Fetch the generated configuration ID:
+
+```bash
+curl -X GET http://localhost:8080/api/guardrails/wingback
+```
+
+Attach it to a rule by referencing `wingback:<id>` in `selectedGuardrailProfiles`:
+
+```bash
+curl -X POST http://localhost:8080/api/guardrails/rules \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "wingback-all-traffic",
+    "description": "Apply Wingback protection to prompts and responses",
+    "enabled": true,
+    "celExpression": "true",
+    "applyTo": "both",
+    "samplingRate": 100,
+    "timeout": 60,
+    "selectedGuardrailProfiles": ["wingback:28"]
+  }'
+```
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "guardrails_config": {
+    "guardrail_providers": [
+      {
+        "id": 28,
+        "provider_name": "wingback",
+        "policy_name": "wingback-production",
+        "enabled": true,
+        "timeout": 30,
+        "config": {
+          "api_key": "env.WINGBACK_API_KEY"
+        }
+      }
+    ],
+    "guardrail_rules": [
+      {
+        "id": 281,
+        "name": "wingback-all-traffic",
+        "description": "Apply Wingback protection to prompts and responses",
+        "enabled": true,
+        "cel_expression": "true",
+        "apply_to": "both",
+        "sampling_rate": 100,
+        "timeout": 60,
+        "provider_config_ids": [28]
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+<Tab title="Helm">
+
+```yaml
+bifrost:
+  guardrails:
+    providers:
+      - id: 28
+        provider_name: "wingback"
+        policy_name: "wingback-production"
+        enabled: true
+        timeout: 30
+        config:
+          api_key: "env.WINGBACK_API_KEY"
+
+    rules:
+      - id: 281
+        name: "wingback-all-traffic"
+        description: "Apply Wingback protection to prompts and responses"
+        enabled: true
+        cel_expression: "true"
+        apply_to: "both"
+        sampling_rate: 100
+        timeout: 60
+        provider_config_ids: [28]
+```
+
+</Tab>
+</Tabs>
+
+## Supported Content
+
+- **Prompts and responses:** Mask rewrites prompt and response text, including tool-call arguments.
+- **Tool results:** Shell output, MCP tool results, and other tool results that an agent sends back to the model are checked with the next prompt, within the rule's history setting.
+- **MCP tool calls:** To check MCP tool executions before they run and their results after they return, attach the Wingback profile to a separate rule with the `mcp` target (see [MCP Guardrails](/enterprise/guardrails#mcp-guardrails)). Mask rewrites the tool arguments and the tool result.
+
+For shared rule behavior, CEL scoping, and audit logging, see [Guardrails](/enterprise/guardrails). For how provider-managed rewrites combine with other guardrails, see [Guardrail Redaction](/enterprise/guardrails/redaction).
