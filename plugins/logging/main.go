@@ -2871,6 +2871,7 @@ func (p *LoggerPlugin) persistCompletedEntry(ctx *schemas.BifrostContext, entry 
 	}
 	policy := p.resolveContentPolicy(ctx)
 	entry.ContentHidden = !policy.visible()
+	entry.ContentDropped = !policy.storeContent
 	attachLogRedactionData(ctx, entry, policy.visible())
 	p.enqueueLogUpdate(entry, p.makeReconcileCallback())
 }
@@ -3029,6 +3030,9 @@ func (p *LoggerPlugin) storeOrEnqueueEntry(ctx *schemas.BifrostContext, entry *l
 	// ContentHidden marks entries whose content the API/UI never serves back —
 	// both the retained-in-object-storage case and the dropped-entirely case.
 	entry.ContentHidden = !policy.visible()
+	// With retention off the content is dropped, not kept in object storage:
+	// the hybrid store then uploads nothing for the entry.
+	entry.ContentDropped = !policy.storeContent
 	// Redaction mappings exist to reveal redacted content on permitted UI
 	// reads; hidden entries serve no content back, so attach only when the
 	// content is actually visible.

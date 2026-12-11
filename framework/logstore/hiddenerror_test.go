@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -118,11 +119,63 @@ func TestHybrid_ContentHiddenRetainedKeepsSanitizedError(t *testing.T) {
 	assert.Contains(t, payload["plugin_logs"], "PLUGIN_MARKER")
 }
 
-// A hidden relay row keeps the cut-down error in the DB; with retention, the
-// full error goes to the object.
+// With retention off the hybrid store uploads nothing for a hidden entry, on
+// insert and on a later update, and the DB row still shows the error.
+func TestHybrid_ContentDroppedUploadsNothing(t *testing.T) {
+	hybrid, inner, objStore := newTestHybrid(t)
+	ctx := context.Background()
+
+	entry := newContentHiddenTestEntry("dropped-err")
+	entry.InputHistoryParsed = nil
+	entry.OutputMessageParsed = nil
+	entry.EmbeddingInputParsed = nil
+	entry.ContentHidden = true
+	entry.ContentDropped = true
+	entry.Status = "error"
+	entry.ErrorDetailsParsed = hiddenTestError("rate limited")
+	entry.PluginLogs = `{"p":"PLUGIN_MARKER"}`
+	entry.TokenUsageParsed = billingTestUsage()
+	require.NoError(t, entry.SerializeFields())
+	require.NoError(t, hybrid.CreateIfNotExists(ctx, entry))
+
+	batch := newContentHiddenTestEntry("dropped-batch")
+	batch.InputHistoryParsed = nil
+	batch.OutputMessageParsed = nil
+	batch.EmbeddingInputParsed = nil
+	batch.ContentHidden = true
+	batch.ContentDropped = true
+	batch.Status = "processing"
+	require.NoError(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{batch}))
+
+	update := &Log{ID: "dropped-batch", Status: "error", ContentHidden: true, ContentDropped: true, ErrorDetailsParsed: hiddenTestError("upstream timeout"), PluginLogs: `{"p":"PLUGIN_MARKER"}`}
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{update}))
+
+	for id, message := range map[string]string{"dropped-err": "rate limited", "dropped-batch": "upstream timeout"} {
+		row, err := inner.FindByID(ctx, id)
+		require.NoError(t, err)
+		assert.True(t, row.ContentHidden)
+		assert.False(t, row.HasObject, "%s: nothing was uploaded", id)
+		assert.Contains(t, row.ErrorDetails, message)
+		assert.NotContains(t, row.ErrorDetails, "RAW_REQUEST_MARKER")
+		assert.Empty(t, row.PluginLogs)
+	}
+	row, err := inner.FindByID(ctx, "dropped-err")
+	require.NoError(t, err)
+	assert.NotEmpty(t, row.TokenUsage, "pricing metadata stays in the row")
+
+	// Close drains the upload queue, so an upload that was queued has landed.
+	require.NoError(t, hybrid.Close(ctx))
+	assert.Equal(t, 0, objStore.Len(), "a dropped entry must not reach object storage")
+}
+
+// A hidden relay row keeps the cut-down error in the DB. Without retention it
+// has nothing to offload; with it, the full error goes to the object.
 func TestRelayHiddenErrorStaysInRow(t *testing.T) {
 	full := hiddenTestError("bad gateway")
 	sanitized := SanitizeHiddenError(full)
+
+	dropped := &RelayLog{ID: "relay-dropped", ContentHidden: true, ErrorDetailsParsed: sanitized}
+	assert.False(t, RelayLogHasPayload(dropped), "a dropped hidden relay row has nothing to upload")
 
 	retained := &RelayLog{ID: "relay-retained", ContentHidden: true, ErrorDetailsParsed: sanitized, RetainedErrorDetails: full}
 	require.True(t, RelayLogHasPayload(retained))
@@ -137,4 +190,38 @@ func TestRelayHiddenErrorStaysInRow(t *testing.T) {
 	assert.Equal(t, "bad gateway", row.ErrorDetailsParsed.Error.Message)
 	assert.Nil(t, row.ErrorDetailsParsed.ExtraFields.RawRequest)
 	assert.Nil(t, row.ErrorDetailsParsed.Error.Param)
+}
+
+// With retention off a matching object-storage route still gets a copy, and
+// that copy is the content-free DB row: the trimmed error, never the full
+// error, plugin logs or guardrail debug the entry carried.
+func TestHybridRoutes_DroppedEntryCopiesContentFreeRow(t *testing.T) {
+	hybrid, inner, primary, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"bad-requests": {StatusCodes: []int{400}},
+	})
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	entry := chatEntry("dropped-routed", at, "error", "")
+	entry.InputHistoryParsed = nil
+	entry.ContentHidden = true
+	entry.ContentDropped = true
+	entry.ErrorDetailsParsed = hiddenTestError("bad request")
+	entry.PluginLogs = `{"p":"PLUGIN_MARKER"}`
+	entry.GuardrailDebug = `{"matched":"GUARDRAIL_MARKER"}`
+	require.NoError(t, hybrid.Create(ctx, entry))
+
+	copied := routeCopy(t, stores["bad-requests"], "bad-requests", at, "dropped-routed", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["error_details"], "bad request", "the route copy keeps the trimmed error")
+	for _, marker := range []string{"PARAM_MARKER", "RAW_REQUEST_MARKER", "PLUGIN_MARKER", "GUARDRAIL_MARKER"} {
+		for field, value := range copied {
+			assert.NotContains(t, value, marker, "route copy field %s", field)
+		}
+	}
+
+	row, err := inner.FindByID(ctx, "dropped-routed")
+	require.NoError(t, err)
+	assert.False(t, row.HasObject)
+	require.NoError(t, hybrid.Close(ctx))
+	assert.Zero(t, primary.Len(), "the primary bucket gets nothing")
 }
