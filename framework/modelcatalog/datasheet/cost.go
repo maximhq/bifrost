@@ -880,7 +880,7 @@ func (s *Store) computeCostFromInput(input costInput, routingInfo schemas.Routin
 		}
 	}
 
-	pricing := s.resolvePricing(routingInfo, requestType, scopes)
+	pricing := s.resolvePricingWithServedModel(routingInfo, requestType, scopes, input.decisionResponseModel)
 	if pricing == nil {
 		return nil
 	}
@@ -1003,6 +1003,9 @@ func extractCostInput(result *schemas.BifrostResponse) costInput {
 
 	case result.DecisionResponse != nil && result.DecisionResponse.Usage != nil:
 		input.usage = result.DecisionResponse.Usage
+		if result.DecisionResponse.ExtraFields.RoutingInfo.Provider == schemas.Nace || result.DecisionResponse.ExtraFields.Provider == schemas.Nace {
+			input.decisionResponseModel = result.DecisionResponse.Model
+		}
 
 	case result.SpeechResponse != nil && result.SpeechResponse.Usage != nil:
 		input.usage = speechUsageToBifrostUsage(result.SpeechResponse.Usage)
@@ -2724,6 +2727,13 @@ func populateOutputImageCount(imageUsage *schemas.ImageUsage, dataLen int) {
 // agree: an override negotiated for the model that actually ran is the one that
 // applies.
 func (s *Store) resolvePricing(routingInfo schemas.RoutingInfo, requestType schemas.RequestType, scopes LookupScopes) *configstoreTables.TableModelPricing {
+	return s.resolvePricingWithServedModel(routingInfo, requestType, scopes, "")
+}
+
+// A Drex decision can name the current target of a native alias. Prefer its
+// catalog rate over a historical alias row, keeping explicit pricing names and
+// operators' scoped overrides on the original wire ID.
+func (s *Store) resolvePricingWithServedModel(routingInfo schemas.RoutingInfo, requestType schemas.RequestType, scopes LookupScopes, servedModel string) *configstoreTables.TableModelPricing {
 	provider := string(routingInfo.Provider)
 	catalogProvider := normalizeProvider(provider)
 	var aliasModelID, aliasModelName string
@@ -2750,7 +2760,7 @@ func (s *Store) resolvePricing(routingInfo schemas.RoutingInfo, requestType sche
 		scopes.Provider = provider
 	}
 
-	for _, candidate := range []string{serverSideFallbackModel, aliasModelName, aliasModelID, routingInfo.Model} {
+	for _, candidate := range []string{serverSideFallbackModel, aliasModelName, servedModel, aliasModelID, routingInfo.Model} {
 		if candidate == "" {
 			continue
 		}

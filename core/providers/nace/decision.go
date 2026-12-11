@@ -175,38 +175,38 @@ func (provider *NaceProvider) nativeDecision(ctx *schemas.BifrostContext, key sc
 	// Wait now, not on return: enrich reads resp on the error path, and on a
 	// cancelled ctx client.Do can still be writing to it.
 	wait()
-	enrich := func(err *schemas.BifrostError) *schemas.BifrostError {
+	enrich := func(err *schemas.BifrostError, responseBody []byte) *schemas.BifrostError {
 		var errorBody []byte
-		if rawResponse && err.ExtraFields.RawResponse == nil {
-			if !gjson.ValidBytes(resp.Body()) {
+		if providerUtils.ShouldCaptureRawResponseOnError(ctx, rawResponse) && err.ExtraFields.RawResponse == nil && len(responseBody) > 0 {
+			if !gjson.ValidBytes(responseBody) {
 				// RawMessage requires valid JSON; retain non-JSON errors as an owned string.
-				err.ExtraFields.RawResponse = string(resp.Body())
+				err.ExtraFields.RawResponse = string(responseBody)
 			} else {
-				errorBody = bytes.Clone(resp.Body())
+				errorBody = bytes.Clone(responseBody)
 			}
 		}
 		return providerUtils.EnrichError(ctx, err, body, errorBody, rawRequest, rawResponse, latency)
 	}
 	if err != nil {
-		return nil, enrich(err)
+		return nil, enrich(err, resp.Body())
 	}
 	headers := providerUtils.ExtractProviderResponseHeaders(resp)
 	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, headers)
 	if resp.StatusCode() != fasthttp.StatusOK {
-		return nil, enrich(parseNaceError(resp))
+		return nil, enrich(parseNaceError(resp), nil)
 	}
 	decoded, decodeErr := providerUtils.CheckAndDecodeBody(resp)
 	if decodeErr != nil {
-		return nil, enrich(providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, decodeErr))
+		return nil, enrich(providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, decodeErr), resp.Body())
 	}
 	var native NaceDecisionResponse
 	rawReq, rawResp, err := providerUtils.HandleProviderResponseCtx(ctx, decoded, &native, body, rawRequest, rawResponse)
 	if err != nil {
-		return nil, enrich(err)
+		return nil, enrich(err, decoded)
 	}
 	response, err := ToBifrostDecisionResponse(&native, request)
 	if err != nil {
-		return nil, enrich(err)
+		return nil, enrich(err, decoded)
 	}
 	response.ExtraFields.Latency = latency.Milliseconds()
 	response.ExtraFields.ProviderResponseHeaders = headers

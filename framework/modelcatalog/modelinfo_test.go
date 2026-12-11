@@ -29,6 +29,7 @@ func modelInfoCatalog(t testing.TB) *ModelCatalog {
 			"cache_read_input_token_cost": 0.0000005,
 			"cache_creation_input_token_cost": 0.00000625
 		},
+		"drex-latest": {"provider":"nace","mode":"evaluation","input_cost_per_token":0.00000003},
 		"drex-max-v2": {
 			"provider": "nace",
 			"mode": "decisions",
@@ -507,8 +508,15 @@ func BenchmarkEnrichListModelsResponse(b *testing.B) {
 
 func TestNaceNativeAliasEnrichedFromCanonicalRow(t *testing.T) {
 	model := nace.ToBifrostModel(nace.NaceModel{Name: "drex-latest", AliasFor: schemas.Ptr("drex-max-v2")}, schemas.Nace)
-	resp := &schemas.BifrostListModelsResponse{Data: []schemas.Model{model}}
+	configured := model
+	configured.ID = "nace/my-drex"
+	configured.Alias = schemas.Ptr("drex-latest")
+	resp := &schemas.BifrostListModelsResponse{Data: []schemas.Model{model, configured}}
 	modelInfoCatalog(t).EnrichListModelsResponse(resp)
+	require.Equal(t, configured.ID, resp.Data[1].ID)
+	require.Equal(t, configured.Alias, resp.Data[1].Alias)
+	require.Equal(t, resp.Data[0].Pricing, resp.Data[1].Pricing)
+	require.Equal(t, resp.Data[0].MaxInputTokens, resp.Data[1].MaxInputTokens)
 	got := resp.Data[0]
 	require.Equal(t, "nace/drex-latest", got.ID)
 	require.Equal(t, schemas.Ptr(262144), got.MaxInputTokens)

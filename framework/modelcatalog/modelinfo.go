@@ -66,7 +66,15 @@ func (mc *ModelCatalog) EnrichModelRetrieveResponse(resp *schemas.BifrostModelRe
 
 func (mc *ModelCatalog) enrichModel(model *schemas.Model) {
 	provider, modelName := schemas.ParseModelString(model.ID, "")
-	entry := mc.GetPricingEntryForModel(modelName, provider)
+	// A native alias can move while its old datasheet row still exists. A key
+	// alias may add another name in front of it; retain both names for routing.
+	var entry *PricingEntry
+	if model.CanonicalSlug != nil {
+		entry = mc.GetPricingEntryForModel(*model.CanonicalSlug, provider)
+	}
+	if entry == nil {
+		entry = mc.GetPricingEntryForModel(modelName, provider)
+	}
 	if entry == nil && model.Alias != nil {
 		entry = mc.GetPricingEntryForModel(*model.Alias, provider)
 	}

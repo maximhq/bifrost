@@ -346,8 +346,11 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   // Nace's SDK routes contain openai/typesafe, but require Nace credentials.
   // Inspect the model separately: prompt prose is not provider identity.
   const model = requestModelOf(item);
-  const naceIdentity = buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames);
-  const isNace = (typeof model === "string" && /^(nace\/|drex-)/i.test(model)) || /\bnace\b/.test(naceIdentity) || naceIdentity.includes("drex-");
+  const naceIdentity = buildHaystack({ name: item.name, request: { url: item.request?.url } }, ancestorNames);
+  const explicitProvider = model?.match(/^([a-z][a-z0-9_-]*)\//i)?.[1]?.toLowerCase();
+  const isNace = explicitProvider && Object.hasOwn(PROVIDER_KEYWORDS, explicitProvider)
+    ? explicitProvider === "nace"
+    : /^drex-/i.test(model || "") || /\bnace\b/.test(naceIdentity) || naceIdentity.includes("drex-");
   if (provider === "nace") return isNace;
   if (isNace) return false;
   // OpenRouter rows (model "openrouter/<vendor>/<model>") embed vendor substrings like

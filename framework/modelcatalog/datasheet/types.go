@@ -435,6 +435,8 @@ type serviceTier struct {
 // costInput holds the extracted usage data from a BifrostResponse,
 // normalized for the pricing engine.
 type costInput struct {
+	decisionResponseModel string // Provider-reported model after native alias resolution.
+
 	usage               *schemas.BifrostLLMUsage
 	audioTextInputChars int
 	audioSeconds        *float64
