@@ -78,10 +78,10 @@ func scanCodeDelimiters(text string, open int) int {
 		}
 		text = strings.TrimLeft(rest, "`")
 		run := 1 + len(rest) - len(text)
-		switch {
-		case open == 0:
+		switch open {
+		case 0:
 			open = run
-		case open == run:
+		case run:
 			open = 0
 		}
 	}
