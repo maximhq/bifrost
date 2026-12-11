@@ -1428,9 +1428,12 @@ type LoggerPlugin struct {
 	writerConfig              logstore.WriterConfig          // Resolved async writer queue and batch settings
 	writeQueue                chan *writeQueueEntry          // Buffered channel for batch write queue
 	closed                    atomic.Bool                    // Set during cleanup to prevent sends on closed writeQueue
+	sealed                    atomic.Bool                    // Set by Cleanup after its drain (sealAndSweep): every offer to the write queue is refused
+	chargedBytes              atomic.Int64                   // Charged bytes of every entry the writer owns: queued, parked or in a batch (see admit)
 	deferredUsageSem          chan struct{}                  // Limits concurrent deferred usage DB updates
 	deferredUsageWatchSem     chan struct{}                  // Caps goroutines parked on a deferred-usage channel (see scheduleDeferredUsageUpdate)
-	heldGuardrailRows         sync.Map                       // Maps log ID -> *writeQueueEntry held until its output-monitor guardrail result or safeguard verdicts land
+	heldGuardrailRows         sync.Map                       // Maps park key (holdRow) -> *writeQueueEntry held until its output-monitor guardrail result or safeguard verdicts land
+	heldRowSeq                atomic.Uint64                  // Last park key handed out by holdRow
 	droppedDeferredUsage      atomic.Int64                   // Deferred usage updates dropped because a semaphore was full
 	clusterNodeID             atomic.Value                   // Cluster node ID (string) for log attribution in clustered deployments
 	batchCtx                  context.Context                // Cancelled by Cleanup to stop the batchWriter goroutine before any further DB work
@@ -3066,6 +3069,9 @@ func (p *LoggerPlugin) Cleanup() error {
 		// Drain p.recoveredBatch and whatever is still buffered in
 		// p.writeQueue under a bounded deadline.
 		p.drainPending()
+		// Refuse everything from here on and count what slipped in during the
+		// drain (a released held row, a realtime requeue) as dropped.
+		p.sealAndSweep()
 		// Close the channel as hygiene. The defer/recover in enqueueLogEntry
 		// (writer.go:254-259) absorbs any racing producer send.
 		close(p.writeQueue)
@@ -3108,8 +3114,8 @@ drainQueue:
 	// budget and starve later chunks.
 	for len(batch) > 0 {
 		if time.Now().After(deadline) {
-			p.droppedRequests.Add(int64(len(batch)))
 			p.logger.Warn("logging plugin cleanup deadline reached; dropping %d entries", len(batch))
+			p.dropEntries(batch)
 			return
 		}
 		chunkSize := p.writerConfig.MaxBatchSize
@@ -3123,8 +3129,9 @@ drainQueue:
 			// plugin's parent context was cancelled. Either way nothing further
 			// can be written, so count what is left and stop.
 			remaining := len(left) + len(batch)
-			p.droppedRequests.Add(int64(remaining))
 			p.logger.Warn("logging plugin cleanup drain interrupted (%v); dropping %d entries", drainCtx.Err(), remaining)
+			p.dropEntries(left)
+			p.dropEntries(batch)
 			return
 		}
 	}

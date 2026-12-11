@@ -208,14 +208,7 @@ func (p *LoggerPlugin) enqueueRealtimeInputUpdate(update *realtimeInputUpdate) {
 	if p.closed.Load() {
 		return
 	}
-	defer func() {
-		if recover() != nil {
-			p.countDrop()
-		}
-	}()
-	select {
-	case p.writeQueue <- charged(&writeQueueEntry{realtimeInput: update}):
-	default:
+	if outcome := p.admit(&writeQueueEntry{realtimeInput: update}, admitNew); outcome == admitFull || outcome == admitSendFailed {
 		p.countDrop()
 	}
 }

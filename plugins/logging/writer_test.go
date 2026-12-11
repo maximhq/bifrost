@@ -2588,6 +2588,48 @@ func TestReleaseHeldGuardrailRowsWritesRowOnce(t *testing.T) {
 	}
 }
 
+// TestHeldRowsSharingAnIDAreEachWrittenOnce: two rows parked with the same log
+// ID (a client can reuse its request ID) are each written once, whichever
+// result lands first or whether shutdown releases one of them, and their
+// charges are released in full.
+func TestHeldRowsSharingAnIDAreEachWrittenOnce(t *testing.T) {
+	park := func(p *LoggerPlugin) *schemas.DeferredGuardrailResult {
+		deferred := schemas.NewDeferredGuardrailResult()
+		row := makeTestLog("shared-id")
+		row.InputHistory = bigText(8 << 10)
+		row.DeferredGuardrail = deferred
+		p.enqueueLogEntry(row, nil)
+		return deferred
+	}
+	for _, order := range []string{"first then second", "second then first", "release then result"} {
+		t.Run(order, func(t *testing.T) {
+			p := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 4)}
+			a, b := park(p), park(p)
+			switch order {
+			case "first then second":
+				a.Complete(nil, schemas.RedactionData{}, nil)
+				b.Complete(nil, schemas.RedactionData{}, nil)
+			case "second then first":
+				b.Complete(nil, schemas.RedactionData{}, nil)
+				a.Complete(nil, schemas.RedactionData{}, nil)
+			case "release then result":
+				a.Complete(nil, schemas.RedactionData{}, nil)
+				p.releaseHeldGuardrailRows()
+				b.Complete(nil, schemas.RedactionData{}, nil)
+			}
+			if len(p.writeQueue) != 2 {
+				t.Fatalf("queued %d rows, want both", len(p.writeQueue))
+			}
+			for len(p.writeQueue) > 0 {
+				p.settle(<-p.writeQueue)
+			}
+			if got := p.chargedBytes.Load(); got != 0 {
+				t.Fatalf("%d charged bytes left after both rows settled", got)
+			}
+		})
+	}
+}
+
 // relayPendingForEviction stores a stale pending relay entry the way PreRelayHook builds one.
 func relayPendingForEviction(t *testing.T, plugin *LoggerPlugin, requestID string, idle time.Duration) *pendingRelayLog {
 	t.Helper()
@@ -3398,7 +3440,7 @@ func writeQueueProducers() []writeQueueProducer {
 			return false, false
 		}},
 		{name: "held row release", counts: true, closing: true, send: func(p *LoggerPlugin) (bool, bool) {
-			p.writeHeldRow(makeTestLog("producer-held"), nil)
+			p.writeHeldRow(p.parkRow(makeTestLog("producer-held"), nil))
 			return false, false
 		}},
 	}
@@ -3530,6 +3572,79 @@ func TestSafeguardHeldRowWrittenAfterClosed(t *testing.T) {
 	if got := plugin.droppedRequests.Load(); got != 0 {
 		t.Fatalf("nothing is dropped, got %d", got)
 	}
+}
+
+// TestAdmittedEntriesSettleOnce: with no byte limit set, every admitted entry
+// still owns its charge until it ends: a write settles it, a recovered panic
+// settles and counts only the entries still owned, and sealing sweeps and
+// counts what is left in the channel and the parked-row map, then refuses
+// every later offer.
+func TestAdmittedEntriesSettleOnce(t *testing.T) {
+	newPlugin := func(store logstore.LogStore) *LoggerPlugin {
+		return &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: store, writerConfig: (&logstore.WriterConfig{}).WithDefaults(), writeQueue: make(chan *writeQueueEntry, 16)}
+	}
+	take := func(p *LoggerPlugin) []*writeQueueEntry {
+		var batch []*writeQueueEntry
+		for len(p.writeQueue) > 0 {
+			batch = append(batch, <-p.writeQueue)
+		}
+		return batch
+	}
+	t.Run("written", func(t *testing.T) {
+		p := newPlugin(newTestStore(t))
+		for i := 0; i < 3; i++ {
+			p.enqueueLogEntry(makeTestLog(fmt.Sprintf("settle-written-%d", i)), nil)
+		}
+		p.enqueueMCPToolLogEntry(&logstore.MCPToolLog{ID: "settle-written-mcp", Result: "r"}, nil)
+		if p.chargedBytes.Load() <= 0 {
+			t.Fatal("admitted entries must own their charge")
+		}
+		batch := take(p)
+		p.safeProcessBatch(context.Background(), batch)
+		if got := p.chargedBytes.Load(); got != 0 {
+			t.Fatalf("charged bytes after write = %d, want 0", got)
+		}
+		p.dropEntries(batch)
+		if got := p.droppedRequests.Load(); got != 0 || p.chargedBytes.Load() != 0 {
+			t.Fatalf("settled entries were counted (%d) or released again (%d)", got, p.chargedBytes.Load())
+		}
+	})
+	t.Run("panic counts only owned entries", func(t *testing.T) {
+		p := newPlugin(&panickingMCPInsertStore{LogStore: newTestStore(t)})
+		p.enqueueLogEntry(makeTestLog("settle-panic-llm"), nil)
+		p.enqueueMCPToolLogEntry(&logstore.MCPToolLog{ID: "settle-panic-mcp"}, nil)
+		batch := take(p)
+		p.settle(batch[0]) // an entry an earlier path already settled
+		p.safeProcessBatch(context.Background(), batch)
+		if got := p.droppedRequests.Load(); got != 1 {
+			t.Fatalf("dropped_requests = %d, want only the entry still owned", got)
+		}
+		if got := p.chargedBytes.Load(); got != 0 {
+			t.Fatalf("charged bytes after the panic = %d, want 0", got)
+		}
+	})
+	t.Run("seal sweeps and refuses", func(t *testing.T) {
+		p := newPlugin(newTestStore(t))
+		p.enqueueLogEntry(makeTestLog("settle-late-queued"), nil)
+		p.heldGuardrailRows.Store("settle-late-held", p.parkRow(makeTestLog("settle-late-held"), nil))
+		p.closed.Store(true)
+		p.sealAndSweep()
+		if got := p.droppedRequests.Load(); got != 2 || p.chargedBytes.Load() != 0 {
+			t.Fatalf("dropped %d, charged %d; want the 2 late entries dropped and nothing charged", got, p.chargedBytes.Load())
+		}
+		p.writeHeldRow(p.parkRow(makeTestLog("settle-after-seal"), nil))
+		if len(p.writeQueue) != 0 || p.chargedBytes.Load() != 0 {
+			t.Fatalf("a held row after sealing must be refused and settled, queued %d charged %d", len(p.writeQueue), p.chargedBytes.Load())
+		}
+	})
+}
+
+// panickingMCPInsertStore writes LLM rows and panics on any MCP insert.
+type panickingMCPInsertStore struct{ logstore.LogStore }
+
+// BatchCreateMCPToolLogsIfNotExists panics.
+func (s *panickingMCPInsertStore) BatchCreateMCPToolLogsIfNotExists(context.Context, []*logstore.MCPToolLog) error {
+	panic("store panicked")
 }
 
 // TestRealtimeTranscriptRequeuedUntilAttemptsRunOut: a transcript correction
