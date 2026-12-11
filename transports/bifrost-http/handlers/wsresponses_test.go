@@ -252,6 +252,16 @@ func BenchmarkCreateBifrostContextFromHeaders(b *testing.B) {
 			"connection":         {"Upgrade"},
 			"upgrade":            {"websocket"},
 		}},
+		"session": {headers: map[string][]string{
+			"authorization":   {"Bearer sk-bf-test"},
+			"x-bf-session-id": {"ws-session-1"},
+		}},
+		"session tuned": {headers: map[string][]string{
+			"authorization":         {"Bearer sk-bf-test"},
+			"x-bf-session-id":       {"ws-session-1"},
+			"x-bf-session-affinity": {"off"},
+			"x-bf-session-ttl":      {"30m"},
+		}},
 	} {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
@@ -284,6 +294,38 @@ func TestCreateBifrostContextFromHeaders_ResolvesSessionID(t *testing.T) {
 
 	if got, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string); got != "ws-session-1" {
 		t.Fatalf("session id = %q, want %q", got, "ws-session-1")
+	}
+}
+
+// The setup headers tune the session as they do on HTTP: a harness header alone gives the session
+// id, x-bf-session-affinity: off keeps the id for logs without pinning, and x-bf-session-ttl sets
+// the binding TTL. Without any of them the keys stay unset.
+func TestCreateBifrostContextFromHeaders_SessionHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		headers      map[string][]string
+		wantID       any
+		wantAffinity any
+		wantTTL      any
+	}{
+		{"no session headers", map[string][]string{"x-custom-identity": {"alice"}}, nil, nil, nil},
+		{"harness header only", map[string][]string{"session-id": {"codex-1"}}, "codex-1", nil, nil},
+		{"affinity off", map[string][]string{"x-bf-session-id": {"ws-session-1"}, "x-bf-session-affinity": {"off"}}, "ws-session-1", false, nil},
+		{"ttl", map[string][]string{"x-bf-session-id": {"ws-session-1"}, "x-bf-session-ttl": {"30m"}}, "ws-session-1", nil, 30 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := createBifrostContextFromHeaders(testWSHandlerStore{}, &sessionHeaders{headers: tc.headers})
+			defer cancel()
+			if got := ctx.Value(schemas.BifrostContextKeySessionID); got != tc.wantID {
+				t.Fatalf("session id = %#v, want %#v", got, tc.wantID)
+			}
+			if got := ctx.Value(schemas.BifrostContextKeySessionAffinity); got != tc.wantAffinity {
+				t.Fatalf("session affinity = %#v, want %#v", got, tc.wantAffinity)
+			}
+			if got := ctx.Value(schemas.BifrostContextKeySessionTTL); got != tc.wantTTL {
+				t.Fatalf("session TTL = %#v, want %#v", got, tc.wantTTL)
+			}
+		})
 	}
 }
 
