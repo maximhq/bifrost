@@ -10148,6 +10148,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -10211,6 +10221,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -10290,6 +10310,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -10353,6 +10383,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -10432,6 +10472,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -10495,6 +10545,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -10717,6 +10777,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -11163,6 +11233,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -11281,6 +11361,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -11882,6 +11972,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -12416,7 +12516,7 @@
               "type": "integer",
               "default": 3600
             },
-            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time."
+            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time. The value is capped at 2592000 (30 days), or at the configured default `client.async_job_result_ttl` when that is longer. A larger value is clamped to the cap; the request is not rejected."
           }
         ],
         "requestBody": {
@@ -12682,6 +12782,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -13693,7 +13803,7 @@
               "type": "integer",
               "default": 3600
             },
-            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time."
+            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time. The value is capped at 2592000 (30 days), or at the configured default `client.async_job_result_ttl` when that is longer. A larger value is clamped to the cap; the request is not rejected."
           }
         ],
         "requestBody": {
@@ -14540,6 +14650,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -22341,7 +22461,7 @@
               "type": "integer",
               "default": 3600
             },
-            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time."
+            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time. The value is capped at 2592000 (30 days), or at the configured default `client.async_job_result_ttl` when that is longer. A larger value is clamped to the cap; the request is not rejected."
           }
         ],
         "requestBody": {
@@ -22470,6 +22590,35 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "default": "error"
+                    },
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "description": "Error type (e.g., invalid_request_error, api_error)"
+                        },
+                        "message": {
+                          "type": "string",
+                          "description": "Error message"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized. When `enforce_auth_on_inference` is on, a request without a credential\nis refused, including an async submit sent with `x-bf-async: true`.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -42330,6 +42479,15 @@
             }
           },
           {
+            "name": "include_aliases",
+            "in": "query",
+            "description": "If true together with `unfiltered`, also return the alias names on the provider's enabled keys, where each key's own allow and block lists admit them. Pattern aliases are left out. A listing without `unfiltered` already includes alias names.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
             "name": "include_deprecated",
             "in": "query",
             "description": "If true, include deprecated models when `query` is empty. Without a `query` they are hidden by default; with a `query` they are always included, listed after the live models.",
@@ -42481,6 +42639,15 @@
             "name": "unfiltered",
             "in": "query",
             "description": "If true, return the provider's whole catalog, including models filtered out by provider-level restrictions or by what the caller's virtual key or access allows",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "include_aliases",
+            "in": "query",
+            "description": "If true together with `unfiltered`, also return the alias names on the provider's enabled keys, where each key's own allow and block lists admit them. Pattern aliases are left out. A listing without `unfiltered` already includes alias names.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -45345,6 +45512,10 @@
                             "type": "string",
                             "description": "Display name for the MCP client"
                           },
+                          "description": {
+                            "type": "string",
+                            "description": "One-line summary of what the MCP server is for (for example \"Dashboards, alerts, Prometheus and Loki queries\"). Models see it in the code mode catalogue. Surrounding whitespace is trimmed, and what is left may be at most 200 characters; more than that, or any control character (newline, carriage return and tab included), is rejected with 400. Omitted or empty means no description."
+                          },
                           "is_code_mode_client": {
                             "type": "boolean"
                           },
@@ -45789,6 +45960,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -46808,6 +46983,10 @@
                             "type": "string",
                             "description": "Display name for the MCP client"
                           },
+                          "description": {
+                            "type": "string",
+                            "description": "One-line summary of what the MCP server is for (for example \"Dashboards, alerts, Prometheus and Loki queries\"). Models see it in the code mode catalogue. Surrounding whitespace is trimmed, and what is left may be at most 200 characters; more than that, or any control character (newline, carriage return and tab included), is rejected with 400. Omitted or empty means no description."
+                          },
                           "is_code_mode_client": {
                             "type": "boolean"
                           },
@@ -47252,6 +47431,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -48282,6 +48465,10 @@
                             "type": "string",
                             "description": "Display name for the MCP client"
                           },
+                          "description": {
+                            "type": "string",
+                            "description": "One-line summary of what the MCP server is for (for example \"Dashboards, alerts, Prometheus and Loki queries\"). Models see it in the code mode catalogue. Surrounding whitespace is trimmed, and what is left may be at most 200 characters; more than that, or any control character (newline, carriage return and tab included), is rejected with 400. Omitted or empty means no description."
+                          },
                           "is_code_mode_client": {
                             "type": "boolean"
                           },
@@ -48726,6 +48913,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -49774,6 +49965,10 @@
                             "type": "string",
                             "description": "Display name for the MCP client"
                           },
+                          "description": {
+                            "type": "string",
+                            "description": "One-line summary of what the MCP server is for (for example \"Dashboards, alerts, Prometheus and Loki queries\"). Models see it in the code mode catalogue. Surrounding whitespace is trimmed, and what is left may be at most 200 characters; more than that, or any control character (newline, carriage return and tab included), is rejected with 400. Omitted or empty means no description."
+                          },
                           "is_code_mode_client": {
                             "type": "boolean"
                           },
@@ -50218,6 +50413,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -51195,6 +51394,10 @@
                     "type": "string",
                     "description": "Display name for the MCP client"
                   },
+                  "description": {
+                    "type": "string",
+                    "description": "One-line summary of what the MCP server is for, shown to models in the code mode catalogue. Omitting it keeps the stored description; an empty string clears it. Trimmed and validated as on create (at most 200 characters after trimming, no control characters), otherwise 400."
+                  },
                   "is_code_mode_client": {
                     "type": "boolean",
                     "description": "Whether this client is available in code mode"
@@ -51593,6 +51796,10 @@
                       "resource": {
                         "type": "string",
                         "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                      },
+                      "audience": {
+                        "type": "string",
+                        "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                       }
                     },
                     "allOf": [
@@ -53718,7 +53925,7 @@
                     },
                     "authorize_url": {
                       "type": "string",
-                      "description": "`oauth` only: the provider's authorize URL for the browser to open"
+                      "description": "`oauth` only: Bifrost's authentication page for the flow. The browser that opens it is sent on to the provider and is the one the callback accepts."
                     },
                     "required_header_keys": {
                       "type": "array",
@@ -56177,7 +56384,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `VirtualKeys:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List virtual keys",
-        "description": "Returns a list of all virtual keys with their configurations.\n\n**Pagination:** with none of `limit`, `offset`, `search`, `export`, `sort_by` or a\nfilter parameter, the response holds every virtual key, including each key's `value`.\nAny of those parameters switches to the paged path: one page of at most 100 keys,\n25 by default, ordered by `created_at` ascending unless `sort_by` says otherwise. A\n`limit` above 100 is clamped to 100 without an error, so `?limit=1000` returns the\noldest 100 keys. Read `limit` and `total_count` from the response and page with\n`offset` until `offset >= total_count`. `export=true` raises the cap to 10,000 keys\nper page and defaults `limit` to 10,000.\n\n**Metadata filters:** add one `metadata_<key>=<value>` query parameter per metadata\nkey to match, where `<key>` is the metadata key itself (for example\n`?metadata_cost_center=cc-42&metadata_environment=prod`). Only virtual keys whose\nmetadata has every given key set to exactly the given value are returned. A key that\nis not 1-256 characters of letters, digits, '.', '_' and '-' is rejected with a 400.\nThese parameters have dynamic names, so they are described here rather than declared\nas individual parameters.\n",
+        "description": "Returns a list of all virtual keys with their configurations.\n\n**Pagination:** with none of `limit`, `offset`, `search`, `export`, `sort_by` or a\nfilter parameter, the response holds every virtual key, including each key's `value` (see `redact_values`).\nAny of those parameters switches to the paged path: one page of at most 100 keys,\n25 by default, ordered by `created_at` ascending unless `sort_by` says otherwise. A\n`limit` above 100 is clamped to 100 without an error, so `?limit=1000` returns the\noldest 100 keys. Read `limit` and `total_count` from the response and page with\n`offset` until `offset >= total_count`. `export=true` raises the cap to 10,000 keys\nper page and defaults `limit` to 10,000.\n\n**Metadata filters:** add one `metadata_<key>=<value>` query parameter per metadata\nkey to match, where `<key>` is the metadata key itself (for example\n`?metadata_cost_center=cc-42&metadata_environment=prod`). Only virtual keys whose\nmetadata has every given key set to exactly the given value are returned. A key that\nis not 1-256 characters of letters, digits, '.', '_' and '-' is rejected with a 400.\nThese parameters have dynamic names, so they are described here rather than declared\nas individual parameters.\n",
         "tags": [
           "Governance"
         ],
@@ -56186,6 +56393,15 @@
             "name": "from_memory",
             "in": "query",
             "description": "If true, returns virtual keys from in-memory cache instead of database. Filtering, sorting and pagination parameters are not applied in this mode; combining it with user_id is rejected with a 400.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "redact_values",
+            "in": "query",
+            "description": "If true, each virtual key's `value` is masked to its first and last 4 characters (for example `sk-b************************1234`). Works with every other parameter, including `from_memory`.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -56255,12 +56471,19 @@
           {
             "name": "sort_by",
             "in": "query",
-            "description": "Field to sort by",
+            "description": "Field to sort by. `budget_used` orders by the share of budget used on the key's fullest budget, against its limit plus any active override, then by amount spent. `budget_spent` orders by the most spent on any one budget, then by share used. `budget_limit` orders by the largest budget limit plus any active override, comparing amounts across reset windows as they are, then by amount spent. Both use the budgets the response shows, so a key governed by an access profile sorts by the profile's budgets, and keys with no budget come last in either order. `rate_limit_used` orders by the fuller of the token and request windows, `rate_limit_tokens` and `rate_limit_requests` by the tokens or requests used in the current window, and `rate_limit_token_limit` and `rate_limit_request_limit` by the largest token or request limit. They use the rate limit the response shows, and keys with nothing to compare come last.",
             "schema": {
               "type": "string",
               "enum": [
                 "name",
+                "budget_used",
                 "budget_spent",
+                "budget_limit",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests",
+                "rate_limit_token_limit",
+                "rate_limit_request_limit",
                 "created_at",
                 "status"
               ]
@@ -56559,6 +56782,15 @@
               "type": "boolean",
               "default": false
             }
+          },
+          {
+            "name": "redact_values",
+            "in": "query",
+            "description": "If true, each virtual key's `value` is masked to its first and last 4 characters (for example `sk-b************************1234`). Works with every other parameter, including `from_memory`.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
           }
         ],
         "security": [
@@ -56819,7 +57051,20 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VirtualKeyResponse"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/VirtualKeyResponse"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "warning": {
+                          "type": "string",
+                          "description": "Set when the new value was saved but the in-memory reload failed. The old value may still work until the key is saved again or Bifrost restarts"
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -57108,6 +57353,13 @@
                       "additionalProperties": {
                         "type": "string"
                       }
+                    },
+                    "warnings": {
+                      "type": "object",
+                      "description": "Map of virtual key ID to warning for keys whose new value was saved but whose in-memory reload failed. The old value may still work until the key is saved again or Bifrost restarts",
+                      "additionalProperties": {
+                        "type": "string"
+                      }
                     }
                   }
                 }
@@ -57178,7 +57430,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Teams:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List teams",
-        "description": "Returns a list of all teams.\n\n**Pagination:** without `limit`, `offset` or `search`, the response holds every\nteam. Any of the three switches to the paged path: one page of at most 100 teams,\n25 by default, ordered by `created_at` ascending. A `limit` above 100 is clamped\nto 100 without an error. Page with `offset` until `offset >= total_count`.\n",
+        "description": "Returns a list of all teams.\n\n**Pagination:** without `limit`, `offset`, `search` or `sort_by`, the response holds\nevery team. Any of the four switches to the paged path: one page of at most 100\nteams, 25 by default, ordered by `sort_by` when it is set and by `created_at`\nascending otherwise. A `limit` above 100 is clamped to 100 without an error. Page\nwith `offset` until `offset >= total_count`.\n",
         "tags": [
           "Governance"
         ],
@@ -57219,6 +57471,41 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "description": "Field to sort by. `member_count` and `customer_count` need Enterprise. `budget_used` is the fullest budget's share of its limit plus any active override, `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts compare an access profile's limits when one governs the team, and rows with nothing to compare come last in either order. Each row still shows the team's own budgets and rate limit.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "name",
+                "created_at",
+                "virtual_key_count",
+                "member_count",
+                "customer_count",
+                "budget_used",
+                "budget_spent",
+                "budget_limit",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests",
+                "rate_limit_token_limit",
+                "rate_limit_request_limit"
+              ]
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "Sort direction",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
           }
         ],
         "security": [
@@ -57236,6 +57523,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ListTeamsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
                 }
               }
             }
@@ -57584,7 +57881,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Customers:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List customers",
-        "description": "Returns a list of all customers.\n\n**Pagination:** without `limit`, `offset` or `search`, the response holds every\ncustomer. Any of the three switches to the paged path: one page of at most 100\ncustomers, 25 by default, ordered by `created_at` ascending. A `limit` above 100\nis clamped to 100 without an error. Page with `offset` until `offset >= total_count`.\n",
+        "description": "Returns a list of all customers.\n\n**Pagination:** without `limit`, `offset`, `search` or `sort_by`, the response holds\nevery customer. Any of the four switches to the paged path: one page of at most 100\ncustomers, 25 by default, ordered by `sort_by` when it is set and by `created_at`\nascending otherwise. A `limit` above 100 is clamped to 100 without an error. Page\nwith `offset` until `offset >= total_count`.\n",
         "tags": [
           "Governance"
         ],
@@ -57617,6 +57914,40 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "description": "Field to sort by. `budget_used` is the fullest budget's share of its limit plus any active override, `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts compare an access profile's limits when one governs the customer, and rows with nothing to compare come last in either order. Each row still shows the customer's own budgets and rate limit.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "name",
+                "created_at",
+                "team_count",
+                "virtual_key_count",
+                "budget_used",
+                "budget_spent",
+                "budget_limit",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests",
+                "rate_limit_token_limit",
+                "rate_limit_request_limit"
+              ]
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "Sort direction",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
           }
         ],
         "security": [
@@ -57634,6 +57965,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ListCustomersResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
                 }
               }
             }
@@ -69787,7 +70128,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Logs:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Get logs",
-        "description": "Retrieves logs with filtering, search, and pagination via query parameters.\n",
+        "description": "Retrieves logs with filtering, search, and pagination via query parameters.\n\nEach entry is a summary row, not the full log:\n\n- `input_history` and `responses_input_history` hold only the last input message. Realtime turn rows (`object` is `realtime.turn`) keep their full history.\n- Response payloads are left out. Realtime turn rows keep `output_message`.\n- Of the other request payloads, only `speech_input`, `transcription_input` and `image_generation_input` are returned.\n- Provider error payloads are left out, except for guardrail blocks.\n- These fields are left out: `alias_model_family`, `server_side_fallback_model`, `served_model`, `routing_engines_used`, `complexity_mechanism`, `model_router_id`, `model_router_name`, `video_generation_input` and `cache_debug`.\n\nFetch a single entry with `GET /api/logs/{id}` for the full log.\n",
         "tags": [
           "Logging"
         ],
@@ -73157,7 +73498,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Dashboard:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Get model usage histogram",
-        "description": "Returns time-bucketed model usage with success/error breakdown.\n",
+        "description": "Returns time-bucketed model usage with success/error breakdown.\nSeries are keyed by wire model. With `group_by=model` they are keyed by\ncanonical model name, falling back to the wire model.\n",
         "tags": [
           "Logging"
         ],
@@ -73540,6 +73881,19 @@
             "description": "Exact lookup on a log ID (which is the request ID). Takes precedence over the time range — start_time/end_time/period are ignored when it is set. roots_only is ignored too, so an ID naming a fallback child returns that child rather than collapsing it into its root.",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "description": "How models are grouped. `model_provider` is the default grouping.\n`model` merges usage across providers by canonical model name (from the\nkey alias config), falling back to the wire model.\n",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "model_provider",
+                "model"
+              ],
+              "default": "model_provider"
             }
           }
         ],
@@ -78228,7 +78582,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Dashboard:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Get model usage rankings",
-        "description": "Returns models ranked by usage with trend percentages versus the previous\ncomparable period. Accepts the same filter parameters as the histogram\nendpoints.\n",
+        "description": "Returns models ranked by usage with trend percentages versus the previous\ncomparable period. Accepts the same filter parameters as the histogram\nendpoints.\n\nBy default there is one row per wire model and provider. With\n`group_by=model` there is one row per canonical model name (falling back\nto the wire model); each row lists its `providers` and leaves `provider`\nempty.\n",
         "tags": [
           "Logging"
         ],
@@ -78631,6 +78985,19 @@
               "type": "boolean",
               "default": false
             }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "description": "How models are grouped. `model_provider` is the default grouping.\n`model` merges usage across providers by canonical model name (from the\nkey alias config), falling back to the wire model.\n",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "model_provider",
+                "model"
+              ],
+              "default": "model_provider"
+            }
           }
         ],
         "security": [
@@ -78656,10 +79023,23 @@
                             "description": "Aggregated stats for a single model over the query period",
                             "properties": {
                               "model": {
-                                "type": "string"
+                                "type": "string",
+                                "description": "Wire model, or the canonical model name when `group_by=model`"
+                              },
+                              "canonical_model_name": {
+                                "type": "string",
+                                "description": "Canonical model name from the key alias config, when set"
                               },
                               "provider": {
-                                "type": "string"
+                                "type": "string",
+                                "description": "Empty when `group_by=model`"
+                              },
+                              "providers": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                },
+                                "description": "Sorted providers that served this model; set only when `group_by=model`"
                               },
                               "total_requests": {
                                 "type": "integer",
@@ -79741,6 +80121,19 @@
               "type": "boolean",
               "default": false
             }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "description": "How models are grouped. `model_provider` is the default grouping.\n`model` merges usage across providers by canonical model name (from the\nkey alias config), falling back to the wire model.\n",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "model_provider",
+                "model"
+              ],
+              "default": "model_provider"
+            }
           }
         ],
         "security": [
@@ -80179,10 +80572,23 @@
                                     "description": "Aggregated stats for a single model over the query period",
                                     "properties": {
                                       "model": {
-                                        "type": "string"
+                                        "type": "string",
+                                        "description": "Wire model, or the canonical model name when `group_by=model`"
+                                      },
+                                      "canonical_model_name": {
+                                        "type": "string",
+                                        "description": "Canonical model name from the key alias config, when set"
                                       },
                                       "provider": {
-                                        "type": "string"
+                                        "type": "string",
+                                        "description": "Empty when `group_by=model`"
+                                      },
+                                      "providers": {
+                                        "type": "array",
+                                        "items": {
+                                          "type": "string"
+                                        },
+                                        "description": "Sorted providers that served this model; set only when `group_by=model`"
                                       },
                                       "total_requests": {
                                         "type": "integer",
@@ -81292,6 +81698,81 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/logs/app-icons": {
+      "get": {
+        "operationId": "listAppIcons",
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Dashboard:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "List custom app logos",
+        "description": "Returns the logo uploaded for each custom app label, without the\nmatching patterns, so dashboards can show logos to viewers who cannot\nread the mappings themselves.\n",
+        "tags": [
+          "Logging"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "icons"
+                  ],
+                  "properties": {
+                    "icons": {
+                      "type": "array",
+                      "description": "One logo per custom app label, taken from the oldest mapping that has one",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "app",
+                          "logo",
+                          "logo_mime"
+                        ],
+                        "properties": {
+                          "app": {
+                            "type": "string",
+                            "description": "App label the logo belongs to"
+                          },
+                          "logo": {
+                            "type": "string",
+                            "format": "byte",
+                            "description": "Base64-encoded logo image"
+                          },
+                          "logo_mime": {
+                            "type": "string",
+                            "description": "MIME type of `logo`, for example `image/png`"
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -91921,7 +92402,7 @@
       "post": {
         "operationId": "inspect_agent_post",
         "summary": "Inspect agent card",
-        "description": "Fetch and validate an upstream A2A v1 card without registering the agent. Returns interfaces, capabilities, skills, security requirements, and warnings. Discovery credentials are used only for this fetch.",
+        "description": "Fetch and validate an upstream A2A v1 card without registering the agent. Returns interfaces, capabilities, skills, security requirements, and warnings. Discovery credentials are used only for this fetch and are sent as submitted, so masked placeholders are never replaced with stored values. To refetch the card of a saved agent, use POST /api/agents/{name}/inspect.",
         "tags": [
           "Agent Gateway"
         ],
@@ -91997,6 +92478,109 @@
         },
         "x-mint": {
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `AgentGateway:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        }
+      }
+    },
+    "/api/agents/{name}/inspect": {
+      "post": {
+        "operationId": "inspect_saved_agent_post",
+        "summary": "Inspect saved agent card",
+        "description": "Refetch and validate the upstream A2A v1 card of a saved agent without changing its registration. Takes the same body as POST /api/agents/inspect. A masked credential placeholder in discovery_auth, as returned by GET /api/agents/{name}, is replaced with the stored value before the fetch.",
+        "tags": [
+          "Agent Gateway"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentInspectResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentInspectRequest"
+              }
+            }
+          }
+        },
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `AgentGateway:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         }
       }
     },
@@ -98534,7 +99118,7 @@
         "name": "x-bf-async-job-result-ttl",
         "in": "header",
         "required": false,
-        "description": "Time-to-live in seconds for the job result after completion. Defaults to 3600 (1 hour).\nAfter expiry, the job result is automatically cleaned up.\n",
+        "description": "Time-to-live in seconds for the job result after completion. Defaults to 3600 (1 hour).\nAfter expiry, the job result is automatically cleaned up.\nThe value is capped at 2592000 (30 days). If the configured default\n`client.async_job_result_ttl` is longer than 30 days, that default is the cap instead.\nA larger value is clamped to the cap; the request is not rejected.\n",
         "schema": {
           "type": "integer",
           "default": 3600
@@ -113107,7 +113691,12 @@
                   "default": "model"
                 },
                 "display_name": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "Human-readable name. A catalog display_name attribute wins over the provider name."
+                },
+                "description": {
+                  "type": "string",
+                  "description": "Short description from the catalog description attribute or the provider. Omitted when empty."
                 },
                 "created_at": {
                   "type": "string",
@@ -116213,6 +116802,465 @@
                 "type": "boolean",
                 "description": "Whether content logging is disabled"
               },
+              "object_storage_tags": {
+                "type": "object",
+                "description": "Tags written on log objects in object storage, per log table. A table left out keeps its default tags; an empty list writes no tags. At most 10 tags per table. S3 stores them as object tags, Azure and GCS as metadata.",
+                "properties": {
+                  "logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "mcp_logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "agent_logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "relay_logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
               "allow_per_request_content_storage_override": {
                 "type": "boolean",
                 "default": false,
@@ -116688,6 +117736,30 @@
                   }
                 ],
                 "description": "Full HTTPS URL where you host Bifrost's Client ID Metadata Document, for upstream MCP servers that cannot reach Bifrost. Bifrost presents it as its client_id. Publish the document served at /api/oauth/client-metadata.json there unchanged: its client_id must equal this URL with the scheme and host lowercased and a default :443 port removed, the form Bifrost presents, and its redirect_uris keep Bifrost's callback under mcp_external_client_url. Unset, the document is served under mcp_external_client_url. Must have a path, and no query or fragment. Send null to clear it. Supports env var syntax (\"env.MY_VAR\").\n"
+              },
+              "mcp_oauth_client_name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 255,
+                "description": "Name Bifrost presents as its client_name to upstream MCP authorization servers, in its Client ID Metadata Document and in dynamic client registration. At most 255 bytes of UTF-8, with no control characters. Empty or null restores the default, \"Bifrost MCP Gateway\"; left out of an update, the stored value is kept. A dynamic registration keeps the name it was made with, and a copy of the document hosted at mcp_client_metadata_url must be published again after a change.\n"
+              },
+              "mcp_oauth_client_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization servers. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default: the Client ID Metadata Document uses mcp_external_client_url, or the URL the document was requested on when that is unset too, and dynamic client registration sends none. Left out of an update, the stored value is kept.\n"
+              },
+              "mcp_oauth_logo_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization servers, which load it on their consent page. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default, where none is sent; left out of an update, the stored value is kept.\n"
               },
               "mcp_external_client_url": {
                 "oneOf": [
@@ -117056,6 +118128,148 @@
           "is_logs_connected": {
             "type": "boolean"
           },
+          "is_object_storage_connected": {
+            "type": "boolean",
+            "description": "Whether the logs store offloads payloads to object storage."
+          },
+          "object_storage_tag_catalog": {
+            "type": "object",
+            "description": "Per log table, the fields an object storage tag can read and the default tags.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "fields": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "enterprise": {
+                        "type": "boolean",
+                        "description": "The field is only populated on Bifrost Enterprise."
+                      }
+                    }
+                  }
+                },
+                "defaults": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "description": "One tag on a stored log object. Set exactly one of field or value.",
+                    "required": [
+                      "key"
+                    ],
+                    "additionalProperties": false,
+                    "oneOf": [
+                      {
+                        "required": [
+                          "field"
+                        ],
+                        "not": {
+                          "required": [
+                            "value"
+                          ]
+                        }
+                      },
+                      {
+                        "required": [
+                          "value"
+                        ],
+                        "not": {
+                          "required": [
+                            "field"
+                          ]
+                        }
+                      }
+                    ],
+                    "properties": {
+                      "key": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                        "not": {
+                          "pattern": "^\\s*[aA][wW][sS]:"
+                        },
+                        "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                      },
+                      "field": {
+                        "type": "string",
+                        "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                      },
+                      "value": {
+                        "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1,
+                            "anyOf": [
+                              {
+                                "maxLength": 256,
+                                "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                              },
+                              {
+                                "pattern": "^env\\."
+                              }
+                            ]
+                          },
+                          {
+                            "type": "object",
+                            "description": "A literal.",
+                            "additionalProperties": false,
+                            "required": [
+                              "value"
+                            ],
+                            "properties": {
+                              "value": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 256,
+                                "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                              },
+                              "type": {
+                                "type": "string",
+                                "enum": [
+                                  "plain_text"
+                                ]
+                              }
+                            }
+                          },
+                          {
+                            "type": "object",
+                            "description": "An environment reference.",
+                            "additionalProperties": false,
+                            "required": [
+                              "ref"
+                            ],
+                            "properties": {
+                              "value": {
+                                "type": "string"
+                              },
+                              "ref": {
+                                "type": "string",
+                                "pattern": "^env\\."
+                              },
+                              "type": {
+                                "type": "string",
+                                "enum": [
+                                  "env"
+                                ]
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
           "proxy_config": {
             "type": "object",
             "description": "Global proxy configuration",
@@ -117153,6 +118367,465 @@
               "disable_content_logging": {
                 "type": "boolean",
                 "description": "Whether content logging is disabled"
+              },
+              "object_storage_tags": {
+                "type": "object",
+                "description": "Tags written on log objects in object storage, per log table. A table left out keeps its default tags; an empty list writes no tags. At most 10 tags per table. S3 stores them as object tags, Azure and GCS as metadata.",
+                "properties": {
+                  "logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "mcp_logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "agent_logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "relay_logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                },
+                "additionalProperties": false
               },
               "allow_per_request_content_storage_override": {
                 "type": "boolean",
@@ -117629,6 +119302,30 @@
                   }
                 ],
                 "description": "Full HTTPS URL where you host Bifrost's Client ID Metadata Document, for upstream MCP servers that cannot reach Bifrost. Bifrost presents it as its client_id. Publish the document served at /api/oauth/client-metadata.json there unchanged: its client_id must equal this URL with the scheme and host lowercased and a default :443 port removed, the form Bifrost presents, and its redirect_uris keep Bifrost's callback under mcp_external_client_url. Unset, the document is served under mcp_external_client_url. Must have a path, and no query or fragment. Send null to clear it. Supports env var syntax (\"env.MY_VAR\").\n"
+              },
+              "mcp_oauth_client_name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 255,
+                "description": "Name Bifrost presents as its client_name to upstream MCP authorization servers, in its Client ID Metadata Document and in dynamic client registration. At most 255 bytes of UTF-8, with no control characters. Empty or null restores the default, \"Bifrost MCP Gateway\"; left out of an update, the stored value is kept. A dynamic registration keeps the name it was made with, and a copy of the document hosted at mcp_client_metadata_url must be published again after a change.\n"
+              },
+              "mcp_oauth_client_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization servers. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default: the Client ID Metadata Document uses mcp_external_client_url, or the URL the document was requested on when that is unset too, and dynamic client registration sends none. Left out of an update, the stored value is kept.\n"
+              },
+              "mcp_oauth_logo_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization servers, which load it on their consent page. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default, where none is sent; left out of an update, the stored value is kept.\n"
               },
               "mcp_external_client_url": {
                 "oneOf": [
@@ -118243,6 +119940,15 @@
           "ignore_provider_cost": {
             "type": "boolean"
           },
+          "raw_request_response_mode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "errors_only"
+            ],
+            "default": "all",
+            "description": "Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success"
+          },
           "custom_provider_config": {
             "type": "object",
             "description": "Custom provider configuration",
@@ -118767,6 +120473,15 @@
             "default": false,
             "description": "Ignore the provider-reported usage cost and price requests from Bifrost's model catalog instead"
           },
+          "raw_request_response_mode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "errors_only"
+            ],
+            "default": "all",
+            "description": "Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success"
+          },
           "custom_provider_config": {
             "type": "object",
             "description": "Custom provider configuration",
@@ -119259,6 +120974,14 @@
           "ignore_provider_cost": {
             "type": "boolean",
             "description": "Ignore the provider-reported usage cost and price requests from Bifrost's model catalog instead"
+          },
+          "raw_request_response_mode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "errors_only"
+            ],
+            "description": "Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success. Omit to keep the provider's current mode"
           },
           "custom_provider_config": {
             "description": "Send null to remove the custom provider configuration.",
@@ -120006,6 +121729,32 @@
                 "default": false,
                 "description": "Send each request's prompt_cache_key to Gemini models as session_id. Vertex routes requests with the same session ID to one replica, so they reuse its implicit cache. Enable only if Google has turned on session routing for this key's project."
               },
+              "batch_gcs_config": {
+                "type": "object",
+                "description": "Cloud Storage buckets this key serves for Vertex file and batch operations. A key that lists buckets serves only those buckets, and only objects inside an entry's prefix when one is set. A key that lists none accepts whichever bucket the request names.",
+                "properties": {
+                  "buckets": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "bucket_name": {
+                          "type": "string"
+                        },
+                        "prefix": {
+                          "type": "string",
+                          "description": "GCS object name prefix. Names a folder, so \"jobs\" and \"jobs/\" both mean objects under \"jobs/\"."
+                        }
+                      },
+                      "required": [
+                        "bucket_name"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
               "aws_workload_identity": {
                 "type": "object",
                 "description": "GCP Workload Identity Federation from the workload's AWS identity (EKS IRSA / Pod Identity, ECS task role, EC2 instance profile, AWS_* env vars). Takes precedence over auth_credentials; the two must not be combined. aws_role_arn is redacted in GET responses; the other fields are identifiers and are returned in clear.",
@@ -120365,6 +122114,10 @@
                         }
                       }
                     }
+                  },
+                  "allow_any_bucket": {
+                    "type": "boolean",
+                    "description": "With no buckets listed, let virtual-key callers name any S3 bucket the key's credentials reach. Without it, a key that lists no buckets refuses every caller-named S3 location for virtual-key requests. Has no effect on a key that lists buckets."
                   }
                 }
               }
@@ -123042,6 +124795,10 @@
               "resource": {
                 "type": "string",
                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+              },
+              "audience": {
+                "type": "string",
+                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
               }
             },
             "allOf": [
@@ -125117,9 +126874,42 @@
             "type": "boolean",
             "description": "When true, this virtual key may use every configured provider. provider_configs still apply as optional per-provider overrides (budgets, rate limits, model allow/blacklists, key selection); a provider without a config gets all models, all keys, and no per-provider limits.\n"
           },
+          "relay_configs": {
+            "type": "array",
+            "description": "Relays this key may call and which of their routes. With none, the key may call no relay.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "virtual_key_id": {
+                  "type": "string"
+                },
+                "relay_name": {
+                  "type": "string"
+                },
+                "routes": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                  }
+                },
+                "created_at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "virtual_key_id",
+                "relay_name"
+              ]
+            }
+          },
           "relay_grants": {
             "type": "array",
-            "description": "Relays this key may call, one by one. With no grants, the key may call no relay.",
+            "deprecated": true,
+            "description": "Deprecated: use relay_configs. The relays this key may call on every route; a relay granted on only some routes is left out.",
             "items": {
               "type": "object",
               "properties": {
@@ -125751,9 +127541,34 @@
             "default": false,
             "description": "When true, this virtual key may use every configured provider. provider_configs remain optional per-provider overrides for budgets, rate limits, model allow/blacklists, and key selection.\n"
           },
+          "relay_configs": {
+            "type": "array",
+            "description": "Relays this key may call and which of their routes; with none, the key may call no relay. Each relay_name must be an existing relay and each route ID one of its routes; an unknown or duplicate name is rejected with 400.",
+            "items": {
+              "type": "object",
+              "required": [
+                "relay_name"
+              ],
+              "properties": {
+                "relay_name": {
+                  "type": "string"
+                },
+                "routes": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                  }
+                }
+              }
+            }
+          },
           "relay_grants": {
             "type": "array",
-            "description": "Relays this key may call, one by one; with no grants, the key may call no relay. Each relay_name must be an existing relay; an unknown or duplicate name is rejected with 400.",
+            "deprecated": true,
+            "description": "Deprecated: use relay_configs. Grants each named relay on every route; ignored when relay_configs is sent.",
             "items": {
               "type": "object",
               "required": [
@@ -126002,9 +127817,34 @@
             "type": "boolean",
             "description": "When true, this virtual key may use every configured provider. provider_configs remain optional per-provider overrides. Omit to leave the current setting unchanged.\n"
           },
+          "relay_configs": {
+            "type": "array",
+            "description": "Replaces the key's relay access. Omit to leave it unchanged; [] clears it. Each relay_name must be an existing relay and each route ID one of its routes; an unknown or duplicate name is rejected with 400.",
+            "items": {
+              "type": "object",
+              "required": [
+                "relay_name"
+              ],
+              "properties": {
+                "relay_name": {
+                  "type": "string"
+                },
+                "routes": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                  }
+                }
+              }
+            }
+          },
           "relay_grants": {
             "type": "array",
-            "description": "Replaces the key's relay grants. Omit to leave them unchanged; [] clears them. Each relay_name must be an existing relay; an unknown or duplicate name is rejected with 400.",
+            "deprecated": true,
+            "description": "Deprecated: use relay_configs. Replaces the key's relay access with each named relay on every route; ignored when relay_configs is sent.",
             "items": {
               "type": "object",
               "required": [
@@ -126233,7 +128073,7 @@
           },
           "rate_limit": {
             "$ref": "#/components/schemas/UpdateRateLimitRequest",
-            "description": "Team rate limit. A rate limit with neither token_max_limit nor request_max_limit removes it."
+            "description": "Team rate limit. Send every cap the team keeps; a cap sent without its reset duration keeps its stored duration only when it already has one; a newly added cap needs its own. A rate limit with neither token_max_limit nor request_max_limit removes it, whatever exclude_cached_read_tokens says."
           },
           "calendar_aligned": {
             "type": "boolean",
@@ -126393,7 +128233,8 @@
             "description": "Deprecated single budget; use `budgets`."
           },
           "rate_limit": {
-            "$ref": "#/components/schemas/UpdateRateLimitRequest"
+            "$ref": "#/components/schemas/UpdateRateLimitRequest",
+            "description": "Customer rate limit. Send every cap the customer keeps; a cap sent without its reset duration keeps its stored duration only when it already has one; a newly added cap needs its own. A rate limit with neither token_max_limit nor request_max_limit removes it, whatever exclude_cached_read_tokens says."
           },
           "calendar_aligned": {
             "type": "boolean",
@@ -126555,6 +128396,10 @@
           "request_last_reset": {
             "type": "string",
             "format": "date-time"
+          },
+          "exclude_cached_read_tokens": {
+            "type": "boolean",
+            "description": "Whether tokens the provider served from its prompt cache are left out of this limit's token count. Cache writes always count."
           },
           "config_hash": {
             "type": [
@@ -126902,12 +128747,16 @@
           },
           "request_reset_duration": {
             "type": "string"
+          },
+          "exclude_cached_read_tokens": {
+            "type": "boolean",
+            "description": "Leave tokens the provider served from its prompt cache out of this limit's token count: a request is charged its total tokens minus its cached read tokens. Cache writes always count. Defaults to false."
           }
         }
       },
       "UpdateRateLimitRequest": {
         "type": "object",
-        "description": "Update rate limit request",
+        "description": "Update rate limit request. The object states the caps the limit keeps: an update replaces them, so a cap left out is cleared. Send every cap to keep, each with its reset duration; team and customer updates keep the stored duration of a cap sent without one when that cap already has a stored duration; a newly added cap needs its own. For example, to set exclude_cached_read_tokens on a limit with only a token cap, send {\"token_max_limit\": 5000, \"token_reset_duration\": \"1h\", \"exclude_cached_read_tokens\": true}.",
         "properties": {
           "token_max_limit": {
             "type": "integer",
@@ -126922,6 +128771,10 @@
           },
           "request_reset_duration": {
             "type": "string"
+          },
+          "exclude_cached_read_tokens": {
+            "type": "boolean",
+            "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Omitted keeps the stored value; false clears it. Send it together with every cap the limit keeps: on team, customer and model config updates a rate limit object with no caps removes the limit, and on virtual key and provider governance updates one with no caps and no reset durations removes it, whatever this field says."
           }
         }
       },
@@ -131177,6 +133030,16 @@
             "type": "number",
             "minimum": 0
           },
+          "output_cost_per_avatar_second": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Rate per billable second a realtime avatar runs."
+          },
+          "output_cost_per_custom_avatar_second": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Rate per billable second a custom avatar runs. Falls back to output_cost_per_avatar_second when unset."
+          },
           "output_cost_per_video_per_second_480p": {
             "type": "number",
             "minimum": 0,
@@ -132138,7 +134001,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Routing engines that acted on this request (governance, routing-rule, loadbalancing, model-catalog, circuit-breaker, session-affinity, core). core records fallback transitions; loadbalancing and circuit-breaker appear only in Bifrost Enterprise."
+            "description": "Routing engines that acted on this request (governance, routing-rule, loadbalancing, model-catalog, circuit-breaker, session-affinity, core). core records fallback transitions; loadbalancing and circuit-breaker appear only in Bifrost Enterprise. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out."
           },
           "tool_call_names": {
             "type": "array",
@@ -132159,11 +134022,12 @@
           "model_router_id": {
             "type": "string",
             "nullable": true,
-            "description": "The model router that took the request; omitted when none did."
+            "description": "The model router that took the request; omitted when none did. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out."
           },
           "model_router_name": {
             "type": "string",
-            "nullable": true
+            "nullable": true,
+            "description": "Returned only by GET /api/logs/{id}; GET /api/logs leaves it out."
           },
           "complexity_tier": {
             "type": "string",
@@ -132189,7 +134053,7 @@
               "skipped",
               null
             ],
-            "description": "How the effective complexity tier was determined. decision means the configured decision model supplied the tier; session means retained session state supplied it; skipped means classification was demanded but produced no tier."
+            "description": "How the effective complexity tier was determined. decision means the configured decision model supplied the tier; session means retained session state supplied it; skipped means classification was demanded but produced no tier. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out."
           },
           "complexity_score": {
             "type": "number",
@@ -133398,7 +135262,8 @@
           },
           "cache_debug": {
             "type": "object",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "description": "Semantic cache result for the request. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out."
           },
           "metadata": {
             "type": "object",
@@ -133446,7 +135311,7 @@
           "video_generation_input": {
             "type": "object",
             "additionalProperties": true,
-            "description": "Video generation request input"
+            "description": "Video generation request input. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out."
           },
           "video_generation_output": {
             "type": "object",
@@ -137046,8 +138911,13 @@
       },
       "RelayRouteConfig": {
         "type": "object",
-        "description": "One upstream operation. The most specific matching route wins, and listed order only breaks ties. Without `skip_route_check`, a request matching no route is refused with 404.\n",
+        "description": "One upstream operation. The most specific matching route wins, and routes of equal rank keep the order they were first added in. Without `skip_route_check`, a request matching no route is refused with 404.\n",
         "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "description": "Stable route ID (a lowercase UUID) that relay_configs name. On update, send a route's ID back to keep it; a route sent without one keeps the ID of the stored route with the same method, path and headers, or gets a new ID when none matches. An ID that is not one of the relay's routes is rejected with 400.\n"
+          },
           "method": {
             "type": "string",
             "enum": [

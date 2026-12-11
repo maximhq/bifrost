@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/stretchr/testify/require"
 )
@@ -15,7 +17,7 @@ import (
 // TestRealtimeAttributionPersistsAcrossTurns exercises both hooks and the async writer.
 func TestRealtimeAttributionPersistsAcrossTurns(t *testing.T) {
 	store := newTestStore(t)
-	p, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	p, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
 	g := grant.New()
@@ -147,7 +149,7 @@ func TestRealtimeInputAssociationsPreserveMergedHistory(t *testing.T) {
 func TestRealtimeTranscriptSessionTimeBound(t *testing.T) {
 	store := newTestStore(t)
 	t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
-	p := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 4)}
+	p := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 4)}
 	started := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Millisecond)
 	current := realtimeTranscriptFixture(t, p, "connection", "current", false)
 	current.Timestamp = started
@@ -190,7 +192,7 @@ func TestRealtimeTranscriptCorrection(t *testing.T) {
 		t.Run(fmt.Sprintf("raw=%t", storeRaw), func(t *testing.T) {
 			store := newTestStore(t)
 			t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
-			p := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 4)}
+			p := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 4)}
 			entry := realtimeTranscriptFixture(t, p, "connection-a", "original", storeRaw)
 			other := realtimeTranscriptFixture(t, p, "connection-b", "other", storeRaw)
 			require.NoError(t, store.BatchCreateIfNotExists(context.Background(), []*logstore.Log{entry, other}))
@@ -230,7 +232,7 @@ func TestRealtimeTranscriptCorrection(t *testing.T) {
 func TestRealtimeTranscriptBeforeInsert(t *testing.T) {
 	store := newTestStore(t)
 	t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
-	p := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 4)}
+	p := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 4)}
 	entry := realtimeTranscriptFixture(t, p, "connection", "original", false)
 	p.EnqueueRealtimeTranscript("connection", time.Now().Add(-time.Hour), "first", "late words", `{"type":"conversation.item.input_audio_transcription.completed","item_id":"first","transcript":"late words"}`)
 	require.Empty(t, p.processBatch(context.Background(), []*writeQueueEntry{<-p.writeQueue}))
@@ -264,7 +266,7 @@ func TestRealtimeTranscriptMissingRowAndBackpressure(t *testing.T) {
 // TestRealtimeTranscriptDisabledContent persists no association usable for correction.
 func TestRealtimeTranscriptDisabledContent(t *testing.T) {
 	for _, redacted := range []bool{false, true} {
-		p := &LoggerPlugin{disableContentLogging: schemas.Ptr(!redacted)}
+		p := &LoggerPlugin{live: livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: !redacted})}
 		entry := &logstore.Log{Object: "realtime.turn", MetadataParsed: map[string]interface{}{realtimeInputItemsMetadata: []realtimeInputItem{{ID: "first", Index: 0}}}}
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 		ctx.SetValue(schemas.BifrostContextKeyRealtimeConnectionID, "connection")

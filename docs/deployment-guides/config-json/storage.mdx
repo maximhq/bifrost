@@ -10,7 +10,7 @@ Bifrost persists two types of data - **config** (providers, virtual keys, govern
 |-------|---------|---------|
 | `config_store` | Provider configs, virtual keys, governance rules | SQLite, PostgreSQL |
 | `logs_store` | Request/response logs shown in UI | SQLite, PostgreSQL, ClickHouse + optional S3/GCS/Azure Blob offload |
-| `vector_store` | Semantic response caching | Weaviate, Redis, Valkey, Qdrant, Pinecone |
+| `vector_store` | Semantic response caching | Weaviate, Redis, Valkey, Qdrant, Pinecone, pgvector, Chromem |
 
 <Note>
 If you use PostgreSQL for any store, the target database must be **UTF8 encoded**. See [PostgreSQL UTF8 Requirement](/quickstart/gateway/setting-up#postgresql-utf8-requirement).
@@ -514,6 +514,7 @@ The IAM user or role needs the following permissions on your bucket:
 
 | Field | Description |
 |-------|-------------|
+| `id` | Names this bucket on the log rows it holds. Required when `object_storage_peers` is set (see below) |
 | `bucket` | S3 bucket name (supports `env.` prefix) |
 | `prefix` | Key prefix for stored objects (default: `"bifrost"`) |
 | `compress` | Legacy gzip switch, same as `"compression": "gzip"` (default: `false`) |
@@ -634,11 +635,82 @@ Restart after changing storage configuration or credentials; identity tokens ref
 }
 ```
 
+#### Object tags
+
+Every log object Bifrost uploads carries tags. On S3 they are object tags, so lifecycle rules, replication filters, IAM conditions and S3 Metadata Tables can select objects by them without listing keys. GCS stores the same pairs as object metadata and Azure as blob metadata. Neither service filters lifecycle rules on custom metadata, so there the pairs describe an object you already hold rather than select objects for a rule.
+
+Azure stores them as blob metadata, whose names must be identifiers, so the pairs change on the way in. Each character in a key other than an ASCII letter, digit or `_` becomes `_`, a key starting with a digit gets a leading `_`, and values are URL-query-escaped. A tag `team-name: platform ops` is stored as `team_name: platform+ops`. Azure also ignores case in metadata names, so two keys that would end up with the same name, such as `cost.center` and `Cost_Center`, are rejected when you save them.
+
+By default each log table writes these tags. A tag whose field is empty on a row, such as `virtual_key_id` on a request without a virtual key, is left off.
+
+| Table | Default tags |
+|---|---|
+| `logs` | `provider`, `model`, `status`, `object_type`, `virtual_key_id`, `selected_key_id`, `routing_rule_id`, `stream`, `has_error`, `date` |
+| `mcp_logs` | `tool_name`, `server_label`, `status`, `virtual_key_id`, `has_error`, `date` |
+| `agent_logs` | `agent_name`, `operation`, `record_kind`, `status`, `virtual_key_id`, `has_error`, `date` |
+| `relay_logs` | `relay_name`, `kind`, `status`, `virtual_key_id`, `has_error`, `date` |
+
+To change them, set `object_storage_tags` in the `client` section, or edit **Object storage tags** under **Logs Settings** in the UI. A save from the UI or the API applies to the next upload without a restart, on every node of a cluster. Bifrost reads `config.json` at startup, so an edit to the file takes effect when the node restarts.
+
+```json
+{
+  "client": {
+    "object_storage_tags": {
+      "logs": [
+        { "key": "provider", "field": "provider" },
+        { "key": "model", "field": "model" },
+        { "key": "status", "field": "status" },
+        { "key": "virtual_key", "field": "virtual_key_name" },
+        { "key": "date", "field": "date" },
+        { "key": "team", "value": "platform" },
+        { "key": "environment", "value": "env.DEPLOY_ENV" }
+      ]
+    }
+  }
+}
+```
+
+- A table you list replaces its default tags. A table you leave out keeps them, and an empty list writes no tags.
+- Each tag sets `field`, read from the log row, or `value`. A value is a literal or `env.VAR_NAME`, read from the environment of the node that writes the object. Vault references are not supported.
+- S3 allows at most 10 tags per object, so each table takes at most 10.
+- Keys are up to 128 characters and values up to 256, using letters, digits, spaces and `+ - = . _ : / @`. Lengths are counted as S3 counts them, in UTF-16, so a character outside the Basic Multilingual Plane counts as two. Keys cannot start with `aws:`. Characters outside that set in a field's value, such as `&` in a team name, are written as `_`.
+- Saving through the API or UI rejects an `env.` value that is unset on the node handling the save. A node where it is unset writes the object without that tag and logs a warning.
+
+Fields each table can use:
+
+| Table | Fields |
+|---|---|
+| `logs` | `provider`, `model`, `status`, `object_type`, `virtual_key_id`, `virtual_key_name`, `selected_key_id`, `selected_key_name`, `routing_rule_id`, `routing_rule_name`, `alias`, `app`, `stream`, `has_error`, `date`, `team_id`, `team_name`, `customer_id`, `customer_name` |
+| `mcp_logs` | `tool_name`, `server_label`, `status`, `virtual_key_id`, `virtual_key_name`, `app`, `has_error`, `date`, `team_id`, `team_name`, `customer_id`, `customer_name` |
+| `agent_logs` | `agent_name`, `operation`, `record_kind`, `status`, `virtual_key_id`, `virtual_key_name`, `has_error`, `date`, `team_id`, `team_name`, `customer_id`, `customer_name` |
+| `relay_logs` | `relay_name`, `kind`, `status`, `method`, `model`, `app`, `virtual_key_id`, `virtual_key_name`, `has_error`, `date`, `team_id`, `team_name`, `customer_id`, `customer_name` |
+
+On Bifrost Enterprise every table can also use `user_id`, `user_name`, `business_unit_id`, `business_unit_name`, `project_id` and `project_name`.
+
+Tags are written when an object is uploaded. Objects already in the bucket keep the tags they were written with.
+
+#### Several regions, one logs database
+
+When deployments in different regions share a logs database and each uploads to its own bucket, give each bucket an `id` and list the other regions' buckets under `object_storage_peers`. Each log row records which bucket holds its payload, so every region can open and delete every log. A node reads from and deletes in peer buckets but never writes to them; the reachability check at startup is a single read under the peer's prefix.
+
+```json
+{
+  "logs_store": {
+    "object_storage": { "id": "ap-south-1", "type": "s3", "bucket": "bifrost-logs-mumbai", "region": "ap-south-1" },
+    "object_storage_peers": [
+      { "id": "ap-southeast-1", "type": "s3", "bucket": "bifrost-logs-singapore", "region": "ap-southeast-1" }
+    ]
+  }
+}
+```
+
+See [Multiple regions with one logs database](/enterprise/log-exports#multiple-regions-with-one-logs-database) for permissions, retention and the rules for ids.
+
 ---
 
 ## vector_store
 
-A vector store is required for [semantic caching](/features/semantic-caching). Choose from Weaviate, Redis/Valkey, Qdrant, or Pinecone.
+A vector store is required for [semantic caching](/features/semantic-caching). Choose from Weaviate, Redis/Valkey, Qdrant, Pinecone, pgvector, or Chromem.
 
 ### Weaviate
 
@@ -756,6 +828,62 @@ Pinecone is external-only.
 |-------|-------------|
 | `api_key` | Pinecone API key (supports `env.` prefix) |
 | `index_host` | Index host from Pinecone console (e.g. `your-index.svc.us-east1-gcp.pinecone.io`) |
+
+### pgvector
+
+pgvector keeps vectors in a PostgreSQL database with the [pgvector](https://github.com/pgvector/pgvector) extension, 0.8.0 or later. It can be the database the config or logs store uses, or a separate one; pgvector opens its own connection pool either way.
+
+```json
+{
+  "vector_store": {
+    "enabled": true,
+    "type": "pgvector",
+    "config": {
+      "host": "env.PG_HOST",
+      "port": "5432",
+      "user": "bifrost",
+      "password": "env.PG_PASSWORD",
+      "db_name": "bifrost",
+      "ssl_mode": "require"
+    }
+  }
+}
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `host`, `port`, `user`, `db_name`, `ssl_mode` | - | Connection settings, as for a PostgreSQL logs store. All required |
+| `password` / `password_command` | - | One of the two (`password` supports `env.` prefix) |
+| `max_idle_conns` | `5` | Idle connections in pgvector's pool |
+| `max_open_conns` | `50` | Open connections in pgvector's pool |
+| `conn_max_lifetime` | - | Maximum lifetime of a connection. No limit when unset |
+| `conn_max_idle_time` | `5m` | How long an idle connection is kept |
+| `statement_timeout` | `120s` | Maximum time for one statement. `"0"` leaves the server default |
+| `idle_in_transaction_session_timeout` | `120s` | Ends sessions left idle inside an open transaction. `"0"` leaves the server default |
+
+See [pgvector](/integrations/vector-databases/pgvector) for the extension requirements and how vectors are stored.
+
+### Chromem
+
+Chromem runs inside the Bifrost process, with no external service. Its data stays on one node and is never shared between replicas, so it suits small, single-node setups.
+
+```json
+{
+  "vector_store": {
+    "enabled": true,
+    "type": "chromem",
+    "config": {
+      "path": "/app/data/chromem",
+      "compress": false
+    }
+  }
+}
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `path` | - | Directory for file persistence. Leave out the `config` block, or `path`, for a memory-only store that re-populates on restart |
+| `compress` | `false` | Gzip-compress persisted documents. Only takes effect with `path`: the config schema rejects `compress: true` without it, and Bifrost itself ignores it there |
 
 ---
 
