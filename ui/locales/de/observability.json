@@ -1258,6 +1258,7 @@
 		"filters": "Filter",
 		"hideFilters": "Filter ausblenden",
 		"noResults": "Keine Ergebnisse",
+		"unassigned": "Nicht zugewiesen",
 		"searchOrAddAStopReason": "Stoppgrund suchen oder hinzufügen",
 		"toolCalls": "Tool-Aufrufe",
 		"searchOrAddAFunctionName": "Funktionsnamen suchen oder hinzufügen",

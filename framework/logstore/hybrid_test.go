@@ -6333,3 +6333,71 @@ func TestHybridRoutes_ExcludedSerializedUpdateIsMirrored(t *testing.T) {
 	assert.Contains(t, copied["guardrail_debug"], "new-rule")
 	assert.Equal(t, 1, stores["new-rule"].Len(), "routes match the saved guardrail entry")
 }
+
+// TestHybrid_SummaryAndPreviewFromSerializedInput pins that a row arriving with only its serialized
+// columns, as the logging writer queues it after dropping the parsed payloads, is still stored with
+// its last-user-message summary and preview, and is found by content search.
+func TestHybrid_SummaryAndPreviewFromSerializedInput(t *testing.T) {
+	hybrid, inner, _ := newTestHybrid(t)
+	defer hybrid.Close(context.Background())
+	ctx := context.Background()
+
+	first, last := "first question about tides", "what is the capital of France?"
+	entry := &Log{
+		ID:        "serialized-input-1",
+		Timestamp: time.Now().UTC(),
+		Provider:  "anthropic",
+		Model:     "claude-3",
+		Status:    "success",
+		Object:    "chat.completion",
+		InputHistoryParsed: []schemas.ChatMessage{
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &first}},
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &last}},
+		},
+	}
+	require.NoError(t, entry.SerializeFields())
+	ClearParsedPayload(entry)
+	require.Nil(t, entry.InputHistoryParsed)
+	require.NoError(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{entry}))
+
+	dbLog, err := inner.FindByID(ctx, "serialized-input-1")
+	require.NoError(t, err)
+	assert.Contains(t, dbLog.ContentSummary, "capital of France")
+	assert.Contains(t, dbLog.InputHistory, "capital of France", "the DB row keeps the last user message as its preview")
+	assert.NotContains(t, dbLog.InputHistory, "tides", "earlier messages stay in object storage only")
+
+	result, err := inner.SearchLogs(ctx, SearchFilters{ContentSearch: "capital of France"}, PaginationOptions{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, result.Logs, 1)
+	assert.Equal(t, "serialized-input-1", result.Logs[0].ID)
+}
+
+// TestHybrid_VideoPromptSummaryFromSerializedInput pins that a video generation or video edit row
+// arriving with only its serialized columns is stored with its prompt as the content summary, and is
+// found by content search, as the logging writer queues such rows without their parsed inputs.
+func TestHybrid_VideoPromptSummaryFromSerializedInput(t *testing.T) {
+	for name, entry := range map[string]*Log{
+		"video generation": {ID: "serialized-video-generation", VideoGenerationInputParsed: &schemas.VideoGenerationInput{Prompt: "ocean sunrise over cliffs"}},
+		"video edit":       {ID: "serialized-video-edit", VideoEditInputParsed: &schemas.VideoEditInput{Prompt: "ocean sunrise over cliffs"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hybrid, inner, _ := newTestHybrid(t)
+			defer hybrid.Close(context.Background())
+			ctx := context.Background()
+
+			entry.Timestamp, entry.Provider, entry.Model, entry.Status, entry.Object = time.Now().UTC(), "openai", "sora-2", "success", "video.generation"
+			require.NoError(t, entry.SerializeFields())
+			ClearParsedPayload(entry)
+			require.NoError(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{entry}))
+
+			dbLog, err := inner.FindByID(ctx, entry.ID)
+			require.NoError(t, err)
+			assert.Equal(t, "ocean sunrise over cliffs", dbLog.ContentSummary)
+
+			result, err := inner.SearchLogs(ctx, SearchFilters{ContentSearch: "ocean sunrise"}, PaginationOptions{Limit: 10})
+			require.NoError(t, err)
+			require.Len(t, result.Logs, 1)
+			assert.Equal(t, entry.ID, result.Logs[0].ID)
+		})
+	}
+}
