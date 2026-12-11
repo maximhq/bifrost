@@ -2134,6 +2134,29 @@ func TestChatStreamToResponsesStreamCarriesServedTier(t *testing.T) {
 	}
 }
 
+func TestChatStreamToResponsesRepeatsSearchResultURLs(t *testing.T) {
+	first := SearchResult{URL: "https://example.org/first", Title: "first"}
+	second := SearchResult{URL: "https://example.org/second", Title: "second"}
+	state := AcquireChatToResponsesStreamState()
+	defer ReleaseChatToResponsesStreamState(state)
+	(&BifrostChatResponse{SearchResults: []SearchResult{first}}).ToBifrostResponsesStreamResponse(state)
+	repeated := first
+	repeated.Snippet = Ptr("more text on a later chunk")
+	chunk := &BifrostChatResponse{
+		SearchResults: []SearchResult{repeated, second},
+		Choices:       []BifrostResponseChoice{{FinishReason: Ptr(string(BifrostFinishReasonStop))}},
+	}
+	events := chunk.ToBifrostResponsesStreamResponse(state)
+	want := []SearchResult{first, second}
+	if len(events) == 0 || !reflect.DeepEqual(events[0].SearchResults, want) {
+		t.Fatalf("expected each search URL once on the first emitted event, got %v", events)
+	}
+	terminal := events[len(events)-1].Response
+	if terminal == nil || !reflect.DeepEqual(terminal.SearchResults, want) {
+		t.Fatalf("expected complete ordered search results on the terminal response, got %v", terminal)
+	}
+}
+
 func TestResponsesStreamToBifrostChatResponse_MapsIncompleteContentFilter(t *testing.T) {
 	chunk := &BifrostResponsesStreamResponse{
 		Type: ResponsesStreamResponseTypeIncomplete,
