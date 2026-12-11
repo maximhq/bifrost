@@ -401,6 +401,12 @@ func (p *PluginLogManager) GetAvailableApps(ctx context.Context, limit int, quer
 	return p.plugin.GetAvailableApps(ctx, limit, query)
 }
 
+// GetAvailableEntityIDs lists the records recent logs are attributed to, as "<entity_type>:<id>". It
+// is not on LogManager, so readers built for tests need not implement it.
+func (p *PluginLogManager) GetAvailableEntityIDs(ctx context.Context, limit int, query string) ([]string, error) {
+	return p.plugin.GetAvailableEntityIDs(ctx, limit, query)
+}
+
 func (p *PluginLogManager) GetAvailableTeams(ctx context.Context, limit int, query string) ([]KeyPair, error) {
 	return p.plugin.GetAvailableTeams(ctx, limit, query)
 }

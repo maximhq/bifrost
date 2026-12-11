@@ -4,16 +4,18 @@ import { Button } from "@/components/ui/button";
 import { SecretVarInput } from "@/components/ui/secretVarInput";
 import { Form, FormControl, FormDescription, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
+import { MultiSelect } from "@/components/ui/multiSelect";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
+import { useEntityTypes } from "@/hooks/useEntityTypes";
 import { prometheusFormSchema, type SecretVar, type PrometheusFormSchema } from "@/lib/types/schemas";
 import { emptySecretVar, toSecretVarFormValue } from "@/lib/utils/secretVarForm";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { AlertTriangle, Copy, Info, Plus, Trash, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useForm, type Resolver } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 
@@ -22,6 +24,7 @@ interface PrometheusFormFragmentProps {
 		metrics_enabled?: boolean;
 		overhead_breakdown_enabled?: boolean;
 		user_labels_enabled?: boolean;
+		entity_label_types?: string[];
 		push_gateway_enabled?: boolean;
 		push_gateway_url?: string | SecretVar;
 		job_name?: string;
@@ -46,6 +49,7 @@ const buildDefaults = (initialConfig?: PrometheusFormFragmentProps["currentConfi
 	metrics_enabled: initialConfig?.metrics_enabled ?? true,
 	overhead_breakdown_enabled: initialConfig?.overhead_breakdown_enabled ?? false,
 	user_labels_enabled: initialConfig?.user_labels_enabled ?? false,
+	entity_label_types: initialConfig?.entity_label_types ?? [],
 	push_gateway_enabled: initialConfig?.push_gateway_enabled ?? false,
 	prometheus_config: {
 		push_gateway_url: toSecretVarFormValue(initialConfig?.push_gateway_url),
@@ -73,6 +77,15 @@ export function PrometheusFormFragment({
 		hasAuth(initialConfig?.basic_auth?.username) || hasAuth(initialConfig?.basic_auth?.password),
 	);
 	const [activeTab, setActiveTab] = useState<"pull" | "push">("pull");
+	const { types: entityTypes } = useEntityTypes();
+	// A saved slug the deployment no longer defines stays listed so it can be removed.
+	const entityTypeOptions = useMemo(() => {
+		const options = entityTypes.map((type) => ({ label: type.name, value: type.slug, description: `entity_${type.slug}` }));
+		for (const slug of initialConfig?.entity_label_types ?? []) {
+			if (!options.some((option) => option.value === slug)) options.push({ label: slug, value: slug, description: `entity_${slug}` });
+		}
+		return options;
+	}, [entityTypes, initialConfig?.entity_label_types]);
 
 	const form = useForm<PrometheusFormSchema, any, PrometheusFormSchema>({
 		resolver: zodResolver(prometheusFormSchema) as Resolver<PrometheusFormSchema, any, PrometheusFormSchema>,
@@ -235,6 +248,34 @@ export function PrometheusFormFragment({
 						)}
 					/>
 				</div>
+
+				<FormField
+					control={form.control}
+					name="entity_label_types"
+					render={({ field }) => (
+						<FormItem className="flex flex-col gap-1">
+							<div className="flex flex-col gap-1">
+								<h3 className="text-sm font-medium">{t("connectors.prometheus.entityLabels")}</h3>
+								<p className="text-muted-foreground text-xs">{t("connectors.prometheus.entityLabelsHelp")}</p>
+							</div>
+							<FormControl>
+								<MultiSelect
+									data-testid="prometheus-entity-label-types-select"
+									options={entityTypeOptions}
+									defaultValue={field.value ?? []}
+									resetOnDefaultValueChange
+									onValueChange={field.onChange}
+									placeholder={t("connectors.prometheus.entityLabelsPlaceholder")}
+									emptyIndicator={t("connectors.prometheus.noEntityTypes")}
+									disabled={!hasPrometheusAccess}
+									maxCount={6}
+									className="border-input text-foreground hover:bg-accent hover:text-accent-foreground min-h-9 rounded-sm bg-transparent font-normal"
+								/>
+							</FormControl>
+							<FormMessage />
+						</FormItem>
+					)}
+				/>
 
 				<Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as "pull" | "push")}>
 					<TabsList className="gap-2">

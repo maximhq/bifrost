@@ -17,7 +17,11 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/network"
+	"github.com/maximhq/bifrost/core/schemas"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/entitygraph"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/valyala/fasthttp"
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -71,6 +75,8 @@ type clientGatewayIdentity struct {
 	VKName     string
 	TeamID     string
 	CustomerID string
+	// Entities are the key owner's record and the records above it, of every entity type.
+	Entities []schemas.EntityRef
 }
 
 // clientGatewayClaimsKey holds the verified gateway token claims the bearer
@@ -98,9 +104,29 @@ func (ep *clientGatewayEndpoint) telemetryIdentity(ctx *fasthttp.RequestCtx) *cl
 			case "customer":
 				id.CustomerID = vk.OwnerID
 			}
+			id.Entities = keyOwnerRecords(ep.store.LiveStore, vk.OwnerType, vk.OwnerID)
 		}
 	}
 	return id
+}
+
+// keyOwnerRecords is the record that owns a key and every record above it in the entity graph, named
+// from the live store. Nil for a key a user owns or no one owns.
+func keyOwnerRecords(live *livestore.Store, ownerType, ownerID string) []schemas.EntityRef {
+	if live == nil || ownerType == "" || ownerType == "user" || ownerID == "" {
+		return nil
+	}
+	owner := entitygraph.Ref{Type: ownerType, ID: ownerID}
+	refs := append([]entitygraph.Ref{owner}, live.Views.EntityGraph().Ancestors(owner)...)
+	out := make([]schemas.EntityRef, 0, len(refs))
+	for _, ref := range refs {
+		name := ""
+		if e, ok := live.Collections.Entities.Get(registry.EntityKey(ref.Type, ref.ID)); ok && e != nil {
+			name = e.Name
+		}
+		out = append(out, schemas.EntityRef{Type: ref.Type, ID: ref.ID, Name: name})
+	}
+	return out
 }
 
 // telemetryConfig returns this gateway's telemetry block from the client settings.
@@ -222,7 +248,7 @@ func stampTelemetryExport(signal string, body []byte, isJSON bool, contentEncodi
 		dropped[key] = struct{}{}
 	}
 	keep := func(key string) bool {
-		if strings.HasPrefix(key, "bifrost.") || key == telemetryAttrEndUserID {
+		if strings.HasPrefix(key, "bifrost.") || key == telemetryAttrEndUserID || schemas.IsEntityAttrKey(key) {
 			return false
 		}
 		_, gone := dropped[key]
@@ -318,7 +344,8 @@ func filterTelemetryAttributes(attrs []*commonpb.KeyValue, keep func(string) boo
 	return out
 }
 
-// telemetryIdentityAttributes is the resource attributes stamped for id. With
+// telemetryIdentityAttributes is the resource attributes stamped for id, the key owner's records of
+// every entity type included. With
 // no identity (never the case behind the bearer check) only the gateway is named.
 func telemetryIdentityAttributes(gateway string, id *clientGatewayIdentity) []*commonpb.KeyValue {
 	attrs := []*commonpb.KeyValue{telemetryStringAttr(telemetryAttrGatewayClient, gateway)}
@@ -339,7 +366,22 @@ func telemetryIdentityAttributes(gateway string, id *clientGatewayIdentity) []*c
 	if id.Mode == "user" && id.Subject != "" {
 		attrs = append(attrs, telemetryStringAttr(telemetryAttrEndUserID, id.Subject))
 	}
+	// The same record attributes a request span carries: bifrost.entity.ids and entity.<type> pairs.
+	schemas.SetEntityAttrs(id.Entities, func(key string, value any) {
+		if values, ok := value.([]string); ok {
+			attrs = append(attrs, telemetryStringsAttr(key, values))
+		}
+	})
 	return attrs
+}
+
+// telemetryStringsAttr is a string-array attribute.
+func telemetryStringsAttr(key string, values []string) *commonpb.KeyValue {
+	items := make([]*commonpb.AnyValue, len(values))
+	for i, v := range values {
+		items[i] = &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: v}}
+	}
+	return &commonpb.KeyValue{Key: key, Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_ArrayValue{ArrayValue: &commonpb.ArrayValue{Values: items}}}}
 }
 
 func telemetryStringAttr(key, value string) *commonpb.KeyValue {

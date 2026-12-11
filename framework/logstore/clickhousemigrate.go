@@ -408,6 +408,16 @@ func clickhouseReconcileTTL(ctx context.Context, db *gorm.DB, table, cluster, wa
 	return nil
 }
 
+// chEntityIDsArrayExpr reads entity_ids as an array. Entity filters test it with hasAll, and the
+// bloom-filter skip index is built on the same expression, which is what lets ClickHouse use the
+// index to skip granules with none of the filtered records.
+const chEntityIDsArrayExpr = "JSONExtract(ifNull(entity_ids, ''), 'Array(String)')"
+
+// chEntityIDsSkipIndex is the entity_ids bloom-filter skip index for table, named idx_<prefix>_entity_ids.
+func chEntityIDsSkipIndex(prefix string) string {
+	return "INDEX idx_" + prefix + "_entity_ids " + chEntityIDsArrayExpr + " TYPE bloom_filter GRANULARITY 1"
+}
+
 // clickhouseMigrationStep is one per-table migration: create the table if
 // missing, then reconcile any columns added to its model since.
 type clickhouseMigrationStep func(ctx context.Context, db *gorm.DB, cluster string, retentionDays int, logger schemas.Logger) error
@@ -432,6 +442,7 @@ func migrationClickHouseLogsTable(ctx context.Context, db *gorm.DB, cluster stri
 			"INDEX idx_logs_agent_correlation_id agent_correlation_id TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_logs_id id TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_logs_parent_request_id parent_request_id TYPE bloom_filter GRANULARITY 1",
+			chEntityIDsSkipIndex("logs"),
 		},
 	}
 	if err := clickhouseCreateTable(ctx, db, &Log{}, opts, cluster); err != nil {
@@ -467,6 +478,7 @@ func migrationClickHouseAgentLogsTable(ctx context.Context, db *gorm.DB, cluster
 			"INDEX idx_agent_logs_status status TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_agent_logs_record_kind record_kind TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_agent_logs_id id TYPE bloom_filter GRANULARITY 1",
+			chEntityIDsSkipIndex("agent_logs"),
 		},
 	}
 	if err := clickhouseCreateTable(ctx, db, &AgentLog{}, opts, cluster); err != nil {
@@ -498,6 +510,7 @@ func migrationClickHouseRelayLogsTable(ctx context.Context, db *gorm.DB, cluster
 			"INDEX idx_relay_logs_id id TYPE bloom_filter GRANULARITY 1",
 			// The correlation filter, as logs carries idx_logs_agent_correlation_id.
 			"INDEX idx_relay_logs_agent_correlation_id agent_correlation_id TYPE bloom_filter GRANULARITY 1",
+			chEntityIDsSkipIndex("relay_logs"),
 		},
 	}
 	if err := clickhouseCreateTable(ctx, db, &RelayLog{}, opts, cluster); err != nil {
@@ -529,6 +542,7 @@ func migrationClickHouseMCPToolLogsTable(ctx context.Context, db *gorm.DB, clust
 			"INDEX idx_mcp_logs_agent_correlation_id agent_correlation_id TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_mcp_logs_round_trip_id round_trip_id TYPE bloom_filter GRANULARITY 1",
 			"INDEX idx_mcp_logs_id id TYPE bloom_filter GRANULARITY 1",
+			chEntityIDsSkipIndex("mcp_logs"),
 		},
 	}
 	if err := clickhouseCreateTable(ctx, db, &MCPToolLog{}, opts, cluster); err != nil {

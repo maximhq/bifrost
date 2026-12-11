@@ -1129,7 +1129,7 @@ func TestModelRouterConfigIdempotentBoot(t *testing.T) {
 			require.NoError(t, addProviderWithKeys(ctx, store, schemas.Anthropic, configstore.ProviderConfig{}, []schemas.Key{
 				{ID: "k-anthropic-prod", Name: "Anthropic Prod", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1},
 			}))
-			file := mode.prefix + `"governance":{"teams":[{"id":"team-eng","name":"Engineering"}]},"model_routers":[` +
+			file := mode.prefix + `"governance":{"entities":[{"type":"team","id":"team-eng","name":"Engineering"}]},"model_routers":[` +
 				routerJSON("support", "Support", `"description":"Support desk traffic",`+
 					`"semantic":{"provider":"openai","embedding_model":"text-embedding-3-small"},"session":{"enabled":true},`+
 					`"targets":[{"tier":"simple","provider":"openai","model":"gpt-4o-mini","weight":0.75},`+
@@ -1504,8 +1504,8 @@ func TestModelRouterConfigScopesToEntitiesInSameFile(t *testing.T) {
 			store := createTestSQLiteConfigStore(t, t.TempDir())
 
 			bootFromJSON(t, store, mode.prefix+`"governance":{`+
-				`"customers":[{"id":"cust-acme","name":"Acme"}],`+
-				`"teams":[{"id":"team-eng","name":"Engineering"},{"id":"team-ops","name":"Operations"}],`+
+				`"entities":[{"type":"customer","id":"cust-acme","name":"Acme"},`+
+				`{"type":"team","id":"team-eng","name":"Engineering"},{"type":"team","id":"team-ops","name":"Operations"}],`+
 				`"virtual_keys":[{"id":"vk-support","name":"support-key","value":"sk-bf-support-test"}]},`+
 				`"model_routers":[`+
 				routerJSON("by-key", "By key", scoped("virtual_key", "vk-support"), "s", "m", "c")+","+

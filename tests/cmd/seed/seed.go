@@ -803,7 +803,7 @@ func buildMCPLog(prefix string, shape Shape, index int) logstore.MCPToolLog {
 	if index%19 == 0 {
 		status = "error"
 	}
-	return logstore.MCPToolLog{
+	row := logstore.MCPToolLog{
 		ID:              fmt.Sprintf("%s-mcp-log-%06d", prefix, index),
 		RequestID:       fmt.Sprintf("%s-mcp-req-%06d", prefix, index),
 		Timestamp:       timestamp,
@@ -823,6 +823,9 @@ func buildMCPLog(prefix string, shape Shape, index int) logstore.MCPToolLog {
 		MetadataParsed:  map[string]any{"seed_prefix": prefix, "shape": shape.Name, "marker": shape.Marker},
 		CreatedAt:       timestamp,
 	}
+	// The gateway records the row's team, customer and business unit in entity_ids too.
+	row.ApplyEntityContext(nil)
+	return row
 }
 
 // buildLog returns one deterministic log row.
@@ -842,7 +845,7 @@ func buildLog(prefix string, shape Shape, index int) logstore.Log {
 	}
 	// Object is the request type, as the gateway's logging plugin writes it - not
 	// the OpenAI response object "chat.completion", which no objects filter matches.
-	return logstore.Log{
+	row := logstore.Log{
 		ID:               fmt.Sprintf("%s-log-%06d", prefix, index),
 		Timestamp:        timestamp,
 		Object:           string(schemas.ChatCompletionRequest),
@@ -876,6 +879,9 @@ func buildLog(prefix string, shape Shape, index int) logstore.Log {
 		RoutingEnginesUsed:  []string{"governance"},
 		CreatedAt:           timestamp,
 	}
+	// The gateway records the row's team, customer and business unit in entity_ids too.
+	row.ApplyEntityContext(nil)
+	return row
 }
 
 // defaultModel returns a model for a provider.

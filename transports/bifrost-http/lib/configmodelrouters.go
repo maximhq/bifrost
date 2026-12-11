@@ -380,10 +380,10 @@ func modelRouterScopeResolves(ctx context.Context, store configstore.ConfigStore
 	switch routing.Scope {
 	case "virtual_key":
 		_, err = store.GetVirtualKey(ctx, *routing.ScopeID)
-	case "team", "customer":
-		_, err = store.GetEntity(ctx, routing.Scope, *routing.ScopeID)
-	default:
+	case "user":
 		return false
+	default:
+		_, err = store.GetEntity(ctx, routing.Scope, *routing.ScopeID)
 	}
 	return err == nil
 }

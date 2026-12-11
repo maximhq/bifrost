@@ -49,9 +49,9 @@ func TestFromConfigJoins(t *testing.T) {
 			{ID: "rl-prov", RequestMaxLimit: ptr(int64(10))},
 			{ID: "rl-unheld", RequestMaxLimit: ptr(int64(11))},
 		},
-		// lib translates config.json's teams and customers into these, a listed budget naming a
-		// record joining its nested ones.
-		Entities: []tables.TableEntity{
+		// lib translates config.json's records into these, a listed budget naming a record joining
+		// its nested ones.
+		Records: []tables.TableEntity{
 			{
 				EntityType: tables.EntityTypeCustomer, ID: "cust-1", Name: "Acme", CalendarAligned: true,
 				Budgets:   []tables.TableBudget{{ID: "b-cust", MaxLimit: 1, ResetDuration: "1d"}},
@@ -66,7 +66,7 @@ func TestFromConfigJoins(t *testing.T) {
 				RateLimit: &tables.TableRateLimit{ID: "rl-team", RequestMaxLimit: ptr(int64(2))},
 			},
 		},
-		EntityLinks: []tables.TableEntityLink{{
+		RecordLinks: []tables.TableEntityLink{{
 			ChildType: tables.EntityTypeTeam, ChildID: "team-1", ParentType: tables.EntityTypeCustomer, ParentID: "cust-1",
 			IsPrimary: true, Source: tables.EntityLinkSourceManual,
 		}},
@@ -226,7 +226,7 @@ func keysOfRateLimits(m map[string]*RateLimit) []string {
 func TestFromConfigKeepsTeamsContentLoggingDecision(t *testing.T) {
 	on, off := true, false
 	team := tables.EntityTypeTeam
-	g := FromConfig(FileInput{Governance: &configstore.GovernanceConfig{Entities: []tables.TableEntity{
+	g := FromConfig(FileInput{Governance: &configstore.GovernanceConfig{Records: []tables.TableEntity{
 		{EntityType: team, ID: "t-off", Name: "logs off", DisableContentLogging: &on},
 		{EntityType: team, ID: "t-on", Name: "logs on", DisableContentLogging: &off},
 		{EntityType: team, ID: "t-inherit", Name: "inherits"},

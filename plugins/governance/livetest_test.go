@@ -292,12 +292,11 @@ func (h *liveHarness) deleteVirtualKey(id string) {
 	h.refresh(livestore.Ref{Kind: livestore.KindVirtualKey, ID: id, Remove: true})
 }
 
-// putTeam writes a config.json team as the gateway does (its record, its primary link into its
-// customer, its budgets and rate limit) and refreshes the record, which re-reads its keys and links.
-func (h *liveHarness) putTeam(team *configstore.TeamConfig) {
+// putTeam writes a config.json team record as the gateway does (its record, its parent links, its
+// budgets and rate limit) and refreshes the record, which re-reads its keys and links.
+func (h *liveHarness) putTeam(team *configstore.EntityConfig) {
 	h.t.Helper()
-	h.must(h.writeTeam(team, nil, nil), "write team "+team.ID)
-	h.refresh(entityRef(schemas.EntityTypeTeam, team.ID, false))
+	h.putConfigRecord(team)
 }
 
 // deleteTeam deletes a team record, clearing its keys' owner, and removes its record.
@@ -306,11 +305,17 @@ func (h *liveHarness) deleteTeam(id string) {
 	h.deleteEntity(schemas.EntityTypeTeam, id)
 }
 
-// putCustomer writes a config.json customer with its budgets and rate limit and refreshes it.
-func (h *liveHarness) putCustomer(customer *configstore.CustomerConfig) {
+// putCustomer writes a config.json customer record with its budgets and rate limit and refreshes it.
+func (h *liveHarness) putCustomer(customer *configstore.EntityConfig) {
 	h.t.Helper()
-	h.must(h.writeCustomer(customer, nil, nil), "write customer "+customer.ID)
-	h.refresh(entityRef(schemas.EntityTypeCustomer, customer.ID, false))
+	h.putConfigRecord(customer)
+}
+
+// putConfigRecord writes a config.json record of any type and refreshes it.
+func (h *liveHarness) putConfigRecord(record *configstore.EntityConfig) {
+	h.t.Helper()
+	h.must(h.writeConfigRecord(record, nil, nil), "write "+record.Type+" "+record.ID)
+	h.refresh(entityRef(record.Type, record.ID, false))
 }
 
 // putEntity writes a record with the budgets and rate limit it holds and refreshes it.
@@ -596,14 +601,7 @@ func (h *liveHarness) writeGovernance(cfg *configstore.GovernanceConfig) error {
 	if cfg == nil {
 		return nil
 	}
-	// Listed budgets may name their owner with config.json's per-kind fields, which the gateway
-	// turns into the owner pair.
 	budgets := slices.Clone(cfg.Budgets)
-	for i := range budgets {
-		if budgets[i].OwnerType == nil {
-			budgets[i].OwnerType, budgets[i].OwnerID = configOwnerPair(budgets[i].ConfigTeamID, budgets[i].ConfigCustomerID, budgets[i].ConfigBusinessUnitID)
-		}
-	}
 	listedBudgets := make(map[string]configstoreTables.TableBudget, len(budgets))
 	for _, b := range budgets {
 		listedBudgets[b.ID] = b
@@ -621,14 +619,11 @@ func (h *liveHarness) writeGovernance(cfg *configstore.GovernanceConfig) error {
 			nested[b.ID] = true
 		}
 	}
-	for i := range cfg.Customers {
-		markNested(cfg.Customers[i].Budgets)
-	}
-	for i := range cfg.Teams {
-		markNested(cfg.Teams[i].Budgets)
-	}
 	for i := range cfg.Entities {
 		markNested(cfg.Entities[i].Budgets)
+	}
+	for i := range cfg.Records {
+		markNested(cfg.Records[i].Budgets)
 	}
 	for i := range cfg.VirtualKeys {
 		markNested(cfg.VirtualKeys[i].Budgets)
@@ -654,23 +649,18 @@ func (h *liveHarness) writeGovernance(cfg *configstore.GovernanceConfig) error {
 		}
 		heldListed = append(heldListed, b)
 	}
-	for i := range cfg.Customers {
-		if err := h.writeCustomer(&cfg.Customers[i], listedBudgets, listedRateLimits); err != nil {
-			return err
-		}
-	}
-	for i := range cfg.Teams {
-		if err := h.writeTeam(&cfg.Teams[i], listedBudgets, listedRateLimits); err != nil {
-			return err
-		}
-	}
 	for i := range cfg.Entities {
-		if err := h.writeEntity(&cfg.Entities[i], listedBudgets, listedRateLimits); err != nil {
+		if err := h.writeConfigRecord(&cfg.Entities[i], listedBudgets, listedRateLimits); err != nil {
 			return err
 		}
 	}
-	for i := range cfg.EntityLinks {
-		link := cfg.EntityLinks[i]
+	for i := range cfg.Records {
+		if err := h.writeEntity(&cfg.Records[i], listedBudgets, listedRateLimits); err != nil {
+			return err
+		}
+	}
+	for i := range cfg.RecordLinks {
+		link := cfg.RecordLinks[i]
 		if err := h.configStore.UpsertEntityLink(h.ctx, &link); err != nil {
 			return err
 		}
@@ -743,40 +733,43 @@ func (h *liveHarness) writeHeldBudgets(budgets []configstoreTables.TableBudget, 
 	return nil
 }
 
-// writeCustomer writes a config.json customer as the gateway does: its record with its rate limit
-// and budgets, including the listed budget its budget_id names.
-func (h *liveHarness) writeCustomer(c *configstore.CustomerConfig, listedBudgets map[string]configstoreTables.TableBudget, listedRateLimits map[string]configstoreTables.TableRateLimit) error {
-	budgets := slices.Clone(c.Budgets)
-	if c.BudgetID != nil && !slices.ContainsFunc(budgets, func(b configstoreTables.TableBudget) bool { return b.ID == *c.BudgetID }) {
-		budgets = append(budgets, configstoreTables.TableBudget{ID: *c.BudgetID})
+// writeConfigRecord writes a config.json record as the gateway does: its row with its rate limit and
+// budgets, and its parent links. A declared primary parent replaces the record's primary link of
+// that type, and a primary link nothing declares is removed; other links are left alone.
+func (h *liveHarness) writeConfigRecord(e *configstore.EntityConfig, listedBudgets map[string]configstoreTables.TableBudget, listedRateLimits map[string]configstoreTables.TableRateLimit) error {
+	record := &configstoreTables.TableEntity{EntityType: e.Type, ID: e.ID, Name: e.Name, SourceID: e.SourceID,
+		CalendarAligned: e.CalendarAligned, DisableContentLogging: e.DisableContentLogging, ParsedProfile: e.ParsedProfile,
+		ParsedConfig: e.ParsedConfig, ParsedClaims: e.ParsedClaims, ConfigHash: e.ConfigHash, Budgets: e.Budgets, RateLimit: e.RateLimit}
+	if err := h.writeRecord(record, e.RateLimitID, listedBudgets, listedRateLimits); err != nil {
+		return err
 	}
-	record := &configstoreTables.TableEntity{EntityType: schemas.EntityTypeCustomer, ID: c.ID, Name: c.Name,
-		CalendarAligned: c.CalendarAligned, ConfigHash: c.ConfigHash, Budgets: budgets, RateLimit: c.RateLimit}
-	return h.writeRecord(record, c.RateLimitID, listedBudgets, listedRateLimits)
+	var primary []configstoreTables.TableEntityLink
+	if err := h.db.Where("child_type = ? AND child_id = ? AND is_primary = ?", e.Type, e.ID, true).Find(&primary).Error; err != nil {
+		return err
+	}
+	for _, l := range primary {
+		if !slices.ContainsFunc(e.Parents, func(p configstore.EntityParentConfig) bool { return p.Type == l.ParentType && p.ID == l.ParentID }) {
+			if err := h.db.Delete(&l).Error; err != nil {
+				return err
+			}
+		}
+	}
+	for _, p := range e.Parents {
+		link := configstoreTables.TableEntityLink{ChildType: e.Type, ChildID: e.ID, ParentType: p.Type, ParentID: p.ID,
+			IsPrimary: p.Primary, Source: configstoreTables.EntityLinkSourceManual}
+		if err := h.configStore.UpsertEntityLink(h.ctx, &link); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// writeTeam writes a config.json team as the gateway does: its record with its rate limit and
-// budgets, and its primary link into its customer.
-func (h *liveHarness) writeTeam(t *configstore.TeamConfig, listedBudgets map[string]configstoreTables.TableBudget, listedRateLimits map[string]configstoreTables.TableRateLimit) error {
-	record := &configstoreTables.TableEntity{EntityType: schemas.EntityTypeTeam, ID: t.ID, Name: t.Name, SourceID: t.SourceID,
-		CalendarAligned: t.CalendarAligned, DisableContentLogging: t.DisableContentLogging, ParsedProfile: t.ParsedProfile,
-		ParsedConfig: t.ParsedConfig, ParsedClaims: t.ParsedClaims, ConfigHash: t.ConfigHash, Budgets: t.Budgets, RateLimit: t.RateLimit}
-	if err := h.writeRecord(record, t.RateLimitID, listedBudgets, listedRateLimits); err != nil {
-		return err
-	}
-	// The team's primary customer is replaced; links into other parents are left alone.
-	stale := h.db.Where("child_type = ? AND child_id = ? AND parent_type = ? AND is_primary = ?", schemas.EntityTypeTeam, t.ID, schemas.EntityTypeCustomer, true)
-	if t.CustomerID != nil {
-		stale = stale.Where("parent_id <> ?", *t.CustomerID)
-	}
-	if err := stale.Delete(&configstoreTables.TableEntityLink{}).Error; err != nil {
-		return err
-	}
-	if t.CustomerID == nil || *t.CustomerID == "" {
+// customerParents names a team's primary customer as config.json declares it, or none.
+func customerParents(customerID *string) []configstore.EntityParentConfig {
+	if customerID == nil || *customerID == "" {
 		return nil
 	}
-	link := teamInCustomer(t.ID, *t.CustomerID)
-	return h.configStore.UpsertEntityLink(h.ctx, &link)
+	return []configstore.EntityParentConfig{{Type: schemas.EntityTypeCustomer, ID: *customerID, Primary: true}}
 }
 
 // writeEntity writes a record with the rate limit and budgets it holds.
@@ -822,20 +815,6 @@ func (h *liveHarness) writeRecord(record *configstoreTables.TableEntity, rateLim
 		return err
 	}
 	return h.writeHeldBudgets(record.Budgets, listedBudgets, func(b *configstoreTables.TableBudget) { b.OwnerType, b.OwnerID = &entityType, &id })
-}
-
-// configOwnerPair is the owner pair the first non-blank config.json per-kind owner field names.
-func configOwnerPair(teamID, customerID, businessUnitID *string) (*string, *string) {
-	for _, field := range []struct {
-		ownerType string
-		id        *string
-	}{{schemas.EntityTypeTeam, teamID}, {schemas.EntityTypeCustomer, customerID}, {schemas.EntityTypeBusinessUnit, businessUnitID}} {
-		if field.id != nil && *field.id != "" {
-			ownerType, id := field.ownerType, *field.id
-			return &ownerType, &id
-		}
-	}
-	return nil, nil
 }
 
 // writeModelConfig writes a model config with its rate limit and budgets.
@@ -916,9 +895,6 @@ func (h *liveHarness) writeVirtualKey(vk *configstoreTables.TableVirtualKey, lis
 		return err
 	}
 	row.RateLimitID = rlID
-	if row.OwnerType == nil {
-		row.OwnerType, row.OwnerID = configOwnerPair(row.ConfigTeamID, row.ConfigCustomerID, row.ConfigBusinessUnitID)
-	}
 	if err := h.upsertByID(&row, row.ID); err != nil {
 		return err
 	}
@@ -1132,7 +1108,6 @@ func budgetHolderCount(b *configstoreTables.TableBudget) int {
 func clearBudgetHolders(b *configstoreTables.TableBudget) {
 	b.VirtualKeyID, b.ModelConfigID, b.ProviderConfigID = nil, nil, nil
 	b.OwnerType, b.OwnerID = nil, nil
-	b.ConfigTeamID, b.ConfigCustomerID, b.ConfigBusinessUnitID = nil, nil, nil
 }
 
 // virtualKeyRecord builds the record the live store would hold for vk from its table struct alone,

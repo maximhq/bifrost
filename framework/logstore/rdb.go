@@ -255,7 +255,7 @@ func entityIDsFilterSQL(dialect string, keys []string) (string, []interface{}) {
 		for i, key := range keys {
 			args[i] = key
 		}
-		return fmt.Sprintf("hasAll(JSONExtract(ifNull(entity_ids, ''), 'Array(String)'), [%s])", placeholders), args
+		return fmt.Sprintf("hasAll(%s, [%s])", chEntityIDsArrayExpr, placeholders), args
 	case "sqlite":
 		// The guard picks what json_each reads, as in dimensionMembershipFilterSQL.
 		source := "CASE WHEN entity_ids IS NOT NULL AND json_valid(entity_ids) AND json_type(entity_ids) = 'array' THEN entity_ids ELSE '[]' END"

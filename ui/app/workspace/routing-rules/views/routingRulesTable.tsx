@@ -25,7 +25,7 @@ import { getProviderLabel } from "@/lib/constants/logs";
 import { getErrorMessage } from "@/lib/store";
 import { useDeleteRoutingRuleMutation, useUpdateRoutingRuleMutation } from "@/lib/store/apis/routingRulesApi";
 import { RoutingRule, RoutingTarget } from "@/lib/types/routingRules";
-import { getScopeLabel } from "@/lib/utils/labels";
+import { useScopeLabel } from "@/lib/hooks/useRoutingScopes";
 import { getPriorityBadgeClass, truncateCELExpression } from "@/lib/utils/routingRules";
 import { ChevronLeft, ChevronRight, Edit, MoreHorizontal, Search, Trash2 } from "lucide-react";
 import { useState } from "react";
@@ -132,6 +132,7 @@ export function RoutingRulesTable({
 }: RoutingRulesTableProps) {
 	const { t } = useTranslation("models");
 	const { t: tc } = useTranslation("common");
+	const getScopeLabel = useScopeLabel();
 	const [deleteRuleId, setDeleteRuleId] = useState<string | null>(null);
 	const [deleteRoutingRule, { isLoading: isDeleting }] = useDeleteRoutingRuleMutation();
 	const [updateRoutingRule] = useUpdateRoutingRuleMutation();

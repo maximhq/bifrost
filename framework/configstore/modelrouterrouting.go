@@ -38,14 +38,22 @@ type ModelRouterRouting struct {
 // ErrRoutingRulePriorityTaken does.
 var ErrModelRouterPriorityTaken = fmt.Errorf("%w", ErrAlreadyExists)
 
-// validModelRouterScopes are the scopes a router can take, the same as
-// routing rules'.
-var validModelRouterScopes = map[string]bool{
+// builtInRoutingScopes are the scopes that are not entity types.
+var builtInRoutingScopes = map[string]bool{
 	"global":      true,
-	"team":        true,
-	"customer":    true,
 	"virtual_key": true,
 	"user":        true,
+}
+
+// ValidRoutingScope reports whether a routing rule or model router can take scope: global, a
+// virtual key, a user, or any entity type's slug. Whether that type exists is the caller's check.
+func ValidRoutingScope(scope string) bool {
+	return builtInRoutingScopes[scope] || tables.ValidateEntityTypeSlug(scope) == nil
+}
+
+// InvalidRoutingScopeError is the error for a scope ValidRoutingScope refuses.
+func InvalidRoutingScopeError(scope string) error {
+	return fmt.Errorf("invalid scope %q: must be global, virtual_key, user or an entity type slug", scope)
 }
 
 // ValidateModelRouterRouting checks a router's routing on its own and
@@ -61,8 +69,8 @@ func ValidateModelRouterRouting(routing *ModelRouterRouting) error {
 	if routing.Scope == "" {
 		routing.Scope = "global"
 	}
-	if !validModelRouterScopes[routing.Scope] {
-		return fmt.Errorf("invalid scope %q: must be one of: global, team, customer, virtual_key, user", routing.Scope)
+	if !ValidRoutingScope(routing.Scope) {
+		return InvalidRoutingScopeError(routing.Scope)
 	}
 	if routing.Scope == "global" {
 		routing.ScopeID = nil

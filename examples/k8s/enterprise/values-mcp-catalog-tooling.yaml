@@ -60,7 +60,9 @@ bifrost:
         description: "VK for Acme platform workloads"
         value: "sk-bf-acme-platform-primary"
         is_active: true
-        team_id: "team-acme-platform"
+        owner:
+          type: "team"
+          id: "team-acme-platform"
         rate_limit_id: "rl-team-acme-platform"
         provider_configs:
           - provider: "openai"
@@ -78,7 +80,9 @@ bifrost:
         description: "VK for Beta research workloads"
         value: "sk-bf-beta-research-primary"
         is_active: true
-        team_id: "team-beta-research"
+        owner:
+          type: "team"
+          id: "team-beta-research"
         rate_limit_id: "rl-team-beta-research"
         provider_configs:
           - provider: "anthropic"

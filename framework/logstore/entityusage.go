@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/framework/queryscope"
@@ -158,4 +159,47 @@ func (s *RDBLogStore) GetMCPToolCountsByEntity(ctx context.Context, filters MCPT
 		counts[r.ID] = int(r.ToolCount)
 	}
 	return counts, nil
+}
+
+// GetDistinctEntityIDs returns the distinct records logs from the filter-data window are attributed
+// to, as "<entity_type>:<id>", sorted and capped at limit. query keeps the records whose key contains
+// it, case-insensitively. Each row's entity_ids array is split in Go, as tool_call_names is.
+func (s *RDBLogStore) GetDistinctEntityIDs(ctx context.Context, limit int, query string) ([]string, error) {
+	cutoff := time.Now().UTC().AddDate(0, 0, -defaultFilterDataCutoffDays)
+	var rawValues []string
+	q := s.scopedLogsDB(ctx).Model(&Log{}).
+		Where("entity_ids IS NOT NULL AND entity_ids != '' AND timestamp >= ?", cutoff).
+		Distinct("entity_ids")
+	if query != "" {
+		q = s.applyLikeFilter(q, "entity_ids", query)
+	}
+	if err := q.Pluck("entity_ids", &rawValues).Error; err != nil {
+		return nil, fmt.Errorf("failed to get distinct entity ids: %w", err)
+	}
+	return splitEntityIDValues(rawValues, query, limit), nil
+}
+
+// splitEntityIDValues flattens entity_ids JSON arrays into a sorted, deduplicated, capped list. The
+// SQL LIKE ran against the whole array, so each key is re-checked against query; malformed rows are
+// skipped.
+func splitEntityIDValues(rawValues []string, query string, limit int) []string {
+	needle := strings.ToLower(strings.TrimSpace(query))
+	seen := make(map[string]struct{})
+	for _, raw := range rawValues {
+		var keys []string
+		if err := sonic.UnmarshalString(raw, &keys); err != nil {
+			continue
+		}
+		for _, key := range keys {
+			if key == "" || (needle != "" && !strings.Contains(strings.ToLower(key), needle)) {
+				continue
+			}
+			seen[key] = struct{}{}
+		}
+	}
+	values := sortedStringKeys(seen)
+	if limit > 0 && len(values) > limit {
+		values = values[:limit]
+	}
+	return values
 }

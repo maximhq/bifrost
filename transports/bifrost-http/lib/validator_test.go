@@ -893,120 +893,77 @@ func TestValidateConfigSchema_RateLimit_MissingId(t *testing.T) {
 }
 
 // =============================================================================
-// Governance Customer Required Fields Tests
+// Governance Entity Required Fields Tests
 // =============================================================================
 
-func TestValidateConfigSchema_Customer_Valid(t *testing.T) {
-	// Valid customer with all required fields: id, name
+// TestValidateConfigSchema_Entity_Valid checks that customer and team records with a type, an id, a
+// name and a primary parent pass validation.
+func TestValidateConfigSchema_Entity_Valid(t *testing.T) {
 	validConfig := `{
 		"governance": {
-			"customers": [
-				{
-					"id": "customer-1",
-					"name": "Acme Corp"
-				}
+			"entities": [
+				{"type": "customer", "id": "customer-1", "name": "Acme Corp"},
+				{"type": "team", "id": "team-1", "name": "Engineering", "parents": [{"type": "customer", "id": "customer-1", "primary": true}]}
 			]
 		}
 	}`
 
 	err := ValidateConfigSchema([]byte(validConfig), loadLocalSchema(t))
 	if err != nil {
-		t.Errorf("expected valid customer config to pass validation, got error: %v", err)
+		t.Errorf("expected valid entity config to pass validation, got error: %v", err)
 	}
 }
 
-func TestValidateConfigSchema_Customer_MissingId(t *testing.T) {
-	// Missing required field: id
-	invalidConfig := `{
-		"governance": {
-			"customers": [
-				{
-					"name": "Acme Corp"
-				}
-			]
-		}
-	}`
-
-	err := ValidateConfigSchema([]byte(invalidConfig), loadLocalSchema(t))
-	if err == nil {
-		t.Error("expected config missing 'id' in customer to fail validation")
-	}
-}
-
-func TestValidateConfigSchema_Customer_MissingName(t *testing.T) {
-	// Missing required field: name
-	invalidConfig := `{
-		"governance": {
-			"customers": [
-				{
-					"id": "customer-1"
-				}
-			]
-		}
-	}`
-
-	err := ValidateConfigSchema([]byte(invalidConfig), loadLocalSchema(t))
-	if err == nil {
-		t.Error("expected config missing 'name' in customer to fail validation")
-	}
-}
-
-// =============================================================================
-// Governance Team Required Fields Tests
-// =============================================================================
-
-func TestValidateConfigSchema_Team_Valid(t *testing.T) {
-	// Valid team with all required fields: id, name
-	validConfig := `{
-		"governance": {
-			"teams": [
-				{
-					"id": "team-1",
-					"name": "Engineering"
-				}
-			]
-		}
-	}`
+// TestValidateConfigSchema_Entity_WithoutIDValid checks that a record may omit its id, which the
+// loader matches by type and name.
+func TestValidateConfigSchema_Entity_WithoutIDValid(t *testing.T) {
+	validConfig := `{"governance": {"entities": [{"type": "team", "name": "Engineering"}]}}`
 
 	err := ValidateConfigSchema([]byte(validConfig), loadLocalSchema(t))
 	if err != nil {
-		t.Errorf("expected valid team config to pass validation, got error: %v", err)
+		t.Errorf("expected entity without id to pass validation, got error: %v", err)
 	}
 }
 
-func TestValidateConfigSchema_Team_MissingId(t *testing.T) {
-	// Missing required field: id
-	invalidConfig := `{
-		"governance": {
-			"teams": [
-				{
-					"name": "Engineering"
-				}
-			]
-		}
-	}`
+// TestValidateConfigSchema_Entity_MissingType checks that a record without a type fails validation.
+func TestValidateConfigSchema_Entity_MissingType(t *testing.T) {
+	invalidConfig := `{"governance": {"entities": [{"id": "team-1", "name": "Engineering"}]}}`
 
 	err := ValidateConfigSchema([]byte(invalidConfig), loadLocalSchema(t))
 	if err == nil {
-		t.Error("expected config missing 'id' in team to fail validation")
+		t.Error("expected config missing 'type' in entity to fail validation")
 	}
 }
 
-func TestValidateConfigSchema_Team_MissingName(t *testing.T) {
-	// Missing required field: name
-	invalidConfig := `{
-		"governance": {
-			"teams": [
-				{
-					"id": "team-1"
-				}
-			]
-		}
-	}`
+// TestValidateConfigSchema_Entity_MissingName checks that a record without a name fails validation.
+func TestValidateConfigSchema_Entity_MissingName(t *testing.T) {
+	invalidConfig := `{"governance": {"entities": [{"type": "team", "id": "team-1"}]}}`
 
 	err := ValidateConfigSchema([]byte(invalidConfig), loadLocalSchema(t))
 	if err == nil {
-		t.Error("expected config missing 'name' in team to fail validation")
+		t.Error("expected config missing 'name' in entity to fail validation")
+	}
+}
+
+// TestValidateConfigSchema_Entity_ParentNeedsTypeAndID checks that a parent naming only an id fails
+// validation.
+func TestValidateConfigSchema_Entity_ParentNeedsTypeAndID(t *testing.T) {
+	invalidConfig := `{"governance": {"entities": [{"type": "team", "id": "team-1", "name": "Engineering", "parents": [{"id": "customer-1"}]}]}}`
+
+	err := ValidateConfigSchema([]byte(invalidConfig), loadLocalSchema(t))
+	if err == nil {
+		t.Error("expected a parent without a type to fail validation")
+	}
+}
+
+// TestValidateConfigSchema_TeamsAndCustomersSectionsRejected checks that the schema no longer
+// accepts governance.teams or governance.customers.
+func TestValidateConfigSchema_TeamsAndCustomersSectionsRejected(t *testing.T) {
+	for _, section := range []string{"teams", "customers"} {
+		invalidConfig := `{"governance": {"` + section + `": [{"id": "x-1", "name": "X"}]}}`
+		if err := ValidateConfigSchema([]byte(invalidConfig), loadLocalSchema(t)); err == nil {
+			t.Errorf("expected governance.%s to fail validation", section)
+		}
 	}
 }
 
@@ -4452,14 +4409,15 @@ func TestSchemaBudgetQuarterStartMonth(t *testing.T) {
 	})
 
 	// $defs/budget_line is a second copy of the same shape, reached through
-	// customers, access profiles and provider configs. A budget written there
+	// entity records, access profiles and provider configs. A budget written there
 	// deserializes into the same Go struct, so the two copies have to agree on
 	// which values they accept.
 	t.Run("the budget_line copy accepts the same range", func(t *testing.T) {
 		lineConfig := func(month string) string {
 			return `{
 				"governance": {
-					"customers": [{
+					"entities": [{
+						"type": "customer",
 						"id": "c-1",
 						"name": "Acme",
 						"budgets": [{
@@ -4499,8 +4457,8 @@ func TestSchemaResetConfigRequiresQuarterlyDuration(t *testing.T) {
 		"governance.budgets": func(budget string) string {
 			return `{"governance": {"budgets": [` + budget + `]}}`
 		},
-		"$defs/budget_line via customers": func(budget string) string {
-			return `{"governance": {"customers": [{"id": "c-1", "name": "Acme", "budgets": [` + budget + `]}]}}`
+		"$defs/budget_line via entities": func(budget string) string {
+			return `{"governance": {"entities": [{"type": "customer", "id": "c-1", "name": "Acme", "budgets": [` + budget + `]}]}}`
 		},
 	}
 
@@ -4765,13 +4723,13 @@ func TestSchemaGovernanceProjectsValidation(t *testing.T) {
 }
 
 // TestSchemaContentLoggingLayersAcceptNull pins that every content-logging layer config.json can
-// carry (team, virtual key, provider key) takes null as inherit, the way the API and the Go *bool
+// carry (team record, virtual key, provider key) takes null as inherit, the way the API and the Go *bool
 // fields do, alongside both explicit decisions, and still refuses anything else.
 func TestSchemaContentLoggingLayersAcceptNull(t *testing.T) {
 	compiled := compileSchema(t)
 	layers := map[string]func(value string) string{
 		"team": func(value string) string {
-			return fmt.Sprintf(`{"governance": {"teams": [{"id": "t1", "name": "t1", "disable_content_logging": %s}]}}`, value)
+			return fmt.Sprintf(`{"governance": {"entities": [{"type": "team", "id": "t1", "name": "t1", "disable_content_logging": %s}]}}`, value)
 		},
 		"virtual key": func(value string) string {
 			return fmt.Sprintf(`{"governance": {"virtual_keys": [{"id": "vk1", "name": "vk1", "disable_content_logging": %s}]}}`, value)

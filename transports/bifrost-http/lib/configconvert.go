@@ -1,0 +1,439 @@
+package lib
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/maximhq/bifrost/core/schemas"
+)
+
+// ConvertConfigCommand is how an operator converts a config.json written for the retired
+// organization blocks. Boot errors name it.
+const ConvertConfigCommand = "bifrost-http -convert-config <path to config.json> -out <path to write>"
+
+// ConfigSectionConverter rewrites one retired part of an old config.json into the current shape. A
+// build registers one for each retired section it owns, so the converter and the boot check cover
+// it without this package knowing the section.
+type ConfigSectionConverter struct {
+	// Name labels the converter in notes.
+	Name string
+	// Retired lists the JSON paths of the retired fields doc still uses, empty when it uses none.
+	Retired func(doc map[string]any) []string
+	// Convert rewrites the retired fields in place, reporting anything it drops or changes through note.
+	Convert func(doc map[string]any, note func(format string, args ...any)) error
+}
+
+var (
+	configSectionConvertersMu sync.RWMutex
+	configSectionConverters   []ConfigSectionConverter
+)
+
+// RegisterConfigSectionConverter adds a converter that runs after the built-in one, in registration
+// order. Register before LoadConfig, so the boot check knows the section is retired.
+func RegisterConfigSectionConverter(c ConfigSectionConverter) {
+	configSectionConvertersMu.Lock()
+	defer configSectionConvertersMu.Unlock()
+	configSectionConverters = append(configSectionConverters, c)
+}
+
+// sectionConverters returns the built-in converter followed by the registered ones.
+func sectionConverters() []ConfigSectionConverter {
+	configSectionConvertersMu.RLock()
+	defer configSectionConvertersMu.RUnlock()
+	return append([]ConfigSectionConverter{organizationConverter}, configSectionConverters...)
+}
+
+// RetiredConfigFields lists the JSON paths of every retired field doc still uses, across the
+// built-in and registered converters.
+func RetiredConfigFields(doc map[string]any) []string {
+	var paths []string
+	for _, c := range sectionConverters() {
+		if c.Retired != nil {
+			paths = append(paths, c.Retired(doc)...)
+		}
+	}
+	return paths
+}
+
+// checkRetiredConfigFields fails boot when config.json still uses retired fields, naming them and
+// the converter command.
+func checkRetiredConfigFields(doc map[string]any, path string) error {
+	retired := RetiredConfigFields(doc)
+	if len(retired) == 0 {
+		return nil
+	}
+	const shown = 10
+	listed := retired
+	more := ""
+	if len(listed) > shown {
+		listed, more = listed[:shown], fmt.Sprintf(" and %d more", len(retired)-shown)
+	}
+	return fmt.Errorf("config file %s uses fields this version no longer reads: %s%s. Organization records are declared in governance.entity_types and governance.entities, and a virtual key names its owner with owner {type, id}. Convert the file with: %s",
+		path, strings.Join(listed, ", "), more, ConvertConfigCommand)
+}
+
+// ConvertConfig rewrites a config.json document that uses retired fields into the current shape,
+// returning the new document and notes about anything dropped or changed. Keys are written in
+// alphabetical order, and numbers keep their exact text. A document with nothing retired comes back
+// re-encoded, with no notes.
+func ConvertConfig(data []byte) ([]byte, []string, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var doc map[string]any
+	if err := decoder.Decode(&doc); err != nil {
+		return nil, nil, fmt.Errorf("failed to parse config: %w", err)
+	}
+	if doc == nil {
+		return nil, nil, errors.New("config is not a JSON object")
+	}
+	var notes []string
+	for _, c := range sectionConverters() {
+		if c.Convert == nil {
+			continue
+		}
+		name := c.Name
+		note := func(format string, args ...any) {
+			notes = append(notes, name+": "+fmt.Sprintf(format, args...))
+		}
+		if err := c.Convert(doc, note); err != nil {
+			return nil, notes, fmt.Errorf("%s: %w", c.Name, err)
+		}
+	}
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(doc); err != nil {
+		return nil, notes, fmt.Errorf("failed to write config: %w", err)
+	}
+	return out.Bytes(), notes, nil
+}
+
+// RunConvertConfig implements -convert-config: it converts the file at in and writes the result to
+// out, or to stdout when out is empty. Converting a file onto itself keeps the original beside it as
+// <in>.bak. Notes go to stderr.
+func RunConvertConfig(in, out string, stdout, stderr io.Writer) error {
+	data, err := os.ReadFile(in)
+	if err != nil {
+		return fmt.Errorf("failed to read %s: %w", in, err)
+	}
+	converted, notes, err := ConvertConfig(data)
+	for _, n := range notes {
+		fmt.Fprintln(stderr, "note: "+n)
+	}
+	if err != nil {
+		return err
+	}
+	if out == "" {
+		_, err := stdout.Write(converted)
+		return err
+	}
+	if same, _ := sameFile(in, out); same {
+		if err := os.WriteFile(in+".bak", data, 0o600); err != nil {
+			return fmt.Errorf("failed to keep a copy of %s: %w", in, err)
+		}
+		fmt.Fprintf(stderr, "kept the original as %s.bak\n", in)
+	}
+	if err := os.WriteFile(out, converted, 0o600); err != nil {
+		return fmt.Errorf("failed to write %s: %w", out, err)
+	}
+	fmt.Fprintf(stderr, "wrote %s\n", out)
+	return nil
+}
+
+// ConvertConfigArgs finds -convert-config and -out in command-line arguments, in the forms the flag
+// package accepts (one or two dashes, a space or "="), for a binary that must handle the conversion
+// before its own setup runs. ok is false when -convert-config is absent.
+func ConvertConfigArgs(args []string) (in, out string, ok bool) {
+	for i := 0; i < len(args); i++ {
+		name, value, hasValue := strings.Cut(strings.TrimLeft(args[i], "-"), "=")
+		if !strings.HasPrefix(args[i], "-") || (name != "convert-config" && name != "out") {
+			continue
+		}
+		if !hasValue && i+1 < len(args) {
+			i++
+			value = args[i]
+		}
+		if name == "convert-config" {
+			in, ok = value, value != ""
+		} else {
+			out = value
+		}
+	}
+	return in, out, ok
+}
+
+// sameFile reports whether two paths name the same existing file.
+func sameFile(a, b string) (bool, error) {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false, err
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(ai, bi), nil
+}
+
+// organizationConverter is the built-in converter: governance.teams and governance.customers become
+// records in governance.entities, a team's customer_id its primary parent, and the per-kind owner
+// fields of virtual keys and budgets the owner they name.
+var organizationConverter = ConfigSectionConverter{
+	Name:    "organization",
+	Retired: retiredOrganizationFields,
+	Convert: convertOrganization,
+}
+
+// retiredOwnerFields are the per-kind owner fields keys and budgets no longer read.
+var retiredOwnerFields = []struct{ field, entityType string }{
+	{"team_id", schemas.EntityTypeTeam},
+	{"customer_id", schemas.EntityTypeCustomer},
+	{"business_unit_id", schemas.EntityTypeBusinessUnit},
+}
+
+// retiredOrganizationFields lists the retired organization fields doc uses.
+func retiredOrganizationFields(doc map[string]any) []string {
+	gov, _ := doc["governance"].(map[string]any)
+	if gov == nil {
+		return nil
+	}
+	var paths []string
+	for _, section := range []string{"teams", "customers"} {
+		if _, ok := gov[section]; ok {
+			paths = append(paths, "governance."+section)
+		}
+	}
+	for i, vk := range ConfigObjects(gov["virtual_keys"]) {
+		for _, f := range retiredOwnerFields {
+			if _, ok := vk[f.field]; ok {
+				paths = append(paths, fmt.Sprintf("governance.virtual_keys[%d].%s", i, f.field))
+			}
+		}
+		for _, field := range []string{"owner_type", "owner_id"} {
+			if _, ok := vk[field]; ok {
+				paths = append(paths, fmt.Sprintf("governance.virtual_keys[%d].%s", i, field))
+			}
+		}
+	}
+	for i, b := range ConfigObjects(gov["budgets"]) {
+		for _, f := range retiredOwnerFields {
+			if _, ok := b[f.field]; ok {
+				paths = append(paths, fmt.Sprintf("governance.budgets[%d].%s", i, f.field))
+			}
+		}
+	}
+	return paths
+}
+
+// recordFields are the keys a retired team, customer or business unit entry shares with a record in
+// governance.entities, copied over as they are.
+var recordFields = []string{"name", "source_id", "budgets", "rate_limit_id", "rate_limit", "calendar_aligned",
+	"disable_content_logging", "profile", "config", "claims", "access_profile"}
+
+// readOnlyRecordFields are counts the API returns on records, which a file may carry from a copied
+// response; they are dropped without a note.
+var readOnlyRecordFields = []string{"virtual_key_count", "team_count", "member_count", "config_hash", "created_at", "updated_at"}
+
+// ConvertRecords turns the entries of a retired per-type section into records of entityType appended
+// to governance.entities, and removes the section. parents names, for an entry, the parents it
+// declares through its own fields (handled names those fields); every other field the record shape
+// lacks is dropped with a note. An entry's budget_id names a governance.budgets row it holds, which
+// is given the record as owner. Converters of other retired sections call it the same way.
+func ConvertRecords(gov map[string]any, section, entityType string, parents func(entry map[string]any) []map[string]any, handled []string, note func(string, ...any)) {
+	raw, present := gov[section]
+	if !present {
+		return
+	}
+	delete(gov, section)
+	entities, _ := gov["entities"].([]any)
+	for i, entry := range ConfigObjects(raw) {
+		record := map[string]any{"type": entityType}
+		id, hasID := entry["id"]
+		if hasID {
+			record["id"] = id
+		}
+		for _, field := range recordFields {
+			if value, ok := entry[field]; ok {
+				record[field] = value
+			}
+		}
+		if parents != nil {
+			if list := parents(entry); len(list) > 0 {
+				items := make([]any, 0, len(list))
+				for _, p := range list {
+					items = append(items, p)
+				}
+				record["parents"] = items
+			}
+		}
+		label := fmt.Sprintf("%s[%d]", section, i)
+		if hasID {
+			label = fmt.Sprintf("%s %v", entityType, id)
+		}
+		if budgetID, ok := entry["budget_id"].(string); ok && budgetID != "" {
+			if hasID {
+				ownListedBudget(gov, budgetID, entityType, fmt.Sprint(id), label, note)
+			} else {
+				note("%s has no id, so its budget_id %q is dropped: give the record an id and set owner_type/owner_id on that budget", label, budgetID)
+			}
+		}
+		for _, field := range sortedKeys(entry) {
+			if field == "id" || field == "budget_id" || containsString(recordFields, field) || containsString(handled, field) || containsString(readOnlyRecordFields, field) {
+				continue
+			}
+			note("%s: dropped %s, which records do not have", label, field)
+		}
+		entities = append(entities, record)
+	}
+	gov["entities"] = entities
+}
+
+// ownListedBudget makes the governance.budgets row with this id owned by the record.
+func ownListedBudget(gov map[string]any, budgetID, ownerType, ownerID, label string, note func(string, ...any)) {
+	for _, b := range ConfigObjects(gov["budgets"]) {
+		if b["id"] == budgetID {
+			b["owner_type"], b["owner_id"] = ownerType, ownerID
+			return
+		}
+	}
+	note("%s names budget_id %q, which governance.budgets does not declare; dropped", label, budgetID)
+}
+
+// convertOrganization rewrites teams, customers and the per-kind owner fields of doc in place.
+func convertOrganization(doc map[string]any, note func(string, ...any)) error {
+	gov, _ := doc["governance"].(map[string]any)
+	if gov == nil {
+		return nil
+	}
+	ConvertRecords(gov, "customers", schemas.EntityTypeCustomer, nil, nil, note)
+	// A team's budget_id was never applied, so it is dropped rather than turned into ownership.
+	for i, team := range ConfigObjects(gov["teams"]) {
+		if budgetID, ok := team["budget_id"]; ok {
+			delete(team, "budget_id")
+			if s, _ := budgetID.(string); s != "" {
+				note("team %v: dropped budget_id %q, which was never applied; list the budget under the team's budgets, or set owner_type/owner_id on it, to have the team hold it", cmpOr(team["id"], i), s)
+			}
+		}
+	}
+	ConvertRecords(gov, "teams", schemas.EntityTypeTeam, func(entry map[string]any) []map[string]any {
+		if id, ok := entry["customer_id"].(string); ok && id != "" {
+			return []map[string]any{{"type": schemas.EntityTypeCustomer, "id": id, "primary": true}}
+		}
+		return nil
+	}, []string{"customer_id"}, note)
+	for i, vk := range ConfigObjects(gov["virtual_keys"]) {
+		convertKeyOwner(vk, fmt.Sprintf("virtual key %v", cmpOr(vk["id"], vk["name"], i)), note)
+	}
+	for i, b := range ConfigObjects(gov["budgets"]) {
+		label := fmt.Sprintf("budget %v", cmpOr(b["id"], i))
+		_, hasOwner := b["owner_type"]
+		for _, f := range retiredOwnerFields {
+			id, ok := b[f.field]
+			if !ok {
+				continue
+			}
+			delete(b, f.field)
+			s, _ := id.(string)
+			switch {
+			case s == "":
+			case f.entityType == schemas.EntityTypeBusinessUnit:
+				// Never read on a listed budget: a unit declares its budgets itself.
+				note("%s: dropped business_unit_id, which was never applied; declare the budget on the business unit's record", label)
+			case hasOwner:
+				note("%s: dropped %s, since it already names an owner", label, f.field)
+			default:
+				b["owner_type"], b["owner_id"] = f.entityType, s
+				hasOwner = true
+			}
+		}
+	}
+	return nil
+}
+
+// convertKeyOwner replaces a key's per-kind owner fields, or its owner pair, with owner {type, id}.
+// The first one set wins, team before customer before business unit, as the retired loader read them.
+func convertKeyOwner(vk map[string]any, label string, note func(string, ...any)) {
+	var owner map[string]any
+	if existing, ok := vk["owner"].(map[string]any); ok {
+		owner = existing
+	}
+	ownerType, _ := vk["owner_type"].(string)
+	ownerID, _ := vk["owner_id"].(string)
+	delete(vk, "owner_type")
+	delete(vk, "owner_id")
+	if owner == nil && ownerType != "" && ownerID != "" {
+		owner = map[string]any{"type": ownerType, "id": ownerID}
+	}
+	for _, f := range retiredOwnerFields {
+		id, ok := vk[f.field]
+		if !ok {
+			continue
+		}
+		delete(vk, f.field)
+		s, _ := id.(string)
+		if s == "" {
+			continue
+		}
+		if owner != nil {
+			note("%s: dropped %s %q, since the key already names an owner (a key has one owner)", label, f.field, s)
+			continue
+		}
+		owner = map[string]any{"type": f.entityType, "id": s}
+	}
+	if owner != nil {
+		vk["owner"] = owner
+	}
+}
+
+// ConfigObjects returns the JSON objects in a decoded array, skipping anything else.
+func ConfigObjects(v any) []map[string]any {
+	list, _ := v.([]any)
+	out := make([]map[string]any, 0, len(list))
+	for _, item := range list {
+		if m, ok := item.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// containsString reports whether list holds s.
+func containsString(list []string, s string) bool {
+	for _, item := range list {
+		if item == s {
+			return true
+		}
+	}
+	return false
+}
+
+// cmpOr returns the first value that is neither nil nor an empty string.
+func cmpOr(values ...any) any {
+	for _, v := range values {
+		if s, ok := v.(string); ok && s == "" {
+			continue
+		}
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+// sortedKeys returns m's keys in order, for stable notes.
+func sortedKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}

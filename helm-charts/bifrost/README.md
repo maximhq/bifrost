@@ -4,7 +4,7 @@
 
 Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost) - a high-performance AI gateway with unified interface for multiple providers.
 
-**Latest Version:** 2.1.53
+**Latest Version:** 2.2.0
 
 ## Changelog
 
@@ -43,6 +43,15 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 - Added `client_credentials` to `bifrost.mcp.clientConfigs[].authType`, with a `clientCredentials` block that renders into `client_credentials`: Bifrost requests one token with credentials registered at the server's authorization server.
 - Added `aws_sigv4` to `bifrost.mcp.clientConfigs[].authType`, with an `awsSigV4` block (`region`, `service`, `roleArn`, `externalId`, `sessionName`) that renders into `aws_sigv4`: Bifrost signs requests with its own AWS identity, for Amazon Bedrock AgentCore Gateway and other IAM-protected servers.
 - `aws_sigv4` is accepted for `http`, `sse` and `openapi` clients, and `client_credentials` for `http` and `sse`. The chart refuses both on `stdio`.
+- **Breaking:** removed `bifrost.governance.teams`, `bifrost.governance.customers` and `bifrost.governance.businessUnits` (and `governance.{teams,customers,business_units}` in config.json). Declare teams, customers, business units and custom types as records in `bifrost.governance.entities` (`governance.entities`), with a team's customer as a `parents` entry (`primary: true`).
+- Added `bifrost.governance.entityTypes` (`governance.entity_types`): declare custom entity types (`slug`, `name`, `icon`, `attachment` users or entities, `member_types`, `display_order`) or change a built-in one.
+- **Breaking:** removed `team_id`, `customer_id` and `business_unit_id` from `bifrost.governance.virtualKeys[]`; a key names its owning record with `owner: {type, id}` (`governance.virtual_keys[].owner`). The chart now fails on the old fields instead of dropping them.
+- **Breaking:** removed `team_id`, `customer_id` and `business_unit_id` from `bifrost.governance.budgets[]`; a budget names its owning record with `owner_type` and `owner_id`. Added the same `owner_type` / `owner_id` pair to `bifrost.governance.rateLimits[]`.
+- Convert an old config.json to the new shape with `bifrost-http -convert-config <in> -out <out>` (in the container image: `/app/main -convert-config <in> -out <out>`), then copy its `governance.entities`, `governance.entity_types` and owner fields into `bifrost.governance.entities`, `bifrost.governance.entityTypes` and the matching values entries (item keys stay snake_case).
+- Added `bifrost.plugins.telemetry.config.entity_label_types` (`entity_label_types`): entity type slugs that each get an `entity_<type>` Prometheus label.
+- Added `attributeEntityMappings` to every `bifrost.scim.config` provider: attribute to record mappings for any entity type that takes users. `attributeTeamMappings` and `attributeBusinessUnitMappings` are deprecated in its favour.
+- Added `bifrost.warp.virtualKeyId` (`warp.virtual_key_id`): the virtual key Warp uses for callers with no user identity.
+- Added `disable_content_logging` to provider keys (`providers.<name>.keys[].disable_content_logging`), and `null` is now accepted for `bifrost.governance.virtualKeys[].disable_content_logging`.
 
 ### 2.1.49
 

@@ -741,11 +741,15 @@ type BifrostMetricLabels struct {
 	ProjectID           string
 	ProjectName         string
 	FallbackIndex       int
+	// Entities are the request's records by type, each emitted as an entity.<type> and
+	// entity.<type>.id pair of canonical comma-joined sets.
+	Entities []schemas.EntityAttrSet
 }
 
-// BuildBifrostAttributes returns the labels in registry order, plus the replica id.
+// BuildBifrostAttributes returns the labels in registry order, plus the replica id and one
+// entity.<type> pair per type the request has records of.
 func BuildBifrostAttributes(l BifrostMetricLabels) []attribute.KeyValue {
-	return []attribute.KeyValue{
+	return append([]attribute.KeyValue{
 		attribute.String("provider", l.Provider),
 		attribute.String("model", l.Model),
 		attribute.String("method", l.Method),
@@ -770,7 +774,25 @@ func BuildBifrostAttributes(l BifrostMetricLabels) []attribute.KeyValue {
 		attribute.String("project_name", l.ProjectName),
 		attribute.Int("fallback_index", l.FallbackIndex),
 		attribute.String("bifrost_instance_id", serviceInstanceID),
+	}, entityMetricAttrs(l.Entities)...)
+}
+
+// entityMetricAttrs is one entity.<type> (record names) and entity.<type>.id (record ids) pair per
+// type, each a canonical comma-joined set like the team_name and team_id labels. Types are bounded
+// by the deployment's type list, so the label set stays bounded too.
+func entityMetricAttrs(sets []schemas.EntityAttrSet) []attribute.KeyValue {
+	if len(sets) == 0 {
+		return nil
 	}
+	out := make([]attribute.KeyValue, 0, 2*len(sets))
+	for _, set := range sets {
+		ids, names := schemas.CanonicalEntitySet(set.IDs, set.Names)
+		out = append(out,
+			attribute.String(schemas.EntityAttrKey(set.Type), names),
+			attribute.String(schemas.EntityIDAttrKey(set.Type), ids),
+		)
+	}
+	return out
 }
 
 // reservedMetricLabels holds every label name Bifrost emits on some metric; a custom

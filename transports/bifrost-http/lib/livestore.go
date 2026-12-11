@@ -210,8 +210,8 @@ type bootConfig struct {
 	// proxy is the global proxy in effect after loadGlobalProxyConfig and loadProxyConfig: the
 	// stored one, or config.json's once applied. The proxy settings record without a config store.
 	proxy *configstoreTables.GlobalProxyConfig
-	// governance is loadGovernanceConfig's entity lists (keys, teams, customers, budgets, rate
-	// limits, model configs, provider governance, routing rules and pricing overrides) and its
+	// governance is loadGovernanceConfig's entity lists (keys, entity types and records, budgets,
+	// rate limits, model configs, provider governance, routing rules and pricing overrides) and its
 	// settings: the auth settings loadAuthConfig settles on and the complexity analyzer settings.
 	// The lists are loaded without a config store, routing rules excepted: those need one; the
 	// two settings become the auth and complexity settings records without a config store.

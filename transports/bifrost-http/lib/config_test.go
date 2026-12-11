@@ -194,7 +194,7 @@ Tests for virtual key reconciliation between file and database.
 | TestVirtualKeyHashComparison_DifferentHash       | Hash differs → sync from file                |
 | TestVirtualKeyHashComparison_VirtualKeyOnlyInDB  | Dashboard-added VK → preserved               |
 | TestVirtualKeyHashComparison_NewVirtualKey       | New VK in file → add to DB                   |
-| TestVirtualKeyHashComparison_OptionalFieldsPresence | team_id, customer_id, budget_id, rate_limit_id |
+| TestVirtualKeyHashComparison_OptionalFieldsPresence | owner, budget_id, rate_limit_id               |
 | TestVirtualKeyHashComparison_FieldValueChanges   | Field value changes detected                 |
 | TestVirtualKeyHashComparison_RoundTrip           | JSON→DB→same JSON = no changes               |
 
@@ -354,8 +354,6 @@ EXPECTED BEHAVIORS SUMMARY
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2884,6 +2882,7 @@ func createTempDir(t *testing.T) string {
 func createConfigFile(t *testing.T, dir string, data *ConfigData) {
 	t.Helper()
 	configPath := filepath.Join(dir, "config.json")
+	data = withFileShapedKeyOwners(data)
 	jsonData, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		t.Fatalf("failed to marshal config data: %v", err)
@@ -2905,6 +2904,36 @@ func createConfigFile(t *testing.T, dir string, data *ConfigData) {
 	if err := os.WriteFile(configPath, jsonData, 0644); err != nil {
 		t.Fatalf("failed to write config file: %v", err)
 	}
+}
+
+// withFileShapedKeyOwners returns data with each virtual key's stored owner pair written as the
+// owner {type, id} config.json reads, leaving the caller's data untouched.
+func withFileShapedKeyOwners(data *ConfigData) *ConfigData {
+	if data == nil || data.Governance == nil {
+		return data
+	}
+	needed := false
+	for _, vk := range data.Governance.VirtualKeys {
+		if vk.OwnerType != nil || vk.OwnerID != nil {
+			needed = true
+			break
+		}
+	}
+	if !needed {
+		return data
+	}
+	copied := *data
+	governance := *data.Governance
+	governance.VirtualKeys = slices.Clone(data.Governance.VirtualKeys)
+	for i := range governance.VirtualKeys {
+		vk := &governance.VirtualKeys[i]
+		if vk.Owner == nil && vk.OwnerType != nil && vk.OwnerID != nil {
+			vk.Owner = &tables.VirtualKeyOwner{Type: *vk.OwnerType, ID: *vk.OwnerID}
+		}
+		vk.OwnerType, vk.OwnerID = nil, nil
+	}
+	copied.Governance = &governance
+	return &copied
 }
 
 // providerFileEntries joins ConfigData's Providers and ProviderKeys into config.json's
@@ -3385,7 +3414,7 @@ func TestConfigDataSourceOfTruthTracksSectionPresence(t *testing.T) {
 	require.True(t, configData.sectionPresent("mcp"))
 	require.True(t, configData.sectionPresent("governance"))
 	require.True(t, configData.governanceSectionPresent("budgets"))
-	require.False(t, configData.governanceSectionPresent("teams"))
+	require.False(t, configData.governanceSectionPresent("entities"))
 }
 
 // TestConfigSchemaSourceOfTruthValidation verifies source_of_truth is schema validated.
@@ -3620,6 +3649,22 @@ func createTestEntity(t *testing.T, store configstore.ConfigStore, entityType, i
 		require.NoError(t, store.UpsertEntityLink(ctx, &tables.TableEntityLink{ChildType: entityType, ChildID: id,
 			ParentType: tables.EntityTypeCustomer, ParentID: *customerID, IsPrimary: true, Source: tables.EntityLinkSourceManual, CreatedAt: now}))
 	}
+}
+
+// recordsOfType returns the config-shaped records of one entity type, in the order given.
+func recordsOfType(records []configstore.EntityConfig, entityType string) []configstore.EntityConfig {
+	var out []configstore.EntityConfig
+	for _, record := range records {
+		if record.Type == entityType {
+			out = append(out, record)
+		}
+	}
+	return out
+}
+
+// customerParent names a customer as a record's primary parent, the way config.json declares a team's customer.
+func customerParent(customerID string) []configstore.EntityParentConfig {
+	return []configstore.EntityParentConfig{{Type: schemas.EntityTypeCustomer, ID: customerID, Primary: true}}
 }
 
 // makeVirtualKeyWithTeam creates a virtual key with team association
@@ -4522,11 +4567,9 @@ func TestLoadConfig_Governance_Merge(t *testing.T) {
 		RateLimits: []tables.TableRateLimit{
 			{ID: "ratelimit-1"},
 		},
-		Customers: []configstore.CustomerConfig{
-			{ID: "customer-1"},
-		},
-		Teams: []configstore.TeamConfig{
-			{ID: "team-1"},
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeCustomer, ID: "customer-1"},
+			{Type: schemas.EntityTypeTeam, ID: "team-1"},
 		},
 		VirtualKeys: []tables.TableVirtualKey{
 			{ID: "vkey-1"},
@@ -4542,12 +4585,10 @@ func TestLoadConfig_Governance_Merge(t *testing.T) {
 		RateLimits: []tables.TableRateLimit{
 			{ID: "ratelimit-2"}, // New
 		},
-		Customers: []configstore.CustomerConfig{
-			{ID: "customer-1"}, // Duplicate
-			{ID: "customer-2"}, // New
-		},
-		Teams: []configstore.TeamConfig{
-			{ID: "team-2"}, // New
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeCustomer, ID: "customer-1"}, // Duplicate
+			{Type: schemas.EntityTypeCustomer, ID: "customer-2"}, // New
+			{Type: schemas.EntityTypeTeam, ID: "team-2"},         // New
 		},
 		VirtualKeys: []tables.TableVirtualKey{
 			{ID: "vkey-1"}, // Duplicate
@@ -4587,37 +4628,30 @@ func TestLoadConfig_Governance_Merge(t *testing.T) {
 	}
 	mergedRateLimits := append(dbGovernanceConfig.RateLimits, rateLimitsToAdd...)
 
-	// Simulate merge logic for Customers
-	customersToAdd := make([]configstore.CustomerConfig, 0)
-	for _, newCustomer := range fileGovernanceConfig.Customers {
+	// Simulate merge logic for records, keyed by type and ID
+	recordsToAdd := make([]configstore.EntityConfig, 0)
+	for _, newRecord := range fileGovernanceConfig.Entities {
 		found := false
-		for _, existingCustomer := range dbGovernanceConfig.Customers {
-			if existingCustomer.ID == newCustomer.ID {
+		for _, existingRecord := range dbGovernanceConfig.Entities {
+			if existingRecord.Key() == newRecord.Key() {
 				found = true
 				break
 			}
 		}
 		if !found {
-			customersToAdd = append(customersToAdd, newCustomer)
+			recordsToAdd = append(recordsToAdd, newRecord)
 		}
 	}
-	mergedCustomers := append(dbGovernanceConfig.Customers, customersToAdd...)
-
-	// Simulate merge logic for Teams
-	teamsToAdd := make([]configstore.TeamConfig, 0)
-	for _, newTeam := range fileGovernanceConfig.Teams {
-		found := false
-		for _, existingTeam := range dbGovernanceConfig.Teams {
-			if existingTeam.ID == newTeam.ID {
-				found = true
-				break
-			}
-		}
-		if !found {
-			teamsToAdd = append(teamsToAdd, newTeam)
+	mergedRecords := append(dbGovernanceConfig.Entities, recordsToAdd...)
+	mergedCustomers, mergedTeams := 0, 0
+	for _, record := range mergedRecords {
+		switch record.Type {
+		case schemas.EntityTypeCustomer:
+			mergedCustomers++
+		case schemas.EntityTypeTeam:
+			mergedTeams++
 		}
 	}
-	mergedTeams := append(dbGovernanceConfig.Teams, teamsToAdd...)
 
 	// Simulate merge logic for VirtualKeys
 	virtualKeysToAdd := make([]tables.TableVirtualKey, 0)
@@ -4644,12 +4678,12 @@ func TestLoadConfig_Governance_Merge(t *testing.T) {
 		t.Errorf("Expected 2 rate limits after merge (1 from DB + 1 new), got %d", len(mergedRateLimits))
 	}
 
-	if len(mergedCustomers) != 2 {
-		t.Errorf("Expected 2 customers after merge (1 from DB + 1 new), got %d", len(mergedCustomers))
+	if mergedCustomers != 2 {
+		t.Errorf("Expected 2 customers after merge (1 from DB + 1 new), got %d", mergedCustomers)
 	}
 
-	if len(mergedTeams) != 2 {
-		t.Errorf("Expected 2 teams after merge (1 from DB + 1 new), got %d", len(mergedTeams))
+	if mergedTeams != 2 {
+		t.Errorf("Expected 2 teams after merge (1 from DB + 1 new), got %d", mergedTeams)
 	}
 
 	if len(mergedVirtualKeys) != 2 {
@@ -9625,7 +9659,7 @@ func TestVirtualKeyHashComparison_OptionalFieldsPresence(t *testing.T) {
 		t.Fatalf("Failed to generate hash: %v", err)
 	}
 
-	// Virtual key with team_id
+	// Virtual key owned by a team
 	teamID := "team-1"
 	vkWithTeam := tables.TableVirtualKey{
 		ID:          "vk-1",
@@ -9642,10 +9676,10 @@ func TestVirtualKeyHashComparison_OptionalFieldsPresence(t *testing.T) {
 	}
 
 	if hashNoOptional == hashWithTeam {
-		t.Error("Expected different hash when team_id is added")
+		t.Error("Expected different hash when a team owner is added")
 	}
 
-	// Virtual key with customer_id
+	// Virtual key owned by a customer
 	customerID := "customer-1"
 	vkWithCustomer := tables.TableVirtualKey{
 		ID:          "vk-1",
@@ -9662,11 +9696,11 @@ func TestVirtualKeyHashComparison_OptionalFieldsPresence(t *testing.T) {
 	}
 
 	if hashNoOptional == hashWithCustomer {
-		t.Error("Expected different hash when customer_id is added")
+		t.Error("Expected different hash when a customer owner is added")
 	}
 
 	if hashWithTeam == hashWithCustomer {
-		t.Error("Expected different hash for team_id vs customer_id")
+		t.Error("Expected different hash for a team owner vs a customer owner")
 	}
 
 	// Virtual key with rate_limit_id
@@ -14054,13 +14088,11 @@ func TestLoadConfig_Governance_FirstImportUsesMergeIDHandling(t *testing.T) {
 
 	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 	configData.Governance = &configstore.GovernanceConfig{
-		Customers: []configstore.CustomerConfig{
-			{ID: "customer-explicit", Name: "Explicit Customer"},
-			{Name: "Generated Customer"},
-		},
-		Teams: []configstore.TeamConfig{
-			{ID: "team-explicit", Name: "Explicit Team"},
-			{Name: "Generated Team"},
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeCustomer, ID: "customer-explicit", Name: "Explicit Customer"},
+			{Type: schemas.EntityTypeCustomer, Name: "Generated Customer"},
+			{Type: schemas.EntityTypeTeam, ID: "team-explicit", Name: "Explicit Team"},
+			{Type: schemas.EntityTypeTeam, Name: "Generated Team"},
 		},
 		VirtualKeys: []tables.TableVirtualKey{
 			{ID: "vk-explicit", Name: "Explicit VK", Value: *schemas.NewSecretVar("sk-bf-explicit")},
@@ -14077,17 +14109,19 @@ func TestLoadConfig_Governance_FirstImportUsesMergeIDHandling(t *testing.T) {
 
 	govConfig, err := config.ConfigStore.GetGovernanceConfig(ctx)
 	require.NoError(t, err)
-	require.Len(t, govConfig.Customers, 2)
-	require.Len(t, govConfig.Teams, 2)
+	customers := recordsOfType(govConfig.Entities, schemas.EntityTypeCustomer)
+	teams := recordsOfType(govConfig.Entities, schemas.EntityTypeTeam)
+	require.Len(t, customers, 2)
+	require.Len(t, teams, 2)
 	require.Len(t, govConfig.VirtualKeys, 2)
 
-	var explicitCustomer, generatedCustomer *configstore.CustomerConfig
-	for i := range govConfig.Customers {
-		switch govConfig.Customers[i].Name {
+	var explicitCustomer, generatedCustomer *configstore.EntityConfig
+	for i := range customers {
+		switch customers[i].Name {
 		case "Explicit Customer":
-			explicitCustomer = &govConfig.Customers[i]
+			explicitCustomer = &customers[i]
 		case "Generated Customer":
-			generatedCustomer = &govConfig.Customers[i]
+			generatedCustomer = &customers[i]
 		}
 	}
 	require.NotNil(t, explicitCustomer)
@@ -14096,13 +14130,13 @@ func TestLoadConfig_Governance_FirstImportUsesMergeIDHandling(t *testing.T) {
 	_, err = uuid.Parse(generatedCustomer.ID)
 	require.NoError(t, err)
 
-	var explicitTeam, generatedTeam *configstore.TeamConfig
-	for i := range govConfig.Teams {
-		switch govConfig.Teams[i].Name {
+	var explicitTeam, generatedTeam *configstore.EntityConfig
+	for i := range teams {
+		switch teams[i].Name {
 		case "Explicit Team":
-			explicitTeam = &govConfig.Teams[i]
+			explicitTeam = &teams[i]
 		case "Generated Team":
-			generatedTeam = &govConfig.Teams[i]
+			generatedTeam = &teams[i]
 		}
 	}
 	require.NotNil(t, explicitTeam)
@@ -14553,11 +14587,12 @@ func TestSQLite_RateLimit_FileSyncWritesTheCachedReadFlagItCarries(t *testing.T)
 // CUSTOMER HASH TESTS
 // ===================================================================================
 
-// TestGenerateCustomerHash tests hash generation for customers
-func TestGenerateCustomerHash(t *testing.T) {
+// TestGenerateEntityHash_CustomerRecord tests hash generation for customer records
+func TestGenerateEntityHash_CustomerRecord(t *testing.T) {
 	initTestLogger()
 
-	customer1 := configstore.CustomerConfig{
+	customer1 := configstore.EntityConfig{
+		Type: schemas.EntityTypeCustomer,
 		ID:   "customer-1",
 		Name: "Test Customer",
 		Budgets: []tables.TableBudget{
@@ -14565,7 +14600,7 @@ func TestGenerateCustomerHash(t *testing.T) {
 		},
 	}
 
-	hash1, err := configstore.GenerateCustomerHash(customer1)
+	hash1, err := configstore.GenerateEntityHash(customer1)
 	if err != nil {
 		t.Fatalf("Failed to generate hash: %v", err)
 	}
@@ -14574,7 +14609,7 @@ func TestGenerateCustomerHash(t *testing.T) {
 	}
 
 	// Same customer should produce same hash
-	hash1Again, _ := configstore.GenerateCustomerHash(customer1)
+	hash1Again, _ := configstore.GenerateEntityHash(customer1)
 	if hash1 != hash1Again {
 		t.Error("Same customer should produce same hash")
 	}
@@ -14582,7 +14617,7 @@ func TestGenerateCustomerHash(t *testing.T) {
 	// Different ID should produce different hash
 	customer2 := customer1
 	customer2.ID = "customer-2"
-	hash2, _ := configstore.GenerateCustomerHash(customer2)
+	hash2, _ := configstore.GenerateEntityHash(customer2)
 	if hash1 == hash2 {
 		t.Error("Different ID should produce different hash")
 	}
@@ -14590,7 +14625,7 @@ func TestGenerateCustomerHash(t *testing.T) {
 	// Different Name should produce different hash
 	customer3 := customer1
 	customer3.Name = "Different Customer"
-	hash3, _ := configstore.GenerateCustomerHash(customer3)
+	hash3, _ := configstore.GenerateEntityHash(customer3)
 	if hash1 == hash3 {
 		t.Error("Different Name should produce different hash")
 	}
@@ -14598,7 +14633,7 @@ func TestGenerateCustomerHash(t *testing.T) {
 	// Different budget ID should produce different hash
 	customer4 := customer1
 	customer4.Budgets = []tables.TableBudget{{ID: "budget-2", MaxLimit: 100, ResetDuration: "1M"}}
-	hash4, err := configstore.GenerateCustomerHash(customer4)
+	hash4, err := configstore.GenerateEntityHash(customer4)
 	if err != nil {
 		t.Fatalf("failed to generate customer4 hash: %v", err)
 	}
@@ -14609,7 +14644,7 @@ func TestGenerateCustomerHash(t *testing.T) {
 	// No budgets should produce different hash
 	customer5 := customer1
 	customer5.Budgets = nil
-	hash5, err := configstore.GenerateCustomerHash(customer5)
+	hash5, err := configstore.GenerateEntityHash(customer5)
 	if err != nil {
 		t.Fatalf("failed to generate customer5 hash: %v", err)
 	}
@@ -14618,7 +14653,8 @@ func TestGenerateCustomerHash(t *testing.T) {
 	}
 
 	// Multi-budget hash must be order-independent
-	customerA := configstore.CustomerConfig{
+	customerA := configstore.EntityConfig{
+		Type: schemas.EntityTypeCustomer,
 		ID:   "customer-order",
 		Name: "Order Test",
 		Budgets: []tables.TableBudget{
@@ -14626,7 +14662,8 @@ func TestGenerateCustomerHash(t *testing.T) {
 			{ID: "budget-y", MaxLimit: 200, ResetDuration: "1Y"},
 		},
 	}
-	customerB := configstore.CustomerConfig{
+	customerB := configstore.EntityConfig{
+		Type: schemas.EntityTypeCustomer,
 		ID:   "customer-order",
 		Name: "Order Test",
 		Budgets: []tables.TableBudget{
@@ -14634,11 +14671,11 @@ func TestGenerateCustomerHash(t *testing.T) {
 			{ID: "budget-x", MaxLimit: 100, ResetDuration: "1M"},
 		},
 	}
-	hashA, err := configstore.GenerateCustomerHash(customerA)
+	hashA, err := configstore.GenerateEntityHash(customerA)
 	if err != nil {
 		t.Fatalf("failed to generate hashA: %v", err)
 	}
-	hashB, err := configstore.GenerateCustomerHash(customerB)
+	hashB, err := configstore.GenerateEntityHash(customerB)
 	if err != nil {
 		t.Fatalf("failed to generate hashB: %v", err)
 	}
@@ -14656,8 +14693,8 @@ func TestSQLite_Customer_NewFromFile(t *testing.T) {
 
 	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 	configData.Governance = &configstore.GovernanceConfig{
-		Customers: []configstore.CustomerConfig{
-			{ID: "customer-1", Name: "Test Customer"},
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeCustomer, ID: "customer-1", Name: "Test Customer"},
 		},
 	}
 	createConfigFile(t, tempDir, configData)
@@ -14673,10 +14710,11 @@ func TestSQLite_Customer_NewFromFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to get governance config: %v", err)
 	}
-	if len(govConfig.Customers) != 1 {
-		t.Fatalf("Expected 1 customer in DB, got %d", len(govConfig.Customers))
+	customers := recordsOfType(govConfig.Entities, schemas.EntityTypeCustomer)
+	if len(customers) != 1 {
+		t.Fatalf("Expected 1 customer in DB, got %d", len(customers))
 	}
-	if govConfig.Customers[0].ConfigHash == "" {
+	if customers[0].ConfigHash == "" {
 		t.Error("Expected customer config hash to be set")
 	}
 
@@ -14685,16 +14723,15 @@ func TestSQLite_Customer_NewFromFile(t *testing.T) {
 
 // A customer an access profile governs keeps the budgets it already has, whatever config.json still
 // declares for it. The file is stale, not authoritative, and every path that would write over those
-// rows - the inline reconcile, the budget_id link, and the unlink the file's silence would trigger -
-// has to leave them alone.
+// rows - the inline reconcile and the stale-budget delete - has to leave them alone.
 func TestSQLite_Customer_GovernedByProfileKeepsItsStoredBudgets(t *testing.T) {
 	initTestLogger()
 	tempDir := createTempDir(t)
 
 	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 	configData.Governance = &configstore.GovernanceConfig{
-		Customers: []configstore.CustomerConfig{
-			{ID: "customer-1", Name: "Test Customer", Budgets: []tables.TableBudget{
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeCustomer, ID: "customer-1", Name: "Test Customer", Budgets: []tables.TableBudget{
 				{ID: "customer-1-budget", MaxLimit: 100, ResetDuration: "1M"},
 			}},
 		},
@@ -14717,8 +14754,8 @@ func TestSQLite_Customer_GovernedByProfileKeepsItsStoredBudgets(t *testing.T) {
 
 	// The file changes - a new budget declared for the same customer, and the customer itself edited so
 	// the reconcile takes the update path.
-	configData.Governance.Customers[0].Name = "Renamed Customer"
-	configData.Governance.Customers[0].Budgets = []tables.TableBudget{
+	configData.Governance.Entities[0].Name = "Renamed Customer"
+	configData.Governance.Entities[0].Budgets = []tables.TableBudget{
 		{ID: "customer-1-budget-from-file", MaxLimit: 999, ResetDuration: "1M"},
 	}
 	createConfigFile(t, tempDir, configData)
@@ -14751,8 +14788,8 @@ func TestSQLite_Customer_GovernedByProfileKeepsItsStoredRateLimit(t *testing.T) 
 		RateLimits: []tables.TableRateLimit{
 			{ID: "customer-1-rl", TokenMaxLimit: int64Ptr(1000), TokenResetDuration: stringPtr("1m")},
 		},
-		Customers: []configstore.CustomerConfig{
-			{ID: "customer-1", Name: "Test Customer", RateLimitID: stringPtr("customer-1-rl")},
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeCustomer, ID: "customer-1", Name: "Test Customer", RateLimitID: stringPtr("customer-1-rl")},
 		},
 	}
 	createConfigFile(t, tempDir, configData)
@@ -14799,16 +14836,16 @@ func migratedTeamGuard(_ context.Context, holderKind, holderID string) (string, 
 func teamBudgetConfig(tempDir string, maxLimit float64) *ConfigData {
 	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 	configData.Governance = &configstore.GovernanceConfig{
-		Teams: []configstore.TeamConfig{{ID: "team-1", Name: "Team One"}},
+		Entities: []configstore.EntityConfig{{Type: schemas.EntityTypeTeam, ID: "team-1", Name: "Team One"}},
 		Budgets: []tables.TableBudget{
-			{ID: "team-1-budget", MaxLimit: maxLimit, ResetDuration: "1M", ConfigTeamID: stringPtr("team-1")},
+			{ID: "team-1-budget", MaxLimit: maxLimit, ResetDuration: "1M", OwnerType: stringPtr(schemas.EntityTypeTeam), OwnerID: stringPtr("team-1")},
 		},
 	}
 	return configData
 }
 
 // storedTeamConfig reads a stored team record, with its limits and primary customer, in the config shape.
-func storedTeamConfig(t *testing.T, config *Config, id string) configstore.TeamConfig {
+func storedTeamConfig(t *testing.T, config *Config, id string) configstore.EntityConfig {
 	t.Helper()
 	ctx := context.Background()
 	records, _, err := config.ConfigStore.GetEntities(ctx, configstore.EntitiesQueryParams{EntityType: tables.EntityTypeTeam, IDs: []string{id}, WithLimits: true})
@@ -14816,7 +14853,7 @@ func storedTeamConfig(t *testing.T, config *Config, id string) configstore.TeamC
 	require.Len(t, records, 1, "team %s is stored", id)
 	links, err := config.ConfigStore.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ChildType: tables.EntityTypeTeam, ChildID: id})
 	require.NoError(t, err)
-	return configstore.TeamConfigFromRecord(records[0], links)
+	return configstore.EntityConfigFromRecord(records[0], links)
 }
 
 // countBudget reports whether a budget row exists, and its limit when it does.
@@ -14914,7 +14951,7 @@ func TestSQLite_Team_MigratedToProfile_SplitRewriteSkipsItsInlineBudgets(t *test
 	teamWithInlineBudget := func(budgetID string) *ConfigData {
 		configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 		configData.Governance = &configstore.GovernanceConfig{
-			Teams: []configstore.TeamConfig{{ID: "team-1", Name: "Team One", Budgets: []tables.TableBudget{
+			Entities: []configstore.EntityConfig{{Type: schemas.EntityTypeTeam, ID: "team-1", Name: "Team One", Budgets: []tables.TableBudget{
 				{ID: budgetID, MaxLimit: 100, ResetDuration: "1M"},
 			}}},
 		}
@@ -14955,7 +14992,7 @@ func TestSQLite_UngovernedTeam_InlineLimitsApplyOnUpdate(t *testing.T) {
 	withLimits := func(suffix string) *ConfigData {
 		configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 		configData.Governance = &configstore.GovernanceConfig{
-			Teams: []configstore.TeamConfig{{ID: "team-1", Name: "Team One",
+			Entities: []configstore.EntityConfig{{Type: schemas.EntityTypeTeam, ID: "team-1", Name: "Team One",
 				RateLimit: &tables.TableRateLimit{ID: "team-rl-" + suffix, TokenMaxLimit: schemas.Ptr(int64(1000)), TokenResetDuration: schemas.Ptr("1h")},
 				Budgets:   []tables.TableBudget{{ID: "team-budget-" + suffix, MaxLimit: 100, ResetDuration: "1M"}}}},
 		}
@@ -14985,13 +15022,13 @@ func TestSQLite_UngovernedTeam_InlineLimitsApplyOnUpdate(t *testing.T) {
 func governedKeyConfig(tempDir string) *ConfigData {
 	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 	configData.Governance = &configstore.GovernanceConfig{
-		Teams: []configstore.TeamConfig{{ID: "team-1", Name: "Team One"}},
+		Entities: []configstore.EntityConfig{{Type: schemas.EntityTypeTeam, ID: "team-1", Name: "Team One"}},
 		VirtualKeys: []tables.TableVirtualKey{{
 			ID:                "vk-1",
 			Name:              "k1",
 			Value:             *schemas.NewSecretVar("sk-bf-governed-key-1"),
 			IsActive:          schemas.Ptr(true),
-			ConfigTeamID:      stringPtr("team-1"),
+			Owner:             &tables.VirtualKeyOwner{Type: schemas.EntityTypeTeam, ID: "team-1"},
 			RateLimitID:       stringPtr("rl-vk-1"),
 			AllowAllProviders: true,
 			ProviderConfigs: []tables.TableVirtualKeyProviderConfig{
@@ -15438,8 +15475,8 @@ func TestSQLite_VirtualKey_OwnerMovedThroughAPI(t *testing.T) {
 			tempDir := createTempDir(t)
 			declare := func(limit float64, description string) *ConfigData {
 				configData := governedKeyConfig(tempDir)
-				configData.Governance.Teams = append(configData.Governance.Teams, configstore.TeamConfig{ID: "team-2", Name: "Team Two"})
-				configData.Governance.VirtualKeys[0].ConfigTeamID = stringPtr(tc.fileTeam)
+				configData.Governance.Entities = append(configData.Governance.Entities, configstore.EntityConfig{Type: schemas.EntityTypeTeam, ID: "team-2", Name: "Team Two"})
+				configData.Governance.VirtualKeys[0].Owner = &tables.VirtualKeyOwner{Type: schemas.EntityTypeTeam, ID: tc.fileTeam}
 				configData.Governance.VirtualKeys[0].Description = description
 				configData.Governance.Budgets[0].MaxLimit = limit
 				return configData
@@ -15619,7 +15656,7 @@ func TestSQLite_Team_GuardLookupFails_SkipsItsLimitsAndBoots(t *testing.T) {
 	})
 	defer governance.RegisterLegacyLimitGuard(nil)
 	configData := teamBudgetConfig(tempDir, 999)
-	configData.Governance.Teams[0].Name = "Team One Renamed"
+	configData.Governance.Entities[0].Name = "Team One Renamed"
 	createConfigFile(t, tempDir, configData)
 
 	config2, err := LoadConfig(ctx, tempDir)
@@ -15662,7 +15699,7 @@ func TestSQLite_Customer_InlineBudgetFollowsTheCustomersOwnLookup(t *testing.T) 
 	tempDir := createTempDir(t)
 	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 	configData.Governance = &configstore.GovernanceConfig{
-		Customers: []configstore.CustomerConfig{{ID: "customer-1", Name: "Acme", Budgets: []tables.TableBudget{
+		Entities: []configstore.EntityConfig{{Type: schemas.EntityTypeCustomer, ID: "customer-1", Name: "Acme", Budgets: []tables.TableBudget{
 			{ID: "customer-1-budget", MaxLimit: 100, ResetDuration: "1M"},
 		}}},
 	}
@@ -15766,42 +15803,35 @@ func TestSQLite_Team_MigratedToProfile_SourceOfTruthAppliesTheFile(t *testing.T)
 	assert.EqualValues(t, 999, limit)
 }
 
-// TestGovernanceHash_AccessProfileOnlyCountsWhenSet: an entry without access_profile hashes exactly as
-// it did before the field existed, so upgrading re-syncs nothing; naming or changing one is a change.
-func TestGovernanceHash_AccessProfileOnlyCountsWhenSet(t *testing.T) {
-	team := configstore.TeamConfig{ID: "team-1", Name: "Team One"}
-	plain, err := configstore.GenerateTeamHash(team)
+// TestGovernanceHash_AccessProfileIsPartOfTheDeclaration: naming or changing a record's access_profile
+// changes its hash, for teams and customers alike.
+func TestGovernanceHash_AccessProfileIsPartOfTheDeclaration(t *testing.T) {
+	team := configstore.EntityConfig{Type: schemas.EntityTypeTeam, ID: "team-1", Name: "Team One"}
+	plain, err := configstore.GenerateEntityHash(team)
 	require.NoError(t, err)
 	team.AccessProfile = "gold"
-	gold, err := configstore.GenerateTeamHash(team)
+	gold, err := configstore.GenerateEntityHash(team)
 	require.NoError(t, err)
 	team.AccessProfile = "silver"
-	silver, err := configstore.GenerateTeamHash(team)
+	silver, err := configstore.GenerateEntityHash(team)
 	require.NoError(t, err)
 	assert.NotEqual(t, plain, gold)
 	assert.NotEqual(t, gold, silver)
 
-	customer := configstore.CustomerConfig{ID: "customer-1", Name: "Acme"}
-	plainCustomer, err := configstore.GenerateCustomerHash(customer)
+	customer := configstore.EntityConfig{Type: schemas.EntityTypeCustomer, ID: "customer-1", Name: "Acme"}
+	plainCustomer, err := configstore.GenerateEntityHash(customer)
 	require.NoError(t, err)
 	customer.AccessProfile = "gold"
-	goldCustomer, err := configstore.GenerateCustomerHash(customer)
+	goldCustomer, err := configstore.GenerateEntityHash(customer)
 	require.NoError(t, err)
 	assert.NotEqual(t, plainCustomer, goldCustomer)
-
-	// The hash an entry without the field had: ID and name only.
-	legacy := sha256.Sum256([]byte("team-1Team One"))
-	assert.Equal(t, hex.EncodeToString(legacy[:]), plain)
 }
 
 // syncedIDs lists what GovernanceFileSync reports, as "team:id=profile" and "customer:id=profile".
 func syncedIDs(config *Config) []string {
 	var out []string
-	for _, team := range config.GovernanceFileSync.Teams {
-		out = append(out, "team:"+team.ID+"="+team.AccessProfile)
-	}
-	for _, customer := range config.GovernanceFileSync.Customers {
-		out = append(out, "customer:"+customer.ID+"="+customer.AccessProfile)
+	for _, record := range config.GovernanceFileSync.Entities {
+		out = append(out, record.Key()+"="+record.AccessProfile)
 	}
 	sort.Strings(out)
 	return out
@@ -15816,10 +15846,10 @@ func TestLoadConfig_GovernanceFileSyncReportsOnlyChangedEntries(t *testing.T) {
 	tempDir := createTempDir(t)
 	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 	configData.Governance = &configstore.GovernanceConfig{
-		Customers: []configstore.CustomerConfig{{ID: "customer-1", Name: "Acme", AccessProfile: "gold"}},
-		Teams: []configstore.TeamConfig{
-			{ID: "team-1", Name: "Team One", AccessProfile: "gold"},
-			{ID: "team-2", Name: "Team Two"},
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeCustomer, ID: "customer-1", Name: "Acme", AccessProfile: "gold"},
+			{Type: schemas.EntityTypeTeam, ID: "team-1", Name: "Team One", AccessProfile: "gold"},
+			{Type: schemas.EntityTypeTeam, ID: "team-2", Name: "Team Two"},
 		},
 	}
 	createConfigFile(t, tempDir, configData)
@@ -15836,7 +15866,7 @@ func TestLoadConfig_GovernanceFileSyncReportsOnlyChangedEntries(t *testing.T) {
 	assert.Equal(t, []string{"customer:customer-1=gold", "team:team-1=gold", "team:team-2="}, load(), "first boot writes every entry")
 	assert.Empty(t, load(), "an unchanged file writes nothing")
 
-	configData.Governance.Teams[0].AccessProfile = "silver"
+	configData.Governance.Entities[1].AccessProfile = "silver"
 	createConfigFile(t, tempDir, configData)
 	assert.Equal(t, []string{"team:team-1=silver"}, load(), "changing access_profile changes only that entry")
 
@@ -15852,8 +15882,8 @@ func TestSQLite_Customer_HashMismatch_FileSync(t *testing.T) {
 
 	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 	configData.Governance = &configstore.GovernanceConfig{
-		Customers: []configstore.CustomerConfig{
-			{ID: "customer-1", Name: "Test Customer"},
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeCustomer, ID: "customer-1", Name: "Test Customer"},
 		},
 	}
 	createConfigFile(t, tempDir, configData)
@@ -15866,7 +15896,7 @@ func TestSQLite_Customer_HashMismatch_FileSync(t *testing.T) {
 	config1.Close(ctx)
 
 	// Update config file
-	configData.Governance.Customers[0].Name = "Updated Customer"
+	configData.Governance.Entities[0].Name = "Updated Customer"
 	createConfigFile(t, tempDir, configData)
 
 	config2, err := LoadConfig(ctx, tempDir)
@@ -15876,8 +15906,10 @@ func TestSQLite_Customer_HashMismatch_FileSync(t *testing.T) {
 	defer config2.Close(ctx)
 
 	gov2, _ := config2.ConfigStore.GetGovernanceConfig(ctx)
-	if gov2.Customers[0].Name != "Updated Customer" {
-		t.Errorf("Expected Name 'Updated Customer', got '%s'", gov2.Customers[0].Name)
+	customers := recordsOfType(gov2.Entities, schemas.EntityTypeCustomer)
+	require.Len(t, customers, 1)
+	if customers[0].Name != "Updated Customer" {
+		t.Errorf("Expected Name 'Updated Customer', got '%s'", customers[0].Name)
 	}
 
 	t.Log("✓ Customer hash mismatch - synced from file")
@@ -15887,24 +15919,25 @@ func TestSQLite_Customer_HashMismatch_FileSync(t *testing.T) {
 // TEAM HASH TESTS
 // ===================================================================================
 
-// TestGenerateTeamHash tests hash generation for teams
-func TestGenerateTeamHash(t *testing.T) {
+// TestGenerateEntityHash_TeamRecord tests hash generation for team records
+func TestGenerateEntityHash_TeamRecord(t *testing.T) {
 	initTestLogger()
 
 	customerID := "customer-1"
 	budgetID := "budget-1"
 
-	team1 := configstore.TeamConfig{
+	team1 := configstore.EntityConfig{
+		Type:          schemas.EntityTypeTeam,
 		ID:            "team-1",
 		Name:          "Test Team",
-		CustomerID:    &customerID,
+		Parents:       customerParent(customerID),
 		Budgets:       []tables.TableBudget{{ID: budgetID}},
 		ParsedProfile: map[string]interface{}{"key": "value"},
 		ParsedConfig:  map[string]interface{}{"setting": true},
 		ParsedClaims:  map[string]interface{}{"role": "admin"},
 	}
 
-	hash1, err := configstore.GenerateTeamHash(team1)
+	hash1, err := configstore.GenerateEntityHash(team1)
 	if err != nil {
 		t.Fatalf("Failed to generate hash: %v", err)
 	}
@@ -15913,7 +15946,7 @@ func TestGenerateTeamHash(t *testing.T) {
 	}
 
 	// Same team should produce same hash
-	hash1Again, _ := configstore.GenerateTeamHash(team1)
+	hash1Again, _ := configstore.GenerateEntityHash(team1)
 	if hash1 != hash1Again {
 		t.Error("Same team should produce same hash")
 	}
@@ -15921,7 +15954,7 @@ func TestGenerateTeamHash(t *testing.T) {
 	// Different ID should produce different hash
 	team2 := team1
 	team2.ID = "team-2"
-	hash2, _ := configstore.GenerateTeamHash(team2)
+	hash2, _ := configstore.GenerateEntityHash(team2)
 	if hash1 == hash2 {
 		t.Error("Different ID should produce different hash")
 	}
@@ -15929,25 +15962,24 @@ func TestGenerateTeamHash(t *testing.T) {
 	// Different Name should produce different hash
 	team3 := team1
 	team3.Name = "Different Team"
-	hash3, _ := configstore.GenerateTeamHash(team3)
+	hash3, _ := configstore.GenerateEntityHash(team3)
 	if hash1 == hash3 {
 		t.Error("Different Name should produce different hash")
 	}
 
-	// Different CustomerID should produce different hash
-	newCustomerID := "customer-2"
+	// Different parent customer should produce different hash
 	team4 := team1
-	team4.CustomerID = &newCustomerID
-	hash4, _ := configstore.GenerateTeamHash(team4)
+	team4.Parents = customerParent("customer-2")
+	hash4, _ := configstore.GenerateEntityHash(team4)
 	if hash1 == hash4 {
-		t.Error("Different CustomerID should produce different hash")
+		t.Error("Different parent customer should produce different hash")
 	}
 
 	// Different BudgetID should produce different hash
 	newBudgetID := "budget-2"
 	team5 := team1
 	team5.Budgets = []tables.TableBudget{{ID: newBudgetID}}
-	hash5, _ := configstore.GenerateTeamHash(team5)
+	hash5, _ := configstore.GenerateEntityHash(team5)
 	if hash1 == hash5 {
 		t.Error("Different BudgetID should produce different hash")
 	}
@@ -15955,7 +15987,7 @@ func TestGenerateTeamHash(t *testing.T) {
 	// Different ParsedProfile should produce different hash
 	team6 := team1
 	team6.ParsedProfile = map[string]interface{}{"key": "different"}
-	hash6, _ := configstore.GenerateTeamHash(team6)
+	hash6, _ := configstore.GenerateEntityHash(team6)
 	if hash1 == hash6 {
 		t.Error("Different ParsedProfile should produce different hash")
 	}
@@ -15963,7 +15995,7 @@ func TestGenerateTeamHash(t *testing.T) {
 	// Different ParsedConfig should produce different hash
 	team7 := team1
 	team7.ParsedConfig = map[string]interface{}{"setting": false}
-	hash7, _ := configstore.GenerateTeamHash(team7)
+	hash7, _ := configstore.GenerateEntityHash(team7)
 	if hash1 == hash7 {
 		t.Error("Different ParsedConfig should produce different hash")
 	}
@@ -15971,14 +16003,14 @@ func TestGenerateTeamHash(t *testing.T) {
 	// Different ParsedClaims should produce different hash
 	team8 := team1
 	team8.ParsedClaims = map[string]interface{}{"role": "user"}
-	hash8, _ := configstore.GenerateTeamHash(team8)
+	hash8, _ := configstore.GenerateEntityHash(team8)
 	if hash1 == hash8 {
 		t.Error("Different ParsedClaims should produce different hash")
 	}
 
 	// Nil optional fields should produce different hash
-	team9 := configstore.TeamConfig{ID: "team-1", Name: "Test Team"}
-	hash9, _ := configstore.GenerateTeamHash(team9)
+	team9 := configstore.EntityConfig{Type: schemas.EntityTypeTeam, ID: "team-1", Name: "Test Team"}
+	hash9, _ := configstore.GenerateEntityHash(team9)
 	if hash1 == hash9 {
 		t.Error("Nil optional fields should produce different hash")
 	}
@@ -15993,8 +16025,8 @@ func TestSQLite_Team_NewFromFile(t *testing.T) {
 
 	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 	configData.Governance = &configstore.GovernanceConfig{
-		Teams: []configstore.TeamConfig{
-			{ID: "team-1", Name: "Test Team"},
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeTeam, ID: "team-1", Name: "Test Team"},
 		},
 	}
 	createConfigFile(t, tempDir, configData)
@@ -16010,10 +16042,11 @@ func TestSQLite_Team_NewFromFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to get governance config: %v", err)
 	}
-	if len(govConfig.Teams) != 1 {
-		t.Fatalf("Expected 1 team in DB, got %d", len(govConfig.Teams))
+	teams := recordsOfType(govConfig.Entities, schemas.EntityTypeTeam)
+	if len(teams) != 1 {
+		t.Fatalf("Expected 1 team in DB, got %d", len(teams))
 	}
-	if govConfig.Teams[0].ConfigHash == "" {
+	if teams[0].ConfigHash == "" {
 		t.Error("Expected team config hash to be set")
 	}
 
@@ -16028,8 +16061,8 @@ func TestSQLite_Team_HashMismatch_FileSync(t *testing.T) {
 	// Note: Profile field has json:"-", so we use ParsedProfile for JSON config
 	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 	configData.Governance = &configstore.GovernanceConfig{
-		Teams: []configstore.TeamConfig{
-			{ID: "team-1", Name: "Test Team", ParsedProfile: map[string]interface{}{"key": "value"}},
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeTeam, ID: "team-1", Name: "Test Team", ParsedProfile: map[string]interface{}{"key": "value"}},
 		},
 	}
 	createConfigFile(t, tempDir, configData)
@@ -16042,7 +16075,7 @@ func TestSQLite_Team_HashMismatch_FileSync(t *testing.T) {
 	config1.Close(ctx)
 
 	// Update config file with different Name (which affects hash)
-	configData.Governance.Teams[0].Name = "Updated Team"
+	configData.Governance.Entities[0].Name = "Updated Team"
 	createConfigFile(t, tempDir, configData)
 
 	config2, err := LoadConfig(ctx, tempDir)
@@ -16052,8 +16085,10 @@ func TestSQLite_Team_HashMismatch_FileSync(t *testing.T) {
 	defer config2.Close(ctx)
 
 	gov2, _ := config2.ConfigStore.GetGovernanceConfig(ctx)
-	if gov2.Teams[0].Name != "Updated Team" {
-		t.Errorf("Expected Name 'Updated Team', got '%s'", gov2.Teams[0].Name)
+	teams := recordsOfType(gov2.Entities, schemas.EntityTypeTeam)
+	require.Len(t, teams, 1)
+	if teams[0].Name != "Updated Team" {
+		t.Errorf("Expected Name 'Updated Team', got '%s'", teams[0].Name)
 	}
 
 	t.Log("✓ Team hash mismatch - synced from file")
@@ -16950,10 +16985,12 @@ func TestSQLite_Governance_FileCannotSetUsageResetEpochs(t *testing.T) {
 		}
 	}
 	data.Governance = &configstore.GovernanceConfig{
-		Budgets:      []tables.TableBudget{budget("top")},
-		RateLimits:   []tables.TableRateLimit{rate("top-rate")},
-		Teams:        []configstore.TeamConfig{{ID: "team", Name: "Team", Budgets: []tables.TableBudget{budget("team-budget")}, RateLimit: schemas.Ptr(rate("team-rate"))}},
-		Customers:    []configstore.CustomerConfig{{ID: "customer", Name: "Customer", Budgets: []tables.TableBudget{budget("customer-budget")}, RateLimit: schemas.Ptr(rate("customer-rate"))}},
+		Budgets:    []tables.TableBudget{budget("top")},
+		RateLimits: []tables.TableRateLimit{rate("top-rate")},
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeTeam, ID: "team", Name: "Team", Budgets: []tables.TableBudget{budget("team-budget")}, RateLimit: schemas.Ptr(rate("team-rate"))},
+			{Type: schemas.EntityTypeCustomer, ID: "customer", Name: "Customer", Budgets: []tables.TableBudget{budget("customer-budget")}, RateLimit: schemas.Ptr(rate("customer-rate"))},
+		},
 		ModelConfigs: []tables.TableModelConfig{{ID: "model", ModelName: "gpt-4o", Budgets: []tables.TableBudget{budget("model-budget")}, RateLimit: schemas.Ptr(rate("model-rate"))}},
 		VirtualKeys: []tables.TableVirtualKey{{
 			ID: "vk", Name: "VK", Value: *schemas.NewSecretVar("sk-bf-test"), IsActive: schemas.Ptr(true),
@@ -17040,11 +17077,9 @@ func TestSQLite_Governance_FullReconciliation(t *testing.T) {
 		RateLimits: []tables.TableRateLimit{
 			{ID: "rl-1", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur},
 		},
-		Customers: []configstore.CustomerConfig{
-			{ID: "customer-1", Name: "Test Customer"},
-		},
-		Teams: []configstore.TeamConfig{
-			{ID: "team-1", Name: "Test Team"},
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeCustomer, ID: "customer-1", Name: "Test Customer"},
+			{Type: schemas.EntityTypeTeam, ID: "team-1", Name: "Test Team"},
 		},
 	}
 	createConfigFile(t, tempDir, configData)
@@ -17063,10 +17098,14 @@ func TestSQLite_Governance_FullReconciliation(t *testing.T) {
 	if gov1.RateLimits[0].ConfigHash == "" {
 		t.Error("RateLimit hash not set")
 	}
-	if gov1.Customers[0].ConfigHash == "" {
+	customers1 := recordsOfType(gov1.Entities, schemas.EntityTypeCustomer)
+	teams1 := recordsOfType(gov1.Entities, schemas.EntityTypeTeam)
+	require.Len(t, customers1, 1)
+	require.Len(t, teams1, 1)
+	if customers1[0].ConfigHash == "" {
 		t.Error("Customer hash not set")
 	}
-	if gov1.Teams[0].ConfigHash == "" {
+	if teams1[0].ConfigHash == "" {
 		t.Error("Team hash not set")
 	}
 	config1.Close(ctx)
@@ -17075,8 +17114,8 @@ func TestSQLite_Governance_FullReconciliation(t *testing.T) {
 	configData.Governance.Budgets[0].MaxLimit = 200.0
 	newTokenMax := int64(2000)
 	configData.Governance.RateLimits[0].TokenMaxLimit = &newTokenMax
-	configData.Governance.Customers[0].Name = "Updated Customer"
-	configData.Governance.Teams[0].Name = "Updated Team"
+	configData.Governance.Entities[0].Name = "Updated Customer"
+	configData.Governance.Entities[1].Name = "Updated Team"
 	createConfigFile(t, tempDir, configData)
 
 	// Reload and verify all entities are updated
@@ -17094,11 +17133,15 @@ func TestSQLite_Governance_FullReconciliation(t *testing.T) {
 	if *gov2.RateLimits[0].TokenMaxLimit != 2000 {
 		t.Errorf("RateLimit TokenMaxLimit not updated: got %d", *gov2.RateLimits[0].TokenMaxLimit)
 	}
-	if gov2.Customers[0].Name != "Updated Customer" {
-		t.Errorf("Customer Name not updated: got %s", gov2.Customers[0].Name)
+	customers2 := recordsOfType(gov2.Entities, schemas.EntityTypeCustomer)
+	teams2 := recordsOfType(gov2.Entities, schemas.EntityTypeTeam)
+	require.Len(t, customers2, 1)
+	require.Len(t, teams2, 1)
+	if customers2[0].Name != "Updated Customer" {
+		t.Errorf("Customer Name not updated: got %s", customers2[0].Name)
 	}
-	if gov2.Teams[0].Name != "Updated Team" {
-		t.Errorf("Team Name not updated: got %s", gov2.Teams[0].Name)
+	if teams2[0].Name != "Updated Team" {
+		t.Errorf("Team Name not updated: got %s", teams2[0].Name)
 	}
 
 	t.Log("✓ Full governance reconciliation works correctly for all entities")
@@ -17156,10 +17199,12 @@ func TestSQLite_Governance_DBOnly_AllPreserved(t *testing.T) {
 	if len(gov2.RateLimits) != 1 || gov2.RateLimits[0].ID != "dashboard-rl" {
 		t.Error("Dashboard rate limit not preserved")
 	}
-	if len(gov2.Customers) != 1 || gov2.Customers[0].ID != "dashboard-customer" {
+	customers := recordsOfType(gov2.Entities, schemas.EntityTypeCustomer)
+	teams := recordsOfType(gov2.Entities, schemas.EntityTypeTeam)
+	if len(customers) != 1 || customers[0].ID != "dashboard-customer" {
 		t.Error("Dashboard customer not preserved")
 	}
-	if len(gov2.Teams) != 1 || gov2.Teams[0].ID != "dashboard-team" {
+	if len(teams) != 1 || teams[0].ID != "dashboard-team" {
 		t.Error("Dashboard team not preserved")
 	}
 
@@ -17391,9 +17436,11 @@ func TestSQLite_SourceOfTruthConfigJSON_KeepsInlineLimitsAcrossRestarts(t *testi
 		{
 			name: "budgets",
 			governance: configstore.GovernanceConfig{
-				Budgets:   []tables.TableBudget{{ID: "file-budget", MaxLimit: 100, ResetDuration: "1d"}},
-				Teams:     []configstore.TeamConfig{{ID: "team-1", Name: "Team One", Budgets: inlineBudget("team-budget")}},
-				Customers: []configstore.CustomerConfig{{ID: "customer-1", Name: "Customer One", Budgets: inlineBudget("customer-budget")}},
+				Budgets: []tables.TableBudget{{ID: "file-budget", MaxLimit: 100, ResetDuration: "1d"}},
+				Entities: []configstore.EntityConfig{
+					{Type: schemas.EntityTypeTeam, ID: "team-1", Name: "Team One", Budgets: inlineBudget("team-budget")},
+					{Type: schemas.EntityTypeCustomer, ID: "customer-1", Name: "Customer One", Budgets: inlineBudget("customer-budget")},
+				},
 				VirtualKeys: []tables.TableVirtualKey{{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true),
 					Budgets: inlineBudget("vk-budget"),
 					ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"},
@@ -17405,8 +17452,10 @@ func TestSQLite_SourceOfTruthConfigJSON_KeepsInlineLimitsAcrossRestarts(t *testi
 			name: "rate limits",
 			governance: configstore.GovernanceConfig{
 				RateLimits: []tables.TableRateLimit{*inlineRateLimit("file-rl")},
-				Teams:      []configstore.TeamConfig{{ID: "team-1", Name: "Team One", RateLimit: inlineRateLimit("team-rl")}},
-				Customers:  []configstore.CustomerConfig{{ID: "customer-1", Name: "Customer One", RateLimit: inlineRateLimit("customer-rl")}},
+				Entities: []configstore.EntityConfig{
+					{Type: schemas.EntityTypeTeam, ID: "team-1", Name: "Team One", RateLimit: inlineRateLimit("team-rl")},
+					{Type: schemas.EntityTypeCustomer, ID: "customer-1", Name: "Customer One", RateLimit: inlineRateLimit("customer-rl")},
+				},
 				VirtualKeys: []tables.TableVirtualKey{{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true),
 					RateLimit: inlineRateLimit("vk-rl")}},
 			},
@@ -17885,8 +17934,10 @@ func TestSQLite_SourceOfTruthConfigJSON_BulkEntityPruning(t *testing.T) {
 	configData.Governance = &configstore.GovernanceConfig{
 		Budgets:    []tables.TableBudget{{ID: "budget-file", MaxLimit: 100.0, ResetDuration: "1d"}},
 		RateLimits: []tables.TableRateLimit{{ID: "rl-file", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}},
-		Customers:  []configstore.CustomerConfig{{ID: "customer-file", Name: "File Customer"}},
-		Teams:      []configstore.TeamConfig{{ID: "team-file", Name: "File Team"}},
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeCustomer, ID: "customer-file", Name: "File Customer"},
+			{Type: schemas.EntityTypeTeam, ID: "team-file", Name: "File Team"},
+		},
 	}
 	createConfigFile(t, tempDir, configData)
 
@@ -17952,10 +18003,12 @@ func TestSQLite_SourceOfTruthConfigJSON_BulkEntityPruning(t *testing.T) {
 	require.Equal(t, "budget-file", gov.Budgets[0].ID)
 	require.Len(t, gov.RateLimits, 1)
 	require.Equal(t, "rl-file", gov.RateLimits[0].ID)
-	require.Len(t, gov.Customers, 1)
-	require.Equal(t, "customer-file", gov.Customers[0].ID)
-	require.Len(t, gov.Teams, 1)
-	require.Equal(t, "team-file", gov.Teams[0].ID)
+	customers := recordsOfType(gov.Entities, schemas.EntityTypeCustomer)
+	teams := recordsOfType(gov.Entities, schemas.EntityTypeTeam)
+	require.Len(t, customers, 1)
+	require.Equal(t, "customer-file", customers[0].ID)
+	require.Len(t, teams, 1)
+	require.Equal(t, "team-file", teams[0].ID)
 }
 
 func TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs(t *testing.T) {
@@ -17974,8 +18027,8 @@ func TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs(t *testing.T) 
 			cfg,
 			nil, nil, // budgets
 			nil, nil, // rate limits
-			nil, nil, // customers
-			nil, nil, // teams
+			nil,      // entity types
+			nil, nil, // records
 			nil, nil, // virtual keys
 			nil, nil, nil, // routing rules (add, update, delete)
 			nil, nil, // pricing overrides
@@ -18648,9 +18701,9 @@ func TestGeneratePluginHash_RuntimeVsMigrationParity(t *testing.T) {
 	})
 }
 
-// TestGenerateTeamHash_RuntimeVsMigrationParity checks that a config.json team hashes the same once
-// it is stored as a team record and read back in the config shape.
-func TestGenerateTeamHash_RuntimeVsMigrationParity(t *testing.T) {
+// TestGenerateEntityHash_TeamRecordRuntimeVsMigrationParity checks that a config.json team record
+// hashes the same once it is stored and read back in the config shape.
+func TestGenerateEntityHash_TeamRecordRuntimeVsMigrationParity(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
 	store := createTestSQLiteConfigStore(t, t.TempDir())
@@ -18660,15 +18713,15 @@ func TestGenerateTeamHash_RuntimeVsMigrationParity(t *testing.T) {
 	budgetID := uuid.New().String()
 	for _, tc := range []struct {
 		name string
-		team configstore.TeamConfig
+		team configstore.EntityConfig
 	}{
-		{"Profile_GORMRoundTrip", configstore.TeamConfig{Name: "Test Team Profile",
+		{"Profile_GORMRoundTrip", configstore.EntityConfig{Type: schemas.EntityTypeTeam, Name: "Test Team Profile",
 			ParsedProfile: map[string]any{"department": "engineering", "level": float64(3)}}},
-		{"Config_GORMRoundTrip", configstore.TeamConfig{Name: "Test Team Config",
+		{"Config_GORMRoundTrip", configstore.EntityConfig{Type: schemas.EntityTypeTeam, Name: "Test Team Config",
 			ParsedConfig: map[string]any{"maxTokens": float64(4096), "temperature": 0.7}}},
-		{"Claims_GORMRoundTrip", configstore.TeamConfig{Name: "Test Team Claims",
+		{"Claims_GORMRoundTrip", configstore.EntityConfig{Type: schemas.EntityTypeTeam, Name: "Test Team Claims",
 			ParsedClaims: map[string]any{"role": "admin", "permissions": []any{"read", "write", "delete"}}}},
-		{"AllFields_GORMRoundTrip", configstore.TeamConfig{Name: "Test Team All", CustomerID: &customerID,
+		{"AllFields_GORMRoundTrip", configstore.EntityConfig{Type: schemas.EntityTypeTeam, Name: "Test Team All", Parents: customerParent(customerID),
 			Budgets:       []tables.TableBudget{{ID: budgetID, ResetDuration: "1h", MaxLimit: 100.0}},
 			ParsedProfile: map[string]any{"key": "value"}, ParsedConfig: map[string]any{"setting": true},
 			ParsedClaims: map[string]any{"role": "user"}}},
@@ -18676,10 +18729,14 @@ func TestGenerateTeamHash_RuntimeVsMigrationParity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			team := tc.team
 			team.ID = uuid.New().String()
-			hashBeforeSave, err := configstore.GenerateTeamHash(team)
+			hashBeforeSave, err := configstore.GenerateEntityHash(team)
 			require.NoError(t, err)
 
-			require.NoError(t, saveTeamConfig(ctx, store, store.DB(), team))
+			saved := team
+			saved.Budgets = nil
+			_, err = saveEntityConfig(ctx, store, store.DB(), saved)
+			require.NoError(t, err)
+			require.NoError(t, setRecordParents(ctx, store, store.DB(), saved))
 			for _, b := range team.Budgets {
 				ownBudget(&b, tables.EntityTypeTeam, team.ID)
 				require.NoError(t, store.CreateBudget(ctx, &b))
@@ -18690,12 +18747,12 @@ func TestGenerateTeamHash_RuntimeVsMigrationParity(t *testing.T) {
 			require.Len(t, records, 1)
 			links, err := store.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ChildType: tables.EntityTypeTeam, ChildID: team.ID})
 			require.NoError(t, err)
-			fromDB := configstore.TeamConfigFromRecord(records[0], links)
+			fromDB := configstore.EntityConfigFromRecord(records[0], links)
 			if team.ParsedProfile != nil {
 				require.NotNil(t, fromDB.ParsedProfile, "AfterFind did not populate ParsedProfile")
 			}
 
-			hashAfterLoad, err := configstore.GenerateTeamHash(fromDB)
+			hashAfterLoad, err := configstore.GenerateEntityHash(fromDB)
 			require.NoError(t, err)
 			assert.Equal(t, hashBeforeSave, hashAfterLoad, "a stored team must hash as the file declared it")
 		})
@@ -20920,8 +20977,9 @@ func getSchemaTypeMappings() []schemaTypeMapping {
 		{"governance", reflect.TypeOf(configstore.GovernanceConfig{}), false},
 		{"governance.budgets", reflect.TypeOf(tables.TableBudget{}), true},
 		{"governance.rate_limits", reflect.TypeOf(tables.TableRateLimit{}), true},
-		{"governance.customers", reflect.TypeOf(configstore.CustomerConfig{}), true},
-		{"governance.teams", reflect.TypeOf(configstore.TeamConfig{}), true},
+		{"governance.entity_types", reflect.TypeOf(configstore.EntityTypeConfig{}), true},
+		{"governance.entities", reflect.TypeOf(configstore.EntityConfig{}), true},
+		{"governance.entities.parents", reflect.TypeOf(configstore.EntityParentConfig{}), true},
 		{"governance.virtual_keys", reflect.TypeOf(tables.TableVirtualKey{}), true},
 		{"governance.virtual_keys.provider_configs", reflect.TypeOf(tables.TableVirtualKeyProviderConfig{}), true},
 		{"governance.virtual_keys.mcp_configs", reflect.TypeOf(tables.TableVirtualKeyMCPConfig{}), true},
@@ -20992,9 +21050,6 @@ var excludedGoFields = map[string]map[string]bool{
 		"usage_reset_epoch":  true, // Runtime reset evidence; reconcileFileResetEpochs ignores file values
 		"virtual_key_id":     true, // Internal DB FK for multi-budget ownership
 		"provider_config_id": true, // Internal DB FK for multi-budget ownership
-		"business_unit_id":   true, // Enterprise owner FK; the OSS loader clears it with a warning (ignoreBudgetBusinessUnitIDs)
-		"owner_type":         true, // Stored owner pair; config.json names the owner with team_id/customer_id
-		"owner_id":           true, // Stored owner pair; config.json names the owner with team_id/customer_id
 	},
 	"tables.TableRateLimit": {
 		"config_hash":               true,
@@ -21005,24 +21060,11 @@ var excludedGoFields = map[string]map[string]bool{
 		"owner_type":                true, // Stored owner pair; set from the record holding the rate limit
 		"owner_id":                  true, // Stored owner pair; set from the record holding the rate limit
 	},
-	"configstore.CustomerConfig": {
-		"config_hash":  true,
-		"created_at":   true,
-		"updated_at":   true,
-		"budget":       true, // GORM relation
-		"rate_limit":   true, // GORM relation
-		"teams":        true, // GORM relation
-		"virtual_keys": true, // GORM relation
-		"team_count":   true, // Response-only count (gorm:"-"), set by the customer list read path
+	"configstore.EntityConfig": {
+		"config_hash": true, // Set by the loader from the declaration
 	},
-	"configstore.TeamConfig": {
-		"config_hash":  true,
-		"created_at":   true,
-		"updated_at":   true,
-		"budgets":      true, // GORM relation (multiple budgets with different reset intervals)
-		"rate_limit":   true, // GORM relation
-		"customer":     true, // GORM relation
-		"virtual_keys": true, // GORM relation
+	"configstore.EntityTypeConfig": {
+		"config_hash": true, // Set by the loader from the declaration
 	},
 	"tables.TableVirtualKey": {
 		"previous_value_expires_at": true, // Key-rotation runtime state; excluded from the config hash
@@ -21035,10 +21077,9 @@ var excludedGoFields = map[string]map[string]bool{
 		"rate_limit":                true, // GORM relation
 		"team":                      true, // GORM relation
 		"customer":                  true, // GORM relation
-		"business_unit":             true, // Response-only (gorm:"-"), resolved on read from business_unit_id
-		"owner_type":                true, // Stored owner pair; config.json names the owner with team_id/customer_id
-		"owner_id":                  true, // Stored owner pair; config.json names the owner with team_id/customer_id
-		"owner":                     true, // Response-only (gorm:"-"), the owner's display name
+		"business_unit":             true, // Response-only (gorm:"-"), filled by the governance read paths
+		"owner_type":                true, // Stored owner pair; config.json names the owner with owner {type, id}
+		"owner_id":                  true, // Stored owner pair; config.json names the owner with owner {type, id}
 	},
 	"tables.TableVirtualKeyProviderConfig": {
 		"rate_limit":     true, // GORM relation
@@ -21104,9 +21145,8 @@ var excludedSchemaFields = map[string]map[string]bool{
 		"allowed_headers": true, // Not in ClientConfig
 	},
 	"governance": {
-		"business_units": true, // Enterprise feature; not in OSS GovernanceConfig
-		"roles":          true, // Enterprise RBAC role bootstrap; not in OSS GovernanceConfig
-		"projects":       true, // Enterprise feature; not in OSS GovernanceConfig
+		"roles":    true, // Enterprise RBAC role bootstrap; not in OSS GovernanceConfig
+		"projects": true, // Enterprise feature; not in OSS GovernanceConfig
 	},
 	"governance.complexity_analyzer_config.tier_boundaries": {
 		"complex_reasoning": true, // Retired boundary; accepted for backward-compatible config.json validation and ignored
@@ -21116,14 +21156,6 @@ var excludedSchemaFields = map[string]map[string]bool{
 	},
 	"governance.auth_config": {
 		"disable_auth_on_inference": true, // Deprecated and ignored; kept in schema for backward-compatible config.json validation. Use enforce_auth_on_inference.
-	},
-	"governance.teams": {
-		"budget_id":         true, // Replaced by budgets[] relationship with team_id FK on TableBudget
-		"business_unit_id":  true, // Enterprise feature; not in OSS TableTeam
-		"virtual_key_count": true, // Response-only count; not part of the config shape
-	},
-	"governance.customers": {
-		"virtual_key_count": true, // Response-only count; not part of the config shape
 	},
 	"governance.virtual_keys": {
 		"access_profile_id": true, // Enterprise access-profile assignment; not on OSS TableVirtualKey
@@ -29578,27 +29610,6 @@ func TestNormalizeUsageEstimationTokenizers(t *testing.T) {
 
 	// config.json and stored rows reach the runtime through validateClientConfig.
 	require.Error(t, validateClientConfig(&configstore.ClientConfig{UsageEstimationTokenizers: []string{"gpt2"}}))
-}
-
-// TestIgnoreBudgetBusinessUnitIDs pins that business_unit_id on a governance.budgets entry is not
-// read: it is cleared with a warning naming the budget, and every other field and entry is kept.
-func TestIgnoreBudgetBusinessUnitIDs(t *testing.T) {
-	buID := "bu-1"
-	teamID := "team-1"
-	data := &ConfigData{Governance: &configstore.GovernanceConfig{Budgets: []configstoreTables.TableBudget{
-		{ID: "named", MaxLimit: 10, ResetDuration: "1M", ConfigBusinessUnitID: &buID},
-		{ID: "team", MaxLimit: 20, ResetDuration: "1w", ConfigTeamID: &teamID},
-	}}}
-	var warned []string
-	ignoreBudgetBusinessUnitIDs(data, func(format string, args ...any) { warned = append(warned, args[0].(string)) })
-
-	assert.Nil(t, data.Governance.Budgets[0].ConfigBusinessUnitID)
-	assert.Equal(t, 10.0, data.Governance.Budgets[0].MaxLimit)
-	assert.Equal(t, &teamID, data.Governance.Budgets[1].ConfigTeamID, "other owners are left alone")
-	assert.Equal(t, []string{"named"}, warned)
-
-	ignoreBudgetBusinessUnitIDs(nil, func(string, ...any) { t.Fatal("no warning for a nil config") })
-	ignoreBudgetBusinessUnitIDs(&ConfigData{}, func(string, ...any) { t.Fatal("no warning without governance") })
 }
 
 // TestReconcileFileVirtualMCPsForClient_KeepsFirstDuplicate verifies that registering a client

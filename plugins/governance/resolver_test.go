@@ -457,8 +457,8 @@ func TestBudgetResolver_EvaluateRequest_MultiLevelBudgetHierarchy(t *testing.T) 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*vkBudget, *teamBudget, *customerBudget},
-		Entities:    []configstoreTables.TableEntity{*team, *customer},
-		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
+		Records:     []configstoreTables.TableEntity{*team, *customer},
+		RecordLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 	}, nil, nil)
 	require.NoError(t, err)
 
@@ -540,8 +540,8 @@ func TestBudgetResolver_ContextPopulation(t *testing.T) {
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Entities:    []configstoreTables.TableEntity{*team, *customer},
-		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
+		Records:     []configstoreTables.TableEntity{*team, *customer},
+		RecordLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 	}, nil, nil)
 	require.NoError(t, err)
 

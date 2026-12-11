@@ -531,3 +531,19 @@ func TestA2AGateOpSpanErrorAndShortCircuit(t *testing.T) {
 	require.NotNil(t, bErr)
 	require.Empty(t, blocked.spans, "a short-circuited operation must open no op span")
 }
+
+// An A2A op span names the request's records of every entity type, as an LLM span does.
+func TestA2AGovernanceSpanAttrsCarryEntitiesOfEveryType(t *testing.T) {
+	tracer := &spanRecordingTracer{NoOpTracer: &schemas.NoOpTracer{}}
+	ctx := gateCtxForTest()
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceEntities, []schemas.EntityRef{{Type: "department", ID: "d-1", Name: "Sales"}})
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamID, "t-1")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamName, "Search")
+	span := &recordedSpan{attrs: map[string]any{}}
+
+	setA2AGovernanceSpanAttrs(tracer, span, ctx)
+	require.Equal(t, []string{"department:d-1", "team:t-1"}, span.attrs[schemas.AttrBifrostEntityIDs])
+	require.Equal(t, []string{"Sales"}, span.attrs[schemas.EntityAttrKey("department")])
+	require.Equal(t, []string{"d-1"}, span.attrs[schemas.EntityIDAttrKey("department")])
+	require.Equal(t, []string{"Search"}, span.attrs[schemas.EntityAttrKey("team")])
+}

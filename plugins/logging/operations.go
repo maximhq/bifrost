@@ -1268,6 +1268,16 @@ func (p *LoggerPlugin) GetAvailableTeams(ctx context.Context, limit int, query s
 	return keyPairResultsToKeyPairs(results), nil
 }
 
+// GetAvailableEntityIDs returns the distinct records recent logs are attributed to, as
+// "<entity_type>:<id>", read from entity_ids.
+func (p *LoggerPlugin) GetAvailableEntityIDs(ctx context.Context, limit int, query string) ([]string, error) {
+	ids, err := p.store.GetDistinctEntityIDs(ctx, limit, query)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get available entity ids: %w", err)
+	}
+	return ids, nil
+}
+
 // GetAvailableCustomers returns all unique customer ID-Name pairs from logs.
 // Uses DISTINCT to avoid loading all rows when only unique values are needed.
 func (p *LoggerPlugin) GetAvailableCustomers(ctx context.Context, limit int, query string) ([]KeyPair, error) {

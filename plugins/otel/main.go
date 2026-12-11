@@ -1271,7 +1271,17 @@ func buildSpanAttrs(span *schemas.Span) []attribute.KeyValue {
 		ProjectID:           enrichedStr(e, attrs, schemas.AttrBifrostProjectID, func(e *schemas.SpanEnrichment) string { return e.ProjectID }),
 		ProjectName:         enrichedStr(e, attrs, schemas.AttrBifrostProjectName, func(e *schemas.SpanEnrichment) string { return e.ProjectName }),
 		FallbackIndex:       fallbackIndex(e, attrs),
+		Entities:            spanEntitySets(span),
 	})
+}
+
+// spanEntitySets reads a span's records by type, from the typed dimensions where the span carries
+// them and from the entity attributes otherwise.
+func spanEntitySets(span *schemas.Span) []schemas.EntityAttrSet {
+	if e := span.Enrichment; e != nil && len(e.Entities) > 0 {
+		return schemas.EntityAttrSets(e.Entities)
+	}
+	return schemas.EntityAttrSetsFromAttrs(span.Attributes)
 }
 
 // enrichedStr prefers the typed dimension, falling back to the attribute key.
@@ -1377,6 +1387,7 @@ func buildContextAttrs(ctx context.Context, resp *schemas.BifrostResponse, bifro
 		ProjectID:           bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceProjectID),
 		ProjectName:         bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceProjectName),
 		FallbackIndex:       bifrost.GetIntFromContext(ctx, schemas.BifrostContextKeyFallbackIndex),
+		Entities:            schemas.EntityAttrSets(schemas.ContextEntityRefs(ctx)),
 	})
 }
 
@@ -1399,7 +1410,7 @@ func buildMCPSpanAttrs(span *schemas.Span) []attribute.KeyValue {
 			out = append(out, attribute.String(labelKey, v))
 		}
 	}
-	return out
+	return append(out, entityMetricAttrs(spanEntitySets(span))...)
 }
 
 // mcpGovernanceLabelMap maps bifrost.* span attr keys to the flat metric label names.
@@ -1472,7 +1483,7 @@ func buildA2ASpanAttrs(span *schemas.Span) []attribute.KeyValue {
 			out = append(out, attribute.String(labelKey, v))
 		}
 	}
-	return out
+	return append(out, entityMetricAttrs(spanEntitySets(span))...)
 }
 
 // recordA2AMetricsFromTrace records the duration metric once per A2A op span.
@@ -1529,7 +1540,7 @@ func buildRelaySpanAttrs(span *schemas.Span) []attribute.KeyValue {
 			out = append(out, attribute.String(labelKey, v))
 		}
 	}
-	return out
+	return append(out, entityMetricAttrs(spanEntitySets(span))...)
 }
 
 // recordRelayMetricsFromTrace records the duration and cost metrics once per relay span.

@@ -573,6 +573,7 @@ bifrost:
   #       enabled: true               # false = keep the key configured but skip it in routing (new keys default to true; omitted keeps the stored value)
   #       models: ["gpt-4o", "gpt-4o-mini"]  # Restrict key to specific models
   #       use_for_batch_api: false    # Whether this key can be used for batch API
+  #       # disable_content_logging: true   # The key's own content-logging say; omit to inherit
   #       # service_tier: priority          # tier enforced on chat/responses requests over the request's own (also settable per-alias)
   #       # use_anthropic_endpoints: false  # deepseek/fireworks/vllm/sgl keys only: route chat completions
   #                                         # and responses through Anthropic-compatible endpoints (also
@@ -999,6 +1000,9 @@ bifrost:
         # unbounded values multiply metric series by end-user count, and Prometheus
         # cannot drop a label afterwards (default: false)
         # user_labels_enabled: false
+        # Entity type slugs that each get an entity_<type> label on bifrost_*, MCP, A2A and relay
+        # metrics. Every listed type multiplies series by its record count (default: [])
+        # entity_label_types: ["department", "region"]
         # push_gateway:
         #   enabled: false
         #   push_gateway_url: ""
@@ -1264,7 +1268,7 @@ bifrost:
       #   config:
       #     key: value
 
-  # Governance configuration for budgets, rate limits, customers, teams, virtual keys, and routing rules
+  # Governance configuration for budgets, rate limits, entities, virtual keys, and routing rules
   governance:
     budgets: []
       # - id: "budget-1"
@@ -1272,6 +1276,9 @@ bifrost:
       #   reset_duration: "1M"     # Supports: 30s, 5m, 1h, 1d, 1w, 1M, 1Q, 1Y
       #   calendar_aligned: false  # Snap reset to calendar boundaries (e.g. 1M resets on the 1st)
       #   virtual_key_id: "vk-1"  # Optional owner; set this on the budget, not budget_id on the virtual key
+      #   # Or a record owner from entities:
+      #   # owner_type: "team"
+      #   # owner_id: "team-1"
       #   # reset_config only applies to quarterly ("1Q") budgets:
       #   reset_config:
       #     quarter_start_month: 4  # First month of Q1 as 1-12 (e.g. 4 = fiscal year starting April). 0/omitted = January.
@@ -1281,40 +1288,54 @@ bifrost:
       #   token_reset_duration: "1d"
       #   request_max_limit: 1000
       #   request_reset_duration: "1h"
-    customers: []
-      # - id: "customer-1"
+      #   owner_type: "team"       # Optional record that holds it; usually left out, since a record
+      #   owner_id: "team-1"       # naming it through rate_limit_id becomes its owner
+    # Entity types: the kinds of group in the organization. team and customer are built in
+    # (business_unit too in Enterprise); declare a type to create it or to change a built-in one.
+    entityTypes: []
+      # - slug: "department"       # Lowercase identifier used in records, owners and permissions
+      #   name: "Department"
+      #   icon: "building"
+      #   attachment: "users"      # users (holds people) | entities (holds records of member_types)
+      # - slug: "region"
+      #   name: "Region"
+      #   attachment: "entities"
+      #   member_types: ["department", "team"]
+      #   display_order: 3         # Omit to keep the stored position or put a new type last
+    # Organization records of every type (teams, customers, business units, custom types).
+    # Matched by type and id, or by type and name when id is omitted.
+    entities: []
+      # - type: "customer"
+      #   id: "customer-1"
       #   name: "Customer Name"
       #   rate_limit_id: "rate-limit-1"
-      #   # Option A: inline multi-budget (each must have a unique reset_duration)
-      #   budgets:
+      #   budgets:                 # One budget per reset_duration
       #     - id: "budget-monthly"
       #       max_limit: 500
       #       reset_duration: "1M"
-      #     - id: "budget-yearly"
-      #       max_limit: 5000
-      #       reset_duration: "1Y"
-      #   # Option B: single budget reference (pre-declared in governance.budgets)
-      #   budget_id: "budget-1"
-      #   # Enterprise: hold an access profile (declared under accessProfiles) instead of
-      #   # budgets and a rate limit of its own; the two cannot be combined.
-      #   access_profile: "customer-profile"
-    teams: []
-      # - id: "team-1"
+      # - type: "team"
+      #   id: "team-1"
       #   name: "Team Name"
-      #   customer_id: "customer-1"
-      #   budget_id: "budget-1"
-      #   rate_limit_id: "rate-limit-1"
-      #   profile: {}              # Team profile data
-      #   config: {}               # Team configuration data
-      #   claims: {}               # Team claims data
-      #   access_profile: "team-profile"  # Enterprise: access profile the team holds, instead of budget_id / rate_limit_id
-    # Enterprise: business unit definitions. Membership is managed by the IdP or the dashboard.
-    # businessUnits:
-    #   - id: "bu-emea"
-    #     name: "EMEA"
-    #     access_profile: "bu-profile"  # Access profile the business unit holds
-    #   # source_of_truth "split": access_profile applies when new or changed, dashboard changes kept otherwise.
-    #   # source_of_truth "config.json": enforced every startup; an entry without it has its profile removed.
+      #   source_id: "idp-group-123"  # Optional external ID, unique within the type
+      #   parents:
+      #     - type: "customer"
+      #       id: "customer-1"
+      #       primary: true
+      #   rate_limit:              # Inline rate limit, instead of rate_limit_id
+      #     id: "rl-team-1"
+      #     request_max_limit: 1000
+      #     request_reset_duration: "1h"
+      #   calendar_aligned: false  # Snap budget and rate-limit resets to calendar boundaries
+      #   disable_content_logging: true  # Omit to inherit
+      #   profile: {}
+      #   config: {}
+      #   claims: {}
+      # - type: "business_unit"    # Enterprise
+      #   id: "bu-emea"
+      #   name: "EMEA"
+      #   access_profile: "bu-profile"  # Enterprise: profile the record holds, instead of its own budgets / rate limit
+      #   # source_of_truth "split": access_profile applies when new or changed, dashboard changes kept otherwise.
+      #   # source_of_truth "config.json": enforced every startup; an entry without it has its profile removed.
     roles: []
       # - name: "dataAnalyst"
       #   description: "Read-only access for data analysts"
@@ -1348,9 +1369,9 @@ bifrost:
       #     cost_center: "cc-42"
       #   calendar_aligned: false  # Snap all budget resets for this key to calendar boundaries
       #   allow_all_providers: false  # Grant access to every provider (incl. ones added later); provider_configs still apply per-provider limits
-      #   team_id: "team-1"        # Mutually exclusive with customer_id and business_unit_id
-      #   customer_id: ""          # Mutually exclusive with team_id and business_unit_id
-      #   business_unit_id: ""     # Mutually exclusive with team_id and customer_id
+      #   owner:                   # The record that owns this key (one owner); omit for none
+      #     type: "team"
+      #     id: "team-1"
       #   rate_limit_id: "rate-limit-1"
       #   # Provider-specific configurations (empty means no providers allowed unless allow_all_providers is true)
       #   provider_configs:
@@ -1623,6 +1644,16 @@ bifrost:
       #   - attribute: "department"
       #     value: "platform"
       #     business_unit: "Platform"
+      # # Attribute -> record mappings for any entity type that takes users (team, business_unit or a
+      # # custom type). Supersedes attributeTeamMappings and attributeBusinessUnitMappings.
+      # attributeEntityMappings:
+      #   - entityType: "department"
+      #     attribute: "department"
+      #     value: "engineering"
+      #     target: "Engineering"   # Record name; leave empty for "*" and glob values
+      #   - entityType: "team"
+      #     attribute: "groups"
+      #     value: "*"              # Pass-through: every group names a team
       # # Attribute -> access-profile grants. Every matching rule applies: the user holds the union of
       # # the profiles it matches, on top of any profile assigned by role or from the dashboard.
       # # Bifrost enforces the tightest limit across them.
@@ -1742,6 +1773,7 @@ bifrost:
       #     value: "<group-object-id>"
       #     team: "platform-team"
       # attributeBusinessUnitMappings: []
+      # attributeEntityMappings: []
       # attributeAccessProfileMappings: []
       # attributeProjectMappings: []
       # # SCIM inbound provisioning (Enterprise): the IdP pushes users/groups to Bifrost's SCIM 2.0 endpoint.
@@ -1766,6 +1798,7 @@ bifrost:
       #     role: "admin"
       # attributeTeamMappings: []
       # attributeBusinessUnitMappings: []
+      # attributeEntityMappings: []
       # attributeAccessProfileMappings: []
       # attributeProjectMappings: []
       #
@@ -1781,6 +1814,7 @@ bifrost:
       # attributeRoleMappings: []
       # attributeTeamMappings: []
       # attributeBusinessUnitMappings: []
+      # attributeEntityMappings: []
       # attributeAccessProfileMappings: []
       # attributeProjectMappings: []
       #
@@ -1802,6 +1836,7 @@ bifrost:
       # attributeRoleMappings: []
       # attributeTeamMappings: []
       # attributeBusinessUnitMappings: []
+      # attributeEntityMappings: []
       # attributeAccessProfileMappings: []
       # attributeProjectMappings: []
       #
@@ -1821,6 +1856,7 @@ bifrost:
       # attributeRoleMappings: []
       # attributeTeamMappings: []
       # attributeBusinessUnitMappings: []
+      # attributeEntityMappings: []
       # attributeAccessProfileMappings: []
       # attributeProjectMappings: []
       # # SCIM inbound provisioning (Enterprise): the IdP pushes users/groups to Bifrost's SCIM 2.0 endpoint.

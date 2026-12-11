@@ -353,8 +353,6 @@ export interface DebugStatsResponse {
 	plugin_stats: Record<string, any>;
 	database_stats: {
 		virtual_keys_count: number;
-		teams_count: number;
-		customers_count: number;
 		budgets_count: number;
 		rate_limits_count: number;
 		usage_tracking_count: number;

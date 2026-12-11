@@ -2152,6 +2152,7 @@ export const prometheusFormSchema = z
 		metrics_enabled: z.boolean().default(true),
 		overhead_breakdown_enabled: z.boolean().default(false),
 		user_labels_enabled: z.boolean().default(false),
+		entity_label_types: z.array(z.string()).default([]),
 		push_gateway_enabled: z.boolean().default(false),
 		prometheus_config: prometheusConfigSchema,
 	})

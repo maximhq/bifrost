@@ -107,12 +107,6 @@ type TableBudget struct {
 	ProviderConfigID *uint   `gorm:"index" json:"provider_config_id,omitempty"`
 	ModelConfigID    *string `gorm:"type:varchar(255);index" json:"model_config_id,omitempty"`
 
-	// ConfigTeamID, ConfigCustomerID and ConfigBusinessUnitID read the owner a config.json budget names
-	// with the old per-kind fields. Input only: the loader turns them into the owner pair.
-	ConfigTeamID         *string `gorm:"-" json:"team_id,omitempty"`
-	ConfigCustomerID     *string `gorm:"-" json:"customer_id,omitempty"`
-	ConfigBusinessUnitID *string `gorm:"-" json:"business_unit_id,omitempty"`
-
 	// Deprecated: set calendar_aligned on the parent access profile / VK / team
 	// instead. Kept for backward compatibility with older config.json files;
 	// the OSS applyV1Compat path and the enterprise access-profile reconciler

@@ -86,7 +86,7 @@ func providerScopeTestStore(t *testing.T) *LocalGovernanceStore {
 
 	store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Entities:    []configstoreTables.TableEntity{*team},
+		Records:     []configstoreTables.TableEntity{*team},
 		Budgets: []configstoreTables.TableBudget{
 			*keyBudget, *teamBudget, *openaiBudget, *bedrockBudget,
 		},

@@ -595,10 +595,10 @@ func (cd *ConfigData) governanceSectionPresent(name string) bool {
 	switch name {
 	case "virtual_keys":
 		return cd.Governance.VirtualKeys != nil
-	case "teams":
-		return cd.Governance.Teams != nil
-	case "customers":
-		return cd.Governance.Customers != nil
+	case "entity_types":
+		return cd.Governance.EntityTypes != nil
+	case "entities":
+		return cd.Governance.Entities != nil
 	case "budgets":
 		return cd.Governance.Budgets != nil
 	case "rate_limits":
@@ -772,14 +772,13 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// GovernanceFileSync names the teams and customers a LoadConfig wrote from config.json, as the file
-// declares them: the ones that are new, or whose declaration changed since the hash stored at the last
-// sync - every one the file declares, under source_of_truth config.json. Enterprise reads it to apply
-// what an entry declares beyond the OSS fields, such as access_profile, exactly where the entry
-// changed, so a dashboard edit to an unchanged entity is left alone.
+// GovernanceFileSync names the records a LoadConfig wrote from config.json, as the file declares them:
+// the ones that are new, or whose declaration changed since the hash stored at the last sync - every
+// one the file declares, under source_of_truth config.json. A build reads it to apply what an entry
+// declares beyond these fields, such as access_profile, exactly where the entry changed, so a
+// dashboard edit to an unchanged record is left alone.
 type GovernanceFileSync struct {
-	Teams     []configstore.TeamConfig
-	Customers []configstore.CustomerConfig
+	Entities []configstore.EntityConfig
 }
 
 // Config represents a high-performance in-memory configuration store for Bifrost.
@@ -805,7 +804,7 @@ type Config struct {
 
 	configPath string
 
-	// GovernanceFileSync is what the last LoadConfig wrote from config.json's teams and customers.
+	// GovernanceFileSync is what the last LoadConfig wrote from config.json's governance.entities.
 	GovernanceFileSync GovernanceFileSync
 
 	// Stores
@@ -1044,7 +1043,7 @@ func applyV1Compat(configData *ConfigData) {
 }
 
 // promoteDeprecatedCalendarAligned lifts the legacy per-budget / per-rate-limit
-// calendar_aligned input to the owning VK or Team. Owner wins if already true;
+// calendar_aligned input to the owning VK or record. Owner wins if already true;
 // otherwise OR across descendants (own budgets/rate-limit + every provider
 // config's budgets/rate-limit). Inner pointers are always cleared. Mirrors the
 // enterprise promoteDeprecatedAccessProfileCalendarAligned at the access
@@ -1053,14 +1052,8 @@ func promoteDeprecatedCalendarAligned(configData *ConfigData) {
 	if configData == nil || configData.Governance == nil {
 		return
 	}
-	// Build ID-keyed lookup maps for the global budget/rate-limit sections so
-	// customer entries (which reference by ID, not inline) can promote legacy
-	// calendar_aligned flags from the referenced rows.
-	budgetsByID := make(map[string]*configstoreTables.TableBudget, len(configData.Governance.Budgets))
-	for i := range configData.Governance.Budgets {
-		b := &configData.Governance.Budgets[i]
-		budgetsByID[b.ID] = b
-	}
+	// Listed rate limits by ID, so a record naming one by rate_limit_id can promote the legacy
+	// calendar_aligned flag from the referenced row.
 	rateLimitsByID := make(map[string]*configstoreTables.TableRateLimit, len(configData.Governance.RateLimits))
 	for i := range configData.Governance.RateLimits {
 		rl := &configData.Governance.RateLimits[i]
@@ -1083,55 +1076,34 @@ func promoteDeprecatedCalendarAligned(configData *ConfigData) {
 		}
 		promoteCalendarAligned(&vk.CalendarAligned, budgetsOfVirtualKey[vk.ID], nil)
 	}
+	// A governance.budgets row naming a record as owner promotes like an inline one.
+	budgetsOfRecord := map[string][]configstoreTables.TableBudget{}
+	for i := range configData.Governance.Budgets {
+		budget := &configData.Governance.Budgets[i]
+		if budget.OwnerType != nil && budget.OwnerID != nil {
+			key := *budget.OwnerType + ":" + *budget.OwnerID
+			budgetsOfRecord[key] = append(budgetsOfRecord[key], *budget)
+		}
+	}
 	// promoteCalendarAligned only clears the copies it is given.
 	for i := range configData.Governance.Budgets {
-		if configData.Governance.Budgets[i].VirtualKeyID != nil {
+		if configData.Governance.Budgets[i].VirtualKeyID != nil || configData.Governance.Budgets[i].OwnerType != nil {
 			configData.Governance.Budgets[i].CalendarAlignedInput = nil
 		}
 	}
-	for i := range configData.Governance.Teams {
-		team := &configData.Governance.Teams[i]
-		promoteCalendarAligned(&team.CalendarAligned, team.Budgets, team.RateLimit)
-	}
-	for i := range configData.Governance.Customers {
-		customer := &configData.Governance.Customers[i]
-		// Inline budgets (new multi-budget format): promote directly.
-		promoteCalendarAligned(&customer.CalendarAligned, customer.Budgets, nil)
-		// Legacy budget_id reference: look up the referenced row.
-		if customer.BudgetID != nil {
-			if b := budgetsByID[*customer.BudgetID]; b != nil {
-				if b.CalendarAlignedInput != nil && *b.CalendarAlignedInput {
-					customer.CalendarAligned = true
-				}
-				b.CalendarAlignedInput = nil
-			}
-		}
-		if customer.RateLimitID != nil {
-			if rl := rateLimitsByID[*customer.RateLimitID]; rl != nil {
+	for i := range configData.Governance.Entities {
+		record := &configData.Governance.Entities[i]
+		promoteCalendarAligned(&record.CalendarAligned, record.Budgets, record.RateLimit)
+		promoteCalendarAligned(&record.CalendarAligned, budgetsOfRecord[record.Key()], nil)
+		// A listed rate limit the record names by id promotes the same way.
+		if record.RateLimitID != nil {
+			if rl := rateLimitsByID[*record.RateLimitID]; rl != nil {
 				if rl.CalendarAlignedInput != nil && *rl.CalendarAlignedInput {
-					customer.CalendarAligned = true
+					record.CalendarAligned = true
 				}
 				rl.CalendarAlignedInput = nil
 			}
 		}
-	}
-}
-
-// ignoreBudgetBusinessUnitIDs clears business_unit_id on every governance.budgets entry, with a
-// warning. A business unit's budgets are declared on the business unit (business_units[].budgets, or
-// its budget_id), so a governance.budgets row does not name a unit itself; honouring the field would
-// give a unit a budget its own entry knows nothing about.
-func ignoreBudgetBusinessUnitIDs(configData *ConfigData, warn func(string, ...any)) {
-	if configData == nil || configData.Governance == nil {
-		return
-	}
-	for i := range configData.Governance.Budgets {
-		budget := &configData.Governance.Budgets[i]
-		if budget.ConfigBusinessUnitID == nil {
-			continue
-		}
-		warn("config.json sets business_unit_id on budget %q in governance.budgets, which is not read: declare a business unit's budgets on the business unit (business_units[].budgets)", budget.ID)
-		budget.ConfigBusinessUnitID = nil
 	}
 }
 
@@ -1258,6 +1230,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		if err := json.Unmarshal(data, &schema); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal schema: %w", err)
 		}
+		if err := checkRetiredConfigFields(schema, absConfigFilePath); err != nil {
+			return nil, err
+		}
 		if schemaURL, ok := schema["$schema"].(string); !ok || strings.TrimSpace(schemaURL) == "" {
 			yellowColor := "\033[33m"
 			resetColor := "\033[0m"
@@ -1302,9 +1277,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		// owning VK / Team. Independent of config version — the deprecation
 		// predates the v1/v2 allow-list split.
 		promoteDeprecatedCalendarAligned(&configData)
-		ignoreBudgetBusinessUnitIDs(&configData, logger.Warn)
-		// Keys and budgets naming their owner with the old per-kind fields name it by owner pair.
+		// A key names its owner with owner {type, id}; the store keeps it as the owner pair.
 		translateConfigOwners(configData.Governance)
+		validateEntityConfigs(configData.Governance, logger.Warn)
 		// If version is 1, apply v1.4.x compatibility: empty allow-list arrays mean "allow all"
 		if configData.Version == 1 {
 			logger.Info("config version 1 detected, applying v1.4.x compatibility semantics (empty arrays = allow all)")
@@ -4550,15 +4525,6 @@ func reconcileFileResetEpochs(file, stored *configstore.GovernanceConfig) {
 			rate.RequestUsageResetEpoch = epochs.request
 		}
 	}
-	// Teams and customers carry the budgets and rate limit they hold.
-	reconcileTeam := func(team *configstore.TeamConfig) {
-		reconcileBudgets(team.Budgets)
-		reconcileRate(team.RateLimit)
-	}
-	reconcileCustomer := func(customer *configstore.CustomerConfig) {
-		reconcileBudgets(customer.Budgets)
-		reconcileRate(customer.RateLimit)
-	}
 	reconcileKey := func(key *configstoreTables.TableVirtualKey) {
 		reconcileBudgets(key.Budgets)
 		reconcileRate(key.RateLimit)
@@ -4575,11 +4541,10 @@ func reconcileFileResetEpochs(file, stored *configstore.GovernanceConfig) {
 		reconcileBudget(provider.Budget)
 		reconcileRate(provider.RateLimit)
 	}
-	for i := range file.Teams {
-		reconcileTeam(&file.Teams[i])
-	}
-	for i := range file.Customers {
-		reconcileCustomer(&file.Customers[i])
+	// Records carry the budgets and rate limit they hold.
+	for i := range file.Entities {
+		reconcileBudgets(file.Entities[i].Budgets)
+		reconcileRate(file.Entities[i].RateLimit)
 	}
 	for _, model := range file.ModelConfigs {
 		reconcileBudget(model.Budget)
@@ -4678,84 +4643,63 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			rateLimitsToAdd = append(rateLimitsToAdd, configData.Governance.RateLimits[i])
 		}
 	}
-	// Merge Customers by ID with hash comparison
-	customersToAdd := make([]configstore.CustomerConfig, 0)
-	customersToUpdate := make([]configstore.CustomerConfig, 0)
-	for i, newCustomer := range configData.Governance.Customers {
-		fileCustomerHash, err := configstore.GenerateCustomerHash(newCustomer)
+	// Merge entity types by slug with hash comparison. The file creates and updates types, never
+	// deletes them: deleting a type deletes its records.
+	entityTypesToSave := make([]configstore.EntityTypeConfig, 0)
+	for i, newType := range configData.Governance.EntityTypes {
+		fileTypeHash, err := configstore.GenerateEntityTypeHash(newType)
 		if err != nil {
-			logger.Warn("failed to generate customer hash for %s: %v", newCustomer.ID, err)
+			logger.Warn("failed to generate entity type hash for %s: %v", newType.Slug, err)
 			continue
 		}
-		configData.Governance.Customers[i].ConfigHash = fileCustomerHash
-
-		found := false
-		for j, existingCustomer := range governanceConfig.Customers {
-			idMatch := existingCustomer.ID == newCustomer.ID
-			nameMatch := newCustomer.ID == "" && existingCustomer.Name == newCustomer.Name
-			if idMatch || nameMatch {
-				if nameMatch {
-					// Config file has no ID; adopt the DB record's ID so updates use the right primary key.
-					configData.Governance.Customers[i].ID = existingCustomer.ID
-				}
-				found = true
-				if forceFileSync || existingCustomer.ConfigHash != fileCustomerHash {
-					logger.Debug("config hash mismatch for customer %s, syncing from config file", newCustomer.ID)
-					configData.Governance.Customers[i].ConfigHash = fileCustomerHash
-					customersToUpdate = append(customersToUpdate, configData.Governance.Customers[i])
-					governanceConfig.Customers[j] = configData.Governance.Customers[i]
-				} else {
-					logger.Debug("config hash matches for customer %s, keeping DB config", newCustomer.ID)
-				}
-				break
-			}
+		configData.Governance.EntityTypes[i].ConfigHash = fileTypeHash
+		stored := slices.IndexFunc(governanceConfig.EntityTypes, func(t configstore.EntityTypeConfig) bool { return t.Slug == newType.Slug })
+		if stored >= 0 && !forceFileSync && governanceConfig.EntityTypes[stored].ConfigHash == fileTypeHash {
+			logger.Debug("config hash matches for entity type %s, keeping DB config", newType.Slug)
+			continue
 		}
-		if !found {
-			configData.Governance.Customers[i].ConfigHash = fileCustomerHash
-			if configData.Governance.Customers[i].ID == "" {
-				configData.Governance.Customers[i].ID = uuid.NewString()
-			}
-			customersToAdd = append(customersToAdd, configData.Governance.Customers[i])
-		}
+		entityTypesToSave = append(entityTypesToSave, configData.Governance.EntityTypes[i])
 	}
-	// Merge Teams by ID with hash comparison
-	teamsToAdd := make([]configstore.TeamConfig, 0)
-	teamsToUpdate := make([]configstore.TeamConfig, 0)
-	for i, newTeam := range configData.Governance.Teams {
-		fileTeamHash, err := configstore.GenerateTeamHash(newTeam)
+	// Merge records by type and ID with hash comparison. A record without an ID adopts the stored
+	// record of its type with the same name, or a new ID.
+	entitiesToAdd := make([]configstore.EntityConfig, 0)
+	entitiesToUpdate := make([]configstore.EntityConfig, 0)
+	for i, newRecord := range configData.Governance.Entities {
+		fileRecordHash, err := configstore.GenerateEntityHash(newRecord)
 		if err != nil {
-			logger.Warn("failed to generate team hash for %s: %v", newTeam.ID, err)
+			logger.Warn("failed to generate hash for %s record %s: %v", newRecord.Type, newRecord.ID, err)
 			continue
 		}
-		configData.Governance.Teams[i].ConfigHash = fileTeamHash
+		configData.Governance.Entities[i].ConfigHash = fileRecordHash
 
 		found := false
-		for j, existingTeam := range governanceConfig.Teams {
-			idMatch := existingTeam.ID == newTeam.ID
-			nameMatch := newTeam.ID == "" && existingTeam.Name == newTeam.Name
+		for j, existingRecord := range governanceConfig.Entities {
+			if existingRecord.Type != newRecord.Type {
+				continue
+			}
+			idMatch := existingRecord.ID == newRecord.ID
+			nameMatch := newRecord.ID == "" && existingRecord.Name == newRecord.Name
 			if idMatch || nameMatch {
 				if nameMatch {
 					// Config file has no ID; adopt the DB record's ID so updates use the right primary key.
-					configData.Governance.Teams[i].ID = existingTeam.ID
+					configData.Governance.Entities[i].ID = existingRecord.ID
 				}
 				found = true
-				if forceFileSync || existingTeam.ConfigHash != fileTeamHash {
-					logger.Debug("config hash mismatch for team %s, syncing from config file", newTeam.ID)
-					configData.Governance.Teams[i].ConfigHash = fileTeamHash
-					teamsToUpdate = append(teamsToUpdate, configData.Governance.Teams[i])
-					governanceConfig.Teams[j] = configData.Governance.Teams[i]
+				if forceFileSync || existingRecord.ConfigHash != fileRecordHash {
+					logger.Debug("config hash mismatch for %s record %s, syncing from config file", newRecord.Type, configData.Governance.Entities[i].ID)
+					entitiesToUpdate = append(entitiesToUpdate, configData.Governance.Entities[i])
+					governanceConfig.Entities[j] = configData.Governance.Entities[i]
 				} else {
-					logger.Debug("config hash matches for team %s, keeping DB config", newTeam.ID)
+					logger.Debug("config hash matches for %s record %s, keeping DB config", newRecord.Type, existingRecord.ID)
 				}
 				break
 			}
 		}
 		if !found {
-			configData.Governance.Teams[i].ConfigHash = fileTeamHash
-			if configData.Governance.Teams[i].ID == "" {
-				configData.Governance.Teams[i].ID = uuid.NewString()
+			if configData.Governance.Entities[i].ID == "" {
+				configData.Governance.Entities[i].ID = uuid.NewString()
 			}
-			teamsToAdd = append(teamsToAdd, configData.Governance.Teams[i])
+			entitiesToAdd = append(entitiesToAdd, configData.Governance.Entities[i])
 		}
 	}
 	// Merge VirtualKeys by ID with hash comparison
@@ -4899,13 +4843,28 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 	// file is NOT a valid target — only file-declared IDs survive. Otherwise
 	// (default merge mode, or the section is simply absent from this file) anything
 	// already persisted, or being added by this same file, remains valid.
-	teamScopeIDs := entityIDSet(governanceConfig.Teams, func(t configstore.TeamConfig) string { return t.ID }, teamsToAdd)
-	if configData.isConfigJSONSourceOfTruth() && configData.governanceSectionPresent("teams") {
-		teamScopeIDs = entityIDSet(configData.Governance.Teams, func(t configstore.TeamConfig) string { return t.ID }, nil)
+	// Each entity type's record IDs, keyed by type slug, as routing rule scopes name them.
+	validRoutingScopeIDs := map[string]map[string]bool{}
+	recordScope := func(records []configstore.EntityConfig) {
+		for _, record := range records {
+			if validRoutingScopeIDs[record.Type] == nil {
+				validRoutingScopeIDs[record.Type] = map[string]bool{}
+			}
+			validRoutingScopeIDs[record.Type][record.ID] = true
+		}
 	}
-	customerScopeIDs := entityIDSet(governanceConfig.Customers, func(c configstore.CustomerConfig) string { return c.ID }, customersToAdd)
-	if configData.isConfigJSONSourceOfTruth() && configData.governanceSectionPresent("customers") {
-		customerScopeIDs = entityIDSet(configData.Governance.Customers, func(c configstore.CustomerConfig) string { return c.ID }, nil)
+	if configData.isConfigJSONSourceOfTruth() && configData.governanceSectionPresent("entities") {
+		// Types the prune empties are no valid target; records of other types stay.
+		pruned := prunedEntityTypes(configData.Governance)
+		for _, record := range governanceConfig.Entities {
+			if !pruned[record.Type] {
+				recordScope([]configstore.EntityConfig{record})
+			}
+		}
+		recordScope(configData.Governance.Entities)
+	} else {
+		recordScope(governanceConfig.Entities)
+		recordScope(entitiesToAdd)
 	}
 	vkScopeIDs := entityIDSet(governanceConfig.VirtualKeys, func(vk configstoreTables.TableVirtualKey) string { return vk.ID }, virtualKeysToAdd)
 	if configData.isConfigJSONSourceOfTruth() && configData.governanceSectionPresent("virtual_keys") {
@@ -4921,11 +4880,7 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			vkScopeIDs[vk.ID] = true
 		}
 	}
-	validRoutingScopeIDs := map[string]map[string]bool{
-		"team":        teamScopeIDs,
-		"customer":    customerScopeIDs,
-		"virtual_key": vkScopeIDs,
-	}
+	validRoutingScopeIDs["virtual_key"] = vkScopeIDs
 
 	// Normalize an omitted/empty scope to the canonical "global" value, matching
 	// the HTTP API's write-time behavior (empty scope defaults to global there).
@@ -5157,8 +5112,11 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 	// Add merged items to config
 	config.boot.governance.Budgets = append(governanceConfig.Budgets, budgetsToAdd...)
 	config.boot.governance.RateLimits = append(governanceConfig.RateLimits, rateLimitsToAdd...)
-	config.boot.governance.Customers = append(governanceConfig.Customers, customersToAdd...)
-	config.boot.governance.Teams = append(governanceConfig.Teams, teamsToAdd...)
+	config.boot.governance.Entities = append(governanceConfig.Entities, entitiesToAdd...)
+	if config.ConfigStore == nil {
+		// Without a config store the declared types reach the live store with the records.
+		config.boot.governance.EntityTypes = configData.Governance.EntityTypes
+	}
 	config.boot.governance.VirtualKeys = append(governanceConfig.VirtualKeys, virtualKeysToAdd...)
 	config.boot.governance.RoutingRules = dropRoutingRulesByID(append(governanceConfig.RoutingRules, routingRulesToAdd...), routingRulesToDelete)
 	config.boot.governance.PricingOverrides = append(governanceConfig.PricingOverrides, pricingOverridesToAdd...)
@@ -5168,8 +5126,7 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 	// Update store with merged config items
 	hasChanges := len(budgetsToAdd) > 0 || len(budgetsToUpdate) > 0 ||
 		len(rateLimitsToAdd) > 0 || len(rateLimitsToUpdate) > 0 ||
-		len(customersToAdd) > 0 || len(customersToUpdate) > 0 ||
-		len(teamsToAdd) > 0 || len(teamsToUpdate) > 0 ||
+		len(entityTypesToSave) > 0 || len(entitiesToAdd) > 0 || len(entitiesToUpdate) > 0 ||
 		len(virtualKeysToAdd) > 0 || len(virtualKeysToUpdate) > 0 ||
 		len(routingRulesToAdd) > 0 || len(routingRulesToUpdate) > 0 || len(routingRulesToDelete) > 0 ||
 		len(pricingOverridesToAdd) > 0 || len(pricingOverridesToUpdate) > 0 ||
@@ -5180,16 +5137,15 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 		config.boot.governance.ComplexityAnalyzerConfig = complexityAnalyzerConfigToUpdate
 	}
 	if config.ConfigStore != nil && hasChanges {
-		// Taken before the write, which strips the customers' inline budgets in place.
+		// Taken before the write, which strips the records' inline budgets in place.
 		fileSync := GovernanceFileSync{
-			Teams:     append(append([]configstore.TeamConfig{}, teamsToAdd...), teamsToUpdate...),
-			Customers: append(append([]configstore.CustomerConfig{}, customersToAdd...), customersToUpdate...),
+			Entities: append(append([]configstore.EntityConfig{}, entitiesToAdd...), entitiesToUpdate...),
 		}
 		err := updateGovernanceConfigInStore(ctx, config,
 			budgetsToAdd, budgetsToUpdate,
 			rateLimitsToAdd, rateLimitsToUpdate,
-			customersToAdd, customersToUpdate,
-			teamsToAdd, teamsToUpdate,
+			entityTypesToSave,
+			entitiesToAdd, entitiesToUpdate,
 			virtualKeysToAdd, virtualKeysToUpdate,
 			routingRulesToAdd, routingRulesToUpdate, routingRulesToDelete,
 			pricingOverridesToAdd, pricingOverridesToUpdate,
@@ -5666,7 +5622,7 @@ func governanceLimitsToKeep(ctx context.Context, store configstore.ConfigStore, 
 }
 
 // markInlineGovernanceLimits adds to budgets and rateLimits the ids config.json declares inline on its
-// teams, customers, virtual keys and their provider configs. Their owner's save writes those rows, and
+// records, virtual keys and their provider configs. Their owner's save writes those rows, and
 // they are never listed under governance.budgets or governance.rate_limits, so a prune keyed on those
 // sections alone deletes them, leaving the owner unfunded on every other boot.
 func markInlineGovernanceLimits(governance *configstore.GovernanceConfig, budgets, rateLimits map[string]bool) {
@@ -5685,13 +5641,9 @@ func markInlineGovernanceLimits(governance *configstore.GovernanceConfig, budget
 			rateLimits[rateLimit.ID] = true
 		}
 	}
-	for _, team := range governance.Teams {
-		markBudgets(team.Budgets)
-		markRateLimit(team.RateLimit)
-	}
-	for _, customer := range governance.Customers {
-		markBudgets(customer.Budgets)
-		markRateLimit(customer.RateLimit)
+	for _, record := range governance.Entities {
+		markBudgets(record.Budgets)
+		markRateLimit(record.RateLimit)
 	}
 	for _, vk := range governance.VirtualKeys {
 		markBudgets(vk.Budgets)
@@ -6096,33 +6048,28 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 			}
 			config.boot.governance.ModelConfigs = nextModelConfigs
 		}
-		if configData.governanceSectionPresent("teams") {
-			keep := make(map[string]bool, len(configData.Governance.Teams))
-			for _, row := range configData.Governance.Teams {
-				keep[row.ID] = true
+		if configData.governanceSectionPresent("entities") {
+			// Records of the types the file speaks for that it does not declare are deleted; records
+			// of other types are left alone.
+			pruned := prunedEntityTypes(configData.Governance)
+			keep := make(map[string]bool, len(configData.Governance.Entities))
+			for _, row := range configData.Governance.Entities {
+				keep[row.Key()] = true
 			}
-			for _, existing := range config.boot.governance.Teams {
-				if existing.ID != "" && !keep[existing.ID] {
-					if err := config.ConfigStore.DeleteEntity(ctx, schemas.EntityTypeTeam, existing.ID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
-						return fmt.Errorf("failed to delete team %s: %w", existing.ID, err)
-					}
+			next := append([]configstore.EntityConfig(nil), configData.Governance.Entities...)
+			for _, existing := range config.boot.governance.Entities {
+				if existing.ID == "" || keep[existing.Key()] {
+					continue
+				}
+				if !pruned[existing.Type] {
+					next = append(next, existing)
+					continue
+				}
+				if err := config.ConfigStore.DeleteEntity(ctx, existing.Type, existing.ID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+					return fmt.Errorf("failed to delete %s record %s: %w", existing.Type, existing.ID, err)
 				}
 			}
-			config.boot.governance.Teams = configData.Governance.Teams
-		}
-		if configData.governanceSectionPresent("customers") {
-			keep := make(map[string]bool, len(configData.Governance.Customers))
-			for _, row := range configData.Governance.Customers {
-				keep[row.ID] = true
-			}
-			for _, existing := range config.boot.governance.Customers {
-				if existing.ID != "" && !keep[existing.ID] {
-					if err := config.ConfigStore.DeleteEntity(ctx, schemas.EntityTypeCustomer, existing.ID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
-						return fmt.Errorf("failed to delete customer %s: %w", existing.ID, err)
-					}
-				}
-			}
-			config.boot.governance.Customers = configData.Governance.Customers
+			config.boot.governance.Entities = next
 		}
 		if configData.governanceSectionPresent("providers") {
 			keep := make(map[string]configstoreTables.TableProvider, len(configData.Governance.Providers))
@@ -6205,10 +6152,9 @@ func updateGovernanceConfigInStore(
 	budgetsToUpdate []configstoreTables.TableBudget,
 	rateLimitsToAdd []configstoreTables.TableRateLimit,
 	rateLimitsToUpdate []configstoreTables.TableRateLimit,
-	customersToAdd []configstore.CustomerConfig,
-	customersToUpdate []configstore.CustomerConfig,
-	teamsToAdd []configstore.TeamConfig,
-	teamsToUpdate []configstore.TeamConfig,
+	entityTypesToSave []configstore.EntityTypeConfig,
+	entitiesToAdd []configstore.EntityConfig,
+	entitiesToUpdate []configstore.EntityConfig,
 	virtualKeysToAdd []configstoreTables.TableVirtualKey,
 	virtualKeysToUpdate []configstoreTables.TableVirtualKey,
 	routingRulesToAdd []configstoreTables.TableRoutingRule,
@@ -6227,20 +6173,15 @@ func updateGovernanceConfigInStore(
 ) error {
 	logger.Debug("updating governance config in store with merged items")
 	err := config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		// Owner-scoped budgets require owner rows to exist first:
-		// - team_id -> governance_teams
-		// - virtual_key_id -> governance_virtual_keys
-		// - provider_config_id -> governance_virtual_key_provider_configs
-		// - customer_id -> governance_customers
-		pendingTeamBudgetsToAdd := make([]configstoreTables.TableBudget, 0)
+		// Owner-scoped budgets require their owner rows to exist first: records (governance_entities),
+		// virtual keys and provider configs.
+		pendingRecordBudgetsToAdd := make([]configstoreTables.TableBudget, 0)
 		pendingVirtualKeyBudgetsToAdd := make([]configstoreTables.TableBudget, 0)
 		pendingProviderConfigBudgetsToAdd := make([]configstoreTables.TableBudget, 0)
-		pendingCustomerBudgetsToAdd := make([]configstoreTables.TableBudget, 0)
-		var pendingTeamInlineBudgets []configstoreTables.TableBudget
-		pendingTeamBudgetsToUpdate := make([]configstoreTables.TableBudget, 0)
+		var pendingRecordInlineBudgets []configstoreTables.TableBudget
+		pendingRecordBudgetsToUpdate := make([]configstoreTables.TableBudget, 0)
 		pendingVirtualKeyBudgetsToUpdate := make([]configstoreTables.TableBudget, 0)
 		pendingProviderConfigBudgetsToUpdate := make([]configstoreTables.TableBudget, 0)
-		pendingCustomerBudgetsToUpdate := make([]configstoreTables.TableBudget, 0)
 		pendingVKLimits := make([]virtualKeyTierState, 0)
 		// Read from the file rather than the change sets, which hold only what changed.
 		declarations := declarationsInFile(governanceInConfigJSON)
@@ -6248,11 +6189,16 @@ func updateGovernanceConfigInStore(
 		fileRateLimitIDs := declarations.rateLimitIDs
 		fileTiers := declarations.tiers
 
-		// Which teams, customers and virtual keys an access profile governs, settled before the first
-		// limit is written: the rate-limit rows below are shared by id, so a governed entity's row has
-		// to be known before the file's version of it is applied.
+		// Types first: the records below may be of a type the file defines.
+		if err := saveEntityTypeConfigs(ctx, config.ConfigStore, tx, entityTypesToSave); err != nil {
+			return err
+		}
+
+		// Which records and virtual keys an access profile governs, settled before the first limit is
+		// written: the rate-limit rows below are shared by id, so a governed record's row has to be
+		// known before the file's version of it is applied.
 		governed, err := governedEntitiesInConfig(ctx, config, tx, isConfigJSONSourceOfTruth,
-			rateLimitsToAdd, rateLimitsToUpdate, customersToAdd, customersToUpdate, teamsToAdd, teamsToUpdate,
+			rateLimitsToAdd, rateLimitsToUpdate, entitiesToAdd, entitiesToUpdate,
 			governanceInConfigJSON, virtualKeysToAdd, virtualKeysToUpdate, budgetsToAdd, budgetsToUpdate, modelConfigsToAdd, modelConfigsToUpdate)
 		if err != nil {
 			return err
@@ -6263,8 +6209,8 @@ func updateGovernanceConfigInStore(
 			if governed.modelConfigBudgets[budget.ID] {
 				continue
 			}
-			if budgetOwnedBy(&budget, schemas.EntityTypeTeam) != nil {
-				pendingTeamBudgetsToAdd = append(pendingTeamBudgetsToAdd, budget)
+			if recordOwnerOf(&budget) != "" {
+				pendingRecordBudgetsToAdd = append(pendingRecordBudgetsToAdd, budget)
 				continue
 			}
 			if budget.VirtualKeyID != nil {
@@ -6273,10 +6219,6 @@ func updateGovernanceConfigInStore(
 			}
 			if budget.ProviderConfigID != nil {
 				pendingProviderConfigBudgetsToAdd = append(pendingProviderConfigBudgetsToAdd, budget)
-				continue
-			}
-			if budgetOwnedBy(&budget, schemas.EntityTypeCustomer) != nil {
-				pendingCustomerBudgetsToAdd = append(pendingCustomerBudgetsToAdd, budget)
 				continue
 			}
 			if err := config.ConfigStore.CreateBudget(ctx, &budget, tx); err != nil {
@@ -6289,8 +6231,8 @@ func updateGovernanceConfigInStore(
 			if governed.modelConfigBudgets[budget.ID] {
 				continue
 			}
-			if budgetOwnedBy(&budget, schemas.EntityTypeTeam) != nil {
-				pendingTeamBudgetsToUpdate = append(pendingTeamBudgetsToUpdate, budget)
+			if recordOwnerOf(&budget) != "" {
+				pendingRecordBudgetsToUpdate = append(pendingRecordBudgetsToUpdate, budget)
 				continue
 			}
 			if budget.VirtualKeyID != nil {
@@ -6299,10 +6241,6 @@ func updateGovernanceConfigInStore(
 			}
 			if budget.ProviderConfigID != nil {
 				pendingProviderConfigBudgetsToUpdate = append(pendingProviderConfigBudgetsToUpdate, budget)
-				continue
-			}
-			if budgetOwnedBy(&budget, schemas.EntityTypeCustomer) != nil {
-				pendingCustomerBudgetsToUpdate = append(pendingCustomerBudgetsToUpdate, budget)
 				continue
 			}
 			if err := config.ConfigStore.UpdateBudget(ctx, &budget, tx); err != nil {
@@ -6333,150 +6271,78 @@ func updateGovernanceConfigInStore(
 			}
 		}
 
-		// Create customers — strip inline Budgets first; created explicitly after the row exists.
-		for i := range customersToAdd {
-			customer := &customersToAdd[i]
-			if governed.customers[customer.ID] {
-				customer.RateLimitID = governed.rateLimitOfCustomer[customer.ID]
-				customer.RateLimit = nil
-				if governed.limitsUnknown["customer:"+customer.ID] {
-					customer.ConfigHash = ""
+		// Records, with their inline budgets held back until every record exists, then their links
+		// once every parent exists.
+		var adoptCalendar []configstore.EntityConfig
+		// A budget the file declares anywhere stays: one moving from one record to another in the same
+		// file is re-owned by the record that now declares it, keeping its usage.
+		keptBudgets := maps.Clone(budgetIDsInConfigJSON)
+		if keptBudgets == nil {
+			keptBudgets = map[string]bool{}
+		}
+		if governanceInConfigJSON != nil {
+			for _, record := range governanceInConfigJSON.Entities {
+				for _, b := range record.Budgets {
+					keptBudgets[b.ID] = true
 				}
-				// Nothing the file says about this customer's budgets is applied: not the ones declared
-				// inline, and not the link named by budget_id, which the loops below leave alone.
-				customer.Budgets = nil
-			}
-			for j := range customer.Budgets {
-				ownBudget(&customer.Budgets[j], schemas.EntityTypeCustomer, customer.ID)
-				pendingCustomerBudgetsToAdd = append(pendingCustomerBudgetsToAdd, customer.Budgets[j])
-			}
-			customer.Budgets = nil
-			if err := saveCustomerConfig(ctx, config.ConfigStore, tx, *customer); err != nil {
-				return fmt.Errorf("failed to create customer %s: %w", customer.ID, err)
 			}
 		}
-
-		// Update customers (config.json changed)
-		for i := range customersToUpdate {
-			customer := &customersToUpdate[i]
-			if governed.customers[customer.ID] {
-				customer.RateLimitID = governed.rateLimitOfCustomer[customer.ID]
-				customer.RateLimit = nil
-				if governed.limitsUnknown["customer:"+customer.ID] {
-					customer.ConfigHash = ""
+		saveRecords := func(records []configstore.EntityConfig, update bool) error {
+			for i := range records {
+				record := &records[i]
+				key := record.Key()
+				if governed.records[key] {
+					record.RateLimitID = governed.rateLimitOfRecord[key]
+					record.RateLimit = nil
+					if governed.limitsUnknown[key] {
+						record.ConfigHash = ""
+					}
+					// Nothing the file says about a governed record's budgets is applied: not the ones
+					// declared inline, and no stale budget is deleted against a list that is not the
+					// desired state while a profile governs the record.
+					record.Budgets = nil
 				}
-				// Emptied before the reconcile below reads it, so a governed customer's stored budgets are
-				// neither rewritten nor deleted as stale: the file's list is not the desired state while a
-				// profile governs the customer, so nothing may be compared against it.
-				customer.Budgets = nil
-			}
-			if customer.Budgets != nil {
-				// Fetch existing budget IDs for this customer so we can route
-				// to add vs update — avoids INSERT conflicts on second sync.
-				var existingIDs []string
-				if err := tx.Model(&configstoreTables.TableBudget{}).
-					Where("owner_type = ? AND owner_id = ?", schemas.EntityTypeCustomer, customer.ID).
-					Pluck("id", &existingIDs).Error; err != nil {
-					return fmt.Errorf("failed to query existing budgets for customer %s: %w", customer.ID, err)
-				}
-				existingSet := make(map[string]bool, len(existingIDs))
-				for _, id := range existingIDs {
-					existingSet[id] = true
-				}
-				desiredSet := make(map[string]bool, len(customer.Budgets))
-				for j := range customer.Budgets {
-					ownBudget(&customer.Budgets[j], schemas.EntityTypeCustomer, customer.ID)
-					desiredSet[customer.Budgets[j].ID] = true
-					if existingSet[customer.Budgets[j].ID] {
-						pendingCustomerBudgetsToUpdate = append(pendingCustomerBudgetsToUpdate, customer.Budgets[j])
-					} else {
-						pendingCustomerBudgetsToAdd = append(pendingCustomerBudgetsToAdd, customer.Budgets[j])
+				inline := recordInlineBudgets(*record)
+				if update && record.Budgets != nil {
+					if err := deleteDroppedRecordBudgets(ctx, config.ConfigStore, tx, *record, inline, keptBudgets); err != nil {
+						return err
 					}
 				}
-				// Delete stale budgets one by one — mirrors the team/VK reconcile pattern.
-				for _, existingID := range existingIDs {
-					if !desiredSet[existingID] {
-						if err := config.ConfigStore.DeleteBudget(ctx, existingID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
-							return fmt.Errorf("failed to delete stale budget %s for customer %s: %w", existingID, customer.ID, err)
-						}
+				pendingRecordInlineBudgets = append(pendingRecordInlineBudgets, inline...)
+				record.Budgets = nil
+				adopt, err := saveEntityConfig(ctx, config.ConfigStore, tx, *record)
+				if err != nil {
+					verb := "create"
+					if update {
+						verb = "update"
 					}
+					return fmt.Errorf("failed to %s %s record %s: %w", verb, record.Type, record.ID, err)
+				}
+				if adopt {
+					adoptCalendar = append(adoptCalendar, *record)
 				}
 			}
-			customer.Budgets = nil
-			if err := saveCustomerConfig(ctx, config.ConfigStore, tx, *customer); err != nil {
-				return fmt.Errorf("failed to update customer %s: %w", customer.ID, err)
+			return nil
+		}
+		if err := saveRecords(entitiesToAdd, false); err != nil {
+			return err
+		}
+		if err := saveRecords(entitiesToUpdate, true); err != nil {
+			return err
+		}
+		for _, records := range [][]configstore.EntityConfig{entitiesToAdd, entitiesToUpdate} {
+			for _, record := range records {
+				if err := setRecordParents(ctx, config.ConfigStore, tx, record); err != nil {
+					return fmt.Errorf("failed to link %s record %s: %w", record.Type, record.ID, err)
+				}
 			}
 		}
 
-		// Link budget_id references: validate ownership and set customer_id.
-		// For adds: verify the budget is unowned before taking it.
-		// For updates: also clear any stale link from the old budget_id.
-		for _, customer := range customersToAdd {
-			if governed.customers[customer.ID] || customer.BudgetID == nil {
-				continue
-			}
-			if err := linkCustomerBudgetID(tx, customer.ID, *customer.BudgetID, false); err != nil {
-				return fmt.Errorf("failed to link budget %s to customer %s: %w", *customer.BudgetID, customer.ID, err)
-			}
-		}
-		for _, customer := range customersToUpdate {
-			// A governed customer keeps the links it has. Falling through would take the branch below on
-			// the file's silence and unlink the budgets the profile's arrival left in place.
-			if governed.customers[customer.ID] {
-				continue
-			}
-			if customer.BudgetID == nil {
-				// budget_id removed — unlink any budget previously owned via this path.
-				if err := tx.Model(&configstoreTables.TableBudget{}).
-					Where("owner_type = ? AND owner_id = ?", schemas.EntityTypeCustomer, customer.ID).
-					UpdateColumns(map[string]any{"owner_type": nil, "owner_id": nil}).Error; err != nil {
-					return fmt.Errorf("failed to unlink stale budgets from customer %s: %w", customer.ID, err)
-				}
-				continue
-			}
-			if err := linkCustomerBudgetID(tx, customer.ID, *customer.BudgetID, true); err != nil {
-				return fmt.Errorf("failed to link budget %s to customer %s: %w", *customer.BudgetID, customer.ID, err)
-			}
-		}
-
-		// Create teams
-		for _, team := range teamsToAdd {
-			if governed.teams[team.ID] {
-				team.RateLimitID = governed.rateLimitOfTeam[team.ID]
-				team.RateLimit = nil
-				if governed.limitsUnknown["team:"+team.ID] {
-					team.ConfigHash = ""
-				}
-				// A governed team gets no budgets of its own beside the profile's.
-				team.Budgets = nil
-			}
-			pendingTeamInlineBudgets = append(pendingTeamInlineBudgets, teamInlineBudgets(team)...)
-			if err := saveTeamConfig(ctx, config.ConfigStore, tx, team); err != nil {
-				return fmt.Errorf("failed to create team %s: %w", team.ID, err)
-			}
-		}
-
-		// Update teams (config.json changed)
-		for _, team := range teamsToUpdate {
-			if governed.teams[team.ID] {
-				team.RateLimitID = governed.rateLimitOfTeam[team.ID]
-				team.RateLimit = nil
-				if governed.limitsUnknown["team:"+team.ID] {
-					team.ConfigHash = ""
-				}
-				// Same as the create above.
-				team.Budgets = nil
-			}
-			pendingTeamInlineBudgets = append(pendingTeamInlineBudgets, teamInlineBudgets(team)...)
-			if err := saveTeamConfig(ctx, config.ConfigStore, tx, team); err != nil {
-				return fmt.Errorf("failed to update team %s: %w", team.ID, err)
-			}
-		}
-
-		// Inline team budgets, owned by the team now that it exists: updated when the row is there,
-		// created otherwise.
-		for _, budget := range pendingTeamInlineBudgets {
-			if governed.skipBudget(ctx, governance.LegacyLimitHolderTeam, budgetOwnedBy(&budget, schemas.EntityTypeTeam), budget.ID) {
+		// Inline record budgets, owned by the record now that it exists: updated when the row is
+		// there, created otherwise.
+		for _, budget := range pendingRecordInlineBudgets {
+			ownerType := recordOwnerOf(&budget)
+			if governed.skipBudget(ctx, ownerType, budget.OwnerID, budget.ID) {
 				continue
 			}
 			existing, err := config.ConfigStore.GetBudget(ctx, budget.ID, tx)
@@ -6498,19 +6364,17 @@ func updateGovernanceConfigInStore(
 			}
 		}
 
-		// Create team-owned budgets after teams exist.
-		for _, budget := range pendingTeamBudgetsToAdd {
-			if governed.skipBudget(ctx, governance.LegacyLimitHolderTeam, budgetOwnedBy(&budget, schemas.EntityTypeTeam), budget.ID) {
+		// Listed budgets naming a record as owner, after the records exist.
+		for _, budget := range pendingRecordBudgetsToAdd {
+			if governed.skipBudget(ctx, recordOwnerOf(&budget), budget.OwnerID, budget.ID) {
 				continue
 			}
 			if err := config.ConfigStore.CreateBudget(ctx, &budget, tx); err != nil {
 				return fmt.Errorf("failed to create budget %s: %w", budget.ID, err)
 			}
 		}
-
-		// Update team-owned budgets after teams exist.
-		for _, budget := range pendingTeamBudgetsToUpdate {
-			if governed.skipBudget(ctx, governance.LegacyLimitHolderTeam, budgetOwnedBy(&budget, schemas.EntityTypeTeam), budget.ID) {
+		for _, budget := range pendingRecordBudgetsToUpdate {
+			if governed.skipBudget(ctx, recordOwnerOf(&budget), budget.OwnerID, budget.ID) {
 				continue
 			}
 			if err := config.ConfigStore.UpdateBudget(ctx, &budget, tx); err != nil {
@@ -6518,23 +6382,11 @@ func updateGovernanceConfigInStore(
 			}
 		}
 
-		// Create customer-owned budgets after customers exist (inline budgets + top-level with customer_id).
-		for _, budget := range pendingCustomerBudgetsToAdd {
-			if governed.skipBudget(ctx, governance.LegacyLimitHolderCustomer, budgetOwnedBy(&budget, schemas.EntityTypeCustomer), budget.ID) {
-				continue
-			}
-			if err := config.ConfigStore.CreateBudget(ctx, &budget, tx); err != nil {
-				return fmt.Errorf("failed to create budget %s: %w", budget.ID, err)
-			}
-		}
-
-		// Update customer-owned budgets declared in top-level governance.budgets.
-		for _, budget := range pendingCustomerBudgetsToUpdate {
-			if governed.skipBudget(ctx, governance.LegacyLimitHolderCustomer, budgetOwnedBy(&budget, schemas.EntityTypeCustomer), budget.ID) {
-				continue
-			}
-			if err := config.ConfigStore.UpdateBudget(ctx, &budget, tx); err != nil {
-				return fmt.Errorf("failed to update budget %s: %w", budget.ID, err)
+		// A record whose calendar alignment the file just switched on keeps the spend in its open
+		// windows, as switching it on through the API does.
+		for _, record := range adoptCalendar {
+			if err := adoptRecordCalendarAlignment(ctx, config.ConfigStore, tx, record.Type, record.ID, time.Now()); err != nil {
+				return err
 			}
 		}
 
@@ -6920,41 +6772,6 @@ func validateModelConfigGovernanceOwnership(tx *gorm.DB, modelConfig configstore
 		if err := validateBudgetLinkOwnership(tx, &id, "model config", modelConfig.ID); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-// linkCustomerBudgetID sets customer_id on the referenced budget row, verifying that the budget
-// is either unowned or already owned by this customer. When clearStale is true it also
-// unlinks any other budget previously owned by the customer (handles budget_id changes).
-func linkCustomerBudgetID(tx *gorm.DB, customerID, budgetID string, clearStale bool) error {
-	var existing configstoreTables.TableBudget
-	if err := tx.Select("id", "owner_type", "owner_id", "virtual_key_id", "provider_config_id", "model_config_id").
-		First(&existing, "id = ?", budgetID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return fmt.Errorf("budget %s not found", budgetID)
-		}
-		return fmt.Errorf("failed to check budget ownership: %w", err)
-	}
-	if (existing.OwnerType != nil && isRecordOwnerType(*existing.OwnerType) && !(*existing.OwnerType == schemas.EntityTypeCustomer && existing.OwnerID != nil && *existing.OwnerID == customerID)) ||
-		existing.VirtualKeyID != nil || existing.ProviderConfigID != nil || existing.ModelConfigID != nil {
-		return fmt.Errorf("budget %s is already owned by another entity", budgetID)
-	}
-	if clearStale {
-		if err := tx.Model(&configstoreTables.TableBudget{}).
-			Where("owner_type = ? AND owner_id = ? AND id != ?", schemas.EntityTypeCustomer, customerID, budgetID).
-			UpdateColumns(map[string]any{"owner_type": nil, "owner_id": nil}).Error; err != nil {
-			return fmt.Errorf("failed to unlink stale budget from customer %s: %w", customerID, err)
-		}
-	}
-	result := tx.Model(&configstoreTables.TableBudget{}).
-		Where("id = ?", budgetID).
-		UpdateColumns(map[string]any{"owner_type": schemas.EntityTypeCustomer, "owner_id": customerID})
-	if result.Error != nil {
-		return fmt.Errorf("failed to link budget %s to customer %s: %w", budgetID, customerID, result.Error)
-	}
-	if result.RowsAffected == 0 {
-		return fmt.Errorf("failed to link budget %s to customer %s: no row updated", budgetID, customerID)
 	}
 	return nil
 }
@@ -11062,22 +10879,22 @@ func DeepCopy[T any](in T) (T, error) {
 	return out, err
 }
 
-// governedConfigEntities is what a reconcile may not write over: the teams and customers an access
-// profile governs, and the rate-limit rows they link.
+// governedConfigEntities is what a reconcile may not write over: the records an access profile
+// governs, and the rate-limit rows they link.
 //
 // An entity governed by a profile answers to the profile's money, and config.json declaring limits for
 // it is a stale file rather than the desired state - the boot-time report asks the operator to clear
 // one or the other. Until they do, none of the file's limits are applied to it: not the budgets, not
 // the rate limit, and not the links to either.
 type governedConfigEntities struct {
-	customers           map[string]bool
-	teams               map[string]bool
-	rateLimitOfCustomer map[string]*string
-	rateLimitOfTeam     map[string]*string
+	// records are the governed records, keyed "type:id", and rateLimitOfRecord the rate limit each
+	// links in the store.
+	records           map[string]bool
+	rateLimitOfRecord map[string]*string
 	// rateLimits are the rows those entities link. A rate limit is declared once in config.json and
 	// referenced by id, so this is what tells a row belonging to a governed entity from any other.
 	rateLimits map[string]bool
-	// limitsUnknown are the entities, as "customer:<id>" or "team:<id>", handled as governed only
+	// limitsUnknown are the records, as "<type>:<id>", handled as governed only
 	// because the lookup failed. They are saved without a config hash, so the next boot retries their
 	// limits rather than matching a hash whose limits were never applied.
 	limitsUnknown map[string]bool
@@ -11095,8 +10912,8 @@ type governedConfigEntities struct {
 	isConfigJSONSourceOfTruth bool
 }
 
-// governedEntitiesInConfig asks which of the teams and customers this reconcile touches are governed by
-// an access profile, and reads the rate limit each one links today.
+// governedEntitiesInConfig asks which of the records this reconcile touches are governed by an access
+// profile, and reads the rate limit each one links today.
 //
 // Settled before anything is written, because the writes come in an order that would otherwise decide
 // it too late: the rate-limit rows are saved first, and by the time a governed customer is reached its
@@ -11127,18 +10944,15 @@ func governedEntitiesInConfig(
 	tx *gorm.DB,
 	isConfigJSONSourceOfTruth bool,
 	rateLimitsToAdd, rateLimitsToUpdate []configstoreTables.TableRateLimit,
-	customersToAdd, customersToUpdate []configstore.CustomerConfig,
-	teamsToAdd, teamsToUpdate []configstore.TeamConfig,
+	entitiesToAdd, entitiesToUpdate []configstore.EntityConfig,
 	governanceInConfigJSON *configstore.GovernanceConfig,
 	virtualKeysToAdd, virtualKeysToUpdate []configstoreTables.TableVirtualKey,
 	budgetsToAdd, budgetsToUpdate []configstoreTables.TableBudget,
 	modelConfigsToAdd, modelConfigsToUpdate []configstoreTables.TableModelConfig,
 ) (governedConfigEntities, error) {
 	governed := governedConfigEntities{
-		customers:                 map[string]bool{},
-		teams:                     map[string]bool{},
-		rateLimitOfCustomer:       map[string]*string{},
-		rateLimitOfTeam:           map[string]*string{},
+		records:                   map[string]bool{},
+		rateLimitOfRecord:         map[string]*string{},
 		rateLimits:                map[string]bool{},
 		limitsUnknown:             map[string]bool{},
 		answers:                   map[string]string{},
@@ -11162,63 +10976,44 @@ func governedEntitiesInConfig(
 		writing[rateLimitsToUpdate[i].ID] = true
 	}
 
-	// declaresLimits says whether the warning applies: an entity reached only because a row it links is
+	// declaresLimits says whether the warning applies: a record reached only because a row it links is
 	// being written has limits in the file all the same, but one saved with none does not.
-	customerCandidates := map[string]bool{}
-	for _, customers := range [][]configstore.CustomerConfig{customersToAdd, customersToUpdate} {
-		for i := range customers {
-			customerCandidates[customers[i].ID] = len(customers[i].Budgets) > 0 || customers[i].RateLimit != nil || customers[i].BudgetID != nil
-		}
+	type recordCandidate struct {
+		entityType, id string
+		declaresLimits bool
 	}
-	teamCandidates := map[string]bool{}
-	for _, teams := range [][]configstore.TeamConfig{teamsToAdd, teamsToUpdate} {
-		for i := range teams {
-			teamCandidates[teams[i].ID] = len(teams[i].Budgets) > 0 || teams[i].RateLimit != nil
+	recordCandidates := map[string]recordCandidate{}
+	for _, records := range [][]configstore.EntityConfig{entitiesToAdd, entitiesToUpdate} {
+		for i := range records {
+			recordCandidates[records[i].Key()] = recordCandidate{records[i].Type, records[i].ID, records[i].DeclaresLimits()}
 		}
 	}
 	if config.boot.governance != nil {
-		for i := range config.boot.governance.Customers {
-			customer := &config.boot.governance.Customers[i]
-			if customer.RateLimitID != nil && writing[*customer.RateLimitID] {
-				customerCandidates[customer.ID] = true
-			}
-		}
-		for i := range config.boot.governance.Teams {
-			team := &config.boot.governance.Teams[i]
-			if team.RateLimitID != nil && writing[*team.RateLimitID] {
-				teamCandidates[team.ID] = true
+		for i := range config.boot.governance.Entities {
+			record := &config.boot.governance.Entities[i]
+			if ref := record.RateLimitRef(); ref != nil && writing[*ref] {
+				recordCandidates[record.Key()] = recordCandidate{record.Type, record.ID, true}
 			}
 		}
 	}
-
-	for id, declaresLimits := range customerCandidates {
-		governedBy, rateLimitID, err := governingAccessProfile(ctx, config.ConfigStore, tx, governance.LegacyLimitHolderCustomer, id, declaresLimits)
-		if err != nil {
-			return governedConfigEntities{}, err
-		}
-		governed.answers["customer:"+id] = governedBy
-		if governedBy == "" {
-			continue
-		}
-		governed.customers[id] = true
-		governed.limitsUnknown["customer:"+id] = governedBy == governorUnknown
-		governed.rateLimitOfCustomer[id] = rateLimitID
-		if rateLimitID != nil {
-			governed.rateLimits[*rateLimitID] = true
-		}
+	keys := make([]string, 0, len(recordCandidates))
+	for key := range recordCandidates {
+		keys = append(keys, key)
 	}
-	for id, declaresLimits := range teamCandidates {
-		governedBy, rateLimitID, err := governingAccessProfile(ctx, config.ConfigStore, tx, governance.LegacyLimitHolderTeam, id, declaresLimits)
+	slices.Sort(keys)
+	for _, key := range keys {
+		c := recordCandidates[key]
+		governedBy, rateLimitID, err := governingAccessProfile(ctx, config.ConfigStore, tx, c.entityType, c.id, c.declaresLimits)
 		if err != nil {
 			return governedConfigEntities{}, err
 		}
-		governed.answers["team:"+id] = governedBy
+		governed.answers[key] = governedBy
 		if governedBy == "" {
 			continue
 		}
-		governed.teams[id] = true
-		governed.limitsUnknown["team:"+id] = governedBy == governorUnknown
-		governed.rateLimitOfTeam[id] = rateLimitID
+		governed.records[key] = true
+		governed.limitsUnknown[key] = governedBy == governorUnknown
+		governed.rateLimitOfRecord[key] = rateLimitID
 		if rateLimitID != nil {
 			governed.rateLimits[*rateLimitID] = true
 		}
@@ -11402,11 +11197,8 @@ func (g *governedConfigEntities) holdBackKeyRateLimits(governanceInConfigJSON *c
 				link(vk.ProviderConfigs[j].RateLimitID)
 			}
 		}
-		for i := range governanceInConfigJSON.Teams {
-			link(governanceInConfigJSON.Teams[i].RateLimitID)
-		}
-		for i := range governanceInConfigJSON.Customers {
-			link(governanceInConfigJSON.Customers[i].RateLimitID)
+		for i := range governanceInConfigJSON.Entities {
+			link(governanceInConfigJSON.Entities[i].RateLimitRef())
 		}
 		for i := range governanceInConfigJSON.ModelConfigs {
 			modelConfig := &governanceInConfigJSON.ModelConfigs[i]
@@ -11500,8 +11292,8 @@ func (g *governedConfigEntities) skipProviderConfigBudget(providerConfigID uint)
 // handled as governed without a name to report.
 const governorUnknown = "(unknown: the lookup failed)"
 
-// governingAccessProfile names the access profile that governs a team or customer, and gives back the
-// rate limit that entity links today so the caller can save the row with what it has.
+// governingAccessProfile names the access profile that governs a record, and gives back the rate
+// limit that record links today so the caller can save the row with what it has.
 //
 // Governed means an access profile is attached to the entity: the profile's budgets and rate limits
 // then cover every key under it, and the entity is not allowed limits of its own as well. governedBy
@@ -11542,7 +11334,7 @@ func governingAccessProfile(ctx context.Context, store configstore.ConfigStore, 
 }
 
 // skipBudget reports whether a budget declared in config.json must be left unwritten because an access
-// profile already governs the team or customer that owns it: the two would be caps on the same keys.
+// profile already governs the record that owns it: the two would be caps on the same keys.
 //
 // It is skipped with a warning rather than refused, because a config file left declaring a budget for
 // an entity since moved onto a profile is stale, not broken, and the rest of the file should still
@@ -11879,19 +11671,4 @@ func isRecordOwnerType(ownerType string) bool {
 		return false
 	}
 	return true
-}
-
-// teamInlineBudgets returns a config.json team's inline budgets owned by the team. One without an id is
-// skipped: it could never be matched to its stored row on the next load.
-func teamInlineBudgets(team configstore.TeamConfig) []configstoreTables.TableBudget {
-	var out []configstoreTables.TableBudget
-	for _, b := range team.Budgets {
-		if b.ID == "" {
-			logger.Warn("config.json declares an inline budget without an id on team %s: it is skipped", team.ID)
-			continue
-		}
-		ownBudget(&b, schemas.EntityTypeTeam, team.ID)
-		out = append(out, b)
-	}
-	return out
 }

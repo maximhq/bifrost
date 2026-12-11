@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/logstore"
 )
 
@@ -528,7 +529,12 @@ func narrowToDimension(filters *logstore.SearchFilters, dimension logstore.Ranki
 	case logstore.RankingDimensionToolCallName:
 		narrowed.ToolCallNames = value
 	default:
-		return nil, false
+		// Entity filters are ANDed, so only one record of a type can narrow a link.
+		entityType, ok := logstore.EntityTypeOfRankingDimension(dimension)
+		if !ok || len(ids) != 1 {
+			return nil, false
+		}
+		narrowed.EntityIDs = append(slices.Clone(filters.EntityIDs), schemas.EntityKey(entityType, ids[0]))
 	}
 	return &narrowed, true
 }

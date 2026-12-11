@@ -1321,3 +1321,28 @@ func TestEndpointJobSettlementCarriesStartCallEntities(t *testing.T) {
 	assert.Equal(t, []string{"team-1", "team-2"}, row.TeamIDsParsed)
 	assert.ElementsMatch(t, []string{"team:team-1", "team:team-2", "business_unit:bu-1", "region:emea"}, row.EntityIDsParsed)
 }
+
+// TestEndpointJobSettlementCarriesTheJobsOwnEntities: records the job row stored at create time reach
+// the settlement row even when the start call's row is gone.
+func TestEndpointJobSettlementCarriesTheJobsOwnEntities(t *testing.T) {
+	ctx := context.Background()
+	store := newFakeAccountingStore()
+	job := seedEndpointJob(t, store)
+	job.CreatedAt = time.Now().Add(-2 * relayStartRowWait)
+	job.EntityIDs = schemas.Ptr(`["department:sales","region:emea"]`)
+	logs := newFakeEndpointLogs()
+	sweeper := NewRelayJobSweeper(store, &fakeEndpointPoller{status: 200, body: `{"status":"SUCCEEDED","pages":1}`}, logs, &fakeEndpointReporter{}, nil, SweeperConfig{ClaimedBy: "node-1"})
+	sweeper.SweepOnce(ctx)
+
+	row := logs.rows[relayRowID(job)]
+	require.NotNil(t, row, "the settlement row is written")
+	assert.ElementsMatch(t, []string{"department:sales", "region:emea"}, row.EntityIDsParsed)
+}
+
+// TestApplyJobAttributionMergesTheJobsEntities: an aggregate row keeps the records its source row
+// carried and gains the ones the job stored, once each.
+func TestApplyJobAttributionMergesTheJobsEntities(t *testing.T) {
+	entry := &logstore.Log{EntityIDsParsed: []string{"region:emea"}}
+	applyJobAttribution(entry, &cstables.TableProviderJob{EntityIDs: schemas.Ptr(`["region:emea","department:sales"]`)})
+	assert.Equal(t, []string{"region:emea", "department:sales"}, entry.EntityIDsParsed)
+}

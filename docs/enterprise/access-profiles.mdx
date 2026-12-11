@@ -425,14 +425,16 @@ Profiles are declared under `access_profiles`, and a team, business unit, or cus
 		}
 	],
 	"governance": {
-		"teams": [{ "id": "team-platform", "name": "Platform", "access_profile": "Engineering" }],
-		"business_units": [{ "id": "bu-emea", "name": "EMEA", "access_profile": "Engineering" }],
-		"customers": [{ "id": "customer-acme", "name": "Acme Corp", "access_profile": "Engineering" }]
+		"entities": [
+			{ "type": "team", "id": "team-platform", "name": "Platform", "access_profile": "Engineering" },
+			{ "type": "business_unit", "id": "bu-emea", "name": "EMEA", "access_profile": "Engineering" },
+			{ "type": "customer", "id": "customer-acme", "name": "Acme Corp", "access_profile": "Engineering" }
+		]
 	}
 }
 ```
 
-In Helm, set the same fields under `bifrost.accessProfiles` and `bifrost.governance.teams[].access_profile`, `.businessUnits[].access_profile`, and `.customers[].access_profile`:
+In Helm, set the same fields under `bifrost.accessProfiles` and `bifrost.governance.entities[].access_profile`:
 
 ```yaml
 bifrost:
@@ -451,8 +453,9 @@ bifrost:
         - relay_name: translate
           routes: ["*"]
   governance:
-    teams:
-      - id: team-platform
+    entities:
+      - type: team
+        id: team-platform
         name: Platform
         access_profile: Engineering
 ```

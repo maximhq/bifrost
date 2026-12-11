@@ -10,7 +10,7 @@ import { getLocale } from "@/lib/i18n";
 import { getErrorMessage } from "@/lib/store";
 import { useDeleteModelRouterMutation, useGetModelRoutersQuery, useSetModelRouterRoutingMutation } from "@/lib/store/apis/governanceApi";
 import { ModelRouter } from "@/lib/types/complexityRouter";
-import { getScopeLabel } from "@/lib/utils/labels";
+import { useScopeLabel } from "@/lib/hooks/useRoutingScopes";
 import { showLoadError } from "@/lib/utils/loadError";
 import { getPriorityBadgeClass } from "@/lib/utils/routingRules";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
@@ -67,6 +67,7 @@ export function RoutersTable({ traffic, trafficFilter, onOpenRouter, onCreate }:
 	const { t: tcpx } = useTranslation("models", { keyPrefix: "routing.complexityUi" });
 	const { t: trouting } = useTranslation("models", { keyPrefix: "routing" });
 	const { t: tc } = useTranslation("common");
+	const getScopeLabel = useScopeLabel();
 	const canCreate = useRbac(RbacResource.Routers, RbacOperation.Create);
 	const canUpdate = useRbac(RbacResource.Routers, RbacOperation.Update);
 	const canDelete = useRbac(RbacResource.Routers, RbacOperation.Delete);

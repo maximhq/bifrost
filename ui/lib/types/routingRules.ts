@@ -40,7 +40,8 @@ export interface RoutingRule {
 	cel_expression: string;
 	targets: RoutingTarget[];
 	fallbacks?: RoutingFallbackWire[];
-	scope: "global" | "team" | "customer" | "virtual_key" | "user";
+	// "global", "virtual_key", "user" or an entity type slug.
+	scope: string;
 	scope_id?: string;
 	priority: number;
 	enabled: boolean;

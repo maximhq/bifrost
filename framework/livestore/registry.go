@@ -583,7 +583,7 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ID:   registry.EntityRecordKey,
 		Page: registry.EntitiesPage,
 		ByID: registry.EntitiesByKey,
-	}); err != nil {
+	}, UniqueIndex(registry.EntityByName, registry.EntityRecordName)); err != nil {
 		return err
 	}
 	if c.EntityLinks, err = s.Register(KindEntityLink, []Kind{KindEntityType, KindEntity}, Loader[registry.EntityLink]{

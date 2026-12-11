@@ -1,9 +1,12 @@
 package rules
 
 import (
+	"cmp"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -70,6 +73,10 @@ type GovernanceScope struct {
 	// "<entity_type>:<id>"; EntityNames is the same records as "<entity_type>:<name>".
 	Entities    []string
 	EntityNames []string
+	// EntityTypeDepth reports how far an entity type sits from people (1 holds people directly), so
+	// rules scoped to records of other types are tried most specific first. Nil, or false for a
+	// type, puts those records after every typed level, in the order they were stamped.
+	EntityTypeDepth func(entityType string) (int, bool)
 }
 
 // EvaluationContext holds all data needed for routing rule evaluation
@@ -411,7 +418,12 @@ func pickWeighted[T any](targets []T, weight func(T) float64) (T, bool) {
 }
 
 // buildScopeChain orders the scopes a request matches rules at, most specific first:
-// VirtualKey > User > Team > Customer > Global. First match within an iteration wins.
+// VirtualKey > User > organization records > Global. First match within an iteration wins.
+//
+// Organization records are the request's team and customer plus every record of another entity type
+// it belongs to, ordered by how far their type sits from people (team 1, customer 2 by default), so
+// team and customer keep their place and a custom type slots in by depth. A request can belong to
+// several records of one custom type; each is a level, in the order they were stamped.
 //
 // A request attributed to several teams matches at each of them: the primary team (TeamID) first, then
 // the rest of TeamIDs in order, so a rule for any of the request's teams is eligible and the winner
@@ -431,19 +443,45 @@ func buildScopeChain(scope GovernanceScope) []ScopeLevel {
 
 	appendScope("virtual_key", scope.VirtualKeyID)
 	appendScope("user", scope.UserID)
-	appendScope("team", scope.TeamID)
-	for _, id := range scope.TeamIDs {
-		if id == scope.TeamID {
-			continue
-		}
-		appendScope("team", id)
+
+	type recordLevel struct {
+		level ScopeLevel
+		depth int
 	}
-	appendScope("customer", scope.CustomerID)
-	for _, id := range scope.CustomerIDs {
-		if id == scope.CustomerID {
+	const unknownDepth = math.MaxInt
+	depthOf := func(entityType string, fallback int) int {
+		if scope.EntityTypeDepth != nil {
+			if depth, ok := scope.EntityTypeDepth(entityType); ok {
+				return depth
+			}
+		}
+		return fallback
+	}
+	var records []recordLevel
+	// The primary team and customer lead their type, then the rest of each set in order; the entity
+	// list adds the records of every other type.
+	addAll := func(entityType, primary string, ids []string, fallback int) {
+		if primary != "" {
+			records = append(records, recordLevel{ScopeLevel{entityType, primary}, depthOf(entityType, fallback)})
+		}
+		for _, id := range ids {
+			if id != "" && id != primary {
+				records = append(records, recordLevel{ScopeLevel{entityType, id}, depthOf(entityType, fallback)})
+			}
+		}
+	}
+	addAll("team", scope.TeamID, scope.TeamIDs, 1)
+	addAll("customer", scope.CustomerID, scope.CustomerIDs, 2)
+	for _, key := range scope.Entities {
+		entityType, id, ok := strings.Cut(key, ":")
+		if !ok || id == "" || entityType == "team" || entityType == "customer" {
 			continue
 		}
-		appendScope("customer", id)
+		records = append(records, recordLevel{ScopeLevel{entityType, id}, depthOf(entityType, unknownDepth)})
+	}
+	slices.SortStableFunc(records, func(a, b recordLevel) int { return cmp.Compare(a.depth, b.depth) })
+	for _, r := range records {
+		chain = append(chain, r.level)
 	}
 
 	// Global level (lowest precedence), and the only one every request matches at.

@@ -65,6 +65,16 @@ func (r warpLogReader) TopicStore() logstore.WarpTopicStore {
 	return store
 }
 
+// GetAvailableEntityIDs lists the records logs are attributed to, when the manager can; a manager
+// built for a test may not, and then Warp lists no records of other entity types.
+func (r warpLogReader) GetAvailableEntityIDs(ctx context.Context, limit int, query string) ([]string, error) {
+	lister, ok := r.LogManager.(warp.EntityDiscoveryReader)
+	if !ok {
+		return nil, nil
+	}
+	return lister.GetAvailableEntityIDs(ctx, limit, query)
+}
+
 // GetAvailableVirtualKeys converts the manager's key pairs into Warp's.
 func (r warpLogReader) GetAvailableVirtualKeys(ctx context.Context, limit int, query string) ([]warp.KeyPair, error) {
 	return convertWarpKeyPairs(r.LogManager.GetAvailableVirtualKeys(ctx, limit, query))

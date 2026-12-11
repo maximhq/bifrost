@@ -340,8 +340,8 @@ func a2aErrorType(bErr *schemas.BifrostError) string {
 }
 
 // setA2AGovernanceSpanAttrs copies the metric-safe bifrost.* governance identity
-// from context onto an A2A op span for per-tenant metric breakdowns, mirroring
-// the MCP gate. Absent dims are skipped.
+// from context onto an A2A op span for per-tenant metric breakdowns, plus the
+// request's records of every entity type, mirroring the MCP gate. Absent dims are skipped.
 func setA2AGovernanceSpanAttrs(tracer schemas.Tracer, handle schemas.SpanHandle, ctx *schemas.BifrostContext) {
 	if tracer == nil || ctx == nil {
 		return
@@ -361,6 +361,10 @@ func setA2AGovernanceSpanAttrs(tracer schemas.Tracer, handle schemas.SpanHandle,
 	setIfPresent(schemas.BifrostContextKeyGovernanceBusinessUnitName, schemas.AttrBifrostBusinessUnitName)
 	setIfPresent(schemas.BifrostContextKeyGovernanceProjectID, schemas.AttrBifrostProjectID)
 	setIfPresent(schemas.BifrostContextKeyGovernanceProjectName, schemas.AttrBifrostProjectName)
+	// Records of every entity type, as an LLM call span carries them.
+	schemas.SetEntityAttrs(schemas.ContextEntityRefs(ctx), func(key string, value any) {
+		tracer.SetAttribute(handle, key, value)
+	})
 }
 
 // wrapA2AOpError turns the operation's plain Go error into the typed error the

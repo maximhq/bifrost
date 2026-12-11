@@ -1515,11 +1515,10 @@ RoutingRule:
       description: Ordered fallback chain, tried after the selected target fails
     scope:
       type: string
-      enum: [global, team, customer, virtual_key, user]
-      description: Scope level for the rule. Scopes are evaluated in the order virtual_key, user, team, customer, global. The user scope can be set through the API and UI only; config.json does not support it.
+      description: Scope level for the rule. Either global, virtual_key, user or an entity type slug such as team, customer or a custom type. Scopes are evaluated in the order virtual_key, user, then the request's records from the type closest to people outward (team before customer), then global. The user scope can be set through the API and UI only; config.json does not support it.
     scope_id:
       type: [string, 'null']
-      description: ID of the team, customer, virtual key or user the rule is scoped to; null for global scope
+      description: ID of the virtual key, user or entity record the rule is scoped to; null for global scope
     priority:
       type: integer
       description: Priority for rule evaluation (lower number = higher priority). Unique within a scope and scope_id.
@@ -1590,7 +1589,6 @@ CreateRoutingRuleRequest:
       description: Ordered fallback chain, tried after the selected target fails
     scope:
       type: string
-      enum: [global, team, customer, virtual_key, user]
       default: global
       description: Scope level for the rule. The team, customer or virtual key named by scope_id must exist (400 otherwise); a user scope_id is not checked.
     scope_id:
@@ -1655,7 +1653,6 @@ UpdateRoutingRuleRequest:
       description: Must stay unique within the rule's scope and scope_id; a conflict returns 409.
     scope:
       type: string
-      enum: [global, team, customer, virtual_key, user]
       description: Moves the rule to another scope. An empty string is ignored. A scope other than global needs a scope_id, sent here or already stored; global clears scope_id.
     scope_id:
       type: [string, 'null']
@@ -3992,9 +3989,8 @@ ModelRouterRouting:
       description: Whether the router takes requests.
     scope:
       type: string
-      enum: [global, team, customer, virtual_key, user]
       default: global
-      description: Scope level. The team, customer or virtual key named by scope_id must exist (400 otherwise); a user scope_id is not checked.
+      description: Scope level, as for routing rules (global, virtual_key, user or an entity type slug). The virtual key or entity record named by scope_id must exist (400 otherwise); a user scope_id is not checked.
     scope_id:
       type: [string, 'null']
       description: ID of the scope's entity. Required when scope is not global; dropped for global.
@@ -4020,11 +4016,10 @@ ModelRouterRoutingUpdate:
       description: Whether the router takes requests.
     scope:
       type: string
-      enum: [global, team, customer, virtual_key, user]
       description: Scope level. Changing to global drops scope_id.
     scope_id:
       type: [string, 'null']
-      description: ID of the scope's entity. The team, customer or virtual key must exist (400 otherwise); a user scope_id is not checked.
+      description: ID of the scope's entity. The virtual key or entity record must exist (400 otherwise); a user scope_id is not checked.
     cel_expression:
       type: string
       description: CEL condition over the request as the routing rules left it; empty takes every request in the scope. Cannot use complexity_tier. Sent without query, it clears the stored builder state.

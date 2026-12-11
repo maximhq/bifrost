@@ -185,19 +185,14 @@ async function createDbClient(url) {
 const URL_TABLE_MAP = [
   // ── Specific (id-bearing) patterns — matched before collection patterns ────
 
+  // Entity records are keyed by (entity_type, id), so the type segment scopes every query.
   {
-    pattern: /\/api\/governance\/customers\/([^/?#]+)/,
-    table: 'governance_customers', idParam: 1, idColumn: 'id',
+    pattern: /\/api\/governance\/entities\/([^/?#]+)\/([^/?#]+)$/,
+    table: 'governance_entities', idParam: 2, idColumn: 'id',
+    scopeParam: 1, scopeColumn: 'entity_type',
     verifyFields: ['id', 'name'],
-    bodyId:     (b) => b && (b.id || (b.customer && b.customer.id)),
-    bodyFields: (b) => b && (b.customer || b),
-  },
-  {
-    pattern: /\/api\/governance\/teams\/([^/?#]+)/,
-    table: 'governance_teams', idParam: 1, idColumn: 'id',
-    verifyFields: ['id', 'name', 'customer_id'],
-    bodyId:     (b) => b && (b.id || (b.team && b.team.id)),
-    bodyFields: (b) => b && (b.team || b),
+    bodyId:     (b) => b && (b.id || (b.entity && b.entity.id)),
+    bodyFields: (b) => b && (b.entity || b),
   },
   {
     pattern: /\/api\/governance\/virtual-keys\/([^/?#]+)/,
@@ -267,18 +262,12 @@ const URL_TABLE_MAP = [
   // ── Collection / aggregate endpoints ──────────────────────────────────────
 
   {
-    pattern: /\/api\/governance\/customers$/,
-    table: 'governance_customers', idParam: null, idColumn: 'id',
+    pattern: /\/api\/governance\/entities\/([^/?#]+)$/,
+    table: 'governance_entities', idParam: null, idColumn: 'id',
+    scopeParam: 1, scopeColumn: 'entity_type',
     verifyFields: ['id', 'name'],
-    bodyId:     (b) => b && (b.id || (b.customer && b.customer.id)),
-    bodyFields: (b) => b && (b.customer || b),
-  },
-  {
-    pattern: /\/api\/governance\/teams$/,
-    table: 'governance_teams', idParam: null, idColumn: 'id',
-    verifyFields: ['id', 'name', 'customer_id'],
-    bodyId:     (b) => b && (b.id || (b.team && b.team.id)),
-    bodyFields: (b) => b && (b.team || b),
+    bodyId:     (b) => b && (b.id || (b.entity && b.entity.id)),
+    bodyFields: (b) => b && (b.entity || b),
   },
   {
     pattern: /\/api\/governance\/virtual-keys$/,
@@ -412,7 +401,11 @@ function matchMapping(urlPath) {
   });
   for (const mapping of sorted) {
     const m = urlPath.match(mapping.pattern);
-    if (m) return { mapping, urlId: mapping.idParam !== null ? m[mapping.idParam] : null };
+    if (!m) continue;
+    const urlId = mapping.idParam !== null ? m[mapping.idParam] : null;
+    // A scoped mapping is bound to the URL's scope value so every query filters on it.
+    if (mapping.scopeColumn) return { mapping: { ...mapping, scope: decodeURIComponent(m[mapping.scopeParam]) }, urlId };
+    return { mapping, urlId };
   }
   return null;
 }
@@ -477,50 +470,68 @@ function pad(str, len) {
 
 // ─── Verification handlers ────────────────────────────────────────────────────
 
+/**
+ * Build the WHERE clause for a mapping: the id column when an id is given, plus the
+ * scope column for mappings bound to a URL scope (e.g. an entity type).
+ */
+function keyFilter(m, id) {
+  const clauses = [];
+  const params = [];
+  if (id != null) { params.push(id); clauses.push(`${m.idColumn} = $${params.length}`); }
+  if (m.scopeColumn && m.scope != null) { params.push(m.scope); clauses.push(`${m.scopeColumn} = $${params.length}`); }
+  return { where: clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '', params };
+}
+
+/** Describe a mapping's key for result messages. */
+function keyLabel(m, id) {
+  return m.scopeColumn && m.scope != null ? `${m.scopeColumn}=${m.scope} ${m.idColumn}=${id}` : `${m.idColumn}=${id}`;
+}
+
 async function verifyCreated(db, m, id, body, name) {
   if (!id) return { name, result: 'SKIP', detail: 'No record ID in response' };
   const selectCols = m.jsonBlobColumn ? m.jsonBlobColumn
     : (m.verifyFields.length ? m.verifyFields.join(', ') : m.idColumn);
-  const { rows } = await db.query(
-    `SELECT ${selectCols} FROM ${m.table} WHERE ${m.idColumn} = $1`, [id]);
-  if (!rows.length) return { name, result: 'FAIL', detail: `Row NOT found in ${m.table} where ${m.idColumn}=${id}` };
+  const key = keyFilter(m, id);
+  const { rows } = await db.query(`SELECT ${selectCols} FROM ${m.table}${key.where}`, key.params);
+  if (!rows.length) return { name, result: 'FAIL', detail: `Row NOT found in ${m.table} where ${keyLabel(m, id)}` };
   const mm = m.jsonBlobColumn
     ? checkJsonBlobMismatches(rows[0], m.jsonBlobColumn, m.bodyFields(body), m.verifyFields)
     : checkFieldMismatches(rows[0], m.bodyFields(body), m.verifyFields);
   if (mm.length) return { name, result: 'FAIL', detail: `Field mismatch: ${mm.join(', ')}` };
-  return { name, result: 'PASS', detail: `Row created in ${m.table}: ${m.idColumn}=${id}` };
+  return { name, result: 'PASS', detail: `Row created in ${m.table}: ${keyLabel(m, id)}` };
 }
 
 async function verifyExists(db, m, id, body, name) {
   if (!id) {
-    const { rows } = await db.query(`SELECT COUNT(*) AS cnt FROM ${m.table}`, []);
+    const key = keyFilter(m, null);
+    const { rows } = await db.query(`SELECT COUNT(*) AS cnt FROM ${m.table}${key.where}`, key.params);
     const cnt = rows[0].cnt !== undefined ? rows[0].cnt : rows[0].count;
     return { name, result: 'PASS', detail: `${m.table} accessible, ${cnt} rows` };
   }
   const selectCols = m.jsonBlobColumn ? m.jsonBlobColumn
     : (m.verifyFields.length ? m.verifyFields.join(', ') : m.idColumn);
-  const { rows } = await db.query(
-    `SELECT ${selectCols} FROM ${m.table} WHERE ${m.idColumn} = $1`, [id]);
-  if (!rows.length) return { name, result: 'FAIL', detail: `Row NOT found in ${m.table} where ${m.idColumn}=${id}` };
+  const key = keyFilter(m, id);
+  const { rows } = await db.query(`SELECT ${selectCols} FROM ${m.table}${key.where}`, key.params);
+  if (!rows.length) return { name, result: 'FAIL', detail: `Row NOT found in ${m.table} where ${keyLabel(m, id)}` };
   const mm = m.jsonBlobColumn
     ? checkJsonBlobMismatches(rows[0], m.jsonBlobColumn, m.bodyFields(body), m.verifyFields)
     : checkFieldMismatches(rows[0], m.bodyFields(body), m.verifyFields);
   if (mm.length) return { name, result: 'FAIL', detail: `Field mismatch: ${mm.join(', ')}` };
-  return { name, result: 'PASS', detail: `Record verified in ${m.table}: ${m.idColumn}=${id}` };
+  return { name, result: 'PASS', detail: `Record verified in ${m.table}: ${keyLabel(m, id)}` };
 }
 
 async function verifyUpdated(db, m, id, body, name) {
   if (!id) return { name, result: 'SKIP', detail: 'No record ID in response' };
   const selectCols = m.jsonBlobColumn ? m.jsonBlobColumn
     : (m.verifyFields.length ? m.verifyFields.join(', ') : m.idColumn);
-  const { rows } = await db.query(
-    `SELECT ${selectCols} FROM ${m.table} WHERE ${m.idColumn} = $1`, [id]);
-  if (!rows.length) return { name, result: 'FAIL', detail: `Row NOT found in ${m.table} where ${m.idColumn}=${id}` };
+  const key = keyFilter(m, id);
+  const { rows } = await db.query(`SELECT ${selectCols} FROM ${m.table}${key.where}`, key.params);
+  if (!rows.length) return { name, result: 'FAIL', detail: `Row NOT found in ${m.table} where ${keyLabel(m, id)}` };
   const mm = m.jsonBlobColumn
     ? checkJsonBlobMismatches(rows[0], m.jsonBlobColumn, m.bodyFields(body), m.verifyFields)
     : checkFieldMismatches(rows[0], m.bodyFields(body), m.verifyFields);
   if (mm.length) return { name, result: 'FAIL', detail: `Update NOT reflected: ${mm.join(', ')}` };
-  return { name, result: 'PASS', detail: `Record updated in ${m.table}: ${m.idColumn}=${id}` };
+  return { name, result: 'PASS', detail: `Record updated in ${m.table}: ${keyLabel(m, id)}` };
 }
 
 /** Verify a single-row table was updated (no id in URL). SELECT LIMIT 1 and compare. */
@@ -537,11 +548,11 @@ async function verifyUpdatedSingleRow(db, table, idColumn, verifyFields, bodyFie
 
 async function verifyDeleted(db, m, id, name) {
   if (!id) return { name, result: 'SKIP', detail: 'No record ID extractable from DELETE URL' };
-  const { rows } = await db.query(
-    `SELECT COUNT(*) AS cnt FROM ${m.table} WHERE ${m.idColumn} = $1`, [id]);
+  const key = keyFilter(m, id);
+  const { rows } = await db.query(`SELECT COUNT(*) AS cnt FROM ${m.table}${key.where}`, key.params);
   const cnt = parseInt(rows[0].cnt !== undefined ? rows[0].cnt : rows[0].count, 10);
-  if (cnt > 0) return { name, result: 'FAIL', detail: `Row still exists in ${m.table}: ${m.idColumn}=${id}` };
-  return { name, result: 'PASS', detail: `Row removed from ${m.table}: ${m.idColumn}=${id}` };
+  if (cnt > 0) return { name, result: 'FAIL', detail: `Row still exists in ${m.table}: ${keyLabel(m, id)}` };
+  return { name, result: 'PASS', detail: `Row removed from ${m.table}: ${keyLabel(m, id)}` };
 }
 
 async function runVerification(db, method, mapping, id, body, name) {

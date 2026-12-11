@@ -629,7 +629,8 @@ func TestModelRouterCreateRefusals(t *testing.T) {
 	}{
 		{"a condition that does not compile", withRouting(`{"scope":"global","cel_expression":"model ==","priority":9}`), fasthttp.StatusBadRequest, "invalid CEL expression"},
 		{"a condition that uses complexity_tier", withRouting(`{"scope":"global","cel_expression":"complexity_tier == \"SIMPLE\"","priority":9}`), fasthttp.StatusBadRequest, "complexity_tier"},
-		{"an unknown scope", withRouting(`{"scope":"org","priority":9}`), fasthttp.StatusBadRequest, "invalid scope"},
+		{"a scope that cannot name an entity type", withRouting(`{"scope":"Org-Unit","priority":9}`), fasthttp.StatusBadRequest, "invalid scope"},
+		{"an entity type that does not exist", withRouting(`{"scope":"region","scope_id":"emea","priority":9}`), fasthttp.StatusBadRequest, "entity type 'region' not found"},
 		{"a team scope without scope_id", withRouting(`{"scope":"team","priority":9}`), fasthttp.StatusBadRequest, "scope_id is required"},
 		{"a team scope with a blank scope_id", withRouting(`{"scope":"team","scope_id":"  ","priority":9}`), fasthttp.StatusBadRequest, "scope_id is required"},
 		{"a team that does not exist", withRouting(`{"scope":"team","scope_id":"no-such-team","priority":9}`), fasthttp.StatusBadRequest, "team 'no-such-team' not found"},

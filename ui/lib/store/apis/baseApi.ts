@@ -176,8 +176,6 @@ export const baseApi = createApi({
 		"Config",
 		"CacheConfig",
 		"VirtualKeys",
-		"Teams",
-		"Customers",
 		"EntityMembers",
 		"UserEntities",
 		"EntityTypes",
@@ -225,11 +223,10 @@ export const baseApi = createApi({
 		"Versions",
 		"Sessions",
 		"AccessProfiles",
-		// The profile a team, business unit or customer holds. Separate from AccessProfiles so
-		// attaching to one entity does not refetch every template list on the page.
+		// The profile an entity record holds. Separate from AccessProfiles so attaching to one
+		// record does not refetch every template list on the page.
 		"EntityAccessProfiles",
 		"Projects",
-		"BusinessUnits",
 		"PromptDeployments",
 		"AuthType",
 		"MCPSessions",

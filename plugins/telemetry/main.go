@@ -109,6 +109,7 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 		MetricsEnabled           *bool               `json:"metrics_enabled,omitempty"`
 		OverheadBreakdownEnabled *bool               `json:"overhead_breakdown_enabled,omitempty"`
 		UserLabelsEnabled        *bool               `json:"user_labels_enabled,omitempty"`
+		EntityLabelTypes         []string            `json:"entity_label_types,omitempty"`
 		PushGateway              *pushGatewayStorage `json:"push_gateway,omitempty"`
 	}
 	storage := configStorage{
@@ -116,6 +117,7 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 		MetricsEnabled:           c.MetricsEnabled,
 		OverheadBreakdownEnabled: c.OverheadBreakdownEnabled,
 		UserLabelsEnabled:        c.UserLabelsEnabled,
+		EntityLabelTypes:         c.EntityLabelTypes,
 	}
 	if c.PushGateway != nil {
 		pgw := &pushGatewayStorage{
@@ -223,6 +225,7 @@ type PrometheusPlugin struct {
 	RelayCostTotal                 *prometheus.CounterVec
 	relayCustomLabels              []string // custom labels on the relay metrics, after the relay labels
 	customLabels                   []string
+	entityLabelTypes               []string // entity types with an entity_<type> label, in label order
 
 	defaultHTTPLabels    []string
 	defaultBifrostLabels []string
@@ -269,6 +272,9 @@ type Config struct {
 	// Adds user_id and user_name labels. Off by default: unbounded values
 	// multiply series, and Prometheus cannot drop a label afterwards.
 	UserLabelsEnabled *bool `json:"user_labels_enabled,omitempty"`
+	// Entity type slugs that each get an entity_<type> label holding the request's record names.
+	// Empty by default: every listed type multiplies series by its record count.
+	EntityLabelTypes []string `json:"entity_label_types,omitempty"`
 }
 
 // Keep in sync with plugins/otel/metrics.go's identical arrays so the Prometheus
@@ -428,6 +434,10 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		defaultBifrostLabels = append(defaultBifrostLabels, userLabelNames...)
 		logger.Warn("telemetry plugin: user_labels_enabled multiplies metric series by end-user count; monitor Prometheus memory")
 	}
+
+	entityLabelTypes := resolveEntityLabelTypes(config.EntityLabelTypes, logger)
+	entityLabels := entityLabelNames(entityLabelTypes)
+	defaultBifrostLabels = append(defaultBifrostLabels, entityLabels...)
 
 	filteredCustomLabels, ignoredCustomLabels := schemas.FilterCustomLabels(config.CustomLabels, defaultBifrostLabels, defaultHTTPLabels, defaultMCPLabelNames, perMetricLabelNames)
 	for _, label := range ignoredCustomLabels {
@@ -730,7 +740,7 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 
 	// Mirrors the OTel semconv metric mcp.client.operation.duration. _count gives
 	// tool-call volume and error_type the error rate, so no separate MCP counters.
-	defaultMCPLabels := append([]string(nil), defaultMCPLabelNames...)
+	defaultMCPLabels := append(append([]string(nil), defaultMCPLabelNames...), entityLabels...)
 	bifrostMCPToolDuration := factory.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Name:    "bifrost_mcp_client_operation_duration_seconds",
@@ -744,7 +754,7 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		Name:    "bifrost_a2a_client_operation_duration_seconds",
 		Help:    "Duration of an A2A operation as observed by Bifrost.",
 		Buckets: mcpOperationDurationBuckets,
-	}, a2aMetricLabelNames)
+	}, append(append([]string(nil), a2aMetricLabelNames...), entityLabels...))
 
 	// Relay calls are plain HTTP round trips; _count gives volume and error_type the error rate.
 	// They carry the custom labels (x-bf-dim-* dimensions) as the LLM metrics do, except one that
@@ -755,7 +765,8 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 			relayCustomLabels = append(relayCustomLabels, label)
 		}
 	}
-	relayLabels := append(append(make([]string, 0, len(relayMetricLabelNames)+len(relayCustomLabels)), relayMetricLabelNames...), relayCustomLabels...)
+	relayLabels := make([]string, 0, len(relayMetricLabelNames)+len(entityLabels)+len(relayCustomLabels))
+	relayLabels = append(append(append(relayLabels, relayMetricLabelNames...), entityLabels...), relayCustomLabels...)
 	// The relay latency metrics use the LLM latency buckets, as a passthrough call's metrics do, so a
 	// long stream (a speech or a report) is not folded into a 300s top bucket.
 	relayDuration := factory.NewHistogramVec(prometheus.HistogramOpts{
@@ -822,6 +833,7 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		RelayCostTotal:                 relayCost,
 		relayCustomLabels:              relayCustomLabels,
 		customLabels:                   filteredCustomLabels,
+		entityLabelTypes:               entityLabelTypes,
 		defaultHTTPLabels:              defaultHTTPLabels,
 		defaultBifrostLabels:           defaultBifrostLabels,
 		defaultMCPLabels:               defaultMCPLabels,
@@ -1146,6 +1158,19 @@ func swapActiveRequest(ctx *schemas.BifrostContext, requestType schemas.RequestT
 	return held, ok
 }
 
+// applyEntityLabels sets each entity_<type> label to the names of the request's records of that
+// type, as one canonical comma-joined value like team_name. A type the request has no record of is
+// left empty. Nothing is read when no type is configured.
+func (p *PrometheusPlugin) applyEntityLabels(ctx *schemas.BifrostContext, labelValues map[string]string) {
+	if len(p.entityLabelTypes) == 0 {
+		return
+	}
+	sets := schemas.EntityAttrSets(schemas.ContextEntityRefs(ctx))
+	for _, entityType := range p.entityLabelTypes {
+		labelValues[entityLabelName(entityType)] = entitySetNames(sets, entityType)
+	}
+}
+
 // applyCustomLabels resolves each configured custom label into labelValues.
 // Resolution order (first match wins):
 //  1. x-bf-dim-* headers (canonical; BifrostContextKeyDimensions)
@@ -1230,6 +1255,7 @@ func (p *PrometheusPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 		"project_id":         bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceProjectID),
 		"project_name":       bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceProjectName),
 	}
+	p.applyEntityLabels(ctx, labelValues)
 	p.applyCustomLabels(ctx, labelValues)
 
 	promLabelValues := getPrometheusLabelValues(append(p.defaultMCPLabels, p.customLabels...), labelValues)
@@ -1407,7 +1433,8 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		labelValues["user_name"] = bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyUserName)
 	}
 
-	// Get all custom prometheus labels from context BEFORE the goroutine.
+	// Get the entity and custom prometheus labels from context BEFORE the goroutine.
+	p.applyEntityLabels(ctx, labelValues)
 	p.applyCustomLabels(ctx, labelValues)
 
 	// Get label values in the correct order (cache_type will be handled separately for cache hits)
