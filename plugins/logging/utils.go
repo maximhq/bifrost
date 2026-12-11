@@ -724,7 +724,7 @@ func retryOnNotFound(ctx context.Context, operation func() error) error {
 // returns nil for every other request kind. The request for the type must be set with non-nil
 // Params, as every converter guarantees. PreLLMHook and passthrough log parsing both use it, so a
 // parsed passthrough row records the same fields as a typed request. A request's tools are logged
-// once, in its params, as the client sent them.
+// once, in its params.
 func textRequestParams(request *schemas.BifrostRequest) interface{} {
 	switch request.RequestType {
 	case schemas.TextCompletionRequest, schemas.TextCompletionStreamRequest:
