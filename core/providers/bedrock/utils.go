@@ -3998,6 +3998,33 @@ func buildBedrockServerToolChoice(params *schemas.ChatParameters, filtered []sch
 	return json.RawMessage(bytes), true
 }
 
+// hasServerToolDefinitions reports whether additionalModelRequestFields.tools carries at least
+// one tool definition. A present but empty list is not a definition, and Anthropic rejects
+// tool_choice when the request has no tools.
+func hasServerToolDefinitions(bedrockReq *BedrockConverseRequest) bool {
+	if bedrockReq.AdditionalModelRequestFields == nil {
+		return false
+	}
+	raw, ok := bedrockReq.AdditionalModelRequestFields.Get("tools")
+	if !ok || raw == nil {
+		return false
+	}
+	switch tools := raw.(type) {
+	case []json.RawMessage:
+		for _, tool := range tools {
+			if len(bytes.TrimSpace(tool)) > 0 {
+				return true
+			}
+		}
+		return false
+	case []interface{}:
+		return len(tools) > 0
+	case []string:
+		return len(tools) > 0
+	}
+	return true
+}
+
 // applyBedrockParallelToolUse carries parallel_tool_calls=false to Claude, which Converse can
 // only express as additionalModelRequestFields.tool_choice.disable_parallel_tool_use.
 func applyBedrockParallelToolUse(bedrockReq *BedrockConverseRequest) {
@@ -4005,7 +4032,7 @@ func applyBedrockParallelToolUse(bedrockReq *BedrockConverseRequest) {
 	if _, ok := bedrockReq.AdditionalModelRequestFields.Get("tool_choice"); ok {
 		return
 	}
-	_, hasServerTools := bedrockReq.AdditionalModelRequestFields.Get("tools")
+	hasServerTools := hasServerToolDefinitions(bedrockReq)
 	hasTools := bedrockReq.ToolConfig != nil && len(bedrockReq.ToolConfig.Tools) > 0
 	if !hasTools && !hasServerTools {
 		return
@@ -4048,7 +4075,7 @@ func applyBedrockToolChoiceNone(bedrockReq *BedrockConverseRequest) {
 	if _, ok := bedrockReq.AdditionalModelRequestFields.Get("tool_choice"); ok {
 		return
 	}
-	_, hasServerTools := bedrockReq.AdditionalModelRequestFields.Get("tools")
+	hasServerTools := hasServerToolDefinitions(bedrockReq)
 	hasTools := bedrockReq.ToolConfig != nil && len(bedrockReq.ToolConfig.Tools) > 0
 	if !hasTools && !hasServerTools {
 		return

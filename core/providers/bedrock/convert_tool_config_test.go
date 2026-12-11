@@ -1503,6 +1503,36 @@ func TestToBedrockResponsesRequest_ToolChoiceNoneWithoutTools(t *testing.T) {
 	}
 }
 
+// An empty tunneled tools list carries no definition, so the field must stay absent: the
+// tunneled key existing is not enough for Converse to accept tool_choice next to it.
+func TestToBedrockResponsesRequest_ToolChoiceNoneSkipsEmptyTunneledTools(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Bedrock,
+		Model:    "global.anthropic.claude-sonnet-4-6",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Say hello.")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
+			ExtraParams: map[string]any{
+				"additionalModelRequestFieldPaths": map[string]any{"tools": []any{}},
+			},
+		},
+	}
+	out, err := ToBedrockResponsesRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+	}
+	if out.ToolConfig != nil && len(out.ToolConfig.Tools) > 0 {
+		t.Fatalf("expected no tool config, got %d tools", len(out.ToolConfig.Tools))
+	}
+	if got := converseToolChoiceField(t, out); got != nil {
+		t.Errorf("tool_choice = %v on a request whose only tools list is empty, want the field absent", got)
+	}
+}
+
 // A tool_choice the caller forwarded through additionalModelRequestFieldPaths wins over
 // the synthesized one, the same way applyBedrockParallelToolUse leaves it alone.
 func TestToBedrockResponsesRequest_ToolChoiceNoneLeavesCallerField(t *testing.T) {
