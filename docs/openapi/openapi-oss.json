@@ -224,6 +224,10 @@
     {
       "name": "Relays",
       "description": "Relays to non-LLM HTTP APIs - endpoint management, usage preview, Relay Logs and the /relay data plane"
+    },
+    {
+      "name": "User Provisioning",
+      "description": "SSO / SCIM identity provider configuration, mapping rules and identity reconcile (Enterprise)"
     }
   ],
   "paths": {

@@ -224,6 +224,10 @@
     {
       "name": "Relays",
       "description": "Relays to non-LLM HTTP APIs - endpoint management, usage preview, Relay Logs and the /relay data plane"
+    },
+    {
+      "name": "User Provisioning",
+      "description": "SSO / SCIM identity provider configuration, mapping rules and identity reconcile (Enterprise)"
     }
   ],
   "paths": {
@@ -79701,6 +79705,2350 @@
           },
           "404": {
             "description": "The provider has not been configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/scim/providers": {
+      "get": {
+        "operationId": "listIdentityProviders",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `UserProvisioning:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "List identity providers",
+        "description": "Returns every stored SSO / SCIM identity provider with its full\nconfiguration, including its mapping rules. Secrets are never returned:\na literal secret comes back as `\"[REDACTED]\"`, and an env or vault\nreference as `{\"value\": \"[REDACTED]\", \"ref\": \"env.VAR\", \"type\": \"env\"}`.\nRole, access profile and project rules carry both the stored id and the\nentity's current name.\n",
+        "tags": [
+          "User Provisioning"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The stored providers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "providers"
+                  ],
+                  "properties": {
+                    "providers": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "integer"
+                          },
+                          "name": {
+                            "type": "string",
+                            "description": "The provider key, for example `entra`."
+                          },
+                          "enabled": {
+                            "type": "boolean",
+                            "description": "Whether this is the active sign-in provider. At most one provider is enabled."
+                          },
+                          "config": {
+                            "type": "object",
+                            "description": "The provider's configuration. Provider-specific connection fields (tenant\nID, client ID, issuer URL and so on) are listed in each identity provider's\nsetup guide; the fields below are the ones shared by every provider. Fields\nthis schema does not list are kept as sent.\n",
+                            "additionalProperties": true,
+                            "properties": {
+                              "clientSecret": {
+                                "description": "A secret in the provider config. Send a literal string, an env or vault\nreference (`\"env.VAR\"`, or `{\"type\": \"env\", \"ref\": \"env.VAR\"}`), or the\nmasked value a GET returned to keep the stored secret. Responses never\nreturn the secret: a literal comes back as `\"[REDACTED]\"` and a reference\nas `{\"value\": \"[REDACTED]\", \"ref\": \"env.VAR\", \"type\": \"env\"}`.\n",
+                                "oneOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "value": {
+                                        "type": "string",
+                                        "description": "The literal value, or `[REDACTED]` in a response. Ignored for env and vault references."
+                                      },
+                                      "ref": {
+                                        "type": "string",
+                                        "description": "The reference, for example `env.ENTRA_CLIENT_SECRET` or `vault.path/to/secret`."
+                                      },
+                                      "type": {
+                                        "type": "string",
+                                        "enum": [
+                                          "env",
+                                          "vault",
+                                          "plain_text"
+                                        ]
+                                      }
+                                    }
+                                  }
+                                ]
+                              },
+                              "provisioningToken": {
+                                "description": "A secret in the provider config. Send a literal string, an env or vault\nreference (`\"env.VAR\"`, or `{\"type\": \"env\", \"ref\": \"env.VAR\"}`), or the\nmasked value a GET returned to keep the stored secret. Responses never\nreturn the secret: a literal comes back as `\"[REDACTED]\"` and a reference\nas `{\"value\": \"[REDACTED]\", \"ref\": \"env.VAR\", \"type\": \"env\"}`.\n",
+                                "oneOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "value": {
+                                        "type": "string",
+                                        "description": "The literal value, or `[REDACTED]` in a response. Ignored for env and vault references."
+                                      },
+                                      "ref": {
+                                        "type": "string",
+                                        "description": "The reference, for example `env.ENTRA_CLIENT_SECRET` or `vault.path/to/secret`."
+                                      },
+                                      "type": {
+                                        "type": "string",
+                                        "enum": [
+                                          "env",
+                                          "vault",
+                                          "plain_text"
+                                        ]
+                                      }
+                                    }
+                                  }
+                                ]
+                              },
+                              "claimScimAttributes": {
+                                "type": "object",
+                                "additionalProperties": true,
+                                "description": "Claim name -> `{attributeType, attributeValue}`. A non-empty map turns\nSCIM provisioning on. Saving the provider with this map empty or\nmissing turns SCIM provisioning off and deletes the stored\nprovisioning token.\n"
+                              },
+                              "attributeRoleMappings": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "description": "Maps a claim value to a role. Name the role by `roleId`, by `role` (matched\ncase-insensitively), or both. When `roleId` is set it wins and `role` is\nreplaced with the role's current name.\n",
+                                  "required": [
+                                    "attribute",
+                                    "value"
+                                  ],
+                                  "properties": {
+                                    "attribute": {
+                                      "type": "string",
+                                      "description": "The claim or SCIM attribute to read, for example `groups`."
+                                    },
+                                    "value": {
+                                      "type": "string",
+                                      "description": "The value to match. `${*}` matches any text."
+                                    },
+                                    "roleId": {
+                                      "type": "integer",
+                                      "description": "The role's id. A rule whose id does not exist is not saved, even when `role` names a role that does."
+                                    },
+                                    "role": {
+                                      "type": "string",
+                                      "description": "The role's name."
+                                    }
+                                  }
+                                }
+                              },
+                              "attributeTeamMappings": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "description": "Maps a claim value to a team, by team name. All matching rules apply.",
+                                  "required": [
+                                    "attribute",
+                                    "value",
+                                    "team"
+                                  ],
+                                  "properties": {
+                                    "attribute": {
+                                      "type": "string"
+                                    },
+                                    "value": {
+                                      "type": "string"
+                                    },
+                                    "team": {
+                                      "type": "string"
+                                    }
+                                  }
+                                }
+                              },
+                              "attributeBusinessUnitMappings": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "description": "Maps a claim value to a business unit, by name. All matching rules apply.",
+                                  "required": [
+                                    "attribute",
+                                    "value",
+                                    "business_unit"
+                                  ],
+                                  "properties": {
+                                    "attribute": {
+                                      "type": "string"
+                                    },
+                                    "value": {
+                                      "type": "string"
+                                    },
+                                    "business_unit": {
+                                      "type": "string"
+                                    }
+                                  }
+                                }
+                              },
+                              "attributeAccessProfileMappings": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "description": "Maps a claim value to an access profile. Name the profile by\n`accessProfileId`, by `accessProfile` (matched case-insensitively), or\nboth; when the id is set it wins.\n",
+                                  "required": [
+                                    "attribute",
+                                    "value"
+                                  ],
+                                  "properties": {
+                                    "attribute": {
+                                      "type": "string"
+                                    },
+                                    "value": {
+                                      "type": "string"
+                                    },
+                                    "accessProfileId": {
+                                      "type": "integer",
+                                      "description": "The access profile's id. A rule whose id does not exist is not saved."
+                                    },
+                                    "accessProfile": {
+                                      "type": "string"
+                                    }
+                                  }
+                                }
+                              },
+                              "attributeProjectMappings": {
+                                "type": "array",
+                                "description": "Project rules. See [Replace identity provider project rules](/api-reference/projects/replace-identity-provider-project-rules).",
+                                "items": {
+                                  "type": "object",
+                                  "description": "One attribute-to-project rule. A user whose claim or SCIM attribute `attribute` matches `value` is added to the project. Every matching rule applies, so a user can land in several projects.",
+                                  "required": [
+                                    "attribute",
+                                    "value"
+                                  ],
+                                  "properties": {
+                                    "attribute": {
+                                      "type": "string",
+                                      "description": "The claim or SCIM attribute the rule reads, such as `groups` or `department`."
+                                    },
+                                    "value": {
+                                      "type": "string",
+                                      "description": "What the attribute must hold: an exact value, `*` for any non-empty value, or a pattern using `${*}`, such as `eng-${*}`."
+                                    },
+                                    "projectId": {
+                                      "type": "string",
+                                      "description": "The project's id, the reference matching uses. In a request, send this, `project`, or both; when both are sent, the id wins. Always set in a response."
+                                    },
+                                    "project": {
+                                      "type": "string",
+                                      "description": "The project's name. In a request it is matched against project names, ignoring case. In a response it is the project's current name, for display only, and is empty when the project no longer exists."
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          "created_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "updated_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/scim/providers/{name}": {
+      "get": {
+        "operationId": "getIdentityProvider",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `UserProvisioning:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Get identity provider",
+        "description": "Returns one identity provider with its full configuration, masked the\nsame way as [List identity providers](/api-reference/user-provisioning/list-identity-providers).\nReturns `null` with status `200` when the provider has not been configured.\n",
+        "tags": [
+          "User Provisioning"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "Identity provider key, for example `okta`, `entra`, `keycloak`, `google`, `auth0`, `zitadel`, `sailpoint` or `generic`. Matched case-insensitively.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The provider, or `null` when it has not been configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string",
+                      "description": "The provider key, for example `entra`."
+                    },
+                    "enabled": {
+                      "type": "boolean",
+                      "description": "Whether this is the active sign-in provider. At most one provider is enabled."
+                    },
+                    "config": {
+                      "type": "object",
+                      "description": "The provider's configuration. Provider-specific connection fields (tenant\nID, client ID, issuer URL and so on) are listed in each identity provider's\nsetup guide; the fields below are the ones shared by every provider. Fields\nthis schema does not list are kept as sent.\n",
+                      "additionalProperties": true,
+                      "properties": {
+                        "clientSecret": {
+                          "description": "A secret in the provider config. Send a literal string, an env or vault\nreference (`\"env.VAR\"`, or `{\"type\": \"env\", \"ref\": \"env.VAR\"}`), or the\nmasked value a GET returned to keep the stored secret. Responses never\nreturn the secret: a literal comes back as `\"[REDACTED]\"` and a reference\nas `{\"value\": \"[REDACTED]\", \"ref\": \"env.VAR\", \"type\": \"env\"}`.\n",
+                          "oneOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "description": "The literal value, or `[REDACTED]` in a response. Ignored for env and vault references."
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "description": "The reference, for example `env.ENTRA_CLIENT_SECRET` or `vault.path/to/secret`."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env",
+                                    "vault",
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        "provisioningToken": {
+                          "description": "A secret in the provider config. Send a literal string, an env or vault\nreference (`\"env.VAR\"`, or `{\"type\": \"env\", \"ref\": \"env.VAR\"}`), or the\nmasked value a GET returned to keep the stored secret. Responses never\nreturn the secret: a literal comes back as `\"[REDACTED]\"` and a reference\nas `{\"value\": \"[REDACTED]\", \"ref\": \"env.VAR\", \"type\": \"env\"}`.\n",
+                          "oneOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "description": "The literal value, or `[REDACTED]` in a response. Ignored for env and vault references."
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "description": "The reference, for example `env.ENTRA_CLIENT_SECRET` or `vault.path/to/secret`."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env",
+                                    "vault",
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        "claimScimAttributes": {
+                          "type": "object",
+                          "additionalProperties": true,
+                          "description": "Claim name -> `{attributeType, attributeValue}`. A non-empty map turns\nSCIM provisioning on. Saving the provider with this map empty or\nmissing turns SCIM provisioning off and deletes the stored\nprovisioning token.\n"
+                        },
+                        "attributeRoleMappings": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "description": "Maps a claim value to a role. Name the role by `roleId`, by `role` (matched\ncase-insensitively), or both. When `roleId` is set it wins and `role` is\nreplaced with the role's current name.\n",
+                            "required": [
+                              "attribute",
+                              "value"
+                            ],
+                            "properties": {
+                              "attribute": {
+                                "type": "string",
+                                "description": "The claim or SCIM attribute to read, for example `groups`."
+                              },
+                              "value": {
+                                "type": "string",
+                                "description": "The value to match. `${*}` matches any text."
+                              },
+                              "roleId": {
+                                "type": "integer",
+                                "description": "The role's id. A rule whose id does not exist is not saved, even when `role` names a role that does."
+                              },
+                              "role": {
+                                "type": "string",
+                                "description": "The role's name."
+                              }
+                            }
+                          }
+                        },
+                        "attributeTeamMappings": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "description": "Maps a claim value to a team, by team name. All matching rules apply.",
+                            "required": [
+                              "attribute",
+                              "value",
+                              "team"
+                            ],
+                            "properties": {
+                              "attribute": {
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "string"
+                              },
+                              "team": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "attributeBusinessUnitMappings": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "description": "Maps a claim value to a business unit, by name. All matching rules apply.",
+                            "required": [
+                              "attribute",
+                              "value",
+                              "business_unit"
+                            ],
+                            "properties": {
+                              "attribute": {
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "string"
+                              },
+                              "business_unit": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "attributeAccessProfileMappings": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "description": "Maps a claim value to an access profile. Name the profile by\n`accessProfileId`, by `accessProfile` (matched case-insensitively), or\nboth; when the id is set it wins.\n",
+                            "required": [
+                              "attribute",
+                              "value"
+                            ],
+                            "properties": {
+                              "attribute": {
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "string"
+                              },
+                              "accessProfileId": {
+                                "type": "integer",
+                                "description": "The access profile's id. A rule whose id does not exist is not saved."
+                              },
+                              "accessProfile": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "attributeProjectMappings": {
+                          "type": "array",
+                          "description": "Project rules. See [Replace identity provider project rules](/api-reference/projects/replace-identity-provider-project-rules).",
+                          "items": {
+                            "type": "object",
+                            "description": "One attribute-to-project rule. A user whose claim or SCIM attribute `attribute` matches `value` is added to the project. Every matching rule applies, so a user can land in several projects.",
+                            "required": [
+                              "attribute",
+                              "value"
+                            ],
+                            "properties": {
+                              "attribute": {
+                                "type": "string",
+                                "description": "The claim or SCIM attribute the rule reads, such as `groups` or `department`."
+                              },
+                              "value": {
+                                "type": "string",
+                                "description": "What the attribute must hold: an exact value, `*` for any non-empty value, or a pattern using `${*}`, such as `eng-${*}`."
+                              },
+                              "projectId": {
+                                "type": "string",
+                                "description": "The project's id, the reference matching uses. In a request, send this, `project`, or both; when both are sent, the id wins. Always set in a response."
+                              },
+                              "project": {
+                                "type": "string",
+                                "description": "The project's name. In a request it is matched against project names, ignoring case. In a response it is the project's current name, for display only, and is empty when the project no longer exists."
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "created_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "updated_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "updateIdentityProvider",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `UserProvisioning:Update` | RBAC role or API key scope |\n| `UserProvisioning:Create` | Also needed when the body asks for a `reconcile` |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Update identity provider",
+        "description": "Replaces an existing identity provider's configuration. Fields left out\nof `config` are removed, so read the provider first, change what you\nneed, and send the whole configuration back.\n\n- **`enabled`**: send `true` to keep the provider active. A missing value\n  counts as `false` and disables it.\n- **Secrets**: a masked value sent back as GET returned it keeps the\n  stored secret. An env or vault reference is saved as the reference and\n  read from the environment when the configuration loads; its `value` is\n  ignored.\n- **`provisioningToken`**: when left out, or sent back masked, the stored\n  token is kept.\n- **`claimScimAttributes`**: a save with this map empty or missing turns\n  SCIM provisioning off and deletes the stored provisioning token, so send\n  it back unchanged.\n- **Mapping rules**: role and access profile rules may name their target\n  by id, by name, or both; the id wins. A rule naming a role, access\n  profile or project that does not exist is not saved, and the response\n  lists it under `skipped_mappings`. Team and business unit rules name\n  their target by name.\n\nThe change applies to running nodes without a restart unless\n`restart_required` is `true`, for example when the provider is enabled or\ndisabled. When `config.json` is the configuration source of truth and\ndeclares `scim_config`, a later change to that section replaces the\nstored provider at the next start; see\n[User provisioning](/enterprise/user-provisioning#managing-the-provider-through-the-api).\n",
+        "tags": [
+          "User Provisioning"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "Identity provider key, for example `okta`, `entra`, `keycloak`, `google`, `auth0`, `zitadel`, `sailpoint` or `generic`. Matched case-insensitively.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "enabled",
+                  "config"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Optional. When sent it must match the provider in the path."
+                  },
+                  "enabled": {
+                    "type": "boolean",
+                    "description": "Send `true` to keep the provider active. A missing value counts as\n`false` and disables the provider.\n"
+                  },
+                  "config": {
+                    "type": "object",
+                    "description": "The provider's configuration. Provider-specific connection fields (tenant\nID, client ID, issuer URL and so on) are listed in each identity provider's\nsetup guide; the fields below are the ones shared by every provider. Fields\nthis schema does not list are kept as sent.\n",
+                    "additionalProperties": true,
+                    "properties": {
+                      "clientSecret": {
+                        "description": "A secret in the provider config. Send a literal string, an env or vault\nreference (`\"env.VAR\"`, or `{\"type\": \"env\", \"ref\": \"env.VAR\"}`), or the\nmasked value a GET returned to keep the stored secret. Responses never\nreturn the secret: a literal comes back as `\"[REDACTED]\"` and a reference\nas `{\"value\": \"[REDACTED]\", \"ref\": \"env.VAR\", \"type\": \"env\"}`.\n",
+                        "oneOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "value": {
+                                "type": "string",
+                                "description": "The literal value, or `[REDACTED]` in a response. Ignored for env and vault references."
+                              },
+                              "ref": {
+                                "type": "string",
+                                "description": "The reference, for example `env.ENTRA_CLIENT_SECRET` or `vault.path/to/secret`."
+                              },
+                              "type": {
+                                "type": "string",
+                                "enum": [
+                                  "env",
+                                  "vault",
+                                  "plain_text"
+                                ]
+                              }
+                            }
+                          }
+                        ]
+                      },
+                      "provisioningToken": {
+                        "description": "A secret in the provider config. Send a literal string, an env or vault\nreference (`\"env.VAR\"`, or `{\"type\": \"env\", \"ref\": \"env.VAR\"}`), or the\nmasked value a GET returned to keep the stored secret. Responses never\nreturn the secret: a literal comes back as `\"[REDACTED]\"` and a reference\nas `{\"value\": \"[REDACTED]\", \"ref\": \"env.VAR\", \"type\": \"env\"}`.\n",
+                        "oneOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "value": {
+                                "type": "string",
+                                "description": "The literal value, or `[REDACTED]` in a response. Ignored for env and vault references."
+                              },
+                              "ref": {
+                                "type": "string",
+                                "description": "The reference, for example `env.ENTRA_CLIENT_SECRET` or `vault.path/to/secret`."
+                              },
+                              "type": {
+                                "type": "string",
+                                "enum": [
+                                  "env",
+                                  "vault",
+                                  "plain_text"
+                                ]
+                              }
+                            }
+                          }
+                        ]
+                      },
+                      "claimScimAttributes": {
+                        "type": "object",
+                        "additionalProperties": true,
+                        "description": "Claim name -> `{attributeType, attributeValue}`. A non-empty map turns\nSCIM provisioning on. Saving the provider with this map empty or\nmissing turns SCIM provisioning off and deletes the stored\nprovisioning token.\n"
+                      },
+                      "attributeRoleMappings": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "description": "Maps a claim value to a role. Name the role by `roleId`, by `role` (matched\ncase-insensitively), or both. When `roleId` is set it wins and `role` is\nreplaced with the role's current name.\n",
+                          "required": [
+                            "attribute",
+                            "value"
+                          ],
+                          "properties": {
+                            "attribute": {
+                              "type": "string",
+                              "description": "The claim or SCIM attribute to read, for example `groups`."
+                            },
+                            "value": {
+                              "type": "string",
+                              "description": "The value to match. `${*}` matches any text."
+                            },
+                            "roleId": {
+                              "type": "integer",
+                              "description": "The role's id. A rule whose id does not exist is not saved, even when `role` names a role that does."
+                            },
+                            "role": {
+                              "type": "string",
+                              "description": "The role's name."
+                            }
+                          }
+                        }
+                      },
+                      "attributeTeamMappings": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "description": "Maps a claim value to a team, by team name. All matching rules apply.",
+                          "required": [
+                            "attribute",
+                            "value",
+                            "team"
+                          ],
+                          "properties": {
+                            "attribute": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            },
+                            "team": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      },
+                      "attributeBusinessUnitMappings": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "description": "Maps a claim value to a business unit, by name. All matching rules apply.",
+                          "required": [
+                            "attribute",
+                            "value",
+                            "business_unit"
+                          ],
+                          "properties": {
+                            "attribute": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            },
+                            "business_unit": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      },
+                      "attributeAccessProfileMappings": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "description": "Maps a claim value to an access profile. Name the profile by\n`accessProfileId`, by `accessProfile` (matched case-insensitively), or\nboth; when the id is set it wins.\n",
+                          "required": [
+                            "attribute",
+                            "value"
+                          ],
+                          "properties": {
+                            "attribute": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            },
+                            "accessProfileId": {
+                              "type": "integer",
+                              "description": "The access profile's id. A rule whose id does not exist is not saved."
+                            },
+                            "accessProfile": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      },
+                      "attributeProjectMappings": {
+                        "type": "array",
+                        "description": "Project rules. See [Replace identity provider project rules](/api-reference/projects/replace-identity-provider-project-rules).",
+                        "items": {
+                          "type": "object",
+                          "description": "One attribute-to-project rule. A user whose claim or SCIM attribute `attribute` matches `value` is added to the project. Every matching rule applies, so a user can land in several projects.",
+                          "required": [
+                            "attribute",
+                            "value"
+                          ],
+                          "properties": {
+                            "attribute": {
+                              "type": "string",
+                              "description": "The claim or SCIM attribute the rule reads, such as `groups` or `department`."
+                            },
+                            "value": {
+                              "type": "string",
+                              "description": "What the attribute must hold: an exact value, `*` for any non-empty value, or a pattern using `${*}`, such as `eng-${*}`."
+                            },
+                            "projectId": {
+                              "type": "string",
+                              "description": "The project's id, the reference matching uses. In a request, send this, `project`, or both; when both are sent, the id wins. Always set in a response."
+                            },
+                            "project": {
+                              "type": "string",
+                              "description": "The project's name. In a request it is matched against project names, ignoring case. In a response it is the project's current name, for display only, and is empty when the project no longer exists."
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "reconcile": {
+                    "type": "object",
+                    "description": "Optional. Starts a reconcile once the saved rules are live. Needs\n`UserProvisioning:Create` as well. Only starts when the provider was\nalready enabled and the save needs no restart; otherwise the response's\n`reconcile.error` says why it did not start.\n",
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "skip",
+                          "reconcile"
+                        ]
+                      },
+                      "missing_data": {
+                        "type": "string",
+                        "description": "What happens to a user who has no value for an attribute a rule reads.\n`remove` (the default) removes the memberships and access that rules\ngranted them; `keep` leaves them in place.\n",
+                        "enum": [
+                          "remove",
+                          "keep"
+                        ],
+                        "default": "remove"
+                      },
+                      "rules_fingerprint": {
+                        "type": "string",
+                        "description": "The `rules_fingerprint` of a preview of these rules. When set, a\nsave whose rules differ from the previewed ones is refused before\nanything is written.\n"
+                      }
+                    }
+                  }
+                }
+              },
+              "example": {
+                "enabled": true,
+                "config": {
+                  "tenantId": "00000000-0000-0000-0000-000000000000",
+                  "clientId": "11111111-1111-1111-1111-111111111111",
+                  "clientSecret": {
+                    "value": "[REDACTED]",
+                    "ref": "env.ENTRA_CLIENT_SECRET",
+                    "type": "env"
+                  },
+                  "claimScimAttributes": {
+                    "groups": {
+                      "attributeType": "group"
+                    }
+                  },
+                  "attributeRoleMappings": [
+                    {
+                      "attribute": "groups",
+                      "value": "platform-admins",
+                      "roleId": 2,
+                      "role": "Admin"
+                    }
+                  ],
+                  "attributeTeamMappings": [
+                    {
+                      "attribute": "groups",
+                      "value": "team-${*}",
+                      "team": "${*}"
+                    }
+                  ],
+                  "attributeAccessProfileMappings": [
+                    {
+                      "attribute": "groups",
+                      "value": "ml-engineers",
+                      "accessProfile": "ML Engineering"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Provider saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "Provider updated"
+                    },
+                    "provider": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer"
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "The provider key, for example `entra`."
+                        },
+                        "enabled": {
+                          "type": "boolean",
+                          "description": "Whether this is the active sign-in provider. At most one provider is enabled."
+                        },
+                        "config": {
+                          "type": "object",
+                          "description": "The provider's configuration. Provider-specific connection fields (tenant\nID, client ID, issuer URL and so on) are listed in each identity provider's\nsetup guide; the fields below are the ones shared by every provider. Fields\nthis schema does not list are kept as sent.\n",
+                          "additionalProperties": true,
+                          "properties": {
+                            "clientSecret": {
+                              "description": "A secret in the provider config. Send a literal string, an env or vault\nreference (`\"env.VAR\"`, or `{\"type\": \"env\", \"ref\": \"env.VAR\"}`), or the\nmasked value a GET returned to keep the stored secret. Responses never\nreturn the secret: a literal comes back as `\"[REDACTED]\"` and a reference\nas `{\"value\": \"[REDACTED]\", \"ref\": \"env.VAR\", \"type\": \"env\"}`.\n",
+                              "oneOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "value": {
+                                      "type": "string",
+                                      "description": "The literal value, or `[REDACTED]` in a response. Ignored for env and vault references."
+                                    },
+                                    "ref": {
+                                      "type": "string",
+                                      "description": "The reference, for example `env.ENTRA_CLIENT_SECRET` or `vault.path/to/secret`."
+                                    },
+                                    "type": {
+                                      "type": "string",
+                                      "enum": [
+                                        "env",
+                                        "vault",
+                                        "plain_text"
+                                      ]
+                                    }
+                                  }
+                                }
+                              ]
+                            },
+                            "provisioningToken": {
+                              "description": "A secret in the provider config. Send a literal string, an env or vault\nreference (`\"env.VAR\"`, or `{\"type\": \"env\", \"ref\": \"env.VAR\"}`), or the\nmasked value a GET returned to keep the stored secret. Responses never\nreturn the secret: a literal comes back as `\"[REDACTED]\"` and a reference\nas `{\"value\": \"[REDACTED]\", \"ref\": \"env.VAR\", \"type\": \"env\"}`.\n",
+                              "oneOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "value": {
+                                      "type": "string",
+                                      "description": "The literal value, or `[REDACTED]` in a response. Ignored for env and vault references."
+                                    },
+                                    "ref": {
+                                      "type": "string",
+                                      "description": "The reference, for example `env.ENTRA_CLIENT_SECRET` or `vault.path/to/secret`."
+                                    },
+                                    "type": {
+                                      "type": "string",
+                                      "enum": [
+                                        "env",
+                                        "vault",
+                                        "plain_text"
+                                      ]
+                                    }
+                                  }
+                                }
+                              ]
+                            },
+                            "claimScimAttributes": {
+                              "type": "object",
+                              "additionalProperties": true,
+                              "description": "Claim name -> `{attributeType, attributeValue}`. A non-empty map turns\nSCIM provisioning on. Saving the provider with this map empty or\nmissing turns SCIM provisioning off and deletes the stored\nprovisioning token.\n"
+                            },
+                            "attributeRoleMappings": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "description": "Maps a claim value to a role. Name the role by `roleId`, by `role` (matched\ncase-insensitively), or both. When `roleId` is set it wins and `role` is\nreplaced with the role's current name.\n",
+                                "required": [
+                                  "attribute",
+                                  "value"
+                                ],
+                                "properties": {
+                                  "attribute": {
+                                    "type": "string",
+                                    "description": "The claim or SCIM attribute to read, for example `groups`."
+                                  },
+                                  "value": {
+                                    "type": "string",
+                                    "description": "The value to match. `${*}` matches any text."
+                                  },
+                                  "roleId": {
+                                    "type": "integer",
+                                    "description": "The role's id. A rule whose id does not exist is not saved, even when `role` names a role that does."
+                                  },
+                                  "role": {
+                                    "type": "string",
+                                    "description": "The role's name."
+                                  }
+                                }
+                              }
+                            },
+                            "attributeTeamMappings": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "description": "Maps a claim value to a team, by team name. All matching rules apply.",
+                                "required": [
+                                  "attribute",
+                                  "value",
+                                  "team"
+                                ],
+                                "properties": {
+                                  "attribute": {
+                                    "type": "string"
+                                  },
+                                  "value": {
+                                    "type": "string"
+                                  },
+                                  "team": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            },
+                            "attributeBusinessUnitMappings": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "description": "Maps a claim value to a business unit, by name. All matching rules apply.",
+                                "required": [
+                                  "attribute",
+                                  "value",
+                                  "business_unit"
+                                ],
+                                "properties": {
+                                  "attribute": {
+                                    "type": "string"
+                                  },
+                                  "value": {
+                                    "type": "string"
+                                  },
+                                  "business_unit": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            },
+                            "attributeAccessProfileMappings": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "description": "Maps a claim value to an access profile. Name the profile by\n`accessProfileId`, by `accessProfile` (matched case-insensitively), or\nboth; when the id is set it wins.\n",
+                                "required": [
+                                  "attribute",
+                                  "value"
+                                ],
+                                "properties": {
+                                  "attribute": {
+                                    "type": "string"
+                                  },
+                                  "value": {
+                                    "type": "string"
+                                  },
+                                  "accessProfileId": {
+                                    "type": "integer",
+                                    "description": "The access profile's id. A rule whose id does not exist is not saved."
+                                  },
+                                  "accessProfile": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            },
+                            "attributeProjectMappings": {
+                              "type": "array",
+                              "description": "Project rules. See [Replace identity provider project rules](/api-reference/projects/replace-identity-provider-project-rules).",
+                              "items": {
+                                "type": "object",
+                                "description": "One attribute-to-project rule. A user whose claim or SCIM attribute `attribute` matches `value` is added to the project. Every matching rule applies, so a user can land in several projects.",
+                                "required": [
+                                  "attribute",
+                                  "value"
+                                ],
+                                "properties": {
+                                  "attribute": {
+                                    "type": "string",
+                                    "description": "The claim or SCIM attribute the rule reads, such as `groups` or `department`."
+                                  },
+                                  "value": {
+                                    "type": "string",
+                                    "description": "What the attribute must hold: an exact value, `*` for any non-empty value, or a pattern using `${*}`, such as `eng-${*}`."
+                                  },
+                                  "projectId": {
+                                    "type": "string",
+                                    "description": "The project's id, the reference matching uses. In a request, send this, `project`, or both; when both are sent, the id wins. Always set in a response."
+                                  },
+                                  "project": {
+                                    "type": "string",
+                                    "description": "The project's name. In a request it is matched against project names, ignoring case. In a response it is the project's current name, for display only, and is empty when the project no longer exists."
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "created_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "updated_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        }
+                      }
+                    },
+                    "restart_required": {
+                      "type": "boolean",
+                      "description": "True when the change applies only after a restart, for example when the provider was enabled or disabled."
+                    },
+                    "skipped_mappings": {
+                      "type": "array",
+                      "description": "Rules that were not saved. Present only when at least one was dropped.",
+                      "items": {
+                        "type": "object",
+                        "description": "A rule that was not saved because the role, access profile or project it names does not exist.",
+                        "properties": {
+                          "list": {
+                            "type": "string",
+                            "description": "The rule list, for example `attributeRoleMappings`."
+                          },
+                          "attribute": {
+                            "type": "string"
+                          },
+                          "value": {
+                            "type": "string"
+                          },
+                          "target": {
+                            "type": "string",
+                            "description": "The id or name the rule named, empty when it named none."
+                          },
+                          "reason": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "reconcile": {
+                      "type": "object",
+                      "description": "Present when the request asked for a reconcile.",
+                      "properties": {
+                        "operation_id": {
+                          "type": "string"
+                        },
+                        "mode": {
+                          "type": "string",
+                          "description": "What the reconcile replays: `scim` replays stored SCIM profiles when SCIM\nprovisioning is on, `claims` replays the claims stored at each user's last\nsign-in.\n",
+                          "enum": [
+                            "scim",
+                            "claims"
+                          ]
+                        },
+                        "missing_data": {
+                          "type": "string",
+                          "description": "What happens to a user who has no value for an attribute a rule reads.\n`remove` (the default) removes the memberships and access that rules\ngranted them; `keep` leaves them in place.\n",
+                          "enum": [
+                            "remove",
+                            "keep"
+                          ],
+                          "default": "remove"
+                        },
+                        "error": {
+                          "type": "string",
+                          "description": "Why no reconcile started. The save itself still stands."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is invalid, the provider name is unknown or differs from the\npath, or the rules conflict (for example a SCIM rule whose claim is\nnot declared in `claimScimAttributes`).\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The provider has not been configured. Create it from the dashboard first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/scim/provision/reconcile/preview": {
+      "post": {
+        "operationId": "previewIdentityReconcile",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `UserProvisioning:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Preview identity reconcile",
+        "description": "Shows what a reconcile would change for existing users under the enabled\nprovider's rules, without writing anything: role, teams, business units,\naccess profiles and projects. Send a `config` to preview unsaved rules.\n\nThe preview scans a bounded sample so it answers quickly on a large\ndirectory; `scan_complete` says whether it saw every user. Pass its\n`rules_fingerprint` to [Start identity reconcile](/api-reference/user-provisioning/start-identity-reconcile)\nso the job is refused if the rules change in between.\n",
+        "tags": [
+          "User Provisioning"
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "missing_data": {
+                    "type": "string",
+                    "description": "What happens to a user who has no value for an attribute a rule reads.\n`remove` (the default) removes the memberships and access that rules\ngranted them; `keep` leaves them in place.\n",
+                    "enum": [
+                      "remove",
+                      "keep"
+                    ],
+                    "default": "remove"
+                  },
+                  "config": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "Optional unsaved provider config. When sent, the preview evaluates\nthese rules instead of the saved ones, so you can preview an edit\nbefore saving it.\n"
+                  }
+                }
+              },
+              "example": {
+                "missing_data": "keep"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The preview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "mode": {
+                      "type": "string",
+                      "description": "What the reconcile replays: `scim` replays stored SCIM profiles when SCIM\nprovisioning is on, `claims` replays the claims stored at each user's last\nsign-in.\n",
+                      "enum": [
+                        "scim",
+                        "claims"
+                      ]
+                    },
+                    "missing_data": {
+                      "type": "string",
+                      "description": "What happens to a user who has no value for an attribute a rule reads.\n`remove` (the default) removes the memberships and access that rules\ngranted them; `keep` leaves them in place.\n",
+                      "enum": [
+                        "remove",
+                        "keep"
+                      ],
+                      "default": "remove"
+                    },
+                    "rules_fingerprint": {
+                      "type": "string",
+                      "description": "Identifies the rules this preview evaluated. Pass it to the reconcile so it is refused if the rules change in between."
+                    },
+                    "scan_complete": {
+                      "type": "boolean",
+                      "description": "False when the preview stopped after a sample. The counts then cover\nonly the users scanned; the reconcile itself evaluates every user.\n"
+                    },
+                    "scanned": {
+                      "type": "integer"
+                    },
+                    "changed": {
+                      "type": "integer"
+                    },
+                    "skipped": {
+                      "type": "integer"
+                    },
+                    "kept": {
+                      "type": "integer"
+                    },
+                    "users": {
+                      "type": "array",
+                      "description": "Users the reconcile would change, up to a cap.",
+                      "items": {
+                        "type": "object",
+                        "description": "What a reconcile would change for one user.",
+                        "properties": {
+                          "user_id": {
+                            "type": "string"
+                          },
+                          "email": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "outcome": {
+                            "type": "string",
+                            "description": "`reconciled`, or why the user is skipped (for example `skipped_no_claims`)."
+                          },
+                          "changed": {
+                            "type": "boolean"
+                          },
+                          "role": {
+                            "type": "object",
+                            "properties": {
+                              "from": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "new": {
+                                    "type": "boolean",
+                                    "description": "True for a team or business unit the reconcile would create."
+                                  }
+                                }
+                              },
+                              "to": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "new": {
+                                    "type": "boolean",
+                                    "description": "True for a team or business unit the reconcile would create."
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          "teams": {
+                            "type": "object",
+                            "properties": {
+                              "added": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "new": {
+                                      "type": "boolean",
+                                      "description": "True for a team or business unit the reconcile would create."
+                                    }
+                                  }
+                                }
+                              },
+                              "removed": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "new": {
+                                      "type": "boolean",
+                                      "description": "True for a team or business unit the reconcile would create."
+                                    }
+                                  }
+                                }
+                              },
+                              "adopted": {
+                                "type": "array",
+                                "description": "Memberships the user keeps, which move under the rules so a later rule change can remove them.",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "new": {
+                                      "type": "boolean",
+                                      "description": "True for a team or business unit the reconcile would create."
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          "business_units": {
+                            "type": "object",
+                            "properties": {
+                              "added": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "new": {
+                                      "type": "boolean",
+                                      "description": "True for a team or business unit the reconcile would create."
+                                    }
+                                  }
+                                }
+                              },
+                              "removed": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "new": {
+                                      "type": "boolean",
+                                      "description": "True for a team or business unit the reconcile would create."
+                                    }
+                                  }
+                                }
+                              },
+                              "adopted": {
+                                "type": "array",
+                                "description": "Memberships the user keeps, which move under the rules so a later rule change can remove them.",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "new": {
+                                      "type": "boolean",
+                                      "description": "True for a team or business unit the reconcile would create."
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          "access_profiles": {
+                            "type": "object",
+                            "properties": {
+                              "added": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "new": {
+                                      "type": "boolean",
+                                      "description": "True for a team or business unit the reconcile would create."
+                                    }
+                                  }
+                                }
+                              },
+                              "removed": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "new": {
+                                      "type": "boolean",
+                                      "description": "True for a team or business unit the reconcile would create."
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          "projects": {
+                            "type": "object",
+                            "properties": {
+                              "added": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "new": {
+                                      "type": "boolean",
+                                      "description": "True for a team or business unit the reconcile would create."
+                                    }
+                                  }
+                                }
+                              },
+                              "removed": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "new": {
+                                      "type": "boolean",
+                                      "description": "True for a team or business unit the reconcile would create."
+                                    }
+                                  }
+                                }
+                              },
+                              "adopted": {
+                                "type": "array",
+                                "description": "Memberships the user keeps, which move under the rules so a later rule change can remove them.",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "new": {
+                                      "type": "boolean",
+                                      "description": "True for a team or business unit the reconcile would create."
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          "notes": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "reason": {
+                            "type": "string",
+                            "description": "Why the user is skipped or kept."
+                          },
+                          "keys_removed": {
+                            "type": "boolean",
+                            "description": "True when the user loses every access profile, and with it their managed virtual keys."
+                          }
+                        }
+                      }
+                    },
+                    "truncated": {
+                      "type": "boolean",
+                      "description": "True when `users` stops short of every changed user."
+                    },
+                    "changed_user_ids": {
+                      "type": "array",
+                      "description": "Every changed user found by the scan.",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "sync_available": {
+                      "type": "boolean",
+                      "description": "True when a directory sync can run for this provider."
+                    },
+                    "sync_recommended": {
+                      "type": "boolean",
+                      "description": "True when a directory sync should run first, because it re-reads users from the identity provider."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No identity provider is enabled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/scim/provision/reconcile/preview/user": {
+      "post": {
+        "operationId": "previewIdentityReconcileUser",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `UserProvisioning:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Preview identity reconcile for a user",
+        "description": "Shows exactly what a reconcile would change for one user, under the\nsaved rules or the unsaved `config` in the body. Writes nothing.\n",
+        "tags": [
+          "User Provisioning"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "user_id"
+                ],
+                "properties": {
+                  "user_id": {
+                    "type": "string"
+                  },
+                  "missing_data": {
+                    "type": "string",
+                    "description": "What happens to a user who has no value for an attribute a rule reads.\n`remove` (the default) removes the memberships and access that rules\ngranted them; `keep` leaves them in place.\n",
+                    "enum": [
+                      "remove",
+                      "keep"
+                    ],
+                    "default": "remove"
+                  },
+                  "config": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "Optional unsaved provider config to evaluate instead of the saved one."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The user's plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "mode": {
+                      "type": "string",
+                      "description": "What the reconcile replays: `scim` replays stored SCIM profiles when SCIM\nprovisioning is on, `claims` replays the claims stored at each user's last\nsign-in.\n",
+                      "enum": [
+                        "scim",
+                        "claims"
+                      ]
+                    },
+                    "plan": {
+                      "type": "object",
+                      "description": "What a reconcile would change for one user.",
+                      "properties": {
+                        "user_id": {
+                          "type": "string"
+                        },
+                        "email": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        },
+                        "outcome": {
+                          "type": "string",
+                          "description": "`reconciled`, or why the user is skipped (for example `skipped_no_claims`)."
+                        },
+                        "changed": {
+                          "type": "boolean"
+                        },
+                        "role": {
+                          "type": "object",
+                          "properties": {
+                            "from": {
+                              "type": "object",
+                              "properties": {
+                                "id": {
+                                  "type": "string"
+                                },
+                                "name": {
+                                  "type": "string"
+                                },
+                                "new": {
+                                  "type": "boolean",
+                                  "description": "True for a team or business unit the reconcile would create."
+                                }
+                              }
+                            },
+                            "to": {
+                              "type": "object",
+                              "properties": {
+                                "id": {
+                                  "type": "string"
+                                },
+                                "name": {
+                                  "type": "string"
+                                },
+                                "new": {
+                                  "type": "boolean",
+                                  "description": "True for a team or business unit the reconcile would create."
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "teams": {
+                          "type": "object",
+                          "properties": {
+                            "added": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "new": {
+                                    "type": "boolean",
+                                    "description": "True for a team or business unit the reconcile would create."
+                                  }
+                                }
+                              }
+                            },
+                            "removed": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "new": {
+                                    "type": "boolean",
+                                    "description": "True for a team or business unit the reconcile would create."
+                                  }
+                                }
+                              }
+                            },
+                            "adopted": {
+                              "type": "array",
+                              "description": "Memberships the user keeps, which move under the rules so a later rule change can remove them.",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "new": {
+                                    "type": "boolean",
+                                    "description": "True for a team or business unit the reconcile would create."
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "business_units": {
+                          "type": "object",
+                          "properties": {
+                            "added": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "new": {
+                                    "type": "boolean",
+                                    "description": "True for a team or business unit the reconcile would create."
+                                  }
+                                }
+                              }
+                            },
+                            "removed": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "new": {
+                                    "type": "boolean",
+                                    "description": "True for a team or business unit the reconcile would create."
+                                  }
+                                }
+                              }
+                            },
+                            "adopted": {
+                              "type": "array",
+                              "description": "Memberships the user keeps, which move under the rules so a later rule change can remove them.",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "new": {
+                                    "type": "boolean",
+                                    "description": "True for a team or business unit the reconcile would create."
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "access_profiles": {
+                          "type": "object",
+                          "properties": {
+                            "added": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "new": {
+                                    "type": "boolean",
+                                    "description": "True for a team or business unit the reconcile would create."
+                                  }
+                                }
+                              }
+                            },
+                            "removed": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "new": {
+                                    "type": "boolean",
+                                    "description": "True for a team or business unit the reconcile would create."
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "projects": {
+                          "type": "object",
+                          "properties": {
+                            "added": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "new": {
+                                    "type": "boolean",
+                                    "description": "True for a team or business unit the reconcile would create."
+                                  }
+                                }
+                              }
+                            },
+                            "removed": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "new": {
+                                    "type": "boolean",
+                                    "description": "True for a team or business unit the reconcile would create."
+                                  }
+                                }
+                              }
+                            },
+                            "adopted": {
+                              "type": "array",
+                              "description": "Memberships the user keeps, which move under the rules so a later rule change can remove them.",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "new": {
+                                    "type": "boolean",
+                                    "description": "True for a team or business unit the reconcile would create."
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "notes": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "reason": {
+                          "type": "string",
+                          "description": "Why the user is skipped or kept."
+                        },
+                        "keys_removed": {
+                          "type": "boolean",
+                          "description": "True when the user loses every access profile, and with it their managed virtual keys."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No identity provider is enabled, or no user has that id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/scim/provision/reconcile": {
+      "post": {
+        "operationId": "startIdentityReconcile",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `UserProvisioning:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Start identity reconcile",
+        "description": "Starts a background job that applies the enabled provider's current\nrules to existing users, so a rule edit reaches people who are not\nsigning in or being pushed by SCIM. Answers at once with an\n`operation_id`; follow the job with\n[Get provisioning job status](/api-reference/user-provisioning/get-provisioning-job-status).\n\nLeave out `user_ids` to reconcile the whole directory. `missing_data`\ndefaults to `remove`: a user with no value for an attribute a rule reads\nloses what the rules granted. Send `keep` to leave it in place.\n",
+        "tags": [
+          "User Provisioning"
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "user_ids": {
+                    "type": "array",
+                    "maxItems": 10000,
+                    "description": "Limits the job to these users, typically a preview's\n`changed_user_ids`. Leave it out to reconcile the whole directory. An\nempty list or `null` is refused rather than widened to everyone.\n",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "rules_fingerprint": {
+                    "type": "string",
+                    "description": "A preview's `rules_fingerprint`. When set, the job is refused with `409` if the rules changed since that preview."
+                  },
+                  "missing_data": {
+                    "type": "string",
+                    "description": "What happens to a user who has no value for an attribute a rule reads.\n`remove` (the default) removes the memberships and access that rules\ngranted them; `keep` leaves them in place.\n",
+                    "enum": [
+                      "remove",
+                      "keep"
+                    ],
+                    "default": "remove"
+                  }
+                }
+              },
+              "example": {
+                "rules_fingerprint": "9f2c4e1a",
+                "missing_data": "keep"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "operation_id": {
+                      "type": "string",
+                      "description": "Pass it to `GET /api/scim/provision/jobs/{operation_id}` to follow the job."
+                    },
+                    "status": {
+                      "type": "string",
+                      "example": "started"
+                    },
+                    "mode": {
+                      "type": "string",
+                      "description": "What the reconcile replays: `scim` replays stored SCIM profiles when SCIM\nprovisioning is on, `claims` replays the claims stored at each user's last\nsign-in.\n",
+                      "enum": [
+                        "scim",
+                        "claims"
+                      ]
+                    },
+                    "missing_data": {
+                      "type": "string",
+                      "description": "What happens to a user who has no value for an attribute a rule reads.\n`remove` (the default) removes the memberships and access that rules\ngranted them; `keep` leaves them in place.\n",
+                      "enum": [
+                        "remove",
+                        "keep"
+                      ],
+                      "default": "remove"
+                    },
+                    "user_count": {
+                      "type": "integer",
+                      "description": "Present when `user_ids` was sent."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No identity provider is enabled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The rules changed since the preview named by `rules_fingerprint`. Run a new preview.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/scim/provision/jobs/{operation_id}": {
+      "get": {
+        "operationId": "getProvisioningJobStatus",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `UserProvisioning:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Get provisioning job status",
+        "description": "Returns the status and progress of a provisioning job: a reconcile, a\ndirectory sync or a user import. Poll it until `status` is `completed`,\n`failed` or `cancelled`.\n",
+        "tags": [
+          "User Provisioning"
+        ],
+        "parameters": [
+          {
+            "name": "operation_id",
+            "in": "path",
+            "required": true,
+            "description": "The `operation_id` returned when the job started.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The job's status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "operation_id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string",
+                      "description": "The job type, for example the reconcile, a directory sync or a user import."
+                    },
+                    "status": {
+                      "$ref": "#/components/schemas/SidekiqJobStatus"
+                    },
+                    "last_error": {
+                      "type": "string"
+                    },
+                    "metadata": {
+                      "type": "object",
+                      "additionalProperties": true,
+                      "description": "Progress and results. Its fields depend on the job type."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No provisioning job has that id.",
             "content": {
               "application/json": {
                 "schema": {
