@@ -16,6 +16,7 @@ package nadir
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"strings"
 	"time"
@@ -161,6 +162,9 @@ func (provider *NadirProvider) ChatCompletionStream(ctx *schemas.BifrostContext,
 // Nadir exposes Chat Completions only, so the request is converted to a chat
 // completion and the response converted back.
 func (provider *NadirProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	if err := rejectStoredContinuation(request); err != nil {
+		return nil, err
+	}
 	chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
 	if err != nil {
 		return nil, err
@@ -173,6 +177,9 @@ func (provider *NadirProvider) Responses(ctx *schemas.BifrostContext, key schema
 
 // ResponsesStream performs a streaming responses request to the Nadir API.
 func (provider *NadirProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	if err := rejectStoredContinuation(request); err != nil {
+		return nil, err
+	}
 	ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
 	return provider.ChatCompletionStream(
 		ctx,
@@ -181,6 +188,25 @@ func (provider *NadirProvider) ResponsesStream(ctx *schemas.BifrostContext, post
 		key,
 		request.ToChatRequest(),
 	)
+}
+
+// rejectStoredContinuation refuses a Responses request that continues a stored
+// response (previous_response_id) or conversation. Nadir stores neither, and
+// the chat conversion carries neither reference, so Nadir would answer without
+// the earlier turns and the caller would still get a success. The 400 asks for
+// the earlier turns in input instead; a fallback the caller named can still
+// take the request.
+func rejectStoredContinuation(request *schemas.BifrostResponsesRequest) *schemas.BifrostError {
+	if request == nil || request.Params == nil {
+		return nil
+	}
+	if id := request.Params.PreviousResponseID; id != nil && *id != "" {
+		return providerUtils.NewBifrostBadRequestError(fmt.Sprintf("nadir does not store responses, so previous_response_id %q cannot be continued; send the earlier turns in input instead", *id))
+	}
+	if request.Params.Conversation != nil {
+		return providerUtils.NewBifrostBadRequestError("nadir does not store conversations, so conversation cannot be continued; send the earlier turns in input instead")
+	}
+	return nil
 }
 
 // Embedding is not supported by the Nadir provider.

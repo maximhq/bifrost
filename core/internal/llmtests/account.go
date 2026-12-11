@@ -625,9 +625,14 @@ func (account *ComprehensiveTestAccount) GetKeysForProvider(ctx context.Context,
 	case schemas.Nadir:
 		return []schemas.Key{
 			{
-				Value:          *schemas.NewSecretVar("env.NADIR_API_KEY"),
-				Models:         []string{"*"},
-				Weight:         1.0,
+				Value:  *schemas.NewSecretVar("env.NADIR_API_KEY"),
+				Models: []string{"*"},
+				Weight: 1.0,
+				// Nadir has no batch or file API. The flag is still required so the
+				// router hands batch and file requests to the provider, whose
+				// unsupported_operation answer is what BatchUnsupported and
+				// FileUnsupported assert on; without it they get the key pool's
+				// "no config found for batch apis" instead.
 				UseForBatchAPI: bifrost.Ptr(true),
 			},
 		}, nil
