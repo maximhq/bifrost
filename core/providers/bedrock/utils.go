@@ -4026,6 +4026,31 @@ func applyBedrockParallelToolUse(bedrockReq *BedrockConverseRequest) {
 	bedrockReq.AdditionalModelRequestFields.Set("tool_choice", choice)
 }
 
+// toolChoiceIsNone reports whether a Responses request asked for tool_choice "none",
+// in either the string or the struct form.
+func toolChoiceIsNone(tc *schemas.ResponsesToolChoice) bool {
+	if tc == nil {
+		return false
+	}
+	if tc.ResponsesToolChoiceStr != nil && *tc.ResponsesToolChoiceStr == string(schemas.ResponsesToolChoiceTypeNone) {
+		return true
+	}
+	return tc.ResponsesToolChoiceStruct != nil && tc.ResponsesToolChoiceStruct.Type == schemas.ResponsesToolChoiceTypeNone
+}
+
+// applyBedrockToolChoiceNone carries an explicit tool_choice "none" to Claude on Bedrock
+// Converse. toolConfig.toolChoice has no "none" member, and dropping toolConfig would drop
+// the tool definitions that a replay of earlier toolUse/toolResult blocks needs, so the
+// instruction goes through additionalModelRequestFields, which Converse forwards to Claude.
+func applyBedrockToolChoiceNone(bedrockReq *BedrockConverseRequest) {
+	if bedrockReq.AdditionalModelRequestFields == nil {
+		bedrockReq.AdditionalModelRequestFields = schemas.NewOrderedMap()
+	}
+	choice := schemas.NewOrderedMap()
+	choice.Set("type", "none")
+	bedrockReq.AdditionalModelRequestFields.Set("tool_choice", choice)
+}
+
 // deriveBedrockBetaHeadersForToolType maps an Anthropic server-tool Type string
 // to the anthropic-beta header(s) Bedrock requires for the feature to activate.
 // Only high-confidence mappings are encoded here — both are anchored in
