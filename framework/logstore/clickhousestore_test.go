@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"github.com/ClickHouse/clickhouse-go/v2"
+	"net"
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	clickhousedriver "gorm.io/driver/clickhouse"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -55,7 +59,7 @@ func chTestEnv(key, def string) string {
 // chTestOverridden reports whether any BIFROST_TEST_CLICKHOUSE_* override is
 // set, meaning the suite is pointed away from the stock docker-compose target.
 func chTestOverridden() bool {
-	for _, k := range []string{"HOST", "PORT", "DB", "USER", "PASSWORD"} {
+	for _, k := range []string{"HOST", "PORT", "HTTP_PORT", "DB", "USER", "PASSWORD"} {
 		if os.Getenv("BIFROST_TEST_CLICKHOUSE_"+k) != "" {
 			return true
 		}
@@ -273,6 +277,18 @@ func TestChTestTargetIsDedicated(t *testing.T) {
 
 	t.Setenv("BIFROST_TEST_CLICKHOUSE_PORT", "9011")
 	assert.True(t, chTestOverridden())
+}
+
+// TestChTestOverriddenByHTTPPort pins that pointing only the HTTP port
+// elsewhere counts as an override, so the suite then requires a test database
+// before it migrates or writes anything over HTTP.
+func TestChTestOverriddenByHTTPPort(t *testing.T) {
+	for _, k := range []string{"HOST", "PORT", "HTTP_PORT", "DB", "USER", "PASSWORD"} {
+		t.Setenv("BIFROST_TEST_CLICKHOUSE_"+k, "")
+	}
+	assert.False(t, chTestOverridden(), "the stock compose target is not an override")
+	t.Setenv("BIFROST_TEST_CLICKHOUSE_HTTP_PORT", "8124")
+	assert.True(t, chTestOverridden(), "an HTTP port override alone counts")
 }
 
 func TestChServerVersionSupported(t *testing.T) {
@@ -2665,4 +2681,341 @@ func TestClickHouseHybridReadsPeerStore(t *testing.T) {
 	require.NoError(t, us.DeleteLogs(ctx, []string{"ch-eu"}))
 	assert.Equal(t, 0, euBucket.Len())
 	assert.Equal(t, 0, usBucket.Len())
+}
+
+// --- Connection reuse after a timed-out read ---
+
+// chHoldProxy is a TCP forwarder between the ClickHouse driver and the test
+// server. It counts accepted client connections and can hold everything the
+// server sends on one connection until the client has given up on its read and
+// written its next statement. That replays, deterministically, a server whose
+// reply to a slow query arrives after the client's socket read timed out: the
+// late bytes reach the client only once it is already waiting for the reply to
+// the next statement on the same connection.
+type chHoldProxy struct {
+	ln       net.Listener
+	target   string
+	accepted atomic.Int32
+	acceptWG sync.WaitGroup // the accept loop
+	pumpWG   sync.WaitGroup // every forwarding goroutine
+
+	mu        sync.Mutex
+	conns     []*chHoldProxyConn
+	closed    bool
+	holdConn  int  // 1-based index of the connection whose server bytes are held; 0 = none
+	timedOut  bool // the test saw the held statement return, so the client gave up on it
+	released  bool
+	heldBytes int
+
+	buffered chan struct{} // closed once the held connection has buffered server bytes
+	retired  chan struct{} // closed once the client closed the held connection
+}
+
+// chHoldProxyConn is one forwarded client connection and its server leg.
+type chHoldProxyConn struct {
+	index  int
+	client net.Conn
+	server net.Conn
+	held   []byte     // server bytes held back; guarded by the proxy's mu
+	wmu    sync.Mutex // serializes writes to client
+}
+
+// chProxyIOTimeout bounds every dial and write the proxy makes.
+const chProxyIOTimeout = 5 * time.Second
+
+// newCHHoldProxy starts a proxy on a free loopback port that forwards to
+// target, and closes it with the test.
+func newCHHoldProxy(t *testing.T, target string) *chHoldProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	p := &chHoldProxy{ln: ln, target: target, buffered: make(chan struct{}), retired: make(chan struct{})}
+	p.acceptWG.Add(1)
+	go p.acceptLoop()
+	t.Cleanup(p.close)
+	return p
+}
+
+// port returns the proxy's listening port.
+func (p *chHoldProxy) port() string {
+	return strconv.Itoa(p.ln.Addr().(*net.TCPAddr).Port)
+}
+
+// acceptLoop accepts client connections until the listener closes and starts
+// both forwarding directions for each. A connection accepted while the proxy
+// closes is closed at once instead of tracked.
+func (p *chHoldProxy) acceptLoop() {
+	defer p.acceptWG.Done()
+	for {
+		client, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		server, err := net.DialTimeout("tcp", p.target, chProxyIOTimeout)
+		if err != nil {
+			_ = client.Close()
+			continue
+		}
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			_ = client.Close()
+			_ = server.Close()
+			return
+		}
+		c := &chHoldProxyConn{index: len(p.conns) + 1, client: client, server: server}
+		p.conns = append(p.conns, c)
+		p.pumpWG.Add(2)
+		p.mu.Unlock()
+		p.accepted.Add(1)
+		go p.pumpClientToServer(c)
+		go p.pumpServerToClient(c)
+	}
+}
+
+// writeClient writes b to the connection's client under its write lock and a
+// write deadline.
+func (c *chHoldProxyConn) writeClient(b []byte) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	_ = c.client.SetWriteDeadline(time.Now().Add(chProxyIOTimeout))
+	_, err := c.client.Write(b)
+	return err
+}
+
+// pumpClientToServer forwards client bytes. The first client bytes on the held
+// connection after the test reported the timeout are the next statement: the
+// held server bytes are written to the client before that statement is
+// forwarded, so they arrive while the client waits for its new reply. When the
+// client closes the held connection, retired is closed.
+func (p *chHoldProxy) pumpClientToServer(c *chHoldProxyConn) {
+	defer p.pumpWG.Done()
+	defer c.server.Close()
+	defer c.client.Close()
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := c.client.Read(buf)
+		if n > 0 {
+			var stale []byte
+			p.mu.Lock()
+			if p.holdConn == c.index && p.timedOut && !p.released {
+				p.released = true
+				p.heldBytes = len(c.held)
+				stale, c.held = c.held, nil
+			}
+			p.mu.Unlock()
+			if stale != nil {
+				_ = c.writeClient(stale)
+			}
+			_ = c.server.SetWriteDeadline(time.Now().Add(chProxyIOTimeout))
+			if _, werr := c.server.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			p.mu.Lock()
+			if p.holdConn == c.index {
+				select {
+				case <-p.retired:
+				default:
+					close(p.retired)
+				}
+			}
+			p.mu.Unlock()
+			return
+		}
+	}
+}
+
+// pumpServerToClient forwards server bytes, buffering them instead while the
+// connection is held, and closes buffered on the first bytes it holds.
+func (p *chHoldProxy) pumpServerToClient(c *chHoldProxyConn) {
+	defer p.pumpWG.Done()
+	defer c.client.Close()
+	defer c.server.Close()
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := c.server.Read(buf)
+		if n > 0 {
+			p.mu.Lock()
+			hold := p.holdConn == c.index && !p.released
+			if hold {
+				if len(c.held) == 0 {
+					close(p.buffered)
+				}
+				c.held = append(c.held, buf[:n]...)
+			}
+			p.mu.Unlock()
+			if !hold {
+				if werr := c.writeClient(buf[:n]); werr != nil {
+					return
+				}
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// holdLatest starts holding the server bytes of the most recently accepted
+// connection and returns its index.
+func (p *chHoldProxy) holdLatest() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.holdConn = len(p.conns)
+	return p.holdConn
+}
+
+// markTimedOut records that the held statement has returned to the caller, so
+// the next client bytes on the held connection belong to a new statement.
+func (p *chHoldProxy) markTimedOut() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.timedOut = true
+}
+
+// releaseState reports whether the held bytes were delivered on the held
+// connection and how many there were.
+func (p *chHoldProxy) releaseState() (bool, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.released, p.heldBytes
+}
+
+// close stops and joins the accept loop, then closes every tracked socket and
+// joins the forwarding goroutines.
+func (p *chHoldProxy) close() {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	_ = p.ln.Close()
+	p.acceptWG.Wait()
+	p.mu.Lock()
+	conns := append([]*chHoldProxyConn(nil), p.conns...)
+	p.mu.Unlock()
+	for _, c := range conns {
+		_ = c.client.Close()
+		_ = c.server.Close()
+	}
+	p.pumpWG.Wait()
+}
+
+// chWaitClosed reports whether ch is closed within d.
+func chWaitClosed(ch <-chan struct{}, d time.Duration) bool {
+	select {
+	case <-ch:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// openProxiedClickHouseStore opens a ClickHouse log store whose single pooled
+// connection goes through proxy, with the given driver read timeout. The
+// schema already exists (the direct store migrated it), so no migration runs.
+func openProxiedClickHouseStore(t *testing.T, proxy *chHoldProxy, readTimeout time.Duration) *ClickHouseLogStore {
+	t.Helper()
+	cfg := clickhouseTestConfig()
+	cfg.Host = schemas.NewSecretVar("127.0.0.1")
+	cfg.Port = schemas.NewSecretVar(proxy.port())
+	dsn, err := buildClickHouseDSN(cfg)
+	require.NoError(t, err)
+	dsn += "&read_timeout=" + readTimeout.String()
+	db, err := gorm.Open(clickhousedriver.Open(dsn), &gorm.Config{Logger: gormlogger.Discard})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	return &ClickHouseLogStore{RDBLogStore: &RDBLogStore{db: db, logger: testLogger{}}}
+}
+
+// TestClickHouseInsertAfterTimedOutReadUsesCleanConnection reproduces a read
+// whose reply arrives after the driver's socket read timed out. The pool holds
+// one connection, the read runs under a context with no deadline (so only the
+// driver read timeout bounds it), and the server's reply is delivered late, in
+// the middle of the next statement on that connection. The next statement is a
+// real batch insert through the store. The connection that timed out must not
+// be reused: the insert has to land on a clean connection, and its rows must be
+// readable afterwards. Reusing it makes the insert consume the stale reply and
+// fail.
+func TestClickHouseInsertAfterTimedOutReadUsesCleanConnection(t *testing.T) {
+	direct := trySetupClickHouseStore(t)
+	cfg := clickhouseTestConfig()
+	target := net.JoinHostPort(cfg.Host.GetValue(), cfg.Port.GetValue())
+	proxy := newCHHoldProxy(t, target)
+	store := openProxiedClickHouseStore(t, proxy, time.Second)
+	ctx := context.Background()
+
+	// Warm the pool so the single connection exists and is idle.
+	var one int
+	require.NoError(t, store.db.WithContext(ctx).Raw("SELECT 1").Scan(&one).Error)
+	require.Equal(t, int32(1), proxy.accepted.Load(), "warm-up must open exactly one connection")
+	held := proxy.holdLatest()
+	require.Equal(t, 1, held)
+
+	// The read the server answers too late: an id-only lookup like the store's
+	// fallback reads. No context deadline, so the driver read timeout fires.
+	var ids []string
+	readErr := store.db.WithContext(ctx).Raw("SELECT id FROM logs WHERE id = ?", "absent-id").Scan(&ids).Error
+	t.Logf("timed-out read returned: %v (connections accepted so far: %d)", readErr, proxy.accepted.Load())
+	// The read may still succeed: the driver can retire the connection and
+	// database/sql then runs the read again on a fresh one. Either way the
+	// server's reply must really be held on connection one, and that
+	// connection must be closed by the client before the next statement runs.
+	require.True(t, chWaitClosed(proxy.buffered, 5*time.Second), "the proxy must have held the server's reply on connection one")
+	proxy.markTimedOut()
+	require.True(t, chWaitClosed(proxy.retired, 5*time.Second),
+		"the client must retire the connection whose read timed out before the next statement (connections accepted: %d)", proxy.accepted.Load())
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	entries := []*Log{chTestLog("after-timeout-1", now), chTestLog("after-timeout-2", now.Add(time.Millisecond))}
+	insertErr := store.BatchCreateIfNotExists(ctx, entries)
+	released, heldBytes := proxy.releaseState()
+	accepted := proxy.accepted.Load()
+	t.Logf("insert after timeout: err=%v, connections accepted=%d, stale reply delivered on the timed-out connection=%v (%d bytes)", insertErr, accepted, released, heldBytes)
+
+	require.NoError(t, insertErr, "the insert after a timed-out read must succeed on a clean connection (connections accepted: %d; stale reply delivered into the reused connection: %v)", accepted, released)
+	for _, e := range entries {
+		got, err := direct.FindByID(ctx, e.ID)
+		require.NoError(t, err, "row %s must be readable after the insert", e.ID)
+		assert.Equal(t, e.ID, got.ID)
+	}
+	assert.GreaterOrEqual(t, accepted, int32(2), "the timed-out connection must be retired and a new one opened")
+}
+
+// TestClickHouseHTTPProtocolReadsAndWrites opens the store over the HTTP
+// protocol (port 8123, or BIFROST_TEST_CLICKHOUSE_HTTP_PORT) and runs a write,
+// a read, a read-modify-write update and a has_object mark through it.
+func TestClickHouseHTTPProtocolReadsAndWrites(t *testing.T) {
+	trySetupClickHouseStore(t) // skips, or fails in CI, when ClickHouse is not running
+	ctx := context.Background()
+	cfg := clickhouseTestConfig()
+	cfg.Protocol = clickHouseProtocolHTTP
+	cfg.Port = schemas.NewSecretVar(chTestEnv("BIFROST_TEST_CLICKHOUSE_HTTP_PORT", "8123"))
+	opened, err := newClickHouseLogStore(ctx, cfg, 0, testLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = opened.Close(context.Background()) })
+	store := opened.(*ClickHouseLogStore)
+
+	id := fmt.Sprintf("http-protocol-%d", time.Now().UnixNano())
+	ts := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+	require.NoError(t, store.CreateIfNotExists(ctx, chTestLog(id, ts)))
+	row, err := store.FindByID(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, "processing", row.Status)
+	assert.True(t, ts.Equal(row.Timestamp), "the timestamp keeps millisecond precision over HTTP")
+
+	require.NoError(t, store.Update(ctx, id, map[string]any{"status": "success"}))
+	_, err = store.MarkHasObject(ctx, "logs", []HasObjectMark{{ID: id, Timestamp: ts, StoreID: "eu"}})
+	require.NoError(t, err)
+	row, err = store.FindByID(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, "success", row.Status)
+	assert.True(t, row.HasObject)
+	require.NotNil(t, row.ObjectStoreID)
+	assert.Equal(t, "eu", *row.ObjectStoreID)
+	assert.Equal(t, int64(1), chCountRows(t, store.db, "logs", id))
 }
