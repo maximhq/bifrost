@@ -269,8 +269,12 @@ func TestEvonCitationOffsetsExcludeMarkdownCode(t *testing.T) {
 		{"fence inside ordered list", "\n12. Example:\n\n      ```go\n      arr[1]\n\n      arr[1]\n      ```\n\n", ""},
 		{"tab-indented line inside list fence", "\n- Example:\n\n  ```go\n\tarr[1]\n  ```\n\n", ""},
 		{"tab after list marker", "\n-\tExample:\n\n\t```go\n\tarr[1]\n\t```\n\n", ""},
-		{"marker-only list item with tab", "\n- \t\n  ```go\n  arr[1]\n\n", ""},
-		{"bare ordered list marker", "\n1.\n   ```go\n   arr[1]\n\n", ""},
+		{"marker-only list item with tab", "\n\n- \t\n  ```go\n  arr[1]\n\n", ""},
+		{"bare ordered list marker", "\n\n1.\n   ```go\n   arr[1]\n\n", ""},
+		{"setext heading before unclosed fence", "", "\n\nHeading\n-\n  ```go\n  arr[1]\n\nAnswer [1]"},
+		{"closed fence in a quote", "\n\n> ```go\n> arr[1]\n> ```\n\n", ""},
+		{"tilde fence", "\n~~~go\narr[1]\n~~~\n", ""},
+		{"indented code", "\n\n    arr[1]\n\n", ""},
 		{"unclosed fence", "", "\n```go\narr[1]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
