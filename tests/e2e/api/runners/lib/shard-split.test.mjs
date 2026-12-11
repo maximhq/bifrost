@@ -846,7 +846,7 @@ test("A prompt word that contains nace does not move an OpenAI row to the Nace f
     name,
     request: { method: "POST", url: "http://localhost:8080/v1/chat/completions", body: { mode: "raw", raw: JSON.stringify({ model, messages: [{ role: "user", content: prompt }] }) } },
   });
-  writeFileSync(source, JSON.stringify({ info: { name: "nace word match" }, item: [row("furnace prompt", "openai/gpt-4o", "Explain how a furnace works and why a menace is scary."), row("vendor comparison prompt", "openai/gpt-4o", "Compare Nace and OpenAI, including drex-v2.0."), row("decision by model", "nace/drex-v2.0", "Hello")] }));
+  writeFileSync(source, JSON.stringify({ info: { name: "nace word match" }, item: [row("furnace prompt", "openai/gpt-4o", "Explain how a furnace works and why a menace is scary."), row("vendor comparison prompt", "openai/gpt-4o", "Compare Nace and OpenAI, including drex-max-v2."), row("decision by model", "nace/drex-max-v2", "Hello")] }));
   assert.deepEqual(runFilter(["--provider", "openai"], { source }), ["furnace prompt", "vendor comparison prompt"]);
   assert.deepEqual(runFilter(["--provider", "nace"], { source }), ["decision by model"]);
 });

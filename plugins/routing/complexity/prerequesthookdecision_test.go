@@ -576,7 +576,7 @@ func TestValidateComplexityAnalyzerConfig_Decision(t *testing.T) {
 // routing and keeps the requested model.
 func TestPreRequestHook_NaceFailurePreservesOriginalModel(t *testing.T) {
 	analyzerConfig := decisionFallbackAnalyzerTestConfig()
-	analyzerConfig.Decision = &complexity.DecisionConfig{Provider: schemas.Nace, Model: "drex-v2.0"}
+	analyzerConfig.Decision = &complexity.DecisionConfig{Provider: schemas.Nace, Model: "drex-max-v2"}
 	analyzerConfig.Semantic.MinSimilarity = 0.9
 	decision := &decisionRecorder{err: &schemas.BifrostError{Error: &schemas.ErrorField{Message: "nace unavailable"}}}
 	plugin := decisionTestPlugin(t, nil, analyzerConfig, decision)
@@ -592,7 +592,7 @@ func TestPreRequestHook_NaceFailurePreservesOriginalModel(t *testing.T) {
 	provider, model := decision.requests[0].Provider, decision.requests[0].Model
 	decision.mu.Unlock()
 	require.Equal(t, schemas.Nace, provider)
-	require.Equal(t, "drex-v2.0", model)
+	require.Equal(t, "drex-max-v2", model)
 	require.Contains(t, routingLogs(bfCtx), "Semantic complexity rejected")
 	require.Nil(t, bfCtx.Value(schemas.BifrostContextKeyGovernanceComplexityTier))
 	require.Equal(t, complexity.MechanismSkipped, bfCtx.Value(schemas.BifrostContextKeyGovernanceComplexityMechanism))

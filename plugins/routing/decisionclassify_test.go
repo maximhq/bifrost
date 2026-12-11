@@ -745,10 +745,10 @@ func TestNaceDecisionClassifier(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			called := false
-			p := decisionTestPlugin(&complexity.DecisionConfig{Provider: schemas.Nace, Model: "drex-v2.0", MinConfidence: 0.7, Timeout: 20 * time.Millisecond}, func(ctx *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+			p := decisionTestPlugin(&complexity.DecisionConfig{Provider: schemas.Nace, Model: "drex-max-v2", MinConfidence: 0.7, Timeout: 20 * time.Millisecond}, func(ctx *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 				called = true
 				require.Equal(t, schemas.Nace, req.Provider)
-				require.Equal(t, "drex-v2.0", req.Model)
+				require.Equal(t, "drex-max-v2", req.Model)
 				if test.timeout {
 					<-ctx.Done()
 				}
@@ -756,7 +756,7 @@ func TestNaceDecisionClassifier(t *testing.T) {
 					return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "nace unavailable"}}
 				}
 				response := decisionChoiceResponse("COMPLEX")
-				response.Model = "drex-v2.0"
+				response.Model = "drex-max-v2"
 				response.Answers[0].Confidence = schemas.Ptr(test.confidence)
 				return response, nil
 			})
@@ -765,7 +765,7 @@ func TestNaceDecisionClassifier(t *testing.T) {
 			if test.wantTier {
 				require.NotNil(t, proposal.Result)
 				require.Equal(t, complexity.TierComplex, proposal.Result.Tier)
-				require.Equal(t, "nace/drex-v2.0", proposal.Model)
+				require.Equal(t, "nace/drex-max-v2", proposal.Model)
 			} else {
 				require.Nil(t, proposal.Result)
 				require.Equal(t, complexity.MechanismSkipped, proposal.Mechanism)
@@ -829,7 +829,7 @@ func TestNaceRouterQuestionWireContract(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		err = json.NewEncoder(w).Encode(map[string]any{
-			"model":   "drex-v2.0",
+			"model":   "drex-max-v2",
 			"answers": map[string]any{decisionComplexityQuestion: map[string]any{"type": "choice", "choice": "COMPLEX", "confidence": 0.9, "probabilities": map[string]float64{"SIMPLE": 0.02, "MEDIUM": 0.03, "COMPLEX": 0.95}}},
 			"usage":   map[string]int{"input_tokens": 42, "output_tokens": 0},
 		})
@@ -838,12 +838,12 @@ func TestNaceRouterQuestionWireContract(t *testing.T) {
 	defer server.Close()
 	provider, err := nace.NewNaceProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, AllowPrivateNetwork: true}}, bifrost.NewNoOpLogger(), "2.5.0")
 	require.NoError(t, err)
-	plugin := decisionTestPlugin(&complexity.DecisionConfig{Provider: schemas.Nace, Model: "drex-v2.0", MinConfidence: 0.7}, func(ctx *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+	plugin := decisionTestPlugin(&complexity.DecisionConfig{Provider: schemas.Nace, Model: "drex-max-v2", MinConfidence: 0.7}, func(ctx *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 		requests <- req
 		return provider.Decision(ctx, schemas.Key{Value: *schemas.NewSecretVar("test-key")}, req)
 	})
 	proposal := plugin.classifyDecisionComplexity(decisionTestContext(t), decisionTestInput())
 	require.NotNil(t, proposal.Result, proposal.LogMessage)
 	require.Equal(t, complexity.TierComplex, proposal.Result.Tier)
-	require.Equal(t, "nace/drex-v2.0", proposal.Model)
+	require.Equal(t, "nace/drex-max-v2", proposal.Model)
 }

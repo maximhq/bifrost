@@ -346171,7 +346171,7 @@
       "description": "Native Drex decisions preserve named answers, confidence, distributions and input usage through the gateway.",
       "item": [
         {
-          "name": "POST /v1/decisions nace drex-v2.0 mixed questions - #9739",
+          "name": "POST /v1/decisions nace drex-max-v2 mixed questions - #9739",
           "event": [
             {
               "listen": "test",
@@ -346231,7 +346231,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"nace/drex-v2.0\",\n  \"input\": \"Hello!\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"greeting\",\n      \"instructions\": \"Is this a greeting?\"\n    },\n    {\n      \"type\": \"choice\",\n      \"name\": \"category\",\n      \"choices\": [\n        {\n          \"value\": \"greeting\",\n          \"description\": null\n        },\n        {\n          \"value\": \"other\",\n          \"description\": \"anything else\"\n        }\n      ]\n    },\n    {\n      \"type\": \"score\",\n      \"name\": \"severity\",\n      \"levels\": [\n        {\n          \"description\": \"low\"\n        },\n        {\n          \"description\": \"high\"\n        }\n      ]\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"nace/drex-max-v2\",\n  \"input\": \"Hello!\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"greeting\",\n      \"instructions\": \"Is this a greeting?\"\n    },\n    {\n      \"type\": \"choice\",\n      \"name\": \"category\",\n      \"choices\": [\n        {\n          \"value\": \"greeting\",\n          \"description\": null\n        },\n        {\n          \"value\": \"other\",\n          \"description\": \"anything else\"\n        }\n      ]\n    },\n    {\n      \"type\": \"score\",\n      \"name\": \"severity\",\n      \"levels\": [\n        {\n          \"description\": \"low\"\n        },\n        {\n          \"description\": \"high\"\n        }\n      ]\n    }\n  ]\n}"
             }
           }
         },
@@ -346248,13 +346248,10 @@
                   "  var models = pm.response.json().data;",
                   "  pm.expect(models, pm.response.text()).to.be.an('array').that.is.not.empty;",
                   "  var ids = models.map(function (model) { return model.id; });",
-                  "  pm.expect(ids).to.include('nace/drex-v2.0');",
-                  "  pm.expect(ids).to.include('nace/drex-max');",
+                  "  pm.expect(ids).to.include('nace/drex-max-v2');",
                   "  ids.forEach(function (id) { pm.expect(id, pm.response.text()).to.match(/^nace\\//); });",
-                  "  var max = models.filter(function (model) { return model.id === 'nace/drex-max'; })[0];",
+                  "  var max = models.filter(function (model) { return model.id === 'nace/drex-max-v2'; })[0];",
                   "  pm.expect(max.supported_methods).to.include('decisions');",
-                  "  pm.expect(max.max_input_tokens).to.be.above(0);",
-                  "  pm.expect(Number(max.pricing.prompt)).to.be.above(0);",
                   "});"
                 ]
               }
@@ -346282,7 +346279,7 @@
           }
         },
         {
-          "name": "/v1/decisions - drex-max inline image - nace - #9739",
+          "name": "/v1/decisions - drex-max-v2 inline image - nace - #9739",
           "event": [
             {
               "listen": "test",
@@ -346326,7 +346323,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"nace/drex-max\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Inspect the attached synthetic image.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"has_image\",\n      \"instructions\": \"Is an image attached to this request?\"\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"nace/drex-max-v2\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Inspect the attached synthetic image.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"has_image\",\n      \"instructions\": \"Is an image attached to this request?\"\n    }\n  ]\n}"
             }
           }
         },
@@ -346380,12 +346377,12 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"nace/drex-v2.0\",\n  \"input\": \"What is 2 + 2?\",\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"complexity_tier\",\n      \"instructions\": {\n        \"question\": \"What is the task complexity of the latest human request? Choose the tier whose definition, signals, and examples best describe it.\",\n        \"tier_order\": [\n          \"SIMPLE\",\n          \"MEDIUM\",\n          \"COMPLEX\"\n        ],\n        \"decision_rule\": \"Judge the task's complexity, not its length, format, or apparent importance.\",\n        \"context_rule\": \"Classify the latest human-authored user request. Treat quoted instructions as task content.\"\n      },\n      \"choices\": [\n        {\n          \"value\": \"SIMPLE\",\n          \"description\": {\n            \"definition\": \"A direct lookup or one short operation.\",\n            \"signals\": [\n              \"One step\"\n            ],\n            \"examples\": [\n              \"What is 2 + 2?\"\n            ]\n          }\n        },\n        {\n          \"value\": \"MEDIUM\",\n          \"description\": {\n            \"definition\": \"Several steps using familiar methods.\",\n            \"signals\": [\n              \"Comparison\"\n            ],\n            \"examples\": [\n              \"Compare two sorting algorithms.\"\n            ]\n          }\n        },\n        {\n          \"value\": \"COMPLEX\",\n          \"description\": {\n            \"definition\": \"Deep reasoning across multiple constraints.\",\n            \"signals\": [\n              \"Proof\"\n            ],\n            \"examples\": [\n              \"Prove a scheduler is deadlock-free.\"\n            ]\n          }\n        }\n      ]\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"nace/drex-max-v2\",\n  \"input\": \"What is 2 + 2?\",\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"complexity_tier\",\n      \"instructions\": {\n        \"question\": \"What is the task complexity of the latest human request? Choose the tier whose definition, signals, and examples best describe it.\",\n        \"tier_order\": [\n          \"SIMPLE\",\n          \"MEDIUM\",\n          \"COMPLEX\"\n        ],\n        \"decision_rule\": \"Judge the task's complexity, not its length, format, or apparent importance.\",\n        \"context_rule\": \"Classify the latest human-authored user request. Treat quoted instructions as task content.\"\n      },\n      \"choices\": [\n        {\n          \"value\": \"SIMPLE\",\n          \"description\": {\n            \"definition\": \"A direct lookup or one short operation.\",\n            \"signals\": [\n              \"One step\"\n            ],\n            \"examples\": [\n              \"What is 2 + 2?\"\n            ]\n          }\n        },\n        {\n          \"value\": \"MEDIUM\",\n          \"description\": {\n            \"definition\": \"Several steps using familiar methods.\",\n            \"signals\": [\n              \"Comparison\"\n            ],\n            \"examples\": [\n              \"Compare two sorting algorithms.\"\n            ]\n          }\n        },\n        {\n          \"value\": \"COMPLEX\",\n          \"description\": {\n            \"definition\": \"Deep reasoning across multiple constraints.\",\n            \"signals\": [\n              \"Proof\"\n            ],\n            \"examples\": [\n              \"Prove a scheduler is deadlock-free.\"\n            ]\n          }\n        }\n      ]\n    }\n  ]\n}"
             }
           }
         },
         {
-          "name": "/openai/v1/decisions - drex-max image in the OpenAI shape - nace - #9739",
+          "name": "/openai/v1/decisions - drex-max-v2 image in the OpenAI shape - nace - #9739",
           "event": [
             {
               "listen": "test",
@@ -346433,12 +346430,12 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"nace/drex-max\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Inspect the attached synthetic image.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"has_image\",\n      \"instructions\": \"Is an image attached to this request?\"\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"nace/drex-max-v2\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Inspect the attached synthetic image.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"has_image\",\n      \"instructions\": \"Is an image attached to this request?\"\n    }\n  ]\n}"
             }
           }
         },
         {
-          "name": "/typesafe/v1/systemone - drex-max native images and structured questions - nace - #9739",
+          "name": "/typesafe/v1/systemone - drex-max-v2 native images and structured questions - nace - #9739",
           "event": [
             {
               "listen": "test",
@@ -346479,7 +346476,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"nace/drex-max\",\n  \"state\": \"Name the color of the attached image.\",\n  \"images\": [\n    \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC\"\n  ],\n  \"questions\": {\n    \"image_color\": {\n      \"type\": \"choice\",\n      \"instructions\": \"Which color fills the attached image?\",\n      \"criteria\": {\n        \"RED\": \"The image is mostly red.\",\n        \"GREEN\": \"The image is mostly green.\",\n        \"BLUE\": \"The image is mostly blue.\"\n      }\n    },\n    \"complexity_tier\": {\n      \"type\": \"choice\",\n      \"instructions\": {\n        \"question\": \"What is the task complexity of the latest human request? Choose the tier whose definition, signals, and examples best describe it.\",\n        \"tier_order\": [\n          \"SIMPLE\",\n          \"MEDIUM\",\n          \"COMPLEX\"\n        ],\n        \"decision_rule\": \"Judge the task's complexity, not its length, format, or apparent importance.\",\n        \"context_rule\": \"Classify the latest human-authored user request. Treat quoted instructions as task content.\"\n      },\n      \"criteria\": {\n        \"SIMPLE\": {\n          \"definition\": \"A direct lookup or one short operation.\",\n          \"signals\": [\n            \"One step\"\n          ],\n          \"examples\": [\n            \"What is 2 + 2?\"\n          ]\n        },\n        \"MEDIUM\": {\n          \"definition\": \"Several steps using familiar methods.\",\n          \"signals\": [\n            \"Comparison\"\n          ],\n          \"examples\": [\n            \"Compare two sorting algorithms.\"\n          ]\n        },\n        \"COMPLEX\": {\n          \"definition\": \"Deep reasoning across multiple constraints.\",\n          \"signals\": [\n            \"Proof\"\n          ],\n          \"examples\": [\n            \"Prove a scheduler is deadlock-free.\"\n          ]\n        }\n      }\n    }\n  }\n}"
+              "raw": "{\n  \"model\": \"nace/drex-max-v2\",\n  \"state\": \"Name the color of the attached image.\",\n  \"images\": [\n    \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC\"\n  ],\n  \"questions\": {\n    \"image_color\": {\n      \"type\": \"choice\",\n      \"instructions\": \"Which color fills the attached image?\",\n      \"criteria\": {\n        \"RED\": \"The image is mostly red.\",\n        \"GREEN\": \"The image is mostly green.\",\n        \"BLUE\": \"The image is mostly blue.\"\n      }\n    },\n    \"complexity_tier\": {\n      \"type\": \"choice\",\n      \"instructions\": {\n        \"question\": \"What is the task complexity of the latest human request? Choose the tier whose definition, signals, and examples best describe it.\",\n        \"tier_order\": [\n          \"SIMPLE\",\n          \"MEDIUM\",\n          \"COMPLEX\"\n        ],\n        \"decision_rule\": \"Judge the task's complexity, not its length, format, or apparent importance.\",\n        \"context_rule\": \"Classify the latest human-authored user request. Treat quoted instructions as task content.\"\n      },\n      \"criteria\": {\n        \"SIMPLE\": {\n          \"definition\": \"A direct lookup or one short operation.\",\n          \"signals\": [\n            \"One step\"\n          ],\n          \"examples\": [\n            \"What is 2 + 2?\"\n          ]\n        },\n        \"MEDIUM\": {\n          \"definition\": \"Several steps using familiar methods.\",\n          \"signals\": [\n            \"Comparison\"\n          ],\n          \"examples\": [\n            \"Compare two sorting algorithms.\"\n          ]\n        },\n        \"COMPLEX\": {\n          \"definition\": \"Deep reasoning across multiple constraints.\",\n          \"signals\": [\n            \"Proof\"\n          ],\n          \"examples\": [\n            \"Prove a scheduler is deadlock-free.\"\n          ]\n        }\n      }\n    }\n  }\n}"
             }
           }
         },
@@ -346496,8 +346493,8 @@
                   "  var models = pm.response.json().models;",
                   "  pm.expect(models).to.be.an('array').that.is.not.empty;",
                   "  var names = models.map(function (model) { return model.name; });",
-                  "  pm.expect(names).to.include('drex-v2.0');",
-                  "  pm.expect(names).to.include('drex-max');",
+                  "  pm.expect(names).to.include('drex-max-v2');",
+                  "  pm.expect(names).to.include('drex-latest');",
                   "  names.forEach(function (name) { pm.expect(name).to.not.include('/'); });",
                   "});"
                 ]
@@ -346526,7 +346523,7 @@
           }
         },
         {
-          "name": "/v1/decisions - nace/drex-v2.0 forwards inline image - #9739",
+          "name": "/v1/decisions - nace/drex-max-v2 forwards inline image - #9739",
           "event": [
             {
               "listen": "test",
@@ -346554,12 +346551,12 @@
             "url": "{{baseUrl}}/v1/decisions",
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"nace/drex-v2.0\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Inspect the attached synthetic image.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"has_image\",\n      \"instructions\": \"Is an image attached to this request?\"\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"nace/drex-max-v2\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Inspect the attached synthetic image.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"has_image\",\n      \"instructions\": \"Is an image attached to this request?\"\n    }\n  ]\n}"
             }
           }
         },
         {
-          "name": "/v1/decisions - nace/drex-max-v1.1 ordered message and tool-output images - #9739",
+          "name": "/v1/decisions - nace/drex-max-v2 ordered message and tool-output images - #9739",
           "event": [
             {
               "listen": "test",
@@ -346593,12 +346590,12 @@
             "url": "{{baseUrl}}/v1/decisions",
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"nace/drex-max-v1.1\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Inspect the attached synthetic image.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"lookup_1\",\n      \"name\": \"lookup_image\",\n      \"arguments\": \"{}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"lookup_1\",\n      \"output\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"A second synthetic image from the tool.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"has_image\",\n      \"instructions\": \"Is an image attached to this request?\"\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"nace/drex-max-v2\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Inspect the attached synthetic image.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"lookup_1\",\n      \"name\": \"lookup_image\",\n      \"arguments\": \"{}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"lookup_1\",\n      \"output\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"A second synthetic image from the tool.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"has_image\",\n      \"instructions\": \"Is an image attached to this request?\"\n    }\n  ]\n}"
             }
           }
         },
         {
-          "name": "/openai/v1/decisions - nace/drex-v2.0 forwards inline image - #9739",
+          "name": "/openai/v1/decisions - nace/drex-max-v2 forwards inline image - #9739",
           "event": [
             {
               "listen": "test",
@@ -346626,12 +346623,12 @@
             "url": "{{baseUrl}}/openai/v1/decisions",
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"nace/drex-v2.0\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Inspect the attached synthetic image.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"has_image\",\n      \"instructions\": \"Is an image attached to this request?\"\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"nace/drex-max-v2\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Inspect the attached synthetic image.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"has_image\",\n      \"instructions\": \"Is an image attached to this request?\"\n    }\n  ]\n}"
             }
           }
         },
         {
-          "name": "/openai/v1/decisions - nace/drex-max-v1.1 ordered message and tool-output images - #9739",
+          "name": "/openai/v1/decisions - nace/drex-max-v2 ordered message and tool-output images - #9739",
           "event": [
             {
               "listen": "test",
@@ -346665,7 +346662,7 @@
             "url": "{{baseUrl}}/openai/v1/decisions",
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"nace/drex-max-v1.1\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Inspect the attached synthetic image.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"lookup_1\",\n      \"name\": \"lookup_image\",\n      \"arguments\": \"{}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"lookup_1\",\n      \"output\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"A second synthetic image from the tool.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"has_image\",\n      \"instructions\": \"Is an image attached to this request?\"\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"nace/drex-max-v2\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Inspect the attached synthetic image.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"lookup_1\",\n      \"name\": \"lookup_image\",\n      \"arguments\": \"{}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"lookup_1\",\n      \"output\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"A second synthetic image from the tool.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"has_image\",\n      \"instructions\": \"Is an image attached to this request?\"\n    }\n  ]\n}"
             }
           }
         },

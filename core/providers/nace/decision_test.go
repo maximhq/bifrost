@@ -70,12 +70,12 @@ func ctx() *schemas.BifrostContext {
 	return schemas.NewBifrostContext(context.Background(), time.Time{})
 }
 
-// request builds a drex-v2.0 decision request from a native state and System One questions.
+// request builds a drex-max-v2 decision request from a native state and System One questions.
 func request(t testing.TB, state any, questions map[string]typesafe.TypesafeQuestion) *schemas.BifrostDecisionRequest {
 	t.Helper()
 	normalized, err := typesafe.ToBifrostDecisionQuestions(questions)
 	require.NoError(t, err)
-	return &schemas.BifrostDecisionRequest{Provider: schemas.Nace, Model: "drex-v2.0", Input: typesafe.ToBifrostDecisionInput(state), Questions: normalized}
+	return &schemas.BifrostDecisionRequest{Provider: schemas.Nace, Model: "drex-max-v2", Input: typesafe.ToBifrostDecisionInput(state), Questions: normalized}
 }
 
 // TestDecision checks the wire format and answer conversion for each question type and for a mixed
@@ -101,7 +101,7 @@ func TestDecision(t *testing.T) {
 			provider := fixture(t, func(w http.ResponseWriter, r *http.Request) {
 				observations <- observeRequest(r)
 				w.Header().Set("X-Request-ID", "req_test")
-				_, _ = fmt.Fprintf(w, `{"model":"drex-v2.0","request_id":"req_test","answers":%s,"usage":{"input_tokens":42,"output_tokens":0}}`, test.answers)
+				_, _ = fmt.Fprintf(w, `{"model":"drex-max-v2","request_id":"req_test","answers":%s,"usage":{"input_tokens":42,"output_tokens":0}}`, test.answers)
 			})
 			context := ctx()
 			context.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"x-nace-client": {"context-override"}, "user-agent": {"context-override"}})
@@ -116,13 +116,13 @@ func TestDecision(t *testing.T) {
 			var sent typesafe.TypesafeDecisionRequest
 			require.NoError(t, json.Unmarshal(got.body, &sent))
 			require.Equal(t, questions, sent.Questions)
-			require.Equal(t, "drex-v2.0", sent.Model)
+			require.Equal(t, "drex-max-v2", sent.Model)
 			expected, marshalErr := json.Marshal(test.state)
 			require.NoError(t, marshalErr)
 			actual, marshalErr := json.Marshal(sent.State)
 			require.NoError(t, marshalErr)
 			require.JSONEq(t, string(expected), string(actual))
-			require.Equal(t, "drex-v2.0", response.Model)
+			require.Equal(t, "drex-max-v2", response.Model)
 			require.Equal(t, "req_test", response.ID)
 			require.Equal(t, 42, response.Usage.PromptTokens)
 			require.Equal(t, 42, response.Usage.TotalTokens)
@@ -221,7 +221,7 @@ func BenchmarkDecision(b *testing.B) {
 				answer = `{"type":"score","score":0.8,"confidence":0.8,"legend":["low","high"]}`
 			}
 			provider := fixture(b, func(w http.ResponseWriter, r *http.Request) {
-				_, _ = fmt.Fprintf(w, `{"model":"drex-v2.0","answers":{"q":%s},"usage":{"input_tokens":3}}`, answer)
+				_, _ = fmt.Fprintf(w, `{"model":"drex-max-v2","answers":{"q":%s},"usage":{"input_tokens":3}}`, answer)
 			})
 			req, context, credential := request(b, "hello", map[string]typesafe.TypesafeQuestion{"q": question}), ctx(), key()
 			b.ReportAllocs()
@@ -250,6 +250,7 @@ func TestNaceImages(t *testing.T) {
 		{"drex-v1.0", []string{"aGVsbG8="}, false},
 		{"drex-v1.1", []string{"aGVsbG8="}, false},
 		{"nacedm-latest", []string{"aGVsbG8="}, false},
+		{"drex-max-v2", []string{"aGVsbG8="}, false},
 		{"drex-v2.0", []string{"aGVsbG8="}, false},
 		{"drex-v1.5", []string{"aGVsbG8="}, false},
 		{"drex-latest", []string{"aGVsbG8="}, false},
@@ -306,7 +307,7 @@ func TestNaceListModels(t *testing.T) {
 	observations := make(chan observedRequest, 1)
 	provider := fixture(t, func(w http.ResponseWriter, r *http.Request) {
 		observations <- observeRequest(r)
-		_, _ = fmt.Fprint(w, `{"models":[{"name":"drex-v2.0","description":"Text"},{"name":"drex-max","description":"Images"},{"name":"drex-latest","alias_for":"drex-v2.0"},{"name":"drex-v1.0","description":"Retired on 2026-10-21.","alias_for":"drex-max"}]}`)
+		_, _ = fmt.Fprint(w, `{"models":[{"name":"drex-max-v2","description":"Text and images"},{"name":"drex-max","description":"Images"},{"name":"drex-latest","alias_for":"drex-max-v2"},{"name":"drex-v1.0","description":"Retired on 2026-10-21.","alias_for":"drex-max"}]}`)
 	})
 	for _, unfiltered := range []bool{false, true} {
 		credential := key()
@@ -529,7 +530,7 @@ func TestNaceCatalogAliasRetargeting(t *testing.T) {
 	observed := make(chan string, 1)
 	provider := fixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/models" {
-			_, _ = fmt.Fprint(w, `{"models":[{"name":"drex-next","alias_for":"drex-max-v1.1"}]}`)
+			_, _ = fmt.Fprint(w, `{"models":[{"name":"drex-next","alias_for":"drex-max-v2"}]}`)
 			return
 		}
 		var sent struct {
@@ -541,12 +542,13 @@ func TestNaceCatalogAliasRetargeting(t *testing.T) {
 			return
 		}
 		observed <- sent.Model
-		_, _ = fmt.Fprint(w, `{"model":"drex-max-v1.1","answers":{"complexity_tier":{"type":"choice","choice":"SIMPLE"}},"usage":{"input_tokens":1}}`)
+		_, _ = fmt.Fprint(w, `{"model":"drex-max-v2","answers":{"complexity_tier":{"type":"choice","choice":"SIMPLE"}},"usage":{"input_tokens":1}}`)
 	})
 	catalog, bErr := provider.ListModels(ctx(), []schemas.Key{key()}, &schemas.BifrostListModelsRequest{})
 	require.Nil(t, bErr)
 	require.Len(t, catalog.Data, 1)
-	require.Contains(t, string(catalog.Data[0].ProviderExtra), `"alias_for":"drex-max-v1.1"`)
+	require.Equal(t, schemas.Ptr("drex-max-v2"), catalog.Data[0].Alias)
+	require.Contains(t, string(catalog.Data[0].ProviderExtra), `"alias_for":"drex-max-v2"`)
 	req := routerShapedDecisionRequest()
 	req.Model = strings.TrimPrefix(catalog.Data[0].ID, "nace/")
 	req.Input = schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{Role: "user", Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("aGVsbG8=")}}}}}}

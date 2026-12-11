@@ -150,7 +150,11 @@ if [ -n "$BIFROST_BINARY" ]; then
     source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
     trap 'stop_clean_bifrost "$API_DIR/$REPORT_DIR"' EXIT
     boot_clean_bifrost "$BIFROST_BINARY" "$PORT" || exit 1
+    start_wiring_fixture "$SCRIPT_DIR/../provider-error-fixture.mjs"
     BIFROST_BASE_URL="http://localhost:$PORT"
+fi
+if [ -n "${WIRING_FIXTURE_URL:-}" ]; then
+    cmd+=(--env-var "wiring_fixture_url=$WIRING_FIXTURE_URL")
 fi
 if [ -n "${BIFROST_BASE_URL:-}" ]; then
     cmd+=(--env-var "base_url=$BIFROST_BASE_URL")

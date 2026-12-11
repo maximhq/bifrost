@@ -261,7 +261,7 @@ func TestConfigForceReasoningOnlyModelsToResponsesDefaultsOn(t *testing.T) {
 // models on Ollama and Microsoft's decision models and gpt-6-luna on Azure are native. Typesafe and other
 // request types are never marked.
 func TestDecisionToResponsesEmulationOptIn(t *testing.T) {
-	rows := map[string]bool{"microsoft/decision-1": true, "typesafe/jev-router": false, "clef": false, "drex-v2.0": false}
+	rows := map[string]bool{"microsoft/decision-1": true, "typesafe/jev-router": false, "clef": false, "drex-max-v2": false}
 	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, model string) *schemas.ModelCapabilities {
 		if provider == schemas.Groq && model == "clef" {
 			return &schemas.ModelCapabilities{SupportsDecisions: schemas.Ptr(true)}
@@ -342,7 +342,7 @@ func TestDecisionToResponsesEmulationOptIn(t *testing.T) {
 		{name: "serving endpoint model on databricks marked", enabled: true, req: decision(schemas.Databricks, "databricks-claude-sonnet-4"), wantConverted: true},
 		{name: "ai_decide on openai marked", enabled: true, req: decision(schemas.OpenAI, "ai_decide"), wantConverted: true},
 		{name: "typesafe provider never marked", enabled: true, req: decision(schemas.Typesafe, "jev-latest")},
-		{name: "nace provider native despite false row", enabled: true, req: decision(schemas.Nace, "drex-v2.0")},
+		{name: "nace provider native despite false row", enabled: true, req: decision(schemas.Nace, "drex-max-v2")},
 		{name: "nace provider never marked by header", override: true, req: decision(schemas.Nace, "drex-max")},
 		{name: "vllm provider never marked", enabled: true, req: decision(schemas.VLLM, "Qwen/Qwen3-0.6B")},
 		{name: "vllm provider never marked by header", override: true, req: decision(schemas.VLLM, "clef-flash")},
