@@ -271,6 +271,15 @@ func TestIsClefModel(t *testing.T) {
 	}
 }
 
+func TestIsFireworksDecisionModel(t *testing.T) {
+	for _, model := range []string{"accounts/fireworks/models/rune", "fireworks/rune", "rune", "Accounts/Fireworks/Models/Rune", "accounts/fireworks/models/rune-flash"} {
+		assert.True(t, IsFireworksDecisionModel(model), model)
+	}
+	for _, model := range []string{"accounts/fireworks/models/glm-5p3-flash", "accounts/acme/models/rune", "accounts/fireworks/models/runebook", "fireworks/accounts/fireworks/models/rune", "run", ""} {
+		assert.False(t, IsFireworksDecisionModel(model), model)
+	}
+}
+
 func TestIsBasetenDecisionModel(t *testing.T) {
 	for _, model := range []string{"decision-models/baseten-joey-2b-latest", "decision-models/baseten-elephant-9b-latest", "Decision-Models/baseten-mammoth-27b-latest"} {
 		assert.True(t, IsBasetenDecisionModel(model), model)
@@ -365,4 +374,41 @@ func TestDeepCopy_PromptCacheBreakpointTTL(t *testing.T) {
 	require.NotNil(t, gotResp.TTL)
 	assert.Equal(t, "12h", *gotResp.TTL)
 	assert.NotSame(t, resp.Content.ContentBlocks[0].PromptCacheBreakpoint.TTL, gotResp.TTL)
+}
+
+// TestModelSupportsRootSchemaComposition pins the name-based cutoff probed on OpenAI,
+// Azure and OpenRouter 2026-11-27: gpt-5 and later take a root oneOf in function
+// parameters, gpt-4.x, gpt-4o and o3 answer 400, and every other model falls back to
+// flattening.
+func TestModelSupportsRootSchemaComposition(t *testing.T) {
+	for _, model := range []string{"gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5.1", "gpt-5.2", "gpt-5.3-codex", "gpt-5.4-mini",
+		"gpt-5.6-luna", "openai.gpt-5.6-luna", "us.openai.gpt-5.6-luna", "azure/gpt-5.4", "openai/gpt-5", "databricks-gpt-5", "gpt-6-luna"} {
+		assert.True(t, ModelSupportsRootSchemaComposition(model), model)
+	}
+	for _, model := range []string{"gpt-4o-mini", "gpt-4o", "gpt-4.1", "gpt-4.1-mini", "gpt-35-turbo", "chatgpt-4o-latest", "o3", "o4-mini",
+		"gpt-oss-20b", "openai/gpt-oss-120b", "claude-sonnet-4-6", "gemini-2.5-flash", ""} {
+		assert.False(t, ModelSupportsRootSchemaComposition(model), model)
+	}
+}
+
+func TestSafeguardModelNames(t *testing.T) {
+	const canonical = `{"classifier":{"provider":"openai","model":"quick"},"reviewer":{"provider":"openrouter","model":"anthropic/deep"}}`
+	const qualified = `{"classifier_model":"openai/quick","reviewer_model":"openrouter/anthropic/deep"}`
+	const legacy = `{"stage1_model":"openai/quick","stage2_model":"openrouter/anthropic/deep"}`
+	var models SafeguardsClassifier
+	require.NoError(t, json.Unmarshal([]byte(canonical), &models))
+	output, err := json.Marshal(models)
+	require.NoError(t, err)
+	require.JSONEq(t, canonical, string(output))
+	for _, input := range []string{qualified, legacy} {
+		assert.Error(t, json.Unmarshal([]byte(input), &models))
+	}
+}
+
+func TestSafeguardModelWhitespace(t *testing.T) {
+	for _, model := range []string{"qu\vick", "qu\fick", "qu\u00a0ick", "qu\u2003ick"} {
+		assert.False(t, ProviderModel{Provider: "openai", Model: model}.Valid(), "%q", model)
+		assert.False(t, ProviderModel{Provider: ModelProvider("open" + model), Model: "m"}.Valid(), "%q", model)
+	}
+	assert.True(t, ProviderModel{Provider: "openrouter", Model: "anthropic/claude/deep"}.Valid())
 }

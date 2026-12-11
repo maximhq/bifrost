@@ -1,4 +1,2 @@
-- feat: speech sessions are logged with their full input text
-- feat: streamed multipart passthrough uploads are summarized with each part's content type
-- fix: log previews for agent-loop requests use the latest tool call or result
-- chore: upgraded Go to 1.27.4, core to v1.16.0 and framework to v1.13.0
+- fix: the async writer serializes rows when queued, caps the write queue by max_batch_bytes and splits Postgres inserts by size, fixing out-of-memory crashes on large requests
+- chore: upgraded core to v1.20.0 and framework to v1.17.0
