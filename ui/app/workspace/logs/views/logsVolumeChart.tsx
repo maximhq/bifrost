@@ -6,6 +6,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Skeleton } from "@/components/ui/skeleton";
 import { getLocale } from "@/lib/i18n";
 import type { HistogramBucket, LogsHistogramResponse, MCPHistogramResponse } from "@/lib/types/logs";
+import { bucketSpan, formatBucketRange, formatBucketTick } from "@/lib/utils/bucketTime";
 import { getUnixRangeForPeriod } from "@/lib/utils/timeRange";
 import { ChevronDown, RotateCcw } from "lucide-react";
 import { Component, type ErrorInfo, type ReactNode, useCallback, useMemo, useRef, useState } from "react";
@@ -85,44 +86,11 @@ interface LogsVolumeChartProps {
 	onOpenChange: (open: boolean) => void;
 }
 
-// Format timestamp based on bucket size
-function formatTimestamp(timestamp: string, bucketSizeSeconds: number, locale: string): string {
-	const date = new Date(timestamp);
-
-	if (bucketSizeSeconds >= 86400) {
-		// Daily buckets: "Jan 20"
-		return date.toLocaleDateString(locale, { month: "short", day: "numeric" });
-	} else if (bucketSizeSeconds >= 3600) {
-		// Hourly buckets: "10:00"
-		return date.toLocaleTimeString(locale, {
-			hour: "2-digit",
-			minute: "2-digit",
-			hour12: false,
-		});
-	} else {
-		// Sub-hourly: "10:15"
-		return date.toLocaleTimeString(locale, {
-			hour: "2-digit",
-			minute: "2-digit",
-			hour12: false,
-		});
-	}
-}
-
-// Format full timestamp for tooltip
-function formatFullTimestamp(timestamp: string): string {
-	const date = new Date(timestamp);
-	return date.toLocaleString(getLocale(), {
-		month: "short",
-		day: "numeric",
-		hour: "2-digit",
-		minute: "2-digit",
-		hour12: false,
-	});
-}
-
 type LogVolumeDataPoint = HistogramBucket & {
 	formattedTime: string;
+	rangeLabel: string;
+	// Unix seconds the bucket ends at: where the next one starts, so a 23- or 25-hour day keeps its length.
+	bucketEnd: number;
 	index?: number;
 };
 
@@ -143,7 +111,7 @@ function CustomTooltip({ active, payload }: CustomTooltipProps) {
 
 	return (
 		<div className="rounded-sm border border-zinc-200 bg-white px-3 py-2 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-			<div className="mb-1 text-xs text-zinc-500">{formatFullTimestamp(data.timestamp)}</div>
+			<div className="mb-1 text-xs text-zinc-500">{data.rangeLabel}</div>
 			<div className="space-y-1 text-sm">
 				<div className="mt-2 flex items-center justify-between gap-4">
 					<span className="flex items-center gap-1.5">
@@ -191,7 +159,6 @@ export function LogsVolumeChart({
 	onOpenChange,
 }: LogsVolumeChartProps) {
 	const { t } = useTranslation("observability");
-	const locale = getLocale();
 	// State for drag selection
 	const [refAreaLeft, setRefAreaLeft] = useState<number | null>(null);
 	const [refAreaRight, setRefAreaRight] = useState<number | null>(null);
@@ -209,99 +176,43 @@ export function LogsVolumeChart({
 		return { startTime, endTime };
 	}, [period, startTime, endTime]);
 
-	// Transform data for chart, filling in empty buckets for the full time range
-	const chartData = useMemo(() => {
-		// Need bucket_size_seconds and valid time range
-		if (
-			!data?.bucket_size_seconds ||
-			!effectingTimeRange.startTime ||
-			!effectingTimeRange.endTime ||
-			effectingTimeRange.startTime >= effectingTimeRange.endTime
-		) {
+	const locale = getLocale();
+	// The server returns every bucket of the window, empty ones included, laid out in the chart's
+	// timezone, so the points are its buckets as they are.
+	const chartData = useMemo((): LogVolumeDataPoint[] => {
+		const size = data?.bucket_size_seconds;
+		const buckets = data?.buckets ?? [];
+		if (!size || buckets.length === 0 || !effectingTimeRange.startTime || !effectingTimeRange.endTime) {
 			return [];
 		}
-
-		const bucketSizeMs = data.bucket_size_seconds * 1000;
-
-		// Align start time to bucket boundary
-		const minTime = Math.floor((effectingTimeRange.startTime * 1000) / bucketSizeMs) * bucketSizeMs;
-		const maxTime = effectingTimeRange.endTime * 1000;
-
-		// Safety: limit maximum number of buckets to prevent performance issues
-		const maxBuckets = 500;
-		const estimatedBuckets = Math.ceil((maxTime - minTime) / bucketSizeMs);
-
-		if (estimatedBuckets > maxBuckets) {
-			// If too many buckets, just return the original data without filling
-			const result = (data.buckets || []).map((bucket, index) => ({
-				...bucket,
-				cancelled: bucket.cancelled ?? 0,
-				index,
-				formattedTime: formatTimestamp(bucket.timestamp, data.bucket_size_seconds, locale),
-			}));
-			// Ensure at least 2 data points for Recharts
-			if (result.length === 1) {
-				const nextTimestamp = new Date(new Date(result[0].timestamp).getTime() + bucketSizeMs).toISOString();
-				result.push({
-					timestamp: nextTimestamp,
-					count: 0,
-					success: 0,
-					error: 0,
-					cancelled: 0,
-					index: 1,
-					formattedTime: formatTimestamp(nextTimestamp, data.bucket_size_seconds, locale),
-				});
-			}
-			return result;
-		}
-
-		// First, create all empty buckets for the time range
-		const filledBuckets: Array<HistogramBucket & { formattedTime: string; index: number }> = [];
-		for (let time = minTime, idx = 0; time < maxTime; time += bucketSizeMs, idx++) {
-			const timestamp = new Date(time).toISOString();
-			filledBuckets.push({
+		const points: LogVolumeDataPoint[] = buckets.map((bucket, index) => ({
+			...bucket,
+			cancelled: bucket.cancelled ?? 0,
+			index,
+			formattedTime: formatBucketTick(bucket.timestamp, size),
+			rangeLabel: formatBucketRange(buckets, index, size, {
+				windowStart: effectingTimeRange.startTime,
+				windowEnd: effectingTimeRange.endTime,
+				locale,
+			}),
+			bucketEnd: bucketSpan(buckets, index, size).end / 1000,
+		}));
+		// Recharts needs two points to draw an axis.
+		if (points.length === 1) {
+			const timestamp = new Date(points[0].bucketEnd * 1000).toISOString();
+			points.push({
 				timestamp,
 				count: 0,
 				success: 0,
 				error: 0,
 				cancelled: 0,
-				index: idx,
-				formattedTime: formatTimestamp(timestamp, data.bucket_size_seconds, locale),
-			});
-		}
-
-		// Then, place API buckets at their correct positions using index calculation
-		// This is more robust than exact timestamp matching
-		for (const bucket of data.buckets || []) {
-			const bucketTime = new Date(bucket.timestamp).getTime();
-			// Calculate the index for this bucket based on its offset from minTime
-			const bucketIndex = Math.round((bucketTime - minTime) / bucketSizeMs);
-
-			if (bucketIndex >= 0 && bucketIndex < filledBuckets.length) {
-				filledBuckets[bucketIndex] = {
-					...bucket,
-					cancelled: bucket.cancelled ?? 0,
-					index: bucketIndex,
-					formattedTime: formatTimestamp(bucket.timestamp, data.bucket_size_seconds, locale),
-				};
-			}
-		}
-
-		// Ensure at least 2 data points for Recharts
-		if (filledBuckets.length === 1) {
-			const nextTimestamp = new Date(new Date(filledBuckets[0].timestamp).getTime() + bucketSizeMs).toISOString();
-			filledBuckets.push({
-				timestamp: nextTimestamp,
-				count: 0,
-				success: 0,
-				error: 0,
-				cancelled: 0,
 				index: 1,
-				formattedTime: formatTimestamp(nextTimestamp, data.bucket_size_seconds, locale),
+				formattedTime: formatBucketTick(timestamp, size),
+				rangeLabel: formatBucketRange([{ timestamp }], 0, size, { locale }),
+				bucketEnd: points[0].bucketEnd + size,
 			});
 		}
-
-		return filledBuckets;
+		return points;
 	}, [data, effectingTimeRange.startTime, effectingTimeRange.endTime, locale]);
 
 	// Handle mouse down on chart (start selection)
@@ -339,9 +250,9 @@ export function LogsVolumeChart({
 			const leftTime = new Date(leftBucket.timestamp).getTime() / 1000;
 			const rightTime = new Date(rightBucket.timestamp).getTime() / 1000;
 
-			// Ensure left < right; the end edge is one bucket past the later timestamp
+			// Ensure left < right; the end edge is where the later bucket ends
 			const selectionStart = Math.min(leftTime, rightTime);
-			const selectionEnd = Math.max(leftTime, rightTime) + data.bucket_size_seconds;
+			const selectionEnd = Math.max(leftBucket.bucketEnd, rightBucket.bucketEnd);
 
 			// Only trigger a range change for real drags (more than one bucket).
 			// For single-bucket gestures, let the trailing Bar onClick own the zoom
@@ -367,7 +278,7 @@ export function LogsVolumeChart({
 			if (!data || !barData?.timestamp) return;
 
 			const startTime = new Date(barData.timestamp).getTime() / 1000;
-			const endTime = startTime + data.bucket_size_seconds;
+			const endTime = barData.bucketEnd;
 
 			onTimeRangeChange(startTime, endTime);
 		},

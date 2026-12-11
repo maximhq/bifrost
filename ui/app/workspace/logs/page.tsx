@@ -1,4 +1,5 @@
 import { LogDetailSheet } from "@/app/workspace/logs/sheets/logDetailsSheet";
+import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { SessionDetailsSheet } from "@/app/workspace/logs/sheets/sessionDetailsSheet";
 import { createColumns } from "@/app/workspace/logs/views/columns";
 import { EmptyState } from "@/app/workspace/logs/views/emptyState";
@@ -148,9 +149,11 @@ export default function LogsPage() {
 	// session filter is active — that view is already scoped to one chain/session.
 	const grouped = urlState.grouped && !urlState.parent_request_id && !urlState.session_id;
 
+	const [timezone] = useTimezonePreference();
 	// Convert URL state to filters and pagination for API calls
 	const filters: LogFilters = useMemo(
 		() => ({
+			timezone,
 			parent_request_id: urlState.parent_request_id,
 			providers: urlState.providers,
 			models: urlState.models,
@@ -199,6 +202,7 @@ export default function LogsPage() {
 		}),
 		// Only re-derive filters when filter-related URL params change (not pagination)
 		[
+			timezone,
 			urlState.providers,
 			urlState.models,
 			urlState.aliases,

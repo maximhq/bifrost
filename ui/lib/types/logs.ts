@@ -927,6 +927,8 @@ export type DisplayLogEntry = LogEntry & {
 };
 
 export interface LogFilters {
+	/** IANA zone calendar periods and histogram days follow; the zone the user picked when unset. */
+	timezone?: string;
 	providers?: string[];
 	models?: string[];
 	aliases?: string[];
@@ -1553,6 +1555,8 @@ export interface MCPToolLogEntry {
 
 // MCP Tool Log Filters
 export interface MCPToolLogFilters {
+	/** IANA zone calendar periods and histogram days follow; the zone the user picked when unset. */
+	timezone?: string;
 	user_ids?: string[];
 	team_ids?: string[];
 	customer_ids?: string[];
