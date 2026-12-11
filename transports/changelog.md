@@ -1,4 +1,5 @@
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
+[feat]: BifrostHTTPServer accepts KeySelector and KeyPoolFilter and passes them to core on Bootstrap, so an embedding program can supply its own key-selection policy [@jeremym-tanium](https://github.com/jeremym-tanium)
 
 ## 🔒 Security
 
