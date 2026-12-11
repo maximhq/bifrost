@@ -105,6 +105,32 @@ func seedClient(t *testing.T, store configstore.ConfigStore, redirectURIs []stri
 	return client.ClientID
 }
 
+// registerConfidential registers a confidential client through the DCR endpoint
+// and returns its client_id and the secret it was issued.
+func registerConfidential(t *testing.T, h *OAuth2IssuanceHandler, method string) (clientID, secret string) {
+	t.Helper()
+	ctx := formPostCtx("")
+	ctx.Request.SetBodyString(fmt.Sprintf(`{"client_name":"Cli","redirect_uris":["http://127.0.0.1/cb"],"token_endpoint_auth_method":%q}`, method))
+	ctx.Request.Header.SetContentType("application/json")
+
+	h.handleRegister(ctx)
+	require.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	var resp map[string]any
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &resp))
+	clientID, _ = resp["client_id"].(string)
+	secret, _ = resp["client_secret"].(string)
+	require.NotEmpty(t, clientID)
+	require.NotEmpty(t, secret)
+	return clientID, secret
+}
+
+// basicAuthHeader builds the HTTP Basic Authorization header carrying the
+// client credentials, form-encoded as RFC 6749 §2.3.1 requires.
+func basicAuthHeader(clientID, secret string) string {
+	creds := url.QueryEscape(clientID) + ":" + url.QueryEscape(secret)
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(creds))
+}
+
 // seedConsentedRequest stores a consented authorize request bound to the given
 // identity, with a code hash and PKCE challenge, returning the plaintext code.
 func seedConsentedRequest(t *testing.T, store configstore.ConfigStore, id, clientID, code, challenge, bfMode, bfSub string, expires time.Time) {
@@ -215,10 +241,10 @@ func TestHandleRegister_DCR(t *testing.T) {
 		assert.Contains(t, string(ctx.Response.Body()), "invalid_redirect_uri")
 	})
 
-	t.Run("non-public auth method is rejected", func(t *testing.T) {
+	t.Run("unsupported auth method is rejected", func(t *testing.T) {
 		h, _, _ := newIssuanceHandler(t)
 		ctx := formPostCtx("")
-		ctx.Request.SetBodyString(`{"redirect_uris":["http://127.0.0.1/cb"],"token_endpoint_auth_method":"client_secret_basic"}`)
+		ctx.Request.SetBodyString(`{"redirect_uris":["http://127.0.0.1/cb"],"token_endpoint_auth_method":"private_key_jwt"}`)
 		ctx.Request.Header.SetContentType("application/json")
 
 		h.handleRegister(ctx)
@@ -252,6 +278,77 @@ func TestHandleRegister_DCR(t *testing.T) {
 		h, _, _ := newIssuanceHandler(t)
 		ctx := formPostCtx("")
 		ctx.Request.SetBodyString(`{"redirect_uris":["http://127.0.0.1/cb"],"response_types":["token"]}`)
+		ctx.Request.Header.SetContentType("application/json")
+
+		h.handleRegister(ctx)
+		assert.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode())
+		assert.Contains(t, string(ctx.Response.Body()), "invalid_client_metadata")
+	})
+}
+
+// TestHandleRegister_ConfidentialClient pins that a confidential client is
+// registered with the auth method it asked for and a secret handed out once,
+// while a public registration stays secret-free.
+func TestHandleRegister_ConfidentialClient(t *testing.T) {
+	for _, method := range []string{"client_secret_basic", "client_secret_post"} {
+		t.Run(method, func(t *testing.T) {
+			h, store, _ := newIssuanceHandler(t)
+			ctx := formPostCtx("")
+			ctx.Request.SetBodyString(fmt.Sprintf(`{"client_name":"Cli","redirect_uris":["http://127.0.0.1/cb"],"token_endpoint_auth_method":%q}`, method))
+			ctx.Request.Header.SetContentType("application/json")
+
+			h.handleRegister(ctx)
+			require.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+			var resp map[string]any
+			require.NoError(t, json.Unmarshal(ctx.Response.Body(), &resp))
+			assert.Equal(t, method, resp["token_endpoint_auth_method"])
+			secret, _ := resp["client_secret"].(string)
+			assert.NotEmpty(t, secret)
+			assert.Equal(t, float64(0), resp["client_secret_expires_at"])
+			// The response carries a secret, so it must not be stored.
+			assert.Equal(t, "no-store", string(ctx.Response.Header.Peek("Cache-Control")))
+			assert.Equal(t, "no-cache", string(ctx.Response.Header.Peek("Pragma")))
+
+			// Only the hash of the secret is stored.
+			stored, err := store.GetOAuth2ClientByClientID(context.Background(), resp["client_id"].(string))
+			require.NoError(t, err)
+			assert.Equal(t, method, stored.TokenEndpointAuthMethod)
+			assert.True(t, stored.IsConfidential())
+			assert.NotEqual(t, secret, stored.ClientSecretHash)
+			assert.Equal(t, hashSHA256Hex(secret), stored.ClientSecretHash)
+		})
+	}
+
+	t.Run("a public registration gets no secret", func(t *testing.T) {
+		for _, body := range []string{
+			`{"redirect_uris":["http://127.0.0.1/cb"]}`,
+			`{"redirect_uris":["http://127.0.0.1/cb"],"token_endpoint_auth_method":"none"}`,
+		} {
+			h, store, _ := newIssuanceHandler(t)
+			ctx := formPostCtx("")
+			ctx.Request.SetBodyString(body)
+			ctx.Request.Header.SetContentType("application/json")
+
+			h.handleRegister(ctx)
+			require.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+			var resp map[string]any
+			require.NoError(t, json.Unmarshal(ctx.Response.Body(), &resp))
+			assert.Equal(t, "none", resp["token_endpoint_auth_method"])
+			assert.NotContains(t, resp, "client_secret")
+
+			stored, err := store.GetOAuth2ClientByClientID(context.Background(), resp["client_id"].(string))
+			require.NoError(t, err)
+			assert.False(t, stored.IsConfidential())
+			assert.Empty(t, stored.ClientSecretHash)
+		}
+	})
+
+	t.Run("an unsupported auth method is rejected", func(t *testing.T) {
+		h, _, _ := newIssuanceHandler(t)
+		ctx := formPostCtx("")
+		ctx.Request.SetBodyString(`{"redirect_uris":["http://127.0.0.1/cb"],"token_endpoint_auth_method":"private_key_jwt"}`)
 		ctx.Request.Header.SetContentType("application/json")
 
 		h.handleRegister(ctx)
@@ -619,6 +716,174 @@ func TestHandleToken_AuthorizationCode(t *testing.T) {
 		h.handleToken(ctx)
 		assert.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode())
 		assert.Contains(t, string(ctx.Response.Body()), "unsupported_grant_type")
+	})
+}
+
+// TestHandleToken_ConfidentialClient pins that a confidential client proves its
+// identity at the token endpoint — with the secret in the form or in an HTTP
+// Basic header — and that a refused attempt leaves the grant untouched.
+func TestHandleToken_ConfidentialClient(t *testing.T) {
+	const verifier = "test-verifier-string-of-sufficient-length-1234567890"
+	challenge := pkceChallenge(verifier)
+
+	codeExchange := func(clientID, secret string) *fasthttp.RequestCtx {
+		values := url.Values{
+			"grant_type":    {"authorization_code"},
+			"code":          {"code-1"},
+			"code_verifier": {verifier},
+			"client_id":     {clientID},
+			"redirect_uri":  {"http://127.0.0.1/cb"},
+		}
+		if secret != "" {
+			values.Set("client_secret", secret)
+		}
+		return formPostCtx(values.Encode())
+	}
+
+	t.Run("the secret in the form exchanges the code", func(t *testing.T) {
+		h, store, _ := newIssuanceHandler(t)
+		clientID, secret := registerConfidential(t, h, "client_secret_post")
+		seedConsentedRequest(t, store, "req-1", clientID, "code-1", challenge, "session", "sess-1", time.Now().Add(time.Minute))
+
+		ctx := codeExchange(clientID, secret)
+		h.handleToken(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	})
+
+	t.Run("the secret in a Basic header exchanges the code", func(t *testing.T) {
+		h, store, _ := newIssuanceHandler(t)
+		clientID, secret := registerConfidential(t, h, "client_secret_basic")
+		seedConsentedRequest(t, store, "req-1", clientID, "code-1", challenge, "session", "sess-1", time.Now().Add(time.Minute))
+
+		ctx := codeExchange("", "")
+		ctx.Request.Header.Set("Authorization", basicAuthHeader(clientID, secret))
+		h.handleToken(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	})
+
+	t.Run("a wrong secret is refused and leaves the code usable", func(t *testing.T) {
+		h, store, _ := newIssuanceHandler(t)
+		clientID, secret := registerConfidential(t, h, "client_secret_post")
+		seedConsentedRequest(t, store, "req-1", clientID, "code-1", challenge, "session", "sess-1", time.Now().Add(time.Minute))
+
+		ctx := codeExchange(clientID, "wrong-secret")
+		h.handleToken(ctx)
+		assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode())
+		assert.Contains(t, string(ctx.Response.Body()), "invalid_client")
+
+		// The code was not consumed: the right secret still works.
+		retry := codeExchange(clientID, secret)
+		h.handleToken(retry)
+		require.Equal(t, fasthttp.StatusOK, retry.Response.StatusCode(), string(retry.Response.Body()))
+	})
+
+	t.Run("a missing secret is refused", func(t *testing.T) {
+		h, store, _ := newIssuanceHandler(t)
+		clientID, _ := registerConfidential(t, h, "client_secret_post")
+		seedConsentedRequest(t, store, "req-1", clientID, "code-1", challenge, "session", "sess-1", time.Now().Add(time.Minute))
+
+		ctx := codeExchange(clientID, "")
+		h.handleToken(ctx)
+		assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode())
+		assert.Contains(t, string(ctx.Response.Body()), "invalid_client")
+	})
+
+	t.Run("a wrong Basic secret is refused with a challenge", func(t *testing.T) {
+		h, store, _ := newIssuanceHandler(t)
+		clientID, _ := registerConfidential(t, h, "client_secret_basic")
+		seedConsentedRequest(t, store, "req-1", clientID, "code-1", challenge, "session", "sess-1", time.Now().Add(time.Minute))
+
+		ctx := codeExchange("", "")
+		ctx.Request.Header.Set("Authorization", basicAuthHeader(clientID, "wrong-secret"))
+		h.handleToken(ctx)
+		assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode())
+		assert.Contains(t, string(ctx.Response.Body()), "invalid_client")
+		assert.Equal(t, `Basic realm="oauth2"`, string(ctx.Response.Header.Peek("WWW-Authenticate")))
+	})
+
+	t.Run("a secret in the query string is not accepted", func(t *testing.T) {
+		h, store, _ := newIssuanceHandler(t)
+		clientID, secret := registerConfidential(t, h, "client_secret_post")
+		seedConsentedRequest(t, store, "req-1", clientID, "code-1", challenge, "session", "sess-1", time.Now().Add(time.Minute))
+
+		ctx := codeExchange(clientID, "")
+		ctx.Request.SetRequestURI("/oauth2/token?" + url.Values{"client_secret": {secret}}.Encode())
+		h.handleToken(ctx)
+		assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode())
+		assert.Contains(t, string(ctx.Response.Body()), "invalid_client")
+	})
+
+	t.Run("a Basic username that differs from the form client_id is refused", func(t *testing.T) {
+		h, store, _ := newIssuanceHandler(t)
+		clientID, secret := registerConfidential(t, h, "client_secret_post")
+		seedConsentedRequest(t, store, "req-1", clientID, "code-1", challenge, "session", "sess-1", time.Now().Add(time.Minute))
+
+		ctx := codeExchange(clientID, secret)
+		ctx.Request.Header.Set("Authorization", basicAuthHeader("other-client", secret))
+		h.handleToken(ctx)
+		assert.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode())
+		assert.Contains(t, string(ctx.Response.Body()), "invalid_request")
+	})
+}
+
+// TestHandleToken_RefreshConfidentialClient pins that a confidential client
+// proves its identity when it refreshes a token.
+func TestHandleToken_RefreshConfidentialClient(t *testing.T) {
+	seedRefresh := func(t *testing.T, store configstore.ConfigStore, plain, clientID string) {
+		t.Helper()
+		seedConsentedRequest(t, store, "fam-1", clientID, "auth-code", pkceChallenge("v"), "session", "sess-1", time.Now().Add(time.Minute))
+		rt := &configtables.TableOAuth2RefreshToken{
+			ID: "rt-1", TokenHash: hashSHA256Hex(plain), FamilyID: "fam-1", ClientID: clientID,
+			BfMode: "session", BfSub: "sess-1", Scope: "mcp", Resource: testMCPResource, CreatedAt: time.Now(),
+		}
+		require.NoError(t, store.ConsumeOAuth2AuthorizeRequest(context.Background(), "fam-1", rt))
+	}
+	refresh := func(clientID, secret string) *fasthttp.RequestCtx {
+		values := url.Values{
+			"grant_type":    {"refresh_token"},
+			"refresh_token": {"refresh-plain-1"},
+			"client_id":     {clientID},
+		}
+		if secret != "" {
+			values.Set("client_secret", secret)
+		}
+		return formPostCtx(values.Encode())
+	}
+
+	t.Run("a wrong secret is refused", func(t *testing.T) {
+		h, store, _ := newIssuanceHandler(t)
+		clientID, _ := registerConfidential(t, h, "client_secret_post")
+		seedRefresh(t, store, "refresh-plain-1", clientID)
+
+		ctx := refresh(clientID, "wrong-secret")
+		h.handleToken(ctx)
+		assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode())
+		assert.Contains(t, string(ctx.Response.Body()), "invalid_client")
+	})
+
+	t.Run("a missing secret is refused", func(t *testing.T) {
+		h, store, _ := newIssuanceHandler(t)
+		clientID, _ := registerConfidential(t, h, "client_secret_post")
+		seedRefresh(t, store, "refresh-plain-1", clientID)
+
+		ctx := refresh(clientID, "")
+		h.handleToken(ctx)
+		assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode())
+		assert.Contains(t, string(ctx.Response.Body()), "invalid_client")
+	})
+
+	t.Run("the right secret rotates the token", func(t *testing.T) {
+		h, store, _ := newIssuanceHandler(t)
+		clientID, secret := registerConfidential(t, h, "client_secret_post")
+		seedRefresh(t, store, "refresh-plain-1", clientID)
+
+		ctx := refresh(clientID, secret)
+		h.handleToken(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+		var resp map[string]any
+		require.NoError(t, json.Unmarshal(ctx.Response.Body(), &resp))
+		assert.NotEmpty(t, resp["refresh_token"])
 	})
 }
 
@@ -1860,6 +2125,27 @@ func TestConsentFlowSubmit_ConcurrentSubmitsMintOneCode(t *testing.T) {
 	}.Encode())
 	h.handleToken(exchange)
 	assert.Equal(t, fasthttp.StatusOK, exchange.Response.StatusCode(), string(exchange.Response.Body()))
+}
+
+// TestHandleRegister_RejectedRedirectURIIsRedacted pins that the error for a
+// redirect URI outside the allowlist names the callback without echoing its
+// userinfo, query or fragment.
+func TestHandleRegister_RejectedRedirectURIIsRedacted(t *testing.T) {
+	h, _, _ := newIssuanceHandler(t)
+	ctx := formPostCtx("")
+	ctx.Request.SetBodyString(`{"redirect_uris":["https://user:pw@remote.example/cb/path?token=abc#frag"]}`)
+	ctx.Request.Header.SetContentType("application/json")
+
+	h.handleRegister(ctx)
+	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	var resp map[string]any
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &resp))
+	assert.Equal(t, "invalid_redirect_uri", resp["error"])
+	desc, _ := resp["error_description"].(string)
+	assert.Contains(t, desc, `"https://remote.example/cb/path"`)
+	for _, leaked := range []string{"user", "pw", "token", "abc", "frag"} {
+		assert.NotContains(t, desc, leaked)
+	}
 }
 
 // The registration limit keeps its windows in a live-store table, so it is attached to the one

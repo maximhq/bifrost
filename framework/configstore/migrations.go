@@ -634,6 +634,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_agent_push_config_secret_storage_column"}, run: migrationAddAgentPushConfigSecretStorageColumn},
 	{IDs: []string{safeguardsClassifierMigrationID}, run: migrateSafeguardsClassifierColumns},
 	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
+	{IDs: []string{"add_oauth2_clients_secret_columns"}, run: migrationAddOAuth2ClientsSecretColumns},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18143,6 +18144,56 @@ func oauth2AuthorizeRequestsDeviceCodeColumnsMigration(ctx context.Context, id s
 			for _, c := range oauth2AuthorizeRequestsDeviceCodeColumns {
 				if err := dropColumnIfExists(tx, logger, &tables.TableOAuth2AuthorizeRequest{}, c.column); err != nil {
 					return fmt.Errorf("failed to drop column %s: %w", c.column, err)
+				}
+			}
+			return nil
+		},
+	}
+}
+
+// oauth2ClientsSecretColumns are the columns that let a registered client
+// authenticate at the token endpoint with a client secret.
+var oauth2ClientsSecretColumns = []string{"token_endpoint_auth_method", "client_secret_hash"}
+
+// migrationAddOAuth2ClientsSecretColumns adds the confidential-client columns to
+// oauth2_clients, with a bounded lock wait. Clients registered before this
+// migration keep the default auth method and stay public clients.
+func migrationAddOAuth2ClientsSecretColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_oauth2_clients_secret_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{oauth2ClientsSecretColumnsMigration(ctx, migrationName, logger)})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// oauth2ClientsSecretColumnsMigration is the column migration, shared with tests.
+func oauth2ClientsSecretColumnsMigration(ctx context.Context, id string, logger schemas.Logger) *migrator.Migration {
+	return &migrator.Migration{
+		ID: id,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, c := range oauth2ClientsSecretColumns {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableOAuth2Client{}, c); err != nil {
+					return fmt.Errorf("failed to add column %s: %w", c, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			// The secret hash is unrecoverable once dropped; clients must re-register.
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, c := range oauth2ClientsSecretColumns {
+				if err := dropColumnIfExists(tx, logger, &tables.TableOAuth2Client{}, c); err != nil {
+					return fmt.Errorf("failed to drop column %s: %w", c, err)
 				}
 			}
 			return nil

@@ -4443,6 +4443,84 @@ func TestMigrationAddOAuth2RefreshTokenClientDisplayNameColumnBoundsLockWait(t *
 	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
 }
 
+// oauth2ClientsSecretPGSchema isolates the secret-columns migration test from the
+// other Postgres-backed tests in this package, which drop and recreate shared tables.
+const oauth2ClientsSecretPGSchema = "configstore_oauth2secret_test"
+
+// forEachOAuth2ClientsSecretDB returns a pre-migration oauth2_clients table on every
+// available backend, holding the client row an existing deployment has.
+func forEachOAuth2ClientsSecretDB(t *testing.T) []namedDB {
+	t.Helper()
+	create := func(db *gorm.DB, ts string) {
+		// One line, the shape GORM's AutoMigrate produces. The SQLite migrator
+		// rebuilds the table to drop a column and only carries over the columns
+		// it can parse out of a single-line DDL.
+		require.NoError(t, db.Exec(`CREATE TABLE oauth2_clients (id varchar(255), client_id varchar(255), client_name text, redirect_uris_json text, grant_types_json text, scope text, created_at `+ts+`, PRIMARY KEY (id))`).Error)
+		require.NoError(t, db.Exec(`CREATE UNIQUE INDEX idx_oauth2_clients_client_id ON oauth2_clients (client_id)`).Error)
+	}
+	sqliteDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	create(sqliteDB, "DATETIME")
+	dbs := []namedDB{{"sqlite", sqliteDB}}
+
+	dsn := strings.Replace(postgresDSN, "search_path="+pgTestSchema, "search_path="+oauth2ClientsSecretPGSchema, 1)
+	pgDB, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		return dbs
+	}
+	sqlDB, err := pgDB.DB()
+	if err != nil || sqlDB.Ping() != nil {
+		return dbs
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	require.NoError(t, pgDB.Exec("DROP SCHEMA IF EXISTS "+oauth2ClientsSecretPGSchema+" CASCADE").Error)
+	require.NoError(t, pgDB.Exec("CREATE SCHEMA "+oauth2ClientsSecretPGSchema).Error)
+	create(pgDB, "TIMESTAMPTZ")
+	return append(dbs, namedDB{"postgres", pgDB})
+}
+
+// TestMigrationAddOAuth2ClientsSecretColumns verifies the upgrade path: the columns
+// are added, a client registered before them keeps working as a public client, the
+// migration is safe to re-run, and the rollback drops the columns.
+func TestMigrationAddOAuth2ClientsSecretColumns(t *testing.T) {
+	ctx := context.Background()
+	logr := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	const id = "add_oauth2_clients_secret_columns"
+
+	for _, backend := range forEachOAuth2ClientsSecretDB(t) {
+		t.Run(backend.name, func(t *testing.T) {
+			db := backend.db
+			require.NoError(t, db.Exec(`INSERT INTO oauth2_clients (id, client_id, client_name, redirect_uris_json, grant_types_json, scope, created_at)
+				VALUES ('client-row', 'client-1', 'Legacy', '["http://127.0.0.1/cb"]', '["authorization_code"]', 'mcp', ?)`,
+				time.Now().UTC()).Error)
+
+			require.NoError(t, migrationAddOAuth2ClientsSecretColumns(ctx, db, logr))
+			for _, c := range oauth2ClientsSecretColumns {
+				require.True(t, db.Migrator().HasColumn("oauth2_clients", c), "column %s must exist after the migration", c)
+			}
+
+			// The pre-existing client stays a public client: the new column
+			// defaults to none and carries no secret hash.
+			var method string
+			require.NoError(t, db.Raw("SELECT token_endpoint_auth_method FROM oauth2_clients WHERE id = ?", "client-row").Scan(&method).Error)
+			assert.Equal(t, "none", method)
+			var secretHash string
+			require.NoError(t, db.Raw("SELECT COALESCE(client_secret_hash, '') FROM oauth2_clients WHERE id = ?", "client-row").Scan(&secretHash).Error)
+			assert.Empty(t, secretHash)
+
+			// Re-running is a no-op: the migrator has recorded the ID.
+			require.NoError(t, migrationAddOAuth2ClientsSecretColumns(ctx, db, logr))
+
+			rollback := oauth2ClientsSecretColumnsMigration(ctx, id, logr).Rollback
+			require.NoError(t, rollback(db))
+			for _, c := range oauth2ClientsSecretColumns {
+				require.False(t, db.Migrator().HasColumn("oauth2_clients", c), "column %s must not exist after the rollback", c)
+			}
+			require.NoError(t, rollback(db))
+		})
+	}
+}
+
 // The origin column is added to an existing mcp_oauth_flows table, twice without error, and a
 // flow started before it gets "", so its callback returns to the default page.
 func TestMigrationAddMCPOauthFlowOriginColumn(t *testing.T) {

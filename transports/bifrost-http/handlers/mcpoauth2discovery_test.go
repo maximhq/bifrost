@@ -71,7 +71,7 @@ func TestDiscovery_AuthorizationServerMetadata(t *testing.T) {
 	assert.Equal(t, []any{"code"}, doc["response_types_supported"])
 	assert.Equal(t, []any{"authorization_code", "refresh_token"}, doc["grant_types_supported"])
 	assert.Equal(t, []any{"S256"}, doc["code_challenge_methods_supported"])
-	assert.Equal(t, []any{"none"}, doc["token_endpoint_auth_methods_supported"])
+	assert.Equal(t, []any{"none", "client_secret_basic", "client_secret_post"}, doc["token_endpoint_auth_methods_supported"])
 	assert.Equal(t, true, doc["authorization_response_iss_parameter_supported"])
 	// MCP 2025-11-25+: clients may use a Client ID Metadata Document URL as client_id.
 	assert.Equal(t, true, doc["client_id_metadata_document_supported"])

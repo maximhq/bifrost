@@ -378,7 +378,7 @@ const asMetadata = (iss) => A.custom("issuer, endpoints and supported values", [
   "pm.expect(b.response_types_supported).to.eql(['code']);",
   "pm.expect(b.grant_types_supported).to.eql(['authorization_code', 'refresh_token']);",
   "pm.expect(b.code_challenge_methods_supported).to.eql(['S256']);",
-  "pm.expect(b.token_endpoint_auth_methods_supported).to.eql(['none']);",
+  "pm.expect(b.token_endpoint_auth_methods_supported).to.eql(['none', 'client_secret_basic', 'client_secret_post']);",
   "pm.expect(b.authorization_response_iss_parameter_supported).to.equal(true);",
 ]);
 const jwksOneKey = () => A.custom("one RSA signing key, use sig, alg RS256", [
@@ -446,17 +446,26 @@ const OAS08 = folder("OAS-08 Registration bounds", `Setup: ${BOTH}.`, withMode("
 ]));
 
 const OAS09 = folder("OAS-09 Redirect policy with no allowlist", `Setup: ${BOTH}, no allowed_redirect_uris.`, withMode("OAS-09", "both", [
-  ...["https://app.example/cb", "http://example.com/cb", "javascript:alert(1)", "http://localhost:1/cb#frag", "http://user@localhost:1/cb", "cursor:opaque"].map((uri) =>
+  // The error names the refused callback as scheme://host/path: userinfo, query, fragment and
+  // opaque data are never echoed.
+  ...[
+    ["https://app.example/cb", "https://app.example/cb"],
+    ["http://example.com/cb", "http://example.com/cb"],
+    ["javascript:alert(1)", "javascript:"],
+    ["http://localhost:1/cb#frag", "http://localhost:1/cb"],
+    ["http://user@localhost:1/cb", "http://localhost:1/cb"],
+    ["cursor:opaque", "cursor:"],
+  ].map(([uri, shown]) =>
     request("OAS-09", `redirect ${uri} is rejected`, "POST", "/oauth2/register", {
       noAuth: true, body: { redirect_uris: [uri] },
-      asserts: [A.status(400), O.error("invalid_redirect_uri"), O.descEquals("redirect_uri must be a valid local callback or an administrator-approved remote callback")],
+      asserts: [A.status(400), O.error("invalid_redirect_uri"), O.descEquals(`redirect_uri "${shown}" must be a valid local callback or an administrator-approved remote callback`)],
     })),
   ...["http://localhost:1/cb", "http://[::1]/cb", "cursor://anysphere.cursor-mcp/oauth/callback"].map((uri) =>
     request("OAS-09", `redirect ${uri} is accepted`, "POST", "/oauth2/register", { noAuth: true, body: { redirect_uris: [uri] }, asserts: [A.status(201)] })),
 ]));
 
 const OAS11 = folder("OAS-11 Unsupported registration metadata", `Setup: ${BOTH}.`, withMode("OAS-11", "both", [
-  request("OAS-11", "client_secret_basic is rejected", "POST", "/oauth2/register", { noAuth: true, body: { redirect_uris: [LOOPBACK_CB], token_endpoint_auth_method: "client_secret_basic" }, asserts: [A.status(400), O.error("invalid_client_metadata"), O.descEquals("only token_endpoint_auth_method=none is supported")] }),
+  request("OAS-11", "private_key_jwt is rejected", "POST", "/oauth2/register", { noAuth: true, body: { redirect_uris: [LOOPBACK_CB], token_endpoint_auth_method: "private_key_jwt" }, asserts: [A.status(400), O.error("invalid_client_metadata"), O.descEquals("only token_endpoint_auth_method=none is supported")] }),
   request("OAS-11", "client_credentials is rejected", "POST", "/oauth2/register", { noAuth: true, body: { redirect_uris: [LOOPBACK_CB], grant_types: ["client_credentials"] }, asserts: [A.status(400), O.error("invalid_client_metadata"), O.descEquals("unsupported grant_type")] }),
   request("OAS-11", "response_types token is rejected", "POST", "/oauth2/register", { noAuth: true, body: { redirect_uris: [LOOPBACK_CB], response_types: ["token"] }, asserts: [A.status(400), O.error("invalid_client_metadata"), O.descEquals("unsupported response_type")] }),
 ]));
@@ -14852,6 +14861,73 @@ const OAS47 = folder("OAS-47 Additional issuers on other hostnames", `Setup: ${G
   ...fleetGrantTeardown("OAS-47"),
 ]);
 
+// registerConfidential registers a client with the given token endpoint auth method and keeps its
+// client_id and one-time client_secret as <varName> and <varName>_secret.
+const registerConfidential = (id, varName, method) => request(id, `register a ${method} client`, "POST", "/oauth2/register", {
+  noAuth: true, body: { client_name: `${id} ${method} client`, redirect_uris: [LOOPBACK_CB], grant_types: REFRESHABLE, token_endpoint_auth_method: method },
+  asserts: [A.status(201), O.noStore(), A.custom(`token_endpoint_auth_method ${method}, a client_secret, client_secret_expires_at 0, Pragma no-cache`, [
+    "var b = pm.response.json();",
+    `pm.expect(b.token_endpoint_auth_method, 'body: ' + pm.response.text()).to.equal(${lit(method)});`,
+    "pm.expect(b.client_secret).to.be.a('string').and.not.empty;",
+    "pm.expect(b.client_secret_expires_at).to.equal(0);",
+    "pm.expect(pm.response.headers.get('Pragma')).to.equal('no-cache');",
+  ])],
+  extraTests: [
+    `pm.collectionVariables.set(${lit(varName)}, pm.response.json().client_id);`,
+    `pm.collectionVariables.set(${lit(varName + "_secret")}, pm.response.json().client_secret);`,
+  ],
+});
+// basicPre sets <name> to an HTTP Basic header for the client in <clientVar> with the given secret expression.
+const basicPre = (name, clientVar, secretExpr) => [
+  "var C = require('crypto-js');",
+  `pm.variables.set(${lit(name)}, 'Basic ' + C.enc.Base64.stringify(C.enc.Utf8.parse(pm.collectionVariables.get(${lit(clientVar)}) + ':' + ${secretExpr})));`,
+];
+const invalidClient = () => [A.status(401), O.error("invalid_client")];
+const consentedCode = (id, clientVar, flow, label) => [
+  authorize(id, clientVar, flow, `setup: authorize ${label}`),
+  consent(id, flow, `setup: consent ${label} with the full-access VK`, "temp", vkBody(id), [A.status(200), codeIssued()], { extraTests: saveCode(flow) }),
+];
+
+const OAS48 = folder("OAS-48 Confidential clients", `Setup: ${GRANT_TEXT}; ${BOTH}, temp-token auth on; one client registered with client_secret_post and one with client_secret_basic.`, [
+  ...fleetGrantSetup("OAS-48"), oauthConfig("OAS-48", "both"),
+  request("OAS-48", "a public registration gets no client_secret", "POST", "/oauth2/register", {
+    noAuth: true, body: { redirect_uris: [LOOPBACK_CB], token_endpoint_auth_method: "none" },
+    asserts: [A.status(201), A.custom("token_endpoint_auth_method none and no client_secret", [
+      "var b = pm.response.json();",
+      "pm.expect(b.token_endpoint_auth_method, 'body: ' + pm.response.text()).to.equal('none');",
+      "pm.expect(b).to.not.have.property('client_secret');",
+    ])],
+  }),
+  registerConfidential("OAS-48", "oas48_post", "client_secret_post"),
+  registerConfidential("OAS-48", "oas48_basic", "client_secret_basic"),
+
+  // client_secret_post: the code is refused without the right secret in the body and stays usable.
+  ...consentedCode("OAS-48", "oas48_post", "oas48_p", "the client_secret_post grant"),
+  tokenReq("OAS-48", "post: no client_secret", codeParams("oas48_p", "oas48_post"), invalidClient()),
+  tokenReq("OAS-48", "post: a wrong client_secret", codeParams("oas48_p", "oas48_post", { client_secret: "oas48-wrong-secret" }), invalidClient()),
+  request("OAS-48", "post: the right client_secret in the query string only", "POST", "/oauth2/token?client_secret={{oas48_post_secret}}", {
+    noAuth: true, raw: form(codeParams("oas48_p", "oas48_post")), headers: [FORM], asserts: invalidClient(),
+  }),
+  tokenReq("OAS-48", "post: the right client_secret exchanges the same code", codeParams("oas48_p", "oas48_post", { client_secret: "{{oas48_post_secret}}" }), [A.status(200), tokensIssued()], { extraTests: saveTokens("oas48_p") }),
+  tokenReq("OAS-48", "post: refresh without client_secret", refreshParams("oas48_p_rt", "oas48_post"), invalidClient()),
+  tokenReq("OAS-48", "post: refresh with a wrong client_secret", refreshParams("oas48_p_rt", "oas48_post", { client_secret: "oas48-wrong-secret" }), invalidClient()),
+  tokenReq("OAS-48", "post: refresh with the right client_secret", refreshParams("oas48_p_rt", "oas48_post", { client_secret: "{{oas48_post_secret}}" }), [A.status(200), tokensIssued()]),
+
+  // client_secret_basic: the secret travels in an HTTP Basic header.
+  ...consentedCode("OAS-48", "oas48_basic", "oas48_b", "the client_secret_basic grant"),
+  tokenReq("OAS-48", "basic: a wrong secret is refused with a Basic challenge", codeParams("oas48_b", "oas48_basic", { client_id: undefined }), [...invalidClient(), A.custom("WWW-Authenticate is Basic realm=\"oauth2\"", [
+    "pm.expect(pm.response.headers.get('WWW-Authenticate')).to.equal('Basic realm=\"oauth2\"');",
+  ])], { headers: [{ key: "Authorization", value: "{{oas48_basic_hdr}}" }], pre: basicPre("oas48_basic_hdr", "oas48_basic", "'oas48-wrong-secret'") }),
+  tokenReq("OAS-48", "basic: the right secret exchanges the same code", codeParams("oas48_b", "oas48_basic", { client_id: undefined }), [A.status(200), tokensIssued()], {
+    headers: [{ key: "Authorization", value: "{{oas48_basic_hdr}}" }], pre: basicPre("oas48_basic_hdr", "oas48_basic", "pm.collectionVariables.get('oas48_basic_secret')"), extraTests: saveTokens("oas48_b"),
+  }),
+  tokenReq("OAS-48", "basic: refresh with the right secret", refreshParams("oas48_b_rt", "oas48_basic", { client_id: undefined }), [A.status(200), tokensIssued()], {
+    headers: [{ key: "Authorization", value: "{{oas48_basic_hdr}}" }], pre: basicPre("oas48_basic_hdr", "oas48_basic", "pm.collectionVariables.get('oas48_basic_secret')"),
+  }),
+  mcpWithToken("OAS-48", "a confidential client's access token opens /mcp", "oas48_b_at", [A.status(200)]),
+  ...fleetGrantTeardown("OAS-48"),
+]);
+
 // ================================================================ network paths
 
 // The fleet is reached under a *.proxy.test name that only the mock's forward proxy resolves, so a request
@@ -15253,7 +15329,7 @@ const collection = {
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
-    section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
+    section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47, OAS48]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
     section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85]),

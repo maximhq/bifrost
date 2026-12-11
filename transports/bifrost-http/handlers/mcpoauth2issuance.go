@@ -110,6 +110,15 @@ const (
 	maxOAuth2RedirectURILen   = 2048
 )
 
+// The client authentication methods the token endpoint accepts (RFC 7591 §2).
+// none is a public client; the two secret methods require the client to present
+// the secret it was issued at registration.
+const (
+	oauth2AuthMethodNone        = configtables.OAuth2AuthMethodNone
+	oauth2AuthMethodSecretBasic = configtables.OAuth2AuthMethodSecretBasic
+	oauth2AuthMethodSecretPost  = configtables.OAuth2AuthMethodSecretPost
+)
+
 // RegisterRoutes wires the three OAuth2 issuance routes.
 func (h *OAuth2IssuanceHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
 	// These routes are public — no auth middleware applied. Each handler 404s
@@ -191,7 +200,7 @@ func validateOAuth2ClientMetadata(store *lib.Config, req dcrRequest) (grantTypes
 			return reject("invalid_redirect_uri", "redirect_uri exceeds %d bytes", maxOAuth2RedirectURILen)
 		}
 		if !oauth2RedirectAllowed(store, uri) {
-			return reject("invalid_redirect_uri", "redirect_uri must be a valid local callback or an administrator-approved remote callback")
+			return reject("invalid_redirect_uri", "redirect_uri %q must be a valid local callback or an administrator-approved remote callback", redirectURIForMessage(uri))
 		}
 	}
 	// Only public clients supported.
@@ -236,11 +245,25 @@ func (h *OAuth2IssuanceHandler) handleRegister(ctx *fasthttp.RequestCtx) {
 
 	var req dcrRequest
 	if err := sonic.Unmarshal(ctx.PostBody(), &req); err != nil {
+		logRegisterFailure(ctx, "invalid_request", "malformed request body")
 		sendOAuthError(ctx, fasthttp.StatusBadRequest, "invalid_request", "malformed request body")
 		return
 	}
+	// A confidential client registers with the auth method it will use at the
+	// token endpoint. The shared metadata validation only accepts public
+	// clients — a CIMD client must stay public — so the method is checked here
+	// and the request is presented to the validator as the public client it
+	// resembles. An unknown method is left alone so the validator rejects it.
+	authMethod := req.TokenEndpointAuthMethod
+	if authMethod == "" {
+		authMethod = oauth2AuthMethodNone
+	}
+	if authMethod == oauth2AuthMethodSecretBasic || authMethod == oauth2AuthMethodSecretPost {
+		req.TokenEndpointAuthMethod = oauth2AuthMethodNone
+	}
 	grantTypes, responseTypes, scope, metadataErr := validateOAuth2ClientMetadata(h.store, req)
 	if metadataErr != nil {
+		logRegisterFailure(ctx, metadataErr.code, metadataErr.description)
 		sendOAuthError(ctx, fasthttp.StatusBadRequest, metadataErr.code, metadataErr.description)
 		return
 	}
@@ -257,35 +280,81 @@ func (h *OAuth2IssuanceHandler) handleRegister(ctx *fasthttp.RequestCtx) {
 
 	clientID := uuid.New().String()
 	client := &configtables.TableOAuth2Client{
-		ID:           uuid.New().String(),
-		ClientID:     clientID,
-		ClientName:   req.ClientName,
-		RedirectURIs: req.RedirectURIs,
-		GrantTypes:   grantTypes,
-		Scope:        scope,
-		CreatedAt:    time.Now(),
+		ID:                      uuid.New().String(),
+		ClientID:                clientID,
+		ClientName:              req.ClientName,
+		RedirectURIs:            req.RedirectURIs,
+		GrantTypes:              grantTypes,
+		Scope:                   scope,
+		CreatedAt:               time.Now(),
+		TokenEndpointAuthMethod: authMethod,
+	}
+	// A confidential client is issued its secret here and never again: only the
+	// hash is stored.
+	var clientSecret string
+	if authMethod == oauth2AuthMethodSecretBasic || authMethod == oauth2AuthMethodSecretPost {
+		secret, err := generateSecureToken(32)
+		if err != nil {
+			logRegisterFailure(ctx, "server_error", "failed to generate client secret")
+			sendOAuthError(ctx, fasthttp.StatusInternalServerError, "server_error", "failed to register client")
+			return
+		}
+		clientSecret = secret
+		client.ClientSecretHash = hashSHA256Hex(secret)
 	}
 	if err := h.store.ConfigStore.CreateOAuth2Client(ctx, client); err != nil {
+		logRegisterFailure(ctx, "server_error", "failed to store client")
 		sendOAuthError(ctx, fasthttp.StatusInternalServerError, "server_error", "failed to register client")
 		return
 	}
 
 	ctx.SetStatusCode(fasthttp.StatusCreated)
 	ctx.SetContentType("application/json")
-	data, err := sonic.Marshal(map[string]any{
+	// The body can carry a client_secret, so neither clients nor intermediaries
+	// may store it (RFC 7591 §3.2.1, as for token responses).
+	ctx.Response.Header.Set("Cache-Control", "no-store")
+	ctx.Response.Header.Set("Pragma", "no-cache")
+	body := map[string]any{
 		"client_id":                  clientID,
 		"client_id_issued_at":        client.CreatedAt.Unix(),
 		"grant_types":                grantTypes,
 		"response_types":             responseTypes,
 		"redirect_uris":              req.RedirectURIs,
-		"token_endpoint_auth_method": "none",
+		"token_endpoint_auth_method": authMethod,
 		"scope":                      scope,
-	})
+	}
+	if clientSecret != "" {
+		body["client_secret"] = clientSecret
+		// RFC 7591 §3.2: 0 means the secret does not expire.
+		body["client_secret_expires_at"] = 0
+	}
+	data, err := sonic.Marshal(body)
 	if err != nil {
+		logRegisterFailure(ctx, "server_error", "failed to marshal response")
 		sendOAuthError(ctx, fasthttp.StatusInternalServerError, "server_error", "failed to marshal response")
 		return
 	}
 	ctx.SetBody(data)
+}
+
+// logRegisterFailure warns about a registration that did not succeed. Only the
+// error code and description are logged — never the request body or any header.
+// A rejected redirect URI appears in the description only as scheme, host and
+// path (see redirectURIForMessage).
+func logRegisterFailure(ctx *fasthttp.RequestCtx, code, description string) {
+	logger.Warn("[oauth2-register] rejected error=%q error_description=%q remote_ip=%s", code, description, ctx.RemoteIP().String())
+}
+
+// redirectURIForMessage reduces a rejected redirect URI to scheme://host/path for
+// error messages and logs. Userinfo, query and fragment are dropped because they
+// can carry credentials or other caller data; what is left is enough to see which
+// callback the allowlist refused. A URI that does not parse is not echoed at all.
+func redirectURIForMessage(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" {
+		return "(unparseable)"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
 }
 
 // --- GET /oauth2/authorize ---
@@ -499,11 +568,16 @@ func (h *OAuth2IssuanceHandler) handleTokenAuthCode(ctx *fasthttp.RequestCtx) {
 	code := string(ctx.FormValue("code"))
 	codeVerifier := string(ctx.FormValue("code_verifier"))
 	redirectURI := string(ctx.FormValue("redirect_uri"))
-	clientID := clientIDFromRequest(ctx)
+	clientID, clientSecret, viaBasic := clientCredentialsFromRequest(ctx)
 	resource := string(ctx.FormValue("resource"))
 
 	if code == "" || codeVerifier == "" || clientID == "" {
 		sendOAuthError(ctx, fasthttp.StatusBadRequest, "invalid_request", "code, code_verifier and client_id are required")
+		return
+	}
+	// Authenticate the client before the code is looked at, so a wrong secret
+	// does not consume a code the client still owns.
+	if !h.authenticateTokenClient(ctx, clientID, clientSecret, viaBasic) {
 		return
 	}
 
@@ -590,11 +664,16 @@ func (h *OAuth2IssuanceHandler) handleTokenAuthCode(ctx *fasthttp.RequestCtx) {
 // exchange issues a refresh token either way.
 func (h *OAuth2IssuanceHandler) handleTokenRefresh(ctx *fasthttp.RequestCtx) {
 	refreshToken := string(ctx.FormValue("refresh_token"))
-	clientID := clientIDFromRequest(ctx)
+	clientID, clientSecret, viaBasic := clientCredentialsFromRequest(ctx)
 	resource := string(ctx.FormValue("resource"))
 
 	if refreshToken == "" || clientID == "" {
 		sendOAuthError(ctx, fasthttp.StatusBadRequest, "invalid_request", "refresh_token and client_id are required")
+		return
+	}
+	// Authenticate the client before the refresh token is looked at, so a wrong
+	// secret does not rotate a token the client still owns.
+	if !h.authenticateTokenClient(ctx, clientID, clientSecret, viaBasic) {
 		return
 	}
 	h.refreshGrant(ctx, refreshToken, clientID, resource, oauth2MCPResourceURL(ctx, h.store))
@@ -838,29 +917,85 @@ func sendTokenResponse(ctx *fasthttp.RequestCtx, accessToken, refreshToken, scop
 	ctx.SetBody(data)
 }
 
-// clientIDFromRequest resolves the OAuth client_id for a token request. Public
-// clients (token_endpoint_auth_method=none) may send it either as a request
-// parameter or as the username of an HTTP Basic Authorization header
-// (RFC 6749 §2.3.1); some clients default to the header form. Both are accepted;
-// the Basic password is ignored since only public clients are supported.
+// clientIDFromRequest resolves the OAuth client_id for a token request.
 func clientIDFromRequest(ctx *fasthttp.RequestCtx) string {
-	if v := string(ctx.FormValue("client_id")); v != "" {
-		return v
+	clientID, _, _ := clientCredentialsFromRequest(ctx)
+	return clientID
+}
+
+// clientCredentialsFromRequest resolves the client_id and client_secret of a
+// token request. A confidential client presents them either as form-encoded
+// body parameters or as an HTTP Basic Authorization header (RFC 6749 §2.3.1); some
+// clients default to the header form. Both are accepted.
+//
+// A request that names two different clients — one in the form, one in the
+// header — is refused rather than resolved in favour of one of them, so the
+// returned client_id is empty and the caller reports invalid_request.
+func clientCredentialsFromRequest(ctx *fasthttp.RequestCtx) (clientID, secret string, viaBasic bool) {
+	formID := string(ctx.FormValue("client_id"))
+	// The secret is read from the request body only. FormValue would also take
+	// it from the query string, and RFC 6749 §2.3.1 forbids sending client
+	// credentials in the request URI.
+	formSecret := string(ctx.PostArgs().Peek("client_secret"))
+	basicID, basicSecret, hasBasic := basicCredentials(ctx)
+	if !hasBasic {
+		return formID, formSecret, false
 	}
+	if formID != "" && formID != basicID {
+		return "", "", false
+	}
+	return basicID, basicSecret, true
+}
+
+// basicCredentials decodes an HTTP Basic Authorization header into its
+// client_id and client_secret. RFC 6749 §2.3.1 requires both to be
+// form-encoded before base64, so each is URL-decoded.
+func basicCredentials(ctx *fasthttp.RequestCtx) (clientID, secret string, ok bool) {
 	auth := string(ctx.Request.Header.Peek("Authorization"))
 	const prefix = "Basic "
-	if len(auth) > len(prefix) && strings.EqualFold(auth[:len(prefix)], prefix) {
-		if decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(auth[len(prefix):])); err == nil {
-			// Basic credentials are "client_id:client_secret", each
-			// application/x-www-form-urlencoded; take and decode the username.
-			username, _, _ := strings.Cut(string(decoded), ":")
-			if id, uerr := url.QueryUnescape(username); uerr == nil {
-				return id
-			}
-			return username
-		}
+	if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+		return "", "", false
 	}
-	return ""
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(auth[len(prefix):]))
+	if err != nil {
+		return "", "", false
+	}
+	username, password, _ := strings.Cut(string(decoded), ":")
+	if id, uerr := url.QueryUnescape(username); uerr == nil {
+		username = id
+	}
+	if sec, serr := url.QueryUnescape(password); serr == nil {
+		password = sec
+	}
+	return username, password, true
+}
+
+// authenticateTokenClient checks the credentials of a token request against the
+// registered client. A public client is admitted without a secret, and so is a
+// client_id that is not registered here (a Client ID Metadata Document URL, for
+// instance). A confidential client must present the secret it was issued.
+//
+// It writes the OAuth error to ctx when it refuses the request.
+func (h *OAuth2IssuanceHandler) authenticateTokenClient(ctx *fasthttp.RequestCtx, clientID, secret string, viaBasic bool) bool {
+	client, err := h.store.ConfigStore.GetOAuth2ClientByClientID(ctx, clientID)
+	if err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			return true
+		}
+		sendOAuthError(ctx, fasthttp.StatusServiceUnavailable, "server_error", "failed to look up client")
+		return false
+	}
+	if client == nil || !client.IsConfidential() {
+		return true
+	}
+	if secret == "" || subtle.ConstantTimeCompare([]byte(hashSHA256Hex(secret)), []byte(client.ClientSecretHash)) != 1 {
+		if viaBasic {
+			ctx.Response.Header.Set("WWW-Authenticate", `Basic realm="oauth2"`)
+		}
+		sendOAuthError(ctx, fasthttp.StatusUnauthorized, "invalid_client", "client authentication failed")
+		return false
+	}
+	return true
 }
 
 // --- Helpers ---
