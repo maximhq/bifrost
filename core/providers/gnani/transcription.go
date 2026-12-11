@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"mime/multipart"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/bytedance/sonic"
@@ -51,13 +53,17 @@ func checkPrismaAudio(audio []byte) error {
 	if len(audio) < 12 || string(audio[8:12]) != "WAVE" {
 		return fmt.Errorf("invalid WAV header")
 	}
-	var rate, size uint64
+	var byteRate, size uint64
 	var pcm, foundData bool
 	for offset := uint64(12); offset+8 <= uint64(len(audio)); {
 		tag := string(audio[offset : offset+4])
 		n := uint64(binary.LittleEndian.Uint32(audio[offset+4 : offset+8]))
 		offset += 8
-		if n > uint64(len(audio))-offset {
+		remaining := uint64(len(audio)) - offset
+		// Writers on non-seekable outputs cannot backfill the data length.
+		if tag == "data" && (n == 0 || n > remaining) {
+			n = remaining
+		} else if n > remaining {
 			return fmt.Errorf("truncated WAV chunk")
 		}
 		switch tag {
@@ -66,18 +72,23 @@ func checkPrismaAudio(audio []byte) error {
 				return fmt.Errorf("invalid WAV format chunk")
 			}
 			format := binary.LittleEndian.Uint16(audio[offset:])
+			// WAVEFORMATEXTENSIBLE wraps the actual encoding in a subtype GUID.
+			if format == 0xfffe && n >= 40 && binary.LittleEndian.Uint16(audio[offset+16:]) >= 22 &&
+				bytes.Equal(audio[offset+26:offset+40], []byte{0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71}) {
+				format = binary.LittleEndian.Uint16(audio[offset+24:])
+			}
 			pcm = format == 1 || format == 3
-			rate = uint64(binary.LittleEndian.Uint32(audio[offset+8:]))
+			byteRate = uint64(binary.LittleEndian.Uint32(audio[offset+8:]))
 		case "data":
 			size += n
 			foundData = true
 		}
 		offset += n + (n & 1)
 	}
-	if rate == 0 || !foundData || size == 0 {
+	if byteRate == 0 || !foundData || size == 0 {
 		return fmt.Errorf("WAV file has no playable audio")
 	}
-	if pcm && size > 30*rate {
+	if pcm && size > 30*byteRate {
 		return fmt.Errorf("audio exceeds Prisma's 30-second file limit")
 	}
 	return nil
@@ -185,11 +196,11 @@ func (provider *GnaniProvider) Transcription(ctx *schemas.BifrostContext, key sc
 	if err == nil {
 		_, err = part.Write(request.Input.File)
 	}
-	for field, value := range fields {
+	for _, field := range slices.Sorted(maps.Keys(fields)) {
 		if err != nil {
 			break
 		}
-		err = writer.WriteField(field, value)
+		err = writer.WriteField(field, fields[field])
 	}
 	if err == nil {
 		err = writer.Close()
@@ -214,14 +225,14 @@ func (provider *GnaniProvider) Transcription(ctx *schemas.BifrostContext, key sc
 	headers := providerUtils.ExtractProviderResponseHeaders(resp)
 	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, headers)
 	if resp.StatusCode() != http.StatusOK {
-		return nil, speechAPIError(resp)
+		return nil, providerUtils.EnrichError(ctx, speechAPIError(resp), nil, nil, false, provider.sendBackRawResponse, latency)
 	}
 	data, err := providerUtils.CheckAndDecodeBody(resp)
 	if err != nil {
 		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, err)
 	}
 	var result struct {
-		Success    bool    `json:"success"`
+		Success    *bool   `json:"success"`
 		Transcript *string `json:"transcript"`
 		Truncated  bool    `json:"truncated"`
 		Language   *string `json:"detected_language_code"`
@@ -229,7 +240,15 @@ func (provider *GnaniProvider) Transcription(ctx *schemas.BifrostContext, key sc
 	if err = sonic.Unmarshal(data, &result); err != nil {
 		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, err)
 	}
-	if !result.Success || result.Transcript == nil {
+	if result.Success != nil && !*result.Success {
+		bErr := speechAPIError(resp)
+		bErr.StatusCode = new(http.StatusBadRequest)
+		if bErr.Error.Message == "" {
+			bErr.Error.Message = "Prisma did not return a successful transcript"
+		}
+		return nil, providerUtils.EnrichError(ctx, bErr, nil, nil, false, provider.sendBackRawResponse, latency)
+	}
+	if result.Success == nil || result.Transcript == nil {
 		return nil, providerUtils.NewBifrostOperationError("Prisma did not return a successful transcript", nil)
 	}
 	if result.Truncated && request.Params != nil && schemas.IsPlainTextTranscriptionFormat(request.Params.ResponseFormat) {

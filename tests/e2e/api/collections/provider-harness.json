@@ -392958,6 +392958,106 @@
               }
             }
           ]
+        },
+        {
+          "name": "prisma-v2.5 file transcription",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "gnani/prisma-v2.5",
+                  "type": "text"
+                },
+                {
+                  "key": "language",
+                  "value": "en",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/realtime/testdata/ask-weather.wav",
+                  "type": "file"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "pm.test('Weather question transcribed', () => pm.expect(pm.response.json().text).to.match(/weather/i));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "prisma-v3.0 file transcription",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "gnani/prisma-v3.0",
+                  "type": "text"
+                },
+                {
+                  "key": "language",
+                  "value": "indic-auto",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/realtime/testdata/ask-weather.wav",
+                  "type": "file"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "pm.test('Weather question transcribed', () => pm.expect(pm.response.json().text).to.match(/weather/i));"
+                ]
+              }
+            }
+          ]
         }
       ],
       "description": "Run Evon requests sequentially for accounts with a single concurrent request. The wire assertions use the integration config's raw request visibility. Streaming search cases require a search-enabled key or a gateway pointed at a fixture that emits Evon source frames."
