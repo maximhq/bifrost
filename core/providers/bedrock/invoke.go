@@ -1985,6 +1985,7 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 		}
 	}
 	result.StopReason = anthropicInvokeTerminalStopReason(resp, hasToolUse)
+	result.StopDetails = resp.StopDetails
 
 	// Usage
 	if resp.Usage != nil {
@@ -2552,12 +2553,16 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 		stopReason := anthropicInvokeTerminalStopReason(resp.Response, lookupBedrockInvokeStreamState(ctx).hasToolUse())
 
 		// Build message_delta event
+		delta := map[string]interface{}{
+			"stop_reason":   stopReason,
+			"stop_sequence": nil,
+		}
+		if resp.Response != nil && resp.Response.StopDetails != nil {
+			delta["stop_details"] = resp.Response.StopDetails
+		}
 		messageDelta := map[string]interface{}{
-			"type": "message_delta",
-			"delta": map[string]interface{}{
-				"stop_reason":   stopReason,
-				"stop_sequence": nil,
-			},
+			"type":  "message_delta",
+			"delta": delta,
 		}
 		// Final auto-mode verdicts ride on message_delta.delta, as InvokeModel streams them.
 		if resp.Response != nil && len(resp.Response.SafeguardResults) > 0 {
