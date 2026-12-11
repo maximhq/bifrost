@@ -218,6 +218,7 @@ func (h *MCPServerHandler) handleMCPServer(ctx *fasthttp.RequestCtx) {
 		sendMCPRefusal(ctx, refusal)
 		return
 	}
+	fillProtocolVersionHeader(ctx)
 	if h.refuseVersionAboveCap(ctx) {
 		cancel()
 		return
@@ -1253,6 +1254,20 @@ func newMCPTransport(srv *server.MCPServer) *server.StreamableHTTPServer {
 func (h *MCPServerHandler) UpdateServerMaxProtocolVersion(version string) {
 	allowed := schemas.MCPProtocolVersionsUpTo(version)
 	h.allowedVersions.Store(&allowed)
+}
+
+// mcpMetaProtocolVersionPath is the gjson path of the version a 2026-07-28 request names in its body.
+const mcpMetaProtocolVersionPath = `params._meta.io\.modelcontextprotocol/protocolVersion`
+
+// fillProtocolVersionHeader sets a missing MCP-Protocol-Version header from the version a 2026-07-28
+// POST names in its body, so a client that sends only the body is served and the cap still applies.
+func fillProtocolVersionHeader(ctx *fasthttp.RequestCtx) {
+	if !ctx.IsPost() || len(ctx.Request.Header.Peek(mcp.HeaderProtocolVersion)) > 0 {
+		return
+	}
+	if version := gjson.GetBytes(ctx.PostBody(), mcpMetaProtocolVersionPath).Str; mcp.IsModernProtocol(version) {
+		ctx.Request.Header.Set(mcp.HeaderProtocolVersion, version)
+	}
 }
 
 // refuseVersionAboveCap answers 400 to a request whose MCP-Protocol-Version header is above the cap, as the
