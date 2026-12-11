@@ -39,6 +39,7 @@ type LoggingHandler struct {
 	config                         *lib.Config
 	logRedactionMappingResolver    LogRedactionMappingResolver
 	mcpLogRedactionMappingResolver MCPLogRedactionMappingResolver
+	logContentAccessChecker        LogContentAccessChecker
 
 	// filterDataCache memoizes /api/logs/filterdata response bodies. Filter
 	// dropdowns don't need request-fresh data and the underlying matview-backed
@@ -464,7 +465,7 @@ func (h *LoggingHandler) shouldHideDeletedVirtualKeysInFilters() bool {
 // RegisterRoutes registers all logging-related routes
 func (h *LoggingHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
 	// LLM Log retrieval with filtering, search, and pagination
-	r.GET("/api/logs", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogs), middlewares...))
+	r.GET("/api/logs", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogs)), middlewares...))
 	r.GET("/api/logs/sessions/{session_id}/summary", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogSessionSummaryByID), middlewares...))
 	r.GET("/api/logs/sessions/{session_id}", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogSessionByID), middlewares...))
 	r.GET("/api/logs/user-agent-mappings", lib.ChainMiddlewares(h.listUserAgentMappings, middlewares...))
@@ -473,41 +474,42 @@ func (h *LoggingHandler) RegisterRoutes(r *router.Router, middlewares ...schemas
 	r.DELETE("/api/logs/user-agent-mappings/{id}", lib.ChainMiddlewares(h.deleteUserAgentMapping, middlewares...))
 	r.GET("/api/logs/app-icons", lib.ChainMiddlewares(h.listAppIcons, middlewares...))
 	r.GET("/api/logs/{id}", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogByID), middlewares...))
-	r.GET("/api/logs/search", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.searchLogs), middlewares...))
+	r.GET("/api/logs/search", lib.ChainMiddlewares(h.withContentSearchGate(h.requireContentAccess(h.withHiddenRequestTypes(h.searchLogs))), middlewares...))
 	r.GET("/api/logs/{id}/trace", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogTrace), middlewares...))
-	r.GET("/api/logs/stats", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsStats), middlewares...))
-	r.GET("/api/logs/histogram", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsHistogram), middlewares...))
-	r.GET("/api/logs/histogram/tokens", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsTokenHistogram), middlewares...))
-	r.GET("/api/logs/histogram/cost", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsCostHistogram), middlewares...))
-	r.GET("/api/logs/histogram/models", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsModelHistogram), middlewares...))
-	r.GET("/api/logs/histogram/latency", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsLatencyHistogram), middlewares...))
-	r.GET("/api/logs/histogram/cost/by-provider", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsProviderCostHistogram), middlewares...))
-	r.GET("/api/logs/histogram/tokens/by-provider", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsProviderTokenHistogram), middlewares...))
-	r.GET("/api/logs/histogram/latency/by-provider", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsProviderLatencyHistogram), middlewares...))
-	r.GET("/api/logs/histogram/throughput", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsThroughputHistogram), middlewares...))
-	r.GET("/api/logs/histogram/throughput/by-provider", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsProviderThroughputHistogram), middlewares...))
-	r.GET("/api/logs/histogram/cost/by-dimension", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsDimensionCostHistogram), middlewares...))
-	r.GET("/api/logs/histogram/tokens/by-dimension", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsDimensionTokenHistogram), middlewares...))
-	r.GET("/api/logs/histogram/latency/by-dimension", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsDimensionLatencyHistogram), middlewares...))
+	r.GET("/api/logs/stats", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsStats)), middlewares...))
+	r.GET("/api/logs/histogram", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/tokens", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsTokenHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/cost", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsCostHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/models", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsModelHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/latency", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsLatencyHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/cost/by-provider", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsProviderCostHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/tokens/by-provider", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsProviderTokenHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/latency/by-provider", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsProviderLatencyHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/throughput", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsThroughputHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/throughput/by-provider", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsProviderThroughputHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/cost/by-dimension", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsDimensionCostHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/tokens/by-dimension", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsDimensionTokenHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/latency/by-dimension", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsDimensionLatencyHistogram)), middlewares...))
 	r.GET("/api/logs/dropped", lib.ChainMiddlewares(h.getDroppedRequests, middlewares...))
 	r.GET("/api/logs/filterdata", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getAvailableFilterData), middlewares...))
-	r.GET("/api/logs/rankings", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getModelRankings), middlewares...))
-	r.GET("/api/logs/rankings/by-dimension", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getDimensionRankings), middlewares...))
-	// Consolidated, public-facing dashboard payload (all of the above in one call)
-	r.GET("/api/logs/dashboard", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getDashboard), middlewares...))
+	r.GET("/api/logs/rankings", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getModelRankings)), middlewares...))
+	r.GET("/api/logs/rankings/by-dimension", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getDimensionRankings)), middlewares...))
+	// Consolidated, public-facing dashboard payload (all of the above in one call). Its content_search
+	// filters the MCP sections too, so it needs both content permissions.
+	r.GET("/api/logs/dashboard", lib.ChainMiddlewares(h.withContentSearchGate(h.withMCPContentSearchGate(h.withHiddenRequestTypes(h.getDashboard))), middlewares...))
 	r.DELETE("/api/logs", lib.ChainMiddlewares(h.deleteLogs, middlewares...))
 	r.POST("/api/logs/recalculate-cost", lib.ChainMiddlewares(h.recalculateLogCosts, middlewares...))
 	r.GET("/api/logs/recalculate-cost/status", lib.ChainMiddlewares(h.getRecalculateCostStatus, middlewares...))
 	r.POST("/api/logs/recalculate-cost/cancel", lib.ChainMiddlewares(h.cancelRecalculateCost, middlewares...))
 
 	// MCP Tool Log retrieval with filtering, search, and pagination
-	r.GET("/api/mcp-logs", lib.ChainMiddlewares(h.getMCPLogs, middlewares...))
-	r.GET("/api/mcp-logs/stats", lib.ChainMiddlewares(h.getMCPLogsStats, middlewares...))
+	r.GET("/api/mcp-logs", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPLogs), middlewares...))
+	r.GET("/api/mcp-logs/stats", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPLogsStats), middlewares...))
 	r.GET("/api/mcp-logs/filterdata", lib.ChainMiddlewares(h.getMCPLogsFilterData, middlewares...))
-	r.GET("/api/mcp-logs/histogram", lib.ChainMiddlewares(h.getMCPHistogram, middlewares...))
-	r.GET("/api/mcp-logs/histogram/cost", lib.ChainMiddlewares(h.getMCPCostHistogram, middlewares...))
-	r.GET("/api/mcp-logs/histogram/latency", lib.ChainMiddlewares(h.getMCPLatencyHistogram, middlewares...))
-	r.GET("/api/mcp-logs/histogram/top-tools", lib.ChainMiddlewares(h.getMCPTopTools, middlewares...))
+	r.GET("/api/mcp-logs/histogram", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPHistogram), middlewares...))
+	r.GET("/api/mcp-logs/histogram/cost", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPCostHistogram), middlewares...))
+	r.GET("/api/mcp-logs/histogram/latency", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPLatencyHistogram), middlewares...))
+	r.GET("/api/mcp-logs/histogram/top-tools", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPTopTools), middlewares...))
 	r.GET("/api/mcp-logs/{id}", lib.ChainMiddlewares(h.getMCPLogByID, middlewares...))
 	r.DELETE("/api/mcp-logs", lib.ChainMiddlewares(h.deleteMCPLogs, middlewares...))
 }
@@ -765,6 +767,11 @@ func (h *LoggingHandler) getLogSessionByID(ctx *fasthttp.RequestCtx) {
 		}
 		if log.RoutingRuleID != nil && log.RoutingRuleName != nil && *log.RoutingRuleID != "" && *log.RoutingRuleName != "" {
 			result.Logs[i].RoutingRule = findRedactedRoutingRule(redactedRoutingRules, *log.RoutingRuleID, *log.RoutingRuleName)
+		}
+	}
+	if h.contentWithheld(ctx) {
+		for i := range result.Logs {
+			result.Logs[i].WithholdContent()
 		}
 	}
 
@@ -1040,6 +1047,11 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 			result.Logs[i].RoutingRule = findRedactedRoutingRule(redactedRoutingRules, *log.RoutingRuleID, *log.RoutingRuleName)
 		}
 	}
+	if h.contentWithheld(ctx) {
+		for i := range result.Logs {
+			result.Logs[i].WithholdContent()
+		}
+	}
 
 	SendJSON(ctx, result)
 }
@@ -1254,7 +1266,11 @@ func (h *LoggingHandler) getLogTrace(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "log id is required")
 		return
 	}
-	trace, err := logstore.BuildRequestTrace(ctx, h.logManager, id)
+	var reader logstore.TraceReader = h.logManager
+	if h.contentWithheld(ctx) {
+		reader = withholdingTraceReader{reader}
+	}
+	trace, err := logstore.BuildRequestTrace(ctx, reader, id)
 	if errors.Is(err, logstore.ErrNotFound) {
 		SendError(ctx, fasthttp.StatusNotFound, err.Error())
 		return
@@ -1293,7 +1309,9 @@ func (h *LoggingHandler) getLogByID(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if h.logRedactionMappingResolver != nil && log.RedactionMapping != "" {
+	if h.contentWithheld(ctx) {
+		log.WithholdContent()
+	} else if h.logRedactionMappingResolver != nil && log.RedactionMapping != "" {
 		mapping, err := h.logRedactionMappingResolver.ResolveLogRedactionMapping(ctx, log)
 		if err != nil {
 			logger.Error("failed to resolve redaction mapping for log %s: %v", id, err)
@@ -3045,6 +3063,11 @@ func (h *LoggingHandler) recalculateLogCosts(ctx *fasthttp.RequestCtx) {
 	//   true  -> only logs that currently have no cost are recalculated
 	//   false -> every log matching the filters/time window is recalculated
 	missingCostOnly := filters.MissingCostOnly
+	// The job's match count would reveal which logs contain the searched text.
+	if filters.ContentSearch != "" && h.contentWithheld(ctx) {
+		SendError(ctx, fasthttp.StatusForbidden, "searching log content requires permission to view log content")
+		return
+	}
 
 	// Enforce a single in-flight recalculation. If one exists, return it so the
 	// caller polls that job instead of starting a duplicate.
@@ -3689,6 +3712,11 @@ func (h *LoggingHandler) getMCPLogs(ctx *fasthttp.RequestCtx) {
 			result.Logs[i].VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
 		}
 	}
+	if h.mcpContentWithheld(ctx) {
+		for i := range result.Logs {
+			result.Logs[i].WithholdContent()
+		}
+	}
 
 	SendJSON(ctx, result)
 }
@@ -3710,7 +3738,9 @@ func (h *LoggingHandler) getMCPLogByID(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get MCP log: %v", err))
 		return
 	}
-	if h.mcpLogRedactionMappingResolver != nil && log.RedactionMapping != "" {
+	if h.mcpContentWithheld(ctx) {
+		log.WithholdContent()
+	} else if h.mcpLogRedactionMappingResolver != nil && log.RedactionMapping != "" {
 		mapping, resolveErr := h.mcpLogRedactionMappingResolver.ResolveMCPLogRedactionMapping(ctx, log)
 		if resolveErr != nil {
 			logger.Error("failed to resolve redaction mapping for MCP log %s: %v", id, resolveErr)
