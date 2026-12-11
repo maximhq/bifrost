@@ -153,14 +153,20 @@ clients:
         schema:
           type: string
           example: healthy
+      - name: allowed_by_default
+        in: query
+        description: When true, include clients that are open to all virtual keys (allow_by_default). ORs with virtual_keys.
+        schema:
+          type: boolean
       - name: all_virtual_keys
         in: query
-        description: When true, include clients that are open to all virtual keys (allow_on_all_virtual_keys). ORs with virtual_keys.
+        deprecated: true
+        description: Deprecated earlier name of allowed_by_default, still accepted. allowed_by_default decides when both are sent.
         schema:
           type: boolean
       - name: virtual_keys
         in: query
-        description: Comma-separated virtual key IDs; includes clients explicitly assigned to any of them. ORs with all_virtual_keys.
+        description: Comma-separated virtual key IDs; includes clients explicitly assigned to any of them. ORs with allowed_by_default.
         schema:
           type: string
       - name: code_mode
@@ -187,6 +193,8 @@ clients:
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client:
   post:
@@ -214,7 +222,8 @@ client:
       connection_type "stdio" (which runs the supplied command as a gateway
       subprocess), and connection_type "http"/"sse" whose connection_string
       resolves to a loopback, private-network, link-local, or CGNAT address.
-      Public http/sse targets are unaffected.
+      Public http/sse targets are unaffected. auth_type "aws_sigv4" is refused
+      the same way, since it signs requests with Bifrost's own AWS identity.
 
       For auth_type "token_exchange", verification and tool discovery run
       during the create as the signed-in admin: Bifrost exchanges the
@@ -275,7 +284,8 @@ client:
           The request was not genuinely authenticated (dashboard authentication
           is disabled or unconfigured) and connection_type is "stdio", or is
           "http"/"sse" with a connection_string resolving to a loopback,
-          private-network, link-local, or CGNAT address.
+          private-network, link-local, or CGNAT address, or auth_type is
+          "aws_sigv4".
       '422':
         description: |
           A per-user client failed verification during create, and was not
@@ -289,6 +299,8 @@ client:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-by-id:
   put:
@@ -340,6 +352,14 @@ client-by-id:
               $ref: '../../schemas/management/common.yaml#/SuccessResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '403':
+        description: >-
+          The request was not genuinely authenticated (dashboard authentication
+          is disabled or unconfigured) and changes how an aws_sigv4 client signs
+          with Bifrost's own AWS identity: it carries aws_sigv4, or, for an
+          existing aws_sigv4 client, changes the TLS settings or the spec,
+          spec_url or base_url of an OpenAPI client, whether or not aws_sigv4 is
+          sent. That needs an admin session.
       '409':
         description: >
           Nothing is applied. Either another MCP client already has the requested name, or the
@@ -350,6 +370,8 @@ client-by-id:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: removeMCPClient
@@ -388,6 +410,8 @@ client-by-id:
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-reconnect:
   post:
@@ -434,6 +458,8 @@ client-reconnect:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-refresh-tools:
   post:
@@ -510,6 +536,8 @@ client-refresh-tools:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-complete-oauth:
   post:
@@ -590,6 +618,8 @@ client-complete-oauth:
         $ref: '../../openapi.yaml#/components/responses/Conflict'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-initiate-verification:
   post:
@@ -652,10 +682,13 @@ client-initiate-verification:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-reauthorize:
   post:
     operationId: reauthorizeMCPClient
+    x-bifrost-destructive: true
     x-mint:
       content: |
         **Required Permissions**
@@ -731,6 +764,7 @@ client-reauthorize:
 client-reregister:
   post:
     operationId: reregisterMCPClient
+    x-bifrost-destructive: true
     summary: Reauthorize an MCP client against a newly registered OAuth client
     description: |
       Registers a replacement OAuth client (RFC 7591 Dynamic Client
@@ -926,6 +960,8 @@ client-verify-headers:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-verify-exchange:
   post:
@@ -1018,6 +1054,8 @@ client-verify-exchange:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 # ─── MCP Sessions (per-user credentials + pending flows) ─────────────────────
 
@@ -1049,6 +1087,67 @@ sessions:
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     tags: [MCP]
+    parameters:
+      - name: q
+        in: query
+        description: Free-text search term.
+        schema:
+          type: string
+      - name: identity
+        in: query
+        description: Exact-match identity key (bf_sub). Not trimmed.
+        schema:
+          type: string
+      - name: status
+        in: query
+        description: Comma-separated statuses to include (active, orphaned, pending, needs_reauth, needs_update).
+        schema:
+          type: string
+          example: active,pending
+      - name: auth_mode
+        in: query
+        description: Comma-separated identity dimensions to include (user, vk, session).
+        schema:
+          type: string
+          example: user,vk
+      - name: mcp_client_id
+        in: query
+        description: Comma-separated MCP client IDs to include.
+        schema:
+          type: string
+      - name: virtual_key_id
+        in: query
+        description: Comma-separated virtual key IDs to include.
+        schema:
+          type: string
+      - name: user_id
+        in: query
+        description: Comma-separated user IDs to include.
+        schema:
+          type: string
+      - name: kind
+        in: query
+        description: |
+          Comma-separated credential kinds to include: `token` (OAuth credentials and
+          pending OAuth flows) and/or `header` (header credentials and pending header
+          submission flows). Omit for both.
+        schema:
+          type: string
+          example: token
+      - name: limit
+        in: query
+        description: Maximum number of rows to return. Values above 500 are clamped to 500.
+        schema:
+          type: integer
+          minimum: 1
+          default: 50
+      - name: offset
+        in: query
+        description: Number of rows to skip.
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -1059,8 +1158,96 @@ sessions:
           application/json:
             schema:
               $ref: '../../schemas/management/mcp.yaml#/MCPSessionsListResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '401':
         $ref: '../../openapi.yaml#/components/responses/Unauthorized'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+
+session-connect:
+  post:
+    summary: Connect your own credential to an MCP server
+    description: |
+      Starts the signed-in user's own sign-in to an MCP server they can reach:
+      the first one, or a fresh one in place of a pending, expired or rejected
+      credential. The credential is keyed to the user, so it serves their calls
+      through their own keys and sign-in.
+
+      - **`per_user_oauth`**: starts the user's OAuth flow for the server, or
+        reuses their pending one, and returns the provider's authorize URL for
+        the browser to open directly. With `origin`, the OAuth callback returns
+        the browser to that page, adding
+        `sign_in=connected|failed`, `mcp_client_id` and, on failure, `error`.
+      - **`per_user_headers`**: starts a submission flow and returns its ID with
+        the header names to send to
+        PUT /api/mcp/per-user-headers/flows/{id}.
+
+      Needs a signed-in user (403 otherwise). A server the user cannot reach
+      answers 404, as if it did not exist. Only an enabled server that is not
+      awaiting admin verification and takes a caller's own credential
+      (`per_user_oauth` or `per_user_headers`) can be connected (409 otherwise).
+    operationId: connectMcpSession
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `MCPGateway:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    tags: [MCP]
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/mcp.yaml#/MCPSessionConnectRequest'
+    responses:
+      '200':
+        description: Sign-in started
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/mcp.yaml#/MCPSessionConnectResponse'
+      '400':
+        description: Missing mcp_client_id, malformed body, or an unknown origin
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
+      '403':
+        description: No signed-in user
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '404':
+        description: The server does not exist or the user cannot reach it
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '409':
+        description: The server is disabled, awaits admin verification, or does not take a caller's own credential; or, for OAuth, another sign-in replaced this one while it was starting (try again)
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '503':
+        description: The OAuth or per-user headers provider is not configured
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
@@ -1093,7 +1280,10 @@ session-by-id:
 
         | Permission | Granted via |
         | --- | --- |
-        | `MCPGateway:Delete` | RBAC role or API key scope |
+        | `MCPGateway:View` | RBAC role or API key scope |
+
+        `MCPGateway:View` is enough to revoke your own sessions. Revoking anyone
+        else's also needs `MCPGateway:Delete`.
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     tags: [MCP]
@@ -1112,10 +1302,14 @@ session-by-id:
         description: Revoked
       '401':
         $ref: '../../openapi.yaml#/components/responses/Unauthorized'
+      '403':
+        description: The row is someone else's and the caller may not revoke others' sessions
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 session-reauth:
   post:
@@ -1172,6 +1366,8 @@ session-reauth:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 session-refresh:
   post:
@@ -1186,7 +1382,8 @@ session-refresh:
       Only an `active` OAuth token or header credential of a `user` or `vk`
       caller can be refreshed, on an MCP client with `per_user_discovery` on
       that is not awaiting admin verification. A `user` row can be refreshed
-      only by that user; the row's `can_refresh` says whether the caller may.
+      only by that user, and a `vk` row only by a caller who may act on others'
+      credentials; the row's `can_refresh` says whether the caller may.
 
       A refresh that cannot discover answers 502 and keeps the caller's
       existing discovery. If the row is revoked or replaced while discovery
@@ -1199,6 +1396,9 @@ session-refresh:
         | Permission | Granted via |
         | --- | --- |
         | `MCPGateway:View` | RBAC role or API key scope |
+
+        `MCPGateway:View` is enough to refresh your own sessions. Refreshing a
+        virtual key's session also needs `MCPGateway:Create`.
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     tags: [MCP]
@@ -1228,7 +1428,10 @@ session-refresh:
       '401':
         $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '403':
-        description: A user's session, refreshed by someone other than that user
+        description: |
+          A user's session, refreshed by someone other than that user, or a
+          virtual key's session, refreshed by a caller who may not act on others'
+          credentials
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '409':
@@ -1290,6 +1493,8 @@ per-user-headers-flow:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
   put:
     summary: Submit per-user-headers values
     description: |
@@ -1346,26 +1551,36 @@ per-user-headers-flow:
         description: Upstream verification failed with the supplied values
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 per-user-headers-credential:
   delete:
     summary: Revoke a per-user-headers credential
     description: |
-      Hard-deletes a per-user-headers credential row by primary key. Authorization
-      scoping is enforced server-side — callers may only delete credentials
-      visible to their identity.
+      Hard-deletes a per-user-headers credential row by primary key, plus any
+      pending header submission flow for the same binding. Callers may delete
+      their own credentials; deleting another identity's also needs
+      `MCPGateway:Delete`. A credential outside the caller's visibility is not
+      found.
 
-      The unified DELETE /api/mcp/sessions/{id} is the more convenient entry
-      point; this typed endpoint exists for callers that already know they're
-      acting on a header credential row.
+      **Deprecated.** Use DELETE /api/mcp/sessions/{id}, which revokes a header
+      credential the same way, along with every other row kind the sessions
+      list shows.
     operationId: revokePerUserHeadersCredential
+    deprecated: true
+    x-bifrost-successor: '/api/mcp/sessions/{id}'
+    x-bifrost-removal: following-major-release
     x-mint:
       content: |
         **Required Permissions**
 
         | Permission | Granted via |
         | --- | --- |
-        | `MCPGateway:Delete` | RBAC role or API key scope |
+        | `MCPGateway:View` | RBAC role or API key scope |
+
+        `MCPGateway:View` is enough to revoke your own credentials. Revoking anyone
+        else's also needs `MCPGateway:Delete`.
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     tags: [MCP]
@@ -1384,10 +1599,14 @@ per-user-headers-credential:
         description: Revoked
       '401':
         $ref: '../../openapi.yaml#/components/responses/Unauthorized'
+      '403':
+        description: The credential is someone else's and the caller may not revoke others' credentials
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-openapi-preview:
   post:
@@ -1441,6 +1660,8 @@ client-openapi-preview:
         description: The document exceeds 5 MiB.
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 client-openapi-spec:
   get:
@@ -1491,3 +1712,260 @@ client-openapi-spec:
         description: No openapi client with this ID, or the client stores no document.
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+
+library:
+  get:
+    operationId: listMCPLibrary
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `MCPGateway:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: List MCP library servers
+    description: |
+      Returns a paginated, searchable, filterable list of the MCP server library catalog,
+      with whether an MCP client already installs each entry. Multi-value filters accept a
+      comma-separated list and use OR semantics within a field.
+    tags:
+      - MCP
+    parameters:
+      - name: limit
+        in: query
+        description: Maximum number of entries to return (default 25, values above 100 are clamped to 100).
+        schema:
+          type: integer
+          minimum: 0
+          default: 25
+      - name: offset
+        in: query
+        description: Number of entries to skip.
+        schema:
+          type: integer
+          minimum: 0
+      - name: search
+        in: query
+        description: Case-insensitive search over name, description and publisher.
+        schema:
+          type: string
+      - name: category
+        in: query
+        description: Comma-separated categories to include (OR semantics).
+        schema:
+          type: string
+      - name: connection_type
+        in: query
+        description: Comma-separated connection types to include (http, stdio, sse).
+        schema:
+          type: string
+          example: http,sse
+      - name: auth_type
+        in: query
+        description: Comma-separated auth types to include (OR semantics).
+        schema:
+          type: string
+          example: none,oauth
+      - name: tags
+        in: query
+        description: Comma-separated tags; includes entries carrying any of them.
+        schema:
+          type: string
+      - name: sort_by
+        in: query
+        description: Sort column. Unknown values sort by name.
+        schema:
+          type: string
+          enum: [name, category, publisher, created_at, updated_at]
+          default: name
+      - name: order
+        in: query
+        description: Sort direction.
+        schema:
+          type: string
+          enum: [asc, desc]
+          default: asc
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/mcp.yaml#/MCPLibraryListResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+  post:
+    operationId: createMCPLibraryEntry
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `MCPGateway:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Publish an MCP server to the library
+    description: |
+      Publishes an organization-internal ("custom") MCP server into the library so other
+      members can discover and install it. Custom entries are never overwritten by the
+      catalog sync.
+    tags:
+      - MCP
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/mcp.yaml#/CreateMCPLibraryEntryRequest'
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: MCP library server published successfully
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status:
+                  type: string
+                  example: success
+                message:
+                  type: string
+                  example: MCP library server published successfully
+                entry:
+                  $ref: '../../schemas/management/mcp.yaml#/MCPLibraryEntry'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '409':
+        description: An MCP library server with this name already exists
+        $ref: '../../openapi.yaml#/components/responses/Conflict'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+
+library-filterdata:
+  get:
+    operationId: getMCPLibraryFilterData
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `MCPGateway:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get MCP library filter data
+    description: |
+      Returns the distinct categories, connection types, auth types and tags present in
+      the MCP library, for building filter controls. Returns empty lists when the config
+      store is disabled.
+    tags:
+      - MCP
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/mcp.yaml#/MCPLibraryFilterData'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+
+library-force-sync:
+  post:
+    operationId: forceSyncMCPLibrary
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `MCPGateway:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Force MCP library sync
+    description: |
+      Triggers an immediate sync of the MCP server library catalog from the configured
+      source (framework_config.mcp_library_url, or the default catalog).
+    tags:
+      - MCP
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: MCP library synced successfully
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/common.yaml#/SuccessResponse'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+
+library-by-id:
+  delete:
+    operationId: deleteMCPLibraryEntry
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `MCPGateway:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Remove an MCP library server
+    description: |
+      Hides a library entry (remote or custom) by ID. The row is excluded from listings
+      and the catalog sync does not bring a hidden remote entry back.
+    tags:
+      - MCP
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Numeric library entry ID
+        schema:
+          type: integer
+          minimum: 1
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: MCP library server removed successfully
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/common.yaml#/SuccessResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '404':
+        $ref: '../../openapi.yaml#/components/responses/NotFound'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'

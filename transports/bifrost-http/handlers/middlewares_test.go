@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
@@ -12,7 +13,12 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"mime"
+	"mime/multipart"
 	"net"
+	"net/http"
+	"net/textproto"
+	"os"
 	"reflect"
 	"runtime"
 	"slices"
@@ -23,14 +29,18 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/fasthttp/router"
+	"github.com/fasthttp/websocket"
 	"github.com/klauspost/compress/zstd"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/temptoken"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
@@ -52,11 +62,9 @@ func (m *mockLogger) LogHTTPRequest(level schemas.LogLevel, msg string) schemas.
 
 // TestCorsMiddleware_LocalhostOrigins tests that localhost origins are always allowed
 func TestCorsMiddleware_LocalhostOrigins(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{},
+	}})
 
 	SetLogger(&mockLogger{})
 
@@ -113,7 +121,7 @@ func TestCorsMiddleware_LocalhostOrigins(t *testing.T) {
 // response header that Access-Control-Expose-Headers does not list.
 func TestCorsMiddleware_ExposesBifrostResponseHeaders(t *testing.T) {
 	SetLogger(&mockLogger{})
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{AllowedOrigins: []string{"https://app.example.com"}}}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{AllowedOrigins: []string{"https://app.example.com"}}})
 	handler := NewCorsMiddleware(config).Middleware()(func(ctx *fasthttp.RequestCtx) {})
 
 	for _, origin := range []string{"https://app.example.com", "http://localhost:3000"} {
@@ -143,11 +151,9 @@ func TestCorsMiddleware_ExposesBifrostResponseHeaders(t *testing.T) {
 // TestCorsMiddleware_ConfiguredOrigins tests that configured allowed origins work
 func TestCorsMiddleware_ConfiguredOrigins(t *testing.T) {
 	allowedOrigin := "https://example.com"
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{allowedOrigin},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{allowedOrigin},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", allowedOrigin)
@@ -174,11 +180,9 @@ func TestCorsMiddleware_ConfiguredOrigins(t *testing.T) {
 
 // TestCorsMiddleware_NonAllowedOrigins tests that non-allowed origins don't get CORS headers
 func TestCorsMiddleware_NonAllowedOrigins(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://allowed.com"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://allowed.com"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "https://malicious.com")
@@ -212,7 +216,7 @@ func TestCorsMiddleware_PreflightAllowsSetupTokenHeader(t *testing.T) {
 	SetLogger(&mockLogger{})
 	for _, origins := range [][]string{{"*"}, {"https://dash.example.com"}} {
 		t.Run(strings.Join(origins, ","), func(t *testing.T) {
-			config := &lib.Config{ClientConfig: &configstore.ClientConfig{AllowedOrigins: origins}}
+			config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{AllowedOrigins: origins}})
 			for _, origin := range []string{"http://localhost:3000", "https://dash.example.com"} {
 				ctx := &fasthttp.RequestCtx{}
 				ctx.Request.Header.SetMethod("OPTIONS")
@@ -238,7 +242,7 @@ func TestCorsMiddleware_PreflightAllowsMCPTransportHeaders(t *testing.T) {
 	requested := []string{"content-type", "mcp-protocol-version", "mcp-session-id", "mcp-method", "mcp-name", "last-event-id", "mcp-param-region"}
 	for _, origins := range [][]string{{"*"}, {"https://inspector.example.com"}} {
 		t.Run(strings.Join(origins, ","), func(t *testing.T) {
-			config := &lib.Config{ClientConfig: &configstore.ClientConfig{AllowedOrigins: origins}}
+			config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{AllowedOrigins: origins}})
 			for _, origin := range []string{"http://localhost:6274", "https://inspector.example.com"} {
 				ctx := &fasthttp.RequestCtx{}
 				ctx.Request.Header.SetMethod("OPTIONS")
@@ -258,11 +262,9 @@ func TestCorsMiddleware_PreflightAllowsMCPTransportHeaders(t *testing.T) {
 }
 
 func TestCorsMiddleware_PreflightAllowedOrigin(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://example.com"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://example.com"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("OPTIONS")
@@ -295,11 +297,9 @@ func TestCorsMiddleware_PreflightAllowedOrigin(t *testing.T) {
 
 // TestCorsMiddleware_PreflightNonAllowedOrigin tests OPTIONS preflight requests for non-allowed origins
 func TestCorsMiddleware_PreflightNonAllowedOrigin(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://allowed.com"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://allowed.com"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("OPTIONS")
@@ -332,11 +332,9 @@ func TestCorsMiddleware_PreflightNonAllowedOrigin(t *testing.T) {
 
 // TestCorsMiddleware_PreflightLocalhost tests OPTIONS preflight requests for localhost
 func TestCorsMiddleware_PreflightLocalhost(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("OPTIONS")
@@ -369,11 +367,9 @@ func TestCorsMiddleware_PreflightLocalhost(t *testing.T) {
 
 // TestCorsMiddleware_NoOriginHeader tests behavior when no Origin header is present
 func TestCorsMiddleware_NoOriginHeader(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	// No Origin header set
@@ -526,7 +522,7 @@ func TestRecoveryMiddleware_RecoversFromPanic(t *testing.T) {
 		_ = values[10] // out-of-bounds access, mirrors an unguarded slice index in request-derived parsing
 	}
 
-	wrapped := RecoveryMiddleware(newRecoveryTestCors())(handler)
+	wrapped := RecoveryMiddleware(newRecoveryTestCors(t))(handler)
 
 	func() {
 		defer func() {
@@ -551,7 +547,7 @@ func TestRecoveryMiddleware_DoesNotLogPanicValue(t *testing.T) {
 	defer SetLogger(&mockLogger{})
 
 	secretPanic := func(*fasthttp.RequestCtx) { panic(errors.New("upstream rejected key sk-secret-123")) }
-	RecoveryMiddleware(newRecoveryTestCors())(secretPanic)(&fasthttp.RequestCtx{})
+	RecoveryMiddleware(newRecoveryTestCors(t))(secretPanic)(&fasthttp.RequestCtx{})
 
 	if len(capLogger.errors) != 1 {
 		t.Fatalf("error logs = %d, want 1", len(capLogger.errors))
@@ -568,7 +564,7 @@ func TestRecoveryMiddleware_DoesNotLogPanicValue(t *testing.T) {
 		idx := 10
 		_ = values[idx]
 	}
-	RecoveryMiddleware(newRecoveryTestCors())(runtimePanic)(&fasthttp.RequestCtx{})
+	RecoveryMiddleware(newRecoveryTestCors(t))(runtimePanic)(&fasthttp.RequestCtx{})
 
 	if len(capLogger.errors) != 2 {
 		t.Fatalf("error logs = %d, want 2", len(capLogger.errors))
@@ -647,7 +643,7 @@ func TestRecoveryMiddleware_PassesThroughNormalRequests(t *testing.T) {
 		ctx.SetStatusCode(fasthttp.StatusOK)
 	}
 
-	wrapped := RecoveryMiddleware(newRecoveryTestCors())(handler)
+	wrapped := RecoveryMiddleware(newRecoveryTestCors(t))(handler)
 	wrapped(ctx)
 
 	if !handlerCalled {
@@ -660,8 +656,8 @@ func TestRecoveryMiddleware_PassesThroughNormalRequests(t *testing.T) {
 
 // newRecoveryTestCors returns a CorsMiddleware with default config (localhost
 // origins allowed) for RecoveryMiddleware tests.
-func newRecoveryTestCors() *CorsMiddleware {
-	return NewCorsMiddleware(&lib.Config{ClientConfig: &configstore.ClientConfig{}})
+func newRecoveryTestCors(t testing.TB) *CorsMiddleware {
+	return NewCorsMiddleware(libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}))
 }
 
 // TestRecoveryMiddleware_KeepsOuterHeadersAndLogsStatus runs a panic through the
@@ -673,12 +669,12 @@ func TestRecoveryMiddleware_KeepsOuterHeadersAndLogsStatus(t *testing.T) {
 	SetLogger(capLogger)
 	defer SetLogger(&mockLogger{})
 
-	cors := newRecoveryTestCors()
+	cors := newRecoveryTestCors(t)
 	panicking := func(ctx *fasthttp.RequestCtx) {
 		ctx.Response.Header.Set("X-Handler-Partial", "stale")
 		panic("boom")
 	}
-	handler := ServerRootHandler(cors, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, panicking)
+	handler := ServerRootHandler(cors, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), panicking)
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetRequestURI("/v1/chat/completions")
@@ -725,9 +721,9 @@ func TestRecoveryMiddleware_TracingRecordsPanicAsError(t *testing.T) {
 	tm.SetObservabilityPlugins([]schemas.ObservabilityPlugin{plugin}, nil)
 
 	panicking := func(*fasthttp.RequestCtx) { panic("boom") }
-	cors := newRecoveryTestCors()
+	cors := newRecoveryTestCors(t)
 	route := lib.ChainMiddlewares(panicking, InferenceOuterMiddlewares(tm, cors)...)
-	handler := ServerRootHandler(cors, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, route)
+	handler := ServerRootHandler(cors, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), route)
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetRequestURI("/v1/chat/completions")
@@ -771,6 +767,9 @@ func TestIsInferenceWSEndpoint(t *testing.T) {
 		"/openai/v1/realtime",
 		"/openai/realtime",
 		"/openai/openai/realtime",
+		"/v1/audio/speech/stream",
+		"/elevenlabs/v1/text-to-dialogue/stream-input",
+		"/chatgpt_passthrough/backend-api/codex/responses",
 	}
 
 	for _, path := range paths {
@@ -784,6 +783,9 @@ func TestIsInferenceWSEndpoint(t *testing.T) {
 	}
 	if isInferenceWSEndpoint("/openai/chat/completions") {
 		t.Fatal("non-websocket OpenAI path should not be treated as inference websocket")
+	}
+	if isInferenceWSEndpoint("/chatgpt_passthrough/backend-api/codex/models") {
+		t.Fatal("the Codex model list is not a websocket path")
 	}
 }
 
@@ -800,6 +802,7 @@ func TestIsRealtimeTransportEndpoint(t *testing.T) {
 		"/openai/v1/realtime/calls",
 		"/openai/openai/realtime/calls",
 		"/genai/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+		"/elevenlabs/v1/speech-to-text/realtime",
 	}
 
 	for _, path := range paths {
@@ -1819,6 +1822,34 @@ func TestSetupLockMiddleware_LocksAPIWhileAuthInactive(t *testing.T) {
 	}
 }
 
+// TestAPIMiddleware_BasicAdminCredentialsAreNotLocalAdmin pins that the admin's username and
+// password sent as Basic authenticate the request without marking it the local admin, so
+// admin-only handlers (Warp's settings, publishing notifications) and deployments that skip
+// their access checks for the local admin still require a session or the Bearer form.
+func TestAPIMiddleware_BasicAdminCredentialsAreNotLocalAdmin(t *testing.T) {
+	SetLogger(&mockLogger{})
+	hash, err := encrypt.Hash("password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	am := newSetupLockedAuthMiddleware("", &configstore.AuthConfig{
+		AdminUserName: schemas.NewSecretVar("admin"),
+		AdminPassword: schemas.NewSecretVar(hash),
+		IsEnabled:     true,
+	})
+	encoded := base64.StdEncoding.EncodeToString([]byte("admin:password"))
+	for _, header := range []string{"Basic " + encoded} {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.SetRequestURI("/api/providers")
+		ctx.Request.Header.Set("Authorization", header)
+		if !runOSSAPIChain(am, ctx) {
+			t.Fatalf("%s: status %d, body %s", strings.Fields(header)[0], ctx.Response.StatusCode(), ctx.Response.Body())
+		}
+		admin, _ := ctx.UserValue(schemas.IsLocalAdminContextKey).(bool)
+		assert.False(t, admin, "%s admin credentials should not run as the local admin", strings.Fields(header)[0])
+	}
+}
+
 // TestSetupLockMiddleware_PublicRoutesStayOpen pins that the setup screen can bootstrap:
 // health, version and is-auth-enabled answer without the setup token while locked.
 func TestSetupLockMiddleware_PublicRoutesStayOpen(t *testing.T) {
@@ -2103,16 +2134,190 @@ func TestFasthttpToHTTPRequest(t *testing.T) {
 	}
 }
 
+func TestHTTPRequestHeaderRoundTripPreservesRepeatedHeaders(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Add("X-Repeated-Header", "first")
+	ctx.Request.Header.Add("x-repeated-header", "second")
+
+	req := schemas.AcquireHTTPRequest()
+	defer schemas.ReleaseHTTPRequest(req)
+
+	fasthttpToHTTPRequest(ctx, req)
+
+	assert.Equal(t, "first, second", req.Headers["X-Repeated-Header"])
+	assert.True(t, applyHTTPRequestToCtx(ctx, req))
+
+	var values []string
+	for key, value := range ctx.Request.Header.All() {
+		if strings.EqualFold(string(key), "X-Repeated-Header") {
+			values = append(values, string(value))
+		}
+	}
+	assert.Equal(t, []string{"first, second"}, values)
+
+	roundTripReq := schemas.AcquireHTTPRequest()
+	defer schemas.ReleaseHTTPRequest(roundTripReq)
+	fasthttpToHTTPRequest(ctx, roundTripReq)
+	assert.Equal(t, "first, second", roundTripReq.Headers["X-Repeated-Header"])
+}
+
+func TestHTTPRequestHeaderRoundTripHandlesCombinedHeaderCaseChange(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Add("X-Repeated-Header", "first")
+	ctx.Request.Header.Add("X-Repeated-Header", "second")
+
+	req := schemas.AcquireHTTPRequest()
+	defer schemas.ReleaseHTTPRequest(req)
+	fasthttpToHTTPRequest(ctx, req)
+
+	combined := req.Headers["X-Repeated-Header"]
+	delete(req.Headers, "X-Repeated-Header")
+	req.Headers["x-repeated-header"] = combined
+
+	assert.True(t, applyHTTPRequestToCtx(ctx, req))
+	assert.Equal(t, [][]byte{[]byte("first, second")}, ctx.Request.Header.PeekAll("X-Repeated-Header"))
+}
+
+func TestHTTPRequestHeaderRoundTripPreservesTransferEncoding(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetContentLength(-1)
+
+	req := schemas.AcquireHTTPRequest()
+	defer schemas.ReleaseHTTPRequest(req)
+	fasthttpToHTTPRequest(ctx, req)
+
+	assert.Equal(t, "chunked", req.Headers[fasthttp.HeaderTransferEncoding])
+	assert.True(t, applyHTTPRequestToCtx(ctx, req))
+	assert.Equal(t, "chunked", string(ctx.Request.Header.Peek(fasthttp.HeaderTransferEncoding)))
+	assert.Equal(t, -1, ctx.Request.Header.ContentLength())
+
+	roundTripReq := schemas.AcquireHTTPRequest()
+	defer schemas.ReleaseHTTPRequest(roundTripReq)
+	fasthttpToHTTPRequest(ctx, roundTripReq)
+	assert.Equal(t, "chunked", roundTripReq.Headers[fasthttp.HeaderTransferEncoding])
+}
+
+func BenchmarkFasthttpToHTTPRequestHeaders(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		headers [][2]string
+	}{
+		{
+			name: "single values",
+			headers: [][2]string{
+				{"Content-Type", "application/json"},
+				{"Anthropic-Version", "2023-06-01"},
+				{"User-Agent", "bifrost-test"},
+			},
+		},
+		{
+			name: "repeated values",
+			headers: [][2]string{
+				{"Content-Type", "application/json"},
+				{"Anthropic-Beta", "beta-one"},
+				{"anthropic-beta", "beta-two"},
+				{"User-Agent", "bifrost-test"},
+			},
+		},
+		{
+			name:    "10000 repeated values",
+			headers: repeatedHTTPBenchmarkHeaders(10000),
+		},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var ctx fasthttp.RequestCtx
+			for _, header := range tc.headers {
+				ctx.Request.Header.Add(header[0], header[1])
+			}
+			req := schemas.AcquireHTTPRequest()
+			defer schemas.ReleaseHTTPRequest(req)
+			b.ReportAllocs()
+			for b.Loop() {
+				clear(req.Headers)
+				fasthttpToHTTPRequest(&ctx, req)
+			}
+		})
+	}
+}
+
+func repeatedHTTPBenchmarkHeaders(count int) [][2]string {
+	headers := make([][2]string, count)
+	for i := range headers {
+		headers[i] = [2]string{"X-Repeated-Header", "value"}
+	}
+	return headers
+}
+
+func BenchmarkApplyHTTPRequestHeaders(b *testing.B) {
+	for _, tc := range []struct {
+		name     string
+		headers  [][2]string
+		repeated bool
+	}{
+		{
+			name: "single value",
+			headers: [][2]string{
+				{"X-Test-Header", "value"},
+			},
+		},
+		{
+			name:    "10 single values",
+			headers: uniqueHTTPBenchmarkHeaders(10),
+		},
+		{
+			name:    "50 single values",
+			headers: uniqueHTTPBenchmarkHeaders(50),
+		},
+		{
+			name:     "repeated values",
+			repeated: true,
+			headers: [][2]string{
+				{"X-Test-Header", "first"},
+				{"X-Test-Header", "second"},
+			},
+		},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+			ctx.Request.SetRequestURI("/")
+			for _, header := range tc.headers {
+				ctx.Request.Header.Add(header[0], header[1])
+			}
+			req := schemas.AcquireHTTPRequest()
+			defer schemas.ReleaseHTTPRequest(req)
+			fasthttpToHTTPRequest(ctx, req)
+
+			b.ReportAllocs()
+			for b.Loop() {
+				if tc.repeated {
+					ctx.Request.Header.Del(tc.headers[0][0])
+					for _, header := range tc.headers {
+						ctx.Request.Header.Add(header[0], header[1])
+					}
+				}
+				applyHTTPRequestToCtx(ctx, req)
+			}
+		})
+	}
+}
+
+func uniqueHTTPBenchmarkHeaders(count int) [][2]string {
+	headers := make([][2]string, count)
+	for i := range headers {
+		headers[i] = [2]string{fmt.Sprintf("X-Test-Header-%d", i), "value"}
+	}
+	return headers
+}
+
 // TestCorsMiddleware_DefaultHeaders tests that default CORS headers are set
 func TestCorsMiddleware_DefaultHeaders(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://example.com"},
-			AllowedHeaders: []string{}, // No custom headers
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://example.com"},
+		AllowedHeaders: []string{}, // No custom headers
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "https://example.com")
@@ -2143,12 +2348,10 @@ func TestCorsMiddleware_DefaultHeaders(t *testing.T) {
 func TestCorsMiddleware_WildcardHeaders_NonCredentialed(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"*"},
-			AllowedHeaders: []string{"*"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"*"},
+		AllowedHeaders: []string{"*"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "https://example.com")
@@ -2179,12 +2382,10 @@ func TestCorsMiddleware_WildcardHeaders_NonCredentialed(t *testing.T) {
 // authorize the Authorization request header, so it must be listed explicitly.
 func TestCorsMiddleware_WildcardHeaders_NonCredentialedPreflightAllowsAuthorization(t *testing.T) {
 	SetLogger(&mockLogger{})
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"*"},
-			AllowedHeaders: []string{"*"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"*"},
+		AllowedHeaders: []string{"*"},
+	}})
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fasthttp.MethodOptions)
 	ctx.Request.Header.Set("Origin", "https://inspector.example.com")
@@ -2210,12 +2411,10 @@ func TestCorsMiddleware_WildcardHeaders_NonCredentialedPreflightAllowsAuthorizat
 func TestCorsMiddleware_WildcardHeaders_CredentialedPreflight(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://example.com"},
-			AllowedHeaders: []string{"*"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://example.com"},
+		AllowedHeaders: []string{"*"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("OPTIONS")
@@ -2248,12 +2447,10 @@ func TestCorsMiddleware_WildcardHeaders_CredentialedPreflight(t *testing.T) {
 func TestCorsMiddleware_WildcardHeaders_CredentialedNonPreflight(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://example.com"},
-			AllowedHeaders: []string{"*"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://example.com"},
+		AllowedHeaders: []string{"*"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "https://example.com")
@@ -2288,12 +2485,10 @@ func TestCorsMiddleware_WildcardHeaders_CredentialedNonPreflight(t *testing.T) {
 func TestCorsMiddleware_CustomHeaders(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://example.com"},
-			AllowedHeaders: []string{"X-Custom-Header", "X-Another-Header"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://example.com"},
+		AllowedHeaders: []string{"X-Custom-Header", "X-Another-Header"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "https://example.com")
@@ -2333,13 +2528,11 @@ func TestCorsMiddleware_CustomHeaders(t *testing.T) {
 func TestCorsMiddleware_DuplicateHeaders(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://example.com"},
-			// Include a header that's already in defaults
-			AllowedHeaders: []string{"Content-Type", "X-Custom-Header"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://example.com"},
+		// Include a header that's already in defaults
+		AllowedHeaders: []string{"Content-Type", "X-Custom-Header"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "https://example.com")
@@ -2376,12 +2569,10 @@ func TestCorsMiddleware_DuplicateHeaders(t *testing.T) {
 func TestCorsMiddleware_CustomHeadersWithLocalhost(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{},
-			AllowedHeaders: []string{"X-Development-Header"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{},
+		AllowedHeaders: []string{"X-Development-Header"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "http://localhost:3000")
@@ -2410,12 +2601,10 @@ func TestCorsMiddleware_CustomHeadersWithLocalhost(t *testing.T) {
 func TestCorsMiddleware_CustomHeadersNotSetForNonAllowedOrigin(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://allowed.com"},
-			AllowedHeaders: []string{"X-Custom-Header"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://allowed.com"},
+		AllowedHeaders: []string{"X-Custom-Header"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "https://malicious.com")
@@ -2561,11 +2750,9 @@ func TestFasthttpToHTTPRequest_PathParams(t *testing.T) {
 }
 
 func TestRequestDecompressionMiddleware_SupportedEncodings(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 10,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 10,
+	}})
 
 	plainBody := []byte(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`)
 	testCases := []struct {
@@ -2617,11 +2804,9 @@ func TestRequestDecompressionMiddleware_SupportedEncodings(t *testing.T) {
 }
 
 func TestRequestDecompressionMiddleware_InvalidCompressedBody(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 10,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 10,
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("POST")
@@ -2653,11 +2838,9 @@ func TestRequestDecompressionMiddleware_InvalidCompressedBody(t *testing.T) {
 }
 
 func TestRequestDecompressionMiddleware_UnsupportedEncoding(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 10,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 10,
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("POST")
@@ -2695,11 +2878,9 @@ func TestRequestDecompressionMiddleware_UnsupportedEncoding(t *testing.T) {
 }
 
 func TestRequestDecompressionMiddleware_DecompressedSizeLimit(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 1,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 1,
+	}})
 
 	plainBody := bytes.Repeat([]byte("a"), (1024*1024)+10)
 	compressedBody, err := gzipCompress(plainBody)
@@ -2745,11 +2926,9 @@ func TestRequestDecompressionMiddleware_DecompressedSizeLimit(t *testing.T) {
 // OUTPUT via io.LimitedReader, which never sees a byte here. The request must
 // be rejected, not merely produce a small/empty body.
 func TestRequestDecompressionMiddleware_ZstdOversizedWindowRejected(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	// zstd magic (28 b5 2f fd) + Frame_Header_Descriptor (00) +
 	// Window_Descriptor (98 -> 512 MiB window) + empty last raw block (01 00 00).
@@ -2779,11 +2958,9 @@ func TestRequestDecompressionMiddleware_ZstdOversizedWindowRejected(t *testing.T
 }
 
 func TestRequestDecompressionMiddleware_EmptyBodyWithContentEncoding(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 10,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 10,
+	}})
 
 	encodings := []string{"gzip", "deflate", "br", "zstd"}
 	for _, enc := range encodings {
@@ -2814,11 +2991,9 @@ func TestRequestDecompressionMiddleware_EmptyBodyWithContentEncoding(t *testing.
 }
 
 func TestRequestDecompressionMiddleware_NoContentEncoding(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 10,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 10,
+	}})
 
 	originalBody := []byte(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`)
 
@@ -2844,11 +3019,9 @@ func TestRequestDecompressionMiddleware_NoContentEncoding(t *testing.T) {
 }
 
 func TestRequestDecompressionMiddleware_ExactSizeLimit(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 1,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 1,
+	}})
 
 	plainBody := bytes.Repeat([]byte("a"), 1024*1024) // exactly 1 MB
 	compressedBody, err := gzipCompress(plainBody)
@@ -2923,7 +3096,7 @@ func runDecompression(t *testing.T, config *lib.Config, encoding string, compres
 // heap. A body may grow to at most 100 times its compressed size, with a 1 MiB floor so small
 // bodies are never refused, and never past the cap. Bodies within those bounds are untouched.
 func TestRequestDecompressionMiddleware_ExpansionBound(t *testing.T) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}})
 
 	// A compressed length whose expansion would overflow int is still allowed the cap, not wrapped
 	// to a negative product and clamped to the floor. On a 32-bit build that is a 22 MiB body.
@@ -2984,7 +3157,7 @@ func TestRequestDecompressionMiddleware_ExpansionBound(t *testing.T) {
 // cap for the life of the request, and a request that cannot be charged is answered 503 rather
 // than given another buffer.
 func TestRequestDecompressionMiddleware_InFlightBudget(t *testing.T) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: 1}}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 1}})
 	compressed, err := gzipCompress(make([]byte, 1024*1024))
 	if err != nil {
 		t.Fatal(err)
@@ -3069,7 +3242,7 @@ func sdkLikeJSONBody(t testing.TB, inflatedLen int) []byte {
 // charged for what the bodies really inflate to, not for that allowance, or the fifth concurrent
 // request is answered 503 while the process holds a fraction of the budget.
 func TestRequestDecompressionMiddleware_ConcurrentMultiMBGzipNotRefused(t *testing.T) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: 10}}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 10}})
 	plain := sdkLikeJSONBody(t, 2*1024*1024)
 	compressed, err := gzipCompress(plain)
 	if err != nil {
@@ -3106,7 +3279,7 @@ func TestRequestDecompressionMiddleware_ConcurrentMultiMBGzipNotRefused(t *testi
 		case ctx := <-results:
 			close(release)
 			t.Fatalf("after %d of %d concurrent %d-byte gzip bodies (%d bytes inflated each, %d MiB cap) were admitted, one was refused with %d: %s",
-				i, concurrent, len(compressed), len(plain), config.ClientConfig.MaxRequestBodySizeMB, ctx.Response.StatusCode(), ctx.Response.Body())
+				i, concurrent, len(compressed), len(plain), config.ClientSettings().MaxRequestBodySizeMB, ctx.Response.StatusCode(), ctx.Response.Body())
 		case <-time.After(10 * time.Second):
 			close(release)
 			t.Fatalf("only %d of %d concurrent requests reached the handler", i, concurrent)
@@ -3124,7 +3297,7 @@ func TestRequestDecompressionMiddleware_ConcurrentMultiMBGzipNotRefused(t *testi
 // fails part way, past the expansion bound or on a corrupt stream, gives back whatever budget it
 // had charged: afterwards requests that need the whole budget at once are all admitted.
 func TestRequestDecompressionMiddleware_BudgetReleasedOnFailedDecode(t *testing.T) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: 1}}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 1}})
 	full, err := gzipCompress(make([]byte, 1024*1024))
 	if err != nil {
 		t.Fatal(err)
@@ -3226,11 +3399,9 @@ func TestShouldStreamDecompress(t *testing.T) {
 }
 
 func TestRequestDecompressionMiddleware_StreamingPath_ChunkedGzip(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	plainBody := []byte(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`)
 	compressedBody, err := gzipCompress(plainBody)
@@ -3266,12 +3437,288 @@ func TestRequestDecompressionMiddleware_StreamingPath_ChunkedGzip(t *testing.T) 
 	}
 }
 
-func TestRequestDecompressionMiddleware_StreamingPath_AllEncodings(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
+// trickleThenFail returns data, then err, as a client that declared a long body and stopped.
+type trickleThenFail struct {
+	data []byte
+	err  error
+}
+
+func (r *trickleThenFail) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, r.err
 	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// TestReadCompressedBodyAllocatesAsBytesArrive asserts a compressed body of known length is held
+// in pooled chunks: a client that declares a near-cap Content-Length and sends little pins at most
+// one chunk, not a buffer of the declared size. Bodies read back exactly, including when chunks are
+// reused across bodies and when the last chunk is only partly filled; a drained reader stays at
+// EOF; a short body fails as an unexpected EOF; an over-cap length is refused before any read.
+func TestReadCompressedBodyAllocatesAsBytesArrive(t *testing.T) {
+	const declared = 64 << 20
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err := readCompressedBody(&trickleThenFail{data: bytes.Repeat([]byte("z"), 1024), err: io.ErrUnexpectedEOF}, declared, 128<<20)
+	runtime.ReadMemStats(&after)
+	if err == nil {
+		t.Fatal("a body that stops short must fail")
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > compressedBodyChunkSize+64<<10 {
+		t.Errorf("a %d-byte declared body that sent 1 KB allocated %d bytes; it must pin at most one %d-byte chunk", declared, allocated, compressedBodyChunkSize)
+	}
+
+	// Two bodies of different content and size, the second reusing the first's chunks: the
+	// second's last chunk is partly filled over bytes the first wrote.
+	first := bytes.Repeat([]byte("A"), 3*compressedBodyChunkSize)
+	second := append(bytes.Repeat([]byte("b"), compressedBodyChunkSize), bytes.Repeat([]byte("c"), 1000)...)
+	for _, body := range [][]byte{first, second, first} {
+		r, err := readCompressedBody(bytes.NewReader(body), len(body), 128<<20)
+		if err != nil {
+			t.Fatalf("read %d-byte body: %v", len(body), err)
+		}
+		got, err := io.ReadAll(r)
+		if err != nil || !bytes.Equal(got, body) {
+			t.Fatalf("%d-byte body: err %v, %d bytes back, equal %v", len(body), err, len(got), bytes.Equal(got, body))
+		}
+		if n, err := r.Read(make([]byte, 16)); n != 0 || err != io.EOF {
+			t.Errorf("read after the end: %d, %v; want 0, EOF", n, err)
+		}
+	}
+	r, err := readCompressedBody(bytes.NewReader(second), len(second), 128<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var drained bytes.Buffer
+	if n, err := io.Copy(&drained, r); err != nil || n != int64(len(second)) || !bytes.Equal(drained.Bytes(), second) {
+		t.Errorf("WriteTo drain: %d bytes, err %v, equal %v", n, err, bytes.Equal(drained.Bytes(), second))
+	}
+
+	if _, err := readCompressedBody(bytes.NewReader(first[:compressedBodyChunkSize+100]), len(first), 128<<20); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("short body: err %v, want io.ErrUnexpectedEOF", err)
+	}
+	if _, err := readCompressedBody(bytes.NewReader(first), 129<<20, 128<<20); !errors.Is(err, errCompressedBodyTooLarge) {
+		t.Errorf("over-cap length: err %v, want errCompressedBodyTooLarge", err)
+	}
+	if r, err := readCompressedBody(bytes.NewReader(nil), 0, 128<<20); err != nil {
+		t.Errorf("empty body: %v", err)
+	} else if got, _ := io.ReadAll(r); len(got) != 0 {
+		t.Errorf("empty body: %q", got)
+	}
+}
+
+// BenchmarkReadCompressedBody measures reading a compressed body of known length as the
+// streaming decompression path does (bodies over the large-payload threshold, 10 MB by default):
+// complete bodies are read and drained like the decompressor reads them, and stalled bodies
+// declare a large Content-Length, send 1 KB and stop, which is the memory a client that never
+// finishes its upload pins until the read timeout.
+func BenchmarkReadCompressedBody(b *testing.B) {
+	for _, size := range []int{1 << 20, 10 << 20, 16 << 20, 64 << 20, 128 << 20} {
+		body := bytes.Repeat([]byte("z"), size)
+		b.Run(fmt.Sprintf("complete/%dMB", size>>20), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			for b.Loop() {
+				r, err := readCompressedBody(bytes.NewReader(body), size, 256<<20)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err := io.Copy(io.Discard, r); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+	sent := bytes.Repeat([]byte("z"), 1024)
+	for _, declared := range []int{16 << 20, 64 << 20, 128 << 20} {
+		b.Run(fmt.Sprintf("stalled/%dMB-declared-1KB-sent", declared>>20), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := readCompressedBody(&trickleThenFail{data: sent, err: io.ErrUnexpectedEOF}, declared, 256<<20); err == nil {
+					b.Fatal("a stalled body must fail")
+				}
+			}
+		})
+	}
+}
+
+// serveStreamingRequest sends req to handler through a real fasthttp server with
+// StreamRequestBody on (as enterprise runs with large payloads enabled, and the gateway runs by
+// default), so the handler sees fasthttp's own connection-backed body stream. Cleanup closes the
+// client's kept-alive connection, shuts the server down and waits for Serve to return before the
+// listener is closed, so nothing the test started outlives it.
+func serveStreamingRequest(tb testing.TB, handler fasthttp.RequestHandler, maxBodyBytes int, req *fasthttp.Request) *fasthttp.Response {
+	tb.Helper()
+	ln := fasthttputil.NewInmemoryListener()
+	srv := &fasthttp.Server{Handler: handler, StreamRequestBody: true, DisablePreParseMultipartForm: true, MaxRequestBodySize: maxBodyBytes}
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		srv.Serve(ln) //nolint:errcheck
+	}()
+	client := &fasthttp.Client{Dial: func(string) (net.Conn, error) { return ln.Dial() }}
+	tb.Cleanup(func() {
+		client.CloseIdleConnections()
+		srv.Shutdown() //nolint:errcheck
+		<-served
+		ln.Close()
+	})
+	resp := &fasthttp.Response{}
+	if err := client.Do(req, resp); err != nil {
+		tb.Fatalf("request failed: %v", err)
+	}
+	return resp
+}
+
+// TestServeStreamingRequestTearsDownServer asserts serveStreamingRequest's cleanup stops the server
+// it started: no goroutine is left in Server.Serve or serving the kept-alive connection
+// (Server.serveConn) when the test ends, instead of waiting for the client's idle timeout to close
+// the connection. fasthttp's own background loops (worker and connection cleaners, the server date
+// ticker) exit on their own timers and are not counted.
+func TestServeStreamingRequestTearsDownServer(t *testing.T) {
+	serverGoroutines := func() int {
+		buf := make([]byte, 1<<20)
+		stacks := string(buf[:runtime.Stack(buf, true)])
+		return strings.Count(stacks, "fasthttp.(*Server).serveConn(") + strings.Count(stacks, "fasthttp.(*Server).Serve(")
+	}
+	before := serverGoroutines()
+	t.Run("serve", func(t *testing.T) {
+		req := &fasthttp.Request{}
+		req.SetRequestURI("http://bifrost/v1/chat/completions")
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.SetBodyString(`{"model":"openai/gpt-4o-mini"}`)
+		resp := serveStreamingRequest(t, func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusOK) }, 1<<20, req)
+		if resp.StatusCode() != fasthttp.StatusOK {
+			t.Fatalf("status %d, want 200", resp.StatusCode())
+		}
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for serverGoroutines() > before && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := serverGoroutines(); n > before {
+		t.Errorf("%d goroutines still in Server.Serve or Server.serveConn after cleanup, %d before: the test server was not shut down", n, before)
+	}
+}
+
+// TestRequestDecompressionMiddleware_StreamingPath_RealRequestStream pins the streaming
+// decompression path against fasthttp's real request stream. The middleware wrapped that stream
+// and then called SetBodyStream, which releases it, so the first read of the decompressed body
+// panicked with "BUG: reading released body stream" for any compressed body over the 10 MB
+// streaming threshold. The other streaming-path tests set a bytes.Reader as the stream, which
+// fasthttp does not release, so they never saw it.
+func TestRequestDecompressionMiddleware_StreamingPath_RealRequestStream(t *testing.T) {
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}})
+	raw := make([]byte, 9<<20)
+	if _, err := cryptoRand.Read(raw); err != nil {
+		t.Fatal(err)
+	}
+	plain := []byte(base64.StdEncoding.EncodeToString(raw)) // ~12 MB; compresses to ~9 MB
+	compressed, err := gzipCompress(append(plain, plain[:4<<20]...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(compressed)) <= schemas.DefaultLargePayloadRequestThresholdBytes {
+		t.Fatalf("compressed body %d bytes must exceed the %d-byte streaming threshold", len(compressed), schemas.DefaultLargePayloadRequestThresholdBytes)
+	}
+	wantLen := len(plain) + 4<<20
+
+	var gotLen int
+	var readPanic any
+	handler := RequestDecompressionMiddleware(config)(func(ctx *fasthttp.RequestCtx) {
+		defer func() { readPanic = recover() }()
+		gotLen = len(ctx.Request.Body())
+		ctx.SetStatusCode(fasthttp.StatusOK)
+	})
+	req := &fasthttp.Request{}
+	req.SetRequestURI("http://bifrost/v1/chat/completions")
+	req.Header.SetMethod(fasthttp.MethodPost)
+	req.Header.Set("Content-Encoding", "gzip")
+	req.SetBody(compressed)
+	resp := serveStreamingRequest(t, handler, 100<<20, req)
+
+	if readPanic != nil {
+		t.Fatalf("reading the decompressed body panicked: %v", readPanic)
+	}
+	if resp.StatusCode() != fasthttp.StatusOK || gotLen != wantLen {
+		t.Errorf("status=%d decompressed=%d bytes, want 200 and %d bytes; body: %.200s", resp.StatusCode(), gotLen, wantLen, resp.Body())
+	}
+}
+
+// TestRequestDecompressionMiddleware_StreamingPath_CompressedOverLimit asserts a compressed body
+// over the request limit is refused with 413 before it is read, now that the streaming path reads
+// the compressed bytes into memory.
+func TestRequestDecompressionMiddleware_StreamingPath_CompressedOverLimit(t *testing.T) {
+	const limitMB = 1
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: limitMB}})
+	config.StreamingDecompressThreshold = 1024
+	raw := make([]byte, 2<<20)
+	if _, err := cryptoRand.Read(raw); err != nil {
+		t.Fatal(err)
+	}
+	compressed, err := gzipCompress(raw) // random: stays ~2 MB compressed
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	handler := RequestDecompressionMiddleware(config)(func(*fasthttp.RequestCtx) { called = true })
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.Header.Set("Content-Encoding", "gzip")
+	ctx.Request.SetBodyStream(bytes.NewReader(compressed), -1)
+	handler(ctx)
+
+	if called {
+		t.Error("handler ran for a compressed body over the request limit")
+	}
+	if ctx.Response.StatusCode() != fasthttp.StatusRequestEntityTooLarge {
+		t.Errorf("status = %d, want 413; body: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+}
+
+// TestRequestDecompressionMiddleware_StreamingPath_OverLimitClosesConnection asserts that refusing
+// a compressed body over the request limit on a streaming server closes the connection. The body
+// is refused from its Content-Length without being read, so on a kept-alive connection its bytes
+// would be parsed as the next request.
+func TestRequestDecompressionMiddleware_StreamingPath_OverLimitClosesConnection(t *testing.T) {
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 1}})
+	config.StreamingDecompressThreshold = 1024
+	raw := make([]byte, 2<<20)
+	if _, err := cryptoRand.Read(raw); err != nil {
+		t.Fatal(err)
+	}
+	compressed, err := gzipCompress(raw) // random: stays ~2 MB compressed, over the 1 MB limit
+	if err != nil {
+		t.Fatal(err)
+	}
+	handlerRan := false
+	handler := RequestDecompressionMiddleware(config)(func(*fasthttp.RequestCtx) { handlerRan = true })
+	req := &fasthttp.Request{}
+	req.SetRequestURI("http://bifrost/v1/chat/completions")
+	req.Header.SetMethod(fasthttp.MethodPost)
+	req.Header.Set("Content-Encoding", "gzip")
+	req.SetBody(compressed)
+	resp := serveStreamingRequest(t, handler, 100<<20, req)
+
+	if resp.StatusCode() != fasthttp.StatusRequestEntityTooLarge {
+		t.Fatalf("status %d, want 413: %s", resp.StatusCode(), resp.Body())
+	}
+	if handlerRan {
+		t.Error("handler ran for a compressed body over the limit")
+	}
+	if !resp.ConnectionClose() {
+		t.Error("413 for an unread compressed body must close the connection")
+	}
+}
+
+func TestRequestDecompressionMiddleware_StreamingPath_AllEncodings(t *testing.T) {
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	plainBody := []byte(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`)
 	testCases := []struct {
@@ -3327,11 +3774,9 @@ func TestRequestDecompressionMiddleware_StreamingPath_AllEncodings(t *testing.T)
 // the body, while an unreleased one still can.
 func TestRequestDecompressionMiddleware_StreamingPath_ReleasedOnPanic(t *testing.T) {
 	SetLogger(&mockLogger{})
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	plainBody := []byte(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`)
 	compressedBody, err := zstdCompress(plainBody)
@@ -3350,7 +3795,7 @@ func TestRequestDecompressionMiddleware_StreamingPath_ReleasedOnPanic(t *testing
 		decoder = ctx.RequestBodyStream()
 		panic("boom")
 	}
-	RecoveryMiddleware(newRecoveryTestCors())(RequestDecompressionMiddleware(config)(panicking))(ctx)
+	RecoveryMiddleware(newRecoveryTestCors(t))(RequestDecompressionMiddleware(config)(panicking))(ctx)
 
 	if ctx.Response.StatusCode() != fasthttp.StatusInternalServerError {
 		t.Fatalf("status = %d, want %d", ctx.Response.StatusCode(), fasthttp.StatusInternalServerError)
@@ -3364,11 +3809,9 @@ func TestRequestDecompressionMiddleware_StreamingPath_ReleasedOnPanic(t *testing
 }
 
 func TestRequestDecompressionMiddleware_StreamingPath_InvalidBody(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("POST")
@@ -3393,11 +3836,9 @@ func TestRequestDecompressionMiddleware_StreamingPath_InvalidBody(t *testing.T) 
 }
 
 func TestRequestDecompressionMiddleware_StreamingPath_UnsupportedEncoding(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("POST")
@@ -3421,11 +3862,9 @@ func TestRequestDecompressionMiddleware_StreamingPath_UnsupportedEncoding(t *tes
 }
 
 func TestRequestDecompressionMiddleware_BufferedPath_SmallGzip(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 10,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 10,
+	}})
 
 	plainBody := []byte(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`)
 	compressedBody, err := gzipCompress(plainBody)
@@ -3461,11 +3900,9 @@ func TestRequestDecompressionMiddleware_BufferedPath_SmallGzip(t *testing.T) {
 }
 
 func TestRequestDecompressionMiddleware_StreamingPath_LargeGzip(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	// Random bytes are incompressible — compressed size ≈ input size + gzip overhead.
 	bodySize := int(schemas.DefaultLargePayloadRequestThresholdBytes) + 1024*1024
@@ -3676,6 +4113,61 @@ func TestTracingMiddleware_StreamingRootSpanEndsAfterLLMSpan(t *testing.T) {
 	}
 }
 
+// TestTracingMiddleware_StoresDimAttributesOnTrace verifies that the
+// TracingMiddleware lands x-bf-dim-* headers on TraceAttrDimensions so
+// observability plugins can propagate them onto child spans when enabled.
+func TestTracingMiddleware_StoresDimAttributesOnTrace(t *testing.T) {
+	store := tracing.NewTraceStore(5*time.Minute, nil)
+	defer store.Stop()
+	tracer := tracing.NewTracer(store, nil, nil)
+	defer tracer.Stop()
+
+	tm := NewTracingMiddleware(tracer)
+
+	var capturedTraceID string
+	var capturedDims map[string]string
+	next := func(ctx *fasthttp.RequestCtx) {
+		traceID, _ := ctx.UserValue(schemas.BifrostContextKeyTraceID).(string)
+		capturedTraceID = traceID
+		if trace := store.GetTrace(traceID); trace != nil {
+			if dims, ok := trace.Attributes[schemas.TraceAttrDimensions].(map[string]string); ok {
+				capturedDims = dims
+			}
+		}
+	}
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetRequestURI("/openai/v1/chat/completions")
+	ctx.Request.Header.SetMethod("POST")
+	ctx.Request.Header.Set("x-bf-dim-customer_id", "acme")
+	ctx.Request.Header.Set("x-bf-dim-environment", "prod")
+	ctx.Request.Header.Set("x-bf-dim-method", "should-be-skipped")
+	ctx.Request.Header.Set("x-bf-dim-path", "should-be-skipped")
+
+	tm.Middleware()(next)(ctx)
+
+	if capturedTraceID == "" {
+		t.Fatal("middleware did not set a trace ID")
+	}
+	if capturedDims == nil {
+		t.Fatal("trace.Attributes[bifrost.dimensions] was missing")
+	}
+	if got := capturedDims["customer_id"]; got != "acme" {
+		t.Errorf("dims[customer_id] = %v, want %q", got, "acme")
+	}
+	if got := capturedDims["environment"]; got != "prod" {
+		t.Errorf("dims[environment] = %v, want %q", got, "prod")
+	}
+	// Reserved suffixes stay in the nested map for connectors; OTEL export
+	// skips them so they never become child-span attributes.
+	if _, ok := capturedDims["method"]; !ok {
+		t.Error("expected reserved dim 'method' to be stored on TraceAttrDimensions")
+	}
+	if _, ok := capturedDims["path"]; !ok {
+		t.Error("expected reserved dim 'path' to be stored on TraceAttrDimensions")
+	}
+}
+
 func TestCollectDimensionHeaders(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("X-BF-Dim-Environment", "prod")
@@ -3818,6 +4310,11 @@ type captureLogger struct {
 	mockLogger
 	events []*captureLogEvent
 	errors []string
+	debugs []string
+}
+
+func (l *captureLogger) Debug(format string, args ...any) {
+	l.debugs = append(l.debugs, fmt.Sprintf(format, args...))
 }
 
 func (l *captureLogger) Error(format string, args ...any) {
@@ -3837,11 +4334,9 @@ func TestTracingMiddleware_AccessLogIncludesRequestID(t *testing.T) {
 	SetLogger(logger)
 	defer SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{},
+	}})
 	cors := NewCorsMiddleware(config).Middleware()
 
 	store := tracing.NewTraceStore(5*time.Minute, nil)
@@ -4083,6 +4578,357 @@ func TestTransportPreAuthInterceptorMiddleware_NoPlugins(t *testing.T) {
 
 	if !nextCalled {
 		t.Error("expected the request to pass straight through when no plugin implements the hook")
+	}
+}
+
+// fakeBodyPlugin is an HTTPTransportPlugin whose pre-auth and pre hooks are supplied per test,
+// so one plugin can drive either transport phase.
+type fakeBodyPlugin struct {
+	preAuth func(req *schemas.HTTPRequest)
+	pre     func(req *schemas.HTTPRequest)
+}
+
+func (p *fakeBodyPlugin) GetName() string { return "body-plugin" }
+
+func (p *fakeBodyPlugin) Cleanup() error { return nil }
+
+func (p *fakeBodyPlugin) HTTPTransportPreAuthHook(_ *schemas.BifrostContext, req *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
+	if p.preAuth != nil {
+		p.preAuth(req)
+	}
+	return nil, nil
+}
+
+func (p *fakeBodyPlugin) HTTPTransportPreHook(_ *schemas.BifrostContext, req *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
+	if p.pre != nil {
+		p.pre(req)
+	}
+	return nil, nil
+}
+
+func (p *fakeBodyPlugin) HTTPTransportPostHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest, _ *schemas.HTTPResponse) error {
+	return nil
+}
+
+func (p *fakeBodyPlugin) HTTPTransportResponseHeadersHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest, _ *schemas.HTTPResponseMetadata) error {
+	return nil
+}
+
+func (p *fakeBodyPlugin) HTTPTransportStreamChunkHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest, chunk *schemas.BifrostStreamChunk) (*schemas.BifrostStreamChunk, error) {
+	return chunk, nil
+}
+
+// bodyTestPhases runs a body test through both transport phases that expose the request body.
+var bodyTestPhases = []struct {
+	name       string
+	middleware func(*lib.Config) schemas.BifrostHTTPMiddleware
+	plugin     func(hook func(req *schemas.HTTPRequest)) *fakeBodyPlugin
+}{
+	{"pre-auth", TransportPreAuthInterceptorMiddleware, func(hook func(req *schemas.HTTPRequest)) *fakeBodyPlugin {
+		return &fakeBodyPlugin{preAuth: hook}
+	}},
+	{"pre-hook", TransportInterceptorMiddleware, func(hook func(req *schemas.HTTPRequest)) *fakeBodyPlugin {
+		return &fakeBodyPlugin{pre: hook}
+	}},
+}
+
+// multipartUploadTestRequest returns a raw Files API upload carrying a fileSize-byte file.
+func multipartUploadTestRequest(tb testing.TB, fileSize int) []byte {
+	tb.Helper()
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	if err := w.WriteField("purpose", "batch"); err != nil {
+		tb.Fatal(err)
+	}
+	part, err := w.CreateFormFile("file", "batch.jsonl")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := part.Write(bytes.Repeat([]byte("a"), fileSize)); err != nil {
+		tb.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		tb.Fatal(err)
+	}
+	head := fmt.Sprintf("POST /v1/files HTTP/1.1\r\nHost: bifrost\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", w.FormDataContentType(), body.Len())
+	return append([]byte(head), body.Bytes()...)
+}
+
+// multipartUploadTestCtx reads raw the way the server does, so the multipart form is parsed
+// while reading and a file over fasthttp's 16 MB in-memory limit lands in a temp file.
+func multipartUploadTestCtx(tb testing.TB, raw []byte) *fasthttp.RequestCtx {
+	tb.Helper()
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Init(&fasthttp.Request{}, nil, nil)
+	if err := ctx.Request.Read(bufio.NewReader(bytes.NewReader(raw))); err != nil {
+		tb.Fatal(err)
+	}
+	return ctx
+}
+
+// TestTransportInterceptorMiddleware_MultipartBodyNotCopied pins the Files API upload fix: with a
+// transport plugin loaded, a multipart body must not be copied into HTTPRequest.Body or written
+// back, so the handler finds the form fasthttp parsed while reading, its large file still in a
+// temp file. Before the fix the body was rebuilt in memory, copied, and written back, which
+// deleted the temp file and made the handler parse the whole file again in memory.
+func TestTransportInterceptorMiddleware_MultipartBodyNotCopied(t *testing.T) {
+	const fileSize = 17 << 20 // over fasthttp's 16 MB in-memory limit, so it goes to a temp file
+	raw := multipartUploadTestRequest(t, fileSize)
+	for _, phase := range bodyTestPhases {
+		t.Run(phase.name, func(t *testing.T) {
+			var pluginBodyLen int
+			config := preAuthTestConfig(phase.plugin(func(req *schemas.HTTPRequest) {
+				pluginBodyLen = len(req.Body)
+			}))
+			ctx := multipartUploadTestCtx(t, raw)
+			defer ctx.Request.Reset()
+			parsed, err := ctx.Request.MultipartForm()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var handlerForm *multipart.Form
+			var fileOnDisk bool
+			phase.middleware(config)(func(ctx *fasthttp.RequestCtx) {
+				form, err := ctx.MultipartForm()
+				if err != nil {
+					t.Errorf("handler could not read the multipart form: %v", err)
+					return
+				}
+				handlerForm = form
+				f, err := form.File["file"][0].Open()
+				if err != nil {
+					t.Errorf("handler could not open the uploaded file: %v", err)
+					return
+				}
+				defer f.Close()
+				_, fileOnDisk = f.(*os.File)
+			})(ctx)
+
+			if pluginBodyLen != 0 {
+				t.Errorf("plugin got a %d-byte copy of the multipart body in req.Body, want none", pluginBodyLen)
+			}
+			if handlerForm != parsed {
+				t.Error("handler got a re-parsed multipart form, want the one fasthttp parsed while reading the request")
+			}
+			if !fileOnDisk {
+				t.Error("handler read the uploaded file from memory, want it still in its temp file")
+			}
+		})
+	}
+}
+
+// TestTransportInterceptorMiddleware_MultipartBodySourceReadable asserts plugins still see a
+// multipart body: through req.BodySource, as a stream of the whole form, in both phases.
+func TestTransportInterceptorMiddleware_MultipartBodySourceReadable(t *testing.T) {
+	const fileSize = 17 << 20
+	raw := multipartUploadTestRequest(t, fileSize)
+	for _, phase := range bodyTestPhases {
+		t.Run(phase.name, func(t *testing.T) {
+			var purpose string
+			var gotFileSize int64
+			var readErr error
+			config := preAuthTestConfig(phase.plugin(func(req *schemas.HTTPRequest) {
+				if req.BodySource == nil {
+					readErr = errors.New("req.BodySource is nil")
+					return
+				}
+				rc, err := req.BodySource.Open()
+				if err != nil {
+					readErr = err
+					return
+				}
+				defer rc.Close()
+				form, err := multipart.NewReader(rc, string(ctxBoundary(req))).ReadForm(1 << 20)
+				if err != nil {
+					readErr = err
+					return
+				}
+				defer form.RemoveAll()
+				purpose = form.Value["purpose"][0]
+				gotFileSize = form.File["file"][0].Size
+			}))
+			ctx := multipartUploadTestCtx(t, raw)
+			defer ctx.Request.Reset()
+			phase.middleware(config)(func(*fasthttp.RequestCtx) {})(ctx)
+
+			if readErr != nil {
+				t.Fatalf("plugin could not read the multipart body: %v", readErr)
+			}
+			if purpose != "batch" || gotFileSize != fileSize {
+				t.Errorf("plugin read purpose=%q file size=%d, want purpose=batch file size=%d", purpose, gotFileSize, fileSize)
+			}
+		})
+	}
+}
+
+// ctxBoundary returns the multipart boundary from a transport request's Content-Type header.
+func ctxBoundary(req *schemas.HTTPRequest) string {
+	_, params, _ := mime.ParseMediaType(req.CaseInsensitiveHeaderLookup("Content-Type"))
+	return params["boundary"]
+}
+
+// TestTransportInterceptorMiddleware_MultipartBodySetByPluginApplied asserts a plugin can still
+// replace a multipart body: setting req.Body writes it over the request.
+func TestTransportInterceptorMiddleware_MultipartBodySetByPluginApplied(t *testing.T) {
+	raw := multipartUploadTestRequest(t, 1024)
+	for _, phase := range bodyTestPhases {
+		t.Run(phase.name, func(t *testing.T) {
+			config := preAuthTestConfig(phase.plugin(func(req *schemas.HTTPRequest) {
+				req.Body = []byte("replaced")
+			}))
+			ctx := multipartUploadTestCtx(t, raw)
+			defer ctx.Request.Reset()
+			var handlerBody string
+			phase.middleware(config)(func(ctx *fasthttp.RequestCtx) {
+				handlerBody = string(ctx.Request.Body())
+			})(ctx)
+			if handlerBody != "replaced" {
+				t.Errorf("handler body = %q, want the plugin's replacement", handlerBody)
+			}
+		})
+	}
+}
+
+// TestTransportInterceptorMiddleware_MultipartReplacedFormReachesPassthrough asserts that when a
+// plugin reads a multipart body (which parses and caches form A) and then replaces it with form B,
+// the passthrough route parses B: the cached form A is dropped with the body it came from. B's
+// value types are read from its bytes. On a passthrough route (marked, as the router registers it)
+// form A is the passthrough parse Bifrost owns, so replacing it also removes its temp files.
+func TestTransportInterceptorMiddleware_MultipartReplacedFormReachesPassthrough(t *testing.T) {
+	raw := multipartUploadTestRequest(t, 1024)
+	head, upload, _ := bytes.Cut(raw, []byte("\r\n\r\n"))
+	boundary := ""
+	for _, line := range strings.Split(string(head), "\r\n") {
+		if v, ok := strings.CutPrefix(line, "Content-Type: "); ok {
+			_, params, _ := mime.ParseMediaType(v)
+			boundary = params["boundary"]
+		}
+	}
+	var replacement bytes.Buffer
+	w := multipart.NewWriter(&replacement)
+	if err := w.SetBoundary(boundary); err != nil {
+		t.Fatal(err)
+	}
+	w.WriteField("purpose", "assistants") //nolint:errcheck
+	part, _ := w.CreatePart(textproto.MIMEHeader{"Content-Disposition": {`form-data; name="mask"`}, "Content-Type": {"application/octet-stream"}})
+	part.Write([]byte("replaced mask bytes")) //nolint:errcheck
+	w.Close()                                 //nolint:errcheck
+
+	for _, phase := range bodyTestPhases {
+		for _, streamed := range []bool{true, false} {
+			for _, marked := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/streamed=%v/passthrough-route=%v", phase.name, streamed, marked), func(t *testing.T) {
+					var readFormA string
+					config := preAuthTestConfig(phase.plugin(func(req *schemas.HTTPRequest) {
+						rc, err := req.BodySource.Open()
+						if err != nil {
+							t.Errorf("open body: %v", err)
+							return
+						}
+						a, _ := io.ReadAll(rc)
+						rc.Close()
+						readFormA = string(a)
+						req.Body = replacement.Bytes()
+					}))
+					var ctx *fasthttp.RequestCtx
+					if streamed {
+						ctx = &fasthttp.RequestCtx{}
+						ctx.Init(&fasthttp.Request{}, nil, nil)
+						ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+						ctx.Request.SetRequestURI("/openai_passthrough/v1/files")
+						ctx.Request.Header.SetContentType("multipart/form-data; boundary=" + boundary)
+						ctx.Request.SetBodyStream(bytes.NewReader(upload), len(upload))
+					} else {
+						ctx = multipartUploadTestCtx(t, raw)
+					}
+					defer ctx.Request.Reset()
+					var form *multipart.Form
+					var types map[string][]string
+					var formErr error
+					chain := phase.middleware(config)(func(ctx *fasthttp.RequestCtx) {
+						form, types, formErr = lib.PassthroughMultipartForm(ctx)
+					})
+					if marked {
+						chain = lib.MarkPassthroughRoute(chain)
+					}
+					chain(ctx)
+					if !strings.Contains(readFormA, "batch") {
+						t.Fatalf("the plugin did not read form A: %q", readFormA)
+					}
+					if formErr != nil {
+						t.Fatalf("passthrough form after the plugin replaced the body: %v", formErr)
+					}
+					if got := form.Value["purpose"]; len(got) != 1 || got[0] != "assistants" {
+						t.Errorf("passthrough got purpose %q, want the replacement's %q (form A was still cached)", got, "assistants")
+					}
+					if len(form.File["file"]) != 0 {
+						t.Errorf("passthrough still sees form A's file part")
+					}
+					if got := types["mask"]; len(got) != 1 || got[0] != "application/octet-stream" {
+						t.Errorf("replacement value types = %v, want mask typed application/octet-stream", types)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestTransportInterceptorMiddleware_MultipartReplacedWithJSONNotRebuilt asserts that when a plugin
+// turns a multipart upload into a JSON request (new Content-Type and a new Body together), the
+// write-back applies the replacement without rebuilding the upload. The write-back decided by the
+// body mode after the plugin's headers were applied, saw JSON, and compared against
+// ctx.Request.Body(), which re-marshals the parsed 17 MB form in memory just to be discarded.
+func TestTransportInterceptorMiddleware_MultipartReplacedWithJSONNotRebuilt(t *testing.T) {
+	const fileSize = 17 << 20
+	raw := multipartUploadTestRequest(t, fileSize)
+	for _, phase := range bodyTestPhases {
+		t.Run(phase.name, func(t *testing.T) {
+			config := preAuthTestConfig(phase.plugin(func(req *schemas.HTTPRequest) {
+				req.Headers["Content-Type"] = "application/json"
+				req.Body = []byte(`{"model":"gpt-4o"}`)
+			}))
+			ctx := multipartUploadTestCtx(t, raw)
+			defer ctx.Request.Reset()
+			var handlerBody, handlerType string
+			handler := phase.middleware(config)(func(ctx *fasthttp.RequestCtx) {
+				handlerBody = string(ctx.Request.Body())
+				handlerType = string(ctx.Request.Header.ContentType())
+			})
+
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			handler(ctx)
+			runtime.ReadMemStats(&after)
+
+			if handlerBody != `{"model":"gpt-4o"}` || handlerType != "application/json" {
+				t.Fatalf("handler got Content-Type %q body %q, want the plugin's JSON replacement", handlerType, handlerBody)
+			}
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 4<<20 {
+				t.Errorf("replacing a %d-byte upload allocated %d bytes; the write-back must not rebuild the original form", fileSize, allocated)
+			}
+		})
+	}
+}
+
+// TestTransportInterceptorMiddleware_InPlaceBodyEditApplied asserts the write-back still catches
+// a plugin that edits req.Body in place rather than assigning a new slice: the body is written
+// back when its bytes differ, not when the slice header does.
+func TestTransportInterceptorMiddleware_InPlaceBodyEditApplied(t *testing.T) {
+	for _, phase := range bodyTestPhases {
+		t.Run(phase.name, func(t *testing.T) {
+			config := preAuthTestConfig(phase.plugin(func(req *schemas.HTTPRequest) {
+				copy(req.Body[len(`{"model":"`):], "GPT")
+			}))
+			var handlerBody string
+			phase.middleware(config)(func(ctx *fasthttp.RequestCtx) {
+				handlerBody = string(ctx.Request.Body())
+			})(preAuthTestCtx())
+			if handlerBody != `{"model":"GPT-4"}` {
+				t.Errorf("handler body = %q, want the in-place edit applied", handlerBody)
+			}
+		})
 	}
 }
 
@@ -4878,7 +5724,7 @@ func TestTracingMiddleware_RootSpanDropsQueryAndNormalizes(t *testing.T) {
 func TestAuthMiddleware_ConfiguredSetupToken_OutlivesFirstAdmin(t *testing.T) {
 	SetLogger(&mockLogger{})
 	const token = "test-setup-token"
-	am, err := InitAuthMiddleware(newRealOAuth2Store(t), nil, nil, token)
+	am, err := InitAuthMiddleware(newRealOAuth2Store(t), &configstore.ClientConfig{}, nil, nil, token)
 	if err != nil {
 		t.Fatalf("InitAuthMiddleware: %v", err)
 	}
@@ -4907,7 +5753,7 @@ func TestAuthMiddleware_ConfiguredSetupToken_OutlivesFirstAdmin(t *testing.T) {
 		t.Error("an admin account must not make every token match the configured one")
 	}
 
-	none, err := InitAuthMiddleware(newRealOAuth2Store(t), nil, nil, "")
+	none, err := InitAuthMiddleware(newRealOAuth2Store(t), &configstore.ClientConfig{}, nil, nil, "")
 	if err != nil {
 		t.Fatalf("InitAuthMiddleware: %v", err)
 	}
@@ -4922,11 +5768,9 @@ func TestAuthMiddleware_ConfiguredSetupToken_OutlivesFirstAdmin(t *testing.T) {
 var zstdWindow512MiBFrame = []byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x98, 0x01, 0x00, 0x00}
 
 func TestRequestDecompressionMiddleware_ZstdDeclaredWindowBeyondLimitRejected(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("POST")
@@ -4963,11 +5807,9 @@ func TestRequestDecompressionMiddleware_ZstdDeclaredWindowBeyondLimitRejected(t 
 }
 
 func TestRequestDecompressionMiddleware_StreamingPath_DecompressedSizeLimit(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 1,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 1,
+	}})
 
 	// 4 MiB of zeros gzips to a few KiB: a small wire body that expands well past the 1 MB cap.
 	plainBody := make([]byte, 4<<20)
@@ -4997,11 +5839,9 @@ func TestRequestDecompressionMiddleware_StreamingPath_DecompressedSizeLimit(t *t
 }
 
 func TestRequestDecompressionMiddleware_StreamingPath_ZstdDeclaredWindowBounded(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("POST")
@@ -5049,7 +5889,7 @@ func TestLimitedBodyReader_ExactLimitPassesOneByteOverFails(t *testing.T) {
 
 func TestRecoveryMiddleware_PanicBecomesInternalServerErrorAndServerKeepsServing(t *testing.T) {
 	SetLogger(&mockLogger{})
-	handler := RecoveryMiddleware(newRecoveryTestCors())(func(ctx *fasthttp.RequestCtx) {
+	handler := RecoveryMiddleware(newRecoveryTestCors(t))(func(ctx *fasthttp.RequestCtx) {
 		if string(ctx.Path()) == "/panic" {
 			var pc *[]byte
 			_ = (*pc)[:1] // nil dereference: the kind of runtime panic a parser raises
@@ -5283,7 +6123,7 @@ func BenchmarkAuthBypassedMiddlewareOriginCheck(b *testing.B) {
 // (decompressed under the expansion bound and the in-flight budget), plus a 10 MiB SDK-like body
 // (about 1.5 MiB gzipped) and 1 MiB of zeros (about 1 KiB gzipped, the high-ratio extreme).
 func BenchmarkRequestDecompressionMiddleware(b *testing.B) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}}
+	config := libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}})
 	handler := RequestDecompressionMiddleware(config)(func(*fasthttp.RequestCtx) {})
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"` + strings.Repeat("hello world ", 340) + `"}]}`)
 	compressed, err := gzipCompress(body)
@@ -5333,7 +6173,7 @@ func BenchmarkRequestDecompressionMiddleware(b *testing.B) {
 // share of requests refused for budget; the body inflates to a tenth of the 100 MiB cap, so a
 // budget of four times the cap should refuse none of them below about 40 concurrent.
 func BenchmarkRequestDecompressionMiddlewareParallel(b *testing.B) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}}
+	config := libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}})
 	compressed, err := gzipCompress(sdkLikeJSONBody(b, 10*1024*1024))
 	if err != nil {
 		b.Fatal(err)
@@ -5432,6 +6272,20 @@ func TestLogRequestTargetRedactsAPIKeyQuery(t *testing.T) {
 	}
 }
 
+// TestVirtualKeyFromHeadersXiAPIKey pins that an ElevenLabs client's xi-api-key is a virtual key only with the sk-bf- prefix.
+func TestVirtualKeyFromHeadersXiAPIKey(t *testing.T) {
+	for value, want := range map[string]string{"sk-bf-elevenlabs-vk": "sk-bf-elevenlabs-vk", "real-elevenlabs-key": ""} {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.Set("xi-api-key", value)
+		if got := virtualKeyFromHeaders(ctx); got != want {
+			t.Errorf("virtualKeyFromHeaders(xi-api-key %q) = %q, want %q", value, got, want)
+		}
+		if got := hasVirtualKeyCredential(ctx); got != (want != "") {
+			t.Errorf("hasVirtualKeyCredential(xi-api-key %q) = %v, want %v", value, got, want != "")
+		}
+	}
+}
+
 // TestLogRequestTargetRedactsLiveKeyQuery pins that the key a Gemini Live client sends as ?key= never reaches
 // the access log, that every repeat of a secret name is redacted, and that a name that only resembles one is left alone.
 func TestLogRequestTargetRedactsLiveKeyQuery(t *testing.T) {
@@ -5507,7 +6361,7 @@ func TestCorsMiddleware_MCPParamHeadersAreBounded(t *testing.T) {
 	}
 
 	SetLogger(&mockLogger{})
-	handler := NewCorsMiddleware(&lib.Config{ClientConfig: &configstore.ClientConfig{AllowedOrigins: []string{"https://app.example.com"}}}).Middleware()(func(ctx *fasthttp.RequestCtx) {})
+	handler := NewCorsMiddleware(libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{AllowedOrigins: []string{"https://app.example.com"}}})).Middleware()(func(ctx *fasthttp.RequestCtx) {})
 	var ctx fasthttp.RequestCtx
 	ctx.Request.Header.SetMethod(fasthttp.MethodOptions)
 	ctx.Request.Header.Set("Origin", "https://evil.example.com")
@@ -5522,7 +6376,7 @@ func TestCorsMiddleware_MCPParamHeadersAreBounded(t *testing.T) {
 // pays, and on an MCP client's preflight.
 func BenchmarkCorsMiddleware(b *testing.B) {
 	SetLogger(&mockLogger{})
-	handler := NewCorsMiddleware(&lib.Config{ClientConfig: &configstore.ClientConfig{AllowedOrigins: []string{"*"}}}).Middleware()(func(ctx *fasthttp.RequestCtx) {})
+	handler := NewCorsMiddleware(libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{AllowedOrigins: []string{"*"}}})).Middleware()(func(ctx *fasthttp.RequestCtx) {})
 	cases := []struct {
 		name    string
 		method  string
@@ -5550,8 +6404,8 @@ func BenchmarkCorsMiddleware(b *testing.B) {
 }
 
 // basePathTestConfig returns a minimal Config with server.base_path set.
-func basePathTestConfig(basePath string) *lib.Config {
-	return &lib.Config{ClientConfig: &configstore.ClientConfig{}, ServerConfig: &lib.ServerConfig{BasePath: basePath}}
+func basePathTestConfig(t testing.TB, basePath string) *lib.Config {
+	return libtest.WithSettings(t, &lib.Config{ServerConfig: &lib.ServerConfig{BasePath: basePath}}, libtest.Settings{Client: &configstore.ClientConfig{}})
 }
 
 // TestBasePathMiddleware_StripsPrefix pins the URI rewrite: the prefix is removed
@@ -5621,7 +6475,7 @@ func TestServerRootHandler_BasePathRouting(t *testing.T) {
 	r.GET("/api/session/is-auth-enabled", record)
 	r.GET("/{filepath:*}", func(ctx *fasthttp.RequestCtx) { hitPath = "ui:" + string(ctx.Path()) })
 
-	handler := ServerRootHandler(newRecoveryTestCors(), basePathTestConfig("/bifrost"), r.Handler)
+	handler := ServerRootHandler(newRecoveryTestCors(t), basePathTestConfig(t, "/bifrost"), r.Handler)
 	for uri, want := range map[string]string{
 		"/bifrost/api/session/is-auth-enabled": "/api/session/is-auth-enabled",
 		"/api/session/is-auth-enabled":         "/api/session/is-auth-enabled",
@@ -5692,7 +6546,7 @@ func TestBasePathMiddleware_RedirectsKeepPrefix(t *testing.T) {
 			ctx.SetStatusCode(fasthttp.StatusFound)
 		}
 	})
-	handler := ServerRootHandler(newRecoveryTestCors(), basePathTestConfig("/bifrost"), r.Handler)
+	handler := ServerRootHandler(newRecoveryTestCors(t), basePathTestConfig(t, "/bifrost"), r.Handler)
 
 	cases := []struct {
 		method, uri string
@@ -5734,11 +6588,11 @@ func TestBasePathMiddleware_RedirectsKeepPrefix(t *testing.T) {
 func TestServerRootHandler_NoBasePathNotWired(t *testing.T) {
 	SetLogger(&mockLogger{})
 	for _, config := range []*lib.Config{
-		basePathTestConfig(""),
-		{ClientConfig: &configstore.ClientConfig{}},
+		basePathTestConfig(t, ""),
+		libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}),
 	} {
 		var gotPath string
-		handler := ServerRootHandler(newRecoveryTestCors(), config, func(ctx *fasthttp.RequestCtx) { gotPath = string(ctx.Path()) })
+		handler := ServerRootHandler(newRecoveryTestCors(t), config, func(ctx *fasthttp.RequestCtx) { gotPath = string(ctx.Path()) })
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.SetRequestURI("/bifrost/api/logs")
 		handler(ctx)
@@ -5753,7 +6607,7 @@ func TestBasePathRootHandler(t *testing.T) {
 	var gotPath string
 	next := func(ctx *fasthttp.RequestCtx) { gotPath = string(ctx.Request.URI().PathOriginal()) }
 
-	handler := BasePathRootHandler(basePathTestConfig("/bifrost"), next)
+	handler := BasePathRootHandler(basePathTestConfig(t, "/bifrost"), next)
 	for uri, want := range map[string]string{
 		"/bifrost/api/logs":         "/api/logs",
 		"/api/logs":                 "/api/logs",
@@ -5768,7 +6622,7 @@ func TestBasePathRootHandler(t *testing.T) {
 		assert.Equal(t, want, gotPath, uri)
 	}
 
-	for _, config := range []*lib.Config{nil, {}, basePathTestConfig("")} {
+	for _, config := range []*lib.Config{nil, {}, basePathTestConfig(t, "")} {
 		handler := BasePathRootHandler(config, next)
 		assert.Equal(t, reflect.ValueOf(next).Pointer(), reflect.ValueOf(handler).Pointer(), "no base path: next is returned as is")
 	}
@@ -5803,4 +6657,1541 @@ func BenchmarkBasePathMiddleware(b *testing.B) {
 			noop(ctx)
 		}
 	})
+}
+
+// encodedTraversalPath is routed by fasthttp/router as one opaque segment of
+// /api/providers/{provider}, but ctx.Path() decodes it to the whitelisted
+// /api/skills/serve/x.
+const encodedTraversalPath = "/api/providers/..%2Fskills%2Fserve%2Fx"
+
+// TestPluginRequestPathIsRawPath verifies plugins receive the raw path the router
+// dispatched on, not the decoded and normalized ctx.Path(), so a plugin deciding by
+// path cannot be fooled by an encoded traversal.
+func TestPluginRequestPathIsRawPath(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+	ctx.Request.SetRequestURI(encodedTraversalPath)
+	if got := string(ctx.Path()); got == encodedTraversalPath {
+		t.Fatalf("test premise broken: ctx.Path() did not normalize, got %q", got)
+	}
+
+	req := schemas.AcquireHTTPRequest()
+	defer schemas.ReleaseHTTPRequest(req)
+	fasthttpToHTTPRequest(ctx, req)
+	if req.Path != encodedTraversalPath {
+		t.Errorf("fasthttpToHTTPRequest Path = %q, want raw %q", req.Path, encodedTraversalPath)
+	}
+
+	streamReq := lib.BuildHTTPRequestFromFastHTTP(ctx)
+	defer schemas.ReleaseHTTPRequest(streamReq)
+	if streamReq.Path != encodedTraversalPath {
+		t.Errorf("BuildHTTPRequestFromFastHTTP Path = %q, want raw %q", streamReq.Path, encodedTraversalPath)
+	}
+}
+
+// TestApplyHTTPRequestToCtxAcceptsUnchangedEncodedPath verifies the plugin rewrite
+// check compares like with like: an encoded path no plugin touched is not mistaken
+// for a rewrite, while a real rewrite is still refused.
+func TestApplyHTTPRequestToCtxAcceptsUnchangedEncodedPath(t *testing.T) {
+	newCtx := func() *fasthttp.RequestCtx {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+		ctx.Request.SetRequestURI(encodedTraversalPath)
+		return ctx
+	}
+
+	ctx := newCtx()
+	req := schemas.AcquireHTTPRequest()
+	defer schemas.ReleaseHTTPRequest(req)
+	fasthttpToHTTPRequest(ctx, req)
+	if !applyHTTPRequestToCtx(ctx, req) {
+		t.Fatalf("unchanged encoded path was treated as a rewrite, status=%d", ctx.Response.StatusCode())
+	}
+
+	ctx = newCtx()
+	req.Path = "/api/skills/serve/x"
+	if applyHTTPRequestToCtx(ctx, req) {
+		t.Fatal("a plugin rewrite to the normalized path must be refused")
+	}
+}
+
+// BenchmarkTransportInterceptorMiddlewareBody measures what the transport plugin phases cost per
+// request body: a 17 MB multipart upload (over fasthttp's in-memory limit, so its file sits in a
+// temp file) and a small JSON body, the common case. The handler reads the uploaded file the way
+// the Files API parser does. Request setup runs with the timer stopped.
+func BenchmarkTransportInterceptorMiddlewareBody(b *testing.B) {
+	config := preAuthTestConfig(&fakeBodyPlugin{})
+	chain := TransportPreAuthInterceptorMiddleware(config)(TransportInterceptorMiddleware(config)(func(ctx *fasthttp.RequestCtx) {
+		form, err := ctx.MultipartForm()
+		if err != nil {
+			return
+		}
+		f, err := form.File["file"][0].Open()
+		if err != nil {
+			b.Fatal(err)
+		}
+		f.Close()
+	}))
+	b.Run("multipart-17MB", func(b *testing.B) {
+		raw := multipartUploadTestRequest(b, 17<<20)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			ctx := multipartUploadTestCtx(b, raw)
+			b.StartTimer()
+			chain(ctx)
+			b.StopTimer()
+			ctx.Request.Reset()
+			b.StartTimer()
+		}
+	})
+	b.Run("json-small", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			ctx := preAuthTestCtx()
+			b.StartTimer()
+			chain(ctx)
+		}
+	})
+}
+
+type failingStreamReader struct {
+	err error
+}
+
+func (r failingStreamReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+// TestRequestBodyMiddleware_MaterializesKnownLengthStream pins that known-length
+// non-multipart streamed bodies (including >64 KB payloads) are materialized via
+// BodyWriteTo + SetBodyRaw so IsBodyStream is cleared before any downstream Body() call.
+func TestRequestBodyMiddleware_MaterializesKnownLengthStream(t *testing.T) {
+	largePayload := []byte(`{"model":"openai/gpt-4o-mini","prompt":"` + strings.Repeat("x", 80<<10) + `"}`)
+
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "over 64KB read buffer", payload: largePayload},
+		{name: "small non-empty", payload: []byte(`{"ok":true}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var wasStream bool
+			var hadBodyStream bool
+			var gotBody []byte
+
+			handler := RequestBodyMiddleware(nil)(func(ctx *fasthttp.RequestCtx) {
+				wasStream = ctx.Request.IsBodyStream()
+				hadBodyStream = ctx.RequestBodyStream() != nil
+				gotBody = append([]byte(nil), ctx.Request.Body()...)
+				ctx.SetStatusCode(fasthttp.StatusOK)
+			})
+
+			req := &fasthttp.Request{}
+			req.SetRequestURI("http://bifrost/v1/chat/completions")
+			req.Header.SetMethod(fasthttp.MethodPost)
+			req.Header.SetContentType("application/json")
+			req.SetBody(tc.payload)
+
+			resp := serveStreamingRequest(t, handler, 10<<20, req)
+			if resp.StatusCode() != fasthttp.StatusOK {
+				t.Fatalf("status = %d (%s), want 200", resp.StatusCode(), resp.Body())
+			}
+			if wasStream || hadBodyStream {
+				t.Fatalf("downstream still saw active body stream (IsBodyStream=%v, RequestBodyStream!=nil=%v)", wasStream, hadBodyStream)
+			}
+			if !bytes.Equal(gotBody, tc.payload) {
+				t.Fatalf("handler got %d bytes, want %d", len(gotBody), len(tc.payload))
+			}
+		})
+	}
+
+	t.Run("zero length stream", func(t *testing.T) {
+		var wasStream bool
+		var gotLen int
+		handler := RequestBodyMiddleware(nil)(func(ctx *fasthttp.RequestCtx) {
+			wasStream = ctx.Request.IsBodyStream()
+			gotLen = len(ctx.Request.Body())
+			ctx.SetStatusCode(fasthttp.StatusOK)
+		})
+
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.Header.SetContentLength(0)
+		ctx.Request.SetBodyStream(bytes.NewReader(nil), 0)
+
+		handler(ctx)
+		if ctx.Response.StatusCode() != fasthttp.StatusOK {
+			t.Fatalf("status = %d, want 200", ctx.Response.StatusCode())
+		}
+		if wasStream || gotLen != 0 {
+			t.Fatalf("wasStream=%v gotLen=%d, want false and 0", wasStream, gotLen)
+		}
+	})
+}
+
+// TestRequestBodyMiddleware_StreamErrorAndIncompleteBody verifies that stream
+// read errors are surfaced even when len(err.Error()) matches Content-Length, and
+// truncated streams are rejected with 400 and Connection: close.
+func TestRequestBodyMiddleware_StreamErrorAndIncompleteBody(t *testing.T) {
+	t.Run("read error matching content length", func(t *testing.T) {
+		streamErr := errors.New("boom123456") // len == 10
+		handlerRan := false
+		handler := RequestBodyMiddleware(nil)(func(*fasthttp.RequestCtx) {
+			handlerRan = true
+		})
+
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.Header.SetContentLength(len(streamErr.Error()))
+		ctx.Request.SetBodyStream(failingStreamReader{err: streamErr}, len(streamErr.Error()))
+
+		handler(ctx)
+		if handlerRan {
+			t.Fatal("handler should not run on failed stream read")
+		}
+		if ctx.Response.StatusCode() != fasthttp.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", ctx.Response.StatusCode())
+		}
+		if !ctx.Response.ConnectionClose() {
+			t.Fatal("expected Connection: close on stream read error")
+		}
+		if !strings.Contains(string(ctx.Response.Body()), streamErr.Error()) {
+			t.Fatalf("expected error %q in response body, got %s", streamErr.Error(), ctx.Response.Body())
+		}
+	})
+
+	t.Run("truncated stream", func(t *testing.T) {
+		handlerRan := false
+		handler := RequestBodyMiddleware(nil)(func(*fasthttp.RequestCtx) {
+			handlerRan = true
+		})
+
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.Header.SetContentLength(10)
+		ctx.Request.SetBodyStream(strings.NewReader("short"), 10)
+
+		handler(ctx)
+		if handlerRan {
+			t.Fatal("handler should not run on incomplete stream")
+		}
+		if ctx.Response.StatusCode() != fasthttp.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", ctx.Response.StatusCode())
+		}
+		if !ctx.Response.ConnectionClose() {
+			t.Fatal("expected Connection: close on incomplete stream")
+		}
+	})
+}
+
+type delayedBodySliceReader struct {
+	body    []byte
+	offset  int
+	release chan struct{}
+	once    bool
+}
+
+func (r *delayedBodySliceReader) Read(p []byte) (int, error) {
+	if !r.once {
+		<-r.release
+		r.once = true
+	}
+	if r.offset >= len(r.body) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.body[r.offset:])
+	r.offset += n
+	return n, nil
+}
+
+// TestRequestBodyMiddleware_BodySurvivesPastHandlerReturn verifies that
+// Request.Body() slices remain owned by fasthttp.Request after the handler
+// returns, so a subsequent concurrent request cannot reuse the pool buffer and
+// overwrite an active streaming response's parsed request body.
+func TestRequestBodyMiddleware_BodySurvivesPastHandlerReturn(t *testing.T) {
+	prevProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prevProcs)
+
+	bodyA := []byte(`{"prompt":"` + strings.Repeat("A", 2048) + `"}`)
+	bodyB := []byte(`{"prompt":"` + strings.Repeat("B", 2048) + `"}`)
+
+	reqAInStream := make(chan struct{})
+	releaseA := make(chan struct{})
+	var reqCount atomic.Int32
+
+	mw := RequestBodyMiddleware(nil)(func(ctx *fasthttp.RequestCtx) {
+		if reqCount.Add(1) == 1 {
+			aliased := ctx.Request.Body()
+			ctx.SetStatusCode(fasthttp.StatusOK)
+			ctx.Response.SetBodyStream(&delayedBodySliceReader{
+				body:    aliased,
+				release: releaseA,
+			}, len(aliased))
+			return
+		}
+		got := ctx.Request.Body()
+		ctx.SetStatusCode(fasthttp.StatusOK)
+		ctx.SetBody(got)
+	})
+
+	handler := func(ctx *fasthttp.RequestCtx) {
+		isFirst := reqCount.Load() == 0
+		mw(ctx)
+		if isFirst {
+			close(reqAInStream)
+		}
+	}
+
+	ln := fasthttputil.NewInmemoryListener()
+	srv := &fasthttp.Server{
+		Handler:                      handler,
+		StreamRequestBody:            true,
+		DisablePreParseMultipartForm: true,
+		MaxRequestBodySize:           10 << 20,
+	}
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = srv.Serve(ln)
+	}()
+	client := &fasthttp.Client{Dial: func(string) (net.Conn, error) { return ln.Dial() }}
+	t.Cleanup(func() {
+		client.CloseIdleConnections()
+		_ = srv.Shutdown()
+		<-served
+		_ = ln.Close()
+	})
+
+	type result struct {
+		status int
+		body   []byte
+		err    error
+	}
+	resACh := make(chan result, 1)
+	go func() {
+		reqA := fasthttp.AcquireRequest()
+		respA := fasthttp.AcquireResponse()
+		defer fasthttp.ReleaseRequest(reqA)
+		defer fasthttp.ReleaseResponse(respA)
+		reqA.SetRequestURI("http://bifrost/v1/chat/completions")
+		reqA.Header.SetMethod(fasthttp.MethodPost)
+		reqA.Header.SetContentType("application/json")
+		reqA.SetBody(bodyA)
+		err := client.Do(reqA, respA)
+		resACh <- result{status: respA.StatusCode(), body: append([]byte(nil), respA.Body()...), err: err}
+	}()
+
+	select {
+	case <-reqAInStream:
+	case <-time.After(5 * time.Second):
+		close(releaseA)
+		t.Fatal("timed out waiting for request A middleware to return")
+	}
+
+	reqB := fasthttp.AcquireRequest()
+	respB := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(reqB)
+	defer fasthttp.ReleaseResponse(respB)
+	reqB.SetRequestURI("http://bifrost/v1/chat/completions")
+	reqB.Header.SetMethod(fasthttp.MethodPost)
+	reqB.Header.SetContentType("application/json")
+	reqB.SetBody(bodyB)
+	if err := client.Do(reqB, respB); err != nil {
+		close(releaseA)
+		t.Fatalf("request B failed: %v", err)
+	}
+	if respB.StatusCode() != fasthttp.StatusOK || !bytes.Equal(respB.Body(), bodyB) {
+		close(releaseA)
+		t.Fatalf("request B mismatch: status=%d len=%d", respB.StatusCode(), len(respB.Body()))
+	}
+
+	close(releaseA)
+	resA := <-resACh
+	if resA.err != nil {
+		t.Fatalf("request A failed: %v", resA.err)
+	}
+	if resA.status != fasthttp.StatusOK {
+		t.Fatalf("request A status = %d, want 200", resA.status)
+	}
+	if !bytes.Equal(resA.body, bodyA) {
+		t.Fatalf("request A streamed body corrupted after handler return (got %q..., want %q...)", resA.body[:min(32, len(resA.body))], bodyA[:min(32, len(bodyA))])
+	}
+}
+
+// TestRequestBodyMiddleware_LargeDeclaredContentLengthDoesNotPreallocate verifies
+// that a client declaring a multi-megabyte Content-Length and failing/stalling after
+// a small prefix does not force upfront allocation of the declared body size.
+func TestRequestBodyMiddleware_LargeDeclaredContentLengthDoesNotPreallocate(t *testing.T) {
+	const declaredSize = 64 << 20
+	handlerRan := false
+	handler := RequestBodyMiddleware(nil)(func(*fasthttp.RequestCtx) {
+		handlerRan = true
+	})
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.Header.SetContentType("application/json")
+	ctx.Request.Header.SetContentLength(declaredSize)
+	ctx.Request.SetBodyStream(strings.NewReader(`{"prefix":`), declaredSize)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	handler(ctx)
+	runtime.ReadMemStats(&after)
+
+	if handlerRan {
+		t.Fatal("handler should not run on truncated large stream")
+	}
+	if ctx.Response.StatusCode() != fasthttp.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", ctx.Response.StatusCode())
+	}
+	if !ctx.Response.ConnectionClose() {
+		t.Fatal("expected Connection: close on incomplete stream")
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= declaredSize/2 {
+		t.Fatalf("allocated %d bytes for stalled %d-byte Content-Length, want bounded initial reservation", allocated, declaredSize)
+	}
+}
+
+// BenchmarkRequestBodyMiddleware measures known-length JSON request processing through
+// RequestBodyMiddleware on a streaming fasthttp server (StreamRequestBody: true) with
+// the production body-buffer pool limit applied.
+func BenchmarkRequestBodyMiddleware(b *testing.B) {
+	maxBody := requestBodyCap(nil)
+	lib.ApplyBodyBufferPoolLimit(nil, maxBody)
+	b.Cleanup(func() {
+		fasthttp.SetBodySizePoolLimit(lib.BodyBufferPoolLimitDisabled, lib.BodyBufferPoolLimitDisabled)
+	})
+
+	sizes := []struct {
+		name string
+		size int
+	}{
+		{name: "1KB", size: 1 << 10},
+		{name: "64KB", size: 64 << 10},
+		{name: "1MB", size: 1 << 20},
+		{name: "5MB", size: 5 << 20},
+	}
+
+	handler := RequestBodyMiddleware(nil)(func(ctx *fasthttp.RequestCtx) {
+		_ = ctx.Request.Body()
+		ctx.SetStatusCode(fasthttp.StatusOK)
+	})
+
+	ln := fasthttputil.NewInmemoryListener()
+	srv := &fasthttp.Server{
+		Handler:                      handler,
+		StreamRequestBody:            true,
+		DisablePreParseMultipartForm: true,
+		MaxRequestBodySize:           maxBody,
+	}
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = srv.Serve(ln)
+	}()
+	client := &fasthttp.Client{Dial: func(string) (net.Conn, error) { return ln.Dial() }}
+	b.Cleanup(func() {
+		client.CloseIdleConnections()
+		_ = srv.Shutdown()
+		<-served
+		_ = ln.Close()
+	})
+
+	for _, tc := range sizes {
+		payload := make([]byte, tc.size)
+		prefix := []byte(`{"prompt":"`)
+		copy(payload, prefix)
+		for i := len(prefix); i < len(payload)-2; i++ {
+			payload[i] = 'a'
+		}
+		payload[len(payload)-2] = '"'
+		payload[len(payload)-1] = '}'
+
+		b.Run(tc.name, func(b *testing.B) {
+			req := fasthttp.AcquireRequest()
+			resp := fasthttp.AcquireResponse()
+			defer fasthttp.ReleaseRequest(req)
+			defer fasthttp.ReleaseResponse(resp)
+			req.SetRequestURI("http://bifrost/v1/chat/completions")
+			req.Header.SetMethod(fasthttp.MethodPost)
+			req.Header.SetContentType("application/json")
+			req.SetBody(payload)
+
+			// Warm connection and pool
+			if err := client.Do(req, resp); err != nil || resp.StatusCode() != fasthttp.StatusOK {
+				b.Fatalf("warmup failed: status=%d err=%v", resp.StatusCode(), err)
+			}
+
+			b.SetBytes(int64(tc.size))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				resp.Reset()
+				if err := client.Do(req, resp); err != nil {
+					b.Fatalf("request failed: %v", err)
+				}
+				if resp.StatusCode() != fasthttp.StatusOK {
+					b.Fatalf("status = %d, want 200", resp.StatusCode())
+				}
+			}
+		})
+	}
+}
+
+// With inference auth off the gateway answers anyone who can route to it, on the
+// assumption that network position is the control. A web page open in a browser
+// on that network has the same position, so a browser request (one carrying an
+// Origin header) reaches an inference route only from the gateway's own origin,
+// a localhost origin, or an origin the operator listed by name. The bare "*"
+// does not count. Non-browser clients and deployments that require a credential
+// are unaffected.
+func TestRefuseCrossOriginOnOpenInference(t *testing.T) {
+	tests := []struct {
+		name        string
+		enforceAuth bool
+		allowed     []string
+		origin      string
+		host        string
+		proto       string // X-Forwarded-Proto, when a proxy in front terminates TLS
+		wantStatus  int
+	}{
+		{name: "no origin header passes", allowed: []string{"*"}, origin: "", host: "gateway.internal:8080", wantStatus: fasthttp.StatusOK},
+		// http://host and https://host are different origins. A gateway reached over HTTPS does
+		// not take a plain-http page on its own host for its own origin.
+		{name: "a plain-http page on an https gateway's host is refused", allowed: []string{"*"}, origin: "http://gateway.example", host: "gateway.example", proto: "https", wantStatus: fasthttp.StatusForbidden},
+		{name: "the https gateway's own origin passes", allowed: []string{"*"}, origin: "https://gateway.example", host: "gateway.example", proto: "https", wantStatus: fasthttp.StatusOK},
+		// A proxy that terminates TLS without saying so leaves the request looking like http.
+		// The dashboard's https origin is still its own.
+		{name: "an https origin passes when the proxy does not report the scheme", allowed: []string{"*"}, origin: "https://gateway.example", host: "gateway.example", wantStatus: fasthttp.StatusOK},
+		{name: "another site is refused under the wildcard", allowed: []string{"*"}, origin: "https://example.com", host: "gateway.internal:8080", wantStatus: fasthttp.StatusForbidden},
+		{name: "another site is refused with no origins configured", allowed: nil, origin: "https://example.com", host: "gateway.internal:8080", wantStatus: fasthttp.StatusForbidden},
+		{name: "the gateway's own origin passes", allowed: []string{"*"}, origin: "http://gateway.internal:8080", host: "gateway.internal:8080", wantStatus: fasthttp.StatusOK},
+		{name: "a localhost origin passes", allowed: []string{"*"}, origin: "http://localhost:3000", host: "gateway.internal:8080", wantStatus: fasthttp.StatusOK},
+		{name: "an origin listed by name passes", allowed: []string{"*", "https://app.example.com"}, origin: "https://app.example.com", host: "gateway.internal:8080", wantStatus: fasthttp.StatusOK},
+		{name: "a listed wildcard pattern passes", allowed: []string{"https://*.example.com"}, origin: "https://app.example.com", host: "gateway.internal:8080", wantStatus: fasthttp.StatusOK},
+		{name: "with auth enforced the configured origins apply as before", enforceAuth: true, allowed: []string{"*"}, origin: "https://example.com", host: "gateway.internal:8080", wantStatus: fasthttp.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: tt.enforceAuth, AllowedOrigins: tt.allowed}})
+			reached := false
+			handler := RefuseCrossOriginOnOpenInference(config)(func(ctx *fasthttp.RequestCtx) {
+				reached = true
+				ctx.SetStatusCode(fasthttp.StatusOK)
+			})
+			var req fasthttp.Request
+			req.Header.SetMethod(fasthttp.MethodPost)
+			req.SetRequestURI("/v1/chat/completions")
+			req.Header.SetHost(tt.host)
+			if tt.origin != "" {
+				req.Header.Set("Origin", tt.origin)
+			}
+			if tt.proto != "" {
+				req.Header.Set("X-Forwarded-Proto", tt.proto)
+			}
+			var ctx fasthttp.RequestCtx
+			ctx.Init(&req, nil, nil)
+			handler(&ctx)
+			if got := ctx.Response.StatusCode(); got != tt.wantStatus {
+				t.Fatalf("status = %d, want %d (body %s)", got, tt.wantStatus, ctx.Response.Body())
+			}
+			if reached != (tt.wantStatus == fasthttp.StatusOK) {
+				t.Fatalf("next handler reached = %v", reached)
+			}
+		})
+	}
+}
+
+// The origin rule runs on every inference request. A request with no Origin header, which
+// is every SDK, CLI and server call, pays one header lookup.
+func BenchmarkRefuseCrossOriginOnOpenInference(b *testing.B) {
+	cases := []struct {
+		name        string
+		enforceAuth bool
+		origin      string
+	}{
+		{"no_origin", false, ""},
+		{"same_origin_auth_off", false, "http://bifrost.internal:8080"},
+		{"listed_origin_auth_off", false, "https://app.example.com"},
+		{"origin_auth_enforced", true, "https://example.com"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			config := libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: tc.enforceAuth, AllowedOrigins: []string{"*", "https://app.example.com"}}})
+			handler := RefuseCrossOriginOnOpenInference(config)(func(*fasthttp.RequestCtx) {})
+			// fasthttp reuses one RequestCtx per connection; so does the benchmark.
+			ctx := &fasthttp.RequestCtx{}
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.Request.Reset()
+				ctx.Response.Reset()
+				ctx.Request.SetRequestURI("/v1/chat/completions")
+				ctx.Request.Header.SetHost("bifrost.internal:8080")
+				if tc.origin != "" {
+					ctx.Request.Header.Set("Origin", tc.origin)
+				}
+				handler(ctx)
+				if ctx.Response.StatusCode() == fasthttp.StatusForbidden {
+					b.Fatalf("%s was refused: %s", tc.name, ctx.Response.Body())
+				}
+			}
+		})
+	}
+}
+
+// cookieOriginSessionStore answers the session lookups the dashboard cookie paths make: the
+// token "admin-session" is a live session, every other token is unknown. DeleteSession
+// records the token it was asked to drop, so a logout that should be refused can be shown to
+// leave the session alone. The embedded interface makes any other store access fail loudly.
+type cookieOriginSessionStore struct {
+	configstore.ConfigStore
+	deleted []string
+}
+
+// GetSession returns a live session for "admin-session" and nothing for any other token.
+func (s *cookieOriginSessionStore) GetSession(_ context.Context, token string) (*tables.SessionsTable, error) {
+	if token == "admin-session" {
+		return &tables.SessionsTable{Token: token, ExpiresAt: time.Now().Add(time.Hour)}, nil
+	}
+	return nil, nil
+}
+
+// DeleteSession records the token so tests can assert whether a logout ran.
+func (s *cookieOriginSessionStore) DeleteSession(_ context.Context, token string) error {
+	s.deleted = append(s.deleted, token)
+	return nil
+}
+
+// cookieOriginCase is one row of the browser-origin decision table for requests whose
+// authority comes from a session cookie. host overrides the default gateway Host header.
+// wantUnsafe is the expected answer for a state-changing request (POST); wantUpgrade is the
+// expected answer for a cookie-backed GET WebSocket upgrade.
+type cookieOriginCase struct {
+	name        string
+	host        string
+	origin      string
+	fetchSite   string
+	wantUnsafe  bool
+	wantUpgrade bool
+}
+
+// cookieOriginGatewayHost is the Host the gateway is reached at in the decision-table cases.
+const cookieOriginGatewayHost = "bifrost.corp.example:8080"
+
+// fetchSiteOtherSite is the Sec-Fetch-Site value a browser sends for a request a page on another
+// site made.
+const fetchSiteOtherSite = "cross-site"
+
+// cookieOriginAllowedOrigins is client_config.allowed_origins in the decision-table cases:
+// the bare "*" default must not count as naming an origin; the console origin is listed exactly.
+var cookieOriginAllowedOrigins = []string{"*", "https://console.corp.example"}
+
+// cookieOriginCases is the decision table from the design (Origin, Sec-Fetch-Site -> result).
+// A row with wantUnsafe false is a request a page on another origin can send; today the
+// cookie lets it through, so those rows fail until the browser-origin check lands.
+var cookieOriginCases = []cookieOriginCase{
+	{name: "Origin null", origin: "null", wantUnsafe: false, wantUpgrade: false},
+	{name: "Origin null with same-origin fetch metadata", origin: "null", fetchSite: "same-origin", wantUnsafe: false, wantUpgrade: false},
+	{name: "Vite dev proxy (changeOrigin rewrites Host to the target, forwards the page Origin; the page and the call share localhost:3000, so Sec-Fetch-Site same-origin)", host: "localhost:8080", origin: "http://localhost:3000", fetchSite: "same-origin", wantUnsafe: true, wantUpgrade: true},
+	{name: "reverse proxy that rewrites Host to an internal name, page on a non-localhost origin, Sec-Fetch-Site same-origin", host: "bifrost-internal:8080", origin: "https://bifrost.corp.example", fetchSite: "same-origin", wantUnsafe: true, wantUpgrade: true},
+	{name: "Sec-Fetch-Site same-origin without Origin", fetchSite: "same-origin", wantUnsafe: true, wantUpgrade: true},
+	{name: "own origin", origin: "http://bifrost.corp.example:8080", wantUnsafe: true, wantUpgrade: true},
+	{name: "own origin with same-site fetch metadata", origin: "http://bifrost.corp.example:8080", fetchSite: "same-site", wantUnsafe: true, wantUpgrade: true},
+	{name: "explicitly allowed origin (exact)", origin: "https://console.corp.example", fetchSite: fetchSiteOtherSite, wantUnsafe: true, wantUpgrade: true},
+	{name: "direct call from another localhost port (a page on localhost:5173 calling localhost:8080 is same-site, not same-origin)", host: "localhost:8080", origin: "http://localhost:5173", fetchSite: "same-site", wantUnsafe: false, wantUpgrade: false},
+	{name: "sibling subdomain", origin: "http://wiki.corp.example:8080", fetchSite: "same-site", wantUnsafe: false, wantUpgrade: false},
+	{name: "origin covered only by the bare wildcard", origin: "https://other.example", fetchSite: fetchSiteOtherSite, wantUnsafe: false, wantUpgrade: false},
+	{name: "no Origin and no fetch metadata (non-browser client)", wantUnsafe: true, wantUpgrade: true},
+	{name: "no Origin, Sec-Fetch-Site same-site", fetchSite: "same-site", wantUnsafe: false, wantUpgrade: false},
+	{name: "no Origin, Sec-Fetch-Site from another site", fetchSite: fetchSiteOtherSite, wantUnsafe: false, wantUpgrade: false},
+	{name: "no Origin, unrecognized Sec-Fetch-Site", fetchSite: "bogus", wantUnsafe: false, wantUpgrade: false},
+	{name: "no Origin, Sec-Fetch-Site none", fetchSite: "none", wantUnsafe: false, wantUpgrade: true},
+}
+
+// apply writes the row's Host, Origin and Sec-Fetch-Site onto ctx.
+func (tc cookieOriginCase) apply(ctx *fasthttp.RequestCtx) {
+	host := tc.host
+	if host == "" {
+		host = cookieOriginGatewayHost
+	}
+	ctx.Request.Header.SetHost(host)
+	if tc.origin != "" {
+		ctx.Request.Header.Set("Origin", tc.origin)
+	}
+	if tc.fetchSite != "" {
+		ctx.Request.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+	}
+}
+
+// newCookieOriginAuthMiddleware returns an AuthMiddleware with dashboard auth enabled, the
+// session store above and cookieOriginAllowedOrigins.
+func newCookieOriginAuthMiddleware(store *cookieOriginSessionStore) *AuthMiddleware {
+	SetLogger(&mockLogger{})
+	am := &AuthMiddleware{store: store}
+	am.UpdateAuthConfig(&configstore.AuthConfig{
+		AdminUserName: schemas.NewSecretVar("admin"),
+		AdminPassword: schemas.NewSecretVar("hashedpassword"),
+		IsEnabled:     true,
+	})
+	am.UpdateAllowedOrigins(cookieOriginAllowedOrigins)
+	return am
+}
+
+// assertSetupSessionRefusalRemedy checks that a refusal of a request whose credential was the
+// setup session cookie names the setup token header as the remedy. The setup lock accepts that
+// header and never an Authorization header, so advising one would not get the client through.
+func assertSetupSessionRefusalRemedy(t *testing.T, ctx *fasthttp.RequestCtx) {
+	t.Helper()
+	body := string(ctx.Response.Body())
+	if !strings.Contains(body, SetupTokenHeader) || strings.Contains(body, "Authorization") {
+		t.Fatalf("setup-session refusal body %s; want it to name %s and not Authorization", body, SetupTokenHeader)
+	}
+}
+
+// assertCookieOriginDecision checks a middleware decision against the expected answer: an
+// allowed request reaches the handler, a refused one gets 403 and never reaches it.
+func assertCookieOriginDecision(t *testing.T, ctx *fasthttp.RequestCtx, reached, want bool) {
+	t.Helper()
+	status := ctx.Response.StatusCode()
+	if want {
+		if !reached {
+			t.Fatalf("same-origin or non-browser request was refused: status %d, body %s", status, ctx.Response.Body())
+		}
+		return
+	}
+	if reached {
+		t.Fatalf("request from another origin reached the handler with the session cookie as its credential (status %d); want 403 before the handler", status)
+	}
+	if status != fasthttp.StatusForbidden {
+		t.Fatalf("request from another origin: status %d, want 403 (body %s)", status, ctx.Response.Body())
+	}
+}
+
+// TestAuthMiddleware_CookieSessionBrowserOrigin_APIWrite runs the decision table through the
+// AuthMiddleware cookie branch on every unsafe method the dashboard writes with: POST
+// /api/mcp/client (the route a page uses to register a stdio MCP client), POST
+// /api/session/ws-ticket (trades the cookie for a WebSocket ticket), PUT /api/config, DELETE of a
+// virtual key, PATCH, and the OAuth consent submit (PUT /api/oauth2/consent/flows/{id}), which a
+// dashboard session authorizes for session-mode consent.
+func TestAuthMiddleware_CookieSessionBrowserOrigin_APIWrite(t *testing.T) {
+	for _, route := range []struct{ method, path string }{
+		{fasthttp.MethodPost, "/api/mcp/client"},
+		{fasthttp.MethodPost, "/api/session/ws-ticket"},
+		{fasthttp.MethodPut, "/api/config"},
+		{fasthttp.MethodDelete, "/api/governance/virtual-keys/vk-1"},
+		{fasthttp.MethodPatch, "/api/providers/openai"},
+		{fasthttp.MethodPut, "/api/oauth2/consent/flows/flow-1"},
+	} {
+		path := route.path
+		if route.method != fasthttp.MethodPost {
+			path = route.method + " " + route.path
+		}
+		for _, tc := range cookieOriginCases {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				am := newCookieOriginAuthMiddleware(&cookieOriginSessionStore{})
+				ctx := &fasthttp.RequestCtx{}
+				ctx.Request.Header.SetMethod(route.method)
+				ctx.Request.SetRequestURI(route.path)
+				ctx.Request.Header.SetCookie("token", "admin-session")
+				tc.apply(ctx)
+				reached := false
+				am.APIMiddleware()(func(*fasthttp.RequestCtx) { reached = true })(ctx)
+				assertCookieOriginDecision(t, ctx, reached, tc.wantUnsafe)
+			})
+		}
+	}
+}
+
+// TestAuthMiddleware_CookieSessionBrowserOrigin_Unaffected pins the requests the check must
+// leave alone because something other than the session cookie is their credential: a Bearer
+// session with an incidental cookie, Basic admin credentials, a request an earlier middleware
+// already authenticated with an API key, the legacy ?token= WebSocket upgrade, and the setup
+// token header. It also pins a cookie GET read and a request with no credential at all. Each
+// passes before the check existed and must keep passing.
+func TestAuthMiddleware_CookieSessionBrowserOrigin_Unaffected(t *testing.T) {
+	passwordHash, err := encrypt.Hash("password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, method, uri string
+		origin            string
+		cookie, bearer    bool
+		upgrade           bool
+		setup             func(am *AuthMiddleware, ctx *fasthttp.RequestCtx)
+		setupLock         bool
+		wantReached       bool
+		wantStatus        int
+	}{
+		{name: "Bearer session with incidental cookie, other-origin POST", method: fasthttp.MethodPost, uri: "/api/mcp/client", cookie: true, bearer: true, wantReached: true},
+		{name: "Bearer session without cookie, other-origin POST", method: fasthttp.MethodPost, uri: "/api/mcp/client", bearer: true, wantReached: true},
+		{name: "cookie session, other-origin GET read", method: fasthttp.MethodGet, uri: "/api/mcp/clients", cookie: true, wantReached: true},
+		{name: "no credential, other-origin POST stays 401", method: fasthttp.MethodPost, uri: "/api/mcp/client", wantStatus: fasthttp.StatusUnauthorized},
+		{name: "Basic admin credentials with incidental cookie, other-origin POST", method: fasthttp.MethodPost, uri: "/api/mcp/client", cookie: true, wantReached: true,
+			setup: func(am *AuthMiddleware, ctx *fasthttp.RequestCtx) {
+				am.UpdateAuthConfig(&configstore.AuthConfig{AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: schemas.NewSecretVar(passwordHash), IsEnabled: true})
+				ctx.Request.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("admin:password")))
+			}},
+		{name: "API key authenticated upstream with incidental cookie, other-origin POST", method: fasthttp.MethodPost, uri: "/api/mcp/client", cookie: true, wantReached: true,
+			setup: func(_ *AuthMiddleware, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue(schemas.IsAPIKeyAuthContextKey, true)
+			}},
+		{name: "legacy ?token= WebSocket upgrade with incidental cookie, other origin", method: fasthttp.MethodGet, uri: "/ws?token=admin-session", cookie: true, upgrade: true, wantReached: true},
+		{name: "setup token header with a setup session cookie, another localhost port", method: fasthttp.MethodPost, uri: "/api/providers", origin: "http://localhost:5173", setupLock: true, wantReached: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			am := newCookieOriginAuthMiddleware(&cookieOriginSessionStore{})
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.SetRequestURI(tc.uri)
+			ctx.Request.Header.SetHost(cookieOriginGatewayHost)
+			origin := tc.origin
+			if origin == "" {
+				origin = "https://other.example"
+			}
+			ctx.Request.Header.Set("Origin", origin)
+			ctx.Request.Header.Set("Sec-Fetch-Site", fetchSiteOtherSite)
+			if tc.cookie {
+				ctx.Request.Header.SetCookie("token", "admin-session")
+			}
+			if tc.bearer {
+				ctx.Request.Header.Set("Authorization", "Bearer admin-session")
+			}
+			if tc.upgrade {
+				ctx.Request.Header.Set("Upgrade", "websocket")
+				ctx.Request.Header.Set("Connection", "Upgrade")
+			}
+			if tc.setup != nil {
+				tc.setup(am, ctx)
+			}
+			reached := false
+			if tc.setupLock {
+				am = newSetupLockedAuthMiddleware("s3cret", nil)
+				am.UpdateAllowedOrigins(cookieOriginAllowedOrigins)
+				cookie, _, err := am.IssueSetupSession(time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx.Request.Header.SetCookie(SetupSessionCookie, cookie)
+				ctx.Request.Header.Set(SetupTokenHeader, "s3cret")
+				reached = runOSSAPIChain(am, ctx)
+			} else {
+				am.APIMiddleware()(func(*fasthttp.RequestCtx) { reached = true })(ctx)
+			}
+			if reached != tc.wantReached {
+				t.Fatalf("handler reached = %v, want %v (status %d, body %s)", reached, tc.wantReached, ctx.Response.StatusCode(), ctx.Response.Body())
+			}
+			if !tc.wantReached && ctx.Response.StatusCode() != tc.wantStatus {
+				t.Fatalf("status %d, want %d", ctx.Response.StatusCode(), tc.wantStatus)
+			}
+		})
+	}
+}
+
+// TestAuthMiddleware_CookieSessionBrowserOrigin_WebSocketUpgrade runs the decision table
+// through the dashboard WebSocket branch, where the session cookie authenticates a GET
+// upgrade to /ws. A ticket or ?token= upgrade carries its own credential and is not a row here.
+func TestAuthMiddleware_CookieSessionBrowserOrigin_WebSocketUpgrade(t *testing.T) {
+	for _, tc := range cookieOriginCases {
+		t.Run(tc.name, func(t *testing.T) {
+			am := newCookieOriginAuthMiddleware(&cookieOriginSessionStore{})
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+			ctx.Request.SetRequestURI("/ws")
+			ctx.Request.Header.Set("Upgrade", "websocket")
+			ctx.Request.Header.Set("Connection", "Upgrade")
+			ctx.Request.Header.SetCookie("token", "admin-session")
+			tc.apply(ctx)
+			reached := false
+			am.APIMiddleware()(func(*fasthttp.RequestCtx) { reached = true })(ctx)
+			assertCookieOriginDecision(t, ctx, reached, tc.wantUpgrade)
+		})
+	}
+}
+
+// upgradeHeaderForm is one spelling of a WebSocket handshake's Connection and Upgrade headers.
+// An empty value leaves the header unset.
+type upgradeHeaderForm struct {
+	name, connection, upgrade string
+}
+
+// upgradeHeaderForms are the Connection/Upgrade spellings the header-form tests send. Both
+// headers are comma-separated token lists compared without regard to case, so "WebSocket" and
+// "websocket, foo" name a WebSocket upgrade just as "websocket" does.
+var upgradeHeaderForms = []upgradeHeaderForm{
+	{name: "canonical", connection: "Upgrade", upgrade: "websocket"},
+	{name: "websocket first of two tokens", connection: "Upgrade", upgrade: "websocket, foo"},
+	{name: "websocket second of two tokens", connection: "Upgrade", upgrade: "foo, websocket"},
+	{name: "mixed case", connection: "Upgrade", upgrade: "WebSocket"},
+	{name: "padded with spaces", connection: "Upgrade", upgrade: " websocket "},
+	{name: "Connection keep-alive and upgrade", connection: "keep-alive, upgrade", upgrade: "websocket"},
+	{name: "no websocket token", connection: "Upgrade", upgrade: "h2c"},
+	{name: "websocket without Connection upgrade", connection: "keep-alive", upgrade: "websocket"},
+	{name: "websocket without Connection", upgrade: "websocket"},
+	{name: "websocket as a token prefix", connection: "Upgrade", upgrade: "websocketx"},
+	{name: "no upgrade headers"},
+}
+
+// apply sets the form's Connection and Upgrade headers on ctx.
+func (f upgradeHeaderForm) apply(ctx *fasthttp.RequestCtx) {
+	if f.connection != "" {
+		ctx.Request.Header.Set("Connection", f.connection)
+	}
+	if f.upgrade != "" {
+		ctx.Request.Header.Set("Upgrade", f.upgrade)
+	}
+}
+
+// upgraderAccepts reports whether the gateway's WebSocket upgrader accepts a GET handshake to
+// /ws carrying form's headers, with a valid version and key and any origin allowed. The
+// upgrader's own origin check is disabled so only the header form decides.
+func upgraderAccepts(t *testing.T, form upgradeHeaderForm) bool {
+	t.Helper()
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+	ctx.Request.SetRequestURI("/ws")
+	ctx.Request.Header.Set("Sec-WebSocket-Version", "13")
+	ctx.Request.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	form.apply(ctx)
+	upgrader := websocket.FastHTTPUpgrader{CheckOrigin: func(*fasthttp.RequestCtx) bool { return true }}
+	return upgrader.Upgrade(ctx, func(*websocket.Conn) {}) == nil
+}
+
+// TestAuthMiddleware_CookieSessionBrowserOrigin_UpgradeHeaderForms sends cookie-only GET
+// handshakes to /ws from another origin and from the dashboard's own origin, in every header
+// form, through the dashboard session branch and through the setup-session gate. A form the
+// upgrader accepts is a WebSocket upgrade, so the request from another origin gets 403 before
+// the handler; the same-origin request reaches it.
+func TestAuthMiddleware_CookieSessionBrowserOrigin_UpgradeHeaderForms(t *testing.T) {
+	SetLogger(&mockLogger{})
+	otherOrigin := cookieOriginCase{origin: "https://other.example", fetchSite: fetchSiteOtherSite}
+	sameOrigin := cookieOriginCase{origin: "http://" + cookieOriginGatewayHost, fetchSite: "same-origin"}
+	for _, form := range upgradeHeaderForms {
+		if !upgraderAccepts(t, form) {
+			continue
+		}
+		for _, setup := range []bool{false, true} {
+			for _, src := range []struct {
+				name string
+				tc   cookieOriginCase
+				want bool
+			}{{"other origin", otherOrigin, false}, {"same origin", sameOrigin, true}} {
+				session := "dashboard session"
+				if setup {
+					session = "setup session"
+				}
+				t.Run(session+"/"+form.name+"/"+src.name, func(t *testing.T) {
+					ctx := &fasthttp.RequestCtx{}
+					ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+					ctx.Request.SetRequestURI("/ws")
+					form.apply(ctx)
+					src.tc.apply(ctx)
+					var reached bool
+					if setup {
+						am := newSetupLockedAuthMiddleware("s3cret", nil)
+						am.UpdateAllowedOrigins(cookieOriginAllowedOrigins)
+						cookie, _, err := am.IssueSetupSession(time.Now())
+						if err != nil {
+							t.Fatal(err)
+						}
+						ctx.Request.Header.SetCookie(SetupSessionCookie, cookie)
+						reached = runOSSAPIChain(am, ctx)
+					} else {
+						am := newCookieOriginAuthMiddleware(&cookieOriginSessionStore{})
+						ctx.Request.Header.SetCookie("token", "admin-session")
+						am.APIMiddleware()(func(*fasthttp.RequestCtx) { reached = true })(ctx)
+					}
+					assertCookieOriginDecision(t, ctx, reached, src.want)
+				})
+			}
+		}
+	}
+}
+
+// TestAuthMiddleware_UpgradeClassificationMatchesUpgrader checks, for every header form, that
+// the middleware treats a cookie-only GET to /ws from another origin as a WebSocket upgrade
+// (and refuses it with 403) exactly when the upgrader would accept the handshake, and as a safe
+// GET (which reaches the handler) exactly when the upgrader would refuse it.
+func TestAuthMiddleware_UpgradeClassificationMatchesUpgrader(t *testing.T) {
+	for _, form := range upgradeHeaderForms {
+		t.Run(form.name, func(t *testing.T) {
+			accepts := upgraderAccepts(t, form)
+			am := newCookieOriginAuthMiddleware(&cookieOriginSessionStore{})
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+			ctx.Request.SetRequestURI("/ws")
+			ctx.Request.Header.SetHost(cookieOriginGatewayHost)
+			ctx.Request.Header.Set("Origin", "https://other.example")
+			ctx.Request.Header.Set("Sec-Fetch-Site", fetchSiteOtherSite)
+			ctx.Request.Header.SetCookie("token", "admin-session")
+			form.apply(ctx)
+			reached := false
+			am.APIMiddleware()(func(*fasthttp.RequestCtx) { reached = true })(ctx)
+			if accepts == reached {
+				t.Fatalf("upgrader accepts = %v but middleware reached handler = %v (status %d); the middleware must treat the request as an upgrade exactly when the upgrader accepts it", accepts, reached, ctx.Response.StatusCode())
+			}
+			if accepts && ctx.Response.StatusCode() != fasthttp.StatusForbidden {
+				t.Fatalf("status %d, want 403", ctx.Response.StatusCode())
+			}
+		})
+	}
+}
+
+// TestAuthMiddleware_CookieSessionBrowserOrigin_SetupSession runs the decision table through
+// the setup-lock gate, where the setup session cookie stands in for the setup token while
+// dashboard auth is not active, on a state-changing route and on a WebSocket upgrade.
+func TestAuthMiddleware_CookieSessionBrowserOrigin_SetupSession(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, upgrade := range []bool{false, true} {
+		for _, tc := range cookieOriginCases {
+			name := "POST /api/providers/" + tc.name
+			if upgrade {
+				name = "GET /ws upgrade/" + tc.name
+			}
+			t.Run(name, func(t *testing.T) {
+				am := newSetupLockedAuthMiddleware("s3cret", nil)
+				am.UpdateAllowedOrigins(cookieOriginAllowedOrigins)
+				cookie, _, err := am.IssueSetupSession(time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := &fasthttp.RequestCtx{}
+				if upgrade {
+					ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+					ctx.Request.SetRequestURI("/ws")
+					ctx.Request.Header.Set("Upgrade", "websocket")
+					ctx.Request.Header.Set("Connection", "Upgrade")
+				} else {
+					ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+					ctx.Request.SetRequestURI("/api/providers")
+				}
+				ctx.Request.Header.SetCookie(SetupSessionCookie, cookie)
+				tc.apply(ctx)
+				want := tc.wantUnsafe
+				if upgrade {
+					want = tc.wantUpgrade
+				}
+				assertCookieOriginDecision(t, ctx, runOSSAPIChain(am, ctx), want)
+				if !want {
+					assertSetupSessionRefusalRemedy(t, ctx)
+				}
+			})
+		}
+	}
+}
+
+// TestSetupLockMiddleware_OpenAPIOriginFilterAfterSetupCredential pins which requests still go
+// through the auth-off management API origin filter after the setup lock let them in. A write or
+// upgrade on the setup session cookie has had its origin judged by the cookie check, so the
+// filter is skipped and a reverse proxy that rewrites Host works. A safe read on the cookie, and
+// any request on the setup token header, were not judged by origin, so the filter still refuses
+// an unlisted non-localhost Origin.
+func TestSetupLockMiddleware_OpenAPIOriginFilterAfterSetupCredential(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, tc := range []struct {
+		name, method, origin, fetchSite string
+		headerToken                     bool
+		want                            bool
+	}{
+		{name: "cookie write behind a Host-rewriting proxy, Sec-Fetch-Site same-origin", method: fasthttp.MethodPost, origin: "https://bifrost.corp.example", fetchSite: "same-origin", want: true},
+		{name: "cookie safe read from an unlisted origin", method: fasthttp.MethodGet, origin: "https://other.example", fetchSite: fetchSiteOtherSite, want: false},
+		{name: "cookie safe read behind a Host-rewriting proxy keeps the open API filter", method: fasthttp.MethodGet, origin: "https://bifrost.corp.example", fetchSite: "same-origin", want: false},
+		{name: "setup token header write from an unlisted origin", method: fasthttp.MethodPost, origin: "https://other.example", fetchSite: fetchSiteOtherSite, headerToken: true, want: false},
+		{name: "setup token header write behind a Host-rewriting proxy keeps the open API filter", method: fasthttp.MethodPost, origin: "https://bifrost.corp.example", fetchSite: "same-origin", headerToken: true, want: false},
+		{name: "setup token header write without Origin", method: fasthttp.MethodPost, headerToken: true, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			am := newSetupLockedAuthMiddleware("s3cret", nil)
+			am.UpdateAllowedOrigins(cookieOriginAllowedOrigins)
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.SetRequestURI("/api/providers")
+			ctx.Request.Header.SetHost("bifrost-internal:8080")
+			if tc.origin != "" {
+				ctx.Request.Header.Set("Origin", tc.origin)
+			}
+			if tc.fetchSite != "" {
+				ctx.Request.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+			}
+			if tc.headerToken {
+				ctx.Request.Header.Set(SetupTokenHeader, "s3cret")
+			} else {
+				cookie, _, err := am.IssueSetupSession(time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx.Request.Header.SetCookie(SetupSessionCookie, cookie)
+			}
+			assertCookieOriginDecision(t, ctx, runOSSAPIChain(am, ctx), tc.want)
+		})
+	}
+}
+
+// TestSessionLogout_CookieSessionBrowserOrigin runs the decision table through POST
+// /api/session/logout, a whitelisted route whose handler reads the session cookie itself and
+// deletes that session. A refused logout answers 403 and leaves the session in place.
+func TestSessionLogout_CookieSessionBrowserOrigin(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, tc := range cookieOriginCases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &cookieOriginSessionStore{}
+			h := &SessionHandler{configStore: store, live: livestoretest.WithClientSettings(t, configstore.ClientConfig{AllowedOrigins: cookieOriginAllowedOrigins})}
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("/api/session/logout")
+			ctx.Request.Header.SetCookie("token", "admin-session")
+			tc.apply(ctx)
+			h.logout(ctx)
+			deleted := slices.Contains(store.deleted, "admin-session")
+			if tc.wantUnsafe {
+				if ctx.Response.StatusCode() != fasthttp.StatusOK || !deleted {
+					t.Fatalf("same-origin logout: status %d, session deleted %v; want 200 and deleted (body %s)", ctx.Response.StatusCode(), deleted, ctx.Response.Body())
+				}
+				return
+			}
+			if deleted {
+				t.Fatalf("other-origin logout deleted the cookie's session (status %d); want 403 and the session kept", ctx.Response.StatusCode())
+			}
+			if ctx.Response.StatusCode() != fasthttp.StatusForbidden {
+				t.Fatalf("other-origin logout: status %d, want 403", ctx.Response.StatusCode())
+			}
+			if body := string(ctx.Response.Body()); !strings.Contains(body, "send an Authorization header") {
+				t.Fatalf("dashboard-session logout refusal body %s; want the Authorization header remedy", body)
+			}
+		})
+	}
+
+	// A logout with the token in the Authorization header carries its own credential and ends
+	// that session from anywhere. Expiring the browser's cookies is a cookie write, so it
+	// follows the cookie rule: a request from another origin leaves the cookies alone.
+	bearerLogout := func(t *testing.T, authorization, origin, site string) (*fasthttp.RequestCtx, *cookieOriginSessionStore) {
+		t.Helper()
+		store := &cookieOriginSessionStore{}
+		h := &SessionHandler{configStore: store, live: livestoretest.WithClientSettings(t, configstore.ClientConfig{AllowedOrigins: cookieOriginAllowedOrigins})}
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("/api/session/logout")
+		ctx.Request.Header.SetHost(cookieOriginGatewayHost)
+		ctx.Request.Header.Set("Authorization", authorization)
+		ctx.Request.Header.SetCookie("token", "admin-session")
+		ctx.Request.Header.SetCookie(SetupSessionCookie, "v1.123.abc.sig")
+		ctx.Request.Header.Set("Origin", origin)
+		ctx.Request.Header.Set("Sec-Fetch-Site", site)
+		h.logout(ctx)
+		return ctx, store
+	}
+	setCookies := func(ctx *fasthttp.RequestCtx) []string {
+		var names []string
+		ctx.Response.Header.VisitAllCookie(func(key, _ []byte) { names = append(names, string(key)) })
+		slices.Sort(names)
+		return names
+	}
+	t.Run("Bearer logout with incidental cookies, other origin, ends the session and keeps the cookies", func(t *testing.T) {
+		ctx, store := bearerLogout(t, "Bearer admin-session", "https://other.example", fetchSiteOtherSite)
+		if ctx.Response.StatusCode() != fasthttp.StatusOK || !slices.Contains(store.deleted, "admin-session") {
+			t.Fatalf("Bearer logout: status %d, deleted %v; want 200 and deleted", ctx.Response.StatusCode(), store.deleted)
+		}
+		if got := setCookies(ctx); len(got) != 0 {
+			t.Fatalf("other-origin Bearer logout expired cookies %v; want none", got)
+		}
+	})
+	t.Run("logout with an Authorization value naming no session, other origin, keeps the cookies and the cookie's session", func(t *testing.T) {
+		ctx, store := bearerLogout(t, "Bearer not-a-session", "https://other.example", fetchSiteOtherSite)
+		if ctx.Response.StatusCode() != fasthttp.StatusOK || slices.Contains(store.deleted, "admin-session") {
+			t.Fatalf("junk Bearer logout: status %d, deleted %v; want 200 and the cookie's session kept", ctx.Response.StatusCode(), store.deleted)
+		}
+		if got := setCookies(ctx); len(got) != 0 {
+			t.Fatalf("other-origin junk Bearer logout expired cookies %v; want none", got)
+		}
+	})
+	t.Run("Bearer logout with cookies, same-origin, ends the session and expires both cookies", func(t *testing.T) {
+		ctx, store := bearerLogout(t, "Bearer admin-session", "http://"+cookieOriginGatewayHost, "same-origin")
+		if ctx.Response.StatusCode() != fasthttp.StatusOK || !slices.Contains(store.deleted, "admin-session") {
+			t.Fatalf("same-origin Bearer logout: status %d, deleted %v; want 200 and deleted", ctx.Response.StatusCode(), store.deleted)
+		}
+		if got, want := setCookies(ctx), []string{SetupSessionCookie, "token"}; !slices.Equal(got, want) {
+			t.Fatalf("same-origin Bearer logout expired cookies %v; want %v", got, want)
+		}
+	})
+
+	// Logout is idempotent: with no session cookie and no Authorization header there is no
+	// session to end, so the handler only clears cookies and answers 200, whoever sent it.
+	t.Run("logout with no session cookie, other origin", func(t *testing.T) {
+		store := &cookieOriginSessionStore{}
+		h := &SessionHandler{configStore: store, live: livestoretest.WithClientSettings(t, configstore.ClientConfig{AllowedOrigins: cookieOriginAllowedOrigins})}
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("/api/session/logout")
+		ctx.Request.Header.SetHost(cookieOriginGatewayHost)
+		ctx.Request.Header.Set("Origin", "https://other.example")
+		ctx.Request.Header.Set("Sec-Fetch-Site", fetchSiteOtherSite)
+		h.logout(ctx)
+		if ctx.Response.StatusCode() != fasthttp.StatusOK || len(store.deleted) != 0 {
+			t.Fatalf("cookie-less logout: status %d, deleted %v; want 200 and nothing deleted (body %s)", ctx.Response.StatusCode(), store.deleted, ctx.Response.Body())
+		}
+		set := 0
+		ctx.Response.Header.VisitAllCookie(func(_, _ []byte) { set++ })
+		if set != 0 {
+			t.Fatalf("cookie-less logout set %d cookies; want none (nothing to expire)", set)
+		}
+	})
+
+	// The setup session cookie is a browser credential too: a logout that carries only it is
+	// checked the same way, and a refused one leaves the cookie alone.
+	setupLogout := func(t *testing.T, origin, site string) *fasthttp.RequestCtx {
+		t.Helper()
+		store := &cookieOriginSessionStore{}
+		h := &SessionHandler{configStore: store, live: livestoretest.WithClientSettings(t, configstore.ClientConfig{AllowedOrigins: cookieOriginAllowedOrigins})}
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("/api/session/logout")
+		ctx.Request.Header.SetHost(cookieOriginGatewayHost)
+		ctx.Request.Header.SetCookie(SetupSessionCookie, "v1.123.abc.sig")
+		ctx.Request.Header.Set("Origin", origin)
+		ctx.Request.Header.Set("Sec-Fetch-Site", site)
+		h.logout(ctx)
+		return ctx
+	}
+	expiresSetupCookie := func(ctx *fasthttp.RequestCtx) bool {
+		found := false
+		ctx.Response.Header.VisitAllCookie(func(key, _ []byte) {
+			if string(key) == SetupSessionCookie {
+				found = true
+			}
+		})
+		return found
+	}
+	t.Run("setup-cookie logout, other origin, is refused and keeps the cookie", func(t *testing.T) {
+		ctx := setupLogout(t, "https://other.example", fetchSiteOtherSite)
+		if ctx.Response.StatusCode() != fasthttp.StatusForbidden || expiresSetupCookie(ctx) {
+			t.Fatalf("other-origin setup logout: status %d, setup cookie expired %v; want 403 and the cookie kept", ctx.Response.StatusCode(), expiresSetupCookie(ctx))
+		}
+		assertSetupSessionRefusalRemedy(t, ctx)
+	})
+	t.Run("setup-cookie logout, same-origin, expires the cookie", func(t *testing.T) {
+		ctx := setupLogout(t, "http://"+cookieOriginGatewayHost, "same-origin")
+		if ctx.Response.StatusCode() != fasthttp.StatusOK || !expiresSetupCookie(ctx) {
+			t.Fatalf("same-origin setup logout: status %d, setup cookie expired %v; want 200 and the cookie expired", ctx.Response.StatusCode(), expiresSetupCookie(ctx))
+		}
+	})
+}
+
+// TestPerUserCallbackRedirect_CookieSessionOtherSiteNavigation pins the MCP OAuth callback:
+// the upstream authorization server redirects the browser back with a top-level
+// GET, and the session cookie only picks the admin landing page over the public one. That is
+// a safe-method navigation, outside the unsafe-method check, and must keep working.
+func TestPerUserCallbackRedirect_CookieSessionOtherSiteNavigation(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := &cookieOriginSessionStore{}
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+	ctx.Request.SetRequestURI("/api/oauth/callback?code=x&state=y")
+	ctx.Request.Header.SetHost(cookieOriginGatewayHost)
+	ctx.Request.Header.Set("Sec-Fetch-Site", fetchSiteOtherSite)
+	ctx.Request.Header.SetCookie("token", "admin-session")
+	got := perUserCallbackRedirect(ctx, store, "", true, "", "client-1")
+	if !strings.HasSuffix(got, "/workspace/mcp-sessions?completed=1") {
+		t.Fatalf("admin landing after a OAuth callback from another site = %q, want the sessions list", got)
+	}
+}
+
+// TestDashboardWebSocket_CookieSessionBrowserOrigin_RealUpgrade dials the real /ws route
+// behind APIMiddleware over TCP with the session cookie. The upgrader trusts every localhost
+// origin, so a page on another localhost port completes the handshake today; the own-origin
+// control must keep upgrading.
+func TestDashboardWebSocket_CookieSessionBrowserOrigin_RealUpgrade(t *testing.T) {
+	SetLogger(&mockLogger{})
+	am := newCookieOriginAuthMiddleware(&cookieOriginSessionStore{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h, err := NewWebSocketHandler(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := router.New()
+	h.RegisterRoutes(r, am.APIMiddleware())
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	h.StartHeartbeat()
+	srv := &fasthttp.Server{Handler: r.Handler}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() {
+		h.Stop()
+		_ = srv.Shutdown()
+	}()
+	addr := ln.Addr().String()
+
+	dial := func(origin string) (int, error) {
+		header := http.Header{}
+		header.Set("Origin", origin)
+		header.Set("Cookie", "token=admin-session")
+		conn, resp, err := websocket.DefaultDialer.Dial("ws://"+addr+"/ws", header)
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+			_ = resp.Body.Close()
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return status, err
+	}
+
+	t.Run("own origin upgrades", func(t *testing.T) {
+		status, err := dial("http://" + addr)
+		if err != nil || status != http.StatusSwitchingProtocols {
+			t.Fatalf("own-origin upgrade: status %d, err %v; want 101", status, err)
+		}
+	})
+	t.Run("other localhost port is refused", func(t *testing.T) {
+		status, err := dial("http://localhost:5173")
+		if err == nil || status != http.StatusForbidden {
+			t.Fatalf("upgrade from another localhost origin: status %d, err %v; want a refused handshake with 403", status, err)
+		}
+	})
+}
+
+// BenchmarkIsCookieSessionOtherOrigin measures the browser-origin decision for cookie-authenticated
+// requests on its common paths: a same-origin dashboard write (Sec-Fetch-Site), a write carrying
+// the gateway's own Origin (short and long Host), a write from another origin that is refused, and a safe
+// read the decision returns early on. BenchmarkAPIMiddleware_CookieOriginCheck measures a request
+// authenticated by a header, which never reaches the decision.
+func BenchmarkIsCookieSessionOtherOrigin(b *testing.B) {
+	cases := []struct {
+		name, method, host, origin, fetchSite string
+		want                                  bool
+	}{
+		{name: "allow_same_origin_fetch_metadata", method: fasthttp.MethodPost, fetchSite: "same-origin"},
+		{name: "allow_own_origin", method: fasthttp.MethodPost, origin: "http://bifrost.corp.example:8080"},
+		{name: "refuse_other_origin", method: fasthttp.MethodPost, origin: "https://other.example", fetchSite: fetchSiteOtherSite, want: true},
+		{name: "allow_own_origin_long_host", method: fasthttp.MethodPost, host: "bifrost-gateway.internal.corp.example.com:8443", origin: "http://bifrost-gateway.internal.corp.example.com:8443"},
+		{name: "safe_read_returns_early", method: fasthttp.MethodGet, origin: "https://other.example", fetchSite: fetchSiteOtherSite},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.SetRequestURI("/api/mcp/client")
+			host := tc.host
+			if host == "" {
+				host = cookieOriginGatewayHost
+			}
+			ctx.Request.Header.SetHost(host)
+			if tc.origin != "" {
+				ctx.Request.Header.Set("Origin", tc.origin)
+			}
+			if tc.fetchSite != "" {
+				ctx.Request.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := isCookieSessionOtherOrigin(ctx, cookieOriginAllowedOrigins); got != tc.want {
+					b.Fatalf("%s: refused = %v, want %v", tc.name, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// TestIsCookieSessionOtherOrigin_AllocatesNothingForLongHosts pins the zero-allocation claim for
+// hosts and origins longer than Go's 32-byte stack buffer for string conversions.
+func TestIsCookieSessionOtherOrigin_AllocatesNothingForLongHosts(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.SetRequestURI("/api/mcp/client")
+	ctx.Request.Header.SetHost("bifrost-gateway.internal.corp.example.com:8443")
+	ctx.Request.Header.Set("Origin", "http://bifrost-gateway.internal.corp.example.com:8443")
+	if isCookieSessionOtherOrigin(ctx, cookieOriginAllowedOrigins) {
+		t.Fatal("own origin with a long host was refused")
+	}
+	if allocs := testing.AllocsPerRun(100, func() { isCookieSessionOtherOrigin(ctx, cookieOriginAllowedOrigins) }); allocs != 0 {
+		t.Fatalf("own-origin decision with a long host allocated %v times per call, want 0", allocs)
+	}
+}
+
+// BenchmarkAPIMiddleware_CookieOriginCheck runs a state-changing request through APIMiddleware
+// two ways: authenticated by a Bearer session header (the origin check is never called) and by
+// the session cookie from the gateway's own origin (the check runs and allows it). The gap
+// between them is the check's cost on the real path.
+func BenchmarkAPIMiddleware_CookieOriginCheck(b *testing.B) {
+	SetLogger(&mockLogger{})
+	for _, tc := range []struct {
+		name   string
+		bearer bool
+	}{
+		{name: "bearer_header_not_checked", bearer: true},
+		{name: "cookie_own_origin_checked"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			am := newCookieOriginAuthMiddleware(&cookieOriginSessionStore{})
+			handler := am.APIMiddleware()(func(*fasthttp.RequestCtx) {})
+			ctx := &fasthttp.RequestCtx{}
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.Request.Reset()
+				ctx.Response.Reset()
+				ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+				ctx.Request.SetRequestURI("/api/mcp/client")
+				ctx.Request.Header.SetHost(cookieOriginGatewayHost)
+				ctx.Request.Header.Set("Origin", "http://"+cookieOriginGatewayHost)
+				if tc.bearer {
+					ctx.Request.Header.Set("Authorization", "Bearer admin-session")
+				} else {
+					ctx.Request.Header.SetCookie("token", "admin-session")
+				}
+				handler(ctx)
+				if ctx.Response.StatusCode() != fasthttp.StatusOK {
+					b.Fatalf("%s: status %d, body %s", tc.name, ctx.Response.StatusCode(), ctx.Response.Body())
+				}
+			}
+		})
+	}
+}
+
+// TestSetupSessionWebSocket_ViteDevProxyHeaders pins the setup-cookie WebSocket upgrade for the
+// two header shapes a Vite dev proxy can deliver. Browsers send no Sec-Fetch-Site on upgrades, so
+// the upgrade passes only when the proxy keeps the page's Host (changeOrigin: false) and Origin
+// matches it; a proxy that rewrites Host to the gateway's port leaves a foreign-looking Origin
+// and is refused. viteDevProxy.test.ts checks the dev proxy keeps the Host.
+func TestSetupSessionWebSocket_ViteDevProxyHeaders(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, tc := range []struct {
+		name, host string
+		want       bool
+	}{
+		{name: "Host kept as the page's (changeOrigin false)", host: "localhost:3000", want: true},
+		{name: "Host rewritten to the gateway (changeOrigin true)", host: "localhost:8080", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			am := newSetupLockedAuthMiddleware("s3cret", nil)
+			cookie, _, err := am.IssueSetupSession(time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+			ctx.Request.SetRequestURI("/ws?ticket=0123456789abcdef")
+			ctx.Request.Header.Set("Upgrade", "websocket")
+			ctx.Request.Header.Set("Connection", "Upgrade")
+			ctx.Request.Header.SetHost(tc.host)
+			ctx.Request.Header.Set("Origin", "http://localhost:3000")
+			ctx.Request.Header.SetCookie(SetupSessionCookie, cookie)
+			assertCookieOriginDecision(t, ctx, runOSSAPIChain(am, ctx), tc.want)
+		})
+	}
+}
+
+// ticketUpgradeSessionStore answers GetSession for "ticket-session" only, so a request that
+// reaches the handler on the "admin-session" cookie instead would be visible. The embedded
+// interface makes any other store access fail loudly.
+type ticketUpgradeSessionStore struct {
+	configstore.ConfigStore
+}
+
+// GetSession returns a live session for "ticket-session" and "admin-session", nothing otherwise.
+func (s *ticketUpgradeSessionStore) GetSession(_ context.Context, token string) (*tables.SessionsTable, error) {
+	if token == "ticket-session" || token == "admin-session" {
+		return &tables.SessionsTable{Token: token, ExpiresAt: time.Now().Add(time.Hour)}, nil
+	}
+	return nil, nil
+}
+
+// TestAuthMiddleware_WebSocketTicketUpgrade_OtherOriginWithIncidentalCookie pins the dashboard
+// WebSocket's ticket path. A ticket (hex from the in-memory store, base64url.base64url from the
+// signed store a configured encryption key selects) is its own credential: an Origin from another site
+// and an incidental session cookie do not change the decision, the session the ticket names is
+// the one bound to the request, and a ticket that does not validate answers 401 without falling
+// back to the cookie.
+func TestAuthMiddleware_WebSocketTicketUpgrade_OtherOriginWithIncidentalCookie(t *testing.T) {
+	SetLogger(&mockLogger{})
+	newStore := func(t *testing.T, signed bool) *WSTicketStore {
+		t.Helper()
+		live, err := livestore.New()
+		if err != nil {
+			t.Fatalf("live store: %v", err)
+		}
+		t.Cleanup(live.Close)
+		var store *WSTicketStore
+		if signed {
+			store, err = NewSignedWSTicketStore(live, []byte("0123456789abcdef0123456789abcdef"))
+		} else {
+			store, err = NewWSTicketStore(live)
+		}
+		if err != nil {
+			t.Fatalf("ticket store: %v", err)
+		}
+		return store
+	}
+	for _, tc := range []struct {
+		name        string
+		signed      bool
+		badTicket   bool
+		upgrade     string
+		wantReached bool
+		wantStatus  int
+	}{
+		{name: "in-memory ticket", wantReached: true},
+		{name: "signed ticket", signed: true, wantReached: true},
+		{name: "in-memory ticket with list-form Upgrade", upgrade: "websocket, foo", wantReached: true},
+		{name: "signed ticket with mixed-case Upgrade", signed: true, upgrade: "WebSocket", wantReached: true},
+		{name: "in-memory ticket that does not validate", badTicket: true, wantStatus: fasthttp.StatusUnauthorized},
+		{name: "signed ticket that does not validate", signed: true, badTicket: true, wantStatus: fasthttp.StatusUnauthorized},
+		{name: "in-memory ticket that does not validate, list-form Upgrade", badTicket: true, upgrade: "websocket, foo", wantStatus: fasthttp.StatusUnauthorized},
+		{name: "signed ticket that does not validate, mixed-case Upgrade", signed: true, badTicket: true, upgrade: "WebSocket", wantStatus: fasthttp.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tickets := newStore(t, tc.signed)
+			ticket, err := tickets.Issue("ticket-session")
+			if err != nil {
+				t.Fatalf("Issue: %v", err)
+			}
+			if tc.signed != strings.Contains(ticket, ".") {
+				t.Fatalf("ticket %q has the wrong format for signed=%v", ticket, tc.signed)
+			}
+			if tc.badTicket {
+				ticket += "x"
+			}
+			am := &AuthMiddleware{store: &ticketUpgradeSessionStore{}, wsTicketStore: tickets}
+			am.UpdateAuthConfig(&configstore.AuthConfig{
+				AdminUserName: schemas.NewSecretVar("admin"),
+				AdminPassword: schemas.NewSecretVar("hashedpassword"),
+				IsEnabled:     true,
+			})
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+			ctx.Request.SetRequestURI("/ws?ticket=" + ticket)
+			ctx.Request.Header.SetHost("localhost:8080")
+			ctx.Request.Header.Set("Origin", "https://other.example")
+			upgrade := tc.upgrade
+			if upgrade == "" {
+				upgrade = "websocket"
+			}
+			ctx.Request.Header.Set("Upgrade", upgrade)
+			ctx.Request.Header.Set("Connection", "Upgrade")
+			ctx.Request.Header.SetCookie("token", "admin-session")
+			reached := false
+			am.APIMiddleware()(func(*fasthttp.RequestCtx) { reached = true })(ctx)
+			if reached != tc.wantReached {
+				t.Fatalf("handler reached = %v, want %v (status %d, body %s)", reached, tc.wantReached, ctx.Response.StatusCode(), ctx.Response.Body())
+			}
+			if tc.wantReached {
+				if got := ctx.UserValue(schemas.BifrostContextKeySessionToken); got != "ticket-session" {
+					t.Fatalf("session bound to the request = %v, want the ticket's session", got)
+				}
+				return
+			}
+			if ctx.Response.StatusCode() != tc.wantStatus {
+				t.Fatalf("status %d, want %d (body %s)", ctx.Response.StatusCode(), tc.wantStatus, ctx.Response.Body())
+			}
+		})
+	}
 }

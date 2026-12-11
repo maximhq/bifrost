@@ -4,9 +4,12 @@
 package bifrost
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -39,6 +42,8 @@ import (
 	"github.com/maximhq/bifrost/core/providers/githubcopilot"
 	"github.com/maximhq/bifrost/core/providers/groq"
 	"github.com/maximhq/bifrost/core/providers/huggingface"
+	"github.com/maximhq/bifrost/core/providers/kimchi"
+	"github.com/maximhq/bifrost/core/providers/machgen"
 	"github.com/maximhq/bifrost/core/providers/minimax"
 	"github.com/maximhq/bifrost/core/providers/mistral"
 	"github.com/maximhq/bifrost/core/providers/nebius"
@@ -55,6 +60,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/sagemaker"
 	"github.com/maximhq/bifrost/core/providers/sarvam"
 	"github.com/maximhq/bifrost/core/providers/sgl"
+	"github.com/maximhq/bifrost/core/providers/soniox"
 	"github.com/maximhq/bifrost/core/providers/typesafe"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/providers/vertex"
@@ -63,6 +69,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/xai"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/core/streamusage"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -76,13 +83,14 @@ type ChannelMessage struct {
 	Err            chan schemas.BifrostError
 	queueSpan      schemas.SpanHandle // "queue-wait" span opened at enqueue, closed when a worker dequeues (or on release if the send never landed)
 	sentAt         time.Time          // set by the worker immediately before sending the result/error, so tryRequest can measure the worker->caller goroutine-hop latency ("worker-handoff")
+	enqueuedAt     time.Time          // set when the message is built, just before the caller starts its (possibly blocking) send; the worker reads it on dequeue to record the attempt's queue wait
 	// firstTokenTimeout is this stream attempt's TTFT deadline, or 0 for none.
 	// handleStreamRequest decides it per attempt (never on the last one), so it
 	// travels on the message rather than on the context the attempts share.
 	firstTokenTimeout  time.Duration
 	streamPostHooksRan bool // the worker already ran this stream's error post-hooks
-	// handoff arbitrates who owns the terminal value of a NON-streaming request.
-	// Response/Err are cap-1 channels drained on acquire, so the worker's send is
+	// handoff arbitrates who owns the terminal value (result, error or stream).
+	// Response/Err/ResponseStream are cap-1 channels drained on acquire, so the worker's send is
 	// always ready; once the caller's context ends, ctx.Done() is ready too and a
 	// select picks between them uniformly at random (#6972). The claim makes it
 	// deterministic: the worker claims before it sends and the caller then must
@@ -97,13 +105,13 @@ const (
 )
 
 // claimDelivery is called by the worker before it sends a terminal value. False
-// means tryRequest already abandoned the message: nobody will read the channel,
+// means the caller (tryRequest or tryStreamRequest) already abandoned the message: nobody will read the channel,
 // so the worker bills the value itself and releases the message.
 func (m *ChannelMessage) claimDelivery() bool {
 	return m.handoff.CompareAndSwap(handoffOpen, handoffClaimed)
 }
 
-// abandonDelivery is called by tryRequest when its context ends before a value
+// abandonDelivery is called by tryRequest and tryStreamRequest when the context ends before a value
 // arrived. False means the worker already claimed delivery: the value is in (or
 // about to enter) the buffer and the caller must receive it, since no one else
 // will. After a successful abandon nobody on this side may touch the message
@@ -162,8 +170,8 @@ type Bifrost struct {
 	dropExcessRequests         atomic.Bool                           // If true, in cases where the queue is full, requests will not wait for the queue to be empty and will be dropped instead.
 	keySelector                schemas.KeySelector                   // Custom key selector function
 	keyPoolFilter              schemas.KeyPoolFilter                 // optional hook to veto keys before selection (nil = all eligible)
-	kvStore                    schemas.KVStore                       // optional KV store for session stickiness (nil = disabled)
-	sessionAffinity            schemas.SessionAffinity               // decides which key a session stays on; never nil after Init
+	sessionAffinity            schemas.SessionAffinity               // decides which route and key a session stays on; nil when none is configured
+	streamForwarderDoneHook    func()                                // optional test hook invoked after the nil-ctx stream forwarder closes wrapped
 }
 
 // ProviderQueue wraps a provider's request channel with lifecycle management
@@ -318,7 +326,6 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 		keyPoolFilter: config.KeyPoolFilter,
 		mcpCredStore:  credstore.NewCredStore(config.OAuth2Provider, config.MCPHeadersProvider, config.Logger),
 		logger:        config.Logger,
-		kvStore:       config.KVStore,
 		modelCatalog:  config.ModelCatalog,
 
 		mcpSharedDiscoveryStore:  config.MCPSharedDiscoveryStore,
@@ -351,11 +358,11 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 	if bifrost.keySelector == nil {
 		bifrost.keySelector = keyselectors.WeightedRandom
 	}
-	// Always present, so key selection never checks for it: without a KV store the shipped
-	// key affinity has nowhere to keep a binding and declines every request.
+	// Without one configured, session affinity is off: a request that carries a session id is
+	// routed and keyed as if it carried none.
 	bifrost.sessionAffinity = config.SessionAffinity
 	if bifrost.sessionAffinity == nil {
-		bifrost.sessionAffinity = NewSessionAffinity(bifrost.kvStore, bifrost.logger)
+		bifrost.logger.Warn("session affinity is not configured: requests that carry a session id are not kept on the route and key that served them")
 	}
 
 	// Initialize object pools
@@ -442,7 +449,7 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 				}
 			}
 			codeMode := starlark.NewStarlarkCodeMode(codeModeConfig, bifrost.logger)
-			bifrost.MCPManager = mcp.NewMCPManager(bifrostCtx, mcpConfig, bifrost.mcpCredStore, bifrost.logger, codeMode)
+			bifrost.MCPManager = mcp.NewMCPManager(bifrostCtx, mcpConfig, bifrost.account, bifrost.mcpCredStore, bifrost.logger, codeMode)
 			bifrost.logger.Info("MCP integration initialized successfully")
 		})
 	}
@@ -553,11 +560,14 @@ func (bifrost *Bifrost) ListModelsRequest(ctx *schemas.BifrostContext, req *sche
 			},
 		}
 	}
+	var reqCtx *schemas.BifrostContext
 	if ctx == nil {
-		ctx = bifrost.ctx
+		var cancelCtx func()
+		reqCtx, cancelCtx = bifrost.newRequestContext(nil)
+		defer cancelCtx()
+	} else {
+		reqCtx = schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	}
-
-	reqCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	reqCtx.SetValue(schemas.BifrostContextKeySkipBudgetAndRateLimits, true)
 
 	bifrostReq := bifrost.getBifrostRequest()
@@ -579,8 +589,9 @@ func (bifrost *Bifrost) ListModelsRequest(ctx *schemas.BifrostContext, req *sche
 // Listing models is a metadata read and should not wait inference-scale
 // timeouts. The bound is per page, not per provider: every page re-fetches the
 // upstream catalog, so one deadline across the whole walk cut a large catalog
-// off after its first page. A var rather than a const so package tests can shrink it.
-var listAllModelsProviderTimeout = 5 * time.Second
+// off after its first page. 10s fits a slow healthy page (a HuggingFace page takes
+// 3.5-4.8s alone). A var rather than a const so package tests can shrink it.
+var listAllModelsProviderTimeout = 10 * time.Second
 
 // providerModelLister is the optional model-catalog capability ListAllModels
 // falls back on when a provider's live poll fails. The framework's
@@ -673,8 +684,9 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 	if req == nil {
 		req = &schemas.BifrostListModelsRequest{}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
+	ctx, cancelCtx := bifrost.newRequestContext(ctx)
+	if cancelCtx != nil {
+		defer cancelCtx()
 	}
 
 	// A direct key is the caller's own credential for one provider. Every provider's poll below
@@ -905,11 +917,14 @@ func (bifrost *Bifrost) ModelRetrieveRequest(ctx *schemas.BifrostContext, req *s
 			},
 		}
 	}
+	var reqCtx *schemas.BifrostContext
 	if ctx == nil {
-		ctx = bifrost.ctx
+		var cancelCtx func()
+		reqCtx, cancelCtx = bifrost.newRequestContext(nil)
+		defer cancelCtx()
+	} else {
+		reqCtx = schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	}
-
-	reqCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	// Metadata lookup, no tokens spent.
 	reqCtx.SetValue(schemas.BifrostContextKeySkipBudgetAndRateLimits, true)
 
@@ -1068,9 +1083,12 @@ func (bifrost *Bifrost) makeChatCompletionRequest(ctx *schemas.BifrostContext, r
 
 // ChatCompletionRequest sends a chat completion request to the specified provider.
 func (bifrost *Bifrost) ChatCompletionRequest(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
-	// If ctx is nil, use the bifrost context (defensive check for mcp agent mode)
-	if ctx == nil {
-		ctx = bifrost.ctx
+	// If ctx is nil, allocate an isolated request context anchored to bifrost.ctx
+	// cancellation so sequential nil-ctx requests do not share state while MCP agent
+	// turns keep one request context.
+	ctx, cancelCtx := bifrost.newRequestContext(ctx)
+	if cancelCtx != nil {
+		defer cancelCtx()
 	}
 
 	response, err := bifrost.makeChatCompletionRequest(ctx, req)
@@ -1079,7 +1097,7 @@ func (bifrost *Bifrost) ChatCompletionRequest(ctx *schemas.BifrostContext, req *
 	}
 
 	// Check if we should enter agent mode.
-	if bifrost.MCPManager != nil {
+	if bifrost.MCPManager != nil && req.SafeguardStage == 0 {
 		return bifrost.MCPManager.CheckAndExecuteAgentForChatRequest(
 			ctx,
 			req,
@@ -1170,9 +1188,12 @@ func (bifrost *Bifrost) makeResponsesRequest(ctx *schemas.BifrostContext, req *s
 
 // ResponsesRequest sends a responses request to the specified provider.
 func (bifrost *Bifrost) ResponsesRequest(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-	// If ctx is nil, use the bifrost context (defensive check for mcp agent mode)
-	if ctx == nil {
-		ctx = bifrost.ctx
+	// If ctx is nil, allocate an isolated request context anchored to bifrost.ctx
+	// cancellation so sequential nil-ctx requests do not share state while MCP agent
+	// turns keep one request context.
+	ctx, cancelCtx := bifrost.newRequestContext(ctx)
+	if cancelCtx != nil {
+		defer cancelCtx()
 	}
 
 	response, err := bifrost.makeResponsesRequest(ctx, req)
@@ -1328,9 +1349,6 @@ func (bifrost *Bifrost) ResponsesRetrieveRequest(ctx *schemas.BifrostContext, re
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 	if req.Provider == "" {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
@@ -1379,9 +1397,6 @@ func (bifrost *Bifrost) ResponsesRetrieveStreamRequest(ctx *schemas.BifrostConte
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 	if req.Provider == "" {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
@@ -1424,9 +1439,6 @@ func (bifrost *Bifrost) ResponsesDeleteRequest(ctx *schemas.BifrostContext, req 
 				RequestType: schemas.ResponsesDeleteRequest,
 			},
 		}
-	}
-	if ctx == nil {
-		ctx = bifrost.ctx
 	}
 	if req.Provider == "" {
 		return nil, &schemas.BifrostError{
@@ -1474,9 +1486,6 @@ func (bifrost *Bifrost) ResponsesCancelRequest(ctx *schemas.BifrostContext, req 
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 	if req.Provider == "" {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
@@ -1522,9 +1531,6 @@ func (bifrost *Bifrost) ResponsesInputItemsRequest(ctx *schemas.BifrostContext, 
 				RequestType: schemas.ResponsesInputItemsRequest,
 			},
 		}
-	}
-	if ctx == nil {
-		ctx = bifrost.ctx
 	}
 	if req.Provider == "" {
 		return nil, &schemas.BifrostError{
@@ -2662,9 +2668,6 @@ func (bifrost *Bifrost) BatchCreateRequest(ctx *schemas.BifrostContext, req *sch
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 
 	provider := bifrost.getProviderByKey(req.Provider)
 	if provider == nil {
@@ -2705,9 +2708,6 @@ func (bifrost *Bifrost) BatchListRequest(ctx *schemas.BifrostContext, req *schem
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.BatchListRequest
@@ -2745,9 +2745,6 @@ func (bifrost *Bifrost) BatchRetrieveRequest(ctx *schemas.BifrostContext, req *s
 				Message: "batch_id is required for batch retrieve request",
 			},
 		}
-	}
-	if ctx == nil {
-		ctx = bifrost.ctx
 	}
 
 	bifrostReq := bifrost.getBifrostRequest()
@@ -2787,9 +2784,6 @@ func (bifrost *Bifrost) BatchCancelRequest(ctx *schemas.BifrostContext, req *sch
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.BatchCancelRequest
@@ -2827,9 +2821,6 @@ func (bifrost *Bifrost) BatchDeleteRequest(ctx *schemas.BifrostContext, req *sch
 				Message: "batch_id is required for batch delete request",
 			},
 		}
-	}
-	if ctx == nil {
-		ctx = bifrost.ctx
 	}
 
 	bifrostReq := bifrost.getBifrostRequest()
@@ -2879,9 +2870,6 @@ func (bifrost *Bifrost) BatchResultsRequest(ctx *schemas.BifrostContext, req *sc
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.BatchResultsRequest
@@ -2919,7 +2907,7 @@ func (bifrost *Bifrost) FileUploadRequest(ctx *schemas.BifrostContext, req *sche
 		}
 	}
 
-	if len(req.File) == 0 && req.Provider != schemas.Vertex {
+	if len(req.File) == 0 && req.FileSource == nil && req.Provider != schemas.Vertex {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
 			Error: &schemas.ErrorField{
@@ -2930,9 +2918,6 @@ func (bifrost *Bifrost) FileUploadRequest(ctx *schemas.BifrostContext, req *sche
 				Provider:    req.Provider,
 			},
 		}
-	}
-	if ctx == nil {
-		ctx = bifrost.ctx
 	}
 
 	bifrostReq := bifrost.getBifrostRequest()
@@ -2969,9 +2954,6 @@ func (bifrost *Bifrost) FileListRequest(ctx *schemas.BifrostContext, req *schema
 				RequestType: schemas.FileListRequest,
 			},
 		}
-	}
-	if ctx == nil {
-		ctx = bifrost.ctx
 	}
 
 	bifrostReq := bifrost.getBifrostRequest()
@@ -3011,9 +2993,6 @@ func (bifrost *Bifrost) FileRetrieveRequest(ctx *schemas.BifrostContext, req *sc
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.FileRetrieveRequest
@@ -3051,9 +3030,6 @@ func (bifrost *Bifrost) FileDeleteRequest(ctx *schemas.BifrostContext, req *sche
 				Message: "file_id is required for file delete request",
 			},
 		}
-	}
-	if ctx == nil {
-		ctx = bifrost.ctx
 	}
 
 	bifrostReq := bifrost.getBifrostRequest()
@@ -3093,9 +3069,6 @@ func (bifrost *Bifrost) FileContentRequest(ctx *schemas.BifrostContext, req *sch
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.FileContentRequest
@@ -3119,9 +3092,6 @@ func (bifrost *Bifrost) CachedContentCreateRequest(ctx *schemas.BifrostContext, 
 	if req.Model == "" {
 		return nil, &schemas.BifrostError{IsBifrostError: false, Error: &schemas.ErrorField{Message: "model is required for cached content create request"}}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.CachedContentCreateRequest
 	bifrostReq.CachedContentCreateRequest = req
@@ -3139,9 +3109,6 @@ func (bifrost *Bifrost) CachedContentListRequest(ctx *schemas.BifrostContext, re
 	}
 	if req.Provider == "" {
 		return nil, &schemas.BifrostError{IsBifrostError: false, Error: &schemas.ErrorField{Message: "provider is required for cached content list request"}}
-	}
-	if ctx == nil {
-		ctx = bifrost.ctx
 	}
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.CachedContentListRequest
@@ -3164,9 +3131,6 @@ func (bifrost *Bifrost) CachedContentRetrieveRequest(ctx *schemas.BifrostContext
 	if req.Name == "" {
 		return nil, &schemas.BifrostError{IsBifrostError: false, Error: &schemas.ErrorField{Message: "name is required for cached content retrieve request"}}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.CachedContentRetrieveRequest
 	bifrostReq.CachedContentRetrieveRequest = req
@@ -3188,9 +3152,6 @@ func (bifrost *Bifrost) CachedContentUpdateRequest(ctx *schemas.BifrostContext, 
 	if req.Name == "" {
 		return nil, &schemas.BifrostError{IsBifrostError: false, Error: &schemas.ErrorField{Message: "name is required for cached content update request"}}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.CachedContentUpdateRequest
 	bifrostReq.CachedContentUpdateRequest = req
@@ -3211,9 +3172,6 @@ func (bifrost *Bifrost) CachedContentDeleteRequest(ctx *schemas.BifrostContext, 
 	}
 	if req.Name == "" {
 		return nil, &schemas.BifrostError{IsBifrostError: false, Error: &schemas.ErrorField{Message: "name is required for cached content delete request"}}
-	}
-	if ctx == nil {
-		ctx = bifrost.ctx
 	}
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.CachedContentDeleteRequest
@@ -3290,11 +3248,11 @@ func (bifrost *Bifrost) PassthroughStream(
 // no provider config on the standalone path, so the default is false and only the per-request
 // override is honored, mirroring the per-request half of the LLM pipeline's logic.
 //
-// Callers must only pass request-scoped contexts, never the shared instance context
-// (bifrost.ctx): SetValue mutates the receiver's value map, so writing here would stamp the
-// flag onto state shared by unrelated calls. Nil-ctx standalone executions therefore skip this
-// entirely — consumers treat a missing key as false, and the per-request override keys can
-// never be present on the instance context, so the outcome is identical.
+// Callers must only pass request-scoped contexts (caller-supplied or allocated via
+// newRequestContext), never the shared instance context (bifrost.ctx): SetValue mutates the
+// receiver's value map, so writing on a shared context would stamp the flag onto state shared
+// by unrelated calls. Nil-ctx standalone executions run on an isolated context from
+// newRequestContext, so they safely record the same explicit default here.
 func ensureMCPRawStorageContext(ctx *schemas.BifrostContext) {
 	if ctx == nil {
 		return
@@ -3330,13 +3288,13 @@ func ensureMCPTracerContext(ctx *schemas.BifrostContext, tracer schemas.Tracer) 
 // real work — request pooling, plugin gate (PreMCPHook / PostMCPHook), short-circuit
 // handling, error enrichment — lives on MCPManager.ExecuteChatTool.
 func (bifrost *Bifrost) ExecuteChatMCPTool(ctx *schemas.BifrostContext, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
-	if ctx == nil {
-		ctx = bifrost.ctx
-	} else {
-		ensureMCPRawStorageContext(ctx)
-		ensureMCPTracerContext(ctx, bifrost.getTracer())
-		bifrost.setModelCatalogOnContext(ctx)
+	ctx, cancelCtx := bifrost.newRequestContext(ctx)
+	if cancelCtx != nil {
+		defer cancelCtx()
 	}
+	ensureMCPRawStorageContext(ctx)
+	ensureMCPTracerContext(ctx, bifrost.getTracer())
+	bifrost.setModelCatalogOnContext(ctx)
 	if bifrost.MCPManager == nil {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
@@ -3350,13 +3308,13 @@ func (bifrost *Bifrost) ExecuteChatMCPTool(ctx *schemas.BifrostContext, toolCall
 // ExecuteResponsesMCPTool executes an MCP tool call and returns the result as a responses
 // message. Thin delegator — see ExecuteChatMCPTool for the rationale.
 func (bifrost *Bifrost) ExecuteResponsesMCPTool(ctx *schemas.BifrostContext, toolCall *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError) {
-	if ctx == nil {
-		ctx = bifrost.ctx
-	} else {
-		ensureMCPRawStorageContext(ctx)
-		ensureMCPTracerContext(ctx, bifrost.getTracer())
-		bifrost.setModelCatalogOnContext(ctx)
+	ctx, cancelCtx := bifrost.newRequestContext(ctx)
+	if cancelCtx != nil {
+		defer cancelCtx()
 	}
+	ensureMCPRawStorageContext(ctx)
+	ensureMCPTracerContext(ctx, bifrost.getTracer())
+	bifrost.setModelCatalogOnContext(ctx)
 	if bifrost.MCPManager == nil {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
@@ -3393,9 +3351,6 @@ func (bifrost *Bifrost) ContainerCreateRequest(ctx *schemas.BifrostContext, req 
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.ContainerCreateRequest
@@ -3425,9 +3380,6 @@ func (bifrost *Bifrost) ContainerListRequest(ctx *schemas.BifrostContext, req *s
 				Message: "provider is required for container list request",
 			},
 		}
-	}
-	if ctx == nil {
-		ctx = bifrost.ctx
 	}
 
 	bifrostReq := bifrost.getBifrostRequest()
@@ -3467,9 +3419,6 @@ func (bifrost *Bifrost) ContainerRetrieveRequest(ctx *schemas.BifrostContext, re
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.ContainerRetrieveRequest
@@ -3507,9 +3456,6 @@ func (bifrost *Bifrost) ContainerDeleteRequest(ctx *schemas.BifrostContext, req 
 				Message: "container_id is required for container delete request",
 			},
 		}
-	}
-	if ctx == nil {
-		ctx = bifrost.ctx
 	}
 
 	bifrostReq := bifrost.getBifrostRequest()
@@ -3557,9 +3503,6 @@ func (bifrost *Bifrost) ContainerFileCreateRequest(ctx *schemas.BifrostContext, 
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.ContainerFileCreateRequest
@@ -3597,9 +3540,6 @@ func (bifrost *Bifrost) ContainerFileListRequest(ctx *schemas.BifrostContext, re
 				Message: "container_id is required for container file list request",
 			},
 		}
-	}
-	if ctx == nil {
-		ctx = bifrost.ctx
 	}
 
 	bifrostReq := bifrost.getBifrostRequest()
@@ -3647,9 +3587,6 @@ func (bifrost *Bifrost) ContainerFileRetrieveRequest(ctx *schemas.BifrostContext
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.ContainerFileRetrieveRequest
@@ -3687,9 +3624,6 @@ func (bifrost *Bifrost) LiveSessionContentRequest(ctx *schemas.BifrostContext, r
 				Message: "session_id is required for live content request",
 			},
 		}
-	}
-	if ctx == nil {
-		ctx = bifrost.ctx
 	}
 
 	bifrostReq := bifrost.getBifrostRequest()
@@ -3737,9 +3671,6 @@ func (bifrost *Bifrost) ContainerFileContentRequest(ctx *schemas.BifrostContext,
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
 
 	bifrostReq := bifrost.getBifrostRequest()
 	bifrostReq.RequestType = schemas.ContainerFileContentRequest
@@ -3785,9 +3716,6 @@ func (bifrost *Bifrost) ContainerFileDeleteRequest(ctx *schemas.BifrostContext, 
 				Message: "file_id is required for container file delete request",
 			},
 		}
-	}
-	if ctx == nil {
-		ctx = bifrost.ctx
 	}
 
 	bifrostReq := bifrost.getBifrostRequest()
@@ -4566,13 +4494,6 @@ func (bifrost *Bifrost) GetDropExcessRequests() bool {
 	return bifrost.dropExcessRequests.Load()
 }
 
-// UpdateDropExcessRequests updates the DropExcessRequests setting at runtime.
-// This allows for hot-reloading of this configuration value.
-func (bifrost *Bifrost) UpdateDropExcessRequests(value bool) {
-	bifrost.dropExcessRequests.Store(value)
-	bifrost.logger.Info("drop_excess_requests updated to: %v", value)
-}
-
 // UpdateUsageEstimationTokenizers sets, at runtime, the embedded tokenizer
 // vocabularies a cancelled stream's usage is estimated with.
 func (bifrost *Bifrost) UpdateUsageEstimationTokenizers(families []string) {
@@ -4782,31 +4703,23 @@ func (bifrost *Bifrost) GetMCPServerInstructions(ctx *schemas.BifrostContext) st
 	return bifrost.MCPManager.GetAggregatedServerInstructions(ctx)
 }
 
-// AddMCPClient adds a new MCP client to the Bifrost instance.
-// This allows for dynamic MCP client management at runtime.
-//
-// Parameters:
-//   - config: MCP client configuration
-//
-// Returns:
-//   - error: Any registration error
-//
-// Example:
-//
-//	err := bifrost.AddMCPClient(ctx, &schemas.MCPClientConfig{
-//	    Name: "my-mcp-client",
-//	    ConnectionType: schemas.MCPConnectionTypeHTTP,
-//	    ConnectionString: &url,
-//	})
-//
-// ConnectConfiguredMCPClients dials the MCP clients supplied to Init. Construction
-// no longer auto-connects, so callers invoke this after all plugins are registered
-// (so every PreMCPConnectionHook participates in the connection). It returns once
-// every client has been attempted; onClientDone, when not nil, is called as each
-// attempt finishes, one call at a time, so a caller running the dial in the
-// background can act on each client as soon as it is ready. No-op if MCP is not
-// configured.
+// ConnectConfiguredMCPClients dials the MCP clients the Account lists. Construction never
+// connects, so callers invoke this after all plugins are registered (so every
+// PreMCPConnectionHook participates in the connection). It returns once every client has been
+// attempted; onClientDone, when not nil, is called as each attempt finishes, one call at a time,
+// so a caller running the dial in the background can act on each client as soon as it is ready.
+// No-op when the Account lists none.
 func (bifrost *Bifrost) ConnectConfiguredMCPClients(ctx context.Context, onClientDone func(clientID string)) {
+	ids, err := bifrost.account.GetConfiguredMCPClients()
+	if err != nil {
+		bifrost.logger.Warn("failed to list the configured MCP clients: %v", err)
+		return
+	}
+	if len(ids) == 0 {
+		return
+	}
+	// Init creates the manager only with an mcp block; clients the Account lists need one too.
+	bifrost.ensureLazyMCPManager()
 	if bifrost.MCPManager != nil {
 		bifrost.MCPManager.ConnectConfiguredClients(ctx, onClientDone)
 	}
@@ -4818,7 +4731,6 @@ func (bifrost *Bifrost) ConnectConfiguredMCPClients(ctx context.Context, onClien
 // client added at runtime synthesizes its server exactly as a boot-time one would.
 func (bifrost *Bifrost) lazyMCPConfig() schemas.MCPConfig {
 	return schemas.MCPConfig{
-		ClientConfigs: []*schemas.MCPClientConfig{},
 		PluginPipelineProvider: func() interface{} {
 			return bifrost.getPluginPipeline()
 		},
@@ -4862,14 +4774,20 @@ func (bifrost *Bifrost) ensureLazyMCPManager() {
 		if bifrost.MCPManager != nil {
 			return
 		}
-		bifrost.MCPManager = mcp.NewMCPManager(bifrost.ctx, bifrost.lazyMCPConfig(), bifrost.mcpCredStore, bifrost.logger, starlark.NewStarlarkCodeMode(nil, bifrost.logger))
+		bifrost.MCPManager = mcp.NewMCPManager(bifrost.ctx, bifrost.lazyMCPConfig(), bifrost.account, bifrost.mcpCredStore, bifrost.logger, starlark.NewStarlarkCodeMode(nil, bifrost.logger))
 		if bifrost.mcpDiscoveryChangeCallback != nil {
 			bifrost.MCPManager.SetDiscoveryChangeCallback(bifrost.mcpDiscoveryChangeCallback)
 		}
 	})
 }
 
-func (bifrost *Bifrost) AddMCPClient(ctx context.Context, config *schemas.MCPClientConfig) error {
+// AddMCPClient connects the MCP client with this ID at runtime. Its configuration is read from
+// the Account, so add it there first; the Account must serve it for as long as the client stays.
+//
+// Example:
+//
+//	err := bifrost.AddMCPClient(ctx, "my-mcp-client-id")
+func (bifrost *Bifrost) AddMCPClient(ctx context.Context, id string) error {
 	// Initialize with empty config - client will be added via AddClient below
 	bifrost.ensureLazyMCPManager()
 
@@ -4878,7 +4796,7 @@ func (bifrost *Bifrost) AddMCPClient(ctx context.Context, config *schemas.MCPCli
 		return fmt.Errorf("MCP manager is not initialized")
 	}
 
-	return bifrost.MCPManager.AddClient(ctx, config)
+	return bifrost.MCPManager.AddClient(ctx, id)
 }
 
 // RemoveMCPClient removes an MCP client from the Bifrost instance.
@@ -4945,36 +4863,27 @@ func (bifrost *Bifrost) SetMCPManager(manager mcp.MCPManagerInterface) {
 	}
 }
 
-// UpdateMCPClient updates the MCP client.
-// This allows for dynamic MCP client tool management at runtime.
-//
-// Parameters:
-//   - id: ID of the client to edit
-//   - updatedConfig: Updated MCP client configuration
-//
-// Returns:
-//   - error: Any edit error
+// UpdateMCPClient applies an edit to the MCP client with this ID at runtime. The edited
+// configuration is read from the Account, so change it there first.
 //
 // Example:
 //
-//	err := bifrost.UpdateMCPClient("my-mcp-client-id", schemas.MCPClientConfig{
-//	    Name:           "my-mcp-client-name",
-//	    ToolsToExecute: []string{"tool1", "tool2"},
-//	})
-func (bifrost *Bifrost) UpdateMCPClient(id string, updatedConfig *schemas.MCPClientConfig) error {
+//	err := bifrost.UpdateMCPClient("my-mcp-client-id")
+func (bifrost *Bifrost) UpdateMCPClient(id string) error {
 	if bifrost.MCPManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
 
-	return bifrost.MCPManager.UpdateClient(id, updatedConfig)
+	return bifrost.MCPManager.UpdateClient(id)
 }
 
-// UpdateMCPClientCredentials reconnects an existing MCP client using updated headers
-func (bifrost *Bifrost) UpdateMCPClientCredentials(id string, newConfig *schemas.MCPClientConfig) error {
+// UpdateMCPClientCredentials reconnects an existing MCP client with the credentials its
+// configuration in the Account now holds, so change them there first.
+func (bifrost *Bifrost) UpdateMCPClientCredentials(id string) error {
 	if bifrost.MCPManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
-	return bifrost.MCPManager.UpdateClientCredentials(id, newConfig)
+	return bifrost.MCPManager.UpdateClientCredentials(id)
 }
 
 // ReconnectMCPClient attempts to reconnect an MCP client if it is disconnected.
@@ -5026,25 +4935,6 @@ func (bifrost *Bifrost) CloseAndMarkNeedsReauth(id string) error {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
 	return bifrost.MCPManager.CloseAndMarkNeedsReauth(id)
-}
-
-// DisableMCPClient shuts down an MCP client's connection, health monitor, and tool
-// syncer without removing it. The client entry is kept in a "disabled" state so it
-// can be re-enabled via EnableMCPClient.
-func (bifrost *Bifrost) DisableMCPClient(id string) error {
-	if bifrost.MCPManager == nil {
-		return fmt.Errorf("mcp is not configured in this bifrost instance")
-	}
-	return bifrost.MCPManager.DisableClient(id)
-}
-
-// EnableMCPClient reconnects a previously disabled MCP client and restarts its
-// health monitor and tool syncer.
-func (bifrost *Bifrost) EnableMCPClient(id string) error {
-	if bifrost.MCPManager == nil {
-		return fmt.Errorf("mcp is not configured in this bifrost instance")
-	}
-	return bifrost.MCPManager.EnableClient(id)
 }
 
 // VerifyPerUserOAuthConnection delegates to the MCP manager to verify an MCP
@@ -5291,6 +5181,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 		return byteplus.NewBytePlusProvider(config, bifrost.logger)
 	case schemas.Baseten:
 		return baseten.NewBasetenProvider(config, bifrost.logger)
+	case schemas.Kimchi:
+		return kimchi.NewKimchiProvider(config, bifrost.logger)
 	case schemas.Cloudflare:
 		return cloudflare.NewCloudflareProvider(config, bifrost.logger)
 	case schemas.Gemini:
@@ -5299,6 +5191,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 		return openrouter.NewOpenRouterProvider(config, bifrost.logger), nil
 	case schemas.Elevenlabs:
 		return elevenlabs.NewElevenlabsProvider(config, bifrost.logger), nil
+	case schemas.Soniox:
+		return soniox.NewSonioxProvider(config, bifrost.logger)
 	case schemas.Nebius:
 		return nebius.NewNebiusProvider(config, bifrost.logger)
 	case schemas.Runcrate:
@@ -5313,6 +5207,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 		return vllm.NewVLLMProvider(config, bifrost.logger)
 	case schemas.Runway:
 		return runway.NewRunwayProvider(config, bifrost.logger)
+	case schemas.MachGen:
+		return machgen.NewMachGenProvider(config, bifrost.logger)
 	case schemas.Runware:
 		return runware.NewRunwareProvider(config, bifrost.logger)
 	case schemas.Fireworks:
@@ -5434,10 +5330,24 @@ func (bifrost *Bifrost) GetProviderByKey(providerKey schemas.ModelProvider) sche
 // AllowedRequests gates such as realtime-only support.
 // additionalModels narrows the pool to keys that also serve those models, for sessions where the
 // provider calls several models on one key (GPT Live's voice model and its Responses backend).
+// The chosen key's content-logging decision is stamped on the caller's context.
 func (bifrost *Bifrost) SelectKeyForProviderRequestType(ctx *schemas.BifrostContext, requestType schemas.RequestType, providerKey schemas.ModelProvider, model string, additionalModels ...string) (schemas.Key, error) {
+	requestCtx := ctx
 	if ctx == nil {
 		ctx = bifrost.ctx
 	}
+	key, err := bifrost.selectKeyForProviderRequestType(ctx, requestType, providerKey, model, additionalModels...)
+	// The session's turns are logged on the caller's context, so the key's content-logging decision
+	// is stamped there. Never on bifrost.ctx: that context outlives every request.
+	if err == nil && requestCtx != nil && key.DisableContentLogging != nil {
+		schemas.StampContentLoggingDecision(requestCtx, schemas.BifrostContextKeyProviderKeyDisableContentLogging, *key.DisableContentLogging)
+	}
+	return key, err
+}
+
+// selectKeyForProviderRequestType picks the key SelectKeyForProviderRequestType returns, without
+// stamping anything on the context.
+func (bifrost *Bifrost) selectKeyForProviderRequestType(ctx *schemas.BifrostContext, requestType schemas.RequestType, providerKey schemas.ModelProvider, model string, additionalModels ...string) (schemas.Key, error) {
 	baseProvider := bifrost.baseProviderType(providerKey)
 	supportedKeys, canRotate, err := bifrost.selectKeyFromProviderForModelWithPool(ctx, requestType, providerKey, model, baseProvider, additionalModels...)
 	if err != nil {
@@ -5494,6 +5404,13 @@ func (bifrost *Bifrost) ComputeRawStorageForProvider(ctx *schemas.BifrostContext
 	return effectiveStore
 }
 
+// RawErrorsOnlyForProvider reports whether the provider's raw_request_response_mode is
+// errors_only, for callers that bypass the normal inference path (realtime sessions).
+func (bifrost *Bifrost) RawErrorsOnlyForProvider(providerKey schemas.ModelProvider) bool {
+	config, err := bifrost.account.GetConfigForProvider(providerKey)
+	return err == nil && config != nil && config.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly
+}
+
 // WSStreamHooks holds the post-hook runner and cleanup function returned by RunStreamPreHooks.
 // Call PostHookRunner for each streaming chunk, setting StreamEndIndicator on the final chunk.
 // Call Cleanup when done to release the pipeline back to the pool.
@@ -5503,6 +5420,7 @@ type WSStreamHooks struct {
 	PostHookRunner       schemas.PostHookRunner
 	Cleanup              func()
 	ShortCircuitResponse *schemas.BifrostResponse
+	Request              *schemas.BifrostRequest // the request as the pre-hooks left it; a relay forwards a body plugins rewrote from here
 }
 
 // RealtimeTurnHooks mirrors RunStreamPreHooks but is explicitly scoped to a
@@ -5522,8 +5440,9 @@ type RealtimeTurnHooks struct {
 // and the pipeline continues to the next plugin (same semantics as RunLLMPreHooks). Callers
 // should validate req.Provider after this returns if a provider is required.
 func (bifrost *Bifrost) RunPreRequestHooks(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) {
-	if ctx == nil {
-		ctx = bifrost.ctx
+	ctx, cancelCtx := bifrost.newRequestContext(ctx)
+	if cancelCtx != nil {
+		defer cancelCtx()
 	}
 
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
@@ -5544,9 +5463,7 @@ func (bifrost *Bifrost) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sch
 // and returns a PostHookRunner for per-chunk post-processing.
 // Used by WebSocket handlers that bypass the normal inference path but still need plugin hooks.
 func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*WSStreamHooks, *schemas.BifrostError) {
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
+	ctx, cancelCtx := bifrost.newRequestContext(ctx)
 
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
 		ctx.SetValue(schemas.BifrostContextKeyRequestID, uuid.New().String())
@@ -5577,6 +5494,9 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 			tracer.CleanupStreamAccumulator(traceID)
 		}
 		bifrost.releasePluginPipeline(pipeline)
+		if cancelCtx != nil {
+			cancelCtx()
+		}
 	}
 
 	// Capture provider/model from the original request for early-exit paths below.
@@ -5585,6 +5505,8 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 	// no-ops by design; proper request metadata is preserved and tampering is discouraged.
 	reqProvider, reqModel, _ := req.GetRequestFields()
 
+	requestStartedAt := time.Now()
+	ctx.SetValue(schemas.BifrostContextKeyRequestStartTime, requestStartedAt)
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
 	if preReq == nil && shortCircuit == nil {
 		bifrostErr := newBifrostErrorFromMsg("bifrost request after plugin hooks cannot be nil")
@@ -5642,6 +5564,7 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 
 	wsProvider, wsModel, _ := preReq.GetRequestFields()
 	postHookRunner := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		ctx.SetValue(schemas.BifrostContextKeyRequestStartTime, requestStartedAt)
 		// Populate extra fields before RunPostLLMHooks so plugins (e.g. logging)
 		// can read requestType/provider/model from the chunk or error.
 		if result != nil {
@@ -5669,6 +5592,7 @@ func (bifrost *Bifrost) RunStreamPreHooks(ctx *schemas.BifrostContext, req *sche
 	return &WSStreamHooks{
 		PostHookRunner: postHookRunner,
 		Cleanup:        cleanup,
+		Request:        preReq,
 	}, nil
 }
 
@@ -5683,9 +5607,7 @@ func (bifrost *Bifrost) RunRealtimeTurnPreHooks(ctx *schemas.BifrostContext, req
 		bifrostErr.ExtraFields.RequestType = schemas.RealtimeRequest
 		return nil, bifrostErr
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
-	}
+	ctx, cancelCtx := bifrost.newRequestContext(ctx)
 
 	if _, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); !ok {
 		ctx.SetValue(schemas.BifrostContextKeyRequestID, uuid.New().String())
@@ -5711,9 +5633,23 @@ func (bifrost *Bifrost) RunRealtimeTurnPreHooks(ctx *schemas.BifrostContext, req
 			tracer.CleanupStreamAccumulator(traceID)
 		}
 		bifrost.releasePluginPipeline(pipeline)
+		if cancelCtx != nil {
+			cancelCtx()
+		}
 	}
 	provider, model, _ := req.GetRequestFields()
 
+	requestStartedAt, _ := ctx.Value(schemas.BifrostContextKeyStreamStartTime).(time.Time)
+	if req.RequestType == schemas.LiveRequest {
+		// All billing units in a Live session share one log row.
+		if sessionStartedAt, ok := ctx.Value(schemas.BifrostContextKeyRequestStartTime).(time.Time); ok {
+			requestStartedAt = sessionStartedAt
+		}
+	}
+	if requestStartedAt.IsZero() {
+		requestStartedAt = time.Now()
+	}
+	ctx.SetValue(schemas.BifrostContextKeyRequestStartTime, requestStartedAt)
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
 	if preReq == nil && shortCircuit == nil {
 		bifrostErr := newBifrostErrorFromMsg("bifrost request after plugin hooks cannot be nil")
@@ -5762,6 +5698,7 @@ func (bifrost *Bifrost) RunRealtimeTurnPreHooks(ctx *schemas.BifrostContext, req
 
 	return &RealtimeTurnHooks{
 		PostHookRunner: func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			ctx.SetValue(schemas.BifrostContextKeyRequestStartTime, requestStartedAt)
 			resolvedModel := model
 			// Live admits aliases before selecting its session key; the meter supplies the
 			// pinned key's resolution when the unit settles, as normal inference does.
@@ -6066,6 +6003,70 @@ func populateLatencyExtraFields(ctx *schemas.BifrostContext, resp *schemas.Bifro
 	}
 }
 
+// shutdownCancelContext forwards cancellation and deadline from bifrost.ctx
+// without exposing any values stored on the instance or Init parent context,
+// ensuring nil-context SDK calls start with clean request and trace state.
+type shutdownCancelContext struct {
+	parent context.Context
+}
+
+func (c shutdownCancelContext) Deadline() (time.Time, bool) { return c.parent.Deadline() }
+func (c shutdownCancelContext) Done() <-chan struct{}       { return c.parent.Done() }
+func (c shutdownCancelContext) Err() error                  { return c.parent.Err() }
+func (c shutdownCancelContext) Value(any) any               { return nil }
+
+// newRequestContext returns ctx unchanged with a nil cancel func when
+// caller-supplied, or allocates a fresh request-scoped BifrostContext anchored
+// to bifrost.ctx cancellation along with its Cancel function so callers can
+// release the underlying cancellation watcher once the operation finishes.
+func (bifrost *Bifrost) newRequestContext(ctx *schemas.BifrostContext) (*schemas.BifrostContext, func()) {
+	if ctx != nil {
+		return ctx, nil
+	}
+	var reqCtx *schemas.BifrostContext
+	if bifrost.ctx == nil {
+		reqCtx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	} else {
+		reqCtx = schemas.NewBifrostContext(shutdownCancelContext{parent: bifrost.ctx}, schemas.NoDeadline)
+	}
+	return reqCtx, func() { reqCtx.Cancel() }
+}
+
+// liveContentCancelBody transfers ownership of a nil-context call's cancellation
+// function onto LiveContentResponse.Body so the request context stays live while the
+// caller reads the recording, and is canceled once Body.Close finishes. If closed
+// before EOF, ending the context first lets LargeResponseReader abandon the stream
+// instead of draining an unconsumed recording.
+type liveContentCancelBody struct {
+	io.ReadCloser
+	cancelOnce sync.Once
+	cancel     func()
+	eof        atomic.Bool
+}
+
+func (b *liveContentCancelBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		b.eof.Store(true)
+	}
+	return n, err
+}
+
+func (b *liveContentCancelBody) Close() error {
+	if !b.eof.Load() {
+		b.endContext()
+	}
+	err := b.ReadCloser.Close()
+	b.endContext()
+	return err
+}
+
+func (b *liveContentCancelBody) endContext() {
+	if b.cancel != nil {
+		b.cancelOnce.Do(b.cancel)
+	}
+}
+
 // handleRequest handles the request to the provider based on the request type
 // It handles plugin hooks, request validation, response processing, and fallback providers.
 // If the primary provider fails, it will try each fallback provider in order until one succeeds.
@@ -6074,9 +6075,19 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	defer bifrost.releaseBifrostRequest(req)
 	provider, model, fallbacks := req.GetRequestFields()
 
-	// Handle nil context early to prevent blocking
-	if ctx == nil {
-		ctx = bifrost.ctx
+	// Derive an isolated request context anchored to instance shutdown when omitted.
+	ctx, cancelCtx := bifrost.newRequestContext(ctx)
+	if cancelCtx != nil {
+		defer func() {
+			if resp != nil && resp.LiveContentResponse != nil && resp.LiveContentResponse.Body != nil {
+				resp.LiveContentResponse.Body = &liveContentCancelBody{
+					ReadCloser: resp.LiveContentResponse.Body,
+					cancel:     cancelCtx,
+				}
+				return
+			}
+			cancelCtx()
+		}()
 	}
 
 	// What the caller asked for, before any hook rewrites it: the name under which a session
@@ -6099,7 +6110,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		stampRequestedRoute(ctx, requested)
 	}
 
-	// Reset first: bifrost.ctx is shared across every nil-ctx caller. A later agent turn
+	// Reset first on turn 1 so a reused caller context starts clean. A later agent turn
 	// keeps turn 1's totals so earlier turns' provider time is not counted as overhead.
 	if continuation == nil {
 		ctx.ResetUpstreamLatency()
@@ -6329,9 +6340,49 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	defer bifrost.releaseBifrostRequest(req)
 	provider, model, fallbacks := req.GetRequestFields()
 
-	// Handle nil context early to prevent blocking
-	if ctx == nil {
-		ctx = bifrost.ctx
+	// Derive an isolated request context anchored to instance shutdown when omitted.
+	ctx, cancelCtx := bifrost.newRequestContext(ctx)
+	if cancelCtx != nil {
+		defer func() {
+			if stream == nil {
+				cancelCtx()
+				return
+			}
+			// Release the internally owned cancellation watcher once the output stream finishes.
+			wrapped := make(chan *schemas.BifrostStreamChunk, cap(stream))
+			rawStream := stream
+			stream = wrapped
+			onDone := bifrost.streamForwarderDoneHook
+			go func() {
+				defer func() {
+					cancelCtx()
+					close(wrapped)
+					if onDone != nil {
+						onDone()
+					}
+				}()
+				for {
+					if ctx.Err() != nil {
+						return
+					}
+					var chunk *schemas.BifrostStreamChunk
+					var ok bool
+					select {
+					case <-ctx.Done():
+						return
+					case chunk, ok = <-rawStream:
+						if !ok {
+							return
+						}
+					}
+					select {
+					case wrapped <- chunk:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}()
+		}()
 	}
 
 	// What the caller asked for, before any hook rewrites it: the name under which a session
@@ -6535,7 +6586,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 
 	// Add MCP tools to request if MCP is configured and requested.
 	// Timed as "miscellaneous": the tool-definition merge sits on no other span.
-	if bifrost.MCPManager != nil {
+	if bifrost.MCPManager != nil && req.SafeguardStage() == 0 {
 		mcpSpan := bifrost.startCoreSpan(ctx, "miscellaneous")
 		req = bifrost.MCPManager.AddToolsToRequest(ctx, req)
 		bifrost.endCoreSpan(mcpSpan)
@@ -7059,11 +7110,11 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 		}
 	}
 
-	select {
-	case stream := <-msg.ResponseStream:
+	onStream := func(stream chan *schemas.BifrostStreamChunk) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 		bifrost.releaseChannelMessage(msg)
 		return stream, nil
-	case bifrostErrVal := <-msg.Err:
+	}
+	onError := func(bifrostErrVal schemas.BifrostError) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 		if bifrostErrVal.Error != nil {
 			bifrost.logger.Debug("error while executing stream request: %s", bifrostErrVal.Error.Message)
 		} else {
@@ -7092,10 +7143,25 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			return newBifrostMessageChan(recoveredResp), nil
 		}
 		return nil, &bifrostErrVal
+	}
+	select {
+	case stream := <-msg.ResponseStream:
+		return onStream(stream)
+	case bifrostErrVal := <-msg.Err:
+		return onError(bifrostErrVal)
 	case <-ctx.Done():
-		// Do NOT releaseChannelMessage here — see the identical note in tryRequest.
-		// Worker still holds msg.ResponseStream/msg.Err; releasing now corrupts the
-		// next request that reuses those pooled channels.
+		if !msg.abandonDelivery() {
+			// The worker claimed delivery first, so the value is (or is about to be)
+			// buffered and only this side will read it. Same handoff as tryRequest.
+			select {
+			case stream := <-msg.ResponseStream:
+				return onStream(stream)
+			case bifrostErrVal := <-msg.Err:
+				return onError(bifrostErrVal)
+			}
+		}
+		// Abandoned: the worker now owns the message and ends the request for plugins.
+		// Do NOT release it here, see the identical note in tryRequest.
 		return nil, newBifrostCtxDoneError(ctx, "while waiting for stream response")
 	}
 }
@@ -7313,7 +7379,14 @@ func executeRequestWithRetries[T any](
 	// natural end of the function. Skipped when attempts == 0: the request
 	// never crossed core's retry-orchestration boundary, so there's nothing
 	// to record.
+	// The binding refusal a drop_block retry answered, kept so a retry the host also refuses
+	// returns this 400 rather than its own; the flag the retry set is cleared on the way out so
+	// a fallback or a reused context starts from the caller's own request.
+	var thinkingBindingErr *schemas.BifrostError
 	defer func() {
+		if thinkingBindingErr != nil {
+			ctx.ClearValue(schemas.BifrostContextKeyThinkingDropBlockRetry)
+		}
 		if attempts <= 0 {
 			return
 		}
@@ -7376,11 +7449,21 @@ func executeRequestWithRetries[T any](
 	// True iff the previous attempt failed on rejected encrypted reasoning and we stripped
 	// it. Used to skip backoff: the payload changed, so there is nothing to wait out.
 	lastWasEncryptedContentStrip := false
+	// True iff the previous attempt was refused as "bound to a different conversation" and the
+	// next one goes out with thinking.block_binding "drop_block"; the payload changes, so there
+	// is nothing to wait out.
+	lastWasThinkingDropBlockRetry := false
+	// True once the request was re-sent with the synthetic structured-output tool; granted once.
+	forcedStructuredOutputTool := false
+	// True iff the previous attempt was a native structured-output request the provider rejected
+	// and the next one goes out with the synthetic tool; the payload changes, so there is nothing
+	// to wait out.
+	lastWasStructuredOutputForceTool := false
 
 	for attempts = 0; attempts <= config.NetworkConfig.MaxRetries+extraAttempts; attempts++ {
 		ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts)
 
-		// Reset the trail on the first attempt so a reused or shared context (bifrost.ctx)
+		// Reset the trail on the first attempt so a reused caller context
 		// doesn't carry over records from a previous request.
 		if keyProvider != nil && attempts == 0 {
 			ctx.SetValue(schemas.BifrostContextKeyAttemptTrail, []schemas.KeyAttemptRecord{})
@@ -7516,6 +7599,13 @@ func executeRequestWithRetries[T any](
 			currentKey = selectedKey
 			ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, currentKey.ID)
 			ctx.SetValue(schemas.BifrostContextKeySelectedKeyName, currentKey.Name)
+			// The key's content-logging decision, for the post-hooks. The stamp merges with any
+			// "off" already recorded, so a key this request was already sent on that turned
+			// content off is not reopened by a retry onto another key, and it is kept on the
+			// failure paths below that clear the selected key.
+			if currentKey.DisableContentLogging != nil {
+				schemas.StampContentLoggingDecision(ctx, schemas.BifrostContextKeyProviderKeyDisableContentLogging, *currentKey.DisableContentLogging)
+			}
 		}
 
 		if attempts > 0 {
@@ -7571,7 +7661,7 @@ func executeRequestWithRetries[T any](
 			// credential swap or a stripped replay.
 			ctxEnded := false
 			stage := "before retry dispatch"
-			if !((lastWasPermanentKeyFailure && keyChanged) || lastWasEncryptedContentStrip) {
+			if !((lastWasPermanentKeyFailure && keyChanged) || lastWasEncryptedContentStrip || lastWasStructuredOutputForceTool || lastWasThinkingDropBlockRetry) {
 				backoff := calculateBackoff(attempts-1, config)
 				logger.Debug("sleeping for %s before retry", backoff)
 				ctxEnded = waitRetryBackoff(ctx, backoff)
@@ -7700,9 +7790,7 @@ func executeRequestWithRetries[T any](
 		// The previous failed stream has drained before reaching this retry; its
 		// stream-end markers and accumulated chunks must not leak into this one.
 		if isStreamRequest && attempts > 0 {
-			ctx.ClearValue(schemas.BifrostContextKeyStreamEndIndicator)
-			ctx.ClearValue(schemas.BifrostContextKeyStreamBodyExhausted)
-			ctx.ClearValue(schemas.BifrostContextKeyStreamParkedAfterFinish)
+			providerUtils.ResetStreamAttemptState(ctx)
 			if traceID, ok := ctx.Value(schemas.BifrostContextKeyTraceID).(string); ok && traceID != "" {
 				tracer.ResetStreamAccumulator(traceID)
 			}
@@ -7914,7 +8002,9 @@ func executeRequestWithRetries[T any](
 		// returns false when there is nothing to strip, so the extra attempt is spent
 		// only on requests that carry a token. Runs once per request.
 		lastWasEncryptedContentStrip = false
-		if !shouldRetry && !strippedEncryptedContent && shouldStripReasoningAfterClientError(bifrostError) &&
+		// Once a drop_block retry is in play the history stays as the client sent it: a strip here
+		// would mint blocks bound to a history the client does not hold (see thinkingBindingErr).
+		if !shouldRetry && !strippedEncryptedContent && thinkingBindingErr == nil && shouldStripReasoningAfterClientError(bifrostError) &&
 			stripUnverifiableReasoning(ctx, req) {
 			strippedEncryptedContent = true
 			lastWasEncryptedContentStrip = true
@@ -7926,6 +8016,34 @@ func executeRequestWithRetries[T any](
 				logger.Warn("upstream returned 400 for a request to %s/%s that replays encrypted reasoning; retrying once without it in case the token is the cause: %s", providerKey, model, errMessage)
 			}
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelWarn, fmt.Sprintf("Stripped unverifiable encrypted reasoning content from the request to %s/%s and retrying once", providerKey, model))
+		}
+
+		// A thinking block "bound to a different conversation" is resent once with
+		// thinking.block_binding "drop_block" (see shouldRetryThinkingWithDropBlock). The flag on
+		// the context is what the provider builders read, for this request only.
+		lastWasThinkingDropBlockRetry = false
+		if !shouldRetry && shouldRetryThinkingWithDropBlock(ctx, req, bifrostError, schemas.ResolveBaseProvider(ctx, providerKey)) {
+			thinkingBindingErr = bifrostError
+			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockRetry, true)
+			lastWasThinkingDropBlockRetry = true
+			extraAttempts++
+			shouldRetry = true
+			logger.Warn("%s/%s refused a replayed thinking block as bound to a different conversation; retrying once with thinking.block_binding drop_block: %s", providerKey, model, errMessage)
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelWarn, fmt.Sprintf("Thinking block bound to a different conversation on %s/%s; re-sending once with thinking.block_binding drop_block", providerKey, model))
+		}
+
+		// A provider marks a native structured-output request whose schema it rejected; the same
+		// request works with the schema as the synthetic tool, so it gets one more attempt on the
+		// same key in that form. Once per request: a body that keeps its native schema cannot loop.
+		lastWasStructuredOutputForceTool = false
+		if !shouldRetry && !forcedStructuredOutputTool && ctx.Value(schemas.BifrostContextKeyStructuredOutputGrammarRetry) == schemas.StructuredOutputGrammarRejected {
+			ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputForceTool)
+			forcedStructuredOutputTool = true
+			lastWasStructuredOutputForceTool = true
+			extraAttempts++
+			shouldRetry = true
+			logger.Warn("%s/%s rejected the native structured-output schema; retrying once with it as a tool: %s", providerKey, model, errMessage)
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelWarn, fmt.Sprintf("Native structured-output schema rejected by %s/%s; re-sending once with the schema as a tool", providerKey, model))
 		}
 
 		if !shouldRetry {
@@ -7996,6 +8114,12 @@ func executeRequestWithRetries[T any](
 	// the function so it runs on every return path, including the early
 	// returns from key-selection or tracer-missing.
 
+	// A drop_block retry the host refused too returns the binding 400 it answered, which
+	// clients that heal act on; a transient failure keeps its own error.
+	if bifrostError != nil && thinkingBindingErr != nil && bifrostError.StatusCode != nil && *bifrostError.StatusCode == 400 {
+		bifrostError = thinkingBindingErr
+	}
+
 	// On final error, clear selected_key so it only reflects a key that actually served a successful response.
 	// The attempt trail is the authoritative record of which keys were tried.
 	if bifrostError != nil && keyProvider != nil {
@@ -8058,32 +8182,108 @@ func disableAnthropicPassthrough(ctx *schemas.BifrostContext) {
 // the request like any other. Gemini keeps it. Vertex keeps it for the models it serves with a
 // Google body (Gemini, Gemma, Imagen, Veo and numeric tuned endpoints), for batch jobs, whose body
 // is the job definition and which Vertex runs for Claude and Llama too, and for file and
-// cached-content requests, which name no model or a Gemini one; a Claude, Mistral or other Model
+// cached-content requests, which name no model or a Gemini one, and for Interactions agents, which
+// Vertex runs on /interactions with the caller's body (responses tells one the model name does
+// not give away); a Claude, Mistral or other Model
 // Garden model on Vertex is sent an Anthropic or OpenAI body, so it is converted. Call
 // this only after key-level alias resolution: the family predicates read the resolved alias.
 // Re-runs per attempt, so a fallback after a Gemini primary is caught. No-op outside the GenAI
 // integration.
-func clearGenAIPassthroughForNonGoogleProvider(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, requestType schemas.RequestType, model string) {
+func clearGenAIPassthroughForNonGoogleProvider(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, requestType schemas.RequestType, model string, responses *schemas.BifrostResponsesRequest) {
 	if integrationType, _ := ctx.Value(schemas.BifrostContextKeyIntegrationType).(string); integrationType != "genai" {
 		return
 	}
 	if baseProvider == schemas.Gemini {
+		restoreGenAIPassthrough(ctx)
 		return
 	}
 	if baseProvider == schemas.Vertex && schemas.GetVertexEndpoint(ctx) != nil {
-		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
-		ctx.ClearValue(schemas.BifrostContextKeyRawRequestBodyTextRewriter)
+		suspendGenAIPassthrough(ctx)
 		return
 	}
+	// A Vertex Interactions read, cancel or delete names no model; it is still Google's own call.
 	if baseProvider == schemas.Vertex &&
 		(isBatchRequestType(requestType) || isFileRequestType(requestType) || isCachedContentRequestType(requestType) ||
+			isResponsesLifecycleRequestType(requestType) ||
+			gemini.IsGeminiInteractionsAgent(model) || gemini.IsGeminiInteractionsAgentRequest(ctx, responses) ||
 			schemas.IsGeminiModelFamily(ctx, model) || schemas.IsGemmaModelFamily(ctx, model) ||
 			schemas.IsImagenModelFamily(ctx, model) || schemas.IsVeoModelFamily(ctx, model) ||
 			schemas.IsAllDigitsASCII(model)) {
+		restoreGenAIPassthrough(ctx)
 		return
+	}
+	suspendGenAIPassthrough(ctx)
+}
+
+// genAITranslationRefusal refuses a translated attempt of a GenAI Interactions request that holds something
+// only Google serves. The route records why when it converts the request; a routing rule or a fallback may
+// pick another provider after that, which would be sent the request without it. A native attempt is never
+// refused. Call it after clearGenAIPassthroughForNonGoogleProvider, which decides which this is.
+func genAITranslationRefusal(ctx *schemas.BifrostContext) *schemas.BifrostError {
+	reason, _ := ctx.Value(schemas.BifrostContextKeyGenAITranslationRefusal).(string)
+	if reason == "" {
+		return nil
+	}
+	if native, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); native {
+		return nil
+	}
+	return providerUtils.NewBifrostBadRequestError(reason)
+}
+
+// genAIPassthroughSuspended holds what a non-Google attempt switched off (the raw-body flag, the
+// guardrail rewriter and the raw-response passthrough override), so a later Google attempt in the
+// same fallback chain gets them back.
+type genAIPassthroughSuspended struct {
+	rewriter       schemas.RawRequestBodyTextRewriter
+	sendBackRaw    *bool
+	overridePassed bool
+}
+
+// genAIPassthroughSuspendedKey stores a genAIPassthroughSuspended on the request context.
+const genAIPassthroughSuspendedKey schemas.BifrostContextKey = "bifrost-genai-passthrough-suspended"
+
+// suspendGenAIPassthrough turns the raw body off for a non-Google attempt, remembering what it
+// turned off. Only a request that had the raw body on is remembered.
+func suspendGenAIPassthrough(ctx *schemas.BifrostContext) {
+	if raw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); raw {
+		if _, saved := ctx.Value(genAIPassthroughSuspendedKey).(*genAIPassthroughSuspended); !saved {
+			rewriter, _ := ctx.Value(schemas.BifrostContextKeyRawRequestBodyTextRewriter).(schemas.RawRequestBodyTextRewriter)
+			suspended := &genAIPassthroughSuspended{rewriter: rewriter}
+			if v, ok := ctx.Value(schemas.BifrostContextKeySendBackRawResponse).(bool); ok {
+				suspended.sendBackRaw = &v
+			}
+			suspended.overridePassed, _ = ctx.Value(schemas.BifrostContextKeyPassthroughOverridesPresent).(bool)
+			ctx.SetValue(genAIPassthroughSuspendedKey, suspended)
+			// A translated attempt sends back no raw response, so the passthrough override that
+			// asked for one goes too, as disableAnthropicPassthrough does.
+			if suspended.overridePassed {
+				ctx.SetValue(schemas.BifrostContextKeySendBackRawResponse, false)
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughOverridesPresent, false)
+			}
+		}
 	}
 	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
 	ctx.ClearValue(schemas.BifrostContextKeyRawRequestBodyTextRewriter)
+}
+
+// restoreGenAIPassthrough turns the raw body back on for a Google attempt that follows a
+// non-Google one. It does nothing for a request whose raw body was never switched off.
+func restoreGenAIPassthrough(ctx *schemas.BifrostContext) {
+	saved, ok := ctx.Value(genAIPassthroughSuspendedKey).(*genAIPassthroughSuspended)
+	if !ok {
+		return
+	}
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	if saved.rewriter != nil {
+		ctx.SetValue(schemas.BifrostContextKeyRawRequestBodyTextRewriter, saved.rewriter)
+	}
+	if saved.overridePassed {
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughOverridesPresent, true)
+		if saved.sendBackRaw != nil {
+			ctx.SetValue(schemas.BifrostContextKeySendBackRawResponse, *saved.sendBackRaw)
+		}
+	}
+	ctx.ClearValue(genAIPassthroughSuspendedKey)
 }
 
 // clearAnthropicPassthroughForUnsupportedStructuredOutput disables Anthropic raw-body passthrough
@@ -8132,6 +8332,8 @@ func applyRawCaptureSignals(ctx *schemas.BifrostContext, config *schemas.Provide
 	//   send_back_raw_request  — include raw request bytes in the client response.
 	//   send_back_raw_response — include raw response bytes in the client response.
 	//   store_raw_request_response — persist raw bytes in log records (logging plugin only).
+	//   raw_request_response_mode — "errors_only" limits all three to failed provider attempts,
+	//     except a side a per-request override asks for.
 	//
 	// Capture is enabled per-side whenever send-back OR store is requested for that side.
 	// Strip flags tell the response path to remove that side's bytes before the payload
@@ -8178,6 +8380,8 @@ func applyRawCaptureSignals(ctx *schemas.BifrostContext, config *schemas.Provide
 	// Step 3: write all internal signals explicitly (never touch the user override keys).
 	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, captureReq)
 	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, captureResp)
+	// errors_only: the success helpers skip a captured side unless the request asked for it.
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, config.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly)
 	ctx.SetValue(schemas.BifrostContextKeyDropRawRequestFromClient, dropReq)
 	ctx.SetValue(schemas.BifrostContextKeyDropRawResponseFromClient, dropResp)
 	// Tells the logging plugin whether to persist raw bytes in log records.
@@ -8202,20 +8406,13 @@ func applyProviderProxySignal(ctx *schemas.BifrostContext, config *schemas.Provi
 func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas.ProviderConfig, pq *ProviderQueue, waitGroup *sync.WaitGroup) {
 	defer waitGroup.Done()
 
-	// Reusable timer for the response/error/stream handoff guard below. One timer per
-	// (long-lived) worker, reset per use, instead of a fresh time.After on every request:
-	// time.After leaks a live timer for the full 5s after each request, piling ~5s worth
-	// of timers on the runtime heap under load. Reset/Stop is race-free on Go 1.23+.
-	deliveryTimer := time.NewTimer(time.Hour)
-	deliveryTimer.Stop()
-	defer deliveryTimer.Stop()
-
 	for {
 		var req *ChannelMessage
 		select {
 		case r := <-pq.queue:
 			req = r
 			bifrost.endQueueWaitSpan(req)
+			schemas.RecordQueueWait(req.Context, time.Since(req.enqueuedAt))
 		case <-pq.done:
 			// Provider is shutting down. Drain any buffered requests and send
 			// back errors so callers are not left blocked on their response channel.
@@ -8279,10 +8476,13 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		bifrost.endCoreSpan(workerSetupSpan)
 
 		// Before key acquisition, so a refused route never touches a key or the upstream.
-		if config.Passthrough != nil && (req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest) &&
-			!passthroughRouteAllowed(config.Passthrough, req.BifrostRequest.PassthroughRequest) {
-			bifrost.sendWorkerError(req, newPassthroughRouteNotAllowedError(provider.GetProviderKey(), req.RequestType, req.BifrostRequest.PassthroughRequest))
-			continue
+		// Without a policy, a virtual-key caller on a built-in provider reaches only the
+		// inference routes of the resolved base type.
+		if req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest {
+			if refusal := passthroughGateError(req.Context, provider.GetProviderKey(), config, baseProvider, req.RequestType, req.BifrostRequest.PassthroughRequest); refusal != nil {
+				bifrost.sendWorkerError(req, *refusal)
+				continue
+			}
 		}
 
 		var keys []schemas.Key
@@ -8340,13 +8540,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// Determine if this is a multi-key batch/file/container operation
 				// BatchCreate, FileUpload and ContainerCreate pick one key; other batch/file/container ops, video listing, and calls addressing a stored response, container or video by id, get every key
 				isMultiKeyBatchOp := isBatchRequestType(req.RequestType) && req.RequestType != schemas.BatchCreateRequest
-				isMultiKeyFileOp := isFileRequestType(req.RequestType) && req.RequestType != schemas.FileUploadRequest
-				isMultiKeyContainerOp := isContainerRequestType(req.RequestType) && req.RequestType != schemas.ContainerCreateRequest && req.RequestType != schemas.ContainerFileCreateRequest
-				isMultiKeyCachedContentOp := isCachedContentRequestType(req.RequestType) && req.RequestType != schemas.CachedContentCreateRequest
 				isKeyScopedLookupOp := isKeyScopedLookupRequest(&req.BifrostRequest)
 				isMultiKeyVideoListOp := req.RequestType == schemas.VideoListRequest
 
-				if isMultiKeyBatchOp || isMultiKeyFileOp || isMultiKeyContainerOp || isMultiKeyCachedContentOp || isKeyScopedLookupOp || isMultiKeyVideoListOp {
+				if passesKeyListToProvider(req.RequestType) || isKeyScopedLookupOp || isMultiKeyVideoListOp {
 					var modelPtr *string
 					if model != "" {
 						modelPtr = &model
@@ -8369,6 +8566,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						})
 						continue
 					}
+					keys = narrowVertexInteractionsKeys(req.Context, baseProvider, req.RequestType, model, keys)
 				} else {
 					// Build the key pool for this request. Selection and rotation are deferred to
 					// executeRequestWithRetries via keyProvider so that each retry attempt can use
@@ -8400,6 +8598,17 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						})
 						continue
 					}
+
+					var placeErr *schemas.BifrostError
+					if supportedKeys, placeErr = narrowContinuationKeys(req.Context, provider, &req.BifrostRequest, supportedKeys); placeErr != nil {
+						placeErr.ExtraFields.Provider = provider.GetProviderKey()
+						placeErr.ExtraFields.RequestType = req.RequestType
+						placeErr.ExtraFields.OriginalModelRequested = model
+						placeErr.ExtraFields.ResolvedModelUsed = model
+						bifrost.sendWorkerError(req, *placeErr)
+						continue
+					}
+					supportedKeys = narrowCallerStorageKeys(req.Context, provider, &req.BifrostRequest, supportedKeys)
 
 					if len(supportedKeys) == 0 {
 						// SkipKeySelection path — keyProvider stays nil, zero Key is used.
@@ -8436,6 +8645,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					}
 				}
 			}
+		} else if passesKeyListToProvider(req.RequestType) {
+			// A keyless provider builds no pool, but these operations loop over the key list and
+			// an empty one makes no call: give them the single zero key inference already runs with.
+			keys = []schemas.Key{{}}
 		}
 
 		originalModelRequested := model
@@ -8476,6 +8689,8 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		var lastAttemptFinalizer func(context.Context)
 		// Set while a failed stream attempt's error is withheld from plugins and no post-hook has ended the request.
 		var heldBackError atomic.Bool
+		// Set once the current attempt's provider goroutine has ended the stream for plugins.
+		var streamEnded atomic.Bool
 
 		// Execute request with retries. For streaming, the plugin pipeline,
 		// postHookRunner, and finalizer are allocated per-attempt inside the
@@ -8507,7 +8722,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// Disable it too when this attempt's provider has no native structured outputs.
 				clearAnthropicPassthroughForUnsupportedStructuredOutput(req.Context, baseProvider, &req.BifrostRequest)
 				// Disable GenAI raw-body passthrough when this attempt's provider isn't Google's.
-				clearGenAIPassthroughForNonGoogleProvider(req.Context, baseProvider, req.RequestType, resolvedModel)
+				clearGenAIPassthroughForNonGoogleProvider(req.Context, baseProvider, req.RequestType, resolvedModel, req.ResponsesRequest)
+				if refusal := genAITranslationRefusal(req.Context); refusal != nil {
+					return nil, refusal
+				}
 				injectedTools := bifrost.injectedToolsForAttempt(req.Context, config, &req.BifrostRequest, baseProvider, resolvedModel)
 				injectedTools = clearAnthropicPassthroughForInjectedTools(req.Context, injectedTools, &req.BifrostRequest)
 				applyRawCaptureSignals(req.Context, config)
@@ -8551,6 +8769,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					isPreamble = azure.IsStreamPreamble
 				}
 				startup := providerUtils.NewStreamStartupState(isPreamble, providerUtils.AttemptAbortFromContext(req.Context) != nil)
+				streamEnded.Store(false)
 				postHookRunner := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 					// Populate extra fields before RunPostLLMHooks so plugins (e.g. logging)
 					// can read requestType/provider/model from the chunk or error.
@@ -8581,6 +8800,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					if IsFinalChunk(ctx) {
 						drainAndAttachPluginLogs(ctx)
 						heldBackError.Store(false)
+						streamEnded.Store(true)
 					}
 					if bifrostErr != nil {
 						bifrostErr.PopulateExtraFields(attemptRequestType, provider.GetProviderKey(), originalModelRequested, attemptResolvedModel)
@@ -8650,7 +8870,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// Disable it too when this attempt's provider has no native structured outputs.
 				clearAnthropicPassthroughForUnsupportedStructuredOutput(req.Context, baseProvider, &req.BifrostRequest)
 				// Disable GenAI raw-body passthrough when this attempt's provider isn't Google's.
-				clearGenAIPassthroughForNonGoogleProvider(req.Context, baseProvider, req.RequestType, resolvedModel)
+				clearGenAIPassthroughForNonGoogleProvider(req.Context, baseProvider, req.RequestType, resolvedModel, req.ResponsesRequest)
+				if refusal := genAITranslationRefusal(req.Context); refusal != nil {
+					return nil, refusal
+				}
 				injectedTools := bifrost.injectedToolsForAttempt(req.Context, config, &req.BifrostRequest, baseProvider, resolvedModel)
 				injectedTools = clearAnthropicPassthroughForInjectedTools(req.Context, injectedTools, &req.BifrostRequest)
 				applyRawCaptureSignals(req.Context, config)
@@ -8706,23 +8929,13 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			bifrost.endCoreSpan(miscSpan)
 			req.sentAt = time.Now()
 
-			if IsStreamRequestType(req.RequestType) {
-				// Streaming takes no part in the claim; its caller keeps a ctx escape
-				// and may already have released the message back to the pool, so the
-				// guarded send stays. Teardown bills via the provider goroutine.
-				deliveryTimer.Reset(5 * time.Second)
-				select {
-				case req.Err <- *bifrostError:
-					// Error sent successfully
-				case <-req.Context.Done():
-					// Client no longer listening, log and continue
-					bifrost.logger.Debug("Client context cancelled while sending error response")
-				case <-deliveryTimer.C:
-					// Timeout to prevent indefinite blocking
-					bifrost.logger.Warn("Timeout while sending error response, client may have disconnected")
-				}
-				deliveryTimer.Stop()
-			} else if !req.claimDelivery() {
+			// The provider goroutine may already have ended this stream for plugins (a billed or
+			// cancelled first-chunk error); whichever side handles the error must not end it again.
+			// Race-free only because executeRequestWithRetries waits on drainDone before returning it.
+			if streamEnded.Load() {
+				req.streamPostHooksRan = true
+			}
+			if !req.claimDelivery() {
 				// tryRequest abandoned the handoff on ctx.Done: it will never read
 				// req.Err and does not touch the message again, so this side owns both
 				// the value and the message. The claim is what makes this deterministic:
@@ -8750,21 +8963,15 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			bifrost.endCoreSpan(miscSpan)
 			req.sentAt = time.Now()
 			if IsStreamRequestType(req.RequestType) {
-				// Send stream with context awareness to prevent deadlock
-				deliveryTimer.Reset(5 * time.Second)
-				select {
-				case req.ResponseStream <- stream:
-					// Stream sent successfully
-				case <-req.Context.Done():
-					// Client no longer listening, log and continue
-					bifrost.logger.Debug("Client context cancelled while sending stream response")
-					drainAbandonedStream(stream)
-				case <-deliveryTimer.C:
-					// Timeout to prevent indefinite blocking
-					bifrost.logger.Warn("Timeout while sending stream response, client may have disconnected")
-					drainAbandonedStream(stream)
+				if !req.claimDelivery() {
+					// tryStreamRequest abandoned the handoff: nobody will read this stream.
+					bifrost.logger.Debug("Client context cancelled before stream handoff")
+					bifrost.drainAbandonedStream(req.Context, stream)
+					bifrost.releaseChannelMessage(req)
+				} else {
+					// Claimed: req.ResponseStream is cap-1 and drained on acquire, so this never blocks (#7308).
+					req.ResponseStream <- stream
 				}
-				deliveryTimer.Stop()
 			} else if !req.claimDelivery() {
 				// tryRequest abandoned the handoff on ctx.Done: it will never read
 				// req.Response (see the error path above for why the claim, not a
@@ -8834,20 +9041,11 @@ func (bifrost *Bifrost) rejectUnqueuedStreamRequest(ctx *schemas.BifrostContext,
 
 // sendWorkerError hands an error the worker produced without a provider call
 // (key discovery failures, the shutdown drain) to the caller under the same
-// ownership rules as a terminal value. A non-streaming caller that already
-// abandoned the handoff on ctx.Done will never read req.Err, so send nothing:
-// run its terminal post-hooks and return the message to the pool instead, exactly
-// as the provider-error path does (#6972). Streaming callers take no part in the
-// claim; their send keeps the ctx.Done escape so an abandoned stream caller can
-// never wedge the worker.
+// ownership rules as a terminal value. A caller that already abandoned the
+// handoff on ctx.Done will never read req.Err, so send nothing: run its terminal
+// post-hooks and return the message to the pool instead, exactly as the
+// provider-error path does (#6972).
 func (bifrost *Bifrost) sendWorkerError(req *ChannelMessage, bifrostError schemas.BifrostError) {
-	if IsStreamRequestType(req.RequestType) {
-		select {
-		case req.Err <- bifrostError:
-		case <-req.Context.Done():
-		}
-		return
-	}
 	if !req.claimDelivery() {
 		bifrost.billAbandonedTerminal(req, nil, &bifrostError)
 		bifrost.releaseChannelMessage(req)
@@ -8858,30 +9056,35 @@ func (bifrost *Bifrost) sendWorkerError(req *ChannelMessage, bifrostError schema
 	req.Err <- bifrostError
 }
 
-// billAbandonedTerminal runs terminal post-LLM hooks for a NON-STREAMING request
-// whose client stopped waiting (tryRequest returned on ctx.Done) after the
+// billAbandonedTerminal runs terminal post-LLM hooks for a request whose client
+// stopped waiting (tryRequest or tryStreamRequest returned on ctx.Done) after the
 // provider had already produced a result or error. Without this, tokens the
-// provider consumed are never billed or logged (non-streaming
-// cancellation). Safety:
-//   - The channel rendezvous guarantees tryRequest did NOT also receive this
-//     value (a value cannot be both delivered and land in the no-receiver
-//     ctx.Done branch), so post-hooks never run twice for one call.
+// provider consumed are never billed or logged, and state plugins opened in
+// PreLLMHook never closes. Safety:
+//   - The handoff claim guarantees the caller did NOT also receive this value,
+//     so post-hooks never run twice for one call.
 //   - The governance tracker additionally dedupes on RequestID+attempt.
-//   - Streaming requests are excluded: their provider goroutine already runs
-//     terminal post-hooks via HandleStreamCancellation.
+//   - A stream's error reaches here only when it never started, so no provider
+//     goroutine will end it; streamPostHooksRan skips one the worker already ended.
 func (bifrost *Bifrost) billAbandonedTerminal(req *ChannelMessage, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {
-	if req == nil || req.Context == nil || IsStreamRequestType(req.RequestType) {
+	if req == nil || req.Context == nil {
 		return
 	}
-	pipeline := bifrost.getPluginPipeline()
-	defer bifrost.releasePluginPipeline(pipeline)
-	pluginCount := len(*bifrost.llmPlugins.Load())
-	if bifrostErr != nil {
-		_, _ = pipeline.RunPostLLMHooks(req.Context, nil, bifrostErr, pluginCount)
-	} else if result != nil {
-		_, _ = pipeline.RunPostLLMHooks(req.Context, result, nil, pluginCount)
+	if IsStreamRequestType(req.RequestType) {
+		if bifrostErr != nil && !req.streamPostHooksRan {
+			_, _ = bifrost.runStreamErrorPostHooks(req.Context, bifrostErr)
+		}
+	} else {
+		pipeline := bifrost.getPluginPipeline()
+		defer bifrost.releasePluginPipeline(pipeline)
+		pluginCount := len(*bifrost.llmPlugins.Load())
+		if bifrostErr != nil {
+			_, _ = pipeline.RunPostLLMHooks(req.Context, nil, bifrostErr, pluginCount)
+		} else if result != nil {
+			_, _ = pipeline.RunPostLLMHooks(req.Context, result, nil, pluginCount)
+		}
+		drainAndAttachPluginLogs(req.Context)
 	}
-	drainAndAttachPluginLogs(req.Context)
 	// Every writer has finished, so complete the trace here: one snapshot, all connectors.
 	bifrost.completeAbandonedTrace(req.Context)
 }
@@ -8902,28 +9105,29 @@ func (bifrost *Bifrost) completeAbandonedTrace(ctx *schemas.BifrostContext) {
 	tracer.CompleteAndFlushTrace(traceID)
 }
 
-// drainAbandonedStream consumes a stream that will never reach the caller, so
-// the provider goroutine feeding it can finish.
-//
-// Both abandonment branches above drop the stream: the client context is done,
-// or the 5s delivery handoff timed out. The provider goroutine on the other end
-// is still producing, and GateSendChunk only escapes on ctx.Done(). On the
-// timeout path the context is still alive, so that goroutine blocks forever on a
-// channel nobody reads. It never reaches its deferred ReleaseStreamingResponse,
-// so its upstream connection is never released and one slot of MaxConnsPerHost
-// is burned for the life of the process.
+// drainAbandonedStream consumes a stream whose caller abandoned the handoff, so
+// the provider goroutine feeding it can finish. Left unread, that goroutine can
+// block on a channel nobody reads, never reach its deferred
+// ReleaseStreamingResponse, and burn one slot of MaxConnsPerHost for good.
 //
 // Draining asynchronously is deliberate: the worker must not wait out the rest
 // of an upstream response before picking up its next request. Post-hooks,
 // billing and the deferred span still run, because the provider goroutine
 // completes normally once unblocked and the chunks are discarded downstream of
-// that work rather than upstream of it.
-func drainAbandonedStream(stream chan *schemas.BifrostStreamChunk) {
+// that work rather than upstream of it. The abandon deferred trace completion,
+// so the trace is completed once the stream closes.
+func (bifrost *Bifrost) drainAbandonedStream(ctx *schemas.BifrostContext, stream chan *schemas.BifrostStreamChunk) {
 	if stream == nil {
+		if ctx != nil {
+			bifrost.completeAbandonedTrace(ctx)
+		}
 		return
 	}
 	go func() {
 		for range stream { //nolint:revive // draining; the chunks are deliberately discarded
+		}
+		if ctx != nil {
+			bifrost.completeAbandonedTrace(ctx)
 		}
 	}()
 }
@@ -8945,17 +9149,127 @@ func drainAbandonedStream(stream chan *schemas.BifrostStreamChunk) {
 // reports. A custom provider surfaces its own key ("my-anthropic"), which no
 // capability switch knows, so gating on it unresolved would answer false and quietly
 // deny injection to every custom provider wrapping a cache_control backend.
+// The same goes for the model: an alias can send an opaque ID (a Bedrock application
+// inference profile), so the gate judges the alias's canonical model instead.
 func promptCacheResponsesRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.ModelProvider, r *schemas.BifrostResponsesRequest) *schemas.BifrostResponsesRequest {
 	if r == nil || config == nil {
 		return r
 	}
 	promptCache := providerUtils.ResolvePromptCacheConfig(ctx, config.PromptCache)
-	if !providerUtils.PromptCacheInjectionEnabled(promptCache, schemas.ResolveBaseProvider(ctx, provider), r.Model) {
+	if !providerUtils.PromptCacheInjectionEnabled(promptCache, schemas.ResolveBaseProvider(ctx, provider), schemas.ResolveCanonicalModel(ctx, r.Model)) {
 		return r
 	}
 	cp := *r
 	cp.Input = providerUtils.InjectResponsesCacheBreakpointsSkipping(promptCache, r.Input, injectedMCPInstructionsResponsesIndex(ctx, r.Input))
 	return &cp
+}
+
+// resolveAdvisorToolAliases applies the attempt key's aliases to advisor tool models, copy-on-write.
+func resolveAdvisorToolAliases(ctx *schemas.BifrostContext, key schemas.Key, r *schemas.BifrostResponsesRequest) *schemas.BifrostResponsesRequest {
+	if r == nil || len(key.Aliases) == 0 {
+		return r
+	}
+	var tools []schemas.ResponsesTool
+	if r.Params != nil {
+		for i := range r.Params.Tools {
+			advisor := r.Params.Tools[i].ResponsesToolAdvisor
+			if advisor == nil {
+				continue
+			}
+			resolved, ok := resolveToolModelAlias(key.Aliases, advisor.Model)
+			if !ok {
+				continue
+			}
+			if tools == nil {
+				tools = slices.Clone(r.Params.Tools)
+			}
+			aliased := *advisor
+			aliased.Model = resolved
+			tools[i].ResponsesToolAdvisor = &aliased
+		}
+	}
+	var raw []byte
+	if useRawBody, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); useRawBody && len(r.RawRequestBody) > 0 {
+		raw = resolveRawAdvisorToolAliases(key.Aliases, r.RawRequestBody)
+	}
+	if tools == nil && raw == nil {
+		return r
+	}
+	cp := *r
+	if tools != nil {
+		params := *r.Params
+		params.Tools = tools
+		cp.Params = &params
+	}
+	if raw != nil {
+		cp.RawRequestBody = raw
+	}
+	return &cp
+}
+
+// resolveRawAdvisorToolAliases returns body with advisor tool models aliased, or nil when none is.
+func resolveRawAdvisorToolAliases(aliases schemas.KeyAliases, body []byte) []byte {
+	tools := providerUtils.GetJSONField(body, "tools")
+	if !tools.IsArray() {
+		return nil
+	}
+	aliasedModel := func(tool gjson.Result) (string, bool) {
+		model := tool.Get("model")
+		if model.Type != gjson.String || !strings.HasPrefix(tool.Get("type").String(), "advisor") {
+			return "", false
+		}
+		return resolveToolModelAlias(aliases, model.Str)
+	}
+	// Find a match before building anything, so a request with no aliased advisor tool allocates
+	// nothing proportional to its tools.
+	matched := false
+	tools.ForEach(func(_, tool gjson.Result) bool {
+		_, matched = aliasedModel(tool)
+		return !matched
+	})
+	if !matched {
+		return nil
+	}
+	// Each aliased tool is rewritten in its own bytes and the tools array is set once, so N advisor
+	// tools cost one body copy rather than N.
+	elems := make([][]byte, 0, len(tools.Array()))
+	failed := false
+	tools.ForEach(func(_, tool gjson.Result) bool {
+		raw := []byte(tool.Raw)
+		if resolved, ok := aliasedModel(tool); ok {
+			updated, err := providerUtils.SetJSONField(raw, "model", resolved)
+			if err != nil {
+				failed = true
+				return false
+			}
+			raw = updated
+		}
+		elems = append(elems, raw)
+		return true
+	})
+	if failed {
+		return nil
+	}
+	out, err := providerUtils.SetRawJSONField(body, "tools", append(append([]byte{'['}, bytes.Join(elems, []byte{','})...), ']'))
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+// resolveToolModelAlias returns the alias model id for a tool's model, matched on its bare name.
+func resolveToolModelAlias(aliases schemas.KeyAliases, model string) (string, bool) {
+	if model == "" {
+		return "", false
+	}
+	if prefixProvider, bare := schemas.ParseModelString(model, ""); prefixProvider != "" {
+		model = bare
+	}
+	aliasConfig := aliases.ResolveConfig(model)
+	if aliasConfig == nil || aliasConfig.ModelID == "" {
+		return "", false
+	}
+	return aliasConfig.ModelID, true
 }
 
 // prepareResponsesRequest returns the Responses request to dispatch for one attempt:
@@ -9029,9 +9343,6 @@ func chatParamsWithoutResponsesEquivalent(p *schemas.ChatParameters) []string {
 	if p.FrequencyPenalty != nil {
 		out = append(out, "frequency_penalty")
 	}
-	if p.LogProbs != nil && *p.LogProbs {
-		out = append(out, "logprobs")
-	}
 	if p.Audio != nil || slices.Contains(p.Modalities, "audio") {
 		out = append(out, "audio")
 	}
@@ -9045,6 +9356,16 @@ func chatParamsWithoutResponsesEquivalent(p *schemas.ChatParameters) []string {
 }
 
 func prepareResponsesRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.Provider, key schemas.Key, r *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
+	if r != nil && r.GatewaySafeguardReview && !anthropic.SupportsNativeSafeguards(ctx, provider.GetProviderKey(), r.Model) {
+		// The gateway reviews this attempt instead of the provider.
+		if r.Params != nil {
+			copyReq, params := *r, *r.Params
+			params.ExtraParams = maps.Clone(params.ExtraParams)
+			delete(params.ExtraParams, "safeguards")
+			copyReq.Params = &params
+			r = &copyReq
+		}
+	}
 	r = restoreResponsesBillingHeader(ctx, provider.GetProviderKey(), r)
 	r = promptCacheResponsesRequest(ctx, config, provider.GetProviderKey(), r)
 	if r == nil {
@@ -9056,31 +9377,40 @@ func prepareResponsesRequest(ctx *schemas.BifrostContext, config *schemas.Provid
 	} else {
 		supported = providerUtils.ResponsesNamespaceToolsSupported(ctx, schemas.ResolveBaseProvider(ctx, provider.GetProviderKey()), r.Model)
 	}
-	if !supported {
-		var bifrostErr *schemas.BifrostError
-		r, bifrostErr = hoistResponsesAdditionalTools(r)
-		if bifrostErr != nil {
+	var bifrostErr *schemas.BifrostError
+	if !supported || providerUtils.ResponsesAdditionalToolsNeedHoist(ctx, provider.GetProviderKey(), r) {
+		if r, bifrostErr = hoistResponsesAdditionalTools(r); bifrostErr != nil {
 			return nil, bifrostErr
 		}
-		r, bifrostErr = hoistClientToolSearchOutputTools(ctx, r)
-		if bifrostErr != nil {
+	}
+	if !supported {
+		if r, bifrostErr = hoistClientToolSearchOutputTools(ctx, r); bifrostErr != nil {
 			return nil, bifrostErr
 		}
 	}
 	// Codex's explicit "functions" namespace is the default namespace by definition,
 	// so it is unwrapped for every wire before the support check: Bedrock Mantle
 	// reserves the name, and flattening wires would otherwise prefix its members.
-	r, bifrostErr := providerUtils.UnwrapDefaultNamespaceTools(r)
-	if bifrostErr != nil {
+	if r, bifrostErr = providerUtils.UnwrapDefaultNamespaceTools(r); bifrostErr != nil {
 		return nil, bifrostErr
 	}
+	// Before flattening, so namespace members keep the caller's namespace.
+	r = providerUtils.RewriteResponsesCustomTools(ctx, provider.GetProviderKey(), r)
 	// When supported, namespaces pass through and the request carries no alias map.
 	if !supported {
 		if r, bifrostErr = providerUtils.FlattenResponsesNamespaceTools(ctx, r); bifrostErr != nil {
 			return nil, bifrostErr
 		}
+		// Google loads what a client search found from the search's result.
+		if declaresClientToolSearch(r) && schemas.IsGeminiModelFamily(ctx, r.Model) && gemini.ShouldUseGeminiInteractions(ctx, r) {
+			if r, bifrostErr = providerUtils.FlattenLoadedNamespaceTools(ctx, r); bifrostErr != nil {
+				return nil, bifrostErr
+			}
+			r = declareChosenLoadedTools(r)
+		}
 	}
-	// Last, so tools hoisted out of additional_tools items and namespaces are normalized too.
+	r = resolveAdvisorToolAliases(ctx, key, r)
+	// Last, so tools hoisted out of additional_tools items and namespaces are normalized and aliased too.
 	return normalizeResponsesToolSchemas(ctx, provider.GetProviderKey(), r), nil
 }
 
@@ -9163,9 +9493,62 @@ func toolSchemaPolicy(caps schemas.ModelCaps) providerUtils.ToolSchemaPolicy {
 	}
 }
 
+// keyServiceTier returns the service tier the attempt's resolved alias sets, else the key's, or
+// nil. A key with neither a tier nor aliases returns before the context lookup.
+func keyServiceTier(ctx *schemas.BifrostContext, key *schemas.Key) *schemas.BifrostServiceTier {
+	if len(key.Aliases) > 0 {
+		if ra := schemas.GetResolvedAlias(ctx); ra != nil && ra.Config != nil && ra.Config.ServiceTier != nil {
+			return ra.Config.ServiceTier
+		}
+	}
+	return key.ServiceTier
+}
+
+// applyKeyServiceTierChat sets service_tier to the attempt's alias or key tier, overriding the
+// caller's: a tier set on a key or alias is enforced, and the caller's tier passes through only
+// when neither sets one. On a raw-body request the Anthropic and Gemini providers write this tier
+// into the forwarded body. Copy-on-write: the caller's request is never mutated, and a key
+// without a tier, or a request already carrying the same tier, is returned as-is with no allocation.
+func applyKeyServiceTierChat(ctx *schemas.BifrostContext, key *schemas.Key, r *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
+	if r == nil {
+		return r
+	}
+	tier := keyServiceTier(ctx, key)
+	if tier == nil || (r.Params != nil && r.Params.ServiceTier != nil && *r.Params.ServiceTier == *tier) {
+		return r
+	}
+	var params schemas.ChatParameters
+	if r.Params != nil {
+		params = *r.Params
+	}
+	params.ServiceTier = tier
+	cp := *r
+	cp.Params = &params
+	return &cp
+}
+
+// applyKeyServiceTierResponses is the Responses API parallel of applyKeyServiceTierChat.
+func applyKeyServiceTierResponses(ctx *schemas.BifrostContext, key *schemas.Key, r *schemas.BifrostResponsesRequest) *schemas.BifrostResponsesRequest {
+	if r == nil {
+		return r
+	}
+	tier := keyServiceTier(ctx, key)
+	if tier == nil || (r.Params != nil && r.Params.ServiceTier != nil && *r.Params.ServiceTier == *tier) {
+		return r
+	}
+	var params schemas.ResponsesParameters
+	if r.Params != nil {
+		params = *r.Params
+	}
+	params.ServiceTier = tier
+	cp := *r
+	cp.Params = &params
+	return &cp
+}
+
 // prepareChatRequest is the Chat Completions parallel of prepareResponsesRequest.
 func prepareChatRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.ModelProvider, r *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
-	return normalizeChatToolSchemas(ctx, provider, promptCacheChatRequest(ctx, config, provider, r))
+	return normalizeChatToolSchemas(ctx, provider, promptCacheChatRequest(ctx, config, provider, providerUtils.RewriteChatCustomTools(ctx, provider, r)))
 }
 
 // promptCacheChatRequest is the Chat Completions parallel of
@@ -9188,7 +9571,7 @@ func promptCacheChatRequest(ctx *schemas.BifrostContext, config *schemas.Provide
 		return r
 	}
 	promptCache := providerUtils.ResolvePromptCacheConfig(ctx, config.PromptCache)
-	if !providerUtils.PromptCacheInjectionEnabled(promptCache, baseProvider, r.Model) {
+	if !providerUtils.PromptCacheInjectionEnabled(promptCache, baseProvider, schemas.ResolveCanonicalModel(ctx, r.Model)) {
 		return r
 	}
 	cp := *r
@@ -9253,6 +9636,7 @@ func injectedMCPInstructions(ctx *schemas.BifrostContext) *string {
 // turn Bifrost rewrote (injected tools, appended tool results) still echoes what the
 // caller sent.
 func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, chatRequest, original *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	chatRequest = applyKeyServiceTierChat(ctx, &key, chatRequest)
 	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
 		return nil, bifrostError
 	}
@@ -9267,6 +9651,7 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 			if bifrostError != nil {
 				return nil, bifrostError
 			}
+			providerUtils.RestoreResponsesToolCalls(responsesRequest, responsesResponse)
 			chatResponse := responsesResponse.ToBifrostChatResponse()
 			if chatResponse != nil {
 				// RawResponse is still the Responses body; integrations must not echo it as chat.
@@ -9275,23 +9660,25 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 			return chatResponse, nil
 		}
 	}
-	chatCompletionResponse, bifrostError := provider.ChatCompletion(ctx, key, prepareChatRequest(ctx, config, provider.GetProviderKey(), chatRequest))
+	preparedRequest := prepareChatRequest(ctx, config, provider.GetProviderKey(), chatRequest)
+	chatCompletionResponse, bifrostError := provider.ChatCompletion(ctx, key, preparedRequest)
 	if bifrostError != nil {
 		return nil, bifrostError
 	}
+	providerUtils.RestoreChatCustomToolCalls(preparedRequest, chatCompletionResponse)
 	chatCompletionResponse.BackfillParams(original)
 	return chatCompletionResponse, nil
 }
 
 // dispatchResponses is the Responses API parallel of dispatchChat.
 func (bifrost *Bifrost) dispatchResponses(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, responsesRequest, original *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	responsesRequest = applyKeyServiceTierResponses(ctx, &key, responsesRequest)
 	// Prepared BEFORE the chat-fallback branch: ToChatRequest keeps only function
 	// tools, so a namespace that reached it unflattened would be dropped silently.
 	preparedRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
 	if bifrostError != nil {
 		return nil, bifrostError
 	}
-	response := &schemas.BifrostResponse{}
 	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ChatCompletionRequest {
 		chatRequest := preparedRequest.ToChatRequest()
 		if chatRequest != nil {
@@ -9303,9 +9690,8 @@ func (bifrost *Bifrost) dispatchResponses(ctx *schemas.BifrostContext, provider 
 			responsesResponse.BackfillParams(original)
 			// RawResponse is still the chat body; integrations must not echo it as Responses.
 			responsesResponse.ExtraFields.ConvertedRequestType = schemas.ChatCompletionRequest
-			response.ResponsesResponse = responsesResponse
-			providerUtils.RestoreResponsesNamespaceToolCalls(preparedRequest.NamespaceToolAliases, response)
-			return response.ResponsesResponse, nil
+			providerUtils.RestoreResponsesToolCalls(preparedRequest, responsesResponse)
+			return responsesResponse, nil
 		}
 	}
 	responsesResponse, bifrostError := provider.Responses(ctx, key, preparedRequest)
@@ -9313,14 +9699,14 @@ func (bifrost *Bifrost) dispatchResponses(ctx *schemas.BifrostContext, provider 
 		return nil, bifrostError
 	}
 	responsesResponse.BackfillParams(original)
-	response.ResponsesResponse = responsesResponse
-	providerUtils.RestoreResponsesNamespaceToolCalls(preparedRequest.NamespaceToolAliases, response)
-	return response.ResponsesResponse, nil
+	providerUtils.RestoreResponsesToolCalls(preparedRequest, responsesResponse)
+	return responsesResponse, nil
 }
 
 // dispatchChatStream opens one chat completion stream, converting through the
 // Responses API when the request is marked for it.
 func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, chatRequest *schemas.BifrostChatRequest, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	chatRequest = applyKeyServiceTierChat(ctx, &key, chatRequest)
 	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
 		return nil, bifrostError
 	}
@@ -9331,15 +9717,18 @@ func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider
 			if bifrostError != nil {
 				return nil, bifrostError
 			}
-			return provider.ResponsesStream(ctx, wrapConvertedStreamPostHookRunner(postHookRunner, schemas.ResponsesRequest), postHookSpanFinalizer, key, responsesRequest)
+			// Custom tool events are restored before the conversion to chat chunks sees them.
+			return provider.ResponsesStream(ctx, providerUtils.WrapResponsesToolRestorePostHookRunner(wrapConvertedStreamPostHookRunner(postHookRunner, schemas.ResponsesRequest), responsesRequest), postHookSpanFinalizer, key, responsesRequest)
 		}
 	}
-	return provider.ChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, prepareChatRequest(ctx, config, provider.GetProviderKey(), chatRequest))
+	preparedRequest := prepareChatRequest(ctx, config, provider.GetProviderKey(), chatRequest)
+	return provider.ChatCompletionStream(ctx, providerUtils.WrapChatCustomToolRestorePostHookRunner(postHookRunner, preparedRequest), postHookSpanFinalizer, key, preparedRequest)
 }
 
 // dispatchResponsesStream opens one Responses API stream, converting through chat
 // completions when the request is marked for it.
 func (bifrost *Bifrost) dispatchResponsesStream(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, responsesRequest *schemas.BifrostResponsesRequest, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	responsesRequest = applyKeyServiceTierResponses(ctx, &key, responsesRequest)
 	// Prepared BEFORE the chat-fallback branch: ToChatRequest keeps only function
 	// tools, so a namespace that reached it unflattened would be dropped silently.
 	preparedRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
@@ -9352,12 +9741,59 @@ func (bifrost *Bifrost) dispatchResponsesStream(ctx *schemas.BifrostContext, pro
 			// The providers' chat streaming handler re-assembles Responses events from the
 			// chat chunks when this flag is set, so the caller still gets a Responses stream.
 			ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-			return provider.ChatCompletionStream(ctx, providerUtils.WrapNamespaceRestorePostHookRunner(postHookRunner, preparedRequest.NamespaceToolAliases), postHookSpanFinalizer, key, chatRequest)
+			return provider.ChatCompletionStream(ctx, providerUtils.WrapResponsesToolRestorePostHookRunner(postHookRunner, preparedRequest), postHookSpanFinalizer, key, chatRequest)
 		}
 	}
 	// The prepared request carries the alias map; the wrapped runner restores the
 	// caller's tool names on every chunk before the post hooks see it.
-	return provider.ResponsesStream(ctx, providerUtils.WrapNamespaceRestorePostHookRunner(postHookRunner, preparedRequest.NamespaceToolAliases), postHookSpanFinalizer, key, preparedRequest)
+	return provider.ResponsesStream(ctx, providerUtils.WrapResponsesToolRestorePostHookRunner(postHookRunner, preparedRequest), postHookSpanFinalizer, key, preparedRequest)
+}
+
+// prepareFileUploadContent reads an upload's FileSource into File for a provider that does not
+// stream it (does not implement schemas.FileSourceUploader). FileSource is used instead of File,
+// as a streaming provider does, even when File already holds other bytes. Once read, the bytes are
+// kept in File and FileSource is cleared, so a retry or a fallback reads the file once and every
+// provider sends the same content. A streaming provider gets the request untouched and the file is
+// never held in memory.
+func prepareFileUploadContent(provider schemas.Provider, request *schemas.BifrostFileUploadRequest) *schemas.BifrostError {
+	if request == nil || request.FileSource == nil {
+		return nil
+	}
+	if _, streams := provider.(schemas.FileSourceUploader); streams {
+		return nil
+	}
+	file, err := schemas.ReadBodySource(request.FileSource)
+	if err != nil {
+		return &schemas.BifrostError{
+			IsBifrostError: true,
+			Error:          &schemas.ErrorField{Message: "failed to read uploaded file content", Error: err},
+		}
+	}
+	request.File = file
+	request.FileSource = nil
+	return nil
+}
+
+// preparePassthroughBody reads a passthrough request's BodySource into Body for a provider that
+// does not stream it (does not implement schemas.PassthroughBodySourceSender). The bytes are kept
+// on the request, so a retry or a fallback reads the body once. A streaming provider gets the
+// request untouched and the body is never held in memory.
+func preparePassthroughBody(provider schemas.Provider, request *schemas.BifrostPassthroughRequest) *schemas.BifrostError {
+	if request == nil || request.BodySource == nil || len(request.Body) > 0 {
+		return nil
+	}
+	if _, streams := provider.(schemas.PassthroughBodySourceSender); streams {
+		return nil
+	}
+	body, err := schemas.ReadBodySource(request.BodySource)
+	if err != nil {
+		return &schemas.BifrostError{
+			IsBifrostError: true,
+			Error:          &schemas.ErrorField{Message: "failed to read passthrough request body", Error: err},
+		}
+	}
+	request.Body = body
+	return nil
 }
 
 // handleProviderRequest handles the request to the provider based on the request type
@@ -9412,7 +9848,11 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		}
 		response.ResponsesResponse = responsesResponse
 	case schemas.CountTokensRequest:
-		countTokensResponse, bifrostError := provider.CountTokens(req.Context, key, req.BifrostRequest.CountTokensRequest)
+		countTokensRequest, bifrostError := prepareResponsesRequest(req.Context, nil, provider, key, req.BifrostRequest.CountTokensRequest)
+		if bifrostError != nil {
+			return nil, bifrostError
+		}
+		countTokensResponse, bifrostError := provider.CountTokens(req.Context, key, countTokensRequest)
 		if bifrostError != nil {
 			return nil, bifrostError
 		}
@@ -9427,6 +9867,9 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		})
 		if bifrostError != nil {
 			return nil, bifrostError
+		}
+		if retrieveResp != nil {
+			providerUtils.RestoreRetrievedCustomToolCalls(retrieveResp)
 		}
 		response.ResponsesResponse = retrieveResp
 	case schemas.ResponsesDeleteRequest:
@@ -9466,10 +9909,12 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		}
 		response.ResponsesInputItemsResponse = itemsResp
 	case schemas.CompactionRequest:
-		compactionResponse, bifrostError := provider.Compaction(req.Context, key, req.BifrostRequest.CompactionRequest)
+		compactionRequest, restoreCompaction := providerUtils.RewriteCompactionCustomCalls(req.Context, provider.GetProviderKey(), req.BifrostRequest.CompactionRequest)
+		compactionResponse, bifrostError := provider.Compaction(req.Context, key, compactionRequest)
 		if bifrostError != nil {
 			return nil, bifrostError
 		}
+		restoreCompaction(compactionResponse)
 		response.CompactionResponse = compactionResponse
 	case schemas.EmbeddingRequest:
 		embeddingResponse, bifrostError := provider.Embedding(req.Context, key, req.BifrostRequest.EmbeddingRequest)
@@ -9611,6 +10056,9 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		}
 		response.VideoGenerationResponse = videoRemixResponse
 	case schemas.FileUploadRequest:
+		if bifrostError := prepareFileUploadContent(provider, req.BifrostRequest.FileUploadRequest); bifrostError != nil {
+			return nil, bifrostError
+		}
 		fileUploadResponse, bifrostError := provider.FileUpload(req.Context, key, req.BifrostRequest.FileUploadRequest)
 		if bifrostError != nil {
 			return nil, bifrostError
@@ -9638,6 +10086,10 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		fileContentResponse, bifrostError := provider.FileContent(req.Context, keys, req.BifrostRequest.FileContentRequest)
 		if bifrostError != nil {
 			return nil, bifrostError
+		}
+		if fileContentResponse == nil {
+			// Every caller reads the content of a successful response.
+			return nil, providerUtils.NewBifrostOperationError("provider returned no file content", nil)
 		}
 		response.FileContentResponse = fileContentResponse
 	case schemas.LiveContentRequest:
@@ -9773,6 +10225,9 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		}
 		response.ContainerFileDeleteResponse = containerFileDeleteResponse
 	case schemas.PassthroughRequest:
+		if bifrostError := preparePassthroughBody(provider, req.BifrostRequest.PassthroughRequest); bifrostError != nil {
+			return nil, bifrostError
+		}
 		passthroughResponse, bifrostError := provider.Passthrough(req.Context, key, req.BifrostRequest.PassthroughRequest)
 		if bifrostError != nil {
 			return nil, bifrostError
@@ -9819,7 +10274,7 @@ func (bifrost *Bifrost) handleProviderStreamRequest(provider schemas.Provider, c
 		if !ok {
 			return nil, providerUtils.NewUnsupportedOperationError(schemas.ResponsesRetrieveStreamRequest, provider.GetProviderKey())
 		}
-		return lifecycle.ResponsesRetrieveStream(req.Context, postHookRunner, postHookSpanFinalizer, key, req.BifrostRequest.ResponsesRetrieveRequest)
+		return lifecycle.ResponsesRetrieveStream(req.Context, providerUtils.WrapRetrievedCustomToolRestorePostHookRunner(postHookRunner), postHookSpanFinalizer, key, req.BifrostRequest.ResponsesRetrieveRequest)
 	case schemas.SpeechStreamRequest:
 		return provider.SpeechStream(req.Context, postHookRunner, postHookSpanFinalizer, key, req.BifrostRequest.SpeechRequest)
 	case schemas.TranscriptionStreamRequest:
@@ -9829,6 +10284,9 @@ func (bifrost *Bifrost) handleProviderStreamRequest(provider schemas.Provider, c
 	case schemas.ImageEditStreamRequest:
 		return provider.ImageEditStream(req.Context, postHookRunner, postHookSpanFinalizer, key, req.BifrostRequest.ImageEditRequest)
 	case schemas.PassthroughStreamRequest:
+		if bifrostError := preparePassthroughBody(provider, req.BifrostRequest.PassthroughRequest); bifrostError != nil {
+			return nil, bifrostError
+		}
 		return provider.PassthroughStream(req.Context, postHookRunner, postHookSpanFinalizer, key, req.BifrostRequest.PassthroughRequest)
 	default:
 		_, model, _ := req.BifrostRequest.GetRequestFields()
@@ -10947,6 +11405,8 @@ func (bifrost *Bifrost) getChannelMessage(req schemas.BifrostRequest) *ChannelMe
 	// stale worker-handoff duration on a path that never re-stamps it (e.g. the
 	// shutdown-drain error sends). The worker sets sentAt fresh before each normal send.
 	msg.sentAt = time.Time{}
+	// Both callers enqueue right after this; the clock covers a blocking send on a full queue.
+	msg.enqueuedAt = time.Now()
 
 	// Conditionally allocate ResponseStream for streaming requests only
 	if IsStreamRequestType(req.RequestType) {
@@ -11007,6 +11467,7 @@ func (bifrost *Bifrost) releaseChannelMessage(msg *ChannelMessage) {
 	// Close the queue-wait span if the message never reached a worker (send failed
 	// on a shutdown/drop path). No-op when the worker already closed it.
 	bifrost.endQueueWaitSpan(msg)
+	msg.enqueuedAt = time.Time{}
 
 	// Drain any undelivered values before pooling so an idle pooled channel
 	// doesn't pin a full response/error until its next reuse. getChannelMessage
@@ -11498,6 +11959,10 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 		}
 	}
 
+	// A create on a Vertex path naming a location prefers a key for it. A pinned key was already
+	// returned above.
+	supportedKeys = narrowVertexInteractionsKeys(ctx, baseProviderType, requestType, model, supportedKeys)
+
 	// Single key: no rotation possible, so the session cannot choose. It is still asked, so it can
 	// drop a binding to a key that left the pool, except by a realtime pick, which never writes
 	// the session's bindings, and by a pool a second model or the batch and file APIs narrowed,
@@ -11508,6 +11973,7 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 			requestType != schemas.WebSocketResponsesRequest &&
 			!isBatchRequestType(requestType) &&
 			!isFileRequestType(requestType) &&
+			bifrost.sessionAffinity != nil &&
 			schemas.IsSessionAffinityActive(ctx) {
 			bifrost.sessionAffinity.ResolveKey(ctx, providerKey, model, supportedKeys)
 		}
@@ -11519,7 +11985,7 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 	// provider rejects it outright, as long as that key is one of the eligible ones. A policy
 	// naming anything else is ignored, so a disabled or model-incompatible key can never reach a
 	// request through it.
-	if schemas.IsSessionAffinityActive(ctx) {
+	if bifrost.sessionAffinity != nil && schemas.IsSessionAffinityActive(ctx) {
 		if key, ok := bifrost.sessionAffinity.ResolveKey(ctx, providerKey, model, supportedKeys); ok {
 			for _, eligible := range supportedKeys {
 				if eligible.ID == key.ID {
@@ -11540,6 +12006,60 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 
 	// Normal case: return the full filtered pool with rotation enabled.
 	return supportedKeys, true, nil
+}
+
+// narrowVertexInteractionsKeys leaves out the Vertex keys that cannot reach a stored interaction: a call on
+// one names no model to choose a key by, only some locations serve Interactions, and Google's 400 for any
+// other would end the search across keys. A create is narrowed only when its path names a location. Every
+// other request gets keys back as they are.
+func narrowVertexInteractionsKeys(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, requestType schemas.RequestType, model string, keys []schemas.Key) []schemas.Key {
+	if baseProvider != schemas.Vertex || ctx == nil || len(keys) < 2 {
+		return keys
+	}
+	location, _ := ctx.Value(schemas.BifrostContextKeyInteractionsLocation).(string)
+	if location == "" && !isResponsesLifecycleRequestType(requestType) {
+		return keys
+	}
+	project, _ := ctx.Value(schemas.BifrostContextKeyInteractionsProject).(string)
+	return vertex.InteractionsKeys(keys, model, project, location)
+}
+
+// narrowContinuationKeys keeps the keys that reach the stored turn a Responses request continues, for a
+// provider that keeps one in the place that made it. Every other request gets keys back as they are.
+func narrowContinuationKeys(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostRequest, keys []schemas.Key) ([]schemas.Key, *schemas.BifrostError) {
+	if len(keys) < 2 || req.ResponsesRequest == nil {
+		return keys, nil
+	}
+	params := req.ResponsesRequest.Params
+	if params == nil || params.PreviousResponseID == nil || *params.PreviousResponseID == "" {
+		return keys, nil
+	}
+	placer, ok := provider.(interface {
+		ContinuationKeys(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, keys []schemas.Key) ([]schemas.Key, *schemas.BifrostError)
+	})
+	if !ok {
+		return keys, nil
+	}
+	return placer.ContinuationKeys(ctx, req.ResponsesRequest, keys)
+}
+
+// narrowCallerStorageKeys keeps the keys that allow every storage location a restricted caller
+// names, so the answer does not depend on the pick. A pin, or a pool no key of which allows it, is
+// left for the provider to refuse; a dropped session key rebinds the session. Cost: one ctx read.
+func narrowCallerStorageKeys(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostRequest, keys []schemas.Key) []schemas.Key {
+	if len(keys) < 2 || !schemas.RestrictsCallerStorageLocations(ctx) {
+		return keys
+	}
+	checker, ok := provider.(interface {
+		CallerStorageKeys(ctx *schemas.BifrostContext, request *schemas.BifrostRequest, keys []schemas.Key) []schemas.Key
+	})
+	if !ok {
+		return keys
+	}
+	if allowed := checker.CallerStorageKeys(ctx, req, keys); len(allowed) > 0 {
+		return allowed
+	}
+	return keys
 }
 
 // keySupportsModel reports whether a key's allow list, deny list and vLLM served model admit model.

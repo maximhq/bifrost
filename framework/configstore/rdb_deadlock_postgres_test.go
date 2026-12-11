@@ -100,14 +100,11 @@ func TestPostgresProviderGraphConcurrentMutationsDoNotDeadlock(t *testing.T) {
 		var wg sync.WaitGroup
 		wg.Add(3)
 
-		go func(iter int) {
+		go func() {
 			defer wg.Done()
 			<-start
-			errs <- store.UpdateProvider(ctx, "openai", ProviderConfig{Keys: []schemas.Key{
-				{ID: "pg-key-a", Name: "pg-openai-key-a", Value: *schemas.NewSecretVar("sk-a"), Weight: 1.0},
-				{ID: fmt.Sprintf("pg-key-new-%d", iter), Name: fmt.Sprintf("pg-openai-key-new-%d", iter), Value: *schemas.NewSecretVar("sk-new"), Weight: 1.0},
-			}})
-		}(i)
+			errs <- store.UpdateProvider(ctx, "openai", ProviderConfig{})
+		}()
 		go func() {
 			defer wg.Done()
 			<-start
@@ -238,11 +235,11 @@ func seedProviderGraph(ctx context.Context, store *RDBConfigStore) error {
 	_ = store.DeleteVirtualKey(ctx, "pg-vk")
 
 	if err := store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{
+		"openai": {},
+	}, map[schemas.ModelProvider][]schemas.Key{
 		"openai": {
-			Keys: []schemas.Key{
-				{ID: "pg-key-a", Name: "pg-openai-key-a", Value: *schemas.NewSecretVar("sk-a"), Weight: 1.0},
-				{ID: "pg-key-b", Name: "pg-openai-key-b", Value: *schemas.NewSecretVar("sk-b"), Weight: 1.0},
-			},
+			{ID: "pg-key-a", Name: "pg-openai-key-a", Value: *schemas.NewSecretVar("sk-a"), Weight: 1.0},
+			{ID: "pg-key-b", Name: "pg-openai-key-b", Value: *schemas.NewSecretVar("sk-b"), Weight: 1.0},
 		},
 	}); err != nil {
 		return err
@@ -363,7 +360,8 @@ func TestPostgresGrantRevocationCatchesConcurrentCodeExchange(t *testing.T) {
 	}))
 	t.Cleanup(func() { _ = store.DB().Callback().Update().Remove("test:pause_revocation") })
 
-	require.NoError(t, store.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-race"))
+	_, err := store.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-race")
+	require.NoError(t, err)
 
 	var exchangeErr error
 	select {
@@ -399,7 +397,7 @@ func TestPostgresGrantRevocationCatchesConcurrentTokenRefresh(t *testing.T) {
 	var once sync.Once
 	require.NoError(t, store.DB().Callback().Update().After("gorm:update").Register("test:pause_refresh", func(db *gorm.DB) {
 		once.Do(func() {
-			go func() { revokeDone <- store.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-refresh") }()
+			go func() { _, err := store.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-refresh"); revokeDone <- err }()
 			time.Sleep(500 * time.Millisecond)
 		})
 	}))
@@ -499,4 +497,110 @@ func TestPostgresDatasheetOverrideConcurrentPricingClaim(t *testing.T) {
 	rows, err := store.GetDatasheetOverrides(ctx)
 	require.NoError(t, err)
 	require.Len(t, rows, 20, "one stored override per folded pricing row")
+}
+
+// TestPostgresRelayDeleteAndKeyGrantSaveDoNotDeadlock races deleting a relay with saving a key that
+// keeps its grant on it. The delete locks the relay and then its grant rows; the save must not
+// re-insert the kept grant, which would wait on that relay lock while the delete waits on it.
+func TestPostgresRelayDeleteAndKeyGrantSaveDoNotDeadlock(t *testing.T) {
+	store := setupPostgresDeadlockStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.DB().Callback().Delete().After("gorm:delete").Register("bifrost:test_sleep_after_relay_grant_delete", func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "governance_virtual_key_relay_grants" {
+			_ = tx.Session(&gorm.Session{NewDB: true}).Exec("SELECT pg_sleep(0.1)").Error
+		}
+	}))
+	require.NoError(t, store.CreateRelay(ctx, testRelay("extra"), ""))
+
+	for i := 0; i < 10; i++ {
+		relayName := fmt.Sprintf("doomed-%02d", i)
+		vkID := fmt.Sprintf("vk-relay-deadlock-%02d", i)
+		require.NoError(t, store.CreateRelay(ctx, testRelay(relayName), ""))
+		require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{
+			ID: vkID, Name: vkID, Value: *schemas.NewSecretVar("v-" + vkID), IsActive: schemas.Ptr(true),
+			RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: vkID, RelayName: relayName, Routes: schemas.WhiteList{"*"}}},
+		}))
+
+		errs := make(chan error, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			errs <- store.ReplaceVirtualKeyRelayGrants(ctx, vkID, []tables.TableVirtualKeyRelayGrant{{RelayName: relayName, Routes: schemas.WhiteList{"*"}}, {RelayName: "extra", Routes: schemas.WhiteList{"*"}}})
+		}()
+		go func() {
+			defer wg.Done()
+			// Lands while the save is between its grant delete and its inserts.
+			time.Sleep(30 * time.Millisecond)
+			errs <- store.DeleteRelay(ctx, relayName)
+		}()
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if isPostgresDeadlock(err) {
+				t.Fatalf("relay delete and key grant save deadlocked on iteration %d: %v", i, err)
+			}
+			// A delete that commits first refuses the save (relay not found, or its grant row cannot
+			// be re-inserted); neither is a deadlock.
+			if errors.Is(err, ErrInvalidRelayGrant) || (err != nil && strings.Contains(err.Error(), "SQLSTATE 23503")) {
+				continue
+			}
+			require.NoError(t, err, "iteration %d", i)
+		}
+	}
+}
+
+// TestPostgresRelayRoutePruneAndKeyGrantSaveDoNotDeadlock races a relay edit that removes a route,
+// which prunes it from grants under the relay lock, with saving a key that keeps a route-limited
+// grant on that relay. Neither may deadlock, and the prune must not overwrite the saved routes.
+func TestPostgresRelayRoutePruneAndKeyGrantSaveDoNotDeadlock(t *testing.T) {
+	store := setupPostgresDeadlockStore(t)
+	ctx := context.Background()
+	sleepOnGrants := func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "governance_virtual_key_relay_grants" {
+			_ = tx.Session(&gorm.Session{NewDB: true}).Exec("SELECT pg_sleep(0.1)").Error
+		}
+	}
+	require.NoError(t, store.DB().Callback().Delete().After("gorm:delete").Register("bifrost:test_sleep_after_relay_grant_prune_delete", sleepOnGrants))
+	require.NoError(t, store.DB().Callback().Update().After("gorm:update").Register("bifrost:test_sleep_after_relay_grant_prune_update", sleepOnGrants))
+
+	for i := 0; i < 10; i++ {
+		relayName := fmt.Sprintf("pruned-%02d", i)
+		vkID := fmt.Sprintf("vk-relay-prune-%02d", i)
+		cfg := testRelay(relayName)
+		cfg.Routes = []schemas.RelayRouteConfig{{Method: "POST", Path: "/search"}, {Method: "POST", Path: "/extract"}}
+		require.NoError(t, store.CreateRelay(ctx, cfg, ""))
+		search, extract := cfg.Routes[0].ID, cfg.Routes[1].ID
+		require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{
+			ID: vkID, Name: vkID, Value: *schemas.NewSecretVar("v-" + vkID), IsActive: schemas.Ptr(true),
+			RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: vkID, RelayName: relayName, Routes: schemas.WhiteList{search, extract}}},
+		}))
+
+		errs := make(chan error, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			errs <- store.ReplaceVirtualKeyRelayGrants(ctx, vkID, []tables.TableVirtualKeyRelayGrant{{RelayName: relayName, Routes: schemas.WhiteList{"*"}}})
+		}()
+		go func() {
+			defer wg.Done()
+			// Lands after the save wrote its routes and before it commits.
+			time.Sleep(150 * time.Millisecond)
+			edit := testRelay(relayName)
+			edit.Routes = []schemas.RelayRouteConfig{{ID: search, Method: "POST", Path: "/search"}}
+			errs <- store.UpdateRelay(ctx, edit, "")
+		}()
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if isPostgresDeadlock(err) {
+				t.Fatalf("relay route prune and key grant save deadlocked on iteration %d: %v", i, err)
+			}
+			require.NoError(t, err, "iteration %d", i)
+		}
+		var grant tables.TableVirtualKeyRelayGrant
+		require.NoError(t, store.DB().First(&grant, "virtual_key_id = ? AND relay_name = ?", vkID, relayName).Error)
+		require.Equal(t, schemas.WhiteList{"*"}, grant.Routes, "iteration %d: the saved routes survive the prune", i)
+	}
 }

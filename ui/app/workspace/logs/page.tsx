@@ -9,6 +9,7 @@ import { MetricStrip } from "@/app/workspace/logs/views/metricStrip";
 import { LogsFilterSidebar } from "@/components/filters/logsFilterSidebar";
 import { useColumnConfig } from "@/components/table";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import {
 	getErrorMessage,
 	useDeleteLogsMutation,
@@ -18,7 +19,6 @@ import {
 	useGetLogsLatencyHistogramQuery,
 	useGetLogsQuery,
 	useGetLogsStatsQuery,
-	useGetUserAgentMappingsQuery,
 } from "@/lib/store";
 import { useLazyGetLogByIdQuery, useLazyGetLogsQuery } from "@/lib/store/apis/logsApi";
 import type { DisplayLogEntry, LogEntry, LogFilters, Pagination } from "@/lib/types/logs";
@@ -91,6 +91,7 @@ export default function LogsPage() {
 			selected_key_ids: parseAsSafeArrayOf.withDefault([]),
 			virtual_key_ids: parseAsSafeArrayOf.withDefault([]),
 			routing_rule_ids: parseAsSafeArrayOf.withDefault([]),
+			model_router_ids: parseAsSafeArrayOf.withDefault([]),
 			routing_engine_used: parseAsSafeArrayOf.withDefault([]),
 			apps: parseAsSafeArrayOf.withDefault([]),
 			user_agents: parseAsSafeArrayOf.withDefault([]),
@@ -125,6 +126,7 @@ export default function LogsPage() {
 			polling: parseAsBoolean.withDefault(true).withOptions({ clearOnDefault: false }),
 			period: parseAsString.withDefault(hasExplicitTimeRange ? "" : "1h").withOptions({ clearOnDefault: false }),
 			missing_cost_only: parseAsBoolean.withDefault(false),
+			safeguard_classifier_only: parseAsBoolean.withDefault(false),
 			cache_hit_types: parseAsSafeArrayOf.withDefault([]),
 			metadata_filters: parseAsString.withDefault(""),
 			selected_log: parseAsString.withDefault(""),
@@ -158,6 +160,7 @@ export default function LogsPage() {
 			selected_key_ids: urlState.selected_key_ids,
 			virtual_key_ids: urlState.virtual_key_ids,
 			routing_rule_ids: urlState.routing_rule_ids,
+			model_router_ids: urlState.model_router_ids,
 			routing_engine_used: urlState.routing_engine_used,
 			apps: urlState.apps,
 			user_agents: urlState.user_agents,
@@ -181,6 +184,7 @@ export default function LogsPage() {
 			min_tokens: urlState.min_tokens ?? undefined,
 			max_tokens: urlState.max_tokens ?? undefined,
 			missing_cost_only: urlState.missing_cost_only,
+			safeguard_classifier_only: urlState.safeguard_classifier_only,
 			cache_hit_types: urlState.cache_hit_types,
 			metadata_filters: parseMetadataFiltersParam(urlState.metadata_filters),
 			// Use a period if present
@@ -203,6 +207,7 @@ export default function LogsPage() {
 			urlState.selected_key_ids,
 			urlState.virtual_key_ids,
 			urlState.routing_rule_ids,
+			urlState.model_router_ids,
 			urlState.routing_engine_used,
 			urlState.apps,
 			urlState.user_agents,
@@ -227,6 +232,7 @@ export default function LogsPage() {
 			urlState.min_tokens,
 			urlState.max_tokens,
 			urlState.missing_cost_only,
+			urlState.safeguard_classifier_only,
 			urlState.cache_hit_types,
 			urlState.metadata_filters,
 			urlState.start_time,
@@ -277,6 +283,7 @@ export default function LogsPage() {
 				selected_key_ids: newFilters.selected_key_ids || [],
 				virtual_key_ids: newFilters.virtual_key_ids || [],
 				routing_rule_ids: newFilters.routing_rule_ids || [],
+				model_router_ids: newFilters.model_router_ids || [],
 				routing_engine_used: newFilters.routing_engine_used || [],
 				apps: newFilters.apps || [],
 				user_agents: newFilters.user_agents || [],
@@ -300,6 +307,7 @@ export default function LogsPage() {
 				min_tokens: newFilters.min_tokens ?? null,
 				max_tokens: newFilters.max_tokens ?? null,
 				missing_cost_only: newFilters.missing_cost_only ?? false,
+				safeguard_classifier_only: newFilters.safeguard_classifier_only ?? false,
 				cache_hit_types: newFilters.cache_hit_types || [],
 				metadata_filters: newFilters.metadata_filters ? JSON.stringify(newFilters.metadata_filters) : "",
 				offset: 0,
@@ -693,16 +701,7 @@ export default function LogsPage() {
 		return Object.keys(filterData.metadata_keys).sort();
 	}, [filterData?.metadata_keys]);
 
-	const { data: userAgentMappingsData } = useGetUserAgentMappingsQuery();
-	const customAppIcons = useMemo(() => {
-		const icons: Record<string, string> = {};
-		for (const mapping of userAgentMappingsData?.mappings ?? []) {
-			if (mapping.app && mapping.logo && mapping.logo_mime) {
-				icons[mapping.app] = `data:${mapping.logo_mime};base64,${mapping.logo}`;
-			}
-		}
-		return icons;
-	}, [userAgentMappingsData?.mappings]);
+	const customAppIcons = useCustomAppIcons();
 
 	const columns = useMemo(
 		() => createColumns(handleDelete, hasDeleteAccess, metadataKeys, customAppIcons, grouped, handleFilterBySessionId, t),
@@ -718,6 +717,7 @@ export default function LogsPage() {
 		() => ({
 			timestamp: t("labels.time"),
 			request_type: t("labels.type"),
+			stop_reason: t("logs.detail.stopReason"),
 			input: t("labels.message"),
 			provider: t("labels.provider"),
 			model: t("labels.model"),
@@ -739,7 +739,19 @@ export default function LogsPage() {
 	);
 
 	const DEFAULT_HIDDEN_COLUMNS = useMemo(
-		() => ["session", "service_tier", "virtual_key", "routing_rule", "team", "customer", "user", "business_unit", "project", "client_ip"],
+		() => [
+			"stop_reason",
+			"session",
+			"service_tier",
+			"virtual_key",
+			"routing_rule",
+			"team",
+			"customer",
+			"user",
+			"business_unit",
+			"project",
+			"client_ip",
+		],
 		[],
 	);
 

@@ -122,7 +122,15 @@ func TestConvertMCPTool_KeepsTitleIconsAndOutputSchema(t *testing.T) {
 	assert.Contains(t, string(converted.MCP.OutputSchema), `"temp"`)
 
 	plain := mcp.NewTool("echo")
-	assert.Nil(t, convertMCPToolToBifrostSchema(&plain, &MockLogger{}).MCP)
+	plainMeta := convertMCPToolToBifrostSchema(&plain, &MockLogger{}).MCP
+	require.NotNil(t, plainMeta)
+	assert.Empty(t, plainMeta.Title)
+	assert.Empty(t, plainMeta.Icons)
+	assert.Nil(t, plainMeta.OutputSchema)
+	assert.Nil(t, plainMeta.Meta)
+	require.NotNil(t, plainMeta.HasParamHeaders)
+	assert.False(t, *plainMeta.HasParamHeaders)
+	assert.Empty(t, plainMeta.ParamHeaderBindings)
 
 	// A type-less output schema is kept, and no "type" is added.
 	var untyped mcp.Tool
@@ -173,12 +181,12 @@ func TestExecuteTool_MultiModalResultAndToolMetadata(t *testing.T) {
 	})
 	ts := httptest.NewServer(server.NewStreamableHTTPServer(upstream))
 	t.Cleanup(ts.Close)
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := &schemas.MCPClientConfig{
 		ID: "chart", Name: "plots", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"}, NeedsSessionStickiness: schemas.Ptr(true),
 	}
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
 	state, ok := snapshotClientState(m, config.ID)

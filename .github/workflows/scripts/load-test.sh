@@ -350,7 +350,8 @@ create_config() {
     "disable_content_logging": true,
     "initial_pool_size": 5000,
     "drop_excess_requests": false,
-    "allow_direct_keys": false
+    "allow_direct_keys": false,
+    "enforce_auth_on_inference": false
   },
   "config_store": {
     "enabled": false

@@ -110,8 +110,10 @@ func recordRealtimeProviderInput(config *lib.Config, session *bfws.Session, even
 		} else if schemas.IsRealtimeUserInputEvent(event) {
 			if event.Type == schemas.RTEventConversationItemDone {
 				session.UpdateRealtimeTurnInput(input)
-			} else {
+			} else if input.Summary == realtimeMissingTranscriptText {
 				session.RecordRealtimeInput(itemID, input.Summary, raw)
+			} else {
+				session.RecordRealtimeEchoedInput(itemID, input.Summary, raw)
 			}
 		}
 		return
@@ -149,6 +151,15 @@ func applyRealtimeRawStorageContext(ctx *schemas.BifrostContext, storeRaw bool) 
 	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, storeRaw || sendBackRawResponse)
 	ctx.SetValue(schemas.BifrostContextKeyDropRawRequestFromClient, storeRaw && !sendBackRawRequest)
 	ctx.SetValue(schemas.BifrostContextKeyDropRawResponseFromClient, storeRaw && !sendBackRawResponse)
+}
+
+// applyRealtimeRawModeContext marks a session on an errors_only provider, so raw
+// payloads stay off its successful turns. Turn contexts inherit the mark.
+func applyRealtimeRawModeContext(ctx *schemas.BifrostContext, errorsOnly bool) {
+	if ctx == nil {
+		return
+	}
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, errorsOnly)
 }
 
 func shouldStoreRealtimeRawPayloads(ctx *schemas.BifrostContext) bool {

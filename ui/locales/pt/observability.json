@@ -70,7 +70,8 @@
 			"decision": "Modelo de decisão",
 			"llm": "LLM",
 			"skipped": "Ignorado"
-		}
+		},
+		"modelRouter": "Roteador"
 	},
 	"dashboard": {
 		"tabs": {
@@ -142,6 +143,10 @@
 			"noData": "Sem dados de utilização de {{dimension}} disponíveis para este período.",
 			"attributedTooltipShort": "Atribuído — um pedido conta para cada {{dimension}} a que pertence, pelo que isto pode exceder a contagem real de pedidos.",
 			"attributedTooltipLong": "Um pedido conta para cada {{dimension}} a que pertence, pelo que isto pode exceder a contagem total de pedidos.",
+			"groupBy": "Agrupar por",
+			"groupByModel": "Modelo",
+			"groupByModelProvider": "Modelo + provedor",
+			"servedBy": "Servido por {{providers}}",
 			"newBadge": "novo",
 			"requestsCount_one": "{{formattedCount}} solicitação",
 			"requestsCount_other": "{{formattedCount}} solicitações"
@@ -342,6 +347,11 @@
 			"servedByFallback": "Servido por (regresso)",
 			"servedModel": "Modelo servido",
 			"stopReason": "Parar Razão",
+			"safeguards": "Salvaguardas",
+			"safeguardVerdict": "Veredito",
+			"safeguardStage": "Etapa",
+			"safeguardToolCalls": "Chamadas de ferramentas",
+			"safeguardsBadge": "Salvaguardas: {{verdict}}",
 			"parentRequestID": "ID do pedido principal",
 			"filterThisSession": "· Filtrar esta sessão",
 			"selectedKey": "Chave selecionada",
@@ -370,6 +380,7 @@
 			"outputCost": "Custo de Saída",
 			"additionalCost": "Custo adicional",
 			"guardrailCost": "Custo do Guardrail",
+			"externalGuardrailCostNote": "Inclui {{cost}} de custo estimado de guardrails externos, não contabilizado no custo total nem nos orçamentos.",
 			"semanticCacheCost": "Custo da Cache Semântica",
 			"routingCost": "Custo de Roteamento",
 			"inputTextTokens": "Tokens de texto de entrada",
@@ -403,6 +414,9 @@
 			"judgeProvider": "Juíza Fornecedora",
 			"judgeModel": "Modelo do Juiz",
 			"promptTokens": "Avisos",
+			"usageUnits": "Unidades de uso",
+			"estimatedCost": "Custo estimado",
+			"estimatedCostTooltip": "Estimado pelo preço de tabela do fornecedor do guardrail. Não contabilizado no custo total nem nos orçamentos.",
 			"reason": "Justificação",
 			"routingClassificationDetails": "Detalhes da Classificação de Roteamento",
 			"mechanism": "Mecanismo",
@@ -506,7 +520,8 @@
 				"perRequestFee": "Taxa por pedido",
 				"reasoning": "Raciocínio",
 				"citations": "Citações",
-				"webSearch": "Pesquisa na web"
+				"webSearch": "Pesquisa na web",
+				"avatar": "Avatar"
 			},
 			"costPerSecond": "≈ {{value}}＄ por segundo",
 			"costPer1k": "≈ {{value}}＄ por 1k",
@@ -516,7 +531,6 @@
 				"allowed": "Permitido",
 				"blocked": "Bloqueado",
 				"redacted": "Ocultado",
-				"transformed": "Transformado",
 				"monitored": "Monitorizado",
 				"detected": "Detetado"
 			},
@@ -572,11 +586,9 @@
 			"toolTypeCount_other": "{{type}} · {{count}} ferramentas",
 			"guardrailHints": {
 				"blocked": "A regra interrompeu o pedido.",
-				"redacted": "A regra removeu o conteúdo correspondente e o pedido prosseguiu.",
-				"transformed": "A regra reescreveu o conteúdo correspondente e o pedido prosseguiu.",
+				"redacted": "A regra mascarou ou reescreveu o conteúdo correspondente e o pedido prosseguiu.",
 				"monitoredWouldBlock": "A regra apenas monitoriza: teria bloqueado isto, mas o pedido prosseguiu sem alterações.",
 				"monitoredWouldRedact": "A regra apenas monitoriza: teria ocultado isto, mas o pedido prosseguiu sem alterações.",
-				"monitoredWouldTransform": "A regra apenas monitoriza: teria transformado isto, mas o pedido prosseguiu sem alterações.",
 				"monitored": "A regra apenas monitoriza: o pedido prosseguiu sem alterações.",
 				"detected": "A regra sinalizou o pedido e deixou-o prosseguir sem alterações."
 			},
@@ -698,6 +710,14 @@
 			"turnNumber": "turno {{turn}}",
 			"turn": "turno",
 			"settledCostRow": "custo liquidado",
+			"safeguardsClassifier": "Classificador do modo automático",
+			"flagged": "Sinalizado",
+			"approved": "Aprovado",
+			"verdictUnavailable": "Indisponível",
+			"classificationStage": "Classificação",
+			"classificationStageHelp": "Um modelo rápido pontua o dano potencial de cada chamada de ferramenta de 0 a 100. Chamadas com 50 ou mais vão para a revisão de ferramentas; as demais são aprovadas.",
+			"toolsReviewStage": "Revisão de ferramentas",
+			"toolsReviewStageHelp": "Um modelo mais robusto analisa cada chamada escalada pela classificação, compara-a com o pedido do usuário e a política e a sinaliza quando a pontuação final é 50 ou mais.",
 			"fallbackIndex": "fallback {{index}}",
 			"linked": "associado",
 			"expandTurnChain": "Expandir {{summary}} deste turno",
@@ -792,6 +812,7 @@
 			"toastExported_other": "{{count}} logs exportados",
 			"toastFailed": "Falha na exportação: {{error}}",
 			"summary": {
+				"jobId": "ID da tarefa: {{value}}",
 				"search": "pesquisa \"{{value}}\"",
 				"request": "solicitação \"{{value}}\"",
 				"providers": "provedores ({{total}})",
@@ -818,6 +839,21 @@
 		"batchMixedModel": "misto"
 	},
 	"relayLogs": {
+		"jobReasons": {
+			"relay_job_row_missing": "A linha de liquidação foi excluída antes da cobrança",
+			"relay_job_relay_deleted": "O relay foi excluído ou não pôde ser carregado antes de o job terminar",
+			"relay_job_no_usage": "A resposta final não tinha uso para cobrar",
+			"relay_job_rejected": "O upstream recusou o id da tarefa",
+			"relay_job_access_denied": "O upstream negou acesso à tarefa",
+			"relay_job_gone": "O upstream não reconhece mais a tarefa",
+			"relay_job_timeout": "Não terminou antes do tempo limite",
+			"relay_job_params": "Não foi possível ler as configurações da tarefa"
+		},
+		"jobOutcome": {
+			"unpriced": "Sem preço",
+			"failed": "Falhou",
+			"succeeded": "Concluído"
+		},
 		"fields": {
 			"relay": "Relay",
 			"kind": "Tipo",
@@ -836,7 +872,11 @@
 			"no": "Não"
 		},
 		"columns": {
-			"jobBadge": "TAREFA",
+			"startsJob": "Inicia a tarefa {{id}}",
+			"jobUntracked": "Job não rastreado",
+			"jobUnpriced": "Sem preço: {{reason}}",
+			"jobFailed": "Falhou: {{status}}",
+			"jobBadge": "Tarefa",
 			"noRoute": "Sem rota",
 			"route": "Rota {{route}}",
 			"settled": "Liquidada: {{status}}",
@@ -876,6 +916,14 @@
 			"perRequest": "{{value}}/pedido"
 		},
 		"detail": {
+			"jobStatusStat": "Status da tarefa",
+			"jobNotSettled": "Ainda não liquidado",
+			"jobSettlementFailed": "Não foi possível verificar a liquidação.",
+			"jobSettlement": "Liquidação da tarefa",
+			"jobUntracked": "Job não rastreado",
+			"costUnpriced": "sem preço",
+			"unpricedBody": "O Bifrost não conseguiu precificar esta tarefa, então o custo é desconhecido e a tarefa não foi cobrada. A chamada de início manteve sua própria cobrança.",
+			"unpricedTitle": "Tarefa sem preço",
 			"loadingDetails": "A carregar detalhes do registo de relay",
 			"notFound": "Registo de relay não encontrado",
 			"loadFailed": "Não foi possível carregar este registo de relay.",
@@ -906,6 +954,11 @@
 			"tokensNotPricedValue": "{{input}} entrada / {{output}} saída",
 			"matchedRoute": "Rota correspondida",
 			"parentLog": "Registo principal",
+			"jobLastStatus": "Último status da tarefa",
+			"jobLastHttpStatus": "Status HTTP da última consulta",
+			"jobSettledAt": "Liquidado em",
+			"jobSettledBy": "Liquidado pela verificação de status",
+			"jobLastError": "Por que terminou sem preço",
 			"responseBodyPreview": "Corpo da resposta (pré-visualização)",
 			"filterByValue": "Mostrar chamadas de relay com este valor",
 			"queryParameters": "Parâmetros de consulta",
@@ -915,6 +968,7 @@
 			"contentHidden": "O registo de conteúdo foi desativado para este pedido."
 		},
 		"filters": {
+			"unpriced": "Tarefas sem preço",
 			"reset": "Repor",
 			"searchRelays": "Pesquisar relays",
 			"searchMethods": "Pesquisar métodos",
@@ -936,7 +990,15 @@
 			"label": "Acesso a relays",
 			"tooltip": "Permite que esta chave chame relays em <strong>/relay/&lt;name&gt;/...</strong>. O custo de cada chamada é cobrado aos orçamentos da chave. Sem nenhum relay concedido, a chave não pode chamar nenhum.",
 			"selectRelay": "Selecione um relay para adicionar",
-			"remove": "Remover {{name}}"
+			"remove": "Remover {{name}}",
+			"allRoutes": "Todas as rotas",
+			"allRoutesDescription": "Todas as rotas deste relay, incluindo chamadas que não correspondem a nenhuma rota",
+			"selectRoutes": "Selecionar rotas",
+			"allRoutesAllowed": "Todas as rotas permitidas",
+			"noRoutesSelected": "Nenhuma rota selecionada",
+			"deletedRoute": "Rota excluída",
+			"routeCount_one": "{{count}} rota",
+			"routeCount_other": "{{count}} rotas"
 		}
 	},
 	"mcpLogs": {
@@ -1120,6 +1182,8 @@
 			"groupTracesBySessionHelp": "Quando habilitado, as requisições que compartilham o mesmo cabeçalho são agrupadas em um único traço, cada requisição aparecendo como um span de nível superior. Um pedido que transporta um rastreador W3C se mantém em seu próprio rastro distribuído e não é afetado.",
 			"disableRootSpanContent": "Desactivar o Conteúdo da Raíz",
 			"disableRootSpanContentHelp": "Quando habilitado, o conteúdo da mensagem de entrada/saída é retirado do intervalo root somente; o span de geração subjacente (llm.call) mantém o conteúdo completo.",
+			"applyTraceDimensionsToChildSpans": "Aplicar dimensões aos spans filhos",
+			"applyTraceDimensionsToChildSpansHelp": "Quando habilitado, as dimensões da solicitação (cabeçalhos x-bf-dim-*) são mescladas em cada span exportado, não apenas no span raiz, para que os spans filhos possam ser filtrados ou agrupados por dimensão. path, method e namespaces reservados como gen_ai.* são ignorados. Cada dimensão é adicionada a todos os spans, então valores de alta cardinalidade aumentam o custo de ingestão do coletor.",
 			"enableMetricsExport": "Activar a Exportação de Métricas",
 			"enableMetricsExportHelp": "Empurre métricas para um coletor para agregação adequada em implantações de cluster",
 			"overheadBreakdown": "Desagregação global",
@@ -1127,6 +1191,8 @@
 			"enableOverheadBreakdown": "Activar a desagregação das despesas gerais",
 			"metricsEndpoint": "Ponto Final Métrico",
 			"metricsHeadersHelp": "Enviado apenas para o endpoint das métricas, além dos cabeçalhos comuns (p. ex., um nome de tabela de .",
+			"customLabels": "Rótulos personalizados",
+			"customLabelsHelp": "Lista separada por vírgulas de nomes de rótulos a adicionar a cada métrica. Cada rótulo obtém seu valor do cabeçalho de requisição x-bf-dim-* correspondente ou de um valor que um plugin define na requisição.",
 			"pushInterval": "Intervalo de empurrar (segundos)",
 			"pushIntervalHelp": "Com que frequência empurrar métricas (1-300 segundos)",
 			"exportRawPayloads": "Exportar payloads em bruto",
@@ -1192,6 +1258,7 @@
 		"filters": "Filtros",
 		"hideFilters": "Ocultar filtros",
 		"noResults": "Sem resultados",
+		"unassigned": "Não atribuído",
 		"searchOrAddAStopReason": "Procurar ou adicionar uma razão de paragem",
 		"toolCalls": "Chamadas de Ferramentas",
 		"searchOrAddAFunctionName": "Procurar ou adicionar um nome de função",
@@ -1213,6 +1280,8 @@
 		"searchOrAddABusinessUnit": "Procurar ou adicionar uma unidade de negócio",
 		"searchOrAddAProject": "Procurar ou adicionar um projecto",
 		"showMissingCostOnly": "Mostrar apenas o custo em falta",
+		"safetyClassification": "Classificação de segurança",
+		"showSafetyClassificationOnly": "Mostrar apenas classificação de segurança",
 		"localCaching": "Cache local",
 		"noMetadataKeys": "Sem chaves de metadados",
 		"searchMetadata": "Procurar metadados...",
@@ -1233,7 +1302,10 @@
 		"exactRoundTripID": "ID de ida e volta exato",
 		"nothingRecorded": "Nada registado neste intervalo de tempo",
 		"topics": "Tópicos",
-		"searchTopics": "Pesquisar tópicos"
+		"searchTopics": "Pesquisar tópicos",
+		"modelRouters": "Roteadores",
+		"searchModelRouters": "Pesquisar encaminhadores",
+		"loadFailed": "Não foi possível carregar esta lista."
 	},
 	"requestTypes": {
 		"chat_completion": "Conversar",
@@ -1262,6 +1334,7 @@
 		"decisions": "Decisões",
 		"speech": "Discurso",
 		"speech_stream": "Fluxo de fala",
+		"speech_session": "Sessão de fala",
 		"transcription": "Transcrição",
 		"transcription_stream": "Transmissão",
 		"image_generation": "Geração de imagens",
@@ -1632,6 +1705,70 @@
 				"publicAgentCardFetched": "Cartão de agente público obtido",
 				"extendedAgentCardFetched": "Cartão de agente alargado obtido"
 			}
+		},
+		"trace": {
+			"title": "Trace do agente",
+			"loading": "Carregando trace…",
+			"partial": "Alguns logs vinculados não puderam ser carregados, então este trace pode estar incompleto.",
+			"timeline": "Linha do tempo",
+			"findSpan": "Buscar span",
+			"treeLabel": "Spans do trace",
+			"noMatches": "Nenhum span corresponde.",
+			"artifacts": "Artefatos",
+			"latency": "Latência",
+			"tokens": "Tokens",
+			"cost": "Custo",
+			"agents": "Agentes",
+			"llmCalls": "Chamadas LLM",
+			"mcpCalls": "Chamadas MCP",
+			"errors": "Erros",
+			"tokensShort": "{{value}} tok",
+			"errorsShort": "{{value}} erros",
+			"followUps": "+{{value}} chamadas de acompanhamento",
+			"producedBy": "Produzido por {{agent}}",
+			"artifactKind": {
+				"data": "dados",
+				"text": "texto"
+			},
+			"expand": "Expandir {{name}}",
+			"collapse": "Recolher {{name}}",
+			"openInLLMLogs": "Abrir nos logs de LLM",
+			"openInMCPLogs": "Abrir nos logs de MCP",
+			"a2a": "A2A",
+			"error": "Erro",
+			"scopeTrace": "Trace",
+			"scopeSession": "Sessão",
+			"sessionName": "Sessão {{value}}",
+			"turn": "Turno {{value}}",
+			"turnCount": "Turnos {{value}}",
+			"turns": "Turnos",
+			"sessionId": "Sessão",
+			"taskId": "Tarefa",
+			"copyLink": "Copiar link",
+			"linkCopied": "Link copiado",
+			"guardrails": "Guardrails",
+			"guard": {
+				"guardrail": "Guardrail",
+				"rule": "Regra",
+				"provider": "Provedor",
+				"phase": "Fase",
+				"outcome": "Resultado",
+				"reason": "Motivo",
+				"judgeModel": "Modelo juiz",
+				"assessments": "Avaliações"
+			},
+			"turnsLoaded": "{{loaded}} de {{total}} turnos carregados",
+			"loadMoreTurns": "Carregar mais turnos",
+			"userMessage": "Usuário",
+			"viewSpans": "Ver spans",
+			"noReply": "Nenhuma resposta registrada.",
+			"spansTab": "Spans",
+			"threadTab": "Conversa",
+			"llmShort": "{{value}} LLM",
+			"mcpShort": "{{value}} MCP",
+			"guardShort": "{{value}} guardrails",
+			"agentSpan": "Span de agente",
+			"conversationEnd": "Fim"
 		},
 		"logSheet": {
 			"localOperationNote": "Esta operação é tratada pelo Bifrost sem um pedido a montante. Os payloads de protocolo abaixo são dados serializados, não capturas de transporte.",

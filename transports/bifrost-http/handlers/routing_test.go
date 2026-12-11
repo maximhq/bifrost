@@ -6,20 +6,27 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/fasthttp/router"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
 )
 
 type mockRoutingManager struct {
 	RoutingManager
+	// store, when set, is what a reload re-reads the complexity settings from, as the server's
+	// reload re-reads the record.
+	store          configstore.ConfigStore
 	reloadedConfig *complexity.AnalyzerConfig
 	reloadCalls    int
 	reloadErr      error
@@ -45,13 +52,24 @@ func (m *mockRoutingManager) GetComplexityLLMStatus(_ context.Context) (complexi
 	return complexity.LLMStatusInfo{State: complexity.LLMStatusDisabled}, nil
 }
 
-func (m *mockRoutingManager) ReloadComplexityAnalyzerConfig(_ context.Context, config *complexity.AnalyzerConfig) error {
+// ReloadComplexityAnalyzerConfig counts the reload and records the stored settings it re-reads,
+// failing with reloadErr when set.
+func (m *mockRoutingManager) ReloadComplexityAnalyzerConfig(ctx context.Context, _ ...livestore.RefreshOption) error {
 	m.reloadCalls++
-	m.reloadedConfig = config
-	return m.reloadErr
+	if m.reloadErr != nil {
+		return m.reloadErr
+	}
+	if m.store != nil {
+		stored, err := m.store.GetComplexityAnalyzerConfig(ctx)
+		if err != nil {
+			return err
+		}
+		m.reloadedConfig = stored
+	}
+	return nil
 }
 
-func (m *mockRoutingManager) ReloadRoutingRule(_ context.Context, _ string) error {
+func (m *mockRoutingManager) ReloadRoutingRule(_ context.Context, _ string, opts ...livestore.RefreshOption) error {
 	return nil
 }
 
@@ -94,7 +112,7 @@ func TestComplexityAnalyzerConfigGetDegradesOnUnreadableConfig(t *testing.T) {
 	require.ErrorIs(t, err, configstore.ErrConfigUnreadable,
 		"the store must mark this as unreadable, not as an infrastructure failure")
 
-	handler := &RoutingHandler{configStore: store, routingManager: &mockRoutingManager{}}
+	handler := &RoutingHandler{configStore: store, manager: &mockRoutingManager{}}
 	ctx := newTestRequestCtx("")
 	handler.getComplexityAnalyzerConfig(ctx)
 
@@ -112,8 +130,8 @@ func TestComplexityAnalyzerConfigGetDegradesOnUnreadableConfig(t *testing.T) {
 func TestComplexityAnalyzerConfigGetStillFailsWhenStoreUnreachable(t *testing.T) {
 	SetLogger(&mockLogger{})
 	handler := &RoutingHandler{
-		configStore:    unreachableConfigStore{},
-		routingManager: &mockRoutingManager{},
+		configStore: unreachableConfigStore{},
+		manager:     &mockRoutingManager{},
 	}
 
 	ctx := newTestRequestCtx("")
@@ -127,8 +145,8 @@ func TestComplexityAnalyzerConfigGetReturnsDefaultsWhenUnset(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &RoutingHandler{
-		configStore:    store,
-		routingManager: &mockRoutingManager{},
+		configStore: store,
+		manager:     &mockRoutingManager{},
 	}
 
 	ctx := newTestRequestCtx("")
@@ -156,7 +174,7 @@ func TestRetryComplexitySemanticWarmup(t *testing.T) {
 	t.Run("accepts a failed warmup", func(t *testing.T) {
 		handler := &RoutingHandler{
 			configStore: setupPricingOverrideHandlerStore(t),
-			routingManager: &mockRoutingManager{
+			manager: &mockRoutingManager{
 				retryStarted: true,
 				retryStatus:  complexity.SemanticStatusInfo{State: complexity.SemanticStatusWarming, Total: 3},
 			},
@@ -173,8 +191,8 @@ func TestRetryComplexitySemanticWarmup(t *testing.T) {
 
 	t.Run("rejects a non-failed warmup", func(t *testing.T) {
 		handler := &RoutingHandler{
-			configStore:    setupPricingOverrideHandlerStore(t),
-			routingManager: &mockRoutingManager{retryStatus: complexity.SemanticStatusInfo{State: complexity.SemanticStatusReady}},
+			configStore: setupPricingOverrideHandlerStore(t),
+			manager:     &mockRoutingManager{retryStatus: complexity.SemanticStatusInfo{State: complexity.SemanticStatusReady}},
 		}
 		ctx := newTestRequestCtx("")
 
@@ -184,13 +202,47 @@ func TestRetryComplexitySemanticWarmup(t *testing.T) {
 	})
 }
 
-func TestComplexityAnalyzerConfigPutPersistsAndReloads(t *testing.T) {
+// Phrase suggestions are a model router's. A suggestions block stored on the
+// complexity config before they moved to routers is not served, so a client
+// that saves back what it read is not refused; one sent is refused, and
+// nothing is saved or reloaded.
+func TestComplexityAnalyzerConfigSuggestionsAreRoutersOnly(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &mockRoutingManager{}
+	handler := &RoutingHandler{configStore: store, manager: manager}
+
+	stored := complexity.DefaultAnalyzerConfig()
+	stored.Semantic = &complexity.SemanticConfig{Provider: "openai", EmbeddingModel: "text-embedding-3-small"}
+	stored.Suggestions = &configstore.ComplexitySuggestionsConfig{Enabled: true, Provider: "openai", Model: "gpt-5"}
+	require.NoError(t, store.UpdateComplexityAnalyzerConfig(context.Background(), &stored))
+
+	get := newTestRequestCtx("")
+	handler.getComplexityAnalyzerConfig(get)
+	require.Equal(t, fasthttp.StatusOK, get.Response.StatusCode(), string(get.Response.Body()))
+	var served map[string]any
+	require.NoError(t, json.Unmarshal(get.Response.Body(), &served))
+	assert.NotContains(t, served, "suggestions")
+	assert.Contains(t, served, "semantic", "the rest of the stored config is served")
+
+	for _, suggestions := range []*configstore.ComplexitySuggestionsConfig{{Enabled: true, Provider: "openai", Model: "gpt-5"}, {Enabled: false}} {
+		body := stored
+		body.Suggestions = suggestions
+		put := newTestRequestCtx(testComplexityAnalyzerPayload(t, body))
+		handler.updateComplexityAnalyzerConfig(put)
+		assert.Equal(t, fasthttp.StatusBadRequest, put.Response.StatusCode(), string(put.Response.Body()))
+		assert.Contains(t, string(put.Response.Body()), "per model router")
+	}
+	assert.Zero(t, manager.reloadCalls, "a refused save reloads nothing")
+}
+
+func TestComplexityAnalyzerConfigPutPersistsAndReloads(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	manager := &mockRoutingManager{store: store}
 	handler := &RoutingHandler{
-		configStore:    store,
-		routingManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	cfg := complexity.DefaultAnalyzerConfig()
@@ -237,7 +289,7 @@ func TestComplexityAnalyzerConfigPutPersistsDecision(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &mockRoutingManager{}
-	handler := &RoutingHandler{configStore: store, routingManager: manager}
+	handler := &RoutingHandler{configStore: store, manager: manager}
 
 	cfg := complexity.DefaultAnalyzerConfig()
 	cfg.Classifier = complexity.ClassifierDecision
@@ -263,8 +315,8 @@ func TestComplexityAnalyzerConfigPutRejectsInvalidPayloads(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &RoutingHandler{
-		configStore:    store,
-		routingManager: &mockRoutingManager{},
+		configStore: store,
+		manager:     &mockRoutingManager{},
 	}
 
 	valid := complexity.DefaultAnalyzerConfig()
@@ -315,10 +367,10 @@ func TestComplexityAnalyzerConfigPutRejectsInvalidPayloads(t *testing.T) {
 func TestComplexityAnalyzerConfigResetPersistsDefaultsAndReloads(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	manager := &mockRoutingManager{}
+	manager := &mockRoutingManager{store: store}
 	handler := &RoutingHandler{
-		configStore:    store,
-		routingManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	custom := complexity.DefaultAnalyzerConfig()
@@ -417,16 +469,16 @@ func TestComplexityAnalyzerConfigResetPersistsDefaultsAndReloads(t *testing.T) {
 
 // TestComplexityAnalyzerConfigResetReportsReloadFailure pins what a failed in-memory reload
 // leaves behind. The reset is already committed at that point and is deliberately not rolled
-// back — matching the update handler, and because a compensating write can fail the same way
-// the first one did. What the operator gets instead is the persisted state plus a message
-// naming the one action that reconciles the two, so the contract is worth holding still.
+// back, matching the update handler, because a compensating write can fail the same way the
+// first one did. The operator gets the persisted state and the shared saved-but-not-loaded
+// answer instead.
 func TestComplexityAnalyzerConfigResetReportsReloadFailure(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &mockRoutingManager{reloadErr: errors.New("plugin is not wired")}
 	handler := &RoutingHandler{
-		configStore:    store,
-		routingManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	custom := complexity.DefaultAnalyzerConfig()
@@ -445,9 +497,7 @@ func TestComplexityAnalyzerConfigResetReportsReloadFailure(t *testing.T) {
 	if ctx.Response.StatusCode() != fasthttp.StatusInternalServerError {
 		t.Fatalf("expected status 500, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
 	}
-	if !strings.Contains(string(ctx.Response.Body()), "restart bifrost") {
-		t.Fatalf("expected the response to name the reconciling action, got %s", string(ctx.Response.Body()))
-	}
+	requireSavedNotLoaded(t, ctx, "Complexity analyzer config reset")
 
 	// The write landed before the reload was attempted, so the stored record is the reset one
 	// and the embedding block it preserves is still intact.
@@ -502,7 +552,7 @@ type reloadRecordingRoutingManager struct {
 	reloaded []string
 }
 
-func (m *reloadRecordingRoutingManager) ReloadRoutingRule(_ context.Context, id string) error {
+func (m *reloadRecordingRoutingManager) ReloadRoutingRule(_ context.Context, id string, opts ...livestore.RefreshOption) error {
 	m.reloaded = append(m.reloaded, id)
 	return nil
 }
@@ -532,7 +582,7 @@ func TestRoutingRuleFallbacksRoundTrip(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &reloadRecordingRoutingManager{}
-	handler := &RoutingHandler{configStore: store, routingManager: manager}
+	handler := &RoutingHandler{configStore: store, manager: manager}
 
 	created := `["anthropic/claude-sonnet-4","azure/",{"provider":"vertex","model":"gemini-2.5-pro","key_id":"k-1"},{"provider":"groq","model":"llama-3.1-8b-instant"},{"provider":"bedrock","model":"","key_id":"k-2"}]`
 	// An unpinned object is normalized to its legacy string; everything else comes back as sent.
@@ -616,7 +666,7 @@ func TestCreateRoutingRuleRejectsInvalidFallbacks(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &reloadRecordingRoutingManager{}
-	handler := &RoutingHandler{configStore: store, routingManager: manager}
+	handler := &RoutingHandler{configStore: store, manager: manager}
 
 	for _, fallbacks := range []string{
 		`["gpt-4o"]`,
@@ -646,7 +696,7 @@ func TestRoutingRuleDuplicatePriorityIsAConflict(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &reloadRecordingRoutingManager{}
-	handler := &RoutingHandler{configStore: store, routingManager: manager}
+	handler := &RoutingHandler{configStore: store, manager: manager}
 
 	create := func(t *testing.T, name string, priority int) *fasthttp.RequestCtx {
 		t.Helper()
@@ -721,7 +771,7 @@ func TestRoutingRuleDuplicatePriorityIsAConflict(t *testing.T) {
 func TestRoutingTargetTTFTTimeoutValidation(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &RoutingHandler{configStore: store, routingManager: &mockRoutingManager{}}
+	handler := &RoutingHandler{configStore: store, manager: &mockRoutingManager{}}
 
 	targets := func(ttft string) string {
 		return fmt.Sprintf(`[{"provider":"openai","model":"gpt-4o-mini","weight":1%s}]`, ttft)
@@ -777,4 +827,156 @@ func TestRoutingTargetTTFTTimeoutValidation(t *testing.T) {
 
 	require.Equal(t, fasthttp.StatusOK, update(t, id, `{"targets":`+targets(`,"ttft_timeout_ms":0`)+`}`))
 	require.Nil(t, stored(t, id), "0 on update must clear the deadline")
+}
+
+// scopeRefusingStore is the real store with routing writes that refuse the user scope "hidden-user"
+// with ErrNotFound and save nothing, the way a store that holds users refuses one the caller cannot
+// see. A routing save on the router "vanishing" deletes it first and answers ErrNotFound, as a save
+// landing after a concurrent delete does. A routing save on the router "unreadable" answers
+// ErrNotFound and fails every later read of that router with a database error.
+type scopeRefusingStore struct {
+	configstore.ConfigStore
+	// unreadable is set once a routing save on the router "unreadable" was refused.
+	unreadable *atomic.Bool
+}
+
+// refusedScope returns the error a scopeRefusingStore answers for a write to scope, or nil when it
+// saves the write.
+func refusedScope(scope string, scopeID *string) error {
+	if scope == "user" && scopeID != nil && *scopeID == "hidden-user" {
+		return fmt.Errorf("user %s: %w", *scopeID, configstore.ErrNotFound)
+	}
+	return nil
+}
+
+// CreateRoutingRule refuses a rule on the hidden user and saves any other.
+func (s scopeRefusingStore) CreateRoutingRule(ctx context.Context, rule *tables.TableRoutingRule, tx ...*gorm.DB) error {
+	if err := refusedScope(rule.Scope, rule.ScopeID); err != nil {
+		return err
+	}
+	return s.ConfigStore.CreateRoutingRule(ctx, rule, tx...)
+}
+
+// UpdateRoutingRule refuses a rule moved to the hidden user and saves any other.
+func (s scopeRefusingStore) UpdateRoutingRule(ctx context.Context, rule *tables.TableRoutingRule, tx ...*gorm.DB) error {
+	if err := refusedScope(rule.Scope, rule.ScopeID); err != nil {
+		return err
+	}
+	return s.ConfigStore.UpdateRoutingRule(ctx, rule, tx...)
+}
+
+// CreateModelRouter refuses a router routed to the hidden user and saves any other.
+func (s scopeRefusingStore) CreateModelRouter(ctx context.Context, modelRouter *configstore.ModelRouter, tx ...*gorm.DB) error {
+	if modelRouter.Routing != nil {
+		if err := refusedScope(modelRouter.Routing.Scope, modelRouter.Routing.ScopeID); err != nil {
+			return err
+		}
+	}
+	return s.ConfigStore.CreateModelRouter(ctx, modelRouter, tx...)
+}
+
+// GetModelRouter fails with a database error for the router "unreadable" once its routing save was
+// refused, and reads any other router from the store.
+func (s scopeRefusingStore) GetModelRouter(ctx context.Context, id string) (*configstore.ModelRouter, error) {
+	if id == "unreadable" && s.unreadable.Load() {
+		return nil, errors.New("database is locked")
+	}
+	return s.ConfigStore.GetModelRouter(ctx, id)
+}
+
+// SetModelRouterRouting refuses routing to the hidden user, deletes the router "vanishing" and
+// answers ErrNotFound, refuses the router "unreadable" with ErrNotFound and makes it unreadable,
+// and saves any other routing.
+func (s scopeRefusingStore) SetModelRouterRouting(ctx context.Context, routerID string, routing configstore.ModelRouterRouting, tx ...*gorm.DB) error {
+	if routerID == "unreadable" {
+		s.unreadable.Store(true)
+		return configstore.ErrNotFound
+	}
+	if routerID == "vanishing" {
+		if err := s.ConfigStore.DeleteModelRouter(ctx, routerID); err != nil {
+			return err
+		}
+		return configstore.ErrNotFound
+	}
+	if err := refusedScope(routing.Scope, routing.ScopeID); err != nil {
+		return err
+	}
+	return s.ConfigStore.SetModelRouterRouting(ctx, routerID, routing, tx...)
+}
+
+// TestRoutingWritesAnswer400WhenTheStoreRefusesTheScope checks that a routing rule or model router
+// write the store refuses with ErrNotFound is answered 400 with the store's message, on create and on
+// update, with nothing saved or reloaded; that a scope the store accepts is saved; that a routing
+// save on a router deleted before it lands is still 404; that one whose router can no longer be read
+// is 500, not 400; and that the store alone, which holds no users, accepts any user id.
+func TestRoutingWritesAnswer400WhenTheStoreRefusesTheScope(t *testing.T) {
+	SetLogger(&mockLogger{})
+	base := setupPricingOverrideHandlerStore(t)
+	store := scopeRefusingStore{ConfigStore: base, unreadable: &atomic.Bool{}}
+	rules := &reloadRecordingRoutingManager{}
+	ruleHandler := &RoutingHandler{configStore: store, manager: rules}
+	routers := &modelRouterManagerFake{}
+	routerHandler := &RoutingHandler{configStore: store, manager: routers}
+	ruleBody := func(name, userID string) string {
+		return fmt.Sprintf(`{"name":%q,"cel_expression":"model == \"gpt-4o\"","scope":"user","scope_id":%q,"targets":[{"provider":"openai","weight":1}]}`, name, userID)
+	}
+	userRouting := func(userID string) string {
+		return `"routing":{"enabled":true,"scope":"user","scope_id":"` + userID + `"}`
+	}
+
+	status, body := call(t, ruleHandler.createRoutingRule, ruleBody("on-hidden-user", "hidden-user"), nil)
+	require.Equal(t, fasthttp.StatusBadRequest, status, "%v", body)
+	require.Equal(t, "user hidden-user: not found", modelRouterErrorMessage(body), "the answer is the store's message")
+	saved, err := base.GetRoutingRules(context.Background())
+	require.NoError(t, err)
+	require.Empty(t, saved, "a refused rule create saves nothing")
+	require.Empty(t, rules.reloaded, "and reloads nothing")
+
+	status, body = call(t, ruleHandler.createRoutingRule, ruleBody("on-visible-user", "visible-user"), nil)
+	require.Equal(t, fasthttp.StatusOK, status, "%v", body)
+	rule, _ := body["rule"].(map[string]any)
+	ruleID, _ := rule["id"].(string)
+	require.Equal(t, []string{ruleID}, rules.reloaded)
+
+	status, body = call(t, ruleHandler.updateRoutingRule, `{"scope_id":"hidden-user"}`, map[string]string{"rule_id": ruleID})
+	require.Equal(t, fasthttp.StatusBadRequest, status, "%v", body)
+	require.Equal(t, "user hidden-user: not found", modelRouterErrorMessage(body))
+	stored, err := base.GetRoutingRule(context.Background(), ruleID)
+	require.NoError(t, err)
+	require.Equal(t, "visible-user", *stored.ScopeID, "a refused rule update leaves the rule on its user")
+	require.Equal(t, []string{ruleID}, rules.reloaded, "and reloads nothing")
+
+	status, body = call(t, routerHandler.createModelRouter, modelRouterBody("on-hidden-user", "On hidden user", userRouting("hidden-user")), nil)
+	require.Equal(t, fasthttp.StatusBadRequest, status, "%v", body)
+	require.Equal(t, "user hidden-user: not found", modelRouterErrorMessage(body))
+	_, err = base.GetModelRouter(context.Background(), "on-hidden-user")
+	require.ErrorIs(t, err, configstore.ErrNotFound, "a refused router create saves nothing")
+	require.Empty(t, routers.reloadedRouters, "and reloads nothing")
+
+	modelRouterOK(t, routerHandler.createModelRouter, modelRouterBody("on-visible-user", "On visible user", userRouting("visible-user")), nil)
+	require.Equal(t, []string{"on-visible-user"}, routers.reloadedRouters)
+
+	status, body = call(t, routerHandler.setModelRouterRouting, `{"scope_id":"hidden-user"}`, modelRouterPath("on-visible-user"))
+	require.Equal(t, fasthttp.StatusBadRequest, status, "%v", body)
+	require.Equal(t, "user hidden-user: not found", modelRouterErrorMessage(body))
+	storedRouter, err := base.GetModelRouter(context.Background(), "on-visible-user")
+	require.NoError(t, err)
+	require.Equal(t, "visible-user", *storedRouter.Routing.ScopeID, "a refused routing update leaves the router on its user")
+	require.Empty(t, routers.reloadedRouting, "and reloads nothing")
+
+	modelRouterOK(t, routerHandler.createModelRouter, routerBody("vanishing", "Vanishing"), nil)
+	status, body = call(t, routerHandler.setModelRouterRouting, `{"enabled":true}`, modelRouterPath("vanishing"))
+	require.Equal(t, fasthttp.StatusNotFound, status, "a router deleted before its routing save is still not found: %v", body)
+
+	modelRouterOK(t, routerHandler.createModelRouter, routerBody("unreadable", "Unreadable"), nil)
+	status, body = call(t, routerHandler.setModelRouterRouting, `{"enabled":true}`, modelRouterPath("unreadable"))
+	require.Equal(t, fasthttp.StatusInternalServerError, status, "a refused routing save whose router cannot be read again is a server failure: %v", body)
+	require.Equal(t, "failed to get model router: database is locked", modelRouterErrorMessage(body))
+	require.Empty(t, routers.reloadedRouting, "and reloads nothing")
+
+	plainRules := &RoutingHandler{configStore: base, manager: &reloadRecordingRoutingManager{}}
+	status, body = call(t, plainRules.createRoutingRule, ruleBody("plain-store", "hidden-user"), nil)
+	require.Equal(t, fasthttp.StatusOK, status, "a store that holds no users accepts any user id: %v", body)
+	plainRouters := &RoutingHandler{configStore: base, manager: &modelRouterManagerFake{}}
+	modelRouterOK(t, plainRouters.createModelRouter, modelRouterBody("plain-store", "Plain store", userRouting("hidden-user")), nil)
 }

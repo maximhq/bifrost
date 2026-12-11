@@ -41,9 +41,11 @@ interface StoredOtelProfile {
 	overhead_breakdown_enabled?: boolean;
 	metrics_endpoint?: string | SecretVar;
 	metrics_push_interval?: number;
+	custom_labels?: string[];
 	export_timeout?: number;
 	request_headers?: string[];
 	disable_content_logging?: boolean;
+	apply_trace_dimensions_to_child_spans?: boolean;
 	export_raw_payloads?: boolean;
 	group_traces_by_session?: boolean;
 	disable_root_span_content?: boolean;
@@ -113,9 +115,11 @@ const emptyProfile = (): ProfileForm => ({
 	overhead_breakdown_enabled: false,
 	metrics_endpoint: emptySecretVar(),
 	metrics_push_interval: 15,
+	custom_labels: [],
 	export_timeout: 5,
 	request_headers: [],
 	disable_content_logging: false,
+	apply_trace_dimensions_to_child_spans: false,
 	export_raw_payloads: false,
 	group_traces_by_session: false,
 	disable_root_span_content: false,
@@ -138,9 +142,11 @@ const toProfileForm = (p?: StoredOtelProfile): ProfileForm => ({
 	overhead_breakdown_enabled: p?.overhead_breakdown_enabled ?? false,
 	metrics_endpoint: toSecretVarFormValue(p?.metrics_endpoint),
 	metrics_push_interval: p?.metrics_push_interval ?? 15,
+	custom_labels: p?.custom_labels ?? [],
 	export_timeout: p?.export_timeout ?? 5,
 	request_headers: p?.request_headers ?? [],
 	disable_content_logging: p?.disable_content_logging ?? false,
+	apply_trace_dimensions_to_child_spans: p?.apply_trace_dimensions_to_child_spans ?? false,
 	export_raw_payloads: p?.export_raw_payloads ?? false,
 	group_traces_by_session: p?.group_traces_by_session ?? false,
 	disable_root_span_content: p?.disable_root_span_content ?? false,
@@ -773,6 +779,26 @@ function OtelProfileSection({ form, control, index, hasOtelAccess, canRemove, op
 											</FormItem>
 										)}
 									/>
+									<FormField
+										control={control}
+										name={`${base}.apply_trace_dimensions_to_child_spans`}
+										render={({ field }) => (
+											<FormItem className="flex flex-row items-center justify-between">
+												<div className="space-y-0.5">
+													<FormLabel className="text-base">{t("connectors.otel.applyTraceDimensionsToChildSpans")}</FormLabel>
+													<FormDescription>{t("connectors.otel.applyTraceDimensionsToChildSpansHelp")}</FormDescription>
+												</div>
+												<FormControl>
+													<Switch
+														checked={field.value}
+														onCheckedChange={field.onChange}
+														disabled={!hasOtelAccess}
+														data-testid={`otel-profile-${index}-apply-trace-dimensions-to-child-spans-toggle`}
+													/>
+												</FormControl>
+											</FormItem>
+										)}
+									/>
 								</div>
 							)}
 						</TabsContent>
@@ -894,6 +920,31 @@ function OtelProfileSection({ form, control, index, hasOtelAccess, canRemove, op
 													/>
 												</FormControl>
 												<FormDescription>{t("connectors.otel.pushIntervalHelp")}</FormDescription>
+												<FormMessage />
+											</FormItem>
+										)}
+									/>
+
+									<FormField
+										control={control}
+										name={`${base}.custom_labels`}
+										render={({ field }) => (
+											<FormItem className="w-full">
+												<FormLabel>
+													{t("connectors.otel.customLabels")}{" "}
+													<span className="text-muted-foreground font-normal">{t("connectors.otel.optional")}</span>
+												</FormLabel>
+												<FormDescription>{t("connectors.otel.customLabelsHelp")}</FormDescription>
+												<FormControl>
+													<RequestHeadersTextarea
+														className="h-20"
+														placeholder="app_id, environment" // i18n-ignore: example label names
+														disabled={!hasOtelAccess}
+														value={field.value ?? []}
+														onChange={field.onChange}
+														data-testid={`otel-custom-labels-textarea-${index}`}
+													/>
+												</FormControl>
 												<FormMessage />
 											</FormItem>
 										)}

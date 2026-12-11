@@ -77,7 +77,8 @@
 		"modelLimits": "limites de modelos",
 		"agent": "agente",
 		"relay": "relay",
-		"relays": "relays"
+		"relays": "relays",
+		"modelRouters": "roteadores"
 	},
 	"aboutField": "Sobre {{field}}",
 	"thisField": "este campo",
@@ -121,7 +122,8 @@
 		"searching": "A pesquisar…",
 		"loadingMore": "A carregar mais…",
 		"useModel": "Usar <name>{{name}}</name>",
-		"grantSummaryBlocked": "{{allowed}} · {{blocked}} bloqueados"
+		"grantSummaryBlocked": "{{allowed}} · {{blocked}} bloqueados",
+		"templateUnknownGroup": "Referencia o grupo de captura {{group}}, que o padrão não define"
 	},
 	"providerSelect": {
 		"select": "Selecionar fornecedor",
@@ -189,8 +191,7 @@
 		"toggle": "Alternar barra lateral"
 	},
 	"sheet": {
-		"collapse": "Recolher",
-		"expand": "Expandir"
+		"resizeHandle": "Redimensionar painel"
 	},
 	"tabs": {
 		"showMore_one": "Mostrar mais {{count}} separador",
@@ -261,7 +262,8 @@
 	"budgetDisplay": {
 		"usageAria": "Utilização do orçamento",
 		"override": "sobreposição",
-		"baseTooltip": "Base {{base}} + {{override}} de sobreposição"
+		"baseTooltip": "Base {{base}} + {{override}} de sobreposição",
+		"sharedTag": "compartilhado"
 	},
 	"rateLimit": {
 		"tokens": "tokens",
@@ -288,6 +290,31 @@
 		"stopJob": "Parar tarefa",
 		"keep": "Manter"
 	},
+	"listSort": {
+		"sortBy": "Ordenar por",
+		"usedDesc": "% usado, do maior para o menor",
+		"usedAsc": "% usado, do menor para o maior",
+		"usedTag": "% usado",
+		"spentDesc": "Valor gasto, do maior para o menor",
+		"spentAsc": "Valor gasto, do menor para o maior",
+		"spentTag": "gasto",
+		"limitDesc": "Limite de orçamento, do maior para o menor",
+		"limitAsc": "Limite de orçamento, do menor para o maior",
+		"limitTag": "limite",
+		"tokensDesc": "Tokens usados, do maior para o menor",
+		"tokensAsc": "Tokens usados, do menor para o maior",
+		"tokensTag": "tokens",
+		"requestsDesc": "Solicitações usadas, do maior para o menor",
+		"requestsAsc": "Solicitações usadas, do menor para o maior",
+		"requestsTag": "solicitações",
+		"tokenLimitDesc": "Limite de tokens, do maior para o menor",
+		"tokenLimitAsc": "Limite de tokens, do menor para o maior",
+		"tokenLimitTag": "limite de tokens",
+		"requestLimitDesc": "Limite de solicitações, do maior para o menor",
+		"requestLimitAsc": "Limite de solicitações, do menor para o maior",
+		"requestLimitTag": "limite de solicitações",
+		"clear": "Limpar ordenação"
+	},
 	"tableColumns": {
 		"configAria": "Configuração de colunas",
 		"toggle": "Alternar colunas",
@@ -300,6 +327,11 @@
 	},
 	"configSyncAlert": {
 		"message": "Esta configuração é sincronizada a partir de <code0>config.json</code0>. Quaisquer atualizações futuras ao config.json substituirão as alterações feitas na IU. Se estiver a usar o config.json para inicializar a configuração, pode ignorar este alerta."
+	},
+	"configIssuesAlert": {
+		"title": "Parte da declaração do config.json não foi aplicada",
+		"badge": "Problemas de configuração",
+		"hint": "O restante da declaração está aplicado. Cada item acima desaparece sozinho quando o que ele nomeia passa a existir, por exemplo ao registrar o cliente MCP ausente."
 	},
 	"breadcrumb": {
 		"label": "caminho de navegação",
@@ -493,6 +525,8 @@
 		"enterTheSetupTokenConfiguredForThisBifrostInstance": "Introduza o token de configuração definido para esta instância do Bifrost",
 		"giveTheFeedAName": "Dê um nome ao feed",
 		"nameMustBe120CharactersOrFewer": "O nome tem de ter 120 carateres ou menos",
+		"descriptionMustBe200CharactersOrFewer": "A descrição deve ter 200 caracteres ou menos",
+		"descriptionMustBeASingleLine": "A descrição deve ter uma única linha, sem tabulações ou outros caracteres de controle",
 		"enterTheFeedUrl": "Introduza o URL do feed",
 		"urlIsTooLong": "O URL é demasiado longo",
 		"urlMustStartWithHttpOrHttps": "O URL tem de começar por http:// ou https://",
@@ -507,6 +541,9 @@
 		"maxNumber": "Tem de ser, no máximo, {{maximum}}",
 		"maxChars": "Tem de ter, no máximo, {{maximum}} carateres",
 		"validUrl": "Tem de ser um URL válido",
+		"publicUrlNoUserinfoQueryOrFragment": "Não deve conter informações de usuário, uma consulta ou um fragmento",
+		"openapiUrlMustBeHttpUrlOrRelativePath": "Deve ser uma URL http(s) ou um caminho relativo ao diretório do aplicativo",
+		"openapiUrlMustStayInAppDir": "Deve ser um caminho relativo ao diretório do aplicativo que permaneça dentro dele",
 		"validEmail": "Tem de ser um e-mail válido",
 		"grpcHostPortFormat": "Tem de estar no formato <host>:<port> para gRPC (ex.: {{example}})",
 		"invalidInput": "Entrada inválida",
@@ -528,7 +565,8 @@
 			"absoluteUrl": "Insira uma URL http(s) absoluta",
 			"pathRequired": "O caminho é obrigatório",
 			"pathMustStartWithSlash": "O caminho deve começar com /",
-			"doubleStarLast": "** só é permitido como último segmento",
+			"doubleStarOnce": "** só é permitido uma vez em um caminho",
+			"malformedPattern": "Este caminho tem um padrão malformado: feche todo [ ], coloque um caractere ou intervalo dentro e escape uma \\ final",
 			"headerNameRequired": "O nome do cabeçalho é obrigatório para autenticação por cabeçalho",
 			"queryParamRequired": "O parâmetro de consulta é obrigatório para autenticação por consulta",
 			"awsServiceRequired": "O serviço da AWS é obrigatório para autenticação SigV4",
@@ -542,7 +580,27 @@
 			"statusPathRequired": "Informe onde a resposta de polling traz o status",
 			"succeededRequired": "Informe pelo menos um status de sucesso",
 			"atLeastOneSecond": "Pelo menos 1 segundo",
+			"pollNeedsJobId": "Coloque {{token}} no caminho, em um cabeçalho ou no corpo, ou cada verificação não pergunta por nenhum job",
+			"pollHeaderValueRequired": "Informe um valor para o cabeçalho de consulta {{name}}",
+			"jobTimeoutMax": "No máximo 604800 segundos (7 dias)",
+			"jobIntervalOverTimeout": "Não pode exceder o tempo limite ({{timeout}} segundos), ou o job nunca é verificado",
+			"jobRequestUnits": "Um job é cobrado pela última resposta da verificação de status, então não pode cobrar unidades da requisição. Defina a leitura das unidades a partir da resposta.",
+			"jobStatusBoth": "{{status}} também é um status de sucesso",
 			"headerMatchedDup": "Este cabeçalho já é correspondido nesta rota",
+			"bodyOverrideNeedsPath": "Um campo imposto precisa de um caminho",
+			"bodyOverrideNeedsValue": "Um campo imposto precisa de um valor JSON",
+			"bodyOverrideValueJson": "Insira um valor JSON, como true, 5 ou \"advanced\" (texto precisa de aspas)",
+			"bodyOverridePathFormat": "Use chaves de objeto separadas por pontos, como options.depth: letras ASCII, dígitos, _ ou -, sem chaves só com dígitos nem a chave -1",
+			"bodyOverrideDup": "Este campo já está definido (caminhos ignoram maiúsculas e minúsculas)",
+			"bodyOverrideNested": "{{path}} está dentro de {{parent}}, que também está definido",
+			"bodyOverrideParentCase": "{{parent}} está escrito com maiúsculas ou minúsculas diferentes em outro campo; use uma só grafia",
+			"bodyOverrideFiniteNumber": "Um número neste valor é grande demais para ser enviado; use um número menor ou coloque-o entre aspas",
+			"bodyOverrideTinyNumber": "Um número neste valor é pequeno demais para ser enviado com exatidão; use um número maior ou coloque-o entre aspas",
+			"bodyOverrideUnsafeInteger": "Este número é grande demais para ser salvo com exatidão. Use um número menor ou envie-o como string",
+			"bodyOverrideRounded": "Este relay tem um número grande demais para este navegador manter exato, então salvar aqui o alteraria. Use um navegador atualizado ou a API",
+			"routeRepeated": "Outra rota já tem este método, caminho e cabeçalhos, então esta nunca corresponderia",
+			"bodyOverrideRouteConflict": "Conflita com {{other}} na rota {{route}}: um define um campo dentro do outro, ou diferem só em maiúsculas e minúsculas",
+			"bodyOverrideRelayConflict": "Conflita com {{other}} do relay: um define um campo dentro do outro, ou diferem só em maiúsculas e minúsculas",
 			"relayNameFormat": "Use de 1 a 64 letras, dígitos, pontos, hífens ou sublinhados",
 			"relayNameDots": "Um relay não pode se chamar . ou ..",
 			"baseUrlFormat": "Insira uma URL http(s) absoluta sem consulta, fragmento ou informações de usuário",
@@ -581,7 +639,8 @@
 		"baseUrlIsRequiredForThisProvider": "O URL base é obrigatório para este fornecedor",
 		"baseUrlMustStartWithHttpOrHttps": "O URL base tem de começar por http:// ou https://",
 		"atLeastOneApiKeyIsRequired": "É necessária pelo menos uma chave de API",
-		"apiKeyValueCannotBeEmpty": "O valor da chave de API não pode estar vazio"
+		"apiKeyValueCannotBeEmpty": "O valor da chave de API não pode estar vazio",
+		"deploymentPatternInvalid": "Um padrão de implantação é inválido ou o ID do modelo usa um grupo de captura que o padrão não define"
 	},
 	"permissionDenied": {
 		"create": "Não tem permissão para criar {{entity}}.",
@@ -636,6 +695,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "Erro de rede: não é possível ligar ao servidor",
+		"savedNotApplied": "A sua alteração foi guardada, mas este servidor ainda não a carregou. Entra em vigor quando o servidor a carregar, ou quando o servidor reiniciar.",
 		"unexpected": "Ocorreu um erro inesperado",
 		"requestTimeout": "Tempo limite do pedido excedido",
 		"network": "Erro de rede"

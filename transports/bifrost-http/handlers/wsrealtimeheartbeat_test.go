@@ -18,8 +18,9 @@ import (
 	openaiProvider "github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
-	"github.com/maximhq/bifrost/framework/kvstore"
+	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/tidwall/gjson"
 
 	"github.com/fasthttp/router"
@@ -314,7 +315,7 @@ func TestRealtimeNativeGeminiThinkingTurnIsOneTurn(t *testing.T) {
 	})
 	started := session.PeekRealtimeTurnHooks()
 	conn := newRealtimeClientConn(server)
-	conn.native = true
+	conn.native = geminiLiveProtocol
 	handler := &WSRealtimeHandler{client: gateway.client}
 	done := make(chan error, 1)
 	go func() {
@@ -835,9 +836,11 @@ type translatingRealtimeProvider struct {
 	*openaiProvider.OpenAIProvider
 	translator schemas.RealtimeTranslator
 	err        *schemas.BifrostError
+	gotCtx     *schemas.BifrostContext // the context the relay gave the factory
 }
 
-func (p *translatingRealtimeProvider) NewRealtimeTranslator(schemas.Key, string) (schemas.RealtimeTranslator, *schemas.BifrostError) {
+func (p *translatingRealtimeProvider) NewRealtimeTranslator(ctx *schemas.BifrostContext, _ schemas.Key, _ string) (schemas.RealtimeTranslator, *schemas.BifrostError) {
+	p.gotCtx = ctx
 	return p.translator, p.err
 }
 
@@ -854,7 +857,7 @@ func readRealtimeTestFrame(t *testing.T, conn *ws.Conn) string {
 func TestRealtimeClientProtocolAndTranslatorFactory(t *testing.T) {
 	plain := &azure.AzureProvider{}
 	require.Same(t, plain, realtimeClientProtocol(plain, "model", ""))
-	translator, bifrostErr := newRealtimeTranslator(plain, schemas.Key{}, "model", "")
+	translator, bifrostErr := newRealtimeTranslator(nil, plain, schemas.Key{}, "model", "")
 	require.Nil(t, translator)
 	require.Nil(t, bifrostErr)
 
@@ -862,16 +865,18 @@ func TestRealtimeClientProtocolAndTranslatorFactory(t *testing.T) {
 	translating := &translatingRealtimeProvider{OpenAIProvider: &openaiProvider.OpenAIProvider{}, translator: scripted}
 	require.Same(t, openAIRealtimeWire, realtimeClientProtocol(translating, "model", ""))
 	require.Equal(t, "realtime", realtimeClientProtocol(translating, "model", "").RealtimeWebSocketSubprotocol())
-	translator, bifrostErr = newRealtimeTranslator(translating, schemas.Key{}, "model", "")
+	ctx := liveCallerCtx(t, "")
+	translator, bifrostErr = newRealtimeTranslator(ctx, translating, schemas.Key{}, "model", "")
 	require.Nil(t, bifrostErr)
 	require.Same(t, scripted, translator)
+	require.Same(t, ctx, translating.gotCtx, "the factory is given the connection's context, which carries what a model alias resolved to")
 
 	translating.translator = nil
-	_, bifrostErr = newRealtimeTranslator(translating, schemas.Key{}, "model", "")
+	_, bifrostErr = newRealtimeTranslator(nil, translating, schemas.Key{}, "model", "")
 	require.NotNil(t, bifrostErr, "a provider that asks for a translator and returns none must fail the connection, not fall back to relaying its native frames")
 
 	translating.err = newRealtimeWireBifrostError(400, "invalid_request_error", "unsupported model")
-	_, bifrostErr = newRealtimeTranslator(translating, schemas.Key{}, "model", "")
+	_, bifrostErr = newRealtimeTranslator(nil, translating, schemas.Key{}, "model", "")
 	require.Same(t, translating.err, bifrostErr)
 }
 
@@ -895,6 +900,39 @@ func TestRealtimeTranslatorOpensBeforeEitherSideSpeaks(t *testing.T) {
 	require.Contains(t, readRealtimeTestFrame(t, client), "session.created")
 	require.Equal(t, `{"setup":true}`, readRealtimeTestFrame(t, providerConn))
 	require.Equal(t, "session", session.ProviderSessionID())
+}
+
+// TestRealtimeTranslatorWritesBinaryProviderFrames checks a translation's provider frames reach the
+// provider in order, as the message type the translator marked: text by default, binary when asked.
+func TestRealtimeTranslatorWritesBinaryProviderFrames(t *testing.T) {
+	gateway := newLiveOwnerTestGateway(t, nil)
+	server, _, cleanup := dialRealtimeTestConn(t)
+	defer cleanup()
+	upstream, providerConn := dialLiveTestUpstream(t)
+	session := bfws.NewSession(nil)
+	defer session.Close()
+	opening := schemas.RealtimeTranslation{Provider: []json.RawMessage{json.RawMessage(`{"setup":true}`)}}
+	opening.AddProviderBinary([]byte{0x00, 0xff, 0x10})
+	opening.Provider = append(opening.Provider, json.RawMessage(`{"type":"finalize"}`))
+	handler := &WSRealtimeHandler{client: gateway.client, config: gateway.config}
+
+	require.NoError(t, handler.openRealtimeTranslator(newRealtimeClientConn(server), session, upstream, &scriptedRealtimeTranslator{open: opening}, openAIRealtimeWire, liveCallerCtx(t, ""), schemas.OpenAI, "model", schemas.Key{}, false))
+
+	want := []struct {
+		messageType int
+		data        []byte
+	}{
+		{ws.TextMessage, []byte(`{"setup":true}`)},
+		{ws.BinaryMessage, []byte{0x00, 0xff, 0x10}},
+		{ws.TextMessage, []byte(`{"type":"finalize"}`)},
+	}
+	for i, frame := range want {
+		require.NoError(t, providerConn.SetReadDeadline(time.Now().Add(3*time.Second)))
+		messageType, data, err := providerConn.ReadMessage()
+		require.NoError(t, err)
+		require.Equal(t, frame.messageType, messageType, "frame %d", i)
+		require.Equal(t, frame.data, data, "frame %d", i)
+	}
 }
 
 // TestRealtimeTranslatorRelaysProviderFrames checks a provider frame, text or binary, reaches the client as
@@ -1240,6 +1278,21 @@ func (a geminiLiveAccount) GetConfigForProvider(schemas.ModelProvider) (*schemas
 	return &schemas.ProviderConfig{NetworkConfig: network, ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize}, nil
 }
 
+// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+func (a geminiLiveAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClient finds no MCP client: this account configures none.
+func (a geminiLiveAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (a geminiLiveAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
 // liveTurnRecorder records the turns the pipeline logs and bills.
 type liveTurnRecorder struct {
 	mu        sync.Mutex
@@ -1333,19 +1386,19 @@ func (f *fakeGeminiLive) received() []string {
 
 // newGeminiLiveGateway serves the gateway's Live route over a fake Gemini, and returns the URL a Google
 // GenAI client dials.
-func newGeminiLiveGateway(t *testing.T, upstream *fakeGeminiLive, enforceAuth bool, recorder *liveTurnRecorder) string {
+func newGeminiLiveGateway(t *testing.T, upstream *fakeGeminiLive, enforceAuth bool, recorder *liveTurnRecorder, plugins ...schemas.LLMPlugin) string {
 	t.Helper()
+	if recorder != nil {
+		plugins = append([]schemas.LLMPlugin{recorder}, plugins...)
+	}
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
 		Account:    geminiLiveAccount{baseURL: upstream.url},
-		LLMPlugins: []schemas.LLMPlugin{recorder},
+		LLMPlugins: plugins,
 		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
 	})
 	require.NoError(t, err)
 	t.Cleanup(client.Shutdown)
-	kv, err := kvstore.New(kvstore.Config{})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = kv.Close() })
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth}, KVStore: kv}
+	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth}}), nil, nil)
 	pool := bfws.NewPool(nil)
 	t.Cleanup(pool.Close)
 	handler := &WSRealtimeHandler{client: client, config: config, handlerStore: config, pool: pool, sessions: bfws.NewSessionManager(10)}
@@ -1447,7 +1500,7 @@ func TestGeminiLiveRouteRefusesWhatLiveWouldRefuse(t *testing.T) {
 	}{
 		"the first frame is not a setup": {`{"realtimeInput":{"text":"hi"}}`, "must be a setup message"},
 		"the setup names no model":       {`{"setup":{}}`, "setup.model is required"},
-		"the provider is not Gemini":     {`{"setup":{"model":"models/azure/gpt-realtime"}}`, "does not speak the gemini live protocol"},
+		"the provider is not Gemini":     {`{"setup":{"model":"models/azure/gpt-realtime"}}`, "provider azure cannot serve Gemini Live clients; use /v1/realtime for it"},
 	} {
 		conn := dialGeminiLive(t, url)
 		require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(tc.first)), name)
@@ -1555,7 +1608,7 @@ func TestNativeCloseFrame(t *testing.T) {
 	server, client, cleanup := dialRealtimeTestConn(t)
 	defer cleanup()
 	conn := newRealtimeClientConn(server)
-	conn.native = true
+	conn.native = geminiLiveProtocol
 	conn.writeRealtimeError(newRealtimeWireBifrostError(429, "rate_limit_exceeded", "slow down"))
 	require.NoError(t, client.SetReadDeadline(time.Now().Add(3*time.Second)))
 	_, _, err := client.ReadMessage()
@@ -1588,13 +1641,13 @@ func TestRealtimeTranslationSelectorPicksPerModelAndIntent(t *testing.T) {
 
 	for _, session := range []struct{ model, intent string }{{"agent", ""}, {"agent", "transcription"}, {"scribe", ""}} {
 		require.Same(t, provider, realtimeClientProtocol(provider, session.model, session.intent), "%+v keeps the provider's protocol", session)
-		translator, bifrostErr := newRealtimeTranslator(provider, schemas.Key{}, session.model, session.intent)
+		translator, bifrostErr := newRealtimeTranslator(nil, provider, schemas.Key{}, session.model, session.intent)
 		require.Nil(t, bifrostErr)
 		require.Nil(t, translator, "%+v is relayed as it is", session)
 	}
 
 	require.Same(t, openAIRealtimeWire, realtimeClientProtocol(provider, "scribe", "transcription"))
-	translator, bifrostErr := newRealtimeTranslator(provider, schemas.Key{}, "scribe", "transcription")
+	translator, bifrostErr := newRealtimeTranslator(nil, provider, schemas.Key{}, "scribe", "transcription")
 	require.Nil(t, bifrostErr)
 	require.Same(t, scripted, translator)
 
@@ -1671,7 +1724,7 @@ func TestOpenRealtimeUpstreamDialsFromTheBootstrapFrames(t *testing.T) {
 	}
 
 	provider := &bootstrapRealtimeProvider{OpenAIProvider: &openaiProvider.OpenAIProvider{}, url: "ws://" + ln.Addr().String() + "/speech/realtime?commit_strategy=vad"}
-	upstream, release, bifrostErr := handler.openRealtimeUpstream(ctx, provider, schemas.OpenAI, schemas.Key{ID: "key-1"}, "model", "transcription", buffered)
+	upstream, release, bifrostErr := handler.openRealtimeUpstream(ctx, provider, schemas.OpenAI, schemas.Key{ID: "key-1"}, "model", "transcription", buffered, nil)
 	require.Nil(t, bifrostErr)
 	defer release()
 	require.NotNil(t, upstream)
@@ -1679,8 +1732,56 @@ func TestOpenRealtimeUpstreamDialsFromTheBootstrapFrames(t *testing.T) {
 	require.Equal(t, "/speech/realtime?commit_strategy=vad", <-requests)
 
 	plain := &urlRealtimeProvider{OpenAIProvider: &openaiProvider.OpenAIProvider{}, url: "ws://" + ln.Addr().String() + "/speech/realtime?plain=1"}
-	_, releasePlain, bifrostErr := handler.openRealtimeUpstream(ctx, plain, schemas.OpenAI, schemas.Key{ID: "key-1"}, "model", "transcription", buffered)
+	_, releasePlain, bifrostErr := handler.openRealtimeUpstream(ctx, plain, schemas.OpenAI, schemas.Key{ID: "key-1"}, "model", "transcription", buffered, nil)
 	require.Nil(t, bifrostErr)
 	defer releasePlain()
 	require.Equal(t, "/speech/realtime?plain=1", <-requests)
+}
+
+// modelLimitingRecorder records turns like liveTurnRecorder and, in the per-request pipeline,
+// records an access granting only provider/model on the request's grant, as governance's
+// PreRequestHook does for a virtual key limited to that model.
+type modelLimitingRecorder struct {
+	*liveTurnRecorder
+	provider schemas.ModelProvider
+	model    string
+}
+
+func (r modelLimitingRecorder) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	if ctx.Grant() == nil {
+		ctx.SetGrant(grant.New())
+	}
+	ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{modelLimitedTestPermit{provider: r.provider, model: r.model}}, "", nil, "", nil))
+	return r.liveTurnRecorder.PreRequestHook(ctx, req)
+}
+
+// TestRealtimeSessionRefusesAModelTheKeyWasNotGranted checks a realtime session whose model arrives
+// in-band (the Gemini Live route) is refused before anything reaches the provider when the caller's
+// access does not grant that model, and that a granted model still connects.
+func TestRealtimeSessionRefusesAModelTheKeyWasNotGranted(t *testing.T) {
+	upstream := newFakeGeminiLive(t, func(frame []byte, _ int) []string {
+		if gjson.GetBytes(frame, "setup").Exists() {
+			return []string{`{"setupComplete":{}}`}
+		}
+		return nil
+	})
+	url := newGeminiLiveGateway(t, upstream, false, nil, modelLimitingRecorder{liveTurnRecorder: &liveTurnRecorder{}, provider: schemas.Gemini, model: "alias-live"})
+
+	denied := dialGeminiLive(t, url)
+	require.NoError(t, denied.WriteMessage(ws.TextMessage, []byte(`{"setup":{"model":"models/other-live"}}`)))
+	require.NoError(t, denied.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, frame, err := denied.ReadMessage()
+	if err == nil {
+		require.Contains(t, string(frame), "is not allowed", "the denial names the model")
+	} else {
+		var closed *ws.CloseError
+		require.ErrorAs(t, err, &closed)
+		require.Contains(t, closed.Text, "is not allowed", "the denial names the model")
+	}
+	require.Empty(t, upstream.received(), "a model the key was not granted never reaches the provider")
+
+	granted := dialGeminiLive(t, url)
+	require.NoError(t, granted.WriteMessage(ws.TextMessage, []byte(`{"setup":{"model":"models/alias-live"}}`)))
+	frame2, _ := readGeminiLiveFrame(t, granted)
+	require.Equal(t, `{"setupComplete":{}}`, frame2, "a granted model still connects")
 }

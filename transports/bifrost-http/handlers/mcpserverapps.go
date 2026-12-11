@@ -23,6 +23,9 @@ type gatewayToolIndex struct {
 	aggregateMeta map[string]*mcp.Meta          // _meta with ui:// URIs namespaced by client, for aggregate /mcp
 	aliases       map[string][]gatewayToolAlias // server-given name -> the tools it can stand for
 	refusal       map[string]struct{}           // server-given names installed as hidden tools so a refusal can explain itself
+
+	serverTypesOnSlug  map[string]mcpClientCodeModes // clients whose own /mcp/<slug> overrides code mode, by name
+	codeModeOnlyOnSlug bool                          // the code-mode tools are installed only for a slug override
 }
 
 // gatewayToolAlias is a tool a server-given (unprefixed) name can stand for. MCP Apps call tools by the
@@ -254,6 +257,12 @@ func (h *MCPServerHandler) resolveToolAlias(ctx context.Context, bare string) (g
 	var candidates []gatewayToolAlias
 	if index := h.toolIndex.Load(); index != nil {
 		candidates = index.aliases[bare]
+		if len(index.serverTypesOnSlug) > 0 {
+			perCaller := h.perCaller.Load()
+			candidates = slices.DeleteFunc(slices.Clone(candidates), func(c gatewayToolAlias) bool {
+				return index.hiddenByCodeMode(ctx, perCaller, c.name)
+			})
+		}
 	}
 	if client, _ := ctx.Value(schemas.BifrostContextKeyMCPGatewayClient).(string); client != "" {
 		if i := slices.IndexFunc(candidates, func(c gatewayToolAlias) bool { return c.client == client }); i >= 0 {
@@ -266,7 +275,7 @@ func (h *MCPServerHandler) resolveToolAlias(ctx context.Context, bare string) (g
 	// caller can reach is refused as app-only, as on /mcp, rather than as unknown.
 	var callers map[string]bool // reachable tool name -> app-only
 	if requestNarrowed(ctx) || slices.ContainsFunc(candidates, func(c gatewayToolAlias) bool { return c.perCaller }) {
-		tools := h.toolManager.GetAvailableMCPTools(coremcp.WithAllTools(withCallerCapabilities(ctx)))
+		tools := h.toolExecutor.GetAvailableMCPTools(coremcp.WithAllTools(withCallerCapabilities(ctx)))
 		callers = make(map[string]bool, len(tools))
 		for _, tool := range tools {
 			if tool.Function != nil {

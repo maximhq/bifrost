@@ -37,11 +37,14 @@ export const KnownProvidersNames = [
 	"wafer",
 	"minimax",
 	"byteplus",
+	"machgen",
 	"baseten",
+	"kimchi",
 	"databricks",
 	"cloudflare",
 	"github-copilot",
 	"typesafe",
+	"soniox",
 ] as const;
 
 // Local Provider type derived from KNOWN_PROVIDERS constant
@@ -81,8 +84,14 @@ export const EmbeddingSupportedProviders: readonly ProviderName[] = [
 	"cloudflare",
 	"byteplus",
 	"baseten",
+	"kimchi",
 	"github-copilot",
 ] as const;
+
+// Built-in providers whose Bifrost implementation rejects chat requests (Chat
+// Completions and Responses). Also checked against a custom provider's base type,
+// since the base decides what the provider can serve.
+export const ChatUnsupportedProviders: readonly ProviderName[] = ["elevenlabs", "machgen", "runway", "soniox", "typesafe"] as const;
 
 export const Statuses = ["success", "error", "processing", "cancelled"] as const;
 
@@ -109,6 +118,7 @@ export const RequestTypes = [
 	"decisions",
 	"speech",
 	"speech_stream",
+	"speech.session",
 	"transcription",
 	"transcription_stream",
 	"image_generation",
@@ -199,11 +209,14 @@ export const ProviderLabels: Record<ProviderName, string> = {
 	wafer: "Wafer",
 	minimax: "MiniMax",
 	byteplus: "BytePlus",
+	machgen: "MachGen",
 	baseten: "Baseten",
+	kimchi: "Kimchi",
 	databricks: "Databricks",
 	cloudflare: "Cloudflare",
 	"github-copilot": "GitHub Copilot",
 	typesafe: "TypeSafe",
+	soniox: "Soniox",
 } as const;
 
 // Helper function to get provider label, supporting custom providers
@@ -347,6 +360,7 @@ export const RequestTypeLabels = {
 
 	speech: "Speech",
 	speech_stream: "Speech Stream",
+	"speech.session": "Speech Session",
 
 	transcription: "Transcription",
 	transcription_stream: "Transcription Stream",
@@ -447,6 +461,7 @@ export const RequestTypeColors = {
 
 	speech: "bg-purple-100 text-purple-800",
 	speech_stream: "bg-pink-100 text-pink-800",
+	"speech.session": "bg-sky-100 text-sky-800",
 
 	transcription: "bg-orange-100 text-orange-800",
 	transcription_stream: "bg-lime-100 text-lime-800",
@@ -537,3 +552,10 @@ export const ComplexityTierColors = {
 } as const;
 
 export type Status = (typeof Statuses)[number];
+
+/**
+ * Filter value for the team, customer, business unit, user, virtual key and project filters that
+ * matches entries with no owner on that dimension: the rows the dashboard rankings count as
+ * "Unassigned", which use this same id.
+ */
+export const UNASSIGNED_FILTER_ID = "unassigned";

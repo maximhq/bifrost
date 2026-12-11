@@ -101,6 +101,8 @@ const (
 	SortByLatency   SortBy = "latency"
 	SortByTokens    SortBy = "tokens"
 	SortByCost      SortBy = "cost"
+	// SortByFallbackIndex orders a chain's hops; the request trace uses it.
+	SortByFallbackIndex SortBy = "fallback_index"
 )
 
 type SortOrder string
@@ -113,45 +115,48 @@ const (
 // SearchFilters represents the available filters for log searches
 type SearchFilters struct {
 	// RealtimeInputItemID is an internal lookup of an item in a saved turn's metadata.
-	RealtimeInputItemID  string     `json:"-"`
-	Providers            []string   `json:"providers,omitempty"`
-	Models               []string   `json:"models,omitempty"`
-	Aliases              []string   `json:"aliases,omitempty"`
-	Status               []string   `json:"status,omitempty"`
-	StopReasons          []string   `json:"stop_reasons,omitempty"`    // For filtering by stop reason (stop, length, content_filter, refusal, tool_calls, etc.)
-	ToolCallNames        []string   `json:"tool_call_names,omitempty"` // Requests whose response called ANY of these function names (matched against the tool_call_names column)
-	Objects              []string   `json:"objects,omitempty"`         // For filtering by request type (chat.completion, text.completion, embedding)
-	ParentRequestID      string     `json:"parent_request_id,omitempty"`
-	RequestID            string     `json:"request_id,omitempty"`     // Exact match on the log primary key, which is the request ID. Time-range filters are skipped for it so a unique ID is never hidden by the selected window.
-	RootsOnly            bool       `json:"roots_only,omitempty"`     // Hide rows whose parent_request_id points at another row matching these same filters, so each chain lists as its root request only. Ignored when ParentRequestID is set.
-	GroupSessions        bool       `json:"group_sessions,omitempty"` // Collapse every row sharing a session_id into that session's earliest chain-root row. Layered on top of RootsOnly; see SessionGroupingActive for when it applies.
-	SelectedKeyIDs       []string   `json:"selected_key_ids,omitempty"`
-	VirtualKeyIDs        []string   `json:"virtual_key_ids,omitempty"`
-	RoutingRuleIDs       []string   `json:"routing_rule_ids,omitempty"`
-	ComplexityTiers      []string   `json:"complexity_tiers,omitempty"`      // For filtering by routing complexity tier (SIMPLE, MEDIUM, COMPLEX)
-	ComplexityMechanisms []string   `json:"complexity_mechanisms,omitempty"` // For filtering by complexity decision mechanism (semantic, decision, llm, session, skipped)
-	AgentNames           []string   `json:"agent_names,omitempty"`           // Registered Agents whose context IDs correlate the matching LLM logs
-	SessionID            string     `json:"session_id,omitempty"`            // Exact Bifrost session ID used for key stickiness and request correlation
-	AgentCorrelationID   string     `json:"agent_correlation_id,omitempty"`  // Exact caller-supplied agent correlation ID
-	TeamIDs              []string   `json:"team_ids,omitempty"`
-	CustomerIDs          []string   `json:"customer_ids,omitempty"`
-	UserIDs              []string   `json:"user_ids,omitempty"`
-	BusinessUnitIDs      []string   `json:"business_unit_ids,omitempty"`
-	ProjectIDs           []string   `json:"project_ids,omitempty"`
-	TopicIDs             []string   `json:"topic_ids,omitempty"`           // Warp topics the request was filed under; a topic merged into one of these counts as it (see applyTopicFilter)
-	RoutingEngineUsed    []string   `json:"routing_engine_used,omitempty"` // For filtering by routing engine (routing-rule, governance, loadbalancing)
-	Apps                 []string   `json:"apps,omitempty"`                // Backend-detected client apps
-	UserAgents           []string   `json:"user_agents,omitempty"`         // Raw User-Agent strings; kept for compatibility/debug filtering
-	StartTime            *time.Time `json:"start_time,omitempty"`
-	EndTime              *time.Time `json:"end_time,omitempty"`
-	MinLatency           *float64   `json:"min_latency,omitempty"`
-	MaxLatency           *float64   `json:"max_latency,omitempty"`
-	MinTokens            *int       `json:"min_tokens,omitempty"`
-	MaxTokens            *int       `json:"max_tokens,omitempty"`
-	MinCost              *float64   `json:"min_cost,omitempty"`
-	MaxCost              *float64   `json:"max_cost,omitempty"`
-	MissingCostOnly      bool       `json:"missing_cost_only,omitempty"`
-	CacheHitTypes        []string   `json:"cache_hit_types,omitempty"` // For filtering by local-cache hit type ("direct", "semantic")
+	RealtimeInputItemID     string     `json:"-"`
+	Providers               []string   `json:"providers,omitempty"`
+	Models                  []string   `json:"models,omitempty"`
+	Aliases                 []string   `json:"aliases,omitempty"`
+	Status                  []string   `json:"status,omitempty"`
+	StopReasons             []string   `json:"stop_reasons,omitempty"`    // For filtering by stop reason (stop, length, content_filter, refusal, tool_calls, etc.)
+	ToolCallNames           []string   `json:"tool_call_names,omitempty"` // Requests whose response called ANY of these function names (matched against the tool_call_names column)
+	Objects                 []string   `json:"objects,omitempty"`         // For filtering by request type (chat.completion, text.completion, embedding)
+	ParentRequestID         string     `json:"parent_request_id,omitempty"`
+	FallbackHopsOnly        bool       `json:"-"`                        // With ParentRequestID: only the fallback hops under it (fallback_index > 0), not session units or async cost rows that share the parent.
+	RequestID               string     `json:"request_id,omitempty"`     // Exact match on the log primary key, which is the request ID. Time-range filters are skipped for it so a unique ID is never hidden by the selected window.
+	RootsOnly               bool       `json:"roots_only,omitempty"`     // Hide rows whose parent_request_id points at another row matching these same filters, so each chain lists as its root request only. Ignored when ParentRequestID is set.
+	GroupSessions           bool       `json:"group_sessions,omitempty"` // Collapse every row sharing a session_id into that session's earliest chain-root row. Layered on top of RootsOnly; see SessionGroupingActive for when it applies.
+	SelectedKeyIDs          []string   `json:"selected_key_ids,omitempty"`
+	VirtualKeyIDs           []string   `json:"virtual_key_ids,omitempty"`
+	RoutingRuleIDs          []string   `json:"routing_rule_ids,omitempty"`
+	ModelRouterIDs          []string   `json:"model_router_ids,omitempty"`
+	ComplexityTiers         []string   `json:"complexity_tiers,omitempty"`      // For filtering by routing complexity tier (SIMPLE, MEDIUM, COMPLEX)
+	ComplexityMechanisms    []string   `json:"complexity_mechanisms,omitempty"` // For filtering by complexity decision mechanism (semantic, decision, llm, session, skipped)
+	AgentNames              []string   `json:"agent_names,omitempty"`           // Registered Agents whose context IDs correlate the matching LLM logs
+	SessionID               string     `json:"session_id,omitempty"`            // Exact Bifrost session ID used for key stickiness and request correlation
+	AgentCorrelationID      string     `json:"agent_correlation_id,omitempty"`  // Exact caller-supplied agent correlation ID
+	TeamIDs                 []string   `json:"team_ids,omitempty"`
+	CustomerIDs             []string   `json:"customer_ids,omitempty"`
+	UserIDs                 []string   `json:"user_ids,omitempty"`
+	BusinessUnitIDs         []string   `json:"business_unit_ids,omitempty"`
+	ProjectIDs              []string   `json:"project_ids,omitempty"`
+	TopicIDs                []string   `json:"topic_ids,omitempty"`           // Warp topics the request was filed under; a topic merged into one of these counts as it (see applyTopicFilter)
+	RoutingEngineUsed       []string   `json:"routing_engine_used,omitempty"` // For filtering by routing engine (routing-rule, governance, loadbalancing)
+	Apps                    []string   `json:"apps,omitempty"`                // Backend-detected client apps
+	UserAgents              []string   `json:"user_agents,omitempty"`         // Raw User-Agent strings; kept for compatibility/debug filtering
+	StartTime               *time.Time `json:"start_time,omitempty"`
+	EndTime                 *time.Time `json:"end_time,omitempty"`
+	MinLatency              *float64   `json:"min_latency,omitempty"`
+	MaxLatency              *float64   `json:"max_latency,omitempty"`
+	MinTokens               *int       `json:"min_tokens,omitempty"`
+	MaxTokens               *int       `json:"max_tokens,omitempty"`
+	MinCost                 *float64   `json:"min_cost,omitempty"`
+	MaxCost                 *float64   `json:"max_cost,omitempty"`
+	MissingCostOnly         bool       `json:"missing_cost_only,omitempty"`
+	SafeguardClassifierOnly bool       `json:"safeguard_classifier_only,omitempty"` // Only safeguard classifier calls (rows with a safeguards stage)
+	CacheHitTypes           []string   `json:"cache_hit_types,omitempty"`           // For filtering by local-cache hit type ("direct", "semantic")
 	// ErrorTypes and ErrorCodes filter on the provider's error classification
 	// inside error_details (error.type, error.code) - the same values the
 	// error_type and error_code ranking dimensions group by, so a ranking row can
@@ -167,15 +172,39 @@ type SearchFilters struct {
 	// GuardrailOutcomes keeps requests a guardrail acted on: "blocked" matches
 	// a guardrail_intervention error or a recorded intervention, "detected" a
 	// detect-only match in guardrail_debug. Several values are OR-ed together.
-	GuardrailOutcomes []string          `json:"guardrail_outcomes,omitempty"`
-	ContentSearch     string            `json:"content_search,omitempty"`
-	MetadataFilters   MetadataFilterMap `json:"metadata_filters,omitempty"` // metadata key to accepted values: any value per key, every key
+	GuardrailOutcomes []string `json:"guardrail_outcomes,omitempty"`
+	// GuardrailActions, GuardrailRuleIDs, GuardrailProfileIDs and GuardrailPhases
+	// keep requests with one recorded guardrail match that meets every one of
+	// them that is set: what the guardrail did (GuardrailMatchAction*), the rule
+	// and profile ids, and the phase. Values within one are OR-ed; no action
+	// means any of them.
+	GuardrailActions    []string          `json:"guardrail_actions,omitempty"`
+	GuardrailRuleIDs    []string          `json:"guardrail_rule_ids,omitempty"`
+	GuardrailProfileIDs []string          `json:"guardrail_profile_ids,omitempty"`
+	GuardrailPhases     []string          `json:"guardrail_phases,omitempty"`
+	ContentSearch       string            `json:"content_search,omitempty"`
+	MetadataFilters     MetadataFilterMap `json:"metadata_filters,omitempty"` // metadata key to accepted values: any value per key, every key
 	// RankingLimit caps the number of rows returned by the ranking queries
 	// (GetModelRankings / GetUserRankings / GetDimensionRankings). nil means
 	// "use the store default" (defaultMaxRankingsLimit); a value <= 0 means
 	// "return every ranked entity", which is what the dashboard export uses.
 	RankingLimit *int `json:"ranking_limit,omitempty"`
+	// ModelGroupBy picks how GetModelRankings and GetModelHistogram group rows.
+	ModelGroupBy ModelGroupBy `json:"model_group_by,omitempty"`
 }
+
+// ModelGroupBy is the grouping for model rankings and the model histogram.
+type ModelGroupBy string
+
+const (
+	// ModelGroupByModelProvider groups by wire model and provider (the default).
+	ModelGroupByModelProvider ModelGroupBy = ""
+	// ModelGroupByModel groups by canonical model name, falling back to the wire model, across providers.
+	ModelGroupByModel ModelGroupBy = "model"
+)
+
+// modelGroupKeyExpr is the SQL grouping key for ModelGroupByModel; it works on logs and mv_logs_hourly.
+const modelGroupKeyExpr = "COALESCE(NULLIF(canonical_model_name, ''), model)"
 
 // MaxMetadataFilterValuesPerKey caps the accepted values for one metadata key. Each value is one
 // OR term in the search, and SQLite fails a query whose expression tree is deeper than 1000.
@@ -247,7 +276,7 @@ func (f SearchFilters) EffectiveRankingLimit(defaultLimit int) int {
 type PaginationOptions struct {
 	Limit          int    `json:"limit"`
 	Offset         int    `json:"offset"`
-	SortBy         string `json:"sort_by"`     // "timestamp", "latency", "tokens", "cost"
+	SortBy         string `json:"sort_by"`     // "timestamp", "latency", "tokens", "cost", "fallback_index"
 	Order          string `json:"order"`       // "asc", "desc"
 	TotalCount     int64  `json:"total_count"` // Total number of items matching the query
 	SelectedOffset *int64 `json:"selected_offset,omitempty"`
@@ -348,6 +377,16 @@ type OverheadBucket struct {
 	DurationUs float64 `json:"duration_us"`
 }
 
+// LogSafeguards records gateway safeguard review for a log row.
+type LogSafeguards struct {
+	Requested bool              `json:"requested,omitempty"` // Tool calls in this response were sent for review
+	Stage     int               `json:"stage,omitempty"`     // 1 classifier, 2 reviewer; set on classifier rows only
+	Outcome   string            `json:"outcome,omitempty"`   // flagged, not_flagged or unavailable
+	ToolUses  map[string]string `json:"tool_uses,omitempty"` // Tool use ID -> outcome
+
+	Await func(func(map[string]string)) `json:"-"` // Transient: the writer holds the row until gateway verdicts land
+}
+
 // Log represents a complete log entry for a request/response cycle
 // This is the GORM model with appropriate tags
 type Log struct {
@@ -375,8 +414,10 @@ type Log struct {
 	ToolCallNamesStr        *string   `gorm:"type:text;column:tool_call_names" json:"-"`                                          // Comma-separated distinct function names the response called. Not a payload field, so it stays on the row in hybrid mode and is filterable. Names are recorded regardless of content logging; arguments live in tool_calls and follow content policy.
 	RoutingRuleID           *string   `gorm:"type:varchar(255);index:idx_logs_routing_rule_ts,priority:1" json:"routing_rule_id"` // (routing_rule_id, timestamp) composite; replaces idx_logs_routing_rule_id
 	RoutingRuleName         *string   `gorm:"type:varchar(255)" json:"routing_rule_name"`
-	ComplexityTier          *string   `gorm:"type:varchar(50);index:idx_logs_complexity_tier,where:complexity_tier IS NOT NULL" json:"complexity_tier,omitempty"`                                                               // Complexity tier used for routing ("SIMPLE", "MEDIUM", "COMPLEX"); NULL when no routing rule demanded complexity. Partial index, matching its performanceIndexes entry
-	ComplexityMechanism     *string   `gorm:"type:varchar(50);index:idx_logs_complexity_mechanism,where:complexity_mechanism IS NOT NULL" json:"complexity_mechanism,omitempty"`                                                // How the complexity tier was classified ("semantic", "decision", "llm", "session", "skipped"). NULL means no routing rule referenced complexity_tier, so classification never ran. Partial index, matching its performanceIndexes entry
+	ModelRouterID           *string   `gorm:"type:varchar(64);index:idx_logs_model_router_id,where:model_router_id IS NOT NULL" json:"model_router_id,omitempty"`
+	ModelRouterName         *string   `gorm:"type:varchar(255)" json:"model_router_name,omitempty"`
+	ComplexityTier          *string   `gorm:"type:varchar(50);index:idx_logs_complexity_tier,where:complexity_tier IS NOT NULL" json:"complexity_tier,omitempty"`                                                               // Complexity tier used for routing ("SIMPLE", "MEDIUM", "COMPLEX"); NULL when no routing rule or model router demanded complexity. Partial index, matching its performanceIndexes entry
+	ComplexityMechanism     *string   `gorm:"type:varchar(50);index:idx_logs_complexity_mechanism,where:complexity_mechanism IS NOT NULL" json:"complexity_mechanism,omitempty"`                                                // How the complexity tier was classified ("semantic", "decision", "llm", "session", "skipped"). NULL means no routing rule or model router asked for a tier, so classification never ran. Partial index, matching its performanceIndexes entry
 	ComplexityScore         *float64  `gorm:"column:complexity_score" json:"complexity_score,omitempty"`                                                                                                                        // Raw complexity score behind the tier; unindexed (detail-view only)
 	SessionID               *string   `gorm:"type:varchar(255);index:idx_logs_session_id,where:session_id IS NOT NULL;index:idx_logs_session_id_timestamp,priority:1,where:session_id IS NOT NULL" json:"session_id,omitempty"` // Raw opaque session identity resolved at ingress for key stickiness and log correlation
 	AgentCorrelationID      *string   `gorm:"type:varchar(255);index:idx_logs_agent_correlation_id,where:agent_correlation_id IS NOT NULL" json:"agent_correlation_id,omitempty"`                                               // Caller-supplied correlation identity from x-bf-agent-correlation-id
@@ -464,9 +505,11 @@ type Log struct {
 	RoutingEngineLogs       string               `gorm:"type:text" json:"routing_engine_logs,omitempty"`                                             // Formatted routing engine decision logs
 	PluginLogs              string               `gorm:"type:text" json:"plugin_logs,omitempty"`                                                     // JSON serialized plugin log entries grouped by plugin name
 	Metadata                *string              `gorm:"type:text" json:"-"`                                                                         // JSON serialized map[string]interface{}
+	Safeguards              *string              `gorm:"type:text" json:"-"`                                                                         // JSON serialized LogSafeguards
 	IsLargePayloadRequest   bool                 `gorm:"default:false" json:"is_large_payload_request"`
 	IsLargePayloadResponse  bool                 `gorm:"default:false" json:"is_large_payload_response"`
 	HasObject               bool                 `gorm:"default:false" json:"-"`              // True when payload is stored in object storage
+	ObjectStoreID           *string              `gorm:"type:varchar(64)" json:"-"`           // Which configured object store holds the payload; nil means the local one
 	ContentHidden           bool                 `gorm:"default:false" json:"content_hidden"` // True when content logging was disabled for the request, so the payload must never be served back through the API/UI (whether it was retained in object storage or dropped entirely)
 
 	// Aggregates over this log's child rows (rows whose parent_request_id equals
@@ -572,6 +615,7 @@ type Log struct {
 	RoutingMetadataParsed       *schemas.BifrostRoutingMetadata         `gorm:"-" json:"routing_metadata,omitempty"`
 	ListModelsOutputParsed      []schemas.Model                         `gorm:"-" json:"list_models_output,omitempty"`
 	MetadataParsed              map[string]interface{}                  `gorm:"-" json:"metadata,omitempty"`
+	SafeguardsParsed            *LogSafeguards                          `gorm:"-" json:"safeguards,omitempty"`
 	VideoGenerationInputParsed  *schemas.VideoGenerationInput           `gorm:"-" json:"video_generation_input,omitempty"`
 	VideoEditInputParsed        *schemas.VideoEditInput                 `gorm:"-" json:"video_edit_input,omitempty"`
 	VideoGenerationOutputParsed *schemas.BifrostVideoGenerationResponse `gorm:"-" json:"video_generation_output,omitempty"`
@@ -1052,6 +1096,13 @@ func (l *Log) SerializeFields() error {
 		}
 	}
 
+	if l.SafeguardsParsed != nil {
+		if data, err := sonic.Marshal(l.SafeguardsParsed); err == nil {
+			safeguards := string(data)
+			l.Safeguards = &safeguards
+		}
+	}
+
 	if len(l.BudgetIDsParsed) > 0 {
 		if data, err := sonic.Marshal(l.BudgetIDsParsed); err != nil {
 			return err
@@ -1412,6 +1463,12 @@ func (l *Log) DeserializeFields() error {
 		}
 	}
 
+	if l.Safeguards != nil && *l.Safeguards != "" {
+		if err := sonic.Unmarshal([]byte(*l.Safeguards), &l.SafeguardsParsed); err != nil {
+			l.SafeguardsParsed = nil
+		}
+	}
+
 	if l.BudgetIDs != nil && *l.BudgetIDs != "" {
 		if err := sonic.Unmarshal([]byte(*l.BudgetIDs), &l.BudgetIDsParsed); err != nil {
 			l.BudgetIDsParsed = nil
@@ -1608,10 +1665,12 @@ type AgentLogHistoryFilter struct {
 	PushConfigID   string
 	DeliveryID     string
 	AttemptID      string
-	RecordKind     []string
-	EventType      []string
-	TaskState      []string
-	Status         []string
+	// CallerCorrelationID matches operations a caller delegated under its own A2A task (x-bf-agent-correlation-id).
+	CallerCorrelationID string
+	RecordKind          []string
+	EventType           []string
+	TaskState           []string
+	Status              []string
 	// Search is a free-text match across DB-resident metadata columns only
 	// (agent name, operation, task/context/request/trace id and the serialized
 	// error). Protocol payloads are deliberately excluded: under the hybrid
@@ -1623,7 +1682,7 @@ type AgentLogHistoryFilter struct {
 // Explicit identifier searches keep every matching operation visible.
 func (f AgentLogHistoryFilter) SessionGroupingActive() bool {
 	return f.GroupSessions && f.ContextID == "" && f.TaskID == "" && f.RequestID == "" &&
-		f.TraceID == "" && f.PushConfigID == "" && f.DeliveryID == "" && f.AttemptID == ""
+		f.TraceID == "" && f.PushConfigID == "" && f.DeliveryID == "" && f.AttemptID == "" && f.CallerCorrelationID == ""
 }
 
 // AgentLogStats aggregates an A2A history search. A2A has no pricing model, so
@@ -1723,6 +1782,7 @@ type AgentLogSummary struct {
 	ResponseMessageID       *string          `json:"response_message_id,omitempty"`
 	ArtifactID              *string          `json:"artifact_id,omitempty"`
 	PushConfigID            *string          `json:"push_config_id,omitempty"`
+	CallerCorrelationID     *string          `json:"caller_correlation_id,omitempty"`
 	DeliveryID              *string          `json:"delivery_id,omitempty"`
 	AttemptID               *string          `json:"attempt_id,omitempty"`
 	EventSequence           *int64           `json:"event_sequence,omitempty"`
@@ -1753,6 +1813,7 @@ type AgentLogDetail struct {
 	hasObject        bool
 	contentHidden    bool
 	payloadReference *string
+	objectStoreID    *string
 }
 
 // AgentLogOperation is one request row with the event rows produced by that request.
@@ -1773,7 +1834,8 @@ func NewAgentLogDetail(entry *AgentLog) AgentLogDetail {
 		RequestID: entry.RequestID, TraceID: entry.TraceID, TaskID: entry.TaskID, ContextID: entry.ContextID,
 		MessageID: entry.MessageID, RequestMessageID: entry.RequestMessageID, ResponseMessageID: entry.ResponseMessageID,
 		ArtifactID: entry.ArtifactID, PushConfigID: entry.PushConfigID, DeliveryID: entry.DeliveryID, AttemptID: entry.AttemptID,
-		EventSequence: entry.EventSequence, EventType: entry.EventType, TaskState: entry.TaskState,
+		CallerCorrelationID: entry.CallerCorrelationID,
+		EventSequence:       entry.EventSequence, EventType: entry.EventType, TaskState: entry.TaskState,
 		DownstreamTransport: entry.DownstreamTransport, UpstreamTransport: entry.UpstreamTransport,
 		Latency: entry.Latency, UpstreamLatency: entry.UpstreamLatency, OverheadLatency: entry.OverheadLatency,
 		OverheadBreakdown: entry.OverheadBreakdownParsed,
@@ -1782,6 +1844,7 @@ func NewAgentLogDetail(entry *AgentLog) AgentLogDetail {
 		RequestBody: entry.RequestBody, ResponseBody: entry.ResponseBody, EventBody: entry.EventBody,
 		PluginLogs: entry.PluginLogs, ErrorDetails: entry.ErrorDetailsParsed,
 		hasObject: entry.HasObject, contentHidden: entry.ContentHidden, payloadReference: entry.PayloadReference,
+		objectStoreID: entry.ObjectStoreID,
 	}
 }
 
@@ -1840,11 +1903,15 @@ type AgentLog struct {
 	ResponseMessageID *string `gorm:"type:varchar(255);index:idx_agent_logs_response_message_id" json:"response_message_id,omitempty"`
 	ArtifactID        *string `gorm:"type:varchar(255);index:idx_agent_logs_artifact_id" json:"artifact_id,omitempty"`
 	PushConfigID      *string `gorm:"type:varchar(255);index:idx_agent_logs_push_config_id" json:"push_config_id,omitempty"`
-	DeliveryID        *string `gorm:"type:varchar(255);index:idx_agent_logs_delivery_id" json:"delivery_id,omitempty"`
-	AttemptID         *string `gorm:"type:varchar(255);index:idx_agent_logs_attempt_id" json:"attempt_id,omitempty"`
-	EventSequence     *int64  `json:"event_sequence,omitempty"`
-	EventType         *string `gorm:"type:varchar(64);index:idx_agent_logs_event_type" json:"event_type,omitempty"`
-	TaskState         *string `gorm:"type:varchar(64);index:idx_agent_logs_task_state" json:"task_state,omitempty"`
+	// CallerCorrelationID is the caller's x-bf-agent-correlation-id: the A2A task of the agent that delegated
+	// this operation. It links a subagent's operation to its caller the way agent_correlation_id links LLM
+	// and MCP logs to the agent task that issued them.
+	CallerCorrelationID *string `gorm:"type:varchar(255);index:idx_agent_logs_caller_correlation_id,where:caller_correlation_id IS NOT NULL" json:"caller_correlation_id,omitempty"`
+	DeliveryID          *string `gorm:"type:varchar(255);index:idx_agent_logs_delivery_id" json:"delivery_id,omitempty"`
+	AttemptID           *string `gorm:"type:varchar(255);index:idx_agent_logs_attempt_id" json:"attempt_id,omitempty"`
+	EventSequence       *int64  `json:"event_sequence,omitempty"`
+	EventType           *string `gorm:"type:varchar(64);index:idx_agent_logs_event_type" json:"event_type,omitempty"`
+	TaskState           *string `gorm:"type:varchar(64);index:idx_agent_logs_task_state" json:"task_state,omitempty"`
 
 	DownstreamTransport *string  `gorm:"type:varchar(32)" json:"downstream_transport,omitempty"`
 	UpstreamTransport   *string  `gorm:"type:varchar(32)" json:"upstream_transport,omitempty"`
@@ -1866,6 +1933,7 @@ type AgentLog struct {
 
 	PayloadReference *string `gorm:"type:varchar(1024)" json:"payload_reference,omitempty"`
 	HasObject        bool    `gorm:"default:false" json:"has_object"`
+	ObjectStoreID    *string `gorm:"type:varchar(64)" json:"-"` // Which configured object store holds the payload; nil means the local one
 	ContentHidden    bool    `gorm:"default:false" json:"-"`
 
 	ErrorDetailsParsed      *schemas.BifrostError `gorm:"-" json:"error_details,omitempty"`
@@ -2023,6 +2091,7 @@ type MCPToolLog struct {
 	Metadata           string    `gorm:"type:text" json:"-"`                                                          // JSON serialized map[string]interface{}
 	PluginLogs         string    `gorm:"type:text" json:"plugin_logs,omitempty"`                                      // JSON serialized plugin logs grouped by plugin name
 	HasObject          bool      `gorm:"default:false" json:"-"`                                                      // True when payload is stored in object storage
+	ObjectStoreID      *string   `gorm:"type:varchar(64)" json:"-"`                                                   // Which configured object store holds the payload; nil means the local one
 	CreatedAt          time.Time `gorm:"index;not null" json:"created_at"`
 
 	RedactionData          *schemas.RedactionData        `gorm:"-" json:"-"`                           // Transient guardrail redaction data consumed by enterprise logstore wrappers
@@ -3001,11 +3070,13 @@ type ModelRankingEntry struct {
 	Model              string  `json:"model"`
 	CanonicalModelName *string `json:"canonical_model_name,omitempty"`
 	Provider           string  `json:"provider"`
-	TotalRequests      int64   `json:"total_requests"`
-	SuccessCount       int64   `json:"success_count"`
-	SuccessRate        float64 `json:"success_rate"`
-	TotalTokens        int64   `json:"total_tokens"`
-	TotalCost          float64 `json:"total_cost"`
+	// Providers lists every provider in a ModelGroupByModel row, sorted; Provider is empty then.
+	Providers     []string `json:"providers,omitempty"`
+	TotalRequests int64    `json:"total_requests"`
+	SuccessCount  int64    `json:"success_count"`
+	SuccessRate   float64  `json:"success_rate"`
+	TotalTokens   int64    `json:"total_tokens"`
+	TotalCost     float64  `json:"total_cost"`
 	// Per-category cost split; sums to TotalCost. AdditionalCost holds internal
 	// sidecar costs with no input/output token category (guardrail, MCP).
 	InputCost      float64 `json:"input_cost"`
@@ -3097,6 +3168,7 @@ const (
 	RankingDimensionAlias               RankingDimension = "alias"
 	RankingDimensionComplexityTier      RankingDimension = "complexity_tier"
 	RankingDimensionComplexityMechanism RankingDimension = "complexity_mechanism"
+	RankingDimensionModelRouter         RankingDimension = "model_router"
 	// Stored as a comma-separated list on the row, so one request can count
 	// under several values (see commalistdimensions.go).
 	RankingDimensionRoutingEngine RankingDimension = "routing_engine"
@@ -3116,6 +3188,10 @@ var ValidRankingDimensions = map[RankingDimension]bool{
 	RankingDimensionVirtualKey:   true,
 	RankingDimensionApp:          true,
 	RankingDimensionUserAgent:    true,
+	// The Model Routers page counts each router's requests with it.
+	RankingDimensionModelRouter: true,
+	// A router's page splits its requests by tier, filtered to that router.
+	RankingDimensionComplexityTier: true,
 }
 
 type dimensionColumnDef struct {
@@ -3140,6 +3216,7 @@ var dimensionColumns = map[RankingDimension]dimensionColumnDef{
 	// Not carried by mv_logs_hourly, so always read from the raw table.
 	RankingDimensionComplexityTier:      {IDCol: "complexity_tier", NameCol: "complexity_tier", RawOnly: true},
 	RankingDimensionComplexityMechanism: {IDCol: "complexity_mechanism", NameCol: "complexity_mechanism", RawOnly: true},
+	RankingDimensionModelRouter:         {IDCol: "model_router_id", NameCol: "model_router_name", RawOnly: true},
 }
 
 // DimensionColumnDef returns the column pair for a supported ranking dimension.
@@ -3250,6 +3327,19 @@ type DashboardResult struct {
 	ModelRankings     DashboardModelRankings             `json:"model_rankings"`
 	DimensionRankings map[string]*DimensionRankingResult `json:"dimension_rankings"`
 	MCP               DashboardMCP                       `json:"mcp"`
+}
+
+// NodeUsageWindows holds actual-reset cutoffs in Unix nanoseconds, independently
+// for budgets, tokens and requests. Missing or zero values mean no known reset.
+// Callers own the maps and must not mutate them during a read.
+// ExcludeCachedReadTokens names the rate limits that leave prompt cache reads out
+// of their token count: a row adds its total minus its cached reads to them,
+// never below zero.
+type NodeUsageWindows struct {
+	Budgets                 map[string]int64
+	Tokens                  map[string]int64
+	Requests                map[string]int64
+	ExcludeCachedReadTokens map[string]bool
 }
 
 // NodeUsageCursor identifies the last log row included in a node usage scan.
