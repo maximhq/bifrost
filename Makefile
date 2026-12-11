@@ -71,7 +71,7 @@ define EXPOSE_ENV
 	fi
 endef
 
-.PHONY: test-memory all help dev dev-pulse build-ui build build-cli run run-cli install-air install-pulse clean test test-cli install-ui setup-workspace work-init work-clean docs docker-image docker-run cleanup-enterprise mod-tidy test-integrations test-integrations-py test-integrations-ts install-playwright run-e2e run-a11y-audit run-e2e-ui run-e2e-headed e2e-ui-down run-e2e-api run-mcp-codemode-test run-warp-test format ui install-newman run-provider-harness-test smoke-provider-harness-test run-cli-harness-test cli-harness-report test-harness-runner-lib run-video-costing-test list-video-costing-cases test-semantic-cache test-semantic-cache-complete _test-semantic-cache-complete-inner helm-index install-microsocks socks5-proxy install-tinyproxy http-proxy install-squid install-stunnel run-e2e-api-proxy run-mcp-harness-test run-relay-harness-test run-log-store-matrix
+.PHONY: test-memory all help dev dev-pulse build-ui build build-cli run run-cli install-air install-pulse clean test test-cli install-ui setup-workspace work-init work-clean docs docker-image docker-run cleanup-enterprise mod-tidy test-integrations test-integrations-py test-integrations-ts install-playwright run-e2e run-a11y-audit run-e2e-ui run-e2e-headed e2e-ui-down run-e2e-api run-mcp-codemode-test run-warp-test format ui install-newman run-provider-harness-test smoke-provider-harness-test run-cli-harness-test cli-harness-report test-harness-runner-lib run-cached-read-rate-limit-harness run-video-costing-test list-video-costing-cases test-semantic-cache test-semantic-cache-complete _test-semantic-cache-complete-inner helm-index install-microsocks socks5-proxy install-tinyproxy http-proxy install-squid install-stunnel run-e2e-api-proxy run-mcp-harness-test run-relay-harness-test run-log-store-matrix
 
 all: help
 
@@ -2183,12 +2183,37 @@ cli-harness-report: ## Regenerate tests/e2e/clis/reports/index.html from existin
 test-harness-runner-lib: ## Run the provider-harness runner unit tests (tests/e2e/api/runners/lib/*.test.mjs). No network, no Bifrost, no credentials.
 	@$(ECHO) "$(GREEN)Running provider-harness runner lib tests...$(NC)"
 	@$(USE_NODE); RC=0; \
+	: "check-egress-allowlist.sh, which run-proxy-matrix.test.mjs runs, needs PyYAML. When python3"; \
+	: "has none, install the hash-pinned one CI uses into a venv under tmp/ and put it on PATH."; \
+	: "If that fails the tests still run, and the egress tests name the missing prerequisite."; \
+	if ! python3 -c 'import yaml' >/dev/null 2>&1; then \
+		VENV="$$(pwd)/tmp/harness-runner-lib-venv"; \
+		{ [ -x "$$VENV/bin/python3" ] || python3 -m venv "$$VENV"; } && \
+		{ "$$VENV/bin/python3" -c 'import yaml' >/dev/null 2>&1 || "$$VENV/bin/python3" -m pip install --quiet --disable-pip-version-check --require-hashes -r .github/workflows/requirements/pyyaml.txt; } && \
+		PATH="$$VENV/bin:$$PATH" && export PATH || \
+		{ rm -rf "$$VENV"; $(ECHO) "$(YELLOW)Could not install PyYAML from .github/workflows/requirements/pyyaml.txt$(NC)"; }; \
+	fi; \
 	for t in tests/e2e/api/runners/lib/*.test.mjs; do \
 		printf '%s\n' "$(CYAN)-> $$t$(NC)"; \
 		node "$$t" || RC=1; \
 	done; \
 	if [ "$$RC" -ne 0 ]; then $(ECHO) "$(RED)harness runner lib tests failed$(NC)"; else $(ECHO) "$(GREEN)harness runner lib tests passed$(NC)"; fi; \
 	exit $$RC
+
+run-cached-read-rate-limit-harness: install-newman ## Run provider-harness folder 447 (rate limits that leave cached read tokens out). Hermetic: starts the synthetic Anthropic and Bedrock fixture (Bedrock on FIXTURE_PORT+3 over TLS, its control port on +4) and its own gateway on a fresh app dir; the fixture also serves the pricing and model-parameters datasheets the gateway downloads at boot, so with newman installed and a binary given the run needs no key and no outbound network (the folder is [SERIAL] and the ports must be free). Builds tmp/bifrost-http unless BINARY is given (Usage: make run-cached-read-rate-limit-harness [BINARY=path/to/bifrost-http] [FIXTURE_PORT=8801] [HARNESS_PORT=8802])
+	@BINARY="$(BINARY)"; \
+	if [ -z "$$BINARY" ]; then \
+		$(MAKE) build LOCAL=1 || exit 1; \
+		BINARY=tmp/bifrost-http; \
+	fi; \
+	if [ ! -x "$$BINARY" ]; then \
+		$(ECHO) "$(RED)Error: bifrost-http binary not found or not executable: $$BINARY$(NC)"; \
+		exit 1; \
+	fi; \
+	BINARY="$$(cd "$$(dirname "$$BINARY")" && pwd)/$$(basename "$$BINARY")"; \
+	$(USE_NODE); \
+	./tests/e2e/api/runners/run-cached-read-rate-limit-harness.sh --binary "$$BINARY" \
+		--fixture-port "$(or $(FIXTURE_PORT),8801)" --port "$(or $(HARNESS_PORT),8802)"
 
 # Video bills at SETTLEMENT, minutes after the POST returns, so neither newman
 # (no way to wait for an out-of-band row) nor a Go test (no provider) can check
@@ -2940,6 +2965,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_PREVIEW)),--env-var "include_preview=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_SKIP)),--env-var "include_skip=1",) \
+				$(if $(filter 1 true TRUE yes YES y Y,$(PROVIDER_ERROR_FIXTURE) $(providerErrorFixture)),--env-var "providerErrorFixture=1",) \
 				$${BEDROCK_GUARDRAIL_IDENTIFIER:+--env-var "bedrockGuardrailIdentifier=$$BEDROCK_GUARDRAIL_IDENTIFIER"} \
 				$${BEDROCK_GUARDRAIL_VERSION:+--env-var "bedrockGuardrailVersion=$$BEDROCK_GUARDRAIL_VERSION"} \
 				$${VERTEX_GCS_BUCKET:+--env-var "vertexGcsBucket=$$VERTEX_GCS_BUCKET"} \
@@ -3213,6 +3239,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_PREVIEW)),--env-var "include_preview=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_SKIP)),--env-var "include_skip=1",) \
+				$(if $(filter 1 true TRUE yes YES y Y,$(PROVIDER_ERROR_FIXTURE) $(providerErrorFixture)),--env-var "providerErrorFixture=1",) \
 				$${BEDROCK_GUARDRAIL_IDENTIFIER:+--env-var "bedrockGuardrailIdentifier=$$BEDROCK_GUARDRAIL_IDENTIFIER"} \
 				$${BEDROCK_GUARDRAIL_VERSION:+--env-var "bedrockGuardrailVersion=$$BEDROCK_GUARDRAIL_VERSION"} \
 				$${VERTEX_GCS_BUCKET:+--env-var "vertexGcsBucket=$$VERTEX_GCS_BUCKET"} \
@@ -3278,6 +3305,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_PREVIEW)),--env-var "include_preview=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_SKIP)),--env-var "include_skip=1",) \
+				$(if $(filter 1 true TRUE yes YES y Y,$(PROVIDER_ERROR_FIXTURE) $(providerErrorFixture)),--env-var "providerErrorFixture=1",) \
 				$${OPENAI_API_KEY:+--env-var "openaiKey=$$OPENAI_API_KEY"} \
 				$${CHATGPT_ACCESS_TOKEN:+--env-var "chatgptAccessToken=$$CHATGPT_ACCESS_TOKEN"} \
 				$${ANTHROPIC_API_KEY:+--env-var "anthropicKey=$$ANTHROPIC_API_KEY"} \
@@ -3334,6 +3362,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_PREVIEW)),--env-var "include_preview=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_SKIP)),--env-var "include_skip=1",) \
+				$(if $(filter 1 true TRUE yes YES y Y,$(PROVIDER_ERROR_FIXTURE) $(providerErrorFixture)),--env-var "providerErrorFixture=1",) \
 				$${OPENAI_API_KEY:+--env-var "openaiKey=$$OPENAI_API_KEY"} \
 				$${CHATGPT_ACCESS_TOKEN:+--env-var "chatgptAccessToken=$$CHATGPT_ACCESS_TOKEN"} \
 				$${ANTHROPIC_API_KEY:+--env-var "anthropicKey=$$ANTHROPIC_API_KEY"} \

@@ -10148,6 +10148,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -10211,6 +10221,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -10290,6 +10310,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -10353,6 +10383,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -10432,6 +10472,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -10495,6 +10545,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -10717,6 +10777,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -11163,6 +11233,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -11281,6 +11361,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -11882,6 +11972,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -12416,7 +12516,7 @@
               "type": "integer",
               "default": 3600
             },
-            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time."
+            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time. The value is capped at 2592000 (30 days), or at the configured default `client.async_job_result_ttl` when that is longer. A larger value is clamped to the cap; the request is not rejected."
           }
         ],
         "requestBody": {
@@ -12682,6 +12782,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -13693,7 +13803,7 @@
               "type": "integer",
               "default": 3600
             },
-            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time."
+            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time. The value is capped at 2592000 (30 days), or at the configured default `client.async_job_result_ttl` when that is longer. A larger value is clamped to the cap; the request is not rejected."
           }
         ],
         "requestBody": {
@@ -14540,6 +14650,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -22341,7 +22461,7 @@
               "type": "integer",
               "default": 3600
             },
-            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time."
+            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time. The value is capped at 2592000 (30 days), or at the configured default `client.async_job_result_ttl` when that is longer. A larger value is clamped to the cap; the request is not rejected."
           }
         ],
         "requestBody": {
@@ -22470,6 +22590,35 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "default": "error"
+                    },
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "description": "Error type (e.g., invalid_request_error, api_error)"
+                        },
+                        "message": {
+                          "type": "string",
+                          "description": "Error message"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized. When `enforce_auth_on_inference` is on, a request without a credential\nis refused, including an async submit sent with `x-bf-async: true`.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -40027,6 +40176,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -40341,6 +40500,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -42553,6 +42722,116 @@
         }
       }
     },
+    "/api/governance/users/{user_id}/content-logging": {
+      "put": {
+        "operationId": "setUserContentLogging",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n"
+        },
+        "summary": "Set a user's content-logging decision",
+        "description": "Available in Bifrost Enterprise only. Sets, flips or clears the user's own content-logging decision and reloads the user on every node. The user sits below their business units and teams and above their virtual keys, provider keys and access profiles. Requires Users (Update).\n",
+        "tags": [
+          "Users"
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "description": "User ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "disable_content_logging"
+                ],
+                "properties": {
+                  "disable_content_logging": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "The user's own content-logging decision: true forces content off for the user's traffic, false forces it on, null clears it back to inherit. The field is required, so an empty body is refused rather than read as a clear. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Decision stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "user_id": {
+                      "type": "string"
+                    },
+                    "disable_content_logging": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "User not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/governance/users/{user_id}/teams": {
       "get": {
         "operationId": "getUserTeams",
@@ -43961,6 +44240,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -44035,6 +44324,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -44102,6 +44401,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -44184,6 +44493,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -44249,6 +44568,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -44414,6 +44743,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -44509,6 +44848,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -44585,6 +44934,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -44686,6 +45045,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -44760,6 +45129,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -44992,6 +45371,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -45060,6 +45449,15 @@
             "name": "unfiltered",
             "in": "query",
             "description": "If true, return the provider's whole catalog, including models filtered out by provider-level restrictions or by what the caller's virtual key or access allows",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "include_aliases",
+            "in": "query",
+            "description": "If true together with `unfiltered`, also return the alias names on the provider's enabled keys, where each key's own allow and block lists admit them. Pattern aliases are left out. A listing without `unfiltered` already includes alias names.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -45139,6 +45537,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -45207,6 +45615,15 @@
             "name": "unfiltered",
             "in": "query",
             "description": "If true, return the provider's whole catalog, including models filtered out by provider-level restrictions or by what the caller's virtual key or access allows",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "include_aliases",
+            "in": "query",
+            "description": "If true together with `unfiltered`, also return the alias names on the provider's enabled keys, where each key's own allow and block lists admit them. Pattern aliases are left out. A listing without `unfiltered` already includes alias names.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -45334,6 +45751,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -45392,6 +45819,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -45673,6 +46110,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -45946,6 +46393,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -46111,6 +46568,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -46179,6 +46646,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -46234,6 +46711,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -46353,6 +46840,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -46434,6 +46931,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -46477,6 +46984,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -46486,7 +47003,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Plugins:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Create a new plugin",
-        "description": "Creates a new plugin with the specified configuration.\nSetting `path` on a non-builtin plugin loads native code (a .so, via dlopen) into the\ngateway process and requires genuine admin authentication - it is refused with 403 if\ndashboard authentication is disabled or unconfigured, even though other management\nendpoints remain reachable in that state. Only `http`/`https` URLs are fetched for\nremote paths, and by default only ones resolving to a public address; private,\nloopback, link-local, and CGNAT addresses are additionally allowed if explicitly\nlisted in the deploy-time `server.plugin_download_private_allowlist` config. Local\nfilesystem paths are unaffected.\n",
+        "description": "Creates a new plugin with the specified configuration.\nThe built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,\n`prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request\nnaming one is refused with 400.\nSetting `path` on a non-builtin plugin loads native code (a .so, via dlopen) into the\ngateway process and requires genuine admin authentication - it is refused with 403 if\ndashboard authentication is disabled or unconfigured, even though other management\nendpoints remain reachable in that state. Only `http`/`https` URLs are fetched for\nremote paths, and by default only ones resolving to a public address; private,\nloopback, link-local, and CGNAT addresses are additionally allowed if explicitly\nlisted in the deploy-time `server.plugin_download_private_allowlist` config. Local\nfilesystem paths are unaffected.\n",
         "tags": [
           "Plugins"
         ],
@@ -46560,6 +47077,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -46571,7 +47098,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Plugins:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List built-in plugin names",
-        "description": "Returns the canonical list of built-in plugin names available in this Bifrost build.\nUse this to discover which plugins can be enabled without supplying a custom binary.\n",
+        "description": "Returns the canonical list of built-in plugin names available in this Bifrost build.\nUse this to discover which plugins can be enabled without supplying a custom binary.\nOf these, `governance`, `routing`, `logging`, `prompts`, `compat` and `model-catalog-resolver` are configured by\nBifrost itself and cannot be created, changed or deleted through the plugins API.\n",
         "tags": [
           "Plugins"
         ],
@@ -46605,6 +47132,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -46738,6 +47275,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -46747,7 +47294,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Plugins:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Update a plugin",
-        "description": "Updates a plugin's configuration. Will reload or stop the plugin based on enabled status.\nThe response `actualName` field shows the plugin name from GetName() (used as the map key),\nwhich may differ from the display name (`name`).\nSetting `path` on a non-builtin plugin loads native code (a .so, via dlopen) into the\ngateway process and requires genuine admin authentication - it is refused with 403 if\ndashboard authentication is disabled or unconfigured, even though other management\nendpoints remain reachable in that state. Only `http`/`https` URLs are fetched for\nremote paths, and by default only ones resolving to a public address; private,\nloopback, link-local, and CGNAT addresses are additionally allowed if explicitly\nlisted in the deploy-time `server.plugin_download_private_allowlist` config. Local\nfilesystem paths are unaffected.\n",
+        "description": "Updates a plugin's configuration. Will reload or stop the plugin based on enabled status.\nThe built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,\n`prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request\nnaming one is refused with 400.\nThe response `actualName` field shows the plugin name from GetName() (used as the map key),\nwhich may differ from the display name (`name`).\nSetting `path` on a non-builtin plugin loads native code (a .so, via dlopen) into the\ngateway process and requires genuine admin authentication - it is refused with 403 if\ndashboard authentication is disabled or unconfigured, even though other management\nendpoints remain reachable in that state. Only `http`/`https` URLs are fetched for\nremote paths, and by default only ones resolving to a public address; private,\nloopback, link-local, and CGNAT addresses are additionally allowed if explicitly\nlisted in the deploy-time `server.plugin_download_private_allowlist` config. Local\nfilesystem paths are unaffected.\n",
         "tags": [
           "Plugins"
         ],
@@ -46832,6 +47379,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -46841,7 +47398,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Plugins:Delete` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Delete a plugin",
-        "description": "Removes a plugin from the configuration and stops it if running.\n",
+        "description": "Removes a plugin from the configuration and stops it if running.\nThe built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,\n`prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request\nnaming one is refused with 400.\n",
         "tags": [
           "Plugins"
         ],
@@ -46897,6 +47454,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -47690,6 +48257,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -53741,6 +54318,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -55081,6 +55668,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -55136,6 +55733,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -55210,6 +55817,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -55293,6 +55910,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -55385,6 +56012,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -55453,6 +56090,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -55750,6 +56397,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -55849,6 +56506,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -55904,6 +56571,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -55968,6 +56645,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -56127,6 +56814,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -56204,7 +56901,7 @@
                     },
                     "authorize_url": {
                       "type": "string",
-                      "description": "`oauth` only: the provider's authorize URL for the browser to open"
+                      "description": "`oauth` only: Bifrost's authentication page for the flow. The browser that opens it is sent on to the provider and is the one the callback accepts."
                     },
                     "required_header_keys": {
                       "type": "array",
@@ -56364,6 +57061,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -56434,6 +57141,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -56573,7 +57290,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `MCPGateway:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List MCP library servers",
-        "description": "Returns a paginated, searchable, filterable list of the MCP server library catalog,\nwith whether an MCP client already installs each entry. Multi-value filters accept a\ncomma-separated list and use OR semantics within a field. Returns an empty page when\nthe config store is disabled.\n",
+        "description": "Returns a paginated, searchable, filterable list of the MCP server library catalog,\nwith whether an MCP client already installs each entry. Multi-value filters accept a\ncomma-separated list and use OR semantics within a field.\n",
         "tags": [
           "MCP"
         ],
@@ -56852,6 +57569,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -57224,6 +57951,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -57436,6 +58173,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -57534,6 +58281,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -57610,6 +58367,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -57677,6 +58444,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -57861,6 +58638,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -57927,6 +58714,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -58001,6 +58798,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -58745,6 +59552,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -58799,6 +59616,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -58881,6 +59708,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -58978,6 +59815,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -59060,6 +59907,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -59122,6 +59979,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -59160,7 +60027,20 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VirtualKeyResponse"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/VirtualKeyResponse"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "warning": {
+                          "type": "string",
+                          "description": "Set when the new value was saved but the in-memory reload failed. The old value may still work until the key is saved again or Bifrost restarts"
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -59177,6 +60057,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -59277,6 +60167,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -59341,6 +60241,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -59765,6 +60675,13 @@
                       "additionalProperties": {
                         "type": "string"
                       }
+                    },
+                    "warnings": {
+                      "type": "object",
+                      "description": "Map of virtual key ID to warning for keys whose new value was saved but whose in-memory reload failed. The old value may still work until the key is saved again or Bifrost restarts",
+                      "additionalProperties": {
+                        "type": "string"
+                      }
                     }
                   }
                 }
@@ -59811,6 +60728,16 @@
                       }
                     }
                   }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
                 }
               }
             }
@@ -59941,6 +60868,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -59995,6 +60932,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -60064,6 +61011,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -60153,6 +61110,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -60208,6 +61175,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -60511,6 +61488,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -60565,6 +61552,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -60634,6 +61631,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -60723,6 +61730,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -60778,6 +61795,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -61035,6 +62062,13 @@
                           "customer_count": {
                             "type": "integer"
                           },
+                          "disable_content_logging": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ],
+                            "description": "The business unit's content-logging decision. Absent or null inherits. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                          },
                           "created_at": {
                             "type": "string",
                             "format": "date-time"
@@ -61101,6 +62135,13 @@
                 "properties": {
                   "name": {
                     "type": "string"
+                  },
+                  "disable_content_logging": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "Omit or set null to inherit. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                   }
                 }
               }
@@ -61226,6 +62267,13 @@
                     "rate_limit": {
                       "$ref": "#/components/schemas/RateLimit"
                     },
+                    "disable_content_logging": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ],
+                      "description": "The business unit's content-logging decision. Absent or null inherits. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                    },
                     "created_at": {
                       "type": "string",
                       "format": "date-time"
@@ -61270,7 +62318,7 @@
           "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `BusinessUnits:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Update business unit",
-        "description": "Updates the business unit name.\n",
+        "description": "Updates the business unit's content-logging decision. Renaming a business unit is refused.",
         "tags": [
           "Governance"
         ],
@@ -61291,13 +62339,18 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Create business unit request",
-                "required": [
-                  "name"
-                ],
+                "description": "Update business unit request. Renaming is refused; send the current name or omit it.",
                 "properties": {
                   "name": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "Must equal the current name when sent."
+                  },
+                  "disable_content_logging": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "Tri-state. Omit to leave the decision unchanged, null to clear it back to inherit, true or false to set it. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                   }
                 }
               }
@@ -61882,6 +62935,13 @@
                         "created_by_user_id": {
                           "type": "string"
                         },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The business unit's content-logging decision. Absent or null inherits. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                        },
                         "created_at": {
                           "type": "string",
                           "format": "date-time"
@@ -62048,6 +63108,13 @@
                         },
                         "created_by_user_id": {
                           "type": "string"
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The business unit's content-logging decision. Absent or null inherits. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "created_at": {
                           "type": "string",
@@ -62412,6 +63479,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -62448,6 +63525,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -62682,6 +63769,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -62753,6 +63850,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -62815,6 +63922,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -62904,6 +64021,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -62966,6 +64093,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -63013,6 +64150,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -63104,6 +64251,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -63159,6 +64316,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -63280,6 +64447,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -63334,6 +64511,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -63425,6 +64612,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -63470,6 +64667,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -64621,6 +65828,10 @@
                                       ],
                                       "description": "Reset duration for a rate limit."
                                     },
+                                    "exclude_cached_read_tokens": {
+                                      "type": "boolean",
+                                      "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                    },
                                     "token_current_usage": {
                                       "type": "number",
                                       "readOnly": true
@@ -64729,6 +65940,10 @@
                                 ],
                                 "description": "Reset duration for a rate limit."
                               },
+                              "exclude_cached_read_tokens": {
+                                "type": "boolean",
+                                "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                              },
                               "token_current_usage": {
                                 "type": "number",
                                 "readOnly": true
@@ -64745,6 +65960,13 @@
                           "allow_all_providers": {
                             "type": "boolean",
                             "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                          },
+                          "disable_content_logging": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ],
+                            "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                           },
                           "auto_rotation_interval": {
                             "type": "integer",
@@ -65138,6 +66360,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -65246,6 +66472,10 @@
                         ],
                         "description": "Reset duration for a rate limit."
                       },
+                      "exclude_cached_read_tokens": {
+                        "type": "boolean",
+                        "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                      },
                       "token_current_usage": {
                         "type": "number",
                         "readOnly": true
@@ -65263,6 +66493,13 @@
                     "type": "boolean",
                     "default": false,
                     "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                  },
+                  "disable_content_logging": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "The profile's content-logging decision. Omit or set null to inherit. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                   },
                   "auto_rotation_interval": {
                     "oneOf": [
@@ -65630,6 +66867,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -65738,6 +66979,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -65754,6 +66999,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -66179,6 +67431,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -66287,6 +67543,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -66303,6 +67563,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -66724,6 +67991,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -66836,6 +68107,10 @@
                             ],
                             "description": "Reset duration for a rate limit."
                           },
+                          "exclude_cached_read_tokens": {
+                            "type": "boolean",
+                            "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                          },
                           "token_current_usage": {
                             "type": "number",
                             "readOnly": true
@@ -66856,6 +68131,13 @@
                     "type": "boolean",
                     "nullable": true,
                     "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false, provider-wide access is disabled and access is deny-by-default via provider_configs. Omit to leave unchanged."
+                  },
+                  "disable_content_logging": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "Tri-state. Omit to leave the decision unchanged, null to clear it back to inherit, true or false to set it. A change is written to every user and entity copy of the profile on this save, without a propagate. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                   },
                   "auto_rotation_interval": {
                     "oneOf": [
@@ -67232,6 +68514,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -67340,6 +68626,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -67356,6 +68646,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -67848,6 +69145,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -67956,6 +69257,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -67972,6 +69277,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -68387,6 +69699,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -68495,6 +69811,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -68511,6 +69831,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -68946,6 +70273,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -69054,6 +70385,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -69070,6 +70405,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -83092,6 +84434,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "x-bifrost-successor": "/api/governance/teams",
@@ -83160,6 +84512,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -83255,6 +84617,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "x-bifrost-successor": "/api/governance/teams/{team_id}",
@@ -83316,6 +84688,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -83828,6 +85210,10 @@
                                       ],
                                       "description": "Reset duration for a rate limit."
                                     },
+                                    "exclude_cached_read_tokens": {
+                                      "type": "boolean",
+                                      "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                    },
                                     "token_current_usage": {
                                       "type": "number",
                                       "readOnly": true
@@ -83936,6 +85322,10 @@
                                 ],
                                 "description": "Reset duration for a rate limit."
                               },
+                              "exclude_cached_read_tokens": {
+                                "type": "boolean",
+                                "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                              },
                               "token_current_usage": {
                                 "type": "number",
                                 "readOnly": true
@@ -83952,6 +85342,13 @@
                           "allow_all_providers": {
                             "type": "boolean",
                             "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                          },
+                          "disable_content_logging": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ],
+                            "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                           },
                           "auto_rotation_interval": {
                             "type": "integer",
@@ -84348,6 +85745,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -84456,6 +85857,10 @@
                         ],
                         "description": "Reset duration for a rate limit."
                       },
+                      "exclude_cached_read_tokens": {
+                        "type": "boolean",
+                        "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                      },
                       "token_current_usage": {
                         "type": "number",
                         "readOnly": true
@@ -84473,6 +85878,13 @@
                     "type": "boolean",
                     "default": false,
                     "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                  },
+                  "disable_content_logging": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "The profile's content-logging decision. Omit or set null to inherit. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                   },
                   "auto_rotation_interval": {
                     "oneOf": [
@@ -84840,6 +86252,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -84948,6 +86364,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -84964,6 +86384,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -85392,6 +86819,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -85500,6 +86931,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -85516,6 +86951,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -85940,6 +87382,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -86052,6 +87498,10 @@
                             ],
                             "description": "Reset duration for a rate limit."
                           },
+                          "exclude_cached_read_tokens": {
+                            "type": "boolean",
+                            "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                          },
                           "token_current_usage": {
                             "type": "number",
                             "readOnly": true
@@ -86072,6 +87522,13 @@
                     "type": "boolean",
                     "nullable": true,
                     "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false, provider-wide access is disabled and access is deny-by-default via provider_configs. Omit to leave unchanged."
+                  },
+                  "disable_content_logging": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "Tri-state. Omit to leave the decision unchanged, null to clear it back to inherit, true or false to set it. A change is written to every user and entity copy of the profile on this save, without a propagate. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                   },
                   "auto_rotation_interval": {
                     "oneOf": [
@@ -86448,6 +87905,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -86556,6 +88017,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -86572,6 +88037,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -87070,6 +88542,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -87178,6 +88654,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -87194,6 +88674,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -87612,6 +89099,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -87720,6 +89211,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -87736,6 +89231,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -88174,6 +89676,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -88282,6 +89788,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -88298,6 +89808,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -91735,6 +93252,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -91939,6 +93466,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -92083,6 +93620,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -92312,6 +93859,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -92378,6 +93935,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -92478,6 +94045,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -92552,6 +94129,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -95068,6 +96655,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -95139,6 +96736,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -95201,6 +96808,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -95300,6 +96917,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -95355,6 +96982,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -100234,6 +101871,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -100305,6 +101952,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -100335,6 +101992,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ModelRouterDefaults"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
                 }
               }
             }
@@ -100405,6 +102072,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -100493,6 +102170,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -100537,6 +102224,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -100601,6 +102298,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -100685,6 +102392,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -100821,6 +102538,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -101697,6 +103424,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "x-bifrost-successor": "/api/routing/rules",
@@ -101774,6 +103511,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "x-bifrost-successor": "/api/routing/rules",
@@ -101842,6 +103589,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -101947,6 +103704,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "x-bifrost-successor": "/api/routing/rules/{rule_id}",
@@ -102008,6 +103775,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -103937,7 +105714,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Logs:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Get logs",
-        "description": "Retrieves logs with filtering, search, and pagination via query parameters.\n",
+        "description": "Retrieves logs with filtering, search, and pagination via query parameters.\n\nEach entry is a summary row, not the full log:\n\n- `input_history` and `responses_input_history` hold only the last input message. Realtime turn rows (`object` is `realtime.turn`) keep their full history.\n- Response payloads are left out. Realtime turn rows keep `output_message`.\n- Of the other request payloads, only `speech_input`, `transcription_input` and `image_generation_input` are returned.\n- Provider error payloads are left out, except for guardrail blocks.\n- These fields are left out: `alias_model_family`, `server_side_fallback_model`, `served_model`, `routing_engines_used`, `complexity_mechanism`, `model_router_id`, `model_router_name`, `video_generation_input` and `cache_debug`.\n\nFetch a single entry with `GET /api/logs/{id}` for the full log.\n",
         "tags": [
           "Logging"
         ],
@@ -118360,6 +120137,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -118463,6 +120250,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -118550,6 +120347,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -118678,6 +120485,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -118732,6 +120549,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -119024,6 +120851,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -119339,6 +121176,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -119631,6 +121478,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -119954,6 +121811,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -120008,6 +121875,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -120124,6 +122001,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -120292,6 +122179,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -120415,6 +122312,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -120470,6 +122377,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -120589,6 +122506,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -120764,6 +122691,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -120883,6 +122820,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -121054,6 +123001,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -121109,6 +123066,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -121253,6 +123220,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -121409,6 +123386,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -121472,6 +123459,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -121526,6 +123523,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -121562,6 +123569,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -121623,6 +123640,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -121731,6 +123758,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -121785,6 +123822,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -121875,6 +123922,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -121957,6 +124014,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -122012,6 +124079,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -122138,6 +124215,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -122222,6 +124309,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -122261,6 +124358,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available, or the skills marketplace is disabled because `skills_external_client_url` is not set.",
             "content": {
               "application/json": {
                 "schema": {
@@ -122314,6 +124421,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available, or the skills marketplace is disabled because `skills_external_client_url` is not set.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -122344,6 +124461,24 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available, or skills serving is busy (retry after the seconds in `Retry-After`).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds to wait before retrying; sent when skills serving is busy."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -122402,6 +124537,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -122469,6 +124614,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -123803,6 +125958,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -123864,6 +126029,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -123914,6 +126089,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -123997,6 +126182,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -124045,6 +126240,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -124104,6 +126309,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -124189,6 +126404,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available, or webhook delivery is not available.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -124262,7 +126487,7 @@
             }
           },
           "503": {
-            "description": "Logs store is not available.",
+            "description": "Config store not available, or logs store not available.",
             "content": {
               "application/json": {
                 "schema": {
@@ -124442,7 +126667,7 @@
             }
           },
           "503": {
-            "description": "Logs store is not available.",
+            "description": "Config store not available, or logs store not available.",
             "content": {
               "application/json": {
                 "schema": {
@@ -124514,6 +126739,16 @@
           },
           "409": {
             "description": "This delivery is already in flight.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available, or logs store not available.",
             "content": {
               "application/json": {
                 "schema": {
@@ -133514,7 +135749,7 @@
         "name": "x-bf-async-job-result-ttl",
         "in": "header",
         "required": false,
-        "description": "Time-to-live in seconds for the job result after completion. Defaults to 3600 (1 hour).\nAfter expiry, the job result is automatically cleaned up.\n",
+        "description": "Time-to-live in seconds for the job result after completion. Defaults to 3600 (1 hour).\nAfter expiry, the job result is automatically cleaned up.\nThe value is capped at 2592000 (30 days). If the configured default\n`client.async_job_result_ttl` is longer than 30 days, that default is the cap instead.\nA larger value is clamped to the cap; the request is not rejected.\n",
         "schema": {
           "type": "integer",
           "default": 3600
@@ -139124,13 +141359,7 @@
         "additionalProperties": true,
         "properties": {
           "cyber": {
-            "type": "string",
-            "enum": [
-              "standard",
-              "daybreak_blue",
-              "daybreak_red"
-            ],
-            "description": "Cyber trusted-access program. Use the value OpenAI lists for the model."
+            "description": "Cyber trusted-access program. Known values are standard, daybreak_blue and daybreak_red; use the value OpenAI lists for the model. Any other value, including a non-string, is forwarded to OpenAI as sent, which validates it.\n"
           }
         }
       },
@@ -151257,7 +153486,7 @@
                         },
                         "value": {
                           "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
-                          "anyOf": [
+                          "oneOf": [
                             {
                               "type": "string",
                               "minLength": 1,
@@ -151370,7 +153599,7 @@
                         },
                         "value": {
                           "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
-                          "anyOf": [
+                          "oneOf": [
                             {
                               "type": "string",
                               "minLength": 1,
@@ -151483,7 +153712,7 @@
                         },
                         "value": {
                           "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
-                          "anyOf": [
+                          "oneOf": [
                             {
                               "type": "string",
                               "minLength": 1,
@@ -151596,7 +153825,7 @@
                         },
                         "value": {
                           "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
-                          "anyOf": [
+                          "oneOf": [
                             {
                               "type": "string",
                               "minLength": 1,
@@ -152605,7 +154834,7 @@
                       },
                       "value": {
                         "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
-                        "anyOf": [
+                        "oneOf": [
                           {
                             "type": "string",
                             "minLength": 1,
@@ -152823,7 +155052,7 @@
                         },
                         "value": {
                           "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
-                          "anyOf": [
+                          "oneOf": [
                             {
                               "type": "string",
                               "minLength": 1,
@@ -152936,7 +155165,7 @@
                         },
                         "value": {
                           "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
-                          "anyOf": [
+                          "oneOf": [
                             {
                               "type": "string",
                               "minLength": 1,
@@ -153049,7 +155278,7 @@
                         },
                         "value": {
                           "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
-                          "anyOf": [
+                          "oneOf": [
                             {
                               "type": "string",
                               "minLength": 1,
@@ -153162,7 +155391,7 @@
                         },
                         "value": {
                           "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
-                          "anyOf": [
+                          "oneOf": [
                             {
                               "type": "string",
                               "minLength": 1,
@@ -156131,6 +158360,32 @@
                 "default": false,
                 "description": "Send each request's prompt_cache_key to Gemini models as session_id. Vertex routes requests with the same session ID to one replica, so they reuse its implicit cache. Enable only if Google has turned on session routing for this key's project."
               },
+              "batch_gcs_config": {
+                "type": "object",
+                "description": "Cloud Storage buckets this key serves for Vertex file and batch operations. A key that lists buckets serves only those buckets, and only objects inside an entry's prefix when one is set. A key that lists none accepts whichever bucket the request names.",
+                "properties": {
+                  "buckets": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "bucket_name": {
+                          "type": "string"
+                        },
+                        "prefix": {
+                          "type": "string",
+                          "description": "GCS object name prefix. Names a folder, so \"jobs\" and \"jobs/\" both mean objects under \"jobs/\"."
+                        }
+                      },
+                      "required": [
+                        "bucket_name"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
               "aws_workload_identity": {
                 "type": "object",
                 "description": "GCP Workload Identity Federation from the workload's AWS identity (EKS IRSA / Pod Identity, ECS task role, EC2 instance profile, AWS_* env vars). Takes precedence over auth_credentials; the two must not be combined. aws_role_arn is redacted in GET responses; the other fields are identifiers and are returned in clear.",
@@ -156490,6 +158745,10 @@
                         }
                       }
                     }
+                  },
+                  "allow_any_bucket": {
+                    "type": "boolean",
+                    "description": "With no buckets listed, let virtual-key callers name any S3 bucket the key's credentials reach. Without it, a key that lists no buckets refuses every caller-named S3 location for virtual-key requests. Has no effect on a key that lists buckets."
                   }
                 }
               }
@@ -157935,6 +160194,13 @@
           "use_openai_endpoints": {
             "type": "boolean",
             "description": "Whether to use OpenAI-compatible endpoints for this key"
+          },
+          "disable_content_logging": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The provider key's own content-logging decision. Omit or null to inherit. The key sits in the credential tier with the virtual key and access profile, below the business unit, team and user, so any of those that decides outranks it; inside the tier, any that says true wins. Stamped when the key is selected; once a request has been sent on a key that says true, a retry onto another key does not turn content back on. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
           },
           "service_tier": {
             "type": "string",
@@ -162319,6 +164585,13 @@
             "type": "object",
             "additionalProperties": true
           },
+          "disable_content_logging": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The team's own content-logging decision. Absent or null inherits. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
+          },
           "config_hash": {
             "type": [
               "string",
@@ -162388,6 +164661,13 @@
           "customer_id": {
             "type": "string"
           },
+          "disable_content_logging": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Omit or set null to inherit. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
+          },
           "budgets": {
             "type": "array",
             "description": "Budgets to create for this team; reset durations must be unique",
@@ -162424,11 +164704,18 @@
           },
           "rate_limit": {
             "$ref": "#/components/schemas/UpdateRateLimitRequest",
-            "description": "Team rate limit. A rate limit with neither token_max_limit nor request_max_limit removes it."
+            "description": "Team rate limit. Send every cap the team keeps; a cap sent without its reset duration keeps its stored duration only when it already has one; a newly added cap needs its own. A rate limit with neither token_max_limit nor request_max_limit removes it, whatever exclude_cached_read_tokens says."
           },
           "calendar_aligned": {
             "type": "boolean",
             "description": "Team-wide calendar alignment for budget and rate-limit resets. Omit to leave unchanged."
+          },
+          "disable_content_logging": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Tri-state. Omit to leave the current decision unchanged, null to clear it back to inheriting, true to force content off, false to force it on. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
           },
           "reset_budget_usage": {
             "type": "boolean",
@@ -162577,7 +164864,8 @@
             "description": "Deprecated single budget; use `budgets`."
           },
           "rate_limit": {
-            "$ref": "#/components/schemas/UpdateRateLimitRequest"
+            "$ref": "#/components/schemas/UpdateRateLimitRequest",
+            "description": "Customer rate limit. Send every cap the customer keeps; a cap sent without its reset duration keeps its stored duration only when it already has one; a newly added cap needs its own. A rate limit with neither token_max_limit nor request_max_limit removes it, whatever exclude_cached_read_tokens says."
           },
           "calendar_aligned": {
             "type": "boolean",
@@ -162739,6 +165027,10 @@
           "request_last_reset": {
             "type": "string",
             "format": "date-time"
+          },
+          "exclude_cached_read_tokens": {
+            "type": "boolean",
+            "description": "Whether tokens the provider served from its prompt cache are left out of this limit's token count. Cache writes always count."
           },
           "config_hash": {
             "type": [
@@ -163086,12 +165378,16 @@
           },
           "request_reset_duration": {
             "type": "string"
+          },
+          "exclude_cached_read_tokens": {
+            "type": "boolean",
+            "description": "Leave tokens the provider served from its prompt cache out of this limit's token count: a request is charged its total tokens minus its cached read tokens. Cache writes always count. Defaults to false."
           }
         }
       },
       "UpdateRateLimitRequest": {
         "type": "object",
-        "description": "Update rate limit request",
+        "description": "Update rate limit request. The object states the caps the limit keeps: an update replaces them, so a cap left out is cleared. Send every cap to keep, each with its reset duration; team and customer updates keep the stored duration of a cap sent without one when that cap already has a stored duration; a newly added cap needs its own. For example, to set exclude_cached_read_tokens on a limit with only a token cap, send {\"token_max_limit\": 5000, \"token_reset_duration\": \"1h\", \"exclude_cached_read_tokens\": true}.",
         "properties": {
           "token_max_limit": {
             "type": "integer",
@@ -163106,6 +165402,10 @@
           },
           "request_reset_duration": {
             "type": "string"
+          },
+          "exclude_cached_read_tokens": {
+            "type": "boolean",
+            "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Omitted keeps the stored value; false clears it. Send it together with every cap the limit keeps: on team, customer and model config updates a rate limit object with no caps removes the limit, and on virtual key and provider governance updates one with no caps and no reset durations removes it, whatever this field says."
           }
         }
       },
@@ -165995,6 +168295,13 @@
             ],
             "default": false
           },
+          "disable_content_logging": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The provider key's own content-logging decision. Omit or null to inherit. The key sits in the credential tier with the virtual key and access profile, below the business unit, team and user, so any of those that decides outranks it; inside the tier, any that says true wins. Stamped when the key is selected; once a request has been sent on a key that says true, a retry onto another key does not turn content back on. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"
@@ -168325,7 +170632,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Routing engines that acted on this request (governance, routing-rule, loadbalancing, model-catalog, circuit-breaker, session-affinity, core). core records fallback transitions; loadbalancing and circuit-breaker appear only in Bifrost Enterprise."
+            "description": "Routing engines that acted on this request (governance, routing-rule, loadbalancing, model-catalog, circuit-breaker, session-affinity, core). core records fallback transitions; loadbalancing and circuit-breaker appear only in Bifrost Enterprise. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out."
           },
           "tool_call_names": {
             "type": "array",
@@ -168346,11 +170653,12 @@
           "model_router_id": {
             "type": "string",
             "nullable": true,
-            "description": "The model router that took the request; omitted when none did."
+            "description": "The model router that took the request; omitted when none did. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out."
           },
           "model_router_name": {
             "type": "string",
-            "nullable": true
+            "nullable": true,
+            "description": "Returned only by GET /api/logs/{id}; GET /api/logs leaves it out."
           },
           "complexity_tier": {
             "type": "string",
@@ -168376,7 +170684,7 @@
               "skipped",
               null
             ],
-            "description": "How the effective complexity tier was determined. decision means the configured decision model supplied the tier; session means retained session state supplied it; skipped means classification was demanded but produced no tier."
+            "description": "How the effective complexity tier was determined. decision means the configured decision model supplied the tier; session means retained session state supplied it; skipped means classification was demanded but produced no tier. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out."
           },
           "complexity_score": {
             "type": "number",
@@ -169585,7 +171893,8 @@
           },
           "cache_debug": {
             "type": "object",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "description": "Semantic cache result for the request. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out."
           },
           "metadata": {
             "type": "object",
@@ -169633,7 +171942,7 @@
           "video_generation_input": {
             "type": "object",
             "additionalProperties": true,
-            "description": "Video generation request input"
+            "description": "Video generation request input. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out."
           },
           "video_generation_output": {
             "type": "object",

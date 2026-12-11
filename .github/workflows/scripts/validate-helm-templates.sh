@@ -1723,12 +1723,15 @@ expect_render_failure "pgvector: refused when the external database has no host"
   --set vectorStore.pgvector.external.enabled=true --set vectorStore.pgvector.external.user=u \
   --set vectorStore.pgvector.external.database=d
 
-# License-check RBAC is the chart's only cluster-scoped output, so pin the switch and the exact grant.
+# License-check RBAC (rbac.licenseCheck.create). These are the chart's only
+# cluster-scoped objects, so the tests pin both the switch and the exact grant.
 echo ""
 echo -e "${CYAN}🪪 Validating License-check RBAC Rendering...${NC}"
 echo "----------------------------------------------"
 
-# Renders the chart and runs a Python assertion over the rendered `docs`.
+# check_docs renders the chart and runs a Python assertion against every rendered
+# document, available to the assertion as `docs`. `by_kind(kind)` returns the
+# documents of one kind.
 check_docs() {
   local test_name=$1
   local assertion=$2

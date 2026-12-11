@@ -13,8 +13,10 @@ import (
 
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -59,7 +61,8 @@ func TestRelayGatewayHandlerRelays(t *testing.T) {
 		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
 	}))
-	router := NewRelayGatewayHandler(manager, testWSHandlerStore{}, nil)
+	router, err := NewRelayGatewayHandler(manager, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
+	require.NoError(t, err)
 
 	var ctx fasthttp.RequestCtx
 	ctx.Request.SetRequestURI("/relay/tavily/search?q=1")
@@ -116,7 +119,8 @@ func TestRelayGatewayHeadersErrorsAndExtraHeaders(t *testing.T) {
 		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
 	}))
-	h := NewRelayGatewayHandler(manager, testWSHandlerStore{}, nil)
+	h, err := NewRelayGatewayHandler(manager, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
+	require.NoError(t, err)
 
 	var ok fasthttp.RequestCtx
 	ok.Request.SetRequestURI("/relay/tavily/search")
@@ -172,7 +176,8 @@ func TestRelayGatewayHonoursHeaderFilter(t *testing.T) {
 	send := func(t *testing.T, filter *configstoreTables.GlobalHeaderFilterConfig, headers map[string]string) http.Header {
 		t.Helper()
 		got = nil
-		h := NewRelayGatewayHandler(manager, testWSHandlerStore{matcher: lib.NewHeaderMatcher(filter)}, nil)
+		h, err := NewRelayGatewayHandler(manager, testWSHandlerStore{matcher: lib.NewHeaderMatcher(filter)}, nil)
+		require.NoError(t, err)
 		var ctx fasthttp.RequestCtx
 		ctx.Request.SetRequestURI("/relay/tavily/search")
 		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
@@ -256,7 +261,8 @@ func TestRelayGatewayRouteHeaderMatcherFollowsHeaderFilter(t *testing.T) {
 		Routes:     []schemas.RelayRouteConfig{{Method: "POST", Path: "/search", Headers: map[string]string{"X-Tenant": "acme"}}},
 	}))
 	call := func(filter *configstoreTables.GlobalHeaderFilterConfig) int {
-		h := NewRelayGatewayHandler(manager, testWSHandlerStore{matcher: lib.NewHeaderMatcher(filter)}, nil)
+		h, err := NewRelayGatewayHandler(manager, testWSHandlerStore{matcher: lib.NewHeaderMatcher(filter)}, nil)
+		require.NoError(t, err)
 		var ctx fasthttp.RequestCtx
 		ctx.Request.SetRequestURI("/relay/tenanted/search")
 		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
@@ -306,7 +312,9 @@ func streamingRelay(t *testing.T, name, upstreamURL string) *RelayGatewayHandler
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
 		Routes:     []schemas.RelayRouteConfig{{Method: "POST", Path: "/s", Stream: schemas.Ptr(true)}},
 	}))
-	return NewRelayGatewayHandler(manager, testWSHandlerStore{}, nil)
+	h, err := NewRelayGatewayHandler(manager, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
+	require.NoError(t, err)
+	return h
 }
 
 // A relayed SSE stream carries the comment heartbeat a passthrough SSE stream carries while the
@@ -395,7 +403,7 @@ func TestRelayStreamSurvivesPanicOnItsGoroutines(t *testing.T) {
 	}))
 	defer upstream.Close()
 	h := streamingRelay(t, "boom", upstream.URL)
-	h.manager.SetPluginPipeline(func() relay.PluginPipeline { return panickingRelayPipeline{} }, func(relay.PluginPipeline) {})
+	h.runtime.SetPluginPipeline(func() relay.PluginPipeline { return panickingRelayPipeline{} }, func(relay.PluginPipeline) {})
 	base := serveRelayGatewayHTTP(t, h)
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Post(base+"/relay/boom/s", "application/json", strings.NewReader(`{}`))
@@ -430,7 +438,8 @@ func BenchmarkRelayStreamForward(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	gateway := NewRelayGatewayHandler(manager, testWSHandlerStore{}, nil)
+	gateway, err := NewRelayGatewayHandler(manager, libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
+	require.NoError(b, err)
 	// Publishes the transport post-hook completer after the handler returns, as
 	// TransportInterceptorMiddleware does, so the stream does not wait out the bounded poll.
 	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
@@ -486,7 +495,8 @@ func BenchmarkRelayGatewayHeaderFilter(b *testing.B) {
 		{"allowlist", &configstoreTables.GlobalHeaderFilterConfig{Allowlist: []string{"x-allowed", "x-request-id", "anthropic-*"}}},
 	} {
 		b.Run(bc.name, func(b *testing.B) {
-			h := NewRelayGatewayHandler(manager, testWSHandlerStore{matcher: lib.NewHeaderMatcher(bc.filter)}, nil)
+			h, err := NewRelayGatewayHandler(manager, testWSHandlerStore{matcher: lib.NewHeaderMatcher(bc.filter)}, nil)
+			require.NoError(b, err)
 			b.ReportAllocs()
 			for b.Loop() {
 				var ctx fasthttp.RequestCtx

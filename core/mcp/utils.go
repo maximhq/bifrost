@@ -23,6 +23,7 @@ import (
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -137,30 +138,24 @@ func (m *MCPManager) GetClientForTool(ctx context.Context, toolName string) (*sc
 	if firstHyphen <= 0 {
 		return nil, nil
 	}
-	m.mu.RLock()
-	var match *schemas.MCPClientState
-	for _, client := range m.clientMap {
-		if client.ExecutionConfig == nil {
-			continue
-		}
-		name := client.ExecutionConfig.Name
-		if len(name) == firstHyphen && toolName[:firstHyphen] == name {
-			match = client
-			break
-		}
-		if len(name) > firstHyphen && len(toolName) > len(name) && toolName[len(name)] == '-' && strings.HasPrefix(toolName, name) &&
-			(match == nil || len(name) > len(match.ExecutionConfig.Name)) {
-			match = client
-		}
+	// The client is the one named by the text before the first hyphen; a name that skipped
+	// validation and holds a hyphen falls back to the longest name that, followed by the
+	// separator, starts the tool name. Each is one lookup by name, not a scan of every client.
+	config := m.configByName(toolName[:firstHyphen])
+	for i := strings.LastIndexByte(toolName, '-'); config == nil && i > firstHyphen; i = strings.LastIndexByte(toolName[:i], '-') {
+		config = m.configByName(toolName[:i])
 	}
+	if config == nil {
+		return nil, nil
+	}
+	m.mu.RLock()
 	var clientCopy *schemas.MCPClientState
-	if match != nil {
-		// Return a copy to prevent TOCTOU race conditions
-		snapshot := *match
-		clientCopy = &snapshot
+	if entry, ok := m.clientMap[config.ID]; ok {
+		// A copy, to prevent TOCTOU race conditions
+		clientCopy = m.snapshot(config.ID, entry)
 	}
 	m.mu.RUnlock()
-	if clientCopy == nil {
+	if clientCopy == nil || clientCopy.ExecutionConfig == nil {
 		return nil, nil
 	}
 	// Read outside m.mu: a per-user store may read through to a database.
@@ -209,13 +204,20 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 	m.logger.Debug("%s GetToolPerClient: Total clients in manager: %d, Filter: %v", MCPLogPrefix, len(m.clientMap), includeClients)
 
 	// Collect and sort client names for deterministic tool ordering
+	// A client the Account no longer serves is left out. Whether each client is withheld from
+	// callers is read here too, since it depends on the entry.
 	clientNames := make([]string, 0, len(m.clientMap))
 	clientsByName := make(map[string]*schemas.MCPClientState, len(m.clientMap))
-	for _, client := range m.clientMap {
-		name := client.ExecutionConfig.Name
+	withheldByName := make(map[string]bool, len(m.clientMap))
+	for id, entry := range m.clientMap {
+		snapshot := m.snapshot(id, entry)
+		if snapshot.ExecutionConfig == nil {
+			continue
+		}
+		name := snapshot.ExecutionConfig.Name
 		clientNames = append(clientNames, name)
-		snapshot := *client
-		clientsByName[name] = &snapshot
+		clientsByName[name] = snapshot
+		withheldByName[name] = withheldFromCallers(entry.State, m.awaitingVerification(id, entry), snapshot.ExecutionConfig)
 	}
 	m.mu.RUnlock()
 	slices.Sort(clientNames)
@@ -231,7 +233,7 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 		m.logger.Debug("%s Evaluating client %s (ID: %s) for tools", MCPLogPrefix, clientName, clientID)
 
 		// Skip intentionally disabled clients, and per-caller clients awaiting admin verification
-		if withheldFromCallers(client.State, client.ExecutionConfig) {
+		if withheldByName[clientName] {
 			m.logger.Debug("%s Skipping MCP client %s: disabled or awaiting admin verification", MCPLogPrefix, clientName)
 			continue
 		}
@@ -314,7 +316,7 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 			}
 		}
 
-		if offerConnect && discovery == nil && perUserDiscoveryOn(client.ExecutionConfig) && connectAccessible(ctx, client, m.logger) {
+		if offerConnect && discovery == nil && perUserDiscoveryOn(client.ExecutionConfig) && connectAccessible(ctx, client, withheldByName[clientName], m.logger) {
 			result.ConnectTools = append(result.ConnectTools, connectTool(client.ExecutionConfig))
 		}
 	}
@@ -329,23 +331,35 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 //   - clientName: Name of the client to get
 //
 // Returns:
-//   - *schemas.MCPClientState: Client state if found, nil otherwise
+//   - *schemas.MCPClientState: Client state if found, nil otherwise. A client the Account
+//     stops serving between the lookup by name and the snapshot is not found, as in
+//     GetClientForTool, so a returned state always has its ExecutionConfig.
 func (m *MCPManager) GetClientByName(clientName string) *schemas.MCPClientState {
+	config := m.configByName(clientName)
+	if config == nil {
+		return nil
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	m.logger.Debug("%s GetClientByName: Looking for client '%s' among %d clients", MCPLogPrefix, clientName, len(m.clientMap))
-	for _, client := range m.clientMap {
-		m.logger.Debug("%s Checking client with Name: %s, ID: %s", MCPLogPrefix, client.ExecutionConfig.Name, client.ExecutionConfig.ID)
-		if client.ExecutionConfig.Name == clientName {
-			// Return a copy to prevent TOCTOU race conditions
-			// The caller receives a snapshot of the client state at this point in time
-			m.logger.Debug("%s Found client '%s' with IsCodeModeClient=%v", MCPLogPrefix, clientName, client.ExecutionConfig.IsCodeModeClient)
-			clientCopy := *client
-			return &clientCopy
-		}
+	entry, ok := m.clientMap[config.ID]
+	if !ok {
+		return nil
 	}
-	m.logger.Debug("%s Client '%s' not found", MCPLogPrefix, clientName)
-	return nil
+	// A copy, to prevent TOCTOU race conditions: the caller receives a snapshot of the client
+	// state at this point in time.
+	state := m.snapshot(config.ID, entry)
+	if state.ExecutionConfig == nil {
+		return nil
+	}
+	return state
+}
+
+// configID is config's ID, or "" for a nil config.
+func configID(config *schemas.MCPClientConfig) string {
+	if config == nil {
+		return ""
+	}
+	return config.ID
 }
 
 // GetInjectedTool resolves a provider-injected tool by client name and unprefixed tool
@@ -359,16 +373,13 @@ func (m *MCPManager) GetClientByName(clientName string) *schemas.MCPClientState 
 func (m *MCPManager) GetInjectedTool(ctx context.Context, clientName, toolName string) (schemas.ChatTool, error) {
 	// Find the client under the lock, then read its tools outside it: a ctx-aware
 	// discovery store may read through to slower backing, which must not run under m.mu.
-	var config *schemas.MCPClientConfig
+	config := m.configByName(clientName)
 	var disabled bool
 	m.mu.RLock()
-	for _, client := range m.clientMap {
-		if client.ExecutionConfig == nil || client.ExecutionConfig.Name != clientName {
-			continue
-		}
-		config = client.ExecutionConfig
+	if client, ok := m.clientMap[configID(config)]; ok {
 		disabled = client.State == schemas.MCPConnectionStateDisabled
-		break
+	} else {
+		config = nil
 	}
 	m.mu.RUnlock()
 	if config == nil {
@@ -411,9 +422,15 @@ func (e misconfiguredError) Unwrap() error { return e.err }
 
 // isPermanentConnectError reports connect failures that no retry can fix: a
 // misconfigured client, an upstream speaking only protocol versions this client
-// does not support, and a server certificate this client does not trust. Each
-// is matched by type, so it holds through any wrapping that keeps the chain.
+// does not support, a server certificate this client does not trust, and an
+// aws_sigv4 signer failure that repeats on every attempt (a refused origin,
+// redirect or signature, or a credential failure that is not retryable; see
+// utils.IsPermanentAWSSigV4Error). Each is matched by type, so it holds through
+// any wrapping that keeps the chain.
 func isPermanentConnectError(err error) bool {
+	if utils.IsPermanentAWSSigV4Error(err) {
+		return true
+	}
 	if _, ok := errors.AsType[misconfiguredError](err); ok {
 		return true
 	}
@@ -486,6 +503,16 @@ func isTransientError(err error) bool {
 	errStr := err.Error()
 	if errors.Is(err, ErrMCPProtocolVersionAboveMax) || isAuthRequiredError(err) || isPermanentConnectError(err) {
 		return false
+	}
+
+	// An aws_sigv4 credential failure has fixed text, so the decision the signer recorded
+	// from the SDK error it carries is final, both ways. It is checked ahead of the context
+	// rule below: a credential fetch's own deadline (the SDK's metadata client times out on
+	// its own) is retryable, while a fetch the request's context stopped (the caller's or a
+	// per-attempt one) is not, and ExecuteWithRetry also stops on the caller's context
+	// before the next attempt and during the backoff.
+	if credErr, ok := errors.AsType[*utils.AWSSigV4CredentialError](err); ok {
+		return credErr.Retryable
 	}
 
 	// Context errors are NEVER retryable - they indicate the operation exceeded its deadline
@@ -652,6 +679,17 @@ var transientErrorSubstrings = []string{
 func isTransientToolCallError(err error) bool {
 	if err == nil {
 		return false
+	}
+	// A later round's failure is never retried from the first round, which the upstream
+	// already processed (see retryUnsentRound).
+	if _, later := errors.AsType[*laterRoundError](err); later {
+		return false
+	}
+	// An aws_sigv4 credential fetch fails in the signer before the request is sent, so
+	// the upstream never saw this round; the signer's typed decision says whether a
+	// later attempt can succeed (its text is fixed and names no cause).
+	if credErr, ok := errors.AsType[*utils.AWSSigV4CredentialError](err); ok {
+		return credErr.Retryable
 	}
 	errStr := strings.ToLower(err.Error())
 	// Auth failures, and any error that reads like one, are checked first,
@@ -1202,6 +1240,9 @@ func CallUpstreamTool(ctx context.Context, conn *client.Client, call mcp.CallToo
 	}
 	for round := 1; ; round++ {
 		result, err := CallToolWithin(ctx, conn, call)
+		if err != nil && round > 1 {
+			result, err = retryUnsentRound(ctx, conn, call, err)
+		}
 		if err != nil || !result.NeedsInput() {
 			return result, err
 		}
@@ -1215,6 +1256,40 @@ func CallUpstreamTool(ctx context.Context, conn *client.Client, call mcp.CallToo
 		call.Params.RequestState = result.RequestState
 	}
 }
+
+// retryUnsentRound handles a failed round after the first. When its aws_sigv4 credential
+// fetch failed (before anything was sent) and a later attempt can succeed, the same round,
+// RequestState included, is sent again, up to ToolCallRetryConfig's retries and backoff. A
+// credential failure that remains is returned as a laterRoundError, so the tool-call retry
+// never starts the call over from its first round, which the upstream already processed.
+// Any other error is returned as it is. It runs only on a failed round.
+func retryUnsentRound(ctx context.Context, conn *client.Client, call mcp.CallToolRequest, err error) (*mcp.CallToolResult, error) {
+	for attempt := 0; attempt < ToolCallRetryConfig.MaxRetries && utils.IsRetryableAWSSigV4CredentialError(err); attempt++ {
+		select {
+		case <-ctx.Done():
+			return nil, &laterRoundError{err: err}
+		case <-time.After(ToolCallRetryConfig.InitialBackoff):
+		}
+		var result *mcp.CallToolResult
+		if result, err = CallToolWithin(ctx, conn, call); err == nil {
+			return result, nil
+		}
+	}
+	if _, credential := errors.AsType[*utils.AWSSigV4CredentialError](err); credential {
+		return nil, &laterRoundError{err: err}
+	}
+	return nil, err
+}
+
+// laterRoundError marks a credential failure of a tool call's later round: the upstream
+// processed an earlier round, so the call is not retried from the start.
+type laterRoundError struct{ err error }
+
+// Error returns the wrapped error's text.
+func (e *laterRoundError) Error() string { return e.err.Error() }
+
+// Unwrap returns the wrapped error.
+func (e *laterRoundError) Unwrap() error { return e.err }
 
 // canAnswer reports whether a caller declaring answerable can answer every request. An empty set asks
 // only for a retry, which any caller can do.

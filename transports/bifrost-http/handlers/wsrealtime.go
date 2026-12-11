@@ -47,8 +47,12 @@ type WSRealtimeHandler struct {
 	sessions     *bfws.SessionManager
 }
 
-// NewWSRealtimeHandler creates a new Realtime WebSocket handler.
-func NewWSRealtimeHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) *WSRealtimeHandler {
+// NewWSRealtimeHandler creates a new Realtime WebSocket handler. client, config and pool are
+// required.
+func NewWSRealtimeHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) (*WSRealtimeHandler, error) {
+	if err := requireWSDependencies("ws realtime", client, config, pool); err != nil {
+		return nil, err
+	}
 	maxConns := config.WebSocketConfig.MaxConnections
 
 	return &WSRealtimeHandler{
@@ -57,7 +61,7 @@ func NewWSRealtimeHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfw
 		handlerStore: config,
 		pool:         pool,
 		sessions:     bfws.NewSessionManager(maxConns),
-	}
+	}, nil
 }
 
 // RegisterRoutes registers the Realtime WebSocket endpoint at the base path and the OpenAI and Azure integration paths,
@@ -149,7 +153,7 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	// malformed model would otherwise get a completed upgrade and a way to probe which models
 	// and paths the deployment accepts, without ever presenting a credential.
 	if authErr := refuseUnauthenticatedRealtime(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		preReqCtx,
 		setupHeaders.authorization,
 	); authErr != nil {
@@ -169,7 +173,7 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	// This is what lets the resolution check below refuse a mapped token whose virtual key has
 	// since been revoked, instead of deferring that refusal to the first turn.
 	token := extractRealtimeTokenFromAuth(setupHeaders)
-	preMapping, preMapped := lookupRealtimeEphemeralKeyMapping(h.handlerStore.GetKVStore(), token)
+	preMapping, preMapped := lookupRealtimeEphemeralKeyMapping(h.handlerStore.GetSharedTables().RealtimeKeys, token)
 	if preMapped {
 		applyRealtimeEphemeralKeyMapping(preReqCtx, preMapping)
 	}
@@ -204,7 +208,7 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	// a plain 401 before the upgrade, before a session slot is allocated, and before an
 	// upstream session opens on the operator's key.
 	if authErr := refuseUnresolvedRealtimeCredential(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		preReqCtx,
 		token,
 		preMapped && preMapping.VirtualKey != "",
@@ -234,6 +238,14 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	providerKey = routedProvider
 	if routedModel != "" {
 		model = routedModel
+	}
+	// Third admission question, on the routed target: a key not granted this provider or model is
+	// refused on the HTTP request, before the upgrade and before an upstream session opens on the
+	// operator's key that every turn would then refuse.
+	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, providerKey, model); modelErr != nil {
+		preReqCancel()
+		SendBifrostError(ctx, modelErr)
+		return
 	}
 	preReqCancel()
 
@@ -348,7 +360,7 @@ func (h *WSRealtimeHandler) runBootstrappedRealtimeSession(
 	// Same pre-pipeline mapping resolution as the main upgrade path: a Bifrost-minted
 	// token's virtual key must be on the context before governance resolves access.
 	token := extractRealtimeTokenFromAuth(setupHeaders)
-	mapping, mapped := lookupRealtimeEphemeralKeyMapping(h.handlerStore.GetKVStore(), token)
+	mapping, mapped := lookupRealtimeEphemeralKeyMapping(h.handlerStore.GetSharedTables().RealtimeKeys, token)
 	if mapped {
 		applyRealtimeEphemeralKeyMapping(preReqCtx, mapping)
 	}
@@ -364,7 +376,7 @@ func (h *WSRealtimeHandler) runBootstrappedRealtimeSession(
 	// necessarily runs post-upgrade here. It still runs before the session slot and the
 	// upstream connection, so an unresolved credential spends nothing beyond the socket.
 	if authErr := refuseUnresolvedRealtimeCredential(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		preReqCtx,
 		token,
 		mapped && mapping.VirtualKey != "",
@@ -376,6 +388,13 @@ func (h *WSRealtimeHandler) runBootstrappedRealtimeSession(
 	providerKey, model, _ = preReq.GetRequestFields()
 	if providerKey == "" || strings.TrimSpace(model) == "" {
 		clientConn.writeRealtimeError(newRealtimeWireBifrostError(400, "invalid_request_error", fmt.Sprintf("no provider could be resolved for model %q (set as provider/model or configure the model catalog)", model)))
+		preReqCancel()
+		return
+	}
+	// Third admission question, on the routed target, still before the session slot and the
+	// upstream connection: a key not granted this provider or model spends nothing beyond the socket.
+	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, providerKey, model); modelErr != nil {
+		clientConn.writeRealtimeError(modelErr)
 		preReqCancel()
 		return
 	}
@@ -455,7 +474,7 @@ func (h *WSRealtimeHandler) websocketUpgrader(subprotocol string) ws.FastHTTPUpg
 			if origin == "" {
 				return true
 			}
-			return IsOriginAllowed(origin, h.config.ClientConfig.AllowedOrigins)
+			return IsOriginAllowed(origin, h.config.ClientSettings().AllowedOrigins)
 		},
 	}
 	if strings.TrimSpace(subprotocol) != "" {
@@ -497,7 +516,7 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 	lib.SettleIdentity(bifrostCtx)
 
 	token := extractRealtimeTokenFromAuth(setupHeaders)
-	mapping, mapped := lookupRealtimeEphemeralKeyMapping(h.handlerStore.GetKVStore(), token)
+	mapping, mapped := lookupRealtimeEphemeralKeyMapping(h.handlerStore.GetSharedTables().RealtimeKeys, token)
 	if mapped {
 		applyRealtimeEphemeralKeyMapping(bifrostCtx, mapping)
 	}
@@ -680,8 +699,8 @@ func (h *WSRealtimeHandler) openRealtimeUpstream(
 		}
 	}
 	var proxyConfig *schemas.ProxyConfig
-	if providerCfg, cfgErr := h.config.GetProviderConfigRaw(providerKey); cfgErr == nil && providerCfg != nil {
-		proxyConfig = providerCfg.ProxyConfig
+	if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(providerKey)); ok {
+		proxyConfig = stored.Config.ProxyConfig
 	}
 	upstream, err := h.pool.Get(bfws.PoolKey{
 		Provider: providerKey,

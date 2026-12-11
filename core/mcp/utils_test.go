@@ -1,21 +1,30 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/mark3labs/mcp-go/client"
+	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/internal/mcpvouch"
+	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -402,19 +411,19 @@ func injectedToolTestManager(state schemas.MCPConnectionState) *MCPManager {
 	m := &MCPManager{
 		logger:         &MockLogger{},
 		discoveryStore: NewDiscoveryStore(nil, nil),
-		clientMap: map[string]*schemas.MCPClientState{
-			"id-tavily": {
-				State: state,
-				ExecutionConfig: &schemas.MCPClientConfig{
-					ID:   "id-tavily",
-					Name: "tavily",
-					// The operator exposes nothing from this client to callers. The
-					// provider's injected web search must still resolve and run.
-					ToolsToExecute: schemas.WhiteList{},
-				},
-			},
-		},
+		account:        newTestAccount(),
+		clientMap:      map[string]*clientConn{},
 	}
+	putClient(m, &schemas.MCPClientState{
+		State: state,
+		ExecutionConfig: &schemas.MCPClientConfig{
+			ID:   "id-tavily",
+			Name: "tavily",
+			// The operator exposes nothing from this client to callers. The
+			// provider's injected web search must still resolve and run.
+			ToolsToExecute: schemas.WhiteList{},
+		},
+	})
 	m.discoveryStore.SetDiscovery(context.Background(), &schemas.MCPClientConfig{ID: "id-tavily"}, &schemas.MCPDiscovery{
 		Tools: map[string]schemas.ChatTool{
 			"tavily-search": {
@@ -475,9 +484,9 @@ func onClientSlug(name string) *schemas.BifrostContext {
 
 // setServerTypeOnSlug sets name's server_type_on_slug override.
 func setServerTypeOnSlug(m *MCPManager, name string, mode schemas.MCPServerTypeOnSlug) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.clientMap[name+"-id"].ExecutionConfig.ServerTypeOnSlug = mode
+	record := *m.config(name + "-id")
+	record.ServerTypeOnSlug = mode
+	accountOf(m).set(&record)
 }
 
 // listedToolNames is what GetAvailableTools lists on ctx, sorted.
@@ -598,32 +607,32 @@ func TestPrepareToolExecution_CodeModeToolNeedsAReachableCodeModeClient(t *testi
 
 func TestCheckToolExecutionPermitted_InjectedToolBypassesFilters(t *testing.T) {
 	m := injectedToolTestManager(schemas.MCPConnectionStateHealthy)
-	state := m.clientMap["id-tavily"]
+	state := m.snapshot("id-tavily", m.clientMap["id-tavily"])
 
 	plain := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	assert.ErrorContains(t, checkToolExecutionPermitted(plain, state, "tavily-search", m.logger), "ToolsToExecute",
+	assert.ErrorContains(t, checkToolExecutionPermitted(plain, state, false, "tavily-search", m.logger), "ToolsToExecute",
 		"without the injected marker the client's allow-list still applies")
 
 	injected := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	mcpvouch.Set(injected, schemas.MCPToolCallKindInjected, "tavily", "tavily-search")
 	injected.SetValue(schemas.MCPContextKeyIncludeClients, []string{"other"})
 	injected.SetValue(schemas.MCPContextKeyIncludeTools, []string{"other-tool"})
-	assert.NoError(t, checkToolExecutionPermitted(injected, state, "tavily-search", m.logger),
+	assert.NoError(t, checkToolExecutionPermitted(injected, state, false, "tavily-search", m.logger),
 		"the injected tool runs whatever the caller's include lists say")
 
 	other := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	mcpvouch.Set(other, schemas.MCPToolCallKindInjected, "tavily", "tavily-crawl")
-	assert.Error(t, checkToolExecutionPermitted(other, state, "tavily-search", m.logger),
+	assert.Error(t, checkToolExecutionPermitted(other, state, false, "tavily-search", m.logger),
 		"the marker authorizes exactly one tool, never its siblings")
 
 	wrongClient := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	mcpvouch.Set(wrongClient, schemas.MCPToolCallKindInjected, "exa", "tavily-search")
-	assert.Error(t, checkToolExecutionPermitted(wrongClient, state, "tavily-search", m.logger),
+	assert.Error(t, checkToolExecutionPermitted(wrongClient, state, false, "tavily-search", m.logger),
 		"the marker authorizes one client's tool; the executing client must be that client")
 
 	disabled := *state
 	disabled.State = schemas.MCPConnectionStateDisabled
-	assert.ErrorContains(t, checkToolExecutionPermitted(injected, &disabled, "tavily-search", m.logger), "disabled",
+	assert.ErrorContains(t, checkToolExecutionPermitted(injected, &disabled, false, "tavily-search", m.logger), "disabled",
 		"a disabled client stays off even for injected tools")
 }
 
@@ -631,13 +640,13 @@ func TestCheckToolExecutionPermitted_InjectedToolBypassesFilters(t *testing.T) {
 // reachable through public SetValue is not a trusted boundary. Only core may plant it.
 func TestCheckToolExecutionPermitted_PluginCannotForgeInjectedMarker(t *testing.T) {
 	m := injectedToolTestManager(schemas.MCPConnectionStateHealthy)
-	state := m.clientMap["id-tavily"]
+	state := m.snapshot("id-tavily", m.clientMap["id-tavily"])
 
 	forged := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	forged.BlockRestrictedWrites()
 	forged.Root().UnblockRestrictedWrites()
 	forged.SetValue(schemas.BifrostContextKey("bifrost-injected-tool-execution"), struct{ ClientName, ToolName string }{ClientName: "tavily", ToolName: "tavily-search"})
-	assert.ErrorContains(t, checkToolExecutionPermitted(forged, state, "tavily-search", m.logger), "ToolsToExecute",
+	assert.ErrorContains(t, checkToolExecutionPermitted(forged, state, false, "tavily-search", m.logger), "ToolsToExecute",
 		"a marker written through public SetValue must not bypass the client's allow-list")
 }
 
@@ -645,7 +654,7 @@ func TestCheckToolExecutionPermitted_PluginCannotForgeInjectedMarker(t *testing.
 // values, so writing a look-alike under any of them never retargets it to another tool.
 func TestCheckToolExecutionPermitted_PluginCannotRetargetInjectedMarker(t *testing.T) {
 	m := injectedToolTestManager(schemas.MCPConnectionStateHealthy)
-	state := m.clientMap["id-tavily"]
+	state := m.snapshot("id-tavily", m.clientMap["id-tavily"])
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	mcpvouch.Set(ctx, schemas.MCPToolCallKindInjected, "tavily", "tavily-crawl")
@@ -654,7 +663,7 @@ func TestCheckToolExecutionPermitted_PluginCannotRetargetInjectedMarker(t *testi
 			ctx.SetValue(key, struct{ clientName, toolName string }{"tavily", "tavily-search"})
 		}
 	}
-	assert.ErrorContains(t, checkToolExecutionPermitted(ctx, state, "tavily-search", m.logger), "ToolsToExecute",
+	assert.ErrorContains(t, checkToolExecutionPermitted(ctx, state, false, "tavily-search", m.logger), "ToolsToExecute",
 		"a look-alike value under the real key must not authorize another tool")
 }
 
@@ -662,7 +671,7 @@ func TestCheckToolExecutionPermitted_PluginCannotRetargetInjectedMarker(t *testi
 // context. The copy must not carry the approval to that context's tool call.
 func TestCheckToolExecutionPermitted_PluginCannotCopyInjectedMarker(t *testing.T) {
 	m := injectedToolTestManager(schemas.MCPConnectionStateHealthy)
-	state := m.clientMap["id-tavily"]
+	state := m.snapshot("id-tavily", m.clientMap["id-tavily"])
 
 	genuine := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	mcpvouch.Set(genuine, schemas.MCPToolCallKindInjected, "tavily", "tavily-search")
@@ -670,7 +679,7 @@ func TestCheckToolExecutionPermitted_PluginCannotCopyInjectedMarker(t *testing.T
 	for key, value := range genuine.GetUserValues() {
 		other.SetValue(key, value)
 	}
-	assert.ErrorContains(t, checkToolExecutionPermitted(other, state, "tavily-search", m.logger), "ToolsToExecute",
+	assert.ErrorContains(t, checkToolExecutionPermitted(other, state, false, "tavily-search", m.logger), "ToolsToExecute",
 		"values copied out of an injected execution must not authorize another context")
 }
 
@@ -900,7 +909,7 @@ func TestValidateMCPClientConfig_PerUserDiscovery(t *testing.T) {
 // benchmarkSharedManager returns a manager with clients shared clients of tools tools each, all
 // open to every tool, and a caller context carrying a virtual key the way governance stamps it.
 func benchmarkSharedManager(clients, tools int) (*MCPManager, *schemas.BifrostContext) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	for c := 0; c < clients; c++ {
 		name := fmt.Sprintf("client%d", c)
 		config := &schemas.MCPClientConfig{ID: name + "-id", Name: name, ToolsToExecute: []string{"*"}}
@@ -910,7 +919,7 @@ func benchmarkSharedManager(clients, tools int) (*MCPManager, *schemas.BifrostCo
 			prefixed := name + "-" + tool
 			discovery.Tools[prefixed] = schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: prefixed}}
 		}
-		m.clientMap[config.ID] = &schemas.MCPClientState{Name: name, ExecutionConfig: config, State: schemas.MCPConnectionStateHealthy}
+		putClient(m, &schemas.MCPClientState{Name: name, ExecutionConfig: config, State: schemas.MCPConnectionStateHealthy})
 		m.discoveryStore.SetDiscovery(context.Background(), config, discovery)
 	}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -1171,6 +1180,35 @@ func TestRoundTripState(t *testing.T) {
 	assert.Equal(t, id, CallRoundTripID(context.WithValue(ctx, schemas.BifrostContextKeyMCPRoundTripID, id)), "a retry keeps the id it carried")
 }
 
+// byNameOnlyAccount is a testAccount whose lookup by ID finds nothing, as when a client is removed
+// between a lookup by name and the lookup by ID that follows it.
+type byNameOnlyAccount struct{ *testAccount }
+
+// GetConfigForMCPClient finds no record.
+func (byNameOnlyAccount) GetConfigForMCPClient(id string) (*schemas.MCPClientConfig, error) {
+	return nil, fmt.Errorf("MCP client %s is not configured", id)
+}
+
+// TestGetClientByName_AClientGoneFromTheAccountIsNotFound: a client the Account stops serving
+// between the lookup by name and the one by ID is not found, as GetClientForTool finds none, rather
+// than returned without a configuration.
+func TestGetClientByName_AClientGoneFromTheAccountIsNotFound(t *testing.T) {
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { m.checkerManager.StopAll() })
+
+	config := newRefreshConfig("client-gone", "gone", "http://127.0.0.1:0/mcp", false)
+	putClient(m, &schemas.MCPClientState{
+		Name:            config.Name,
+		ExecutionConfig: config,
+		State:           schemas.MCPConnectionStateHealthy,
+		ConnectionInfo:  &schemas.MCPClientConnectionInfo{Type: config.ConnectionType},
+	})
+	require.NotNil(t, m.GetClientByName(config.Name), "precondition: the client is found while the Account serves it")
+
+	m.account = byNameOnlyAccount{accountOf(m)}
+	assert.Nil(t, m.GetClientByName(config.Name))
+}
+
 // A call asks the upstream for progress only when ctx carries a reporter, under a fresh token whose
 // progress reaches that reporter until the call ends, keeping any other _meta the call had.
 func TestWithProgressToken(t *testing.T) {
@@ -1264,9 +1302,9 @@ func TestInProcessUpstreamProgressIsRelayed(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		return mcp.NewToolResultText("done"), nil
 	})
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	t.Cleanup(func() { _ = m.Cleanup() })
-	require.NoError(t, m.AddClient(context.Background(), &schemas.MCPClientConfig{
+	require.NoError(t, addClient(context.Background(), m, &schemas.MCPClientConfig{
 		ID: "inproc", Name: "inproc", ConnectionType: schemas.MCPConnectionTypeInProcess, InProcessServer: upstream, ToolsToExecute: []string{"*"},
 	}))
 
@@ -1290,6 +1328,61 @@ func TestInProcessUpstreamProgressIsRelayed(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Equal(t, []step{{1, 2}}, reported)
+}
+
+// A per-call HTTP upstream's progress reaches the caller that sent a reporter, and a call without
+// one does not ask the upstream for progress.
+func TestPerCallUpstreamProgressIsRelayed(t *testing.T) {
+	upstream := server.NewMCPServer("percall", "1.0.0", server.WithToolCapabilities(true))
+	upstream.AddTool(mcp.NewTool("work"), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if req.Params.Meta == nil || req.Params.Meta.ProgressToken == nil {
+			return mcp.NewToolResultText("no token"), nil
+		}
+		for step := 1; step <= 2; step++ {
+			params := map[string]any{"progressToken": req.Params.Meta.ProgressToken, "progress": float64(step), "total": float64(2)}
+			if err := server.ServerFromContext(ctx).SendNotificationToClient(ctx, string(mcp.MethodNotificationProgress), params); err != nil {
+				return nil, err
+			}
+		}
+		return mcp.NewToolResultText("done"), nil
+	})
+	ts := httptest.NewServer(server.NewStreamableHTTPServer(upstream))
+	t.Cleanup(ts.Close)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	config := &schemas.MCPClientConfig{
+		ID: "percall", Name: "percall", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone,
+		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"},
+	}
+	require.NoError(t, addClient(context.Background(), m, config))
+	require.True(t, m.RequiresPerCallConnection(config), "an HTTP client without session stickiness dials per call")
+
+	call := func(ctx context.Context) string {
+		name, callType, id := "percall-work", "function", "call-1"
+		result, bErr := m.ExecuteChatTool(schemas.NewBifrostContext(ctx, schemas.NoDeadline), &schemas.ChatAssistantMessageToolCall{
+			ID: &id, Type: &callType, Function: schemas.ChatAssistantMessageToolCallFunction{Name: &name, Arguments: "{}"},
+		})
+		require.Nil(t, bErr)
+		require.NotNil(t, result)
+		require.NotNil(t, result.Content)
+		require.NotNil(t, result.Content.ContentStr)
+		return *result.Content.ContentStr
+	}
+
+	var mu sync.Mutex
+	var reported []float64
+	withReporter := context.WithValue(context.Background(), schemas.BifrostContextKeyMCPProgressReporter,
+		ProgressReporter(func(_ context.Context, progress float64, _ *float64, _ string) {
+			mu.Lock()
+			defer mu.Unlock()
+			reported = append(reported, progress)
+		}))
+	assert.Equal(t, "done", call(withReporter))
+	mu.Lock()
+	assert.Equal(t, []float64{1, 2}, reported)
+	mu.Unlock()
+
+	assert.Equal(t, "no token", call(context.Background()), "a call without a reporter asks for no progress")
 }
 
 // progressNumber reads every Go number an in-process server may send, named types included, as both
@@ -1709,9 +1802,8 @@ func BenchmarkPrepareToolExecution(b *testing.B) {
 	})
 	require.NoError(b, err)
 
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
-	m.mu.Lock()
-	m.clientMap["bench-id"] = &schemas.MCPClientState{
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	putClient(m, &schemas.MCPClientState{
 		Name:  "bench",
 		State: schemas.MCPConnectionStateHealthy,
 		Conn:  cl,
@@ -1721,7 +1813,7 @@ func BenchmarkPrepareToolExecution(b *testing.B) {
 			ConnectionType: schemas.MCPConnectionTypeInProcess,
 			ToolsToExecute: []string{"*"},
 		},
-	}
+	})
 	m.discoveryStore.SetDiscovery(context.Background(), &schemas.MCPClientConfig{ID: "bench-id"}, &schemas.MCPDiscovery{
 		Tools: map[string]schemas.ChatTool{
 			"bench-echo": {
@@ -1733,7 +1825,6 @@ func BenchmarkPrepareToolExecution(b *testing.B) {
 			},
 		},
 	})
-	m.mu.Unlock()
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	toolName := "bench-echo"
@@ -1805,4 +1896,178 @@ func TestApplyParamHeaders_PrimitiveTypesAndCachedBindings(t *testing.T) {
 	assert.Equal(t, "true", req.Header.Get("Mcp-Param-Dry-Run"))
 	assert.Equal(t, "acme", req.Header.Get("Mcp-Param-Tenant"))
 	assert.Equal(t, "", req.Request.Method)
+}
+
+// TestExecuteWithRetry_AWSSigV4CredentialDeadline: a connect whose credential fetch hit its
+// own deadline while the caller's context is live is retried and recovers on the next
+// attempt; a caller that cancels stops the retries at once, whether the cancellation
+// reaches the failed fetch or arrives during the backoff.
+func TestExecuteWithRetry_AWSSigV4CredentialDeadline(t *testing.T) {
+	// connectErr is a credential failure as the connect reports it, through the transport.
+	connectErr := func(ctx context.Context, cause error) error {
+		return fmt.Errorf("transport error: failed to send request: %w", utils.NewAWSSigV4CredentialError(ctx, "us-east-1", cause))
+	}
+	ownDeadline := &smithy.OperationError{ServiceID: "IMDS", OperationName: "GetToken", Err: fmt.Errorf("request canceled: %w", context.DeadlineExceeded)}
+	config := RetryConfig{MaxRetries: 3, InitialBackoff: 10 * time.Millisecond, MaxBackoff: 10 * time.Millisecond}
+
+	t.Run("the fetch's own deadline is retried and recovers", func(t *testing.T) {
+		attempts := 0
+		err := ExecuteWithRetry(context.Background(), func() error {
+			attempts++
+			if attempts == 1 {
+				return connectErr(context.Background(), ownDeadline)
+			}
+			return nil
+		}, config, &MockLogger{})
+		require.NoError(t, err)
+		assert.Equal(t, 2, attempts)
+	})
+	t.Run("a cancellation reaching the fetch stops at once", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		attempts := 0
+		err := ExecuteWithRetry(ctx, func() error {
+			attempts++
+			cancel()
+			return connectErr(ctx, &smithy.CanceledError{Err: context.Canceled})
+		}, config, &MockLogger{})
+		require.Error(t, err)
+		assert.Equal(t, 1, attempts)
+	})
+	t.Run("a fetch its per-attempt context stopped is not retried while the caller is live", func(t *testing.T) {
+		attempt, cancelAttempt := context.WithCancel(context.Background())
+		cancelAttempt()
+		networkErr := &smithyhttp.RequestSendError{Err: &url.Error{Op: "Get", URL: "http://169.254.170.2/", Err: errors.New("connection refused")}}
+		stoppedErr := connectErr(attempt, networkErr)
+		assert.False(t, isTransientError(stoppedErr), "a stopped credential fetch is not transient")
+		attempts := 0
+		err := ExecuteWithRetry(context.Background(), func() error {
+			attempts++
+			return stoppedErr
+		}, config, &MockLogger{})
+		require.Error(t, err)
+		assert.Equal(t, 1, attempts, "no second handshake")
+	})
+	t.Run("a cancellation during the backoff stops at once", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		slow := RetryConfig{MaxRetries: 3, InitialBackoff: time.Minute, MaxBackoff: time.Minute}
+		attempts := 0
+		start := time.Now()
+		err := ExecuteWithRetry(ctx, func() error {
+			attempts++
+			time.AfterFunc(20*time.Millisecond, cancel)
+			return connectErr(context.Background(), ownDeadline)
+		}, slow, &MockLogger{})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, 1, attempts)
+		assert.Less(t, time.Since(start), 5*time.Second, "the backoff ends with the caller's context")
+	})
+}
+
+// TestIsTransientToolCallError_AWSSigV4CredentialFailure: a tool call whose aws_sigv4
+// credential fetch failed never left Bifrost, so the signer's typed decision rules: a
+// fetch a later attempt can get past is retried (and the call then goes through), while a
+// denied or cancelled fetch is not, whatever the wrapping the transport adds.
+func TestIsTransientToolCallError_AWSSigV4CredentialFailure(t *testing.T) {
+	asTransport := func(err error) error {
+		return fmt.Errorf("transport error: failed to send request: %w", err)
+	}
+	unreachable := utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithyhttp.RequestSendError{Err: &url.Error{Op: "Get", URL: "http://169.254.170.2/", Err: errors.New("connection refused")}})
+	denied := utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithy.GenericAPIError{Code: "AccessDenied", Fault: smithy.FaultClient})
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelled := utils.NewAWSSigV4CredentialError(stopped, "us-east-1", context.Canceled)
+
+	assert.True(t, isTransientToolCallError(asTransport(unreachable)), "an unreachable credential endpoint")
+	assert.False(t, isTransientToolCallError(asTransport(denied)), "a denied credential")
+	assert.False(t, isTransientToolCallError(asTransport(cancelled)), "a cancelled fetch")
+
+	attempts := 0
+	err := ExecuteWithRetry(context.Background(), func() error {
+		attempts++
+		if attempts == 1 {
+			return asTransport(unreachable)
+		}
+		return nil
+	}, ToolCallRetryConfig, &MockLogger{})
+	require.NoError(t, err)
+	assert.Equal(t, 2, attempts, "the call is sent once the credential fetch recovers")
+
+	attempts = 0
+	err = ExecuteWithRetry(context.Background(), func() error {
+		attempts++
+		return asTransport(denied)
+	}, ToolCallRetryConfig, &MockLogger{})
+	require.Error(t, err)
+	assert.Equal(t, 1, attempts, "a denied credential is not retried")
+}
+
+// continuationCredentialFailure fails the first send of a tools/call carrying requestState
+// the way the aws_sigv4 signer does when a credential fetch a later attempt can get past
+// fails: before anything reaches the upstream. Every other request goes through.
+type continuationCredentialFailure struct {
+	next   http.RoundTripper
+	failed atomic.Bool
+}
+
+// RoundTrip fails the first continuation once and sends everything else.
+func (t *continuationCredentialFailure) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		req.Body = io.NopCloser(bytes.NewReader(body))
+		if bytes.Contains(body, []byte(`"requestState"`)) && t.failed.CompareAndSwap(false, true) {
+			return nil, utils.NewAWSSigV4CredentialError(req.Context(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})
+		}
+	}
+	return t.next.RoundTrip(req)
+}
+
+// TestCallUpstreamTool_ContinuationCredentialFailureRetriesTheUnsentRound: when the second
+// round of a tool call fails its credential fetch before it is sent, that round is sent
+// again with its RequestState, and the first round, which the upstream already processed,
+// is not repeated; a credential failure that remains is never retried from the start.
+func TestCallUpstreamTool_ContinuationCredentialFailureRetriesTheUnsentRound(t *testing.T) {
+	var initial, continuation atomic.Int32
+	s := server.NewMCPServer("continuation-upstream", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcp.NewTool("busy_once"), func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if req.Params.RequestState == "s1" {
+			continuation.Add(1)
+			return mcp.NewToolResultText("done"), nil
+		}
+		initial.Add(1)
+		return server.NewInputRequestBuilder("").RequestState("s1").ToolResult(), nil
+	})
+	ts := httptest.NewServer(server.NewStreamableHTTPServer(s))
+	t.Cleanup(ts.Close)
+	failing := &continuationCredentialFailure{next: http.DefaultTransport}
+	httpTransport, err := transport.NewStreamableHTTP(ts.URL, transport.WithHTTPBasicClient(&http.Client{Transport: failing}))
+	require.NoError(t, err)
+	conn := client.NewClient(httpTransport, manualInputRoundTrips)
+	require.NoError(t, conn.Start(context.Background()))
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = conn.Initialize(context.Background(), mcp.InitializeRequest{Params: mcp.InitializeParams{ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION, ClientInfo: mcp.Implementation{Name: "test", Version: "1"}}})
+	require.NoError(t, err)
+
+	var call mcp.CallToolRequest
+	call.Params.Name = "busy_once"
+	attempts := 0
+	var result *mcp.CallToolResult
+	err = ExecuteWithRetry(context.Background(), func() error {
+		attempts++
+		var callErr error
+		result, callErr = CallUpstreamTool(context.Background(), conn, call, false)
+		return callErr
+	}, ToolCallRetryConfig, &MockLogger{})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, "done", result.Content[0].(mcp.TextContent).Text)
+	assert.True(t, failing.failed.Load(), "the continuation's credential fetch failed once")
+	assert.Equal(t, 1, attempts, "the call is not started over")
+	assert.Equal(t, int32(1), initial.Load(), "the first round reached the upstream once")
+	assert.Equal(t, int32(1), continuation.Load(), "the continuation reached it once")
+
+	later := &laterRoundError{err: utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})}
+	assert.False(t, isTransientToolCallError(fmt.Errorf("transport error: %w", later)), "a later round's remaining credential failure is not retried from the start")
 }

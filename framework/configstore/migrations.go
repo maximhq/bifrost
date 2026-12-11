@@ -5,13 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"log"
-	"slices"
-	"strconv"
-	"strings"
-	"time"
-	"unicode"
-
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -25,6 +18,12 @@ import (
 	"github.com/tidwall/sjson"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"log"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
 )
 
 // addColumnIfNotExists is a package-local alias for migrator.AddColumnIfNotExists,
@@ -608,21 +607,31 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_oauth2_authorize_requests_device_code_columns"}, run: migrationAddOAuth2AuthorizeRequestsDeviceCodeColumns},
 	{IDs: []string{"add_oauth2_authorize_requests_device_code_indexes"}, run: migrationAddOAuth2AuthorizeRequestsDeviceCodeIndexes},
 	{IDs: []string{"add_client_config_mcp_server_max_protocol_version_column"}, run: migrationAddClientConfigMCPServerMaxProtocolVersionColumn},
+	{IDs: []string{"add_virtual_mcp_config_issues_column"}, run: migrationAddVirtualMCPConfigIssuesColumn},
+	{IDs: []string{"add_disable_content_logging_columns"}, run: migrationAddDisableContentLoggingColumns},
+	{IDs: []string{"add_key_disable_content_logging_column"}, run: migrationAddKeyDisableContentLoggingColumn},
+	{IDs: []string{"add_warp_virtual_key_id_column"}, run: migrationAddWarpVirtualKeyIDColumn},
+	{IDs: []string{"add_notification_subject_resolution_columns"}, run: migrationAddNotificationSubjectResolutionColumns},
 	{IDs: []string{"add_key_service_tier_column"}, run: migrationAddKeyServiceTierColumn},
 	{IDs: []string{"widen_batch_jobs_provider_status_and_endpoint"}, run: migrationWidenProviderJobColumns},
 	{IDs: []string{"add_mcp_client_client_credentials_json_column"}, run: migrationAddMCPClientClientCredentialsJSONColumn},
 	{IDs: []string{"add_mcp_client_aws_sigv4_json_column"}, run: migrationAddMCPClientAWSSigV4JSONColumn},
 	{IDs: []string{"add_mcp_oauth_flow_origin_column"}, run: migrationAddMCPOauthFlowOriginColumn},
-	{IDs: []string{"add_notification_subject_resolution_columns"}, run: migrationAddNotificationSubjectResolutionColumns},
 	{IDs: []string{"add_notification_subject_index"}, run: migrationAddNotificationSubjectIndex},
-	{IDs: []string{"add_warp_virtual_key_id_column"}, run: migrationAddWarpVirtualKeyIDColumn},
 	{IDs: []string{"add_client_config_mcp_oauth_client_identity_columns"}, run: migrationAddClientConfigMCPOAuthClientIdentityColumns},
+	{IDs: []string{"add_governance_usage_reset_epochs"}, run: migrationAddGovernanceUsageResetEpochs},
+	{IDs: []string{"normalize_virtual_key_is_active"}, run: migrationNormalizeVirtualKeyIsActive},
+	{IDs: []string{"add_vertex_batch_gcs_config_column"}, run: migrationAddVertexBatchGCSConfigColumn},
+	{IDs: []string{"add_mcp_oauth_flow_browser_binding_column"}, run: migrationAddMCPOauthFlowBrowserBindingColumn},
+	{IDs: []string{"add_framework_config_url_public_only_columns"}, run: migrationAddFrameworkConfigURLPublicOnlyColumns},
 	{IDs: []string{"add_object_storage_tags_json_column"}, run: migrationAddObjectStorageTagsJSONColumn},
 	{IDs: []string{"add_relay_routes_table"}, run: migrationAddRelayRoutesTable},
 	{IDs: []string{"add_relay_grant_routes_column"}, run: migrationAddRelayGrantRoutesColumn},
 	{IDs: []string{"widen_batch_jobs_id_and_batch_id"}, run: migrationWidenProviderJobIDColumns},
 	{IDs: []string{"add_avatar_pricing_columns"}, run: migrationAddAvatarPricingColumns},
 	{IDs: []string{"add_raw_request_response_mode_column"}, run: migrationAddRawRequestResponseModeColumn},
+	{IDs: []string{"add_rate_limit_exclude_cached_read_tokens"}, run: migrationAddRateLimitExcludeCachedReadTokens},
+	{IDs: []string{"add_agent_push_config_secret_storage_column"}, run: migrationAddAgentPushConfigSecretStorageColumn},
 	{IDs: []string{safeguardsClassifierMigrationID}, run: migrateSafeguardsClassifierColumns},
 	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
 	{IDs: []string{"add_target_tables_primary_key"}, run: migrationAddTargetTablesPrimaryKey},
@@ -1568,6 +1577,35 @@ func migrationAddAgentPushConfigTenantColumn(ctx context.Context, db *gorm.DB, l
 		},
 		Rollback: func(*gorm.DB) error {
 			return fmt.Errorf("%s is non-rollbackable: dropping the tenant column would permanently delete the only stored copy of each push configuration's tenant", migrationName)
+		},
+	})
+}
+
+// migrationAddAgentPushConfigSecretStorageColumn adds the nullable
+// secret_storage column to config_agent_push_configs. It is DDL only: no row is
+// read or rewritten, so the table is never rewritten and the lock is held only
+// for the catalog change, with acquisition bounded by setMigrationLockTimeout.
+// Rows keep NULL until they are written again; readers classify a NULL row from
+// its stored values. Older binaries ignore the column.
+func migrationAddAgentPushConfigSecretStorageColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_agent_push_config_secret_storage_column"
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if tx.Migrator().HasColumn(&tables.TableAgentPushConfig{}, "secret_storage") {
+				return nil
+			}
+			if err := tx.Exec("ALTER TABLE config_agent_push_configs ADD COLUMN secret_storage VARCHAR(16)").Error; err != nil {
+				return fmt.Errorf("add config_agent_push_configs.secret_storage: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("%s is non-rollbackable: dropping secret_storage would lose how each push registration's callback secrets are stored", migrationName)
 		},
 	})
 }
@@ -8726,6 +8764,15 @@ func migrationAddModelCapabilityColumns(ctx context.Context, db *gorm.DB, logger
 }
 
 // migrationAddOllamaSGLConfigColumns adds ollama_url and sgl_url columns to the key table
+// ollamaSGLBackfillKeyColumns are the config_keys columns the ollama/sgl URL backfill writes, all of
+// which exist when that step runs. Columns added by later steps are left out on purpose.
+// encryption_status must stay listed: BeforeSave encrypts the URL and marks the row, and a row
+// written without the mark would hold ciphertext flagged as plain text.
+var ollamaSGLBackfillKeyColumns = []string{
+	"name", "provider_id", "provider", "key_id", "value", "description", "models_json", "blacklisted_models_json",
+	"weight", "enabled", "ollama_url", "sgl_url", "config_hash", "encryption_status", "created_at", "updated_at",
+}
+
 func migrationAddOllamaSGLConfigColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "add_ollama_sgl_config_columns"
 	logger.Info("[configstore] starting migration %s", migrationName)
@@ -8782,13 +8829,15 @@ func migrationAddOllamaSGLConfigColumns(ctx context.Context, db *gorm.DB, logger
 					newKey.SGLKeyConfig = &schemas.SGLKeyConfig{URL: urlSecretVar}
 				}
 
-				schemaKey := schemaKeyFromTableKey(newKey)
+				schemaKey := SchemaKeyFromTableKey(newKey)
 				hash, err := GenerateKeyHash(schemaKey)
 				if err != nil {
 					return fmt.Errorf("failed to generate hash for new key on provider %s: %w", p.Name, err)
 				}
 				newKey.ConfigHash = hash
-				if err := tx.Create(&newKey).Error; err != nil {
+				// Insert only the columns this step writes. A database that still needs this step lacks
+				// every config_keys column a later step adds, and a full-struct insert would name them all.
+				if err := tx.Select(ollamaSGLBackfillKeyColumns).Create(&newKey).Error; err != nil {
 					return fmt.Errorf("failed to create key for provider %s: %w", p.Name, err)
 				}
 				logger.Info("[Migration] Created key '%s' for provider '%s' from network_config.base_url", newKey.Name, p.Name)
@@ -12533,6 +12582,22 @@ func migrationAddVirtualKeyExpiresAtColumn(ctx context.Context, db *gorm.DB, log
 	return nil
 }
 
+func migrationNormalizeVirtualKeyIsActive(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	const migrationName = "normalize_virtual_key_is_active"
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return tx.Exec("UPDATE governance_virtual_keys SET is_active = TRUE WHERE is_active IS NULL").Error
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("%s is non-rollbackable: repaired NULLs cannot be distinguished from keys that were already active", migrationName)
+		},
+	})
+}
+
 // migrationAddClientConfigEnforceVKObjectOwnershipColumn adds enforce_vk_object_ownership
 // to config_client. It defaults to true, so an upgrade keeps provider objects bound to the
 // virtual key that created them, as they were before the setting existed.
@@ -14507,40 +14572,6 @@ func migrationDropLegacyOauthUserFKConstraints(ctx context.Context, db *gorm.DB,
 // batch_id). The replacement is strictly weaker than the index it replaces, so it
 // can never fail to build on existing data, and it is created before the old one
 // is dropped so uniqueness is never briefly unenforced.
-// migrationWidenProviderJobColumns makes batch_jobs.provider_status and endpoint TEXT. A relay job's
-// status is whatever field the admin points at and its endpoint is the route glob, so either can pass
-// varchar(50) or varchar(255), and on postgres that failed the save. varchar to text is metadata-only
-// on postgres (no rewrite); sqlite never enforced the lengths, so it is left alone.
-func migrationWidenProviderJobColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
-	migrationName := "widen_batch_jobs_provider_status_and_endpoint"
-	logger.Info("[configstore] starting migration %s", migrationName)
-	defer logger.Info("[configstore] finished migration %s", migrationName)
-	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
-		ID: migrationName,
-		Migrate: func(tx *gorm.DB) error {
-			tx = tx.WithContext(ctx)
-			if tx.Dialector.Name() != "postgres" {
-				return nil
-			}
-			if err := setMigrationLockTimeout(tx); err != nil {
-				return err
-			}
-			for _, column := range []string{"provider_status", "endpoint"} {
-				if !tx.Migrator().HasColumn(&tables.TableProviderJob{}, column) {
-					continue
-				}
-				if err := tx.Exec(`ALTER TABLE batch_jobs ALTER COLUMN ` + column + ` TYPE TEXT`).Error; err != nil {
-					return fmt.Errorf("failed to widen batch_jobs.%s: %w", column, err)
-				}
-			}
-			return nil
-		},
-		Rollback: func(*gorm.DB) error {
-			return fmt.Errorf("%s is non-rollbackable: narrowing the columns would cut stored relay job statuses and routes", migrationName)
-		},
-	})
-}
-
 // migrationWidenProviderJobIDColumns makes batch_jobs.id and batch_id TEXT, so a provider job id of any
 // length is tracked; both hold that id, and varchar(512) and varchar(255) refused long ones on
 // postgres. varchar to text is metadata-only on postgres (no rewrite, indexes kept); sqlite never
@@ -15483,6 +15514,86 @@ func migrationAddVirtualKeyDisableContentLoggingColumn(ctx context.Context, db *
 		return fmt.Errorf("error while running db migration: %s", err.Error())
 	}
 	return nil
+}
+
+// disableContentLoggingTables are the tables that carry a tri-state disable_content_logging
+// column: each is one layer of the content-logging decision.
+var disableContentLoggingTables = []any{
+	&tables.TableVirtualKey{},
+	&tables.TableTeam{},
+}
+
+// migrationAddDisableContentLoggingColumns adds disable_content_logging to every table that carries
+// a content-logging layer. The columns are nullable with no default because NULL is a meaning of
+// its own (inherit), so every existing row comes out of the migration inheriting exactly as it did
+// before.
+//
+// It runs after add_virtual_key_disable_content_logging_column, which shipped and stays as is: the
+// virtual key's column is then already there and addColumnIfNotExists skips it, so the step adds
+// only the layers that came after it.
+func migrationAddDisableContentLoggingColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_disable_content_logging_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			// Each ALTER needs ACCESS EXCLUSIVE; bound the wait so a held lock fails this boot's attempt
+			// instead of queueing every query on the table behind it. The next boot retries.
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, table := range disableContentLoggingTables {
+				if err := addColumnIfNotExists(tx, logger, table, "disable_content_logging"); err != nil {
+					return fmt.Errorf("failed to add disable_content_logging column: %w", err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return rollbackDisableContentLoggingColumns(ctx, tx, logger)
+		},
+	})
+}
+
+// rollbackDisableContentLoggingColumns refuses. Each column is the only home for its layer's
+// content-logging decision, and NULL reads as inherit: dropping them would not merely lose data,
+// it would silently start logging content for every row that had turned it off.
+func rollbackDisableContentLoggingColumns(context.Context, *gorm.DB, schemas.Logger) error {
+	return fmt.Errorf("add_disable_content_logging_columns is non-rollbackable: dropping disable_content_logging would permanently delete every content-logging decision and silently revert content-off rows to logging content; the columns are additive and older binaries safely ignore them")
+}
+
+// migrationAddKeyDisableContentLoggingColumn adds the provider key's disable_content_logging column.
+// It has an ID of its own rather than joining disableContentLoggingTables: a database that already
+// recorded add_disable_content_logging_columns skips that step's body, so a table added to it later
+// would never gain its column there. Nullable with no default, so every existing key inherits.
+func migrationAddKeyDisableContentLoggingColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_key_disable_content_logging_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableKey{}, "disable_content_logging"); err != nil {
+				return fmt.Errorf("failed to add disable_content_logging column to config_keys: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return rollbackKeyDisableContentLoggingColumn(ctx, tx, logger)
+		},
+	})
+}
+
+// rollbackKeyDisableContentLoggingColumn refuses, for the reason rollbackDisableContentLoggingColumns
+// does: the column is the only home for a provider key's decision, and NULL reads as inherit.
+func rollbackKeyDisableContentLoggingColumn(context.Context, *gorm.DB, schemas.Logger) error {
+	return fmt.Errorf("add_key_disable_content_logging_column is non-rollbackable: dropping disable_content_logging would permanently delete every provider key's content-logging decision and silently revert content-off keys to logging content; the column is additive and older binaries safely ignore it")
 }
 
 // migrationAddTTFTTimeoutMsColumnToRoutingTargets adds the nullable ttft_timeout_ms
@@ -18080,7 +18191,158 @@ func oauth2AuthorizeRequestsDeviceCodeIndexesMigration(ctx context.Context, id s
 	}
 }
 
-// migrationAddKeyServiceTierColumn adds the service_tier column to the config_keys table.
+// migrationAddVirtualMCPConfigIssuesColumn adds the column that records which parts of a Virtual
+// MCP's config.json declaration could not be applied, so the dashboard can show them.
+func migrationAddVirtualMCPConfigIssuesColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_virtual_mcp_config_issues_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableVirtualMCP{}, "config_issues")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			// Reversible: the column is display-only and rewritten at every config.json load.
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableVirtualMCP{}, "config_issues")
+		},
+	})
+}
+
+// migrationAddWarpVirtualKeyIDColumn adds the virtual key Warp's model calls
+// present for a caller with no user identity of their own.
+func migrationAddWarpVirtualKeyIDColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_warp_virtual_key_id_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			if err := addColumnIfNotExists(tx.WithContext(ctx), logger, &tables.TableWarpConfig{}, "virtual_key_id"); err != nil {
+				return fmt.Errorf("add virtual_key_id column: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			// Reversible: without the column such a caller's calls carry no credential, as before.
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableWarpConfig{}, "virtual_key_id")
+		},
+	})
+}
+
+// migrationAddGovernanceUsageResetEpochs preserves actual reset evidence across
+// restarts. LastReset also advances on calendar adoption, so legacy rows retain
+// zero unknown evidence. Rollback would discard evidence and is not supported.
+func migrationAddGovernanceUsageResetEpochs(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	const migrationName = "add_governance_usage_reset_epochs"
+	migration := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableBudget{}, "UsageResetEpoch"); err != nil {
+				return err
+			}
+			for _, field := range []string{"TokenUsageResetEpoch", "RequestUsageResetEpoch"} {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableRateLimit{}, field); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return fmt.Errorf("%s cannot be rolled back without losing reset evidence", migrationName)
+		},
+	}})
+	return migration.Migrate()
+}
+
+// migrationAddRateLimitExcludeCachedReadTokens adds the rate limit flag that leaves
+// prompt cache reads out of its token count. Existing rows read false, so every
+// limit keeps counting cached reads until it is changed. The add is idempotent.
+// Rolling back drops the column, which only loses the flag.
+func migrationAddRateLimitExcludeCachedReadTokens(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return RunSingleMigration(ctx, nil, db, logger, rateLimitExcludeCachedReadTokensMigration(ctx, logger))
+}
+
+// rateLimitExcludeCachedReadTokensMigration is the add_rate_limit_exclude_cached_read_tokens
+// migration: Migrate adds governance_rate_limits.exclude_cached_read_tokens and Rollback drops it
+// (see dropRateLimitExcludeCachedReadTokens).
+func rateLimitExcludeCachedReadTokensMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	return &migrator.Migration{
+		ID: "add_rate_limit_exclude_cached_read_tokens",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableRateLimit{}, "ExcludeCachedReadTokens")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return dropRateLimitExcludeCachedReadTokens(tx.WithContext(ctx), logger)
+		},
+	}
+}
+
+// dropRateLimitExcludeCachedReadTokens drops governance_rate_limits.exclude_cached_read_tokens if it
+// exists. On SQLite it uses a native DROP COLUMN, which removes the column in place: GORM's SQLite
+// DropColumn rebuilds the table with DROP TABLE, whose implicit delete fails, with foreign keys on,
+// while virtual key provider configs reference a rate limit, and the pragma that would turn foreign
+// keys off has no effect inside the migrator's transaction. The column carries no index or
+// constraint, so SQLite (3.35 and later) can drop it in place. Other dialects use dropColumnIfExists.
+func dropRateLimitExcludeCachedReadTokens(tx *gorm.DB, logger schemas.Logger) error {
+	const column = "exclude_cached_read_tokens"
+	if tx.Dialector.Name() != "sqlite" {
+		return dropColumnIfExists(tx, logger, &tables.TableRateLimit{}, column)
+	}
+	if !tx.Migrator().HasColumn(&tables.TableRateLimit{}, column) {
+		return nil
+	}
+	if logger != nil {
+		logger.Info("[migrator] dropping column %s from table governance_rate_limits", column)
+	}
+	if err := tx.Exec("ALTER TABLE governance_rate_limits DROP COLUMN " + column).Error; err != nil {
+		return fmt.Errorf("failed to drop governance_rate_limits.%s: %w", column, err)
+	}
+	return nil
+}
+
+func migrationWidenProviderJobColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "widen_batch_jobs_provider_status_and_endpoint"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if tx.Dialector.Name() != "postgres" {
+				return nil
+			}
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, column := range []string{"provider_status", "endpoint"} {
+				if !tx.Migrator().HasColumn(&tables.TableProviderJob{}, column) {
+					continue
+				}
+				if err := tx.Exec(`ALTER TABLE batch_jobs ALTER COLUMN ` + column + ` TYPE TEXT`).Error; err != nil {
+					return fmt.Errorf("failed to widen batch_jobs.%s: %w", column, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("%s is non-rollbackable: narrowing the columns would cut stored relay job statuses and routes", migrationName)
+		},
+	})
+}
+
 func migrationAddKeyServiceTierColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "add_key_service_tier_column"
 	logger.Info("[configstore] starting migration %s", migrationName)
@@ -18209,25 +18471,121 @@ func migrationAddMCPOauthFlowOriginColumn(ctx context.Context, db *gorm.DB, logg
 	return nil
 }
 
-// migrationAddWarpVirtualKeyIDColumn adds the virtual key Warp's model calls
-// present for a caller with no user identity of their own.
-func migrationAddWarpVirtualKeyIDColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
-	migrationName := "add_warp_virtual_key_id_column"
+// migrationAddVertexBatchGCSConfigColumn adds the vertex_batch_gcs_config_json column to the
+// config_keys table. It holds the JSON-serialized batch_gcs_config block of a Vertex key (the
+// Cloud Storage buckets the key serves for file and batch operations), encrypted like the other
+// JSON key columns.
+func migrationAddVertexBatchGCSConfigColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_vertex_batch_gcs_config_column"
 	logger.Info("[configstore] starting migration %s", migrationName)
 	defer logger.Info("[configstore] finished migration %s", migrationName)
-	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
-			if err := addColumnIfNotExists(tx.WithContext(ctx), logger, &tables.TableWarpConfig{}, "virtual_key_id"); err != nil {
-				return fmt.Errorf("add virtual_key_id column: %w", err)
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableKey{}, "vertex_batch_gcs_config_json"); err != nil {
+				return fmt.Errorf("failed to add vertex_batch_gcs_config_json column: %w", err)
 			}
 			return nil
 		},
 		Rollback: func(tx *gorm.DB) error {
-			// Reversible: without the column such a caller's calls carry no credential, as before.
-			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableWarpConfig{}, "virtual_key_id")
+			return rollbackVertexBatchGCSConfigColumn(ctx, tx, logger)
 		},
-	})
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("failed to run migration %s: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddMCPOauthFlowBrowserBindingColumn adds the column that ties a per-user sign-in to
+// the browser that started it. Flows are short-lived (15 minutes); one that was pending across
+// the upgrade has no binding and is started again from the authentication page.
+func migrationAddMCPOauthFlowBrowserBindingColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_mcp_oauth_flow_browser_binding_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableMCPOauthFlow{}, "browser_binding_hash"); err != nil {
+				return fmt.Errorf("failed to add browser_binding_hash column: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableMCPOauthFlow{}, "browser_binding_hash")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("failed to run migration %s: %w", migrationName, err)
+	}
+	return nil
+}
+
+// rollbackVertexBatchGCSConfigColumn is the down path of add_vertex_batch_gcs_config_column.
+// It refuses: the column holds operator-entered bucket lists, so dropping it would permanently
+// delete them and leave those keys serving every bucket again. The column is additive and older
+// binaries safely ignore it, which is the same contract the other non-rollbackable
+// operator-settings columns use.
+func rollbackVertexBatchGCSConfigColumn(context.Context, *gorm.DB, schemas.Logger) error {
+	return fmt.Errorf("add_vertex_batch_gcs_config_column is non-rollbackable: dropping vertex_batch_gcs_config_json would permanently delete the bucket list of every Vertex key that has one; the column is additive and older binaries safely ignore it")
+}
+
+// frameworkConfigURLPublicOnlyColumns are the framework_configs columns that
+// record, per catalog URL, whether it was saved through the API.
+var frameworkConfigURLPublicOnlyColumns = []string{"PricingURLPublicOnly", "ModelParametersURLPublicOnly", "MCPLibraryURLPublicOnly"}
+
+// migrationAddFrameworkConfigURLPublicOnlyColumns adds pricing_url_public_only,
+// model_parameters_url_public_only and mcp_library_url_public_only to
+// framework_configs. Each is NOT NULL DEFAULT false, so an existing row keeps
+// the config.json rule for its URLs (private-network hosts and file:// allowed)
+// and an upgrade changes no fetch. A rolled-back binary ignores the columns and
+// its inserts take the default.
+func migrationAddFrameworkConfigURLPublicOnlyColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_framework_config_url_public_only_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, field := range frameworkConfigURLPublicOnlyColumns {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableFrameworkConfig{}, field); err != nil {
+					return fmt.Errorf("add %s column: %w", field, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return rollbackFrameworkConfigURLPublicOnlyColumns(ctx, tx, logger)
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// rollbackFrameworkConfigURLPublicOnlyColumns is the down path of
+// add_framework_config_url_public_only_columns. It refuses: the marks are the only record of
+// which catalog URLs were saved through the API. Dropping the columns and adding them back
+// would bring every mark back as false while the URLs stayed, so an API-saved URL would then be
+// fetched as if config.json had set it, private addresses included. The columns are additive
+// and older binaries safely ignore them, the same contract the other non-rollbackable settings
+// columns use.
+func rollbackFrameworkConfigURLPublicOnlyColumns(context.Context, *gorm.DB, schemas.Logger) error {
+	return fmt.Errorf("add_framework_config_url_public_only_columns is non-rollbackable: dropping the public-only marks would let every catalog URL saved through the API be fetched without the public-address rule; the columns are additive and older binaries safely ignore them")
 }
 
 // migrationAddObjectStorageTagsJSONColumn adds config_client.object_storage_tags_json; an empty value keeps the default tags.

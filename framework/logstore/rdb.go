@@ -52,6 +52,11 @@ const (
 
 var terminalLogStatuses = []string{"success", "error", "cancelled"}
 
+// maxRankingPairFilter is the most (model, provider) pairs a previous-period
+// ranking query filters on term by term; beyond it the query reads every
+// pair, well inside SQLite's 1,000-deep expression limit.
+const maxRankingPairFilter = 200
+
 // applyRankingLimit caps a ranking query at the caller-requested number of rows,
 // falling back to defaultMaxRankingsLimit. The query is left unbounded when the
 // caller explicitly asked for every ranked entity (RankingLimit <= 0), which is
@@ -1211,8 +1216,12 @@ func (s *RDBLogStore) BulkUpdateCost(ctx context.Context, updates map[string]Cos
 // for a specific cluster node after a stable cursor. The first scan uses the
 // timestamp/log-id lower bound for the ghost's detection point. Once DB-assigned
 // inc_number values are observed, subsequent scans use inc_number so rows flushed
-// late by the async log writer are not skipped.
-func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor) (*NodeUsageAggregate, error) {
+// late by the async log writer are not skipped. Actual-reset windows filter each
+// resource and dimension before aggregation; excluded rows still advance the cursor.
+// A rate limit windows.ExcludeCachedReadTokens names takes each row's total minus
+// its cached read tokens, never below zero; the cached read column is selected only
+// when that set is non-empty.
+func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, windows NodeUsageWindows) (*NodeUsageAggregate, error) {
 	type logRow struct {
 		ID           string    `gorm:"column:id"`
 		Timestamp    time.Time `gorm:"column:timestamp"`
@@ -1222,7 +1231,18 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		BudgetIDs    *string   `gorm:"column:budget_ids"`
 		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
 	}
-	var rows []logRow
+	// cachedReadLogRow is a logRow with its cached read tokens, scanned only when
+	// some rate limit leaves cached reads out.
+	type cachedReadLogRow struct {
+		ID           string    `gorm:"column:id"`
+		Timestamp    time.Time `gorm:"column:timestamp"`
+		IncNumber    *int64    `gorm:"column:inc_number"`
+		Cost         float64   `gorm:"column:cost"`
+		TotalTokens  int64     `gorm:"column:total_tokens"`
+		CachedReads  int64     `gorm:"column:cached_read_tokens"`
+		BudgetIDs    *string   `gorm:"column:budget_ids"`
+		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
+	}
 
 	query := s.db.WithContext(ctx).Model(&Log{}).
 		Where("cluster_node_id = ?", nodeID).
@@ -1251,21 +1271,15 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		query = query.Where("timestamp > ?", cursor.Timestamp)
 	}
 
-	err := query.
-		Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, budget_ids, rate_limit_ids").
-		Order(orderBy).
-		Find(&rows).Error
-	if err != nil {
-		return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
-	}
-
 	budgetCosts := make(map[string]float64)
 	rateLimitRequests := make(map[string]int64)
 	rateLimitTokens := make(map[string]int64)
-
 	maxCursor := cursor // preserve incoming cursor so zero rows don't rewind
-	for i := range rows {
-		row := &rows[i]
+
+	// addRow advances the cursor past row and adds it to the budgets and rate limits it
+	// names; cachedRead is the row's cached read count, read only for the rate limits
+	// that leave cached reads out.
+	addRow := func(row *logRow, cachedRead int64) {
 		if row.Timestamp.After(maxCursor.Timestamp) || (row.Timestamp.Equal(maxCursor.Timestamp) && row.ID > maxCursor.LogID) {
 			maxCursor.Timestamp = row.Timestamp
 			maxCursor.LogID = row.ID
@@ -1286,7 +1300,9 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 				for _, id := range budgetIDs {
 					if _, dup := seen[id]; !dup {
 						seen[id] = struct{}{}
-						budgetCosts[id] += row.Cost
+						if cutoff := windows.Budgets[id]; cutoff == 0 || row.Timestamp.UnixNano() >= cutoff {
+							budgetCosts[id] += row.Cost
+						}
 					}
 				}
 			}
@@ -1303,19 +1319,59 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 				for _, id := range rateLimitIDs {
 					if _, dup := seen[id]; !dup {
 						seen[id] = struct{}{}
-						rateLimitRequests[id]++
-						rateLimitTokens[id] += row.TotalTokens
+						if cutoff := windows.Requests[id]; cutoff == 0 || row.Timestamp.UnixNano() >= cutoff {
+							rateLimitRequests[id]++
+						}
+						if cutoff := windows.Tokens[id]; cutoff == 0 || row.Timestamp.UnixNano() >= cutoff {
+							if windows.ExcludeCachedReadTokens[id] {
+								rateLimitTokens[id] += max(row.TotalTokens-max(cachedRead, 0), 0)
+							} else {
+								rateLimitTokens[id] += row.TotalTokens
+							}
+						}
 					}
 				}
 			}
 		}
 	}
 
+	// The cached read column is scanned only when some rate limit leaves cached
+	// reads out, so a scan with none reads and allocates what it did without it.
+	// Either way each scanned row is added once, with no second copy of the result.
+	rowCount := 0
+	if len(windows.ExcludeCachedReadTokens) > 0 {
+		var withReads []cachedReadLogRow
+		if err := query.
+			Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, COALESCE(cached_read_tokens, 0) as cached_read_tokens, budget_ids, rate_limit_ids").
+			Order(orderBy).
+			Find(&withReads).Error; err != nil {
+			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
+		}
+		for i := range withReads {
+			r := &withReads[i]
+			row := logRow{ID: r.ID, Timestamp: r.Timestamp, IncNumber: r.IncNumber, Cost: r.Cost, TotalTokens: r.TotalTokens, BudgetIDs: r.BudgetIDs, RateLimitIDs: r.RateLimitIDs}
+			addRow(&row, r.CachedReads)
+		}
+		rowCount = len(withReads)
+	} else {
+		var rows []logRow
+		if err := query.
+			Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, budget_ids, rate_limit_ids").
+			Order(orderBy).
+			Find(&rows).Error; err != nil {
+			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
+		}
+		for i := range rows {
+			addRow(&rows[i], 0)
+		}
+		rowCount = len(rows)
+	}
+
 	return &NodeUsageAggregate{
 		BudgetCosts:       budgetCosts,
 		RateLimitRequests: rateLimitRequests,
 		RateLimitTokens:   rateLimitTokens,
-		RowCount:          len(rows),
+		RowCount:          rowCount,
 		MaxTimestamp:      maxCursor.Timestamp,
 		MaxLogID:          maxCursor.LogID,
 		NextCursor:        maxCursor,
@@ -1972,22 +2028,33 @@ func normalizeAggregateTimestamp(value any) string {
 //
 // Realtime turn rows are kept intact because the logs table renders them as a
 // combined Tool/User/Assistant summary and needs the full turn context.
+//
+// Columns only the log detail sheet reads are left out: alias_model_family,
+// server_side_fallback_model, served_model, routing_engines_used,
+// complexity_mechanism, model_router_id, model_router_name,
+// video_generation_input and cache_debug. The sheet waits for
+// GET /api/logs/{id}, which selects every column, before it renders, so
+// carrying them on every list row only grows the response. Each backs an
+// omitempty field, so a list row leaves the key out rather than reporting a
+// zero value. TestListProjectionLeavesOutDetailOnlyColumns pins the set.
 func (s *RDBLogStore) listSelectColumns() string {
 	baseCols := strings.Join([]string{
+		// alias and complexity_tier stay: Warp's log search tool reports them.
 		"id", "parent_request_id", "timestamp", "object_type", "is_passthrough", "provider", "model", "alias",
-		"canonical_model_name", "alias_model_family", "server_side_fallback_model", "served_model",
+		"canonical_model_name",
 		"number_of_retries", "fallback_index",
+		// selected_key_name stays: the handler attaches selected_key to a row
+		// only when both the id and the name are present.
 		"selected_key_id", "selected_key_name",
 		"virtual_key_id", "virtual_key_name",
-		"routing_engines_used", "tool_call_names", "routing_rule_id", "routing_rule_name",
-		"complexity_tier", "complexity_mechanism", "session_id", "agent_correlation_id",
-		"model_router_id", "model_router_name",
+		"tool_call_names", "routing_rule_id", "routing_rule_name",
+		"complexity_tier", "session_id", "agent_correlation_id",
 		"user_id", "user_name", "user_email", "team_id", "team_name", "customer_id", "customer_name",
 		"business_unit_id", "business_unit_name",
 		"team_ids", "team_names", "customer_ids", "customer_names", "business_unit_ids", "business_unit_names",
 		"project_id", "project_name",
 		"user_agent", "app", "client_ip",
-		"speech_input", "transcription_input", "image_generation_input", "video_generation_input",
+		"speech_input", "transcription_input", "image_generation_input",
 		// error_details is intentionally excluded from the list select: for status=error
 		// rows it can carry the provider's full (unbounded) error payload, and 25+ such
 		// rows can push the /api/logs response past Cloud Run's 32MB body limit (500s).
@@ -1995,7 +2062,7 @@ func (s *RDBLogStore) listSelectColumns() string {
 		// Only guardrail blocks, whose errors are bounded, are listed (see below).
 		"latency", "upstream_latency", "overhead_latency", "token_usage", "cost", "status", "stream", "stop_reason",
 		fmt.Sprintf("substr(content_summary, 1, %d) AS content_summary", MaxContentSummaryBytes),
-		"metadata", "safeguards", "cache_debug",
+		"metadata", "safeguards",
 		"batch_debug",
 		// video_debug tells a settled video's aggregate cost row apart from the
 		// submission it settles; without it the list shows the same video twice.
@@ -2005,8 +2072,12 @@ func (s *RDBLogStore) listSelectColumns() string {
 		"is_large_payload_request", "is_large_payload_response",
 		"prompt_tokens", "completion_tokens", "total_tokens",
 		"cached_read_tokens",
+		// content_hidden also gates Warp: its backfill and log search skip a
+		// hidden row before fetching it in full.
 		"has_object", "content_hidden", "object_store_id",
 		"service_tier", "speed", "inference_geo",
+		// created_at is not omitempty, so a missing column would serialize as
+		// the zero time instead of being left out.
 		"created_at",
 		// guardrail_debug holds only sanitized rule metadata (never matched
 		// text), so it stays small; the Guardrail Incidents view reads the
@@ -3493,14 +3564,20 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 
 		// Only fetch previous-period data for (model, provider) pairs that
 		// appear in the current ranking so trend computation is accurate even
-		// when the previous period has more groups than the limit.
+		// when the previous period has more groups than the limit. Each pair is
+		// one OR term, and SQLite rejects an expression deeper than 1,000, so
+		// past maxRankingPairFilter pairs the filter is dropped: previous rows
+		// are matched to current ones by pair below, so extra rows are ignored.
 		if byModel && len(currentResults) > 0 {
 			keys := make([]string, len(currentResults))
 			for i, r := range currentResults {
 				keys[i] = r.Model
 			}
-			prevQuery = prevQuery.Where(modelGroupKeyExpr+" IN ?", keys)
-		} else if len(currentResults) > 0 {
+			// One bind for the whole list: in export mode (no ranking limit)
+			// the list can exceed the per-statement parameter limit.
+			inClause, inArg := queryscope.InStrings(prevQuery, modelGroupKeyExpr, keys)
+			prevQuery = prevQuery.Where(inClause, inArg)
+		} else if len(currentResults) > 0 && len(currentResults) <= maxRankingPairFilter {
 			pairConditions := make([]string, len(currentResults))
 			pairArgs := make([]interface{}, 0, len(currentResults)*2)
 			for i, r := range currentResults {
@@ -5725,6 +5802,69 @@ func (s *RDBLogStore) stopMaintenance() {
 			s.logger.Warn(fmt.Sprintf("logstore: matview maintenance did not stop within %s; closing the pool anyway", matViewShutdownWait))
 		}
 	}
+}
+
+// ReclaimSpace returns pages freed by retention deletes to the OS on SQLite
+// databases created with auto_vacuum=incremental, maxPages at a time so
+// writers can interleave. It is a no-op on other engines and on SQLite files
+// still in the default auto_vacuum=NONE mode (those need a one-off VACUUM).
+func (s *RDBLogStore) ReclaimSpace(ctx context.Context, maxPages int) (int64, error) {
+	if s.db.Dialector.Name() != "sqlite" || maxPages < 1 {
+		return 0, nil
+	}
+	db := s.db.WithContext(ctx)
+	var mode int
+	if err := db.Raw("PRAGMA auto_vacuum").Scan(&mode).Error; err != nil {
+		return 0, err
+	}
+	if mode != 2 { // 2 = INCREMENTAL
+		return 0, nil
+	}
+	// With nothing on the freelist incremental_vacuum still wants the write
+	// lock, so an empty pass would wait on a writer for the whole busy timeout.
+	var free int64
+	if err := db.Raw("PRAGMA freelist_count").Scan(&free).Error; err != nil || free == 0 {
+		return 0, err
+	}
+	var released int64
+	for ctx.Err() == nil {
+		// incremental_vacuum frees one page per row it returns, so the rows
+		// must be read to the end (or only the first page is released), and
+		// their count, not the freelist, says how many pages this step freed.
+		// A step counts only when the statement finished cleanly.
+		rows, err := db.Raw(fmt.Sprintf("PRAGMA incremental_vacuum(%d)", maxPages)).Rows()
+		if err != nil {
+			return released, err
+		}
+		var step int64
+		for rows.Next() {
+			step++
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return released, err
+		}
+		if err := rows.Close(); err != nil {
+			return released, err
+		}
+		released += step
+		if step < int64(maxPages) { // freelist exhausted
+			break
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return released, err
+	}
+	// In WAL mode the released pages sit in the WAL until a checkpoint copies
+	// them back and truncates the main file, which would otherwise wait for the
+	// WAL to pass _wal_autocheckpoint. PASSIVE never waits for readers or
+	// writers; if one blocks it, the next write's auto-checkpoint finishes.
+	if released > 0 {
+		if err := db.Exec("PRAGMA wal_checkpoint(PASSIVE)").Error; err != nil {
+			return released, err
+		}
+	}
+	return released, nil
 }
 
 // Close stops matview maintenance and closes the log store.

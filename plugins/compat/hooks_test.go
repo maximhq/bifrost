@@ -8,18 +8,16 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/modelcatalog"
-	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 )
 
 // newTestPlugin builds a drop-params-enabled plugin backed by an in-memory
 // catalog seeded with supported, so tests can exercise the full
 // PreLLMHook/PostLLMHook pair without a datasheet sync.
-func newTestPlugin(t *testing.T, supported map[string][]string) *CompatPlugin {
+func newTestPlugin(t testing.TB, supported map[string][]string) *CompatPlugin {
 	t.Helper()
-	ds := datasheet.NewTestStore(nil)
+	ds := testDatasheet(t, nil)
 	ds.SetSupportedParamsForTest(supported)
-	p, err := Init(Config{ShouldDropParams: true, AzureDeepseek: true}, bifrost.NewNoOpLogger(), modelcatalog.NewTestCatalogWithDatasheet(ds))
+	p, err := Init(Config{ShouldDropParams: true, AzureDeepseek: true}, bifrost.NewNoOpLogger(), catalogWithDatasheetForTest(t, ds))
 	if err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -180,12 +178,12 @@ func TestPluginDroppedParamsClearedBetweenAttempts(t *testing.T) {
 func TestReasoningWithToolsResponsesRouting(t *testing.T) {
 	newPlugin := func(t *testing.T, enabled bool) *CompatPlugin {
 		t.Helper()
-		ds := datasheet.NewTestStore(nil)
+		ds := testDatasheet(t, nil)
 		ds.SetSupportedParamsForTest(map[string][]string{
 			"no-reasoning-with-tools": {"reasoning", "tools"},
 			"reasoning-with-tools":    {"reasoning", "tools", "reasoning_with_tool_calls"},
 		})
-		mc := modelcatalog.NewTestCatalogWithDatasheet(ds)
+		mc := catalogWithDatasheetForTest(t, ds)
 		mc.SetKeyConfigForProvider(schemas.OpenAI, []schemas.Key{{ID: "openai-key", Aliases: schemas.KeyAliases{"team-reasoner": {ModelID: "no-reasoning-with-tools"}}}})
 		p, err := Init(Config{ShouldDropParams: true, ForceReasoningOnlyModelsToResponses: enabled}, bifrost.NewNoOpLogger(), mc)
 		if err != nil {
@@ -388,13 +386,141 @@ func TestConfigConvertDecisionToResponsesDefaultsOff(t *testing.T) {
 	}
 }
 
+// TestDropParamsPrefersProviderQualifiedRow guards against a bare catalog row
+// (here a Decisions-only OpenAI row with no function-calling surface) governing
+// the allowlist of the same model served through another provider.
+func TestDropParamsPrefersProviderQualifiedRow(t *testing.T) {
+	p := newTestPlugin(t, map[string][]string{
+		"openai/gpt-6-luna":            {"temperature", "top_p"},
+		"openrouter/openai/gpt-6-luna": {"temperature", "tools", "tool_choice"},
+	})
+	ctx := newTestContext()
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenRouter,
+			Model:    "openai/gpt-6-luna",
+			Params: &schemas.ChatParameters{
+				Tools:      []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "echo"}}},
+				ToolChoice: &schemas.ChatToolChoice{ChatToolChoiceStr: schemas.Ptr("required")},
+			},
+		},
+	}
+	out, _, err := p.PreLLMHook(ctx, req)
+	if err != nil {
+		t.Fatalf("PreLLMHook: %v", err)
+	}
+	got := out.ChatRequest.Params
+	if len(got.Tools) != 1 || got.ToolChoice == nil {
+		t.Fatalf("tools/tool_choice were dropped using the bare openai row: tools=%d tool_choice=%v", len(got.Tools), got.ToolChoice)
+	}
+
+	// Without a qualified row the bare row still applies (unchanged behavior).
+	p2 := newTestPlugin(t, map[string][]string{"openai/gpt-6-luna": {"temperature"}})
+	req2 := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenRouter,
+			Model:    "openai/gpt-6-luna",
+			Params:   &schemas.ChatParameters{Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "echo"}}}},
+		},
+	}
+	out2, _, err := p2.PreLLMHook(newTestContext(), req2)
+	if err != nil {
+		t.Fatalf("PreLLMHook: %v", err)
+	}
+	if len(out2.ChatRequest.Params.Tools) != 0 {
+		t.Fatalf("bare row fallback should still drop unsupported tools")
+	}
+}
+
+func TestDropParamsPlainModelIgnoresNarrowQualifiedRow(t *testing.T) {
+	// The bare gpt-4.1 row is chat. The live openai/gpt-4.1 row
+	// describes LiteLLM image generation, with a narrower allowlist.
+	p := newTestPlugin(t, map[string][]string{
+		"gpt-4.1":        {"seed", "top_p", "temperature", "tools"},
+		"openai/gpt-4.1": {"temperature", "top_p", "tools"},
+	})
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4.1",
+			Params:   &schemas.ChatParameters{Seed: schemas.Ptr(42)},
+		},
+	}
+	out, _, err := p.PreLLMHook(newTestContext(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.ChatRequest.Params.Seed; got == nil || *got != 42 {
+		t.Fatalf("expected seed 42 after compat, got %v", got)
+	}
+}
+
+func TestDropParamsResponsesResolvesAliasBeforeQualifiedLookup(t *testing.T) {
+	p := newTestPlugin(t, map[string][]string{
+		"openai/gpt-6-luna":            {"temperature"},
+		"openrouter/openai/gpt-6-luna": {"max_tool_calls"},
+	})
+	p.modelCatalog.SetKeyConfigForProvider(schemas.OpenRouter, []schemas.Key{{
+		ID:      "router-key",
+		Aliases: schemas.KeyAliases{"luna": {ModelID: "openai/gpt-6-luna"}},
+	}})
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenRouter,
+			Model:    "luna",
+			Params:   &schemas.ResponsesParameters{MaxToolCalls: schemas.Ptr(3)},
+		},
+	}
+	out, _, err := p.PreLLMHook(newTestContext(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.ResponsesRequest.Params.MaxToolCalls; got == nil || *got != 3 {
+		t.Fatalf("expected max_tool_calls 3 after compat, got %v", got)
+	}
+}
+
+func BenchmarkCompatSupportedParameters(b *testing.B) {
+	p := newTestPlugin(b, map[string][]string{
+		"gpt-4.1":                      {"seed", "temperature", "top_p", "tools"},
+		"openai/gpt-4.1":               {"temperature"},
+		"openrouter/openai/gpt-6-luna": {"temperature", "tools", "tool_choice"},
+	})
+	p.modelCatalog.SetKeyConfigForProvider(schemas.OpenRouter, []schemas.Key{{
+		ID:      "router-key",
+		Aliases: schemas.KeyAliases{"luna": {ModelID: "openai/gpt-6-luna"}},
+	}})
+	cases := []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+	}{
+		{"plain", schemas.OpenAI, "gpt-4.1"},
+		{"qualified", schemas.OpenRouter, "openai/gpt-6-luna"},
+		{"alias", schemas.OpenRouter, "luna"},
+		{"miss", schemas.OpenAI, "unknown"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				p.supportedParametersFor(tc.provider, tc.model)
+			}
+		})
+	}
+}
+
 // newAliasDropTestPlugin builds a drop-params plugin whose bedrock key maps
 // key-level aliases onto models that carry a supported-parameter list.
 func newAliasDropTestPlugin(t *testing.T, supported map[string][]string, aliases schemas.KeyAliases) *CompatPlugin {
 	t.Helper()
-	ds := datasheet.NewTestStore(nil)
+	ds := testDatasheet(t, nil)
 	ds.SetSupportedParamsForTest(supported)
-	mc := modelcatalog.NewTestCatalogWithDatasheet(ds)
+	mc := catalogWithDatasheetForTest(t, ds)
 	mc.SetKeyConfigForProvider(schemas.Bedrock, []schemas.Key{{ID: "bedrock-key", Aliases: aliases}})
 	p, err := Init(Config{ShouldDropParams: true}, bifrost.NewNoOpLogger(), mc)
 	if err != nil {
@@ -497,9 +623,9 @@ func TestPluginDropParamsAliasOnOtherProvider(t *testing.T) {
 // BenchmarkPreLLMHookDropParams measures the drop-params PreLLMHook for a plain
 // model and for a key alias, which adds one alias-index lookup.
 func BenchmarkPreLLMHookDropParams(b *testing.B) {
-	ds := datasheet.NewTestStore(nil)
+	ds := testDatasheet(b, nil)
 	ds.SetSupportedParamsForTest(map[string][]string{"deepseek.v3.2": {"temperature"}})
-	mc := modelcatalog.NewTestCatalogWithDatasheet(ds)
+	mc := catalogWithDatasheetForTest(b, ds)
 	mc.SetKeyConfigForProvider(schemas.Bedrock, []schemas.Key{{ID: "bedrock-key", Aliases: schemas.KeyAliases{"claude-deepseek-v3": {ModelID: "deepseek.v3.2"}}}})
 	p, err := Init(Config{ShouldDropParams: true}, bifrost.NewNoOpLogger(), mc)
 	if err != nil {

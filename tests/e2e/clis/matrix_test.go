@@ -161,7 +161,7 @@ var clis = map[string]CLI{
 			"CODEX_DISABLE_TELEMETRY": "1",
 		},
 		SingleTurnArgs: func(model, prompt string, extra []string) []string {
-			args := []string{"exec", "--json", "--skip-git-repo-check"}
+			args := []string{"exec", "--json", "--skip-git-repo-check", codexBypassSandboxFlag}
 			if model != "" {
 				args = append(args, "--model", model)
 			}
@@ -517,15 +517,16 @@ func claudePreLaunch(_, _, model string) ([]string, func(), error) {
 // (codex-rs/core/src/agents_md.rs returns early on 0). The file is larger than
 // codex's 32 KiB default budget, and codex 0.169+ reports the truncation as an
 // item.completed event of type "error", which detectError fails the cell on.
-//
-// approval_policy = "never" plus sandbox_mode = "danger-full-access" is codex's
-// own "Full Access" preset (codex-rs/utils/approval-presets/src/lib.rs), the
-// same access level the harness gives Claude with --dangerously-skip-permissions.
-// Without it, a sandboxed command that fails (the CI runner's sandbox cannot
-// read the fixtures) makes codex ask for approval to retry unsandboxed, and
-// codex exec / exec resume (0.174+) reject every approval request, so the tool
-// call fails. Both keys sit in config.toml so every turn, first or resumed,
-// reads them.
+// codexBypassSandboxFlag turns off Codex's command sandbox and approvals, the
+// counterpart of Claude's --dangerously-skip-permissions. From codex-cli 0.174
+// the Linux sandbox is bubblewrap, which cannot set up its network namespace on
+// GitHub's Ubuntu runners ("bwrap: loopback: Failed RTM_NEWADDR: Operation not
+// permitted"). `codex exec` has nobody to approve the escalation, so every shell
+// read failed and file-read never saw the fixture. The CI runner is the outer
+// sandbox. `exec resume` has no --sandbox flag; this flag exists on both
+// (`codex exec --help`, `codex exec resume --help`, codex-cli 0.175.0).
+const codexBypassSandboxFlag = "--dangerously-bypass-approvals-and-sandbox"
+
 func codexPreLaunch(baseURL, _, _ string) ([]string, func(), error) {
 	tempHome, err := os.MkdirTemp("", "bifrost-clis-codex-home-*")
 	if err != nil {
@@ -535,8 +536,6 @@ func codexPreLaunch(baseURL, _, _ string) ([]string, func(), error) {
 
 	cfg := fmt.Sprintf(`model_provider = "bifrost"
 project_doc_max_bytes = 0
-approval_policy = "never"
-sandbox_mode = "danger-full-access"
 
 [model_providers.bifrost]
 name = "Bifrost"

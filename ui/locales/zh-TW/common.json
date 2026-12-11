@@ -551,6 +551,11 @@
 	"configSyncAlert": {
 		"message": "此配置是從 <code0>config.json</code0> 同步而來。日後對 config.json 的任何更新都會覆蓋在 UI 中所做的更改。如果你只是用 config.json 引導初始配置，可以忽略此提示。"
 	},
+	"configIssuesAlert": {
+		"title": "config.json 宣告的部分內容未被套用",
+		"badge": "設定問題",
+		"hint": "宣告的其餘部分已套用。上面的每一項會在其參照的對象存在後自動消失，例如註冊缺少的 MCP 用戶端之後。"
+	},
 	"breadcrumb": {
 		"label": "導覽路徑",
 		"more": "更多"
@@ -643,8 +648,7 @@
 		"toggle": "切換側邊欄"
 	},
 	"sheet": {
-		"collapse": "收合",
-		"expand": "展開"
+		"resizeHandle": "調整面板大小"
 	},
 	"tabs": {
 		"showMore_one": "再顯示 {{count}} 個分頁",
@@ -691,6 +695,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "網路錯誤：無法連線到伺服器",
+		"savedNotApplied": "您的變更已儲存，但此伺服器尚未載入。伺服器載入後或伺服器重新啟動後即會生效。",
 		"unexpected": "發生非預期的錯誤",
 		"requestTimeout": "請求逾時",
 		"network": "網路錯誤"

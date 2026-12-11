@@ -250,8 +250,9 @@ type MCPCredentialStore interface {
 
 // MCPConfig represents the configuration for MCP integration in Bifrost.
 // It enables tool auto-discovery and execution from local and external MCP servers.
+// The MCP clients themselves come from the Account (GetConfiguredMCPClients and
+// GetConfigForMCPClient), not from this struct.
 type MCPConfig struct {
-	ClientConfigs     []*MCPClientConfig    `json:"client_configs,omitempty"`      // Per-client execution configurations
 	ToolManagerConfig *MCPToolManagerConfig `json:"tool_manager_config,omitempty"` // MCP tool manager configuration
 	ToolSyncInterval  time.Duration         `json:"tool_sync_interval,omitempty"`  // Global default interval for syncing tools from MCP servers (0 = use default 10 min)
 	// MaxProtocolVersion caps the MCP protocol version offered to upstreams ("" or "auto" = newest supported).
@@ -326,7 +327,7 @@ type MCPDiscovery struct {
 	// DiscoveredAt is when this discovery's tools were produced by an
 	// upstream tools/list. The manager compares it against a client's tool
 	// sync interval to decide when a refresh is due. Zero means unknown (e.g.
-	// restored from persisted config), which reads as "not due".
+	// restored from a store), which reads as "not due".
 	DiscoveredAt time.Time
 }
 
@@ -347,6 +348,15 @@ func (d *MCPDiscovery) GetInstructions() string {
 		return ""
 	}
 	return d.Instructions
+}
+
+// IsEmpty reports whether the discovery holds no tools, instructions,
+// resources, resource templates or prompts; nil-safe like GetTools. An empty
+// tool map counts as no tools, so a discovery that found nothing at all is
+// empty.
+func (d *MCPDiscovery) IsEmpty() bool {
+	return d == nil || (len(d.Tools) == 0 && d.Instructions == "" && len(d.Resources) == 0 &&
+		len(d.ResourceTemplates) == 0 && len(d.Prompts) == 0)
 }
 
 // MCPDiscoveryStore holds the discovery results of MCP clients. It is a plain
@@ -1367,16 +1377,6 @@ type MCPClientConfig struct {
 
 	PendingVerification bool `json:"-"` // Server-set: the client still needs its one-time admin sign-in or verification
 
-	// Discovered tools for per-user OAuth clients (persisted so they survive restart)
-	DiscoveredTools map[string]ChatTool `json:"-"` // Discovered tool schemas keyed by prefixed name
-	// DiscoveredInstructions is the upstream's initialize `instructions`, persisted for the
-	// same reason DiscoveredTools is: per-call clients hold no connection to re-read it from.
-	DiscoveredInstructions string `json:"-"`
-	// The upstream's resources, resource templates and prompts, persisted for the same reason.
-	DiscoveredResources         []mcp.Resource         `json:"-"`
-	DiscoveredResourceTemplates []mcp.ResourceTemplate `json:"-"`
-	DiscoveredPrompts           []mcp.Prompt           `json:"-"` // names prefixed like tools
-
 	// PendingOAuthConfig holds the inline `oauth_config` block declared in
 	// config.json for shared-OAuth MCP clients (auth_type == "oauth").
 	//
@@ -1768,53 +1768,6 @@ func (c *MCPOpenAPIConfig) HasSpecSource() bool {
 	return c.SpecURL != nil && strings.TrimSpace(*c.SpecURL) != ""
 }
 
-// Clone returns a copy that shares no mutable state with c: the string
-// pointers, the credential map and its secrets are all copied.
-func (c *MCPOpenAPIConfig) Clone() *MCPOpenAPIConfig {
-	if c == nil {
-		return nil
-	}
-	out := *c
-	out.SpecURL = cloneStringPtr(c.SpecURL)
-	out.SpecFile = cloneStringPtr(c.SpecFile)
-	out.BaseURL = cloneStringPtr(c.BaseURL)
-	if c.SecurityCredentials != nil {
-		out.SecurityCredentials = make(map[string]MCPOpenAPICredential, len(c.SecurityCredentials))
-		for name, cred := range c.SecurityCredentials {
-			out.SecurityCredentials[name] = MCPOpenAPICredential{
-				Value:    cloneSecretVarPtr(cred.Value),
-				Username: cloneSecretVarPtr(cred.Username),
-				Password: cloneSecretVarPtr(cred.Password),
-			}
-		}
-	}
-	return &out
-}
-
-func cloneStringPtr(s *string) *string {
-	if s == nil {
-		return nil
-	}
-	v := *s
-	return &v
-}
-
-func cloneSecretVarPtr(s *SecretVar) *SecretVar {
-	if s == nil {
-		return nil
-	}
-	v := *s
-	return &v
-}
-
-// Clone returns a copy of t that shares no mutable state with it.
-func (t *MCPTLSConfig) Clone() *MCPTLSConfig {
-	if t == nil {
-		return nil
-	}
-	return &MCPTLSConfig{InsecureSkipVerify: t.InsecureSkipVerify, CACertPEM: cloneSecretVarPtr(t.CACertPEM)}
-}
-
 // MarshalForStorage serializes MCPTLSConfig for DB persistence.
 // ca_cert_pem is stored as a plain string ("env.VAR_NAME" or literal PEM).
 // For HTTP API responses use json.Marshal so clients receive the full SecretVar object.
@@ -1966,7 +1919,7 @@ type MCPClientState struct {
 	CancelFunc        context.CancelFunc       `json:"-"`               // Cancel function for SSE connections (not serialized)
 	State             MCPConnectionState       // Connection state (healthy, unstable, needs_reauth, ...)
 	LastFailure       *MCPConnectionFailure    `json:"last_failure,omitempty"` // Why State is not Healthy; nil while Healthy (see MCPConnectionFailure)
-	ConnGeneration    uint64                   `json:"-"`                      // Counts connection swaps; late writers bound to an older Conn compare against it to detect staleness (not serialized)
+	ConnGeneration    uint64                   `json:"-"`                      // Counts connection and per-call credential swaps; late writers compare against it to detect staleness (not serialized)
 	LastDiscoveryHash string                   `json:"-"`                      // Content hash of the last discovery (tools, instructions, resources, prompts) the change callback fired for; gates it to genuine changes (not serialized)
 }
 

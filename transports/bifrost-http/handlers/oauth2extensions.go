@@ -155,9 +155,7 @@ func extensionServing(ext OAuth2Extensions, store *lib.Config) bool {
 	if ext == nil || !ext.Active() {
 		return false
 	}
-	store.Mu.RLock()
-	cfg := store.ClientConfig.OAuth2ServerConfig
-	store.Mu.RUnlock()
+	cfg := store.ClientSettings().OAuth2ServerConfig
 	return cfg != nil && strings.TrimSpace(cfg.IssuerURL.GetValue()) != ""
 }
 

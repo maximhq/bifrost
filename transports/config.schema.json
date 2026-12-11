@@ -391,7 +391,7 @@
         },
         "enforce_vk_object_ownership": {
           "type": "boolean",
-          "description": "Restrict provider objects (files, batches, videos, containers, container files, cached contents and live sessions) to the virtual key that created them. Another virtual key gets 404 for them and does not see them in list responses. Requests without a virtual key are not restricted. Creators are recorded even while this is off, so turning it back on also covers objects created meanwhile; an object whose creator could not be recorded stays reachable to every virtual key.",
+          "description": "Restrict provider objects (files, batches, videos, containers, container files, cached contents, stored responses and live sessions) to the virtual key that created them. Another virtual key gets 404 for them and does not see them in list responses. Requests without a virtual key are not restricted. Creators are recorded even while this is off, so turning it back on also covers objects created meanwhile; an object whose creator could not be recorded stays reachable to every virtual key.",
           "default": true
         },
         "skip_access_profile_user_virtual_key_creation": {
@@ -1361,6 +1361,11 @@
                 "format": "date-time",
                 "description": "Seed value only: last time the request counter was reset, applied when the rate limit is first created. Runtime-owned thereafter, like request_current_usage."
               },
+              "exclude_cached_read_tokens": {
+                "type": "boolean",
+                "description": "Leave tokens the provider served from its prompt cache out of this limit's token count: a request is charged its total tokens minus its cached read tokens. Cache writes always count.",
+                "default": false
+              },
               "calendar_aligned": {
                 "type": "boolean",
                 "description": "Deprecated: set calendar_aligned on the owner (team / virtual key / access profile) instead. Kept for backward compatibility with older config.json files; ignored unless a reconciler promotes it to its owner.",
@@ -1485,6 +1490,10 @@
                 "type": "boolean",
                 "description": "Snap the team's budget and rate-limit reset windows to clean calendar boundaries (day, week, month, year)",
                 "default": false
+              },
+              "disable_content_logging": {
+                "type": ["boolean", "null"],
+                "description": "Team-level override of content logging for requests made by or through this team. Omit to inherit. Precedence, highest first: business unit, team, user, then the credential (virtual key, provider key and access profile, where any that says true wins), then client.disable_content_logging. So a team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. The x-bf-disable-content-logging request header, when client.allow_per_request_content_storage_override is on, still takes precedence for the log store."
               },
               "virtual_key_count": {
                 "type": "integer",
@@ -1699,8 +1708,8 @@
                 "default": false
               },
               "disable_content_logging": {
-                "type": "boolean",
-                "description": "Per-key override of client.disable_content_logging for requests made with this virtual key. Omit to inherit the client setting. true keeps request and response content out of the log store and out of OpenTelemetry export for this key's traffic; other observability connectors follow their own disable_content_logging until they adopt the trace mark. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. false forces content into the log store even when the client setting is true; observability connectors keep following their own disable_content_logging. The x-bf-disable-content-logging request header, when client.allow_per_request_content_storage_override is on, still takes precedence over this value for the log store."
+                "type": ["boolean", "null"],
+                "description": "Per-key override of client.disable_content_logging for requests made with this virtual key. Omit to inherit the client setting. A decision from the key's business unit, team or user outranks this value; within the credential tier, a provider key or access profile that says true wins over false here. true keeps request and response content out of the log store and out of OpenTelemetry export for this key's traffic; other observability connectors follow their own disable_content_logging until they adopt the trace mark. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. false forces content into the log store even when the client setting is true; observability connectors keep following their own disable_content_logging. The x-bf-disable-content-logging request header, when client.allow_per_request_content_storage_override is on, still takes precedence over this value for the log store."
               },
               "metadata": {
                 "type": "object",
@@ -4896,16 +4905,16 @@
                   "properties": {
                     "disable_content_logging": {
                       "type": "boolean",
-                      "description": "Disable logging of request and response content"
+                      "description": "Not read. Set client.disable_content_logging instead."
                     },
                     "retain_content_in_object_storage": {
                       "type": "boolean",
-                      "description": "When content logging is disabled, offload the full content to object storage as hidden instead of dropping it. Hidden content is never served back through the API/UI. Requires object storage to be configured on the logs store.",
+                      "description": "Not read. Set client.retain_content_in_object_storage instead.",
                       "default": false
                     },
                     "allow_per_request_content_storage_override": {
                       "type": "boolean",
-                      "description": "Allow individual requests to override content storage via the x-bf-disable-content-logging header or context key, and to opt in to raw-byte persistence in logs via x-bf-store-raw-request-response. When false (default), per-request storage overrides are ignored. Does not control sending raw bytes back to callers \u2014 see allow_per_request_raw_override.",
+                      "description": "Not read. Set client.allow_per_request_content_storage_override instead.",
                       "default": false
                     },
                     "logging_headers": {
@@ -4913,7 +4922,7 @@
                       "items": {
                         "type": "string"
                       },
-                      "description": "List of headers to capture in log metadata"
+                      "description": "Not read. Set client.logging_headers instead."
                     }
                   },
                   "additionalProperties": false
@@ -4940,14 +4949,14 @@
                   "properties": {
                     "is_vk_mandatory": {
                       "type": "boolean",
-                      "description": "Whether virtual key (x-bf-vk header) is mandatory for all requests"
+                      "description": "Not read. Set client.enforce_auth_on_inference instead."
                     },
                     "required_headers": {
                       "type": "array",
                       "items": {
                         "type": "string"
                       },
-                      "description": "List of headers that must be present in requests"
+                      "description": "Not read. Set client.required_headers instead."
                     },
                     "is_enterprise": {
                       "type": "boolean",
@@ -8927,7 +8936,7 @@
     },
     "passthrough_policy": {
       "type": "object",
-      "description": "Routes the HTTP relays (/openai_passthrough, /anthropic_passthrough, /azure_passthrough, /genai_passthrough, /bedrock_passthrough) forward to this provider. Omit to use the default: a built-in provider forwards every route, a custom provider forwards none. An empty allowed_routes forwards nothing. A custom provider is reached on its base provider's route with the x-model-provider header, once it has a policy.",
+      "description": "Routes the HTTP relays (/openai_passthrough, /anthropic_passthrough, /azure_passthrough, /genai_passthrough, /bedrock_passthrough) forward to this provider. Omit to use the default: a built-in provider forwards every route to callers without a virtual key and only its inference routes (model calls, the model list, and the routes that continue a run; video deletion is refused) to virtual-key callers; a custom provider forwards none. An empty allowed_routes forwards nothing except the two ChatGPT Codex routes sent on the caller's own ChatGPT token. A custom provider is reached on its base provider's route with the x-model-provider header, once it has a policy.",
       "properties": {
         "allowed_routes": {
           "type": "array",
@@ -9212,6 +9221,10 @@
           "description": "Whether this key can be used for batch API operations (default: false)",
           "default": false
         },
+        "disable_content_logging": {
+          "type": ["boolean", "null"],
+          "description": "The provider key's own content-logging decision. Omit or null to inherit. The key sits in the credential tier with the virtual key and access profile, below the business unit, team and user, so any of those that decides outranks it; inside the tier, any that says true wins. Stamped when the key is selected; once a request has been sent on a key that says true, a retry onto another key does not turn content back on. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+        },
         "service_tier": {
           "type": "string",
           "enum": ["auto", "default", "flex", "priority", "fast", "ultrafast"],
@@ -9437,6 +9450,10 @@
                         ],
                         "additionalProperties": false
                       }
+                    },
+                    "allow_any_bucket": {
+                      "type": "boolean",
+                      "description": "With no buckets listed, let virtual-key callers name any S3 bucket the key's credentials reach. Without it, a key that lists no buckets refuses every caller-named S3 location for virtual-key requests. Has no effect on a key that lists buckets."
                     }
                   },
                   "additionalProperties": false
@@ -9997,6 +10014,34 @@
                   "type": "boolean",
                   "description": "Send each request's prompt_cache_key to Gemini models as session_id. Vertex routes requests with the same session ID to one replica, so they reuse its implicit cache. Enable only if Google has turned on session routing for this key's project.",
                   "default": false
+                },
+                "batch_gcs_config": {
+                  "type": "object",
+                  "description": "Cloud Storage buckets this key serves for Vertex file and batch operations. A key that lists buckets serves only those buckets, and only objects inside an entry's prefix when one is set. A key that lists none accepts whichever bucket the request names.",
+                  "properties": {
+                    "buckets": {
+                      "type": "array",
+                      "description": "List of GCS bucket configurations",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "bucket_name": {
+                            "type": "string",
+                            "description": "GCS bucket name"
+                          },
+                          "prefix": {
+                            "type": "string",
+                            "description": "GCS object name prefix. Names a folder: \"jobs\" and \"jobs/\" both mean objects under \"jobs/\""
+                          }
+                        },
+                        "required": [
+                          "bucket_name"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "additionalProperties": false
                 },
                 "aws_workload_identity": {
                   "type": "object",
@@ -14653,6 +14698,11 @@
         "request_reset_duration": {
           "type": "string",
           "description": "Request reset window, e.g. \"1M\", \"1h\""
+        },
+        "exclude_cached_read_tokens": {
+          "type": "boolean",
+          "description": "Leave tokens the provider served from its prompt cache out of this limit's token count: a request is charged its total tokens minus its cached read tokens. Cache writes always count.",
+          "default": false
         },
         "calendar_aligned": {
           "type": "boolean",

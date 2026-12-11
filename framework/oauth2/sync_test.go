@@ -22,6 +22,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"gorm.io/gorm"
 )
 
@@ -46,7 +47,6 @@ type testConfigStore struct {
 	oauthConfigs map[string]*tables.TableOauthConfig
 	oauthTokens  map[string]*tables.TableMCPOauthToken
 	oauthFlows   map[string]*tables.TableMCPOauthFlow
-	clientConfig *configstore.ClientConfig
 	mcpClients   map[string]*schemas.MCPClientConfig
 	locks        map[string]tables.TableDistributedLock
 }
@@ -270,15 +270,6 @@ func (s *testConfigStore) MarkTokensNeedsReauthByConfigID(_ context.Context, oau
 	return nil
 }
 
-func (s *testConfigStore) GetClientConfig(_ context.Context) (*configstore.ClientConfig, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.clientConfig == nil {
-		return nil, nil
-	}
-	return bifrost.Ptr(*s.clientConfig), nil
-}
-
 func (s *testConfigStore) GetExpiringOauthTokens(_ context.Context, before time.Time, authModes []string) ([]*tables.TableMCPOauthToken, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -399,16 +390,20 @@ func seedFixtures(t *testing.T, store *testConfigStore, tokenURL string) (oauthC
 	return oauthConfigID, tokenID
 }
 
-func newTestWorker(store *testConfigStore) *OAuthTokenRefreshWorker {
+// newTestWorker returns a refresh worker over a caching provider on store.
+func newTestWorker(t testing.TB, store *testConfigStore) *OAuthTokenRefreshWorker {
+	t.Helper()
 	noopLogger := bifrost.NewDefaultLogger(schemas.LogLevelError)
-	provider := NewOAuth2Provider(store, noopLogger)
+	provider := newCachingProvider(t, store, noopLogger)
 	provider.retryBaseDelay = 1 * time.Millisecond // speed up retry backoff in tests
 	return NewOAuthTokenRefreshWorker(provider, noopLogger)
 }
 
-func newTestProvider(store *testConfigStore) *OAuth2Provider {
+// newTestProvider returns a caching provider over store.
+func newTestProvider(t testing.TB, store *testConfigStore) *OAuth2Provider {
+	t.Helper()
 	noopLogger := bifrost.NewDefaultLogger(schemas.LogLevelError)
-	provider := NewOAuth2Provider(store, noopLogger)
+	provider := newCachingProvider(t, store, noopLogger)
 	provider.retryBaseDelay = 1 * time.Millisecond
 	return provider
 }
@@ -437,7 +432,7 @@ func TestRefreshAccessToken_CallerCancellationDoesNotAbortOtherWaiters(t *testin
 
 	store := newTestConfigStore()
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
-	provider := newTestProvider(store)
+	provider := newTestProvider(t, store)
 
 	leaderCtx, cancelLeader := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
@@ -569,7 +564,7 @@ func TestTokenRefreshWorker_DefaultAuthModes_ExcludesUserModeTokens(t *testing.T
 		Scopes:        "[]",
 	}
 
-	worker := newTestWorker(store)
+	worker := newTestWorker(t, store)
 	assert.Equal(t, []string{"shared", "admin"}, worker.AuthModes, "constructor must default AuthModes to shared + admin")
 	worker.refreshExpiredTokens(context.Background())
 
@@ -582,21 +577,22 @@ func TestTokenRefreshWorker_DefaultAuthModes_ExcludesUserModeTokens(t *testing.T
 	assert.Equal(t, "old-user-access-token", userToken.AccessToken, "user-mode token must not be picked up under the default auth modes")
 }
 
-func TestMCPTempTokenAuthEnabled(t *testing.T) {
-	store := newTestConfigStore()
-	provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
-
-	assert.False(t, provider.mcpTempTokenAuthEnabled(context.Background()))
-
-	store.clientConfig = &configstore.ClientConfig{}
-	assert.False(t, provider.mcpTempTokenAuthEnabled(context.Background()))
-
-	store.clientConfig.MCPEnableTempTokenAuth = true
-	assert.True(t, provider.mcpTempTokenAuthEnabled(context.Background()))
+// TestMCPTempTokenAuthEnabledReadsTheClientSettings checks that the temp-token setting is the live
+// store's client setting, never read from the config store, whose test double has none to read.
+func TestMCPTempTokenAuthEnabledReadsTheClientSettings(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		live := livestoretest.WithClientSettings(t, configstore.ClientConfig{MCPEnableTempTokenAuth: enabled})
+		provider, err := NewOAuth2Provider(newTestConfigStore(), live, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		require.NoError(t, err)
+		assert.Equal(t, enabled, provider.mcpTempTokenAuthEnabled())
+	}
+	notLoaded, err := NewOAuth2Provider(newTestConfigStore(), livestoretest.New(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	assert.False(t, notLoaded.mcpTempTokenAuthEnabled(), "off until the client settings load")
 }
 
 func TestBuildAuthorizeURLWithPKCE_IncludesResource(t *testing.T) {
-	provider := NewOAuth2Provider(newTestConfigStore(), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	provider := newCachingProvider(t, newTestConfigStore(), bifrost.NewDefaultLogger(schemas.LogLevelError))
 
 	authURL := provider.buildAuthorizeURLWithPKCE(
 		"https://auth.example.com/oauth/authorize?existing=1",
@@ -619,7 +615,7 @@ func TestBuildAuthorizeURLWithPKCE_IncludesResource(t *testing.T) {
 }
 
 func TestBuildAuthorizeURLWithPKCE_OmitsEmptyResource(t *testing.T) {
-	provider := NewOAuth2Provider(newTestConfigStore(), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	provider := newCachingProvider(t, newTestConfigStore(), bifrost.NewDefaultLogger(schemas.LogLevelError))
 
 	authURL := provider.buildAuthorizeURLWithPKCE(
 		"https://auth.example.com/oauth/authorize",
@@ -650,7 +646,7 @@ func TestExchangeCodeForTokensWithPKCE_IncludesResource(t *testing.T) {
 	}))
 	defer server.Close()
 
-	provider := NewOAuth2Provider(newTestConfigStore(), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	provider := newCachingProvider(t, newTestConfigStore(), bifrost.NewDefaultLogger(schemas.LogLevelError))
 	_, err := provider.exchangeCodeForTokensWithPKCE(
 		context.Background(),
 		server.URL,
@@ -680,7 +676,7 @@ func TestExchangeCodeForTokensWithPKCE_OmitsEmptyResource(t *testing.T) {
 	}))
 	defer server.Close()
 
-	provider := NewOAuth2Provider(newTestConfigStore(), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	provider := newCachingProvider(t, newTestConfigStore(), bifrost.NewDefaultLogger(schemas.LogLevelError))
 	_, err := provider.exchangeCodeForTokensWithPKCE(
 		context.Background(),
 		server.URL,
@@ -710,7 +706,7 @@ func TestExchangeRefreshToken_IncludesResource(t *testing.T) {
 	}))
 	defer server.Close()
 
-	provider := NewOAuth2Provider(newTestConfigStore(), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	provider := newCachingProvider(t, newTestConfigStore(), bifrost.NewDefaultLogger(schemas.LogLevelError))
 	_, err := provider.exchangeRefreshToken(
 		context.Background(),
 		server.URL,
@@ -738,7 +734,7 @@ func TestExchangeRefreshToken_OmitsEmptyResource(t *testing.T) {
 	}))
 	defer server.Close()
 
-	provider := NewOAuth2Provider(newTestConfigStore(), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	provider := newCachingProvider(t, newTestConfigStore(), bifrost.NewDefaultLogger(schemas.LogLevelError))
 	_, err := provider.exchangeRefreshToken(
 		context.Background(),
 		server.URL,
@@ -765,7 +761,7 @@ func TestTokenRefreshWorker_TransientError_DoesNotMarkNeedsReauth(t *testing.T) 
 	store := newTestConfigStore()
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
 
-	worker := newTestWorker(store)
+	worker := newTestWorker(t, store)
 	worker.refreshExpiredTokens(context.Background())
 
 	token, err := store.GetOauthTokenByID(context.Background(), tokenID)
@@ -789,7 +785,7 @@ func TestTokenRefreshWorker_PermanentError_MarksNeedsReauth(t *testing.T) {
 	store := newTestConfigStore()
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
 
-	worker := newTestWorker(store)
+	worker := newTestWorker(t, store)
 	worker.refreshExpiredTokens(context.Background())
 
 	token, err := store.GetOauthTokenByID(context.Background(), tokenID)
@@ -816,7 +812,7 @@ func TestTokenRefreshWorker_SuccessfulRefresh_UpdatesToken(t *testing.T) {
 	store := newTestConfigStore()
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
 
-	worker := newTestWorker(store)
+	worker := newTestWorker(t, store)
 	worker.refreshExpiredTokens(context.Background())
 
 	token, err := store.GetOauthTokenByID(context.Background(), tokenID)
@@ -850,7 +846,7 @@ func TestTokenRefreshWorker_ConcurrentReauth_DoesNotOverwriteStaleRefresh(t *tes
 	store := newTestConfigStore()
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
 
-	worker := newTestWorker(store)
+	worker := newTestWorker(t, store)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -897,7 +893,7 @@ func TestRefreshAccessToken_CASLostToConcurrentActiveRefresh_ReturnsNilNotExpire
 
 	store := newTestConfigStore()
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
-	provider := newTestProvider(store)
+	provider := newTestProvider(t, store)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -1009,7 +1005,10 @@ func TestRefreshAccessToken_ReplicasSerializeRotatingRefresh(t *testing.T) {
 	server, grant := newRotatingGrantServer(t, "refresh-token", 300*time.Millisecond, views[0].read, views[1].read)
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
-	replicaA, replicaB := NewOAuth2Provider(views[0], logger), NewOAuth2Provider(views[1], logger)
+	replicaA, err := NewOAuth2Provider(views[0], testLiveStore(t), logger)
+	require.NoError(t, err)
+	replicaB, err := NewOAuth2Provider(views[1], testLiveStore(t), logger)
+	require.NoError(t, err)
 	replicaA.retryBaseDelay, replicaB.retryBaseDelay = time.Millisecond, time.Millisecond
 
 	var wg sync.WaitGroup
@@ -1052,7 +1051,7 @@ func TestRefreshAccessToken_RejectedAfterRowMovedOn_KeepsRowActive(t *testing.T)
 
 	store := newTestConfigStore()
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
-	provider := newTestProvider(store)
+	provider := newTestProvider(t, store)
 
 	var refreshErr error
 	done := make(chan struct{})
@@ -1089,7 +1088,7 @@ func TestTokenRefreshWorker_ConnectionRefused_DoesNotMarkNeedsReauth(t *testing.
 	store := newTestConfigStore()
 	_, tokenID := seedFixtures(t, store, tokenURL)
 
-	worker := newTestWorker(store)
+	worker := newTestWorker(t, store)
 	worker.refreshExpiredTokens(context.Background())
 
 	token, err := store.GetOauthTokenByID(context.Background(), tokenID)
@@ -1113,7 +1112,7 @@ func TestTokenRefreshWorker_400InvalidGrant_MarksNeedsReauth(t *testing.T) {
 	store := newTestConfigStore()
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
 
-	worker := newTestWorker(store)
+	worker := newTestWorker(t, store)
 	worker.refreshExpiredTokens(context.Background())
 
 	token, err := store.GetOauthTokenByID(context.Background(), tokenID)
@@ -1133,7 +1132,7 @@ func TestTokenRefreshWorker_429RateLimit_DoesNotMarkNeedsReauth(t *testing.T) {
 	store := newTestConfigStore()
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
 
-	worker := newTestWorker(store)
+	worker := newTestWorker(t, store)
 	worker.refreshExpiredTokens(context.Background())
 
 	token, err := store.GetOauthTokenByID(context.Background(), tokenID)
@@ -1155,7 +1154,7 @@ func TestTokenRefreshWorker_400InvalidRequest_DoesNotMarkNeedsReauth(t *testing.
 	store := newTestConfigStore()
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
 
-	worker := newTestWorker(store)
+	worker := newTestWorker(t, store)
 	worker.refreshExpiredTokens(context.Background())
 
 	token, err := store.GetOauthTokenByID(context.Background(), tokenID)
@@ -1177,7 +1176,7 @@ func TestTokenRefreshWorker_400UnauthorizedClient_MarksNeedsReauth(t *testing.T)
 	store := newTestConfigStore()
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
 
-	worker := newTestWorker(store)
+	worker := newTestWorker(t, store)
 	worker.refreshExpiredTokens(context.Background())
 
 	token, err := store.GetOauthTokenByID(context.Background(), tokenID)
@@ -1217,7 +1216,7 @@ func TestTokenRefreshWorker_OnTokenRefreshed_FiresOnceOnSuccess(t *testing.T) {
 	store := newTestConfigStore()
 	seedFixtures(t, store, server.URL+"/token")
 
-	worker := newTestWorker(store)
+	worker := newTestWorker(t, store)
 	hook, calls := newRecordingRefreshHook()
 	worker.SetOnTokenRefreshed(hook)
 	worker.refreshExpiredTokens(context.Background())
@@ -1250,7 +1249,7 @@ func TestTokenRefreshWorker_OnTokenRefreshed_NoFireOnRefreshFailure(t *testing.T
 			store := newTestConfigStore()
 			seedFixtures(t, store, server.URL+"/token")
 
-			worker := newTestWorker(store)
+			worker := newTestWorker(t, store)
 			hook, calls := newRecordingRefreshHook()
 			worker.SetOnTokenRefreshed(hook)
 			worker.refreshExpiredTokens(context.Background())
@@ -1275,7 +1274,7 @@ func TestTokenRefreshWorker_OnTokenRefreshed_NoFireWhenMCPClientIDEmpty(t *testi
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
 	store.oauthTokens[tokenID].MCPClientID = "" // legacy row with no owning client
 
-	worker := newTestWorker(store)
+	worker := newTestWorker(t, store)
 	hook, calls := newRecordingRefreshHook()
 	worker.SetOnTokenRefreshed(hook)
 	worker.refreshExpiredTokens(context.Background())
@@ -1301,7 +1300,7 @@ func TestTokenRefreshWorker_SetOnTokenRefreshed_NilSafe(t *testing.T) {
 	store := newTestConfigStore()
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
 
-	worker := newTestWorker(store)
+	worker := newTestWorker(t, store)
 	hook, calls := newRecordingRefreshHook()
 	worker.SetOnTokenRefreshed(hook)
 	worker.SetOnTokenRefreshed(nil) // clearing must be safe and must silence the hook
@@ -1341,7 +1340,7 @@ func TestInitiateUserOAuthFlow_AdminMode_CreatesFlowWithNoIdentity(t *testing.T)
 	oauthConfigID := "admin-oauth-config"
 	seedAdminOauthConfig(store, oauthConfigID)
 
-	provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	provider := newCachingProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	ctx := context.Background()
 
 	initiation, flowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "")
@@ -1371,7 +1370,7 @@ func TestInitiateUserOAuthFlow_AdminMode_ReusesPendingRow(t *testing.T) {
 	oauthConfigID := "admin-oauth-config"
 	seedAdminOauthConfig(store, oauthConfigID)
 
-	provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	provider := newCachingProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	ctx := context.Background()
 
 	_, flowID1, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "")
@@ -1402,7 +1401,8 @@ func TestInitiateUserOAuthFlow_RecordsTheOriginOfTheLatestSignIn(t *testing.T) {
 	store := newTestConfigStore()
 	oauthConfigID := "user-oauth-config"
 	seedAdminOauthConfig(store, oauthConfigID)
-	provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	provider, err := NewOAuth2Provider(store, testLiveStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
 
@@ -1436,7 +1436,7 @@ func TestPerUserOAuthSweepWorker_SweepsAbandonedSharedInstall(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close(ctx) })
 
-	provider := NewOAuth2Provider(store, logger)
+	provider := newCachingProvider(t, store, logger)
 	initiate := func() string {
 		initiation, err := provider.InitiateOAuthFlow(ctx, &schemas.OAuth2Config{
 			ClientID:     schemas.NewSecretVar("client-id"),
@@ -1514,7 +1514,7 @@ func TestPerUserOAuthSweepWorker_GateDecidesEverySweep(t *testing.T) {
 	newWorker := func(t *testing.T) (*PerUserOAuthSweepWorker, *sweepCountingStore) {
 		t.Helper()
 		store := &sweepCountingStore{testConfigStore: newTestConfigStore()}
-		w := NewPerUserOAuthSweepWorker(NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError)), time.Hour, nil)
+		w := NewPerUserOAuthSweepWorker(newCachingProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError)), time.Hour, nil)
 		require.NotNil(t, w)
 		return w, store
 	}
@@ -1563,4 +1563,19 @@ func TestPerUserOAuthSweepWorker_GateDecidesEverySweep(t *testing.T) {
 		assert.EqualValues(t, 2, store.configSweeps.Load(), "no gate")
 		assert.EqualValues(t, 2, store.orphanSweeps.Load(), "no gate")
 	})
+}
+
+// TestNewOAuth2Provider_RefreshLocksCoversFullRefreshBudget pins that the distributed
+// lock manager is configured to wait at least the full token refresh budget.
+// The default 100-retry × 100ms = 10s cap is too short when a refresh can take up to
+// refreshAccessTokenTimeout (2min): a waiting replica gives up and fails the MCP request
+// before the lock holder has finished. The fix extends MaxWait to refreshAccessTokenTimeout.
+func TestNewOAuth2Provider_RefreshLocksCoversFullRefreshBudget(t *testing.T) {
+	store := newTestConfigStore()
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	p, err := NewOAuth2Provider(store, testLiveStore(t), logger)
+	require.NoError(t, err)
+	require.NotNil(t, p.refreshLocks, "refreshLocks must be initialised when a configStore is present")
+	assert.GreaterOrEqual(t, p.refreshLocks.MaxWait(), refreshAccessTokenTimeout,
+		"lock wait window must cover the full token refresh budget so a waiting replica does not give up early")
 }

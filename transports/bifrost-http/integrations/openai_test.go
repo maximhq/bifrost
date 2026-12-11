@@ -536,6 +536,21 @@ func (a speechTestAccount) GetConfigForProvider(p schemas.ModelProvider) (*schem
 	}, nil
 }
 
+// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+func (a speechTestAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClient finds no MCP client: this account configures none.
+func (a speechTestAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (a speechTestAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
 // TestOpenAISpeechRoutesReturnRawAudio pins that every OpenAI-integration speech route
 // answers with the audio bytes, as the OpenAI and Azure OpenAI SDKs expect. The Azure-style
 // /openai/deployments/{deployment}/audio/speech route used to serialize the whole
@@ -577,6 +592,47 @@ func TestOpenAISpeechRoutesReturnRawAudio(t *testing.T) {
 			require.Equal(t, audio, ctx.Response.Body())
 		})
 	}
+}
+
+// TestOpenAIChatRoutesPropagateFastAPIDetailError verifies that flat FastAPI
+// {"detail": "..."} error bodies from an OpenAI-compatible upstream survive end-to-end
+// HTTP error handling instead of degrading to "provider API error (status 400)".
+func TestOpenAIChatRoutesPropagateFastAPIDetailError(t *testing.T) {
+	const upstreamDetail = `Error: 400 - Bad Request - {"object":"error","message":"The input exceeds context length.","type":"BadRequestError","code":400}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"detail": upstreamDetail})
+	}))
+	defer upstream.Close()
+
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: speechTestAccount{baseURL: upstream.URL},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	r := router.New()
+	identity := func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next }
+	NewOpenAIRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, identity)
+
+	var ctx fasthttp.RequestCtx
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.SetRequestURI("/openai/v1/chat/completions")
+	ctx.Request.Header.SetContentType("application/json")
+	ctx.Request.SetBodyString(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`)
+
+	r.Handler(&ctx)
+
+	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+	var respBody struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &respBody), "body: %s", ctx.Response.Body())
+	require.Equal(t, upstreamDetail, respBody.Error.Message)
 }
 
 // fileUploadUpstream is a fake OpenAI/Azure Files API that streams the uploaded file into a hash,
@@ -1117,6 +1173,20 @@ func TestRewriteOpenAIResponsesRawRequestBodyRedactsOnlyContentFields(t *testing
 	assertRawPaths(t, got, []string{"input"}, nil)
 }
 
+// TestRewriteOpenAICompactionRawRequestBody verifies a compaction body is rewritten with the Responses field rules: its
+// instructions and input text change, while compaction items and fields outside those rules stay as sent.
+func TestRewriteOpenAICompactionRawRequestBody(t *testing.T) {
+	rawBody := []byte(`{"model":"gpt-5","instructions":"be brief alice@example.com","previous_response_id":"resp_1","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi alice@example.com"}]},{"type":"compaction","encrypted_content":"alice@example.com"}],"future_field":{"note":"alice@example.com"}}`)
+
+	got, err := openAIRawRequestBodyRewriter(schemas.CompactionRequest)(rawBody, map[string]string{"alice@example.com": "[EMAIL]"})
+
+	require.NoError(t, err)
+	assertRawPaths(t, got,
+		[]string{"instructions", "input.0.content.0.text"},
+		map[string]string{"input.1.encrypted_content": "alice@example.com", "future_field.note": "alice@example.com"},
+	)
+}
+
 // TestRewriteOpenAIFlatRawRequestBodies verifies the legacy completions prompt (string or string array, skipping token
 // arrays), speech input and instructions, and the image prompt are rewritten, and that kinds with no JSON text, such as
 // multipart uploads and embeddings, get no rewriter.
@@ -1225,6 +1295,21 @@ func (a openAISpeechTestAccount) GetConfigForProvider(p schemas.ModelProvider) (
 	network := schemas.DefaultNetworkConfig
 	network.BaseURL = a.baseURL
 	return &schemas.ProviderConfig{NetworkConfig: network, ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize}, nil
+}
+
+// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+func (a openAISpeechTestAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClient finds no MCP client: this account configures none.
+func (a openAISpeechTestAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (a openAISpeechTestAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
 }
 
 // TestOpenAISpeechRouteForwardsExtraParamsOnlyWhenNestedAndOptedIn pins how a provider-specific speech

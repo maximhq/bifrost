@@ -2196,6 +2196,40 @@ func TestValidateConfigSchema_VertexKeyConfig_AWSWorkloadIdentity(t *testing.T) 
 	}
 }
 
+// A Vertex key may list the Cloud Storage buckets it serves; each entry needs a bucket name.
+func TestValidateConfigSchema_VertexKeyConfig_BatchGCSConfig(t *testing.T) {
+	config := func(bucketEntry string) []byte {
+		return []byte(`{
+			"providers": {
+				"vertex": {
+					"keys": [
+						{
+							"name": "vertex-buckets-key",
+							"value": "",
+							"weight": 1.0,
+							"vertex_key_config": {
+								"project_id": "my-gcp-project",
+								"region": "us-central1",
+								"batch_gcs_config": {"buckets": [` + bucketEntry + `]}
+							}
+						}
+					]
+				}
+			}
+		}`)
+	}
+
+	if err := ValidateConfigSchema(config(`{"bucket_name": "team-batch", "prefix": "jobs/"}, {"bucket_name": "team-files"}`), loadLocalSchema(t)); err != nil {
+		t.Errorf("expected Vertex key with batch_gcs_config to pass validation, got: %v", err)
+	}
+	if err := ValidateConfigSchema(config(`{"prefix": "jobs/"}`), loadLocalSchema(t)); err == nil {
+		t.Error("expected a bucket entry without 'bucket_name' to fail validation")
+	}
+	if err := ValidateConfigSchema(config(`{"bucket_name": "team-batch", "is_default": true}`), loadLocalSchema(t)); err == nil {
+		t.Error("expected an unknown field inside a bucket entry to fail validation")
+	}
+}
+
 func TestValidateConfigSchema_VertexKeyConfig_AWSWorkloadIdentity_MissingAudience(t *testing.T) {
 	invalidConfig := `{
 		"providers": {
@@ -4162,6 +4196,29 @@ func TestSchemaBedrockKeyConfigSTSFields(t *testing.T) {
 		}
 	})
 
+	// allow_any_bucket lets a key with no bucket list keep serving the buckets virtual-key callers
+	// name. It sits beside the list, alone or with it, and must be a boolean.
+	t.Run("bedrock batch_s3_config accepts allow_any_bucket", func(t *testing.T) {
+		compiled := compileSchema(t)
+		for name, batch := range map[string]string{
+			"alone":             `{"allow_any_bucket": true}`,
+			"false":             `{"allow_any_bucket": false}`,
+			"beside a list":     `{"buckets": [{"bucket_name": "team-files", "prefix": "uploads/"}], "allow_any_bucket": true}`,
+			"empty bucket list": `{"buckets": [], "allow_any_bucket": true}`,
+		} {
+			config := `{"providers": {"bedrock": {"keys": [{"name": "batch-key", "weight": 1, "models": ["*"],
+				"bedrock_key_config": {"region": "us-east-1", "batch_s3_config": ` + batch + `}}]}}}`
+			if err := validateConfig(t, compiled, config); err != nil {
+				t.Errorf("%s: batch_s3_config %s should be valid, got: %v", name, batch, err)
+			}
+		}
+		config := `{"providers": {"bedrock": {"keys": [{"name": "batch-key", "weight": 1, "models": ["*"],
+			"bedrock_key_config": {"region": "us-east-1", "batch_s3_config": {"allow_any_bucket": "yes"}}}]}}}`
+		if err := validateConfig(t, compiled, config); err == nil {
+			t.Error("a non-boolean allow_any_bucket should fail schema validation")
+		}
+	})
+
 	t.Run("bedrock config with unknown fields is rejected", func(t *testing.T) {
 		compiled := compileSchema(t)
 		config := `{
@@ -4704,6 +4761,37 @@ func TestSchemaGovernanceProjectsValidation(t *testing.T) {
 				t.Fatalf("config should be valid, got: %v", err)
 			}
 		})
+	}
+}
+
+// TestSchemaContentLoggingLayersAcceptNull pins that every content-logging layer config.json can
+// carry (team, virtual key, provider key) takes null as inherit, the way the API and the Go *bool
+// fields do, alongside both explicit decisions, and still refuses anything else.
+func TestSchemaContentLoggingLayersAcceptNull(t *testing.T) {
+	compiled := compileSchema(t)
+	layers := map[string]func(value string) string{
+		"team": func(value string) string {
+			return fmt.Sprintf(`{"governance": {"teams": [{"id": "t1", "name": "t1", "disable_content_logging": %s}]}}`, value)
+		},
+		"virtual key": func(value string) string {
+			return fmt.Sprintf(`{"governance": {"virtual_keys": [{"id": "vk1", "name": "vk1", "disable_content_logging": %s}]}}`, value)
+		},
+		"provider key": func(value string) string {
+			return fmt.Sprintf(`{"providers": {"openai": {"keys": [{"name": "k1", "value": "sk-test", "weight": 1, "disable_content_logging": %s}]}}}`, value)
+		},
+	}
+	for layer, config := range layers {
+		for value, wantError := range map[string]bool{"null": false, "true": false, "false": false, `"off"`: true} {
+			t.Run(layer+" "+value, func(t *testing.T) {
+				err := validateConfig(t, compiled, config(value))
+				if wantError && err == nil {
+					t.Fatal("config should be invalid")
+				}
+				if !wantError && err != nil {
+					t.Fatalf("config should be valid, got: %v", err)
+				}
+			})
+		}
 	}
 }
 

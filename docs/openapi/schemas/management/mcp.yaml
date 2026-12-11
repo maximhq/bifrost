@@ -2223,7 +2223,7 @@ MCPSessionConnectResponse:
       description: ID of the pending flow row
     authorize_url:
       type: string
-      description: "`oauth` only: the provider's authorize URL for the browser to open"
+      description: "`oauth` only: Bifrost's authentication page for the flow. The browser that opens it is sent on to the provider and is the one the callback accepts."
     required_header_keys:
       type: array
       items:

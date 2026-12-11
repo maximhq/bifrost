@@ -1,1 +1,1 @@
-- chore: upgraded core to v1.20.0 and framework to v1.17.0
+[fix]: preserve compat chat parameters and resolve aliases before qualified lookup

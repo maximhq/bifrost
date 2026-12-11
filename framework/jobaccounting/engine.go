@@ -357,17 +357,32 @@ func pricingScopesForJob(scopes *modelcatalog.PricingLookupScopes, provider sche
 	if scopes.VirtualKeyID == "" && job.VirtualKeyID != nil {
 		scopes.VirtualKeyID = *job.VirtualKeyID
 	}
+	// Prices can be set for one user. The job is settled long after its create, by a sweeper
+	// or by whoever reads it, so the creator's user comes off the job like the keys do.
+	if scopes.UserID == "" && job.UserID != nil {
+		scopes.UserID = *job.UserID
+	}
+	// A model with peak and off-peak rates is billed at the rate in force when the request
+	// started. A background response settles later, from a poll or a sweep, so the job's creation
+	// time is what pricing is given, and its row carries that time (Settlement.BilledAt). Batch
+	// and video rows are priced at settlement and stamped then, so they keep the settlement clock.
+	if scopes.BilledAt.IsZero() && !job.CreatedAt.IsZero() && job.Kind == cstables.ProviderJobKindResponse {
+		scopes.BilledAt = job.CreatedAt
+	}
 	return scopes
 }
 
+// usageReportFor builds the report a settled job sends to its usage reporter from
+// the aggregate log row and the settled outcome.
 func usageReportFor(provider schemas.ModelProvider, entry *logstore.Log, out *Outcome) UsageReport {
 	report := UsageReport{
-		RequestID:    entry.ID,
-		Provider:     provider,
-		Model:        entry.Model,
-		TokensUsed:   int64(entry.TotalTokens),
-		BudgetIDs:    stringSliceFromParsedOrJSON(entry.BudgetIDsParsed, entry.BudgetIDs),
-		RateLimitIDs: stringSliceFromParsedOrJSON(entry.RateLimitIDsParsed, entry.RateLimitIDs),
+		RequestID:        entry.ID,
+		Provider:         provider,
+		Model:            entry.Model,
+		TokensUsed:       int64(entry.TotalTokens),
+		CachedReadTokens: cachedReadTokensOf(&out.Usage),
+		BudgetIDs:        stringSliceFromParsedOrJSON(entry.BudgetIDsParsed, entry.BudgetIDs),
+		RateLimitIDs:     stringSliceFromParsedOrJSON(entry.RateLimitIDsParsed, entry.RateLimitIDs),
 	}
 	if entry.UserID != nil {
 		report.UserID = *entry.UserID
@@ -396,7 +411,12 @@ func modelUsageFromBreakdowns(breakdowns map[string]schemas.BatchModelBreakdown)
 		if breakdown.Cost != nil {
 			cost = *breakdown.Cost
 		}
-		usage = append(usage, ModelUsage{Model: model, Cost: cost, TokensUsed: int64(breakdown.Usage.TotalTokens)})
+		usage = append(usage, ModelUsage{
+			Model:            model,
+			Cost:             cost,
+			TokensUsed:       int64(breakdown.Usage.TotalTokens),
+			CachedReadTokens: cachedReadTokensOf(&breakdown.Usage),
+		})
 	}
 	if len(usage) == 0 {
 		return nil
@@ -404,6 +424,15 @@ func modelUsageFromBreakdowns(breakdowns map[string]schemas.BatchModelBreakdown)
 	// These become billing keys, so order must be stable across retries.
 	sort.Slice(usage, func(i, j int) bool { return usage[i].Model < usage[j].Model })
 	return usage
+}
+
+// cachedReadTokensOf returns the prompt cache read count usage carries, or zero
+// when it has no prompt token detail.
+func cachedReadTokensOf(usage *schemas.BifrostLLMUsage) int64 {
+	if usage == nil || usage.PromptTokensDetails == nil {
+		return 0
+	}
+	return int64(usage.PromptTokensDetails.CachedReadTokens)
 }
 
 func stringSliceFromParsedOrJSON(parsed []string, raw *string) []string {
@@ -475,9 +504,15 @@ func RegisterLogNamespace(kind ProviderJobKind, namespace uuid.UUID) {
 }
 
 func buildAggregateLog(req JobRequest, settlement *Settlement, out *Outcome, now time.Time, userAgent string) *logstore.Log {
+	// The row is stamped with the instant its settlement was priced at, so a reprice, which
+	// reads the time of day off Timestamp, charges the same rate.
+	stamped := now
+	if !settlement.BilledAt.IsZero() {
+		stamped = settlement.BilledAt
+	}
 	entry := &logstore.Log{
 		ID:               out.LogID,
-		Timestamp:        now,
+		Timestamp:        stamped,
 		Object:           string(settlement.Object),
 		Provider:         string(req.Provider),
 		Model:            settlement.Model,

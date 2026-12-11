@@ -33,6 +33,17 @@ func (req *OpenAIChatRequest) ToBifrostChatRequest(ctx *schemas.BifrostContext) 
 	}
 }
 
+// chatToolImagesSupported reports whether a tool's images may move into user
+// content for this destination. The datasheet's supports_vision decides when the
+// model has a record. Without one, only OpenAI and Azure OpenAI (and custom
+// providers built on them) default to yes: every other OpenAI-compatible host
+// serves text-only models that reject an image_url part with a 400, so they keep
+// the placeholder.
+func chatToolImagesSupported(ctx *schemas.BifrostContext, caps schemas.ModelCaps, provider schemas.ModelProvider) bool {
+	base := schemas.ResolveBaseProvider(ctx, provider)
+	return caps.SupportsVision(base == schemas.OpenAI || base == schemas.Azure)
+}
+
 // ToOpenAIChatRequest converts a Bifrost chat completion request to OpenAI format
 func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostChatRequest) *OpenAIChatRequest {
 	if bifrostReq == nil || bifrostReq.Input == nil {
@@ -44,7 +55,7 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 
 	openaiReq := &OpenAIChatRequest{
 		Model:    bifrostReq.Model,
-		Messages: ConvertBifrostMessagesToOpenAIMessages(bifrostReq.Input),
+		Messages: convertBifrostMessagesToOpenAIMessages(bifrostReq.Input, chatToolImagesSupported(ctx, caps, bifrostReq.Provider)),
 		Provider: bifrostReq.Provider,
 	}
 
@@ -53,19 +64,31 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 	// unsigned text adds nothing reasoning_content lacks and can become an unsigned Claude
 	// thinking block, so details are sent only for messages where one carries a signature or
 	// encrypted data, and then whole: OpenRouter needs the model's sequence unmodified.
-	// Messages map 1:1 with Input here.
+	//
+	// openaiReq.Messages may be longer than bifrostReq.Input because hoistChatToolResultImages
+	// injects extra user messages when a tool result contains images but has no following user
+	// turn. Use a separate inputAssistIdx that tracks only the assistant messages in Input so
+	// the two slices stay aligned regardless of injected messages.
 	if schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) == schemas.OpenRouter {
+		inputAssistIdx := 0
 		for i := range openaiReq.Messages {
 			assistantMessage := openaiReq.Messages[i].OpenAIChatAssistantMessage
 			if assistantMessage == nil {
 				continue
 			}
-			details := bifrostReq.Input[i].ChatAssistantMessage.ReasoningDetails
+			for inputAssistIdx < len(bifrostReq.Input) && bifrostReq.Input[inputAssistIdx].ChatAssistantMessage == nil {
+				inputAssistIdx++
+			}
+			if inputAssistIdx >= len(bifrostReq.Input) {
+				break
+			}
+			details := bifrostReq.Input[inputAssistIdx].ChatAssistantMessage.ReasoningDetails
 			if slices.ContainsFunc(details, func(d schemas.ChatReasoningDetails) bool {
 				return (d.Signature != nil && *d.Signature != "") || (d.Data != nil && *d.Data != "")
 			}) {
 				assistantMessage.ReasoningDetails = details
 			}
+			inputAssistIdx++
 		}
 	}
 

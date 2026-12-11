@@ -116,8 +116,12 @@ func ccSecretConfig() *schemas.MCPClientCredentialsConfig {
 	return &schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("bifrost"), ClientSecret: schemas.NewSecretVar("s3cret"), Scopes: []string{"mcp:read"}}
 }
 
-func newCCProvider() *OAuth2Provider {
-	p := NewOAuth2Provider(nil, nil)
+func newCCProvider(t testing.TB) *OAuth2Provider {
+	t.Helper()
+	p, err := NewOAuth2Provider(nil, testLiveStore(t), nil)
+	if err != nil {
+		t.Fatalf("NewOAuth2Provider: %v", err)
+	}
 	p.retryBaseDelay = time.Millisecond
 	return p
 }
@@ -195,7 +199,7 @@ func TestPrepareClientCredentials(t *testing.T) {
 // authentication method.
 func TestMintClientCredentialsToken(t *testing.T) {
 	s := newClientCredentialsServer(t, nil)
-	p := newCCProvider()
+	p := newCCProvider(t)
 	serverURL := s.server.URL + "/mcp"
 	base := func() *schemas.MCPClientCredentialsConfig {
 		cfg := ccSecretConfig()
@@ -260,7 +264,7 @@ func TestMintClientCredentialsToken(t *testing.T) {
 // credential is reported without the endpoint being retried on every call.
 func TestGetClientCredentialsAccessToken(t *testing.T) {
 	s := newClientCredentialsServer(t, nil)
-	p := newCCProvider()
+	p := newCCProvider(t)
 	cfg := ccSecretConfig()
 	cfg.TokenURL = s.server.URL + "/token"
 	config := &schemas.MCPClientConfig{ID: "cc-1", Name: "cc", AuthType: schemas.MCPAuthTypeClientCredentials, ConnectionString: schemas.NewSecretVar(s.server.URL + "/mcp"), ClientCredentials: cfg}
@@ -319,7 +323,7 @@ func BenchmarkGetClientCredentialsAccessToken(b *testing.B) {
 	keyCfg := &schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("bifrost"), PrivateKey: schemas.NewSecretVar(ccPEM(b, ecKey)), SigningAlgorithm: "ES256"}
 	for name, cfg := range map[string]*schemas.MCPClientCredentialsConfig{"secret": ccSecretConfig(), "private_key": keyCfg} {
 		b.Run(name, func(b *testing.B) {
-			p := newCCProvider()
+			p := newCCProvider(b)
 			cfg.TokenURL = s.server.URL + "/token"
 			config := &schemas.MCPClientConfig{ID: "cc-" + name, Name: "cc", AuthType: schemas.MCPAuthTypeClientCredentials, ConnectionString: schemas.NewSecretVar(s.server.URL + "/mcp"), ClientCredentials: cfg}
 			_, err := p.GetClientCredentialsAccessToken(context.Background(), config)
@@ -339,7 +343,7 @@ func BenchmarkGetClientCredentialsAccessToken(b *testing.B) {
 // fail the save.
 func TestResolveClientCredentialsRequestsAToken(t *testing.T) {
 	s := newClientCredentialsServer(t, ccMetadata([]string{"client_credentials"}, nil, nil))
-	p := newCCProvider()
+	p := newCCProvider(t)
 	got, err := p.ResolveClientCredentials(context.Background(), s.server.URL+"/mcp", false, ccSecretConfig())
 	require.NoError(t, err)
 	assert.Equal(t, s.server.URL+"/token", got.TokenURL)
@@ -363,7 +367,7 @@ func TestClientCredentialsErrorsHideUpstreamText(t *testing.T) {
 		_, _ = w.Write([]byte(body))
 	}))
 	t.Cleanup(upstream.Close)
-	p := newCCProvider()
+	p := newCCProvider(t)
 	cfg := ccSecretConfig()
 	cfg.TokenURL = upstream.URL + "/token"
 	config := &schemas.MCPClientConfig{ID: "cc-hide", Name: "cc", AuthType: schemas.MCPAuthTypeClientCredentials, ConnectionString: schemas.NewSecretVar(upstream.URL + "/mcp"), ClientCredentials: cfg}
@@ -638,7 +642,7 @@ func TestClientCredentialsAgainstWellKnownServers(t *testing.T) {
 			as := wellKnownASes[tc.as]
 			server := newWellKnownASServer(t, as, &rsaKey.PublicKey)
 			cfg := tc.config(server.URL+as.issuerPath, server.URL+as.tokenPath)
-			got, err := newCCProvider().ResolveClientCredentials(context.Background(), server.URL+"/mcp", false, cfg)
+			got, err := newCCProvider(t).ResolveClientCredentials(context.Background(), server.URL+"/mcp", false, cfg)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return

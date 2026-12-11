@@ -2291,10 +2291,11 @@ type ResponsesInputMessageContentBlockImage struct {
 }
 
 type ResponsesInputMessageContentBlockFile struct {
-	FileData *string `json:"file_data,omitempty"` // Base64 encoded file data or plain text
-	FileURL  *string `json:"file_url,omitempty"`  // Direct URL to file
-	Filename *string `json:"filename,omitempty"`  // Name of the file
-	FileType *string `json:"file_type,omitempty"` // MIME type (e.g., "application/pdf", "text/plain")
+	FileContent json.RawMessage `json:"file_content,omitempty"` // Custom document content: a string or array of text blocks, preserving citation boundaries
+	FileData    *string         `json:"file_data,omitempty"`    // Base64 encoded file data or plain text
+	FileURL     *string         `json:"file_url,omitempty"`     // Direct URL to file
+	Filename    *string         `json:"filename,omitempty"`     // Name of the file
+	FileType    *string         `json:"file_type,omitempty"`    // MIME type (e.g., "application/pdf", "text/plain")
 }
 
 type ResponsesInputMessageContentBlockAudio struct {
@@ -2312,16 +2313,17 @@ type ResponsesOutputMessageContentText struct {
 }
 
 type ResponsesOutputMessageContentTextAnnotation struct {
-	Type        string  `json:"type"`                  // "file_citation" | "url_citation" | "container_file_citation" | "file_path"
-	Index       *int    `json:"index,omitempty"`       // Common index field (FileCitation, FilePath)
-	FileID      *string `json:"file_id,omitempty"`     // Common file ID field (FileCitation, ContainerFileCitation, FilePath)
-	Text        *string `json:"text,omitempty"`        // Text of the citation
-	StartIndex  *int    `json:"start_index,omitempty"` // Common start index field (URLCitation, ContainerFileCitation)
-	EndIndex    *int    `json:"end_index,omitempty"`   // Common end index field (URLCitation, ContainerFileCitation)
-	Filename    *string `json:"filename,omitempty"`
-	Title       *string `json:"title,omitempty"`
-	URL         *string `json:"url,omitempty"`
-	ContainerID *string `json:"container_id,omitempty"`
+	SourceContent []string `json:"source_content,omitempty"` // Bedrock citation source fragments, retained for native round trips
+	Type          string   `json:"type"`                     // "file_citation" | "url_citation" | "container_file_citation" | "file_path"
+	Index         *int     `json:"index,omitempty"`          // Common index field (FileCitation, FilePath)
+	FileID        *string  `json:"file_id,omitempty"`        // Common file ID field (FileCitation, ContainerFileCitation, FilePath)
+	Text          *string  `json:"text,omitempty"`           // Text of the citation
+	StartIndex    *int     `json:"start_index,omitempty"`    // Common start index field (URLCitation, ContainerFileCitation)
+	EndIndex      *int     `json:"end_index,omitempty"`      // Common end index field (URLCitation, ContainerFileCitation)
+	Filename      *string  `json:"filename,omitempty"`
+	Title         *string  `json:"title,omitempty"`
+	URL           *string  `json:"url,omitempty"`
+	ContainerID   *string  `json:"container_id,omitempty"`
 
 	// Anthropic specific fields
 	StartCharIndex  *int    `json:"start_char_index,omitempty"`
@@ -2528,23 +2530,64 @@ func (m *ResponsesMessage) ToolSearchOutputToolNames() []string {
 	return names
 }
 
+// DefersLoading reports whether tool holds a tool back until it is searched for: a
+// namespace when any member is deferred (IsDeferredNamespaceMember), any other tool
+// when its own defer_loading is true.
+func DefersLoading(tool *ResponsesTool) bool {
+	if tool.Type != ResponsesToolTypeNamespace || tool.ResponsesToolNamespace == nil {
+		return tool.DeferLoading != nil && *tool.DeferLoading
+	}
+	for i := range tool.ResponsesToolNamespace.Tools {
+		if IsDeferredNamespaceMember(tool, &tool.ResponsesToolNamespace.Tools[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsDeferredNamespaceMember reports whether a namespace member is deferred: its own
+// defer_loading when set, otherwise the namespace's.
+func IsDeferredNamespaceMember(namespace, member *ResponsesTool) bool {
+	if member.DeferLoading != nil {
+		return *member.DeferLoading
+	}
+	return namespace.DeferLoading != nil && *namespace.DeferLoading
+}
+
+// defaultToolNamespace is the namespace whose members are top-level functions under
+// another spelling (providerUtils.DefaultToolNamespace, which schemas cannot import).
+const defaultToolNamespace = "functions"
+
 // clientToolSearchNames are the function names clients give their own tool search
 // (Claude Code registers ToolSearch; the Anthropic docs example uses tool_search).
 var clientToolSearchNames = []string{"tool_search", "ToolSearch"}
 
 // ClientToolSearchFunctionName returns the name of the function tool the caller runs
 // as its own tool search, or "" when there is none. It only looks when some tool is
-// deferred. A non-deferred function named tool_search or ToolSearch qualifies, as
-// does a function whose earlier result in input carried tool_reference blocks.
+// deferred (DefersLoading). A non-deferred function named tool_search or ToolSearch
+// qualifies, as does a function whose earlier result in input carried tool_reference
+// blocks; a member of the default "functions" namespace counts as a function.
 func ClientToolSearchFunctionName(tools []ResponsesTool, input []ResponsesMessage) string {
-	if !slices.ContainsFunc(tools, func(t ResponsesTool) bool { return t.DeferLoading != nil && *t.DeferLoading }) {
+	if !slices.ContainsFunc(tools, func(t ResponsesTool) bool { return DefersLoading(&t) }) {
 		return ""
 	}
+	isFunction := func(t *ResponsesTool, name string) bool {
+		return t.Type == ResponsesToolTypeFunction && t.Name != nil && *t.Name == name
+	}
 	isEagerFunction := func(name string) bool {
-		return slices.ContainsFunc(tools, func(t ResponsesTool) bool {
-			return t.Type == ResponsesToolTypeFunction && t.Name != nil && *t.Name == name &&
-				(t.DeferLoading == nil || !*t.DeferLoading)
-		})
+		for i := range tools {
+			t := &tools[i]
+			if isFunction(t, name) && !DefersLoading(t) {
+				return true
+			}
+			if t.Type == ResponsesToolTypeNamespace && t.Name != nil && *t.Name == defaultToolNamespace && t.ResponsesToolNamespace != nil &&
+				slices.ContainsFunc(t.ResponsesToolNamespace.Tools, func(m ResponsesTool) bool {
+					return isFunction(&m, name) && !IsDeferredNamespaceMember(t, &m)
+				}) {
+				return true
+			}
+		}
+		return false
 	}
 	for _, name := range clientToolSearchNames {
 		if isEagerFunction(name) {
@@ -4879,7 +4922,8 @@ type BifrostResponsesStreamResponse struct {
 	// gateway compatibility guide), so the provider-native egress can restore them
 	// on the re-rendered frame. Deliberately NOT copied by WithDefaults: OpenAI-shaped
 	// surfaces never see it.
-	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"`
+	SafeguardResults         json.RawMessage `json:"safeguard_results,omitempty"`
+	BedrockContentBlockIndex *int            `json:"-"` // Native Converse index, distinct from the item-local content_index
 
 	// Perplexity-specific fields
 	SearchResults []SearchResult `json:"search_results,omitempty"`

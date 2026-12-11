@@ -61,7 +61,7 @@ func decodeVKGetValue(t *testing.T, ctx *fasthttp.RequestCtx) string {
 func TestVirtualKeyRedactValues_Database(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 	active := true
 	if err := store.CreateVirtualKey(context.Background(), &configstoreTables.TableVirtualKey{
 		ID: "vk-redact", Name: "redact", Value: *schemas.NewSecretVar(redactTestValue), IsActive: &active,
@@ -102,7 +102,7 @@ func TestVirtualKeyRedactValues_FromMemoryLeavesCacheIntact(t *testing.T) {
 	manager := &mockGovernanceManagerForVK{data: &governance.GovernanceData{
 		VirtualKeys: map[string]*configstoreTables.TableVirtualKey{"vk-redact": cached},
 	}}
-	h := &GovernanceHandler{configStore: &mockConfigStoreForVK{}, governanceManager: manager}
+	h := &GovernanceHandler{configStore: &mockConfigStoreForVK{}, manager: manager}
 
 	listCtx := newRedactTestCtx("/api/governance/virtual-keys?from_memory=true&redact_values=true")
 	h.getVirtualKeys(listCtx)

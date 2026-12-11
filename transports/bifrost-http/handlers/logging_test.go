@@ -25,6 +25,7 @@ import (
 	"github.com/maximhq/bifrost/framework/warp"
 	loggingplugin "github.com/maximhq/bifrost/plugins/logging"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -86,7 +87,7 @@ func TestGetMCPLogsFilterDataServesScopeDimensions(t *testing.T) {
 	SetLogger(&mockLogger{})
 	fetch := func(t *testing.T, dimensions string) map[string][]loggingplugin.KeyPair {
 		t.Helper()
-		h := &LoggingHandler{logManager: mcpScopeOptionsLogManager{}}
+		h := &LoggingHandler{logManager: mcpScopeOptionsLogManager{}, config: loggingTestConfig(t)}
 		var req fasthttp.Request
 		// A search query bypasses the filter-data cache, which a bare handler lacks.
 		req.SetRequestURI("/api/mcp-logs/filterdata?dimensions=" + dimensions + "&q=a")
@@ -115,7 +116,7 @@ func TestGetMCPLogsFilterDataServesScopeDimensions(t *testing.T) {
 func TestGetMCPLatencyHistogramServesPercentiles(t *testing.T) {
 	SetLogger(&mockLogger{})
 	mgr := &dashboardLogManager{}
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	var req fasthttp.Request
 	req.SetRequestURI("/api/mcp-logs/histogram/latency?tool_names=calculator&period=24h")
 	ctx := &fasthttp.RequestCtx{}
@@ -368,7 +369,7 @@ func (m *topicFilterLogManager) GetStats(_ context.Context, filters *logstore.Se
 // checks the topic filter reaches the store from both.
 func TestLogsRoutesCarryTheTopicFilter(t *testing.T) {
 	mgr := &topicFilterLogManager{}
-	h := &LoggingHandler{logManager: mgr, redactedKeysManager: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.QueryArgs().Set("topic_ids", "topic-a,topic-b")
@@ -390,7 +391,7 @@ func TestLogsRoutesCarryTheTopicFilter(t *testing.T) {
 // rows, stats and histograms to every topic.
 func TestLogsRoutesRejectTopicIDsNamingNoTopic(t *testing.T) {
 	mgr := &topicFilterLogManager{}
-	h := &LoggingHandler{logManager: mgr, redactedKeysManager: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
 	routes := map[string]fasthttp.RequestHandler{
 		"GET /api/logs":           h.getLogs,
 		"GET /api/logs/stats":     h.getLogsStats,
@@ -559,7 +560,7 @@ func TestGetMCPLogByIDRedactionMapping(t *testing.T) {
 				ID:               "mcp-1",
 				RedactionMapping: `plain:{"input":{"EMAIL-1":"private@example.com"}}`,
 			}}
-			handler := &LoggingHandler{logManager: manager}
+			handler := &LoggingHandler{logManager: manager, config: loggingTestConfig(t)}
 			if tt.resolver != nil {
 				handler.SetMCPLogRedactionMappingResolver(tt.resolver)
 			}
@@ -625,7 +626,7 @@ func TestGetLogByIDTimestampHint(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mgr := &timestampHintLogManager{}
-			h := &LoggingHandler{logManager: mgr}
+			h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.SetRequestURI("/api/logs/log-1?" + tt.query)
 			ctx.SetUserValue("id", "log-1")
@@ -681,7 +682,6 @@ func TestShouldCacheFilterDimensions_NonPostgresCachesEverything(t *testing.T) {
 	for _, h := range []*LoggingHandler{
 		{config: &lib.Config{LogsStoreConfig: &logstore.Config{Type: logstore.LogStoreTypeSQLite}}},
 		{config: &lib.Config{}}, // no logs-store config: fail safe, keep caching
-		{},                      // no config at all
 	} {
 		if !h.shouldCacheFilterDimensions([]string{filterDimUsers}) {
 			t.Fatal("stores without matviews must keep caching every dimension")
@@ -803,7 +803,7 @@ func TestGetDashboard(t *testing.T) {
 			SetLogger(&mockLogger{})
 
 			mgr := &dashboardLogManager{failStats: tt.failStats}
-			h := &LoggingHandler{logManager: mgr}
+			h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 			var req fasthttp.Request
 			uri := "/api/logs/dashboard"
 			if tt.query != "" {
@@ -833,7 +833,7 @@ func TestRecalculateLogCostsResolvesPeriodFilter(t *testing.T) {
 	mgr := &dashboardLogManager{}
 	store := newFakeSidekiqStore()
 	runner := sidekiq.New(store, &mockLogger{}, 1, "")
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	h.SetSidekiqBackend(runner, store)
 
 	var req fasthttp.Request
@@ -872,7 +872,7 @@ func TestRecalculateLogCostsResolvesCalendarPeriodInTimezone(t *testing.T) {
 	mgr := &dashboardLogManager{}
 	store := newFakeSidekiqStore()
 	runner := sidekiq.New(store, &mockLogger{}, 1, "")
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	h.SetSidekiqBackend(runner, store)
 
 	var req fasthttp.Request
@@ -911,7 +911,7 @@ func TestRecalculateLogCostsRejectsUnknownPeriod(t *testing.T) {
 	mgr := &dashboardLogManager{}
 	store := newFakeSidekiqStore()
 	runner := sidekiq.New(store, &mockLogger{}, 1, "")
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	h.SetSidekiqBackend(runner, store)
 
 	var req fasthttp.Request
@@ -927,6 +927,53 @@ func TestRecalculateLogCostsRejectsUnknownPeriod(t *testing.T) {
 
 	if got := ctx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
 		t.Fatalf("expected status 400, got %d: %s", got, string(ctx.Response.Body()))
+	}
+	if store.createdCount() != 0 {
+		t.Fatalf("expected no job to be enqueued, got %d", store.createdCount())
+	}
+}
+
+// TestRecalculateCostRoutesRefuseWithoutConfigStore registers the logging routes with the config
+// store disabled and sends each request through the router. The recalculate-cost routes keep
+// their job in the config store, so they answer 503 from RequireConfigStoreMiddleware even with
+// a job runner wired, and enqueue nothing; a log store route stays open.
+func TestRecalculateCostRoutesRefuseWithoutConfigStore(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	store := newFakeSidekiqStore()
+	h := &LoggingHandler{logManager: &dashboardLogManager{}, config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
+	h.SetSidekiqBackend(sidekiq.New(store, &mockLogger{}, 1, ""), store)
+	r := router.New()
+	h.RegisterRoutes(r)
+
+	tests := []struct {
+		method  string
+		path    string
+		refused bool
+	}{
+		{fasthttp.MethodPost, "/api/logs/recalculate-cost", true},
+		{fasthttp.MethodGet, "/api/logs/recalculate-cost/status", true},
+		{fasthttp.MethodPost, "/api/logs/recalculate-cost/cancel", true},
+		{fasthttp.MethodGet, "/api/logs/search", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+			var req fasthttp.Request
+			req.Header.SetMethod(tt.method)
+			req.SetRequestURI(tt.path)
+			req.Header.SetContentType("application/json")
+			req.SetBodyString(`{"filters":{"period":"1h"}}`)
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Init(&req, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}, nil)
+
+			r.Handler(ctx)
+
+			status, body := ctx.Response.StatusCode(), string(ctx.Response.Body())
+			refused := status == fasthttp.StatusServiceUnavailable && strings.Contains(body, "config store not available")
+			if refused != tt.refused {
+				t.Fatalf("refused = %v, want %v: status %d, body %s", refused, tt.refused, status, body)
+			}
+		})
 	}
 	if store.createdCount() != 0 {
 		t.Fatalf("expected no job to be enqueued, got %d", store.createdCount())
@@ -965,7 +1012,7 @@ func TestRecalculateLogCostsRejectsDuplicateJob(t *testing.T) {
 		Metadata: "{}",
 	}
 	runner := sidekiq.New(store, &mockLogger{}, 1, "")
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	h.SetSidekiqBackend(runner, store)
 
 	var req fasthttp.Request
@@ -1000,7 +1047,7 @@ func TestCancelRecalculateCost(t *testing.T) {
 				store.inFlight = job
 			}
 		}
-		h := &LoggingHandler{logManager: &dashboardLogManager{}}
+		h := &LoggingHandler{logManager: &dashboardLogManager{}, config: loggingTestConfig(t)}
 		h.SetSidekiqBackend(sidekiq.New(store, &mockLogger{}, 1, ""), store)
 		return h, store
 	}
@@ -1097,7 +1144,7 @@ func TestCancelRecalculateCost(t *testing.T) {
 	})
 
 	t.Run("503 when the background runner is not wired", func(t *testing.T) {
-		h := &LoggingHandler{logManager: &dashboardLogManager{}}
+		h := &LoggingHandler{logManager: &dashboardLogManager{}, config: loggingTestConfig(t)}
 		ctx := call(h, "/api/logs/recalculate-cost/cancel")
 
 		if got := ctx.Response.StatusCode(); got != fasthttp.StatusServiceUnavailable {
@@ -1223,6 +1270,11 @@ func (s *fakeSidekiqStore) CompleteSidekiqJob(ctx context.Context, id, runnerID,
 // FailSidekiqJob implements the test double used by logging handler tests.
 func (s *fakeSidekiqStore) FailSidekiqJob(ctx context.Context, id, runnerID, metadata, lastErr string) error {
 	return nil
+}
+
+// DeleteTerminalSidekiqJobs implements the test double used by logging handler tests.
+func (s *fakeSidekiqStore) DeleteTerminalSidekiqJobs(ctx context.Context, kind string, before time.Time, limit int) (int64, error) {
+	return 0, nil
 }
 
 // ListClaimableSidekiqJobs implements the test double used by logging handler tests.
@@ -1659,7 +1711,7 @@ func TestDeleteMCPLogsRequiresAuthenticatedAdmin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manager := &dashboardLogManager{deleteMCPError: tc.storeError}
-			h := &LoggingHandler{logManager: manager}
+			h := &LoggingHandler{logManager: manager, config: loggingTestConfig(t)}
 			am := &AuthMiddleware{store: &mcpLogAuthStore{}}
 			am.UpdateAuthConfig(tc.authConfig)
 			am.UpdateWhitelistedRoutes(tc.whitelist)
@@ -1752,6 +1804,12 @@ func (m *dashboardLogManager) GetAvailableMCPUserAgents(ctx context.Context, _ i
 	return nil, nil
 }
 
+// loggingTestConfig is the configuration a logging handler built in a test reads: a client config
+// with every setting off, held by the live store, and no database stores.
+func loggingTestConfig(t testing.TB) *lib.Config {
+	return libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})
+}
+
 // noRedactedKeys is the redaction lookup for a listing that names no keys, which is what an empty
 // search result produces.
 type noRedactedKeys struct{}
@@ -1786,7 +1844,7 @@ func TestProjectFilterReachesEveryLogQuery(t *testing.T) {
 	for _, route := range routes {
 		t.Run(route.name, func(t *testing.T) {
 			mgr := &dashboardLogManager{}
-			h := &LoggingHandler{logManager: mgr, redactedKeysManager: noRedactedKeys{}}
+			h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: loggingTestConfig(t)}
 			var req fasthttp.Request
 			req.SetRequestURI(route.uri)
 			ctx := &fasthttp.RequestCtx{}
@@ -1809,7 +1867,7 @@ func TestProjectFilterReachesEveryLogQuery(t *testing.T) {
 func TestFilterDataListsProjects(t *testing.T) {
 	SetLogger(&mockLogger{})
 	mgr := &dashboardLogManager{projects: []loggingplugin.KeyPair{{ID: "proj-a", Name: "Atlas"}}}
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	var req fasthttp.Request
 	// A search query bypasses the response cache, which a bare handler does not carry.
 	req.SetRequestURI("/api/logs/filterdata?dimensions=projects&q=at")
@@ -1996,7 +2054,7 @@ func TestApplyCurrentRankingNames(t *testing.T) {
 	SetLogger(&mockLogger{})
 	var calls [][]string
 	h := &LoggingHandler{
-		redactedKeysManager: namedRedactedKeys{
+		redactedKeysResolver: namedRedactedKeys{
 			keys:  map[string]string{"key-1": "Key Now"},
 			vks:   map[string]string{"vk-1": "VK Now"},
 			rules: map[string]string{"rr-1": "Rule Now"},
@@ -2056,7 +2114,7 @@ func TestRankingEndpointsShowCurrentNames(t *testing.T) {
 			mgr := &dashboardLogManager{rankings: map[logstore.RankingDimension][]logstore.DimensionRankingWithTrend{
 				logstore.RankingDimensionVirtualKey: rankingRows("vk-1", "VK Old"),
 			}}
-			h := &LoggingHandler{logManager: mgr, redactedKeysManager: namedRedactedKeys{vks: map[string]string{"vk-1": "VK Now"}}}
+			h := &LoggingHandler{logManager: mgr, redactedKeysResolver: namedRedactedKeys{vks: map[string]string{"vk-1": "VK Now"}}, config: loggingTestConfig(t)}
 			var req fasthttp.Request
 			req.SetRequestURI(route.uri)
 			ctx := &fasthttp.RequestCtx{}
@@ -2094,7 +2152,7 @@ func TestApplyCurrentRankingNamesBatchesLookups(t *testing.T) {
 		pairs = append(pairs, id, "old-"+id)
 	}
 	res := &logstore.DimensionRankingResult{Dimension: logstore.RankingDimensionVirtualKey, Rankings: rankingRows(pairs...)}
-	(&LoggingHandler{}).applyCurrentRankingNames(context.Background(), res)
+	(&LoggingHandler{config: loggingTestConfig(t)}).applyCurrentRankingNames(context.Background(), res)
 
 	require.Len(t, batches, 3, "2,500 ids must be resolved in three batches")
 	for _, size := range batches {
@@ -2130,7 +2188,7 @@ func (m *racingDropManager) GetDroppedDuringMaintenance(context.Context) int64 {
 // invariant dropped_during_maintenance <= dropped_requests even when a drop is
 // counted between the two reads.
 func TestGetDroppedRequestsMaintenanceSubsetNeverExceedsTotal(t *testing.T) {
-	h := &LoggingHandler{logManager: &racingDropManager{}}
+	h := &LoggingHandler{logManager: &racingDropManager{}, config: loggingTestConfig(t)}
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodGet)
 	req.SetRequestURI("/api/logs/dropped")
@@ -2239,7 +2297,7 @@ func TestGetLogTrace(t *testing.T) {
 		},
 		searchLogs: []logstore.Log{hop},
 	}
-	h := &LoggingHandler{logManager: mgr}
+	h := &LoggingHandler{logManager: mgr, config: loggingTestConfig(t)}
 	r := router.New()
 	h.RegisterRoutes(r)
 
@@ -2293,7 +2351,7 @@ func TestSearchLogs(t *testing.T) {
 	search := &recordingLogSearch{result: warp.SemanticSearchResult{Rows: []warp.SemanticSearchRow{{Score: 0.71}}, Returned: 1, Threshold: 0.3}}
 	h := &LoggingHandler{
 		logManager: &dashboardLogManager{},
-		config:     &lib.Config{ClientConfig: &configstore.ClientConfig{HiddenRequestTypes: []string{"embedding"}}},
+		config:     libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{HiddenRequestTypes: []string{"embedding"}}}),
 	}
 	r := router.New()
 	h.RegisterRoutes(r)
@@ -2348,7 +2406,7 @@ func TestSearchLogs(t *testing.T) {
 // a bad request reads the same whether or not Warp is on.
 func TestSearchLogsRefusesBadRequestsBeforeSearching(t *testing.T) {
 	SetLogger(&mockLogger{})
-	h := &LoggingHandler{logManager: &dashboardLogManager{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	h := &LoggingHandler{logManager: &dashboardLogManager{}, config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
 	r := router.New()
 	h.RegisterRoutes(r)
 	get := func(path string) *fasthttp.RequestCtx {
@@ -2445,7 +2503,7 @@ func TestSearchLogsRefusesBadRequestsBeforeSearching(t *testing.T) {
 // fake, so embedding and vector latency are left out.
 func BenchmarkSearchLogs(b *testing.B) {
 	SetLogger(&mockLogger{})
-	h := &LoggingHandler{logManager: &dashboardLogManager{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	h := &LoggingHandler{logManager: &dashboardLogManager{}, config: libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
 	h.SetLogSearch(&recordingLogSearch{result: warp.SemanticSearchResult{Rows: []warp.SemanticSearchRow{{Score: 0.71}}, Returned: 1, Threshold: 0.3}})
 	var req fasthttp.Request
 	req.SetRequestURI("/api/logs/search?query=refund+requests&query=money+back&providers=openai&max_cost=0.5&start_time=2026-10-01T00:00:00Z&limit=7")
@@ -2454,4 +2512,59 @@ func BenchmarkSearchLogs(b *testing.B) {
 		ctx := initCtx(&req)
 		h.searchLogs(ctx)
 	}
+}
+
+// withFilterDataCaches gives a hand-built logging handler the filter-data caches NewLoggingHandler
+// builds, over a new live store.
+func withFilterDataCaches(t testing.TB, h *LoggingHandler) *LoggingHandler {
+	t.Helper()
+	live := liveStoreForTest(t)
+	var err error
+	h.filterDataCache, err = newFilterDataCache(live, logsFilterDataTable)
+	require.NoError(t, err)
+	h.mcpFilterDataCache, err = newFilterDataCache(live, mcpLogsFilterDataTable)
+	require.NoError(t, err)
+	return h
+}
+
+// TestFilterDataCacheSingleFlightKeepsNothingIdle pins the cache's behaviour: a request that misses
+// holds the key until it stores or releases, a request waiting on it is then served the stored
+// response, and once nobody holds a key its lock is gone (it used to stay for the life of the
+// process).
+func TestFilterDataCacheSingleFlightKeepsNothingIdle(t *testing.T) {
+	cache, err := newFilterDataCache(liveStoreForTest(t), logsFilterDataTable)
+	require.NoError(t, err)
+
+	leader, _, hit := cache.load("k")
+	require.False(t, hit)
+	served := make(chan map[string]interface{})
+	go func() {
+		_, payload, ok := cache.load("k")
+		if !ok {
+			served <- nil
+			return
+		}
+		served <- payload
+	}()
+	// Store only once the second caller holds the key too, so it is waiting on
+	// the leader's lock rather than arriving after the store.
+	require.Eventually(t, func() bool {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		build := cache.builds["k"]
+		return build != nil && build.refs == 2
+	}, 5*time.Second, time.Millisecond, "the second caller never waited on the key")
+	cache.store(leader, map[string]interface{}{"models": []string{"m"}})
+	got := <-served
+	require.Equal(t, map[string]interface{}{"models": []string{"m"}}, got, "the waiter must be served the leader's response")
+
+	failed, _, hit := cache.load("other")
+	require.False(t, hit)
+	cache.release(failed)
+	_, _, hit = cache.load("other")
+	require.False(t, hit, "a released miss stores nothing")
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	require.Len(t, cache.builds, 1, "only the key still held keeps a lock")
 }

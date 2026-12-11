@@ -288,6 +288,16 @@ export const vertexAWSWorkloadIdentitySchema = z.object({
 	aws_role_arn: secretVarSchema.optional(),
 });
 
+// Cloud Storage bucket configuration for Vertex file and batch operations
+export const gcsBucketConfigSchema = z.object({
+	bucket_name: z.string().min(1, msg("validation.bucketNameIsRequired")),
+	prefix: z.string().optional(),
+});
+
+export const batchGCSConfigSchema = z.object({
+	buckets: z.array(gcsBucketConfigSchema).optional(),
+});
+
 // Vertex key config schema
 export const vertexKeyConfigSchema = z
 	.object({
@@ -299,6 +309,7 @@ export const vertexKeyConfigSchema = z
 		force_single_region: z.boolean().optional(),
 		use_session_routing: z.boolean().optional(),
 		aws_workload_identity: vertexAWSWorkloadIdentitySchema.optional(),
+		batch_gcs_config: batchGCSConfigSchema.optional(),
 	})
 	.refine((data) => isSecretVarSet(data.project_id), {
 		error: () => i18n.t("validation.projectIdIsRequired"),
@@ -358,6 +369,8 @@ export const s3BucketConfigSchema = z.object({
 
 export const batchS3ConfigSchema = z.object({
 	buckets: z.array(s3BucketConfigSchema).optional(),
+	// Set in config.json or the API; the form has no control yet, so it only carries the value.
+	allow_any_bucket: z.boolean().optional(),
 });
 
 // Interface VPC endpoint hosts, one per AWS endpoint service Bifrost dials for Bedrock.
@@ -1019,6 +1032,8 @@ export const modelProviderKeySchema = z
 		oauth_key_config: oauthKeyConfigSchema.optional(),
 		anthropic_key_config: anthropicKeyConfigSchema.optional(),
 		use_for_batch_api: z.boolean().optional(),
+		// Tri-state: null/absent inherits, true forces content off, false forces it on.
+		disable_content_logging: z.boolean().nullable().optional(),
 		use_anthropic_endpoints: z.boolean().optional(),
 		use_openai_endpoints: z.boolean().optional(),
 		// null clears a stored tier: the key update API keeps every field the payload omits.

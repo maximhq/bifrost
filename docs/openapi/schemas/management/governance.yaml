@@ -121,6 +121,9 @@ RateLimit:
     request_last_reset:
       type: string
       format: date-time
+    exclude_cached_read_tokens:
+      type: boolean
+      description: 'Whether tokens the provider served from its prompt cache are left out of this limit''s token count. Cache writes always count.'
     config_hash:
       type: [string, 'null']
     created_at:
@@ -391,10 +394,13 @@ CreateRateLimitRequest:
       format: int64
     request_reset_duration:
       type: string
+    exclude_cached_read_tokens:
+      type: boolean
+      description: 'Leave tokens the provider served from its prompt cache out of this limit''s token count: a request is charged its total tokens minus its cached read tokens. Cache writes always count. Defaults to false.'
 
 UpdateRateLimitRequest:
   type: object
-  description: Update rate limit request
+  description: 'Update rate limit request. The object states the caps the limit keeps: an update replaces them, so a cap left out is cleared. Send every cap to keep, each with its reset duration; team and customer updates keep the stored duration of a cap sent without one when that cap already has a stored duration; a newly added cap needs its own. For example, to set exclude_cached_read_tokens on a limit with only a token cap, send {"token_max_limit": 5000, "token_reset_duration": "1h", "exclude_cached_read_tokens": true}.'
   properties:
     token_max_limit:
       type: integer
@@ -406,6 +412,9 @@ UpdateRateLimitRequest:
       format: int64
     request_reset_duration:
       type: string
+    exclude_cached_read_tokens:
+      type: boolean
+      description: 'Leave tokens the provider served from its prompt cache out of this limit''s token count. Omitted keeps the stored value; false clears it. Send it together with every cap the limit keeps: on team, customer and model config updates a rate limit object with no caps removes the limit, and on virtual key and provider governance updates one with no caps and no reset durations removes it, whatever this field says.'
 
 VirtualKeyProviderConfig:
   type: object
@@ -1290,6 +1299,19 @@ Team:
     claims:
       type: object
       additionalProperties: true
+    disable_content_logging:
+      type: [boolean, 'null']
+      description: >
+        The team's own content-logging decision. Absent or null inherits. Precedence, highest first:
+        business unit, team, user, then the credential tier (virtual key, provider key, access profile; any
+        that says true wins), then client.disable_content_logging. A team that says true keeps content off
+        even for a virtual key set to false, and a team that says false keeps content on even for a key set
+        to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a
+        connector's own disable_content_logging. When content logging ends up disabled for a request, the
+        log row is still written without content; with client.retain_content_in_object_storage on and an
+        object-storage-backed log store, the full payload is then kept there as hidden content that the API
+        and UI never serve. When client.allow_per_request_content_storage_override is on, the
+        x-bf-disable-content-logging request header still takes precedence for the log store.
     config_hash:
       type: [string, 'null']
     created_at:
@@ -1309,6 +1331,19 @@ CreateTeamRequest:
       type: string
     customer_id:
       type: string
+    disable_content_logging:
+      type: [boolean, 'null']
+      description: >
+        Omit or set null to inherit. Precedence, highest first: business unit, team, user, then the
+        credential tier (virtual key, provider key, access profile; any that says true wins), then
+        client.disable_content_logging. A team that says true keeps content off even for a virtual key set
+        to false, and a team that says false keeps content on even for a key set to true. true also strips
+        content from OpenTelemetry export for this traffic; false never loosens a connector's own
+        disable_content_logging. When content logging ends up disabled for a request, the log row is still
+        written without content; with client.retain_content_in_object_storage on and an
+        object-storage-backed log store, the full payload is then kept there as hidden content that the API
+        and UI never serve. When client.allow_per_request_content_storage_override is on, the
+        x-bf-disable-content-logging request header still takes precedence for the log store.
     budgets:
       type: array
       description: Budgets to create for this team; reset durations must be unique
@@ -1336,10 +1371,24 @@ UpdateTeamRequest:
         $ref: '#/CreateBudgetRequest'
     rate_limit:
       $ref: '#/UpdateRateLimitRequest'
-      description: Team rate limit. A rate limit with neither token_max_limit nor request_max_limit removes it.
+      description: Team rate limit. Send every cap the team keeps; a cap sent without its reset duration keeps its stored duration only when it already has one; a newly added cap needs its own. A rate limit with neither token_max_limit nor request_max_limit removes it, whatever exclude_cached_read_tokens says.
     calendar_aligned:
       type: boolean
       description: Team-wide calendar alignment for budget and rate-limit resets. Omit to leave unchanged.
+    disable_content_logging:
+      type: [boolean, 'null']
+      description: >
+        Tri-state. Omit to leave the current decision unchanged, null to clear it back to inheriting, true
+        to force content off, false to force it on. Precedence, highest first: business unit, team, user,
+        then the credential tier (virtual key, provider key, access profile; any that says true wins), then
+        client.disable_content_logging. A team that says true keeps content off even for a virtual key set
+        to false, and a team that says false keeps content on even for a key set to true. true also strips
+        content from OpenTelemetry export for this traffic; false never loosens a connector's own
+        disable_content_logging. When content logging ends up disabled for a request, the log row is still
+        written without content; with client.retain_content_in_object_storage on and an
+        object-storage-backed log store, the full payload is then kept there as hidden content that the API
+        and UI never serve. When client.allow_per_request_content_storage_override is on, the
+        x-bf-disable-content-logging request header still takes precedence for the log store.
     reset_budget_usage:
       type: boolean
       description: >
@@ -1455,6 +1504,7 @@ UpdateCustomerRequest:
       description: Deprecated single budget; use `budgets`.
     rate_limit:
       $ref: '#/UpdateRateLimitRequest'
+      description: Customer rate limit. Send every cap the customer keeps; a cap sent without its reset duration keeps its stored duration only when it already has one; a newly added cap needs its own. A rate limit with neither token_max_limit nor request_max_limit removes it, whatever exclude_cached_read_tokens says.
     calendar_aligned:
       type: boolean
       description: Customer-wide calendar alignment for budget and rate-limit resets. Omit to leave unchanged.
@@ -1554,6 +1604,9 @@ BusinessUnit:
       type: string
     created_by_user_id:
       type: string
+    disable_content_logging:
+      type: [boolean, 'null']
+      description: 'The business unit''s content-logging decision. Absent or null inherits. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector''s own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.'
     created_at:
       type: string
       format: date-time
@@ -1574,6 +1627,9 @@ BusinessUnitListItem:
       description: Number of users that belong to this business unit.
     customer_count:
       type: integer
+    disable_content_logging:
+      type: [boolean, 'null']
+      description: 'The business unit''s content-logging decision. Absent or null inherits. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector''s own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.'
     created_at:
       type: string
       format: date-time
@@ -1619,6 +1675,9 @@ BusinessUnitDetailResponse:
       $ref: '#/Budget'
     rate_limit:
       $ref: '#/RateLimit'
+    disable_content_logging:
+      type: [boolean, 'null']
+      description: 'The business unit''s content-logging decision. Absent or null inherits. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector''s own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.'
     created_at:
       type: string
       format: date-time
@@ -1634,6 +1693,20 @@ CreateBusinessUnitRequest:
   properties:
     name:
       type: string
+    disable_content_logging:
+      type: [boolean, 'null']
+      description: 'Omit or set null to inherit. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector''s own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.'
+
+UpdateBusinessUnitRequest:
+  type: object
+  description: Update business unit request. Renaming is refused; send the current name or omit it.
+  properties:
+    name:
+      type: string
+      description: Must equal the current name when sent.
+    disable_content_logging:
+      type: [boolean, 'null']
+      description: 'Tri-state. Omit to leave the decision unchanged, null to clear it back to inherit, true or false to set it. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector''s own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.'
 
 BusinessUnitMutationResponse:
   type: object
@@ -1753,6 +1826,19 @@ TableKey:
     use_for_batch_api:
       type: [boolean, 'null']
       default: false
+    disable_content_logging:
+      type: [boolean, 'null']
+      description: >
+        The provider key's own content-logging decision. Omit or null to inherit. The key sits in the
+        credential tier with the virtual key and access profile, below the business unit, team and user, so
+        any of those that decides outranks it; inside the tier, any that says true wins. Stamped when the
+        key is selected; once a request has been sent on a key that says true, a retry onto another key does
+        not turn content back on. true also strips content from OpenTelemetry export for this traffic; false
+        never loosens a connector's own disable_content_logging. When content logging ends up disabled for a
+        request, the log row is still written without content; with client.retain_content_in_object_storage
+        on and an object-storage-backed log store, the full payload is then kept there as hidden content
+        that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the
+        x-bf-disable-content-logging request header still takes precedence for the log store.
     created_at:
       type: string
       format: date-time

@@ -520,6 +520,16 @@ func readsStoredRun(requestType schemas.RequestType, result *schemas.BifrostResp
 	return false
 }
 
+// responsesReadReportsCost reports whether a Responses retrieve, streamed retrieve or cancel
+// carries a cost its provider reported on the usage.
+func responsesReadReportsCost(result *schemas.BifrostResponse) bool {
+	response := result.ResponsesResponse
+	if response == nil && result.ResponsesStreamResponse != nil {
+		response = result.ResponsesStreamResponse.Response
+	}
+	return response != nil && response.Usage != nil && response.Usage.Cost != nil
+}
+
 // calculateBaseCost extracts usage from the response and routes to the appropriate compute function.
 func (s *Store) calculateBaseCost(result *schemas.BifrostResponse, scopes LookupScopes) *schemas.BifrostCost {
 	extraFields := result.GetExtraFields()
@@ -560,6 +570,17 @@ func (s *Store) calculateBaseCost(result *schemas.BifrostResponse, scopes Lookup
 	// as before.
 	if readsStoredRun(requestType, result) {
 		return nil
+	}
+	// A stored Responses response repeats its usage on every read once it has finished,
+	// including what its server tools used, and a tool is priced at its own model, so it would
+	// price here even though the read names no model. The work was charged when it ran: from
+	// the create, or for a background response from its settlement, which prices it as a create.
+	// A read that carries a cost its provider reported keeps it, as above.
+	switch requestType {
+	case schemas.ResponsesRetrieveRequest, schemas.ResponsesRetrieveStreamRequest, schemas.ResponsesCancelRequest:
+		if !responsesReadReportsCost(result) {
+			return nil
+		}
 	}
 
 	// Extract usage data from the response (passthrough and native paths unified)
@@ -2792,12 +2813,12 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 	// Realtime voice rates take precedence over responses/chat rates for the
 	// same model. Retain those existing lookups when no realtime row exists.
 	if requestType == schemas.RealtimeRequest {
-		if pricing, ok := s.pricingData[makeKeyNormalized(model, provider, "realtime")]; ok {
+		if pricing, ok := s.pricingData.Get(makeKeyNormalized(model, provider, "realtime")); ok {
 			return &pricing, true
 		}
 	}
 
-	pricing, ok := s.pricingData[makeKeyNormalized(model, provider, mode)]
+	pricing, ok := s.pricingData.Get(makeKeyNormalized(model, provider, mode))
 	if ok {
 		return &pricing, true
 	}
@@ -2805,7 +2826,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 	// Lookup in vertex if gemini not found
 	if provider == string(schemas.Gemini) {
 		s.logger.Debug("primary lookup failed, trying vertex provider for the same model")
-		pricing, ok = s.pricingData[makeKeyNormalized(model, "vertex", mode)]
+		pricing, ok = s.pricingData.Get(makeKeyNormalized(model, "vertex", mode))
 		if ok {
 			return &pricing, true
 		}
@@ -2813,7 +2834,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 		// Lookup in the counterpart chat/responses mode if this model's row is filed under the other one
 		if hasFallbackMode {
 			s.logger.Debug("secondary lookup failed, trying vertex provider for the same model in %s mode", fallbackMode)
-			pricing, ok = s.pricingData[makeKeyNormalized(model, "vertex", fallbackMode)]
+			pricing, ok = s.pricingData.Get(makeKeyNormalized(model, "vertex", fallbackMode))
 			if ok {
 				return &pricing, true
 			}
@@ -2825,7 +2846,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 		if strings.Contains(model, "/") {
 			modelWithoutProvider := strings.SplitN(model, "/", 2)[1]
 			s.logger.Debug("primary lookup failed, trying vertex provider for the same model with provider/model format %s", modelWithoutProvider)
-			pricing, ok = s.pricingData[makeKeyNormalized(modelWithoutProvider, "vertex", mode)]
+			pricing, ok = s.pricingData.Get(makeKeyNormalized(modelWithoutProvider, "vertex", mode))
 			if ok {
 				return &pricing, true
 			}
@@ -2833,7 +2854,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 			// Lookup in the counterpart chat/responses mode if this model's row is filed under the other one
 			if hasFallbackMode {
 				s.logger.Debug("secondary lookup failed, trying vertex provider for the same model in %s mode", fallbackMode)
-				pricing, ok = s.pricingData[makeKeyNormalized(modelWithoutProvider, "vertex", fallbackMode)]
+				pricing, ok = s.pricingData.Get(makeKeyNormalized(modelWithoutProvider, "vertex", fallbackMode))
 				if ok {
 					return &pricing, true
 				}
@@ -2861,7 +2882,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 		}
 		if vendorPrefix != "" {
 			s.logger.Debug("primary lookup failed, trying with %s prefix for the same model", vendorPrefix)
-			pricing, ok = s.pricingData[makeKeyNormalized(vendorPrefix+model, provider, mode)]
+			pricing, ok = s.pricingData.Get(makeKeyNormalized(vendorPrefix+model, provider, mode))
 			if ok {
 				return &pricing, true
 			}
@@ -2869,7 +2890,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 			// Lookup in the counterpart chat/responses mode if this model's row is filed under the other one
 			if hasFallbackMode {
 				s.logger.Debug("secondary lookup failed, trying the same prefixed model in %s mode", fallbackMode)
-				pricing, ok = s.pricingData[makeKeyNormalized(vendorPrefix+model, provider, fallbackMode)]
+				pricing, ok = s.pricingData.Get(makeKeyNormalized(vendorPrefix+model, provider, fallbackMode))
 				if ok {
 					return &pricing, true
 				}
@@ -2880,7 +2901,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 	// Lookup in the counterpart chat/responses mode if this model's row is filed under the other one
 	if hasFallbackMode {
 		s.logger.Debug("primary lookup failed, trying the same model in %s mode", fallbackMode)
-		pricing, ok = s.pricingData[makeKeyNormalized(model, provider, fallbackMode)]
+		pricing, ok = s.pricingData.Get(makeKeyNormalized(model, provider, fallbackMode))
 		if ok {
 			return &pricing, true
 		}
@@ -2889,7 +2910,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 	// The feed files GPT Live models under the Realtime API's mode.
 	if requestType == schemas.LiveRequest {
 		s.logger.Debug("primary lookup failed, trying realtime mode for the same voice model")
-		pricing, ok = s.pricingData[makeKeyNormalized(model, provider, "realtime")]
+		pricing, ok = s.pricingData.Get(makeKeyNormalized(model, provider, "realtime"))
 		if ok {
 			return &pricing, true
 		}
@@ -2900,7 +2921,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 		requestType == schemas.ImageEditStreamRequest ||
 		requestType == schemas.ImageVariationRequest {
 		s.logger.Debug("primary lookup failed, trying image generation provider for the same model")
-		pricing, ok = s.pricingData[makeKeyNormalized(model, provider, normalizeRequestType(schemas.ImageGenerationRequest))]
+		pricing, ok = s.pricingData.Get(makeKeyNormalized(model, provider, normalizeRequestType(schemas.ImageGenerationRequest)))
 		if ok {
 			return &pricing, true
 		}
@@ -2910,17 +2931,17 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 	if hasFallbackMode && requestType != schemas.DecisionRequest {
 		imageMode := normalizeRequestType(schemas.ImageGenerationRequest)
 		s.logger.Debug("primary lookup failed, trying image generation mode for the same model")
-		if pricing, ok = s.pricingData[makeKeyNormalized(model, provider, imageMode)]; ok {
+		if pricing, ok = s.pricingData.Get(makeKeyNormalized(model, provider, imageMode)); ok {
 			return &pricing, true
 		}
 		if provider == string(schemas.Gemini) {
-			if pricing, ok = s.pricingData[makeKeyNormalized(model, "vertex", imageMode)]; ok {
+			if pricing, ok = s.pricingData.Get(makeKeyNormalized(model, "vertex", imageMode)); ok {
 				return &pricing, true
 			}
 		}
 		// Vertex "publisher/model" form, matching the prefix strip above
 		if provider == string(schemas.Vertex) && strings.Contains(model, "/") {
-			if pricing, ok = s.pricingData[makeKeyNormalized(strings.SplitN(model, "/", 2)[1], provider, imageMode)]; ok {
+			if pricing, ok = s.pricingData.Get(makeKeyNormalized(strings.SplitN(model, "/", 2)[1], provider, imageMode)); ok {
 				return &pricing, true
 			}
 		}
@@ -2931,13 +2952,13 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 	// 2. Try the base "container" model in chat mode (default rate when no memory-specific entry exists)
 	if requestType == schemas.ContainerCreateRequest {
 		s.logger.Debug("primary lookup failed, trying chat mode for container create pricing")
-		pricing, ok = s.pricingData[makeKeyNormalized(model, provider, normalizeRequestType(schemas.ChatCompletionRequest))]
+		pricing, ok = s.pricingData.Get(makeKeyNormalized(model, provider, normalizeRequestType(schemas.ChatCompletionRequest)))
 		if ok {
 			return &pricing, true
 		}
 		if model != "container" {
 			s.logger.Debug("memory-specific container pricing not found, falling back to base container entry")
-			pricing, ok = s.pricingData[makeKeyNormalized("container", provider, normalizeRequestType(schemas.ChatCompletionRequest))]
+			pricing, ok = s.pricingData.Get(makeKeyNormalized("container", provider, normalizeRequestType(schemas.ChatCompletionRequest)))
 			if ok {
 				return &pricing, true
 			}

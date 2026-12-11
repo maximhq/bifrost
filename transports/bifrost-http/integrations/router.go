@@ -1983,6 +1983,12 @@ func (g *GenericRouter) handleAsyncCreate(
 				newBifrostErrorWithCode(err, "failed to create async job", fasthttp.StatusBadRequest))
 			return
 		}
+		// The deployment requires a credential and the submit carried none.
+		if errors.Is(err, logstore.ErrAsyncJobNotAdmitted) {
+			g.sendError(ctx, bifrostCtx, config.ErrorConverter,
+				newBifrostErrorWithCode(err, "authentication is required to create an async job", fasthttp.StatusUnauthorized))
+			return
+		}
 		g.sendError(ctx, bifrostCtx, config.ErrorConverter,
 			newBifrostError(err, "failed to create async job"))
 		return
@@ -3910,11 +3916,12 @@ func applyPassthroughCallerAuth(bifrostCtx *schemas.BifrostContext, safeHeaders 
 }
 
 // PassthroughSafeHeaders returns the client headers a passthrough call may send upstream, lowercased,
-// and the caller's Authorization value separately: the caller's credentials, cookies, hop-by-hop
-// headers and Bifrost's own x-bf-* headers never leave the gateway. Authorization is returned on its
-// own because whether it is forwarded depends on the upstream (applyPassthroughCallerAuth).
+// and the caller's Authorization value separately. Headers excluded by the passthrough policy never
+// leave the gateway. Authorization is returned on its own because whether it is forwarded depends on
+// the upstream (applyPassthroughCallerAuth).
 func PassthroughSafeHeaders(ctx *fasthttp.RequestCtx) (map[string]string, string) {
 	safeHeaders := make(map[string]string)
+	var extraHeaderValues map[string][]string
 	var callerAuth string
 	ctx.Request.Header.All()(func(key, value []byte) bool {
 		keyStr := strings.ToLower(string(key))
@@ -3927,10 +3934,20 @@ func PassthroughSafeHeaders(ctx *fasthttp.RequestCtx) (map[string]string, string
 			if strings.HasPrefix(keyStr, "x-bf-") {
 				return true // drop internal gateway headers
 			}
+			if _, ok := safeHeaders[keyStr]; ok {
+				if extraHeaderValues == nil {
+					extraHeaderValues = make(map[string][]string)
+				}
+				extraHeaderValues[keyStr] = append(extraHeaderValues[keyStr], string(value))
+				return true
+			}
 			safeHeaders[keyStr] = string(value)
 		}
 		return true
 	})
+	for key, values := range extraHeaderValues {
+		safeHeaders[key] += ", " + strings.Join(values, ", ")
+	}
 	return safeHeaders, callerAuth
 }
 

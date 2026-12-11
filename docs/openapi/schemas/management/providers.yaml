@@ -147,6 +147,26 @@ VertexKeyConfig:
       type: boolean
       default: false
       description: Send each request's prompt_cache_key to Gemini models as session_id. Vertex routes requests with the same session ID to one replica, so they reuse its implicit cache. Enable only if Google has turned on session routing for this key's project.
+    batch_gcs_config:
+      type: object
+      description: >-
+        Cloud Storage buckets this key serves for Vertex file and batch operations. A key that lists
+        buckets serves only those buckets, and only objects inside an entry's prefix when one is set.
+        A key that lists none accepts whichever bucket the request names.
+      properties:
+        buckets:
+          type: array
+          items:
+            type: object
+            properties:
+              bucket_name:
+                type: string
+              prefix:
+                type: string
+                description: GCS object name prefix. Names a folder, so "jobs" and "jobs/" both mean objects under "jobs/".
+            required: [bucket_name]
+            additionalProperties: false
+      additionalProperties: false
     aws_workload_identity:
       type: object
       description: >-
@@ -217,6 +237,9 @@ BedrockKeyConfig:
                 type: string
               is_default:
                 type: boolean
+        allow_any_bucket:
+          type: boolean
+          description: With no buckets listed, let virtual-key callers name any S3 bucket the key's credentials reach. Without it, a key that lists no buckets refuses every caller-named S3 location for virtual-key requests. Has no effect on a key that lists buckets.
 
 SageMakerKeyConfig:
   type: object
@@ -551,6 +574,17 @@ Key:
     use_openai_endpoints:
       type: boolean
       description: Whether to use OpenAI-compatible endpoints for this key
+    disable_content_logging:
+      type: [boolean, 'null']
+      description: >
+        The provider key's own content-logging decision. Omit or null to inherit. The key sits in the
+        credential tier with the virtual key and access profile, below the business unit, team and user, so
+        any of those that decides outranks it; inside the tier, any that says true wins. Stamped when the
+        key is selected; once a request has been sent on a key that says true, a retry onto another key does
+        not turn content back on. true also strips content from OpenTelemetry export for this traffic; false
+        never loosens a connector's own disable_content_logging. When
+        client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request
+        header still takes precedence for the log store.
     service_tier:
       type: string
       nullable: true
