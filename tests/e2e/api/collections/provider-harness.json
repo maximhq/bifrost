@@ -393058,6 +393058,210 @@
               }
             }
           ]
+        },
+        {
+          "name": "Prisma transcription fixture complete JSON",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "gnani/prisma-v3.0",
+                  "type": "text"
+                },
+                {
+                  "key": "language",
+                  "value": "indic-auto",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/realtime/testdata/ask-weather.wav",
+                  "type": "file"
+                },
+                {
+                  "key": "response_format",
+                  "value": "json",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.environment.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "pm.test('Transcript text', () => pm.expect(pm.response.json().text).to.equal('Weather in Paris'));",
+                  "pm.test('Complete result', () => pm.expect(pm.response.json()).not.to.have.property('truncated'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Prisma transcription fixture partial JSON",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "gnani/prisma-v3.0",
+                  "type": "text"
+                },
+                {
+                  "key": "language",
+                  "value": "indic-auto",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/realtime/testdata/ask-weather.wav",
+                  "type": "file"
+                },
+                {
+                  "key": "response_format",
+                  "value": "json",
+                  "type": "text"
+                },
+                {
+                  "key": "prompt",
+                  "value": "fixture-partial",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.environment.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "pm.test('Transcript text', () => pm.expect(pm.response.json().text).to.equal('partial weather'));",
+                  "pm.test('Partial result is marked', () => pm.expect(pm.response.json().truncated).to.equal(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[EXPECT-500] Prisma transcription fixture partial text",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "gnani/prisma-v3.0",
+                  "type": "text"
+                },
+                {
+                  "key": "language",
+                  "value": "indic-auto",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/realtime/testdata/ask-weather.wav",
+                  "type": "file"
+                },
+                {
+                  "key": "response_format",
+                  "value": "text",
+                  "type": "text"
+                },
+                {
+                  "key": "prompt",
+                  "value": "fixture-partial",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.environment.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 500', () => pm.expect(pm.response.code, pm.response.text()).to.equal(500));",
+                  "pm.test('Partial text returns an actionable error', () => pm.expect(pm.response.json().error.message).to.include('partial transcript'));"
+                ]
+              }
+            }
+          ]
         }
       ],
       "description": "Run Evon requests sequentially for accounts with a single concurrent request. The wire assertions use the integration config's raw request visibility. Streaming search cases require a search-enabled key or a gateway pointed at a fixture that emits Evon source frames."

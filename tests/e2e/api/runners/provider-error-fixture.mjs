@@ -148,7 +148,7 @@ const server = http.createServer((req, res) => {
 	// Audio with no speech makes OpenAI answer a text, srt or vtt transcription with 200 and an empty or
 	// newline-only body. upstream-transcribe-empty answers "" and upstream-transcribe-newline answers "\n"; a
 	// JSON format gets the same empty body, which the gateway must still reject as there is nothing to decode.
-	if (req.method === "POST" && path === "/v1/audio/transcriptions") {
+	if (req.method === "POST" && (path === "/v1/audio/transcriptions" || path === "/stt/v3")) {
 		const chunks = [];
 		req.on("data", (c) => chunks.push(c));
 		req.on("end", () => {
@@ -157,6 +157,13 @@ const server = http.createServer((req, res) => {
 				const m = form.match(new RegExp(`name="${name}"\\r\\n\\r\\n([^\\r]*)\\r\\n`));
 				return m ? m[1] : "";
 			};
+			if (path === "/stt/v3") {
+				if (req.headers["x-api-key-id"] !== "test-key") {
+					return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
+				}
+				const truncated = field("previous_text") === "fixture-partial";
+				return send(200, {}, JSON.stringify({ success: true, transcript: truncated ? "partial weather" : "Weather in Paris", truncated }));
+			}
 			const model = field("model");
 			hits[model] = (hits[model] || 0) + 1;
 			if (req.headers.authorization !== "Bearer test-key") {

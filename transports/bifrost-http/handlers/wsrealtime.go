@@ -652,6 +652,16 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 	}
 }
 
+func realtimeBootstrapText(buffered []realtimeWebSocketFrame) [][]byte {
+	var frames [][]byte
+	for _, f := range buffered {
+		if f.messageType == ws.TextMessage {
+			frames = append(frames, f.data)
+		}
+	}
+	return frames
+}
+
 // openRealtimeUpstream uses the provider's own transport when it has one, else a pooled WebSocket.
 func (h *WSRealtimeHandler) openRealtimeUpstream(
 	bifrostCtx *schemas.BifrostContext,
@@ -671,27 +681,22 @@ func (h *WSRealtimeHandler) openRealtimeUpstream(
 		return upstream, func() { _ = upstream.Close() }, nil
 	}
 
-	var bootstrap [][]byte
-	if native == nil {
-		for _, frame := range buffered {
-			if frame.messageType == ws.TextMessage {
-				bootstrap = append(bootstrap, frame.data)
-			}
-		}
-		if connector, ok := rtProvider.(schemas.RealtimeBootstrapConnector); ok {
-			upstream, err := connector.ConnectRealtimeWithBootstrap(bifrostCtx, key, model, intent, bootstrap, sessionDialer(h.config, h.pool, providerKey, key))
-			if err != nil {
-				return nil, nil, err
-			}
-			return upstream, func() { _ = upstream.Close() }, nil
-		}
-	}
 	var wsURL string
 	var urlErr *schemas.BifrostError
 	if native != nil {
 		wsURL = native.url
-	} else if dialer, ok := rtProvider.(schemas.RealtimeBootstrapDialer); ok && len(bootstrap) > 0 {
-		wsURL, urlErr = dialer.RealtimeWebSocketURLForBootstrap(bifrostCtx, key, model, intent, bootstrap)
+	} else if connector, ok := rtProvider.(schemas.RealtimeBootstrapConnector); ok {
+		upstream, err := connector.ConnectRealtimeWithBootstrap(bifrostCtx, key, model, intent, realtimeBootstrapText(buffered), sessionDialer(h.config, h.pool, providerKey, key))
+		if err != nil {
+			return nil, nil, err
+		}
+		return upstream, func() { _ = upstream.Close() }, nil
+	} else if dialer, ok := rtProvider.(schemas.RealtimeBootstrapDialer); ok && len(buffered) > 0 {
+		if frames := realtimeBootstrapText(buffered); len(frames) > 0 {
+			wsURL, urlErr = dialer.RealtimeWebSocketURLForBootstrap(bifrostCtx, key, model, intent, frames)
+		} else {
+			wsURL, urlErr = rtProvider.RealtimeWebSocketURL(bifrostCtx, key, model, intent)
+		}
 	} else {
 		wsURL, urlErr = rtProvider.RealtimeWebSocketURL(bifrostCtx, key, model, intent)
 	}

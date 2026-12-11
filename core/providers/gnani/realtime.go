@@ -17,9 +17,10 @@ var (
 )
 
 type prismaSettings struct {
-	rate           int
-	language       string
-	requestedModel string
+	rate             int
+	language         string
+	requestedModel   string
+	bootstrapUpdates int
 }
 
 type prismaHandshakeKey struct{}
@@ -47,25 +48,25 @@ type prismaUpdateFrame struct {
 }
 
 // apply merges GA and legacy settings, including settings that arrive before the frame naming the model.
-func (s *prismaSettings) apply(frame []byte) error {
+func (s *prismaSettings) apply(frame []byte) (bool, error) {
 	var update prismaUpdateFrame
 	if err := schemas.Unmarshal(frame, &update); err != nil {
-		return err
+		return false, err
 	}
 	if update.Type != "session.update" && update.Type != "transcription_session.update" {
-		return nil
+		return false, nil
 	}
 	session := update.Session
 	input := session.Audio.Input
 	if (session.InputAudioFormat != "" && session.InputAudioFormat != "pcm16") || (input.Format.Type != "" && input.Format.Type != "audio/pcm") {
-		return errors.New("expected mono signed 16-bit PCM audio for Prisma")
+		return false, errors.New("expected mono signed 16-bit PCM audio for Prisma")
 	}
 	if input.Format.Rate != nil {
 		switch *input.Format.Rate {
 		case 8000, 16000, 44100, 48000:
 			s.rate = *input.Format.Rate
 		default:
-			return errors.New("supported Prisma PCM rates are 8000, 16000, 44100 and 48000 Hz")
+			return false, errors.New("supported Prisma PCM rates are 8000, 16000, 44100 and 48000 Hz")
 		}
 	}
 	options := input.Transcription
@@ -74,14 +75,14 @@ func (s *prismaSettings) apply(frame []byte) error {
 	}
 	if options.Model != "" {
 		if s.requestedModel != "" && options.Model != s.requestedModel {
-			return errors.New("open a new Prisma session to change the model")
+			return false, errors.New("open a new Prisma session to change the model")
 		}
 		s.requestedModel = options.Model
 	}
 	if options.Language != nil {
 		s.language = *options.Language
 	}
-	return nil
+	return true, nil
 }
 
 func (provider *GnaniProvider) SupportsRealtimeAPI() bool { return true }
@@ -112,8 +113,12 @@ func (provider *GnaniProvider) ConnectRealtimeWithBootstrap(ctx *schemas.Bifrost
 	}
 	settings := prismaSettings{rate: 16000}
 	for _, frame := range frames {
-		if err := settings.apply(frame); err != nil {
+		applied, err := settings.apply(frame)
+		if err != nil {
 			return nil, providerUtils.NewBifrostBadRequestError(err.Error())
+		}
+		if applied {
+			settings.bootstrapUpdates++
 		}
 	}
 	lang, err := prismaLanguage(model, settings.language)
