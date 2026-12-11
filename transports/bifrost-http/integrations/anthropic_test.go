@@ -1215,7 +1215,23 @@ func TestIsClaudeModel_CustomBaseProviderType(t *testing.T) {
 	}
 }
 
+func TestResponsePassthroughActive_CustomAnthropicMCPToolsFalse(t *testing.T) {
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.Anthropic)
+	ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+	ctx.SetValue(schemas.BifrostContextKeyMCPAddedTools, []string{"mcp-tool"})
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+
+	if responsePassthroughActive(ctx, "my-anthropic-proxy", "glm-5", "glm-5") {
+		t.Fatal("expected responsePassthroughActive=false when UseRawRequestBody is explicitly false (MCP tools)")
+	}
+}
+
 func TestCheckAnthropicPassthroughWithStore_CustomAnthropicProvider(t *testing.T) {
+	schemas.RegisterKnownProvider("my-anthropic-proxy")
+	t.Cleanup(func() { schemas.UnregisterKnownProvider("my-anthropic-proxy") })
+
 	reqCtx := &fasthttp.RequestCtx{}
 	reqCtx.Request.Header.SetMethod(fasthttp.MethodPost)
 	reqCtx.Request.Header.Set("user-agent", "claude-code/1.0")

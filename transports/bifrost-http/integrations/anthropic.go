@@ -446,17 +446,9 @@ func checkAnthropicPassthroughWithStore(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 	headers := extractHeadersFromRequest(ctx)
 	schemas.ExtractAndSetUserAgentFromHeaders(headers, bifrostCtx)
 
-	if bifrostCtx != nil && handlerStore != nil {
-		lookupProvider := provider
-		if lookupProvider == "" {
-			if prefix, _, ok := strings.Cut(model, "/"); ok && prefix != "" {
-				lookupProvider = schemas.ModelProvider(prefix)
-			}
-		}
-		if lookupProvider != "" {
-			if base, _, ok := handlerStore.GetCustomProviderPassthrough(lookupProvider); ok && base == schemas.Anthropic {
-				bifrostCtx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.Anthropic)
-			}
+	if bifrostCtx != nil && handlerStore != nil && provider != "" && !bifrost.IsStandardProvider(provider) {
+		if base, _, ok := handlerStore.GetCustomProviderPassthrough(provider); ok && base == schemas.Anthropic {
+			bifrostCtx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.Anthropic)
 		}
 	}
 
@@ -518,6 +510,10 @@ func checkAnthropicPassthroughWithStore(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			schemas.BifrostContextKeyRawRequestBodyTextRewriter,
 			schemas.RawRequestBodyTextRewriter(rewriteAnthropicRawRequestBody),
 		)
+	} else if bifrostCtx != nil && provider != "" && bifrost.IsStandardProvider(provider) {
+		// Standard providers (Bedrock, OpenAI, Vertex, etc.) that do not qualify for
+		// passthrough go out typed, so avoid retaining/copying raw request bytes downstream.
+		bifrostCtx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
 	}
 	return nil
 }
@@ -723,11 +719,6 @@ func mustConvertInPassthrough(resp *schemas.BifrostResponsesStreamResponse) bool
 // sniffing names: an alias labelled "claude-opus" may well point at an OpenAI model, and passing an
 // OpenAI Responses body back to an Anthropic client yields a malformed (HTTP 200) response.
 func isClaudeModel(ctx *schemas.BifrostContext, model, alias, provider string) bool {
-	if ctx != nil {
-		if base, ok := ctx.Value(schemas.BifrostContextKeyBaseProviderType).(schemas.ModelProvider); ok && base == schemas.Anthropic {
-			return true
-		}
-	}
 	switch provider {
 	case string(schemas.Anthropic):
 		return true
@@ -743,6 +734,12 @@ func isClaudeModel(ctx *schemas.BifrostContext, model, alias, provider string) b
 			schemas.IsAnthropicModelFamily(ctx, candidate)
 	case "":
 		return schemas.IsAnthropicModel(model) || schemas.IsAnthropicModel(alias)
+	default:
+		if ctx != nil {
+			if base, ok := ctx.Value(schemas.BifrostContextKeyBaseProviderType).(schemas.ModelProvider); ok && base == schemas.Anthropic {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -809,8 +806,8 @@ func CreateAnthropicCountTokensRouteConfigs(pathPrefix string, handlerStore lib.
 				return anthropic.ToAnthropicChatCompletionError(err)
 			},
 			PreCallback: func(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) error {
-			return checkAnthropicPassthroughWithStore(ctx, bifrostCtx, req, handlerStore)
-		},
+				return checkAnthropicPassthroughWithStore(ctx, bifrostCtx, req, handlerStore)
+			},
 		},
 	}
 }

@@ -4994,3 +4994,26 @@ func TestBuildAnthropicResponsesRequestBody_CustomBaseProviderRawPassthrough(t *
 		t.Fatalf("output_config.effort = %q, want high", got)
 	}
 }
+
+func TestStripUnsupportedFieldsFromRawBody_VertexUnknownModelPreservesEffort(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+
+	raw := []byte(`{"model":"publisher-custom-model","max_tokens":1024,"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`)
+	req := &schemas.BifrostResponsesRequest{
+		Provider:       schemas.Vertex,
+		Model:          "publisher-custom-model",
+		RawRequestBody: raw,
+		Input:          makeSimpleInput("hi"),
+	}
+	out, bifrostErr := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{
+		Provider: schemas.Vertex,
+		Model:    "publisher-custom-model",
+	})
+	if bifrostErr != nil {
+		t.Fatalf("unexpected error: %+v", bifrostErr)
+	}
+	if got := gjson.GetBytes(out, "output_config.effort").String(); got != "high" {
+		t.Fatalf("output_config.effort = %q, want high", got)
+	}
+}

@@ -12586,8 +12586,8 @@ func TestEnableAnthropicPassthroughForCustomBaseProvider(t *testing.T) {
 		ctxTools.SetValue(schemas.BifrostContextKeyMCPAddedTools, []string{"mcp-tool"})
 
 		enableAnthropicPassthroughForCustomBaseProvider(ctxTools, schemas.Anthropic, customAnthropicCfg, newReqWithRaw())
-		if got, _ := ctxTools.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); got {
-			t.Fatal("expected UseRawRequestBody=false when MCP added tools")
+		if got, set := ctxTools.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !set || got {
+			t.Fatalf("expected UseRawRequestBody explicitly set to false when MCP added tools, got set=%v val=%v", set, got)
 		}
 
 		ctxInstr := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -12595,8 +12595,19 @@ func TestEnableAnthropicPassthroughForCustomBaseProvider(t *testing.T) {
 		ctxInstr.SetValue(schemas.BifrostContextKeyMCPInstructionsInjected, true)
 
 		enableAnthropicPassthroughForCustomBaseProvider(ctxInstr, schemas.Anthropic, customAnthropicCfg, newReqWithRaw())
-		if got, _ := ctxInstr.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); got {
-			t.Fatal("expected UseRawRequestBody=false when MCP injected instructions")
+		if got, set := ctxInstr.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !set || got {
+			t.Fatalf("expected UseRawRequestBody explicitly set to false when MCP injected instructions, got set=%v val=%v", set, got)
+		}
+	})
+
+	t.Run("skips when pre-hook mutated typed request", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+		ctx.SetValue(customAnthropicPreHookMutatedKey, true)
+
+		enableAnthropicPassthroughForCustomBaseProvider(ctx, schemas.Anthropic, customAnthropicCfg, newReqWithRaw())
+		if got, set := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !set || got {
+			t.Fatalf("expected UseRawRequestBody explicitly set to false when pre-hook mutated request, got set=%v val=%v", set, got)
 		}
 	})
 
