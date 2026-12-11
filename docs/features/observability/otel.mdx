@@ -781,6 +781,16 @@ For US Cloud use `https://us1.cetra.sh/v1/traces`, or `http://localhost:8080/v1/
 </Tab>
 </Tabs>
 
+<Note>
+Bifrost and `cetra serve` both listen on port 8080 by default. To run them on the same machine, start cetra on another port and use that port in the collector URL:
+
+```bash
+CETRA_HTTP_ADDR=:8081 CETRA_PUBLIC_URL=http://localhost:8081 cetra serve
+```
+
+The collector URL is then `http://localhost:8081/v1/traces`.
+</Note>
+
 Set the environment variable with your cetra project API key:
 
 ```bash
