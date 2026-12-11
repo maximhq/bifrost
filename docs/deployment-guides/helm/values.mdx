@@ -178,6 +178,40 @@ ingress:
         - bifrost.yourdomain.com
 ```
 
+### Gateway API (HTTPRoute)
+
+An alternative to the Ingress for clusters running a Gateway API implementation (Envoy Gateway, Istio, Cilium, Traefik, ...). The chart renders an `HTTPRoute` that attaches to an existing Gateway; TLS is terminated by the Gateway listener, and that listener must allow routes from the release namespace (`allowedRoutes`).
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `httpRoute.enabled` | Render the HTTPRoute | `false` |
+| `httpRoute.apiVersion` | HTTPRoute API version | `gateway.networking.k8s.io/v1` |
+| `httpRoute.parentRefs` | Gateways to attach to, each with a `name` and optionally `namespace` and `sectionName` (the listener). **Required** when enabled | unset |
+| `httpRoute.hostnames` | Hostnames the route matches; wildcards such as `*.example.com` are allowed | unset (every hostname of the listener) |
+| `httpRoute.annotations` | HTTPRoute annotations | `{}` |
+| `httpRoute.labels` | Extra labels, merged over the chart labels | `{}` |
+| `httpRoute.rules` | Rules sent to the Bifrost service, each taking `name`, `matches`, `filters` and `timeouts`. A rule with a `RequestRedirect` filter redirects and has no backend | one `PathPrefix /` rule |
+
+```yaml
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: shared-gateway
+      namespace: gateway-system
+      sectionName: https
+  hostnames:
+    - bifrost.yourdomain.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      timeouts:
+        request: "0s"   # no total timeout, for streamed responses and /ws
+```
+
+Use `matches` to expose only some paths (for example the UI and management API, not inference or `/metrics`), as `ingress.hosts[].paths` does for the Ingress. Other rule keys, such as `backendRefs`, are refused by the chart's schema: the backend is always the Bifrost service.
+
 ### Probes
 
 | Parameter | Description | Default |
@@ -429,6 +463,7 @@ A quick-reference table of the most commonly used top-level parameters:
 | `bifrost.loadBalancer.enabled` | Render `load_balancer_config` from the `bifrost.loadBalancer.*` keys *(enterprise only)*. See [Adaptive Routing settings](/enterprise/adaptive-routing/overview#settings) | `false` |
 | `bifrost.circuitBreakerConfig` | Circuit breaker policies, rendered as `circuit_breaker_config` *(enterprise only)*. See [Circuit Breaker](/enterprise/circuit-breaker) | unset |
 | `ingress.enabled` | Enable ingress | `false` |
+| `httpRoute.enabled` | Expose Bifrost with a Gateway API `HTTPRoute` (needs `httpRoute.parentRefs`) | `false` |
 | `autoscaling.enabled` | Enable HPA | `false` |
 
 ### Secret Reference Parameters
