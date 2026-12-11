@@ -164,7 +164,7 @@ Nace uses the [TypeSafe question and state conversion](/providers/supported-prov
 
 Upstream HTTP status codes are preserved. Nace's `error.message` maps to the Bifrost error message, and `error.type` maps to its type when present. Shared provider error handling retains `Retry-After` for retry scheduling.
 
-Invalid converted requests, including malformed inline images and `box` questions, return HTTP 400 with `caller_invalid_request` before an upstream call. When raw responses are enabled, non-JSON upstream errors are retained as strings so the gateway error remains valid JSON.
+Invalid converted requests, including malformed inline images and `box` questions, return HTTP 400 with `caller_invalid_request` before an upstream call. Raw capture settings apply to decision and model-list errors. In `errors_only` mode, a failed decision conversion can capture the decoded upstream response even when the upstream HTTP status is 200. Non-JSON errors are retained as strings.
 
 ## Model Naming
 
@@ -175,7 +175,7 @@ curl -sS https://console.nace.ai/v1/models -H "Authorization: Bearer $NACE_API_K
   jq '.models[] | {name, alias_for}'
 ```
 
-A row with `alias_for` names a redirect. The live catalog currently points `drex-latest` to `drex-max-v2` and the retired `drex-v2.0` to `drex-max-v1.2`. The gateway preserves the requested native ID when forwarding a decision. Other models and previews depend on the key. For installations whose datasheet lacks Drex Max v2, the repository’s `examples/configs/withnacedecisions/config.json` includes its pricing and input limit.
+A row with `alias_for` names a redirect. The live catalog currently points `drex-latest` to `drex-max-v2` and the retired `drex-v2.0` to `drex-max-v1.2`. The gateway forwards the requested native ID. When Drex resolves it to a different model, Bifrost uses the serving model’s datasheet row for pricing and preserves the requested alias in the route record. Other models and previews depend on the key. For installations whose datasheet lacks Drex Max v2, the repository’s `examples/configs/withnacedecisions/config.json` includes its pricing and input limit.
 
 ## Complexity Router
 
