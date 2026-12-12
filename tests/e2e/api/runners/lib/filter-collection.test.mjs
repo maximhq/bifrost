@@ -44,11 +44,13 @@ const rowNames = (collection) => {
 const scratch = mkdtempSync(join(tmpdir(), "filter-collection-"));
 const partitions = {};
 let machgenRows;
+let coreweaveRows;
 try {
   const augmented = join(scratch, "augmented.json");
   execFileSync("node", [AUGMENT, "--source", SOURCE, "--out", augmented], { stdio: "pipe" });
   machgenRows = rowNames(JSON.parse(readFileSync(augmented, "utf8"))).filter((n) => n.includes("MachGen Provider Coverage"));
-  for (const provider of ["machgen", "minimax", "replicate", "runware", "gemini", "openai"]) {
+  coreweaveRows = rowNames(JSON.parse(readFileSync(augmented, "utf8"))).filter((n) => n.includes("CoreWeave Forge provider"));
+  for (const provider of ["machgen", "minimax", "replicate", "runware", "gemini", "openai", "coreweave_forge"]) {
     const out = join(scratch, `${provider}.json`);
     execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", provider], { stdio: "pipe" });
     partitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8")));
@@ -77,6 +79,17 @@ test("MachGen rows stay out of the partitions their model ids name", () => {
     const leaked = machgenRows.filter((n) => partitions[provider].includes(n));
     assert.deepEqual(leaked, [], `MachGen rows claimed by the ${provider} partition`);
   }
+});
+
+test("the coreweave_forge partition selects every CoreWeave Forge row", () => {
+  assert.ok(coreweaveRows.length > 0, "no rows found in the CoreWeave Forge provider folder");
+  const missing = coreweaveRows.filter((n) => !partitions.coreweave_forge.includes(n));
+  assert.deepEqual(missing, [], "CoreWeave Forge rows dropped from the coreweave_forge partition");
+});
+
+test("CoreWeave Forge rows stay out of the openai partition their model ids name", () => {
+  const leaked = coreweaveRows.filter((n) => partitions.openai.includes(n));
+  assert.deepEqual(leaked, [], "CoreWeave Forge rows claimed by the openai partition");
 });
 
 // A Files API call on the OpenAI-compatible route names its real provider in a "provider" form

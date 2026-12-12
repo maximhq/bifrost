@@ -90,6 +90,9 @@
           "        var cohereContent = j.message.content;",
           "        var cohereHasText = typeof cohereContent === 'string' ? cohereContent.length > 0 : Array.isArray(cohereContent) && cohereContent.some(function (c) { return c && ((c.type === 'text' && c.text) || (c.type === 'thinking' && c.thinking)); });",
           "        hasContent = cohereHasText || (Array.isArray(j.message.tool_calls) && j.message.tool_calls.length > 0);",
+          "    } else if (j.object === 'text_completion' && j.choices && j.choices[0] && typeof j.choices[0].text === 'string') {",
+          "        shape = 'openai-text-completion';",
+          "        hasContent = j.choices[0].text.length > 0;",
           "    } else if (j.choices && j.choices[0] && j.choices[0].message) {",
           "        shape = 'openai-chat-completion';",
           "        hasContent = !!(j.choices[0].message.content || (j.choices[0].message.tool_calls && j.choices[0].message.tool_calls.length));",
@@ -392356,6 +392359,408 @@
               }
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "451. CoreWeave Forge provider (coreweave_forge provider)",
+      "description": "CoreWeave Forge is reached through its OpenAI-compatible serverless inference API for chat completions (sync, streaming, tools, structured outputs, vision, reasoning), text completions (sync and streaming), Responses (through chat completions), and list models. Keys support optional non-secret coreweave_forge_key_config.project routing metadata, and flat-shaped upstream errors surface their provider message. These cases pin chat completions, streaming, text completions, reasoning, flat upstream 404 error messaging, and provider key project config round-tripping.",
+      "item": [
+        {
+          "name": "/v1/chat/completions - answer through the CoreWeave Forge chat API - coreweave_forge/meta-llama/Llama-3.3-70B-Instruct",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('answer served by coreweave_forge with usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.choices[0].message.content, 'empty content: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('coreweave_forge');",
+                  "  pm.expect(j.usage.total_tokens, 'usage missing').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/meta-llama/Llama-3.3-70B-Instruct\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 * 23? Answer with just the number.\"\n    }\n  ],\n  \"max_tokens\": 64\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions stream - SSE chunks end with a finish_reason - coreweave_forge/meta-llama/Llama-3.3-70B-Instruct",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('stream completes', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(text, 'no SSE data lines').to.include('data:');",
+                  "  pm.expect(text, 'no finish_reason in stream').to.match(/\"finish_reason\":\"(stop|length)\"/);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/meta-llama/Llama-3.3-70B-Instruct\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one short sentence.\"\n    }\n  ],\n  \"max_tokens\": 32,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/completions - text completion served by CoreWeave Forge - coreweave_forge/meta-llama/Llama-3.3-70B-Instruct",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('text completion served by coreweave_forge', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.choices[0].text, 'empty text: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('coreweave_forge');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/meta-llama/Llama-3.3-70B-Instruct\",\n  \"prompt\": \"The capital of France is\",\n  \"max_tokens\": 16\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions reasoning - reasoning effort populates reasoning field - coreweave_forge/openai/gpt-oss-120b",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('reasoning served by coreweave_forge', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.extra_fields.provider).to.eql('coreweave_forge');",
+                  "  pm.expect(j.choices[0].message.reasoning, 'missing reasoning: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.choices[0].message.content, 'empty content: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/openai/gpt-oss-120b\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 13 + 29? Answer concisely.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"max_tokens\": 256\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-404] /v1/chat/completions - flat upstream error surfaces provider message - coreweave_forge/nope/nope",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('flat upstream 404 surfaces non-generic provider error message', function () {",
+                  "  pm.expect(pm.response.code, 'expected 404: ' + pm.response.text()).to.eql(404);",
+                  "  var j = pm.response.json();",
+                  "  var msg = j && j.error && j.error.message;",
+                  "  pm.expect(msg, 'missing error.message: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(msg, 'generic fallback error message: ' + msg).to.not.match(/provider API error \\(status/);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"coreweave_forge/nope/nope\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "POST /api/providers/coreweave_forge/keys - create key with coreweave_forge_key_config.project - coreweave_forge",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('cwForgeKeyId');",
+                  "pm.collectionVariables.set('cwForgeKeyName', 'harness-cw-forge-project-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('coreweave_forge key created with unredacted project config', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.id, 'missing key id: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.coreweave_forge_key_config && j.coreweave_forge_key_config.project, 'project missing on create: ' + pm.response.text()).to.eql('acme-team/forge-proj');",
+                  "  pm.collectionVariables.set('cwForgeKeyId', j.id);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"{{cwForgeKeyName}}\",\n  \"value\": \"cw-forge-roundtrip-test-key\",\n  \"models\": [],\n  \"weight\": 1,\n  \"enabled\": false,\n  \"coreweave_forge_key_config\": {\n    \"project\": \"acme-team/forge-proj\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/coreweave_forge/keys",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "coreweave_forge",
+                "keys"
+              ]
+            }
+          }
+        },
+        {
+          "name": "GET /api/providers/coreweave_forge/keys - shows coreweave_forge_key_config.project unredacted - coreweave_forge",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('GET key returns coreweave_forge_key_config.project unredacted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.coreweave_forge_key_config && j.coreweave_forge_key_config.project, 'project missing or redacted on GET: ' + pm.response.text()).to.eql('acme-team/forge-proj');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/coreweave_forge/keys/{{cwForgeKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "coreweave_forge",
+                "keys",
+                "{{cwForgeKeyId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "PUT /api/providers/coreweave_forge/keys - partial update preserves coreweave_forge_key_config.project - coreweave_forge",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('partial update keeps coreweave_forge_key_config.project', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.weight, 'weight not updated: ' + pm.response.text()).to.eql(0.5);",
+                  "  pm.expect(j.coreweave_forge_key_config && j.coreweave_forge_key_config.project, 'project dropped on partial update: ' + pm.response.text()).to.eql('acme-team/forge-proj');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"{{cwForgeKeyName}}\",\n  \"weight\": 0.5\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/coreweave_forge/keys/{{cwForgeKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "coreweave_forge",
+                "keys",
+                "{{cwForgeKeyId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "DELETE /api/providers/coreweave_forge/keys - cleanup coreweave_forge_key_config test key - coreweave_forge",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('cwForgeKeyId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('cleanup deletes coreweave_forge test key', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  pm.collectionVariables.unset('cwForgeKeyId');",
+                  "  pm.collectionVariables.unset('cwForgeKeyName');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/coreweave_forge/keys/{{cwForgeKeyId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "coreweave_forge",
+                "keys",
+                "{{cwForgeKeyId}}"
+              ]
+            }
+          }
         }
       ]
     }
