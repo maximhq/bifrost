@@ -66,7 +66,7 @@
           "// Management API (/api/...), OAuth (/oauth2/...) and client gateway sign-in, settings and telemetry (/gateway/<client>/... outside /v1/messages) responses carry no inference content, so the shape check does not apply to them; those rows assert their own bodies.",
           "// Rows tagged [NO-CONTENT] expect an empty reply (a provider refusal) and assert their own bodies.",
           "var __skipShape = __rn.indexOf('[NO-CONTENT]') !== -1 || __u.indexOf('/health') !== -1 || __u.indexOf('/.well-known/') !== -1 || __u.indexOf('/api/') !== -1 || __u.indexOf('/oauth2/') !== -1 || (__u.indexOf('/gateway/') !== -1 && __u.indexOf('/v1/messages') === -1) || (__u.indexOf('/files/') !== -1 && (__u.indexOf('/content?') !== -1 || __u.slice(-8) === '/content')) || __u.indexOf('storage.googleapis.com') !== -1 || __u.indexOf('batchPredictionJobs') !== -1 || (__u.indexOf('/genai/v1beta/batches/') !== -1 && __u.indexOf(':cancel') !== -1) || (__u.indexOf('cachedContents') !== -1 && (pm.request.method !== 'GET' || __u.indexOf('/cachedContents/') !== -1)) || __u.indexOf('/v1/containers') !== -1 || __u.indexOf('/upload/v1beta/files') !== -1 || (__u.indexOf('/genai/v1beta/files/') !== -1 && pm.request.method === 'DELETE') || (__u.indexOf('/model-invocation-job/') !== -1 && __u.slice(-5) === '/stop') || (__u.indexOf('/messages/batches/') !== -1 && __u.indexOf('/results') !== -1) || __u.indexOf('/bedrock_passthrough/') !== -1 || (__u.indexOf('/interactions/') !== -1 && pm.request.method === 'DELETE');",
-          "if (pm.response.code < 400 && !__skipShape && (pm.response.headers.get('content-type') || '').indexOf('text/event-stream') === -1 && (pm.response.headers.get('content-type') || '').indexOf('vnd.amazon.eventstream') === -1 && (pm.response.headers.get('content-type') || '').indexOf('audio/') === -1) {",
+          "if (pm.response.code < 400 && !__skipShape && (pm.response.headers.get('content-type') || '').indexOf('text/event-stream') === -1 && (pm.response.headers.get('content-type') || '').indexOf('vnd.amazon.eventstream') === -1 && (pm.response.headers.get('content-type') || '').indexOf('audio/') === -1 && !(__u.indexOf('/audio/speech') !== -1 && (pm.response.headers.get('content-type') || '').indexOf('application/octet-stream') !== -1)) {",
           "  pm.test('Response has content (text or tool_use)', function () {",
           "    var j;",
           "    try { j = pm.response.json(); } catch (e) {",
@@ -392356,6 +392356,460 @@
               }
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "490. xAI speech through /v1/tts and transcription through /v1/stt (xai audio) (PR #10265)",
+      "description": "xAI serves text to speech on POST /v1/tts (JSON body with text, language, voice_id and output_format.codec; raw audio back, no model field) and speech to text on POST /v1/stt (OpenAI-shaped multipart with the file field last; JSON back with text, language, duration and words named text). Before this change both operations returned UnsupportedOperationError for xai. The speech cases assert MP3 bytes on the native and OpenAI drop-in routes; the transcription cases send tests/e2e/api/fixtures/sample.mp3 (\"Hello, this is a sample test.\") and assert the transcript and duration usage in seconds. /v1/stt answers JSON only, so response_format text, srt and vtt are refused with a 400 before the request leaves the gateway: the shared OpenAI transcription handler would otherwise copy the JSON body verbatim into the transcript. Streaming speech and transcription stay unsupported (xAI offers them over WebSocket only). Case 490.6 asks for xAI's mulaw codec, which has no container: Bifrost serves it as application/octet-stream named speech.ulaw, not as audio/mpeg speech.mp3.",
+      "item": [
+        {
+          "name": "490.1 xai/grok-tts native /v1/audio/speech returns mp3 audio from /v1/tts (xai audio) - #10265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('native: 200 with mp3 audio bytes', function () {",
+                  "  pm.expect(pm.response.code, 'speech failed: ' + pm.response.text().slice(0, 500)).to.equal(200);",
+                  "  var ct = pm.response.headers.get('Content-Type') || '';",
+                  "  pm.expect(ct, 'content type').to.match(/audio|octet-stream/);",
+                  "  var bytes = pm.response.stream;",
+                  "  pm.expect(bytes.length, 'audio too small').to.be.above(2000);",
+                  "  var head = String.fromCharCode(bytes[0], bytes[1], bytes[2]);",
+                  "  var isMp3 = head === 'ID3' || (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0);",
+                  "  pm.expect(isMp3, 'body is not mp3: ' + head).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"xai/grok-tts\",\n  \"input\": \"Hello from xAI through Bifrost.\",\n  \"voice\": \"eve\",\n  \"response_format\": \"mp3\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          }
+        },
+        {
+          "name": "490.2 xai/grok-tts OpenAI drop-in /openai/v1/audio/speech returns mp3 audio from /v1/tts (xai audio) - #10265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('openai drop-in: 200 with mp3 audio bytes', function () {",
+                  "  pm.expect(pm.response.code, 'speech failed: ' + pm.response.text().slice(0, 500)).to.equal(200);",
+                  "  var ct = pm.response.headers.get('Content-Type') || '';",
+                  "  pm.expect(ct, 'content type').to.match(/audio|octet-stream/);",
+                  "  var bytes = pm.response.stream;",
+                  "  pm.expect(bytes.length, 'audio too small').to.be.above(2000);",
+                  "  var head = String.fromCharCode(bytes[0], bytes[1], bytes[2]);",
+                  "  var isMp3 = head === 'ID3' || (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0);",
+                  "  pm.expect(isMp3, 'body is not mp3: ' + head).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"xai/grok-tts\",\n  \"input\": \"Hello from xAI through Bifrost.\",\n  \"voice\": \"eve\",\n  \"response_format\": \"mp3\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          }
+        },
+        {
+          "name": "490.3 xai/grok-voice-transcribe-2.0 native /v1/audio/transcriptions returns the transcript with duration usage (xai audio) - #10265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.text();",
+                  "pm.test('native: 200 with the transcript', function () {",
+                  "  pm.expect(pm.response.code, 'transcription failed: ' + body.slice(0, 500)).to.equal(200);",
+                  "  var j = pm.response.json();",
+                  "  // sample.mp3 says \"Hello, this is a sample test.\"",
+                  "  pm.expect(j.text, 'transcript missing: ' + body.slice(0, 500)).to.match(/sample test/i);",
+                  "  pm.expect(j.usage, 'usage missing: ' + body.slice(0, 500)).to.be.an('object');",
+                  "  pm.expect(j.usage.type, 'usage type: ' + body.slice(0, 500)).to.equal('duration');",
+                  "  pm.expect(j.usage.seconds, 'usage seconds: ' + body.slice(0, 500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "xai/grok-voice-transcribe-2.0",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/e2e/api/fixtures/sample.mp3",
+                  "type": "file"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "490.4 xai/grok-voice-transcribe-2.0 OpenAI drop-in /openai/v1/audio/transcriptions returns the transcript (xai audio) - #10265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.text();",
+                  "pm.test('openai drop-in: 200 with the transcript', function () {",
+                  "  pm.expect(pm.response.code, 'transcription failed: ' + body.slice(0, 500)).to.equal(200);",
+                  "  var j = pm.response.json();",
+                  "  // sample.mp3 says \"Hello, this is a sample test.\"",
+                  "  pm.expect(j.text, 'transcript missing: ' + body.slice(0, 500)).to.match(/sample test/i);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "xai/grok-voice-transcribe-2.0",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/e2e/api/fixtures/sample.mp3",
+                  "type": "file"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] 490.5 xai/grok-voice-transcribe-2.0 native /v1/audio/transcriptions response_format text is refused before reaching xAI (xai audio) - #10265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.text();",
+                  "pm.test('text format: 400 naming the format, not the raw JSON as a transcript', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400: ' + body.slice(0, 500)).to.equal(400);",
+                  "  pm.expect(body, 'error should name the refused format').to.include('response_format text');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "xai/grok-voice-transcribe-2.0",
+                  "type": "text"
+                },
+                {
+                  "key": "response_format",
+                  "value": "text",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/e2e/api/fixtures/sample.mp3",
+                  "type": "file"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "490.6 xai/grok-tts native /v1/audio/speech mulaw returns headerless audio as speech.ulaw (xai audio) - #10265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('mulaw: 200 with headerless audio served as octet-stream speech.ulaw', function () {",
+                  "  pm.expect(pm.response.code, 'speech failed: ' + pm.response.text().slice(0, 500)).to.equal(200);",
+                  "  var ct = pm.response.headers.get('Content-Type') || '';",
+                  "  pm.expect(ct, 'mulaw has no container, so it is not audio/mpeg').to.include('application/octet-stream');",
+                  "  var cd = pm.response.headers.get('Content-Disposition') || '';",
+                  "  pm.expect(cd, 'attachment filename').to.include('speech.ulaw');",
+                  "  var bytes = pm.response.stream;",
+                  "  pm.expect(bytes.length, 'audio too small').to.be.above(2000);",
+                  "  var head = String.fromCharCode(bytes[0], bytes[1], bytes[2]);",
+                  "  // An MPEG audio frame header, not just its 11 sync bits: raw mu-law silence is 0xff bytes,",
+                  "  // which match the sync bits but carry the reserved bitrate index 15.",
+                  "  var b1 = bytes[1], b2 = bytes[2];",
+                  "  var mpegFrame = bytes[0] === 0xff && (b1 & 0xe0) === 0xe0 && ((b1 >> 3) & 3) !== 1 && ((b1 >> 1) & 3) !== 0 &&",
+                  "    (b2 >> 4) !== 0 && (b2 >> 4) !== 15 && ((b2 >> 2) & 3) !== 3;",
+                  "  var isMp3 = head === 'ID3' || mpegFrame;",
+                  "  pm.expect(isMp3, 'body must be raw mulaw, not mp3').to.be.false;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"xai/grok-tts\",\n  \"input\": \"Hello from xAI through Bifrost.\",\n  \"voice\": \"eve\",\n  \"response_format\": \"mulaw\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "491. xAI speech voice handling: the eve default without a voice, a 400 for multi-speaker voices (xai audio) (PR #10265)",
+      "description": "xAI's /v1/tts falls back to the eve voice and ToXAISpeechRequest sends voice_id eve when the request names none, but the /v1/audio/speech handler rejected every voice-less request except ElevenLabs with 'voice is required for speech completion' before it reached the provider. Before the fix 491.1 returned 400; after it, xAI answers with mp3 audio in the default voice. /v1/tts speaks with one voice, so a voice array (multi-speaker config) is refused as an invalid request instead of being read with the default voice: 491.2 and 491.3 send one on the native and OpenAI drop-in routes and expect the exact 400 before any call to xAI (before the fix the request reached xAI and was spoken in the eve voice).",
+      "item": [
+        {
+          "name": "491.1 xai/grok-tts native /v1/audio/speech without voice returns mp3 audio in the default voice (xai audio) - #10265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('native without voice: 200 with mp3 audio bytes, not a voice-required 400', function () {",
+                  "  pm.expect(pm.response.code, 'speech failed: ' + pm.response.text().slice(0, 500)).to.equal(200);",
+                  "  var ct = pm.response.headers.get('Content-Type') || '';",
+                  "  pm.expect(ct, 'content type').to.match(/audio|octet-stream/);",
+                  "  var bytes = pm.response.stream;",
+                  "  pm.expect(bytes.length, 'audio too small').to.be.above(2000);",
+                  "  var head = String.fromCharCode(bytes[0], bytes[1], bytes[2]);",
+                  "  var isMp3 = head === 'ID3' || (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0);",
+                  "  pm.expect(isMp3, 'body is not mp3: ' + head).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"xai/grok-tts\",\n  \"input\": \"Hello from xAI through Bifrost.\",\n  \"response_format\": \"mp3\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] 491.2 xai/grok-tts native /v1/audio/speech with a multi-speaker voice array is refused with 400 (xai audio) - #10265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('native multi-speaker: 400 invalid_request_error naming the unsupported voices', function () {",
+                  "  pm.expect(pm.response.code, 'expected a 400: ' + pm.response.text().slice(0, 500)).to.equal(400);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.is_bifrost_error, 'refused by Bifrost, not by xAI').to.equal(true);",
+                  "  pm.expect(body.error.type).to.equal('invalid_request_error');",
+                  "  pm.expect(body.error.message).to.equal('xai speech does not support multi-speaker voices');",
+                  "  pm.expect(body.extra_fields.provider).to.equal('xai');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"xai/grok-tts\",\n  \"input\": \"Hello from xAI through Bifrost.\",\n  \"voice\": [\n    { \"speaker\": \"A\", \"voice\": \"eve\" },\n    { \"speaker\": \"B\", \"voice\": \"rex\" }\n  ],\n  \"response_format\": \"mp3\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] 491.3 xai/grok-tts OpenAI drop-in /openai/v1/audio/speech with a multi-speaker voice array is refused with 400 (xai audio) - #10265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('drop-in multi-speaker: 400 invalid_request_error naming the unsupported voices', function () {",
+                  "  pm.expect(pm.response.code, 'expected a 400: ' + pm.response.text().slice(0, 500)).to.equal(400);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.error.type).to.equal('invalid_request_error');",
+                  "  pm.expect(body.error.message).to.equal('xai speech does not support multi-speaker voices');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"xai/grok-tts\",\n  \"input\": \"Hello from xAI through Bifrost.\",\n  \"voice\": [\n    { \"speaker\": \"A\", \"voice\": \"eve\" },\n    { \"speaker\": \"B\", \"voice\": \"rex\" }\n  ],\n  \"response_format\": \"mp3\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          }
         }
       ]
     }
