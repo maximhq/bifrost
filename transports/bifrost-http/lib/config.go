@@ -8909,8 +8909,8 @@ func (c *Config) liveProvider(provider schemas.ModelProvider) (*registry.Provide
 	return c.LiveStore.Collections.Providers.Get(string(provider))
 }
 
-// refreshProvider re-reads a provider and its keys from the config store into the live store.
-func (c *Config) refreshProvider(ctx context.Context, provider schemas.ModelProvider) error {
+// RefreshProvider re-reads a provider and its keys from the config store into the live store.
+func (c *Config) RefreshProvider(ctx context.Context, provider schemas.ModelProvider) error {
 	return c.refreshRef(ctx, "provider", livestore.Ref{Kind: livestore.KindProvider, ID: string(provider)})
 }
 
@@ -9972,6 +9972,15 @@ func (c *Config) FindPluginByName(name string) (schemas.BasePlugin, error) {
 // store from the row written. It writes no keys: a provider starts with none, and AddProviderKey
 // adds them. Building the provider's instance is left to the caller's reload.
 func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig) error {
+	if err := c.InsertProvider(ctx, provider, config); err != nil {
+		return err
+	}
+	return c.RefreshProvider(ctx, provider)
+}
+
+// InsertProvider validates and commits a new provider. The caller can record
+// the committed change before refreshing the provider in the live store.
+func (c *Config) InsertProvider(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig) error {
 	if c.IsProviderConfigured(provider) {
 		return fmt.Errorf("provider %s: %w", provider, ErrAlreadyExists)
 	}
@@ -9989,7 +9998,7 @@ func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider
 		// A provider in the database but not in memory (e.g., from a previous failed attempt) is
 		// refreshed into memory, and ErrAlreadyExists lets the caller proceed with an update.
 		if errors.Is(err, configstore.ErrAlreadyExists) {
-			if refreshErr := c.refreshProvider(ctx, provider); refreshErr != nil {
+			if refreshErr := c.RefreshProvider(ctx, provider); refreshErr != nil {
 				// This call wrote nothing, so a failed read of the stored row is a plain failed
 				// add, not a saved-not-applied one.
 				return errors.New(refreshErr.Error())
@@ -9999,10 +10008,6 @@ func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider
 		}
 		return fmt.Errorf("failed to update provider config in store: %w", err)
 	}
-	if err := c.refreshProvider(ctx, provider); err != nil {
-		return &SavedNotAppliedError{Err: err}
-	}
-	logger.Info("added provider: %s", provider)
 	return nil
 }
 
@@ -10033,7 +10038,7 @@ func (c *Config) UpdateProviderConfig(ctx context.Context, provider schemas.Mode
 		}
 		return fmt.Errorf("failed to update provider config in store: %w", err)
 	}
-	if err := c.refreshProvider(ctx, provider); err != nil {
+	if err := c.RefreshProvider(ctx, provider); err != nil {
 		return &SavedNotAppliedError{Err: err}
 	}
 	if err := c.client.UpdateProvider(provider); err != nil {
@@ -10171,10 +10176,9 @@ func (c *Config) RemoveProvider(ctx context.Context, provider schemas.ModelProvi
 		return notFound
 	}
 	if err := c.removeProvider(ctx, provider); err != nil {
-		if notFound != nil {
-			return err
-		}
-		return &SavedNotAppliedError{Err: err}
+		// The row is gone. A failed linked-record refresh must reach the caller
+		// even if a different writer already deleted it.
+		return err
 	}
 	logger.Info("Removed provider: %s", provider)
 	return notFound
@@ -11740,7 +11744,7 @@ func (c *Config) SupportsDecisions(provider schemas.ModelProvider, model string)
 				custom.BaseProviderType == schemas.VLLM || custom.BaseProviderType == schemas.SGL ||
 				(custom.BaseProviderType == schemas.Gemini && schemas.IsGeminiDecisionModel(c.decisionAliasTarget(provider, model))))
 	}
-	if provider == schemas.Typesafe || provider == schemas.VLLM || provider == schemas.SGL {
+	if provider == schemas.Typesafe || provider == schemas.Nace || provider == schemas.VLLM || provider == schemas.SGL {
 		return true
 	}
 	return nativeDecisionModel(provider, model, c.decisionAliasTarget(provider, model))

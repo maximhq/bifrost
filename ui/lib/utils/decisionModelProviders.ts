@@ -6,6 +6,7 @@ import {
 	DEFAULT_DECISION_MODEL,
 	FIREWORKS_DECISION_MODEL,
 	GEMINI_DECISION_MODEL,
+	NACE_DECISION_MODEL,
 	OPENAI_DECISION_MODEL,
 	OPENROUTER_DECISION_MODEL,
 	PERPLEXITY_DECISION_MODEL,
@@ -79,6 +80,7 @@ export function isDecisionProvider(provider: ModelProvider): boolean {
 	if (allowedRequests && allowedRequests.decisions !== true) return false;
 	return (
 		provider.name === "typesafe" ||
+		provider.name === "nace" ||
 		provider.name === "openrouter" ||
 		provider.name === "cloudflare" ||
 		provider.name === "perplexity" ||
@@ -126,6 +128,7 @@ export function selfHostedModelGroups(providerName: string): SelfHostedModelGrou
 // the operator knows which model it runs.
 export function defaultDecisionModel(provider: ModelProvider | undefined): string {
 	if (provider?.name === "typesafe") return DEFAULT_DECISION_MODEL;
+	if (provider?.name === "nace") return NACE_DECISION_MODEL;
 	if (provider?.name === "openrouter") return OPENROUTER_DECISION_MODEL;
 	if (provider?.name === "cloudflare") return CLOUDFLARE_DECISION_MODEL;
 	if (provider?.name === "perplexity") return PERPLEXITY_DECISION_MODEL;
@@ -149,5 +152,17 @@ export function defaultDecisionModel(provider: ModelProvider | undefined): strin
 export function listsDecisionModels(provider: ModelProvider | undefined, providerName: string): boolean {
 	if (provider ? isOpenAIDecisionProvider(provider) : providerName === "openai") return true;
 	if (provider ? isGeminiDecisionProvider(provider) : providerName === "gemini") return true;
-	return ["openrouter", "cloudflare", "perplexity", "ollama", "fireworks", "azure", "databricks", "baseten", "vllm", "sgl"].includes(providerName);
+	return [
+		"nace",
+		"openrouter",
+		"cloudflare",
+		"perplexity",
+		"ollama",
+		"fireworks",
+		"azure",
+		"databricks",
+		"baseten",
+		"vllm",
+		"sgl",
+	].includes(providerName);
 }

@@ -1,3 +1,4 @@
+import { ChatUnsupportedProviders } from "@/lib/constants/logs";
 import type { ModelProvider } from "@/lib/types/config";
 import { describe, expect, test } from "vitest";
 import {
@@ -197,5 +198,17 @@ describe("decision model provider helpers", () => {
 	test("starts a self-hosted provider whose name says nothing on none", () => {
 		expect(defaultDecisionModel(custom("decisions-eu"))).toBe("");
 		expect(defaultDecisionModel(undefined)).toBe("");
+	});
+});
+
+describe("Nace decision provider", () => {
+	test("offers Drex without changing the Typesafe default", () => {
+		const provider = { name: "nace", provider_status: "active" } as ModelProvider;
+		expect(isDecisionProvider(provider)).toBe(true);
+		expect(isDecisionProvider(custom("my-nace", "nace"))).toBe(false);
+		expect(defaultDecisionModel(provider)).toBe("drex-max-v2");
+		expect(ChatUnsupportedProviders).toContain("nace");
+		expect(listsDecisionModels(provider, "nace")).toBe(true);
+		expect(defaultDecisionModel({ name: "typesafe" } as ModelProvider)).toBe("jev-latest");
 	});
 });

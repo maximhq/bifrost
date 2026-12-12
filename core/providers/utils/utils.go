@@ -5151,7 +5151,7 @@ func aggregateListModelsResponses(responses []*schemas.BifrostListModelsResponse
 	// Always apply deduplication, even for single responses
 
 	// Use a map to track unique model IDs for efficient deduplication
-	seenIDs := make(map[string]struct{})
+	indexByID := make(map[string]int)
 	aggregated := &schemas.BifrostListModelsResponse{
 		Data: make([]schemas.Model, 0),
 	}
@@ -5166,10 +5166,27 @@ func aggregateListModelsResponses(responses []*schemas.BifrostListModelsResponse
 
 		// Add models, skipping duplicates based on ID
 		for _, model := range response.Data {
-			if _, exists := seenIDs[model.ID]; !exists {
-				seenIDs[model.ID] = struct{}{}
-				aggregated.Data = append(aggregated.Data, model)
+			if i, exists := indexByID[model.ID]; exists {
+				// A native name and a key alias can advertise the same ID
+				// with different targets. Leave ambiguous metadata unset.
+				prior := &aggregated.Data[i]
+				if strings.HasPrefix(model.ID, string(schemas.Nace)+"/") {
+					prior.ListedPrices = prior.PricingSources().With(model.PricingSources())
+					common := prior.ListingPricing().Common(model.ListingPricing())
+					prior.ConfiguredPricingName = common.ConfiguredName
+					if common.WireAlias == "" {
+						prior.Alias = nil
+					}
+					if common.CanonicalSlug == "" {
+						prior.CanonicalSlug = nil
+					}
+				} else if prior.CanonicalSlug != nil && (model.CanonicalSlug == nil || *prior.CanonicalSlug != *model.CanonicalSlug) {
+					prior.CanonicalSlug = nil
+				}
+				continue
 			}
+			indexByID[model.ID] = len(aggregated.Data)
+			aggregated.Data = append(aggregated.Data, model)
 		}
 
 		// Collect raw response if present

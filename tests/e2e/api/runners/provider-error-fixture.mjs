@@ -124,6 +124,18 @@ const server = http.createServer((req, res) => {
 		res.writeHead(status, { "Content-Type": "application/json", ...headers });
 		res.end(body);
 	};
+	// A catalog run gets its own model IDs so it can seed and remove pricing safely.
+	const catalogRun = /^Bearer nace-catalog-([a-zA-Z0-9._-]+)$/.exec(req.headers.authorization || "")?.[1];
+	const canonical = "drex-max-v2-" + catalogRun;
+	const nativeAlias = "drex-latest-" + catalogRun;
+	const alternateWire = "alternate-" + catalogRun;
+	const alternateCanonical = "alternate-version-" + catalogRun;
+	if (req.method === "GET" && path === "/v1/models" && (catalogRun || req.headers.authorization === "Bearer nace-fixture")) {
+		const models = [{ name: "drex-max-v2" }, { name: "drex-latest", alias_for: "drex-max-v2" }];
+		if (catalogRun) models.push({ name: canonical }, { name: nativeAlias, alias_for: canonical },
+			{ name: alternateCanonical }, { name: alternateWire, alias_for: alternateCanonical });
+		return send(200, {}, JSON.stringify({ models }));
+	}
 	// A fresh gateway downloads a pricing datasheet and a model-parameters datasheet on first start, and the model
 	// catalog decides which request types a model supports (gpt-5-pro is Responses-only, so a chat request to it is
 	// converted). Serving both from here keeps the run offline and the result independent of a remote file.
@@ -170,7 +182,7 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
-	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages")) {
+	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages" && path !== "/v1/systemone")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}
 	const chunks = [];
@@ -217,6 +229,18 @@ const server = http.createServer((req, res) => {
 		// than reaching the string handling below, which would throw and stop the fixture.
 		const model = typeof parsed.model === "string" ? parsed.model : "";
 		hits[model] = (hits[model] || 0) + 1;
+		if (path === "/v1/systemone") {
+			if (catalogRun && [nativeAlias, alternateWire].includes(model) && parsed.questions?.greeting?.type === "noul") {
+				return send(200, {}, JSON.stringify({ model: model === nativeAlias ? canonical : alternateCanonical, answers: { greeting: { type: "noul", noul: 0.9 } } }));
+			}
+			if (req.headers.authorization !== "Bearer nace-fixture" || model !== "drex-max-v2" || parsed.questions?.complexity_tier?.type !== "choice") {
+				return send(400, {}, errorBody("unexpected Nace classification request", "invalid_request_error", "bad_request"));
+			}
+			if (JSON.stringify(parsed.state).includes("fixture refusal")) {
+				return send(422, {}, errorBody("fixture refusal", "invalid_request_error", "invalid_state"));
+			}
+			return send(200, {}, JSON.stringify({ model, answers: { complexity_tier: { type: "choice", choice: "SIMPLE" } }, usage: { input_tokens: 3 } }));
+		}
 		if (path === "/v1/messages") {
 			if (req.headers["x-api-key"] !== "test-key") {
 				return send(401, {}, errorBody("Incorrect API key provided", "authentication_error", "invalid_api_key"));
@@ -321,5 +345,5 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(port, "127.0.0.1", () => {
-	console.log(`provider-error-fixture listening on http://127.0.0.1:${port}`);
+	console.log(`provider-error-fixture listening on http://127.0.0.1:${server.address().port}`);
 });

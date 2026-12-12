@@ -87,6 +87,21 @@ EOF
     echo "Bifrost ready on :$port (app dir $CLEAN_BIFROST_DIR)"
 }
 
+# Start the local scripted upstream on an OS-assigned port for wiring collections.
+start_wiring_fixture() {
+    local log="$CLEAN_BIFROST_DIR/wiring-fixture.log" attempt
+    PROVIDER_ERROR_FIXTURE_PORT=0 node "$1" > "$log" 2>&1 &
+    WIRING_FIXTURE_PID=$!
+    for ((attempt=0; attempt<100; attempt++)); do
+        WIRING_FIXTURE_URL=$(sed -n 's/^provider-error-fixture listening on //p' "$log")
+        [ -n "$WIRING_FIXTURE_URL" ] && return 0
+        kill -0 "$WIRING_FIXTURE_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    cat "$log" >&2
+    return 1
+}
+
 # stop_clean_bifrost stops the server and removes its app dir. On a failed run it first copies
 # the server log into <report-dir>, because the app dir does not outlive the runner. A server still
 # up CLEAN_BIFROST_STOP_GRACE seconds (35) after the stop signal is killed: its shutdown waits on open
@@ -94,6 +109,10 @@ EOF
 # server's own 30s cleanup limit.
 stop_clean_bifrost() {
     local code=$? report_dir="$1" waited=0 grace="${CLEAN_BIFROST_STOP_GRACE:-35}"
+    if [ -n "${WIRING_FIXTURE_PID:-}" ]; then
+        kill "$WIRING_FIXTURE_PID" 2>/dev/null || true
+        wait "$WIRING_FIXTURE_PID" 2>/dev/null || true
+    fi
     if [ -n "$CLEAN_BIFROST_PID" ] && kill -0 "$CLEAN_BIFROST_PID" 2>/dev/null; then
         kill "$CLEAN_BIFROST_PID" 2>/dev/null || true
         while kill -0 "$CLEAN_BIFROST_PID" 2>/dev/null && [ "$waited" -lt "$grace" ]; do

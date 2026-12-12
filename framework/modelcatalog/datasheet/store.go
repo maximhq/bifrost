@@ -233,11 +233,26 @@ func (s *Store) Get(model string, provider schemas.ModelProvider, requestType sc
 
 // GetPricingEntryForModel returns the first pricing entry found across known
 // modes. Preserved for callers (inference handler) that want any pricing row
-// for the model without specifying a request type.
+// for the model without specifying a request type. Native Nace serves decisions,
+// so its discovery rows use the same mode and per-token rates as decision billing.
 func (s *Store) GetPricingEntryForModel(model string, provider schemas.ModelProvider) *Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	catalogProvider := normalizeProvider(string(provider))
+	if provider == schemas.Nace {
+		row, ok := s.pricingForMode(model, catalogProvider, normalizeRequestType(schemas.DecisionRequest))
+		if !ok {
+			return nil
+		}
+		entry := convertTablePricingToEntry(&row)
+		if entry.InputCostPerTokenDecisions != nil {
+			entry.InputCostPerToken = entry.InputCostPerTokenDecisions
+		}
+		if entry.OutputCostPerTokenDecisions != nil {
+			entry.OutputCostPerToken = entry.OutputCostPerTokenDecisions
+		}
+		return entry
+	}
 	for _, mode := range []schemas.RequestType{
 		schemas.TextCompletionRequest,
 		schemas.ChatCompletionRequest,
@@ -253,12 +268,27 @@ func (s *Store) GetPricingEntryForModel(model string, provider schemas.ModelProv
 		schemas.VideoGenerationRequest,
 		schemas.OCRRequest,
 	} {
-		key := makeKeyNormalized(model, catalogProvider, normalizeRequestType(mode))
-		if pricing, ok := s.pricingData.Get(key); ok {
+		if pricing, ok := s.pricingForMode(model, catalogProvider, normalizeRequestType(mode)); ok {
 			return convertTablePricingToEntry(&pricing)
 		}
 	}
 	return nil
+}
+
+// pricingForMode reads the exact row first. The hosted datasheet files Drex
+// decision models under "evaluation". Use that rate for both listing and
+// billing unless a decisions row has been provided. Older configurations may
+// only have the decision request type's chat fallback. Caller holds s.mu.
+func (s *Store) pricingForMode(model, provider, mode string) (configstoreTables.TableModelPricing, bool) {
+	row, ok := s.pricingData.Get(makeKeyNormalized(model, provider, mode))
+	if !ok && provider == string(schemas.Nace) && mode == "decisions" {
+		if evaluation, found := s.pricingData.Get(makeKeyNormalized(model, provider, "evaluation")); found {
+			return evaluation, true
+		}
+		fallback, _ := chatResponsesFallbackMode(schemas.DecisionRequest)
+		return s.pricingData.Get(makeKeyNormalized(model, provider, fallback))
+	}
+	return row, ok
 }
 
 // GetCapabilityEntry returns capability metadata (context length, supported
