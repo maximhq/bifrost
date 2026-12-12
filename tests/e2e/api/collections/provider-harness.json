@@ -380130,6 +380130,2918 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "454. Bedrock Amazon Ergo reasoning effort on Converse (ergo reasoning effort)",
+      "description": "Bedrock Converse dropped reasoning effort for amazon.ergo-1.0: the Converse reasoning switch only knew Grok and the OpenAI family, so additionalModelRequestFields went out empty and even an invalid effort returned 200. The fix adds an ergo case that sends additionalModelRequestFields.reasoning = {effort}, on a low..max ladder. Ergo always reasons, so none sends no field. Covers /v1/chat/completions and /v1/responses; the native /bedrock Converse route passes additionalModelRequestFields through untouched and the Anthropic routes have no effort-only construct for a non-Claude model.",
+      "item": [
+        {
+          "name": "454.1 bedrock/global.amazon.ergo-1.0 /v1/chat/completions reasoning_effort high reaches Converse as reasoning.effort - ergo reasoning effort",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('request succeeds', function () {",
+                  "  pm.expect(code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                  "});",
+                  "pm.test('raw request is the Converse body', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.messages, 'no messages array, so this was not a Converse request: ' + wire.slice(0, 400)).to.be.an('array');",
+                  "});",
+                  "pm.test(\"additionalModelRequestFields.reasoning.effort is high - ergo reasoning effort\", function () {",
+                  "  var amrf = (rr || {}).additionalModelRequestFields || {};",
+                  "  pm.expect(amrf.reasoning, \"reasoning_effort was dropped, so Ergo silently reasons at its default: \" + wire.slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(amrf.reasoning.effort, 'wrong effort on the wire: ' + wire.slice(0, 600)).to.eql(\"high\");",
+                  "  pm.expect(amrf.reasoningConfig, 'Nova reasoningConfig must never be sent to Ergo: ' + wire.slice(0, 600)).to.be.undefined;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.amazon.ergo-1.0\",\n  \"max_tokens\": 2048,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 * 23? Answer with just the number.\"\n    }\n  ],\n  \"reasoning_effort\": \"high\"\n}"
+            }
+          }
+        },
+        {
+          "name": "454.2 bedrock/global.amazon.ergo-1.0 /v1/responses reasoning.effort max reaches Converse as reasoning.effort - ergo reasoning effort",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('request succeeds', function () {",
+                  "  pm.expect(code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                  "});",
+                  "pm.test('raw request is the Converse body', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.messages, 'no messages array, so this was not a Converse request: ' + wire.slice(0, 400)).to.be.an('array');",
+                  "});",
+                  "pm.test(\"additionalModelRequestFields.reasoning.effort is max - ergo reasoning effort\", function () {",
+                  "  var amrf = (rr || {}).additionalModelRequestFields || {};",
+                  "  pm.expect(amrf.reasoning, \"reasoning.effort was dropped, so Ergo silently reasons at its default: \" + wire.slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(amrf.reasoning.effort, 'wrong effort on the wire: ' + wire.slice(0, 600)).to.eql(\"max\");",
+                  "  pm.expect(amrf.reasoningConfig, 'Nova reasoningConfig must never be sent to Ergo: ' + wire.slice(0, 600)).to.be.undefined;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.amazon.ergo-1.0\",\n  \"max_output_tokens\": 2048,\n  \"input\": \"What is 17 * 23? Answer with just the number.\",\n  \"reasoning\": {\n    \"effort\": \"max\"\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "454.3 bedrock/global.amazon.ergo-1.0 /v1/chat/completions reasoning_effort minimal snaps to low - ergo reasoning effort",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('request succeeds', function () {",
+                  "  pm.expect(code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                  "});",
+                  "pm.test('raw request is the Converse body', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.messages, 'no messages array, so this was not a Converse request: ' + wire.slice(0, 400)).to.be.an('array');",
+                  "});",
+                  "pm.test(\"additionalModelRequestFields.reasoning.effort is low - ergo reasoning effort\", function () {",
+                  "  var amrf = (rr || {}).additionalModelRequestFields || {};",
+                  "  pm.expect(amrf.reasoning, \"minimal must snap to low, the lowest rung Ergo accepts: \" + wire.slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(amrf.reasoning.effort, 'wrong effort on the wire: ' + wire.slice(0, 600)).to.eql(\"low\");",
+                  "  pm.expect(amrf.reasoningConfig, 'Nova reasoningConfig must never be sent to Ergo: ' + wire.slice(0, 600)).to.be.undefined;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.amazon.ergo-1.0\",\n  \"max_tokens\": 2048,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 * 23? Answer with just the number.\"\n    }\n  ],\n  \"reasoning_effort\": \"minimal\"\n}"
+            }
+          }
+        },
+        {
+          "name": "454.4 bedrock/global.amazon.ergo-1.0 /v1/chat/completions reasoning_effort none sends no reasoning field - ergo reasoning effort",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('request succeeds', function () {",
+                  "  pm.expect(code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                  "});",
+                  "pm.test('raw request is the Converse body', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.messages, 'no messages array, so this was not a Converse request: ' + wire.slice(0, 400)).to.be.an('array');",
+                  "});",
+                  "pm.test(\"no reasoning field for none on an always-on model - ergo reasoning effort\", function () {",
+                  "  var amrf = (rr || {}).additionalModelRequestFields || {};",
+                  "  pm.expect(amrf.reasoning, 'Ergo cannot turn reasoning off; sending effort none risks a 400: ' + wire.slice(0, 600)).to.be.undefined;",
+                  "  pm.expect(amrf.reasoningConfig, 'Nova reasoningConfig must never be sent to Ergo: ' + wire.slice(0, 600)).to.be.undefined;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.amazon.ergo-1.0\",\n  \"max_tokens\": 2048,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 * 23? Answer with just the number.\"\n    }\n  ],\n  \"reasoning_effort\": \"none\"\n}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "455. openai_config.disable_store forces store false on every provider that honours it (disable store)",
+      "description": "openai_config.disable_store makes Bifrost send store=false on OpenAI-compatible Responses requests whatever the client sent. It was honoured only by openai and fireworks; bedrock (the bedrock-runtime OpenAI endpoints behind use_openai_endpoints, and the Mantle route) and bedrock_mantle ignored it, and AWS Bedrock's Responses API stores by default unless the data retention mode is none. For openai, fireworks, bedrock, bedrock_mantle and vertex (the publisher Responses API that serves GPT-6 and Meta Muse) the provider's config is read, disable_store is turned on with PUT /api/providers/{provider}, the case sends store true and pins store false in the upstream body (raw_request) and, where the provider echoes it, in the response, then openai_config is reset to the profile's null (re-reading the provider first, so other settings keep their current values). It changes shared provider config, so it runs in the serial pass. The bedrock-runtime OpenAI endpoint needs a key with use_openai_endpoints; the profile's bedrock_openai_ep cannot be updated (its key shares the name of the bedrock key, so every update is refused), so a throwaway bedrock custom provider with its own key carries that case and is deleted afterwards. Chat Completions are not pinned: Bifrost does not send store to these providers on chat unless the datasheet allows it. Each provider's setup, request and cleanup sit in their own [SERIAL] subfolder, so a provider filter runs that sequence whole without the other providers' rows. These rows need a gateway that no other client or harness run writes to while the sequence runs: the provider PUT replaces network_config and concurrency_and_buffer_size whole (there is no partial update), so a concurrent write between the read and the enable or restore can be reverted, and a second run sharing the gateway can switch disable_store off under this run's probe. make run-provider-harness-test reuses any gateway that answers /health at BASE_URL, so give each concurrent run its own gateway.",
+      "item": [
+        {
+          "name": "455.A openai (disable store) [SERIAL] [PROVIDER:openai]",
+          "item": [
+            {
+              "name": "455.1 openai setup: read the provider config before turning on openai_config.disable_store - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.unset('ds_openai_on');",
+                      "pm.collectionVariables.unset('ds_openai_restore');",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var cfg = {};",
+                      "try { cfg = pm.response.json() || {}; } catch (e) { cfg = {}; }",
+                      "pm.test('openai disable store: provider config read', function () {",
+                      "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                      "  pm.expect(cfg.network_config, 'no network_config to send back: ' + txt.slice(0, 400)).to.be.an('object');",
+                      "});",
+                      "// Cleanup resets openai_config to the profile's null. If disable_store is already on, that would switch off",
+                      "// a policy this run did not set (or one a failed restore left behind), so the sequence stops before any write.",
+                      "var preset = !!(cfg.openai_config && cfg.openai_config.disable_store);",
+                      "pm.test('openai disable store: disable_store is off before the run', function () {",
+                      "  pm.expect(preset, 'openai already has openai_config.disable_store true; the harness would clear it at cleanup. Run against the harness profile, or turn it off by hand if a failed run left it on').to.eql(false);",
+                      "});",
+                      "if (code === 200 && cfg.network_config && !preset) {",
+                      "  // The PUT replaces network_config and concurrency_and_buffer_size whole and resets omitted send_back_raw_* to false, so all four go back unchanged.",
+                      "  var on = { network_config: cfg.network_config, concurrency_and_buffer_size: cfg.concurrency_and_buffer_size, send_back_raw_request: !!cfg.send_back_raw_request, send_back_raw_response: !!cfg.send_back_raw_response, openai_config: { disable_store: true } };",
+                      "  // The harness profile sets no openai_config for openai, so cleanup returns to that. A snapshot would not do:",
+                      "  // after a failed restore, a rerun would read disable_store true back as the original.",
+                      "  var restore = { network_config: cfg.network_config, concurrency_and_buffer_size: cfg.concurrency_and_buffer_size, send_back_raw_request: !!cfg.send_back_raw_request, send_back_raw_response: !!cfg.send_back_raw_response, openai_config: null };",
+                      "  pm.collectionVariables.set('ds_openai_on', JSON.stringify(on));",
+                      "  pm.collectionVariables.set('ds_openai_restore', JSON.stringify(restore));",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/openai",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "openai"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "455.2 openai setup: turn on openai_config.disable_store - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.unset('ds_openai_ready');",
+                      "if (!pm.collectionVariables.get('ds_openai_on')) { pm.execution.skipRequest(); }",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('openai disable store: turned on', function () {",
+                      "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                      "});",
+                      "if (code === 200) { pm.collectionVariables.set('ds_openai_ready', '1'); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/openai",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "openai"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{ds_openai_on}}"
+                }
+              }
+            },
+            {
+              "name": "455.3 openai/gpt-5.4-mini /v1/responses store true is sent as store false on OpenAI Responses - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.unset('ds_openai_leak_id');",
+                      "pm.collectionVariables.unset('ds_openai_leaked');",
+                      "if (!pm.collectionVariables.get('ds_openai_ready')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var rr = (body.extra_fields || {}).raw_request;",
+                      "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                      "var wire = JSON.stringify(rr || null);",
+                      "pm.test('openai disable store: request succeeds - disable store', function () {",
+                      "  pm.expect(code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                      "});",
+                      "pm.test('openai disable store: the upstream body carries store false although the client sent true - disable store', function () {",
+                      "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                      "  pm.expect(rr.store, 'disable_store was ignored, so the provider keeps the response: ' + wire.slice(0, 600)).to.eql(false);",
+                      "});",
+                      "if (Object.prototype.hasOwnProperty.call(body, 'store')) {",
+                      "  pm.test('openai disable store: the provider echoes store false - disable store', function () {",
+                      "    pm.expect(body.store, 'the provider reports the response as stored: ' + txt.slice(0, 600)).to.eql(false);",
+                      "  });",
+                      "}",
+                      "// Unless OpenAI echoes store false, the response may have been kept, so 455.32 deletes it. A confirmed store false sends no DELETE.",
+                      "if (code === 200 && typeof body.id === 'string' && body.id && body.store !== false) { pm.collectionVariables.set('ds_openai_leak_id', body.id); pm.collectionVariables.set('ds_openai_leaked', '1'); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/responses",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "responses"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"openai/gpt-5.4-mini\",\n  \"input\": \"Reply with exactly: OK\",\n  \"max_output_tokens\": 64,\n  \"store\": true\n}"
+                }
+              }
+            },
+            {
+              "name": "455.32 openai cleanup: the response is deleted if OpenAI kept it [EXPECT-404] - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.variables.get('ds_openai_leaked') !== '1') { pm.execution.skipRequest(); }",
+                      "// Gated on the flag, not the id, so the chained-variable guard stays quiet when OpenAI confirms store false.",
+                      "// The DELETE runs here, with retries on a transient failure; the row's own GET then gives the one verdict.",
+                      "pm.collectionVariables.unset('ds_openai_leak_delete');",
+                      "var transient = function (code) { return !code || code === 429 || code >= 500; };",
+                      "var attempt = function (n) {",
+                      "  pm.sendRequest({ url: pm.variables.replaceIn(pm.request.url.toString()), method: 'DELETE', header: pm.request.headers.toObject() }, function (err, res) {",
+                      "    var code = err ? 0 : res.code;",
+                      "    if (transient(code) && n < 3) { setTimeout(function () { attempt(n + 1); }, 1000 * n); return; }",
+                      "    pm.collectionVariables.set('ds_openai_leak_delete', code + ' ' + (err ? String(err) : res.text()).slice(0, 300));",
+                      "  });",
+                      "};",
+                      "if (pm.collectionVariables.get('ds_openai_leak_id')) { attempt(1); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var id = pm.collectionVariables.get('ds_openai_leak_id');",
+                      "var deleted = pm.collectionVariables.get('ds_openai_leak_delete') || 'no answer';",
+                      "pm.test('openai disable store: the kept response is deleted - disable store', function () {",
+                      "  pm.expect(code, 'response ' + id + ' is still stored (DELETE answered ' + deleted + '), delete it by hand: ' + txt.slice(0, 300)).to.eql(404);",
+                      "});",
+                      "if (code === 404) {",
+                      "  pm.collectionVariables.unset('ds_openai_leak_id');",
+                      "  pm.collectionVariables.unset('ds_openai_leaked');",
+                      "}",
+                      "pm.collectionVariables.unset('ds_openai_leak_delete');"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/responses/{{ds_openai_leak_id}}?provider=openai",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "responses",
+                    "{{ds_openai_leak_id}}"
+                  ],
+                  "query": [
+                    {
+                      "key": "provider",
+                      "value": "openai"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "name": "455.4 openai cleanup: restore the original openai_config - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// Nothing was read, so there is nothing to restore.",
+                      "if (!pm.collectionVariables.get('ds_openai_restore')) { pm.execution.skipRequest(); }",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }",
+                      "// Rebuild the restore from the provider as it is now, so a setting another client changed during the run",
+                      "// is kept; only openai_config goes back to the profile's null. The read-time payload stays as the fallback.",
+                      "if (pm.collectionVariables.get('ds_openai_restore')) {",
+                      "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/openai', method: 'GET', header: managementToken ? { Authorization: 'Bearer ' + managementToken } : {} }, function (err, res) {",
+                      "    var cur = null;",
+                      "    try { cur = (!err && res.code === 200) ? res.json() : null; } catch (e) { cur = null; }",
+                      "    if (!cur || !cur.network_config) { return; }",
+                      "    pm.collectionVariables.set('ds_openai_restore', JSON.stringify({ network_config: cur.network_config, concurrency_and_buffer_size: cur.concurrency_and_buffer_size, send_back_raw_request: !!cur.send_back_raw_request, send_back_raw_response: !!cur.send_back_raw_response, openai_config: null }));",
+                      "  });",
+                      "}"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('openai disable store: original openai_config restored', function () {",
+                      "  pm.expect(code, 'failed, so disable_store is still on for this provider: ' + txt.slice(0, 400)).to.eql(200);",
+                      "});",
+                      "if (code === 200) {",
+                      "  pm.collectionVariables.unset('ds_openai_on');",
+                      "  pm.collectionVariables.unset('ds_openai_restore');",
+                      "  pm.collectionVariables.unset('ds_openai_ready');",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/openai",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "openai"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{ds_openai_restore}}"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "455.B fireworks (disable store) [SERIAL] [PROVIDER:fireworks]",
+          "item": [
+            {
+              "name": "455.5 fireworks setup: read the provider config before turning on openai_config.disable_store - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.unset('ds_fireworks_on');",
+                      "pm.collectionVariables.unset('ds_fireworks_restore');",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var cfg = {};",
+                      "try { cfg = pm.response.json() || {}; } catch (e) { cfg = {}; }",
+                      "pm.test('fireworks disable store: provider config read', function () {",
+                      "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                      "  pm.expect(cfg.network_config, 'no network_config to send back: ' + txt.slice(0, 400)).to.be.an('object');",
+                      "});",
+                      "// Cleanup resets openai_config to the profile's null. If disable_store is already on, that would switch off",
+                      "// a policy this run did not set (or one a failed restore left behind), so the sequence stops before any write.",
+                      "var preset = !!(cfg.openai_config && cfg.openai_config.disable_store);",
+                      "pm.test('fireworks disable store: disable_store is off before the run', function () {",
+                      "  pm.expect(preset, 'fireworks already has openai_config.disable_store true; the harness would clear it at cleanup. Run against the harness profile, or turn it off by hand if a failed run left it on').to.eql(false);",
+                      "});",
+                      "if (code === 200 && cfg.network_config && !preset) {",
+                      "  // The PUT replaces network_config and concurrency_and_buffer_size whole and resets omitted send_back_raw_* to false, so all four go back unchanged.",
+                      "  var on = { network_config: cfg.network_config, concurrency_and_buffer_size: cfg.concurrency_and_buffer_size, send_back_raw_request: !!cfg.send_back_raw_request, send_back_raw_response: !!cfg.send_back_raw_response, openai_config: { disable_store: true } };",
+                      "  // The harness profile sets no openai_config for fireworks, so cleanup returns to that. A snapshot would not do:",
+                      "  // after a failed restore, a rerun would read disable_store true back as the original.",
+                      "  var restore = { network_config: cfg.network_config, concurrency_and_buffer_size: cfg.concurrency_and_buffer_size, send_back_raw_request: !!cfg.send_back_raw_request, send_back_raw_response: !!cfg.send_back_raw_response, openai_config: null };",
+                      "  pm.collectionVariables.set('ds_fireworks_on', JSON.stringify(on));",
+                      "  pm.collectionVariables.set('ds_fireworks_restore', JSON.stringify(restore));",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/fireworks",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "fireworks"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "455.6 fireworks setup: turn on openai_config.disable_store - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.unset('ds_fireworks_ready');",
+                      "if (!pm.collectionVariables.get('ds_fireworks_on')) { pm.execution.skipRequest(); }",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('fireworks disable store: turned on', function () {",
+                      "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                      "});",
+                      "if (code === 200) { pm.collectionVariables.set('ds_fireworks_ready', '1'); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/fireworks",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "fireworks"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{ds_fireworks_on}}"
+                }
+              }
+            },
+            {
+              "name": "455.7 fireworks/accounts/fireworks/models/qwen3p8-max /v1/responses store true is sent as store false on Fireworks Responses - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ds_fireworks_ready')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var rr = (body.extra_fields || {}).raw_request;",
+                      "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                      "var wire = JSON.stringify(rr || null);",
+                      "// Bifrost has no response-delete route for this response, so a stored response is named for deletion by hand.",
+                      "var manual = typeof body.id === 'string' && body.id ? ' (response ' + body.id + ' may be stored on Fireworks; delete it with the Fireworks API)' : '';",
+                      "pm.test('fireworks disable store: request succeeds - disable store', function () {",
+                      "  pm.expect(code, 'want 200: ' + txt.slice(0, 600) + manual).to.eql(200);",
+                      "});",
+                      "pm.test('fireworks disable store: the upstream body carries store false although the client sent true - disable store', function () {",
+                      "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300) + manual).to.be.an('object');",
+                      "  pm.expect(rr.store, 'disable_store was ignored, so the provider keeps the response: ' + wire.slice(0, 600) + manual).to.eql(false);",
+                      "});",
+                      "if (Object.prototype.hasOwnProperty.call(body, 'store')) {",
+                      "  pm.test('fireworks disable store: the provider echoes store false - disable store', function () {",
+                      "    pm.expect(body.store, 'the provider reports the response as stored: ' + txt.slice(0, 600) + manual).to.eql(false);",
+                      "  });",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/responses",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "responses"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"fireworks/accounts/fireworks/models/qwen3p8-max\",\n  \"input\": \"Reply with exactly: OK\",\n  \"max_output_tokens\": 64,\n  \"store\": true\n}"
+                }
+              }
+            },
+            {
+              "name": "455.8 fireworks cleanup: restore the original openai_config - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// Nothing was read, so there is nothing to restore.",
+                      "if (!pm.collectionVariables.get('ds_fireworks_restore')) { pm.execution.skipRequest(); }",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }",
+                      "// Rebuild the restore from the provider as it is now, so a setting another client changed during the run",
+                      "// is kept; only openai_config goes back to the profile's null. The read-time payload stays as the fallback.",
+                      "if (pm.collectionVariables.get('ds_fireworks_restore')) {",
+                      "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/fireworks', method: 'GET', header: managementToken ? { Authorization: 'Bearer ' + managementToken } : {} }, function (err, res) {",
+                      "    var cur = null;",
+                      "    try { cur = (!err && res.code === 200) ? res.json() : null; } catch (e) { cur = null; }",
+                      "    if (!cur || !cur.network_config) { return; }",
+                      "    pm.collectionVariables.set('ds_fireworks_restore', JSON.stringify({ network_config: cur.network_config, concurrency_and_buffer_size: cur.concurrency_and_buffer_size, send_back_raw_request: !!cur.send_back_raw_request, send_back_raw_response: !!cur.send_back_raw_response, openai_config: null }));",
+                      "  });",
+                      "}"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('fireworks disable store: original openai_config restored', function () {",
+                      "  pm.expect(code, 'failed, so disable_store is still on for this provider: ' + txt.slice(0, 400)).to.eql(200);",
+                      "});",
+                      "if (code === 200) {",
+                      "  pm.collectionVariables.unset('ds_fireworks_on');",
+                      "  pm.collectionVariables.unset('ds_fireworks_restore');",
+                      "  pm.collectionVariables.unset('ds_fireworks_ready');",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/fireworks",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "fireworks"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{ds_fireworks_restore}}"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "455.C bedrock (disable store) [SERIAL] [PROVIDER:bedrock]",
+          "item": [
+            {
+              "name": "455.9 bedrock setup: read the provider config before turning on openai_config.disable_store - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.unset('ds_bedrock_on');",
+                      "pm.collectionVariables.unset('ds_bedrock_restore');",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var cfg = {};",
+                      "try { cfg = pm.response.json() || {}; } catch (e) { cfg = {}; }",
+                      "pm.test('bedrock disable store: provider config read', function () {",
+                      "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                      "  pm.expect(cfg.network_config, 'no network_config to send back: ' + txt.slice(0, 400)).to.be.an('object');",
+                      "});",
+                      "// Cleanup resets openai_config to the profile's null. If disable_store is already on, that would switch off",
+                      "// a policy this run did not set (or one a failed restore left behind), so the sequence stops before any write.",
+                      "var preset = !!(cfg.openai_config && cfg.openai_config.disable_store);",
+                      "pm.test('bedrock disable store: disable_store is off before the run', function () {",
+                      "  pm.expect(preset, 'bedrock already has openai_config.disable_store true; the harness would clear it at cleanup. Run against the harness profile, or turn it off by hand if a failed run left it on').to.eql(false);",
+                      "});",
+                      "if (code === 200 && cfg.network_config && !preset) {",
+                      "  // The PUT replaces network_config and concurrency_and_buffer_size whole and resets omitted send_back_raw_* to false, so all four go back unchanged.",
+                      "  var on = { network_config: cfg.network_config, concurrency_and_buffer_size: cfg.concurrency_and_buffer_size, send_back_raw_request: !!cfg.send_back_raw_request, send_back_raw_response: !!cfg.send_back_raw_response, openai_config: { disable_store: true } };",
+                      "  // The harness profile sets no openai_config for bedrock, so cleanup returns to that. A snapshot would not do:",
+                      "  // after a failed restore, a rerun would read disable_store true back as the original.",
+                      "  var restore = { network_config: cfg.network_config, concurrency_and_buffer_size: cfg.concurrency_and_buffer_size, send_back_raw_request: !!cfg.send_back_raw_request, send_back_raw_response: !!cfg.send_back_raw_response, openai_config: null };",
+                      "  pm.collectionVariables.set('ds_bedrock_on', JSON.stringify(on));",
+                      "  pm.collectionVariables.set('ds_bedrock_restore', JSON.stringify(restore));",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/bedrock",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "bedrock"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "455.10 bedrock setup: turn on openai_config.disable_store - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.unset('ds_bedrock_ready');",
+                      "if (!pm.collectionVariables.get('ds_bedrock_on')) { pm.execution.skipRequest(); }",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('bedrock disable store: turned on', function () {",
+                      "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                      "});",
+                      "if (code === 200) { pm.collectionVariables.set('ds_bedrock_ready', '1'); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/bedrock",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "bedrock"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{ds_bedrock_on}}"
+                }
+              }
+            },
+            {
+              "name": "455.11 bedrock/openai.gpt-5.6-terra /v1/responses store true is sent as store false on the Mantle route of the bedrock provider - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ds_bedrock_ready')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var rr = (body.extra_fields || {}).raw_request;",
+                      "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                      "var wire = JSON.stringify(rr || null);",
+                      "// Bifrost has no response-delete route for this provider, so a stored response is named for deletion with AWS.",
+                      "var manual = typeof body.id === 'string' && body.id ? ' (response ' + body.id + ' may be stored on the bedrock-mantle Responses API; delete it with AWS)' : '';",
+                      "pm.test('bedrock disable store: request succeeds - disable store', function () {",
+                      "  pm.expect(code, 'want 200: ' + txt.slice(0, 600) + manual).to.eql(200);",
+                      "});",
+                      "pm.test('bedrock disable store: the upstream body carries store false although the client sent true - disable store', function () {",
+                      "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300) + manual).to.be.an('object');",
+                      "  pm.expect(rr.store, 'disable_store was ignored, so the provider keeps the response: ' + wire.slice(0, 600) + manual).to.eql(false);",
+                      "});",
+                      "if (Object.prototype.hasOwnProperty.call(body, 'store')) {",
+                      "  pm.test('bedrock disable store: the provider echoes store false - disable store', function () {",
+                      "    pm.expect(body.store, 'the provider reports the response as stored: ' + txt.slice(0, 600) + manual).to.eql(false);",
+                      "  });",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/responses",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "responses"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"bedrock/openai.gpt-5.6-terra\",\n  \"input\": \"Reply with exactly: OK\",\n  \"max_output_tokens\": 64,\n  \"store\": true\n}"
+                }
+              }
+            },
+            {
+              "name": "455.12 bedrock cleanup: restore the original openai_config - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// Nothing was read, so there is nothing to restore.",
+                      "if (!pm.collectionVariables.get('ds_bedrock_restore')) { pm.execution.skipRequest(); }",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }",
+                      "// Rebuild the restore from the provider as it is now, so a setting another client changed during the run",
+                      "// is kept; only openai_config goes back to the profile's null. The read-time payload stays as the fallback.",
+                      "if (pm.collectionVariables.get('ds_bedrock_restore')) {",
+                      "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/bedrock', method: 'GET', header: managementToken ? { Authorization: 'Bearer ' + managementToken } : {} }, function (err, res) {",
+                      "    var cur = null;",
+                      "    try { cur = (!err && res.code === 200) ? res.json() : null; } catch (e) { cur = null; }",
+                      "    if (!cur || !cur.network_config) { return; }",
+                      "    pm.collectionVariables.set('ds_bedrock_restore', JSON.stringify({ network_config: cur.network_config, concurrency_and_buffer_size: cur.concurrency_and_buffer_size, send_back_raw_request: !!cur.send_back_raw_request, send_back_raw_response: !!cur.send_back_raw_response, openai_config: null }));",
+                      "  });",
+                      "}"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('bedrock disable store: original openai_config restored', function () {",
+                      "  pm.expect(code, 'failed, so disable_store is still on for this provider: ' + txt.slice(0, 400)).to.eql(200);",
+                      "});",
+                      "if (code === 200) {",
+                      "  pm.collectionVariables.unset('ds_bedrock_on');",
+                      "  pm.collectionVariables.unset('ds_bedrock_restore');",
+                      "  pm.collectionVariables.unset('ds_bedrock_ready');",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/bedrock",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "bedrock"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{ds_bedrock_restore}}"
+                }
+              }
+            },
+            {
+              "name": "455.17 bedrock setup: create a custom provider on bedrock with openai_config.disable_store for the runtime OpenAI endpoint - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// The run id keeps parallel runs against one server from colliding on provider and key names.",
+                      "pm.collectionVariables.unset('ds_rt_ready');",
+                      "pm.collectionVariables.unset('ds_rt_created');",
+                      "var runId = Date.now() + '-' + Math.floor(Math.random() * 1e6);",
+                      "pm.collectionVariables.set('ds_rt_provider', 'harness-disablestore-bedrock-rt-' + runId);",
+                      "pm.collectionVariables.set('ds_rt_key', 'harness-disablestore-bedrock-rt-key-' + runId);",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('bedrock runtime disable store: custom provider created', function () {",
+                      "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                      "});",
+                      "if (code === 200) { pm.collectionVariables.set('ds_rt_created', '1'); }",
+                      "// A 409 means the name belongs to another provider, which must not be deleted. Any other failure may",
+                      "// still have stored the provider, so the name stays for the cleanup rows.",
+                      "if (code === 409) { pm.collectionVariables.unset('ds_rt_provider'); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"provider\": \"{{ds_rt_provider}}\",\n  \"custom_provider_config\": {\n    \"base_provider_type\": \"bedrock\",\n    \"is_key_less\": false\n  },\n  \"openai_config\": {\n    \"disable_store\": true\n  },\n  \"network_config\": {\n    \"default_request_timeout_in_seconds\": 300\n  }\n}"
+                }
+              }
+            },
+            {
+              "name": "455.18 bedrock setup: add a use_openai_endpoints key on the profile's credentials - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ds_rt_created')) { pm.execution.skipRequest(); }",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('bedrock runtime disable store: key added', function () {",
+                      "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                      "});",
+                      "if (code === 200) { pm.collectionVariables.set('ds_rt_ready', '1'); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/{{ds_rt_provider}}/keys",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "{{ds_rt_provider}}",
+                    "keys"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"name\": \"{{ds_rt_key}}\",\n  \"bedrock_key_config\": {\n    \"access_key\": \"env.AWS_ACCESS_KEY_ID\",\n    \"secret_key\": \"env.AWS_SECRET_ACCESS_KEY\",\n    \"region\": \"env.AWS_REGION\"\n  },\n  \"models\": [\n    \"*\"\n  ],\n  \"weight\": 1,\n  \"use_openai_endpoints\": true\n}"
+                }
+              }
+            },
+            {
+              "name": "455.19 bedrock/us.openai.gpt-5.6-terra /v1/responses store true is sent as store false on the bedrock-runtime OpenAI endpoint (use_openai_endpoints) - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ds_rt_ready')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var rr = (body.extra_fields || {}).raw_request;",
+                      "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                      "var wire = JSON.stringify(rr || null);",
+                      "// Bifrost has no response-delete route for this provider, so a stored response is named for deletion with AWS.",
+                      "var manual = typeof body.id === 'string' && body.id ? ' (response ' + body.id + ' may be stored on the bedrock-runtime OpenAI Responses endpoint; delete it with AWS)' : '';",
+                      "pm.test('bedrock disable store: request succeeds - disable store', function () {",
+                      "  pm.expect(code, 'want 200: ' + txt.slice(0, 600) + manual).to.eql(200);",
+                      "});",
+                      "pm.test('bedrock disable store: the upstream body carries store false although the client sent true - disable store', function () {",
+                      "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300) + manual).to.be.an('object');",
+                      "  pm.expect(rr.store, 'disable_store was ignored, so the provider keeps the response: ' + wire.slice(0, 600) + manual).to.eql(false);",
+                      "});",
+                      "if (Object.prototype.hasOwnProperty.call(body, 'store')) {",
+                      "  pm.test('bedrock disable store: the provider echoes store false - disable store', function () {",
+                      "    pm.expect(body.store, 'the provider reports the response as stored: ' + txt.slice(0, 600) + manual).to.eql(false);",
+                      "  });",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/responses",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "responses"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"{{ds_rt_provider}}/us.openai.gpt-5.6-terra\",\n  \"input\": \"Reply with exactly: OK\",\n  \"max_output_tokens\": 64,\n  \"store\": true\n}"
+                }
+              }
+            },
+            {
+              "name": "455.20 bedrock cleanup: delete the runtime OpenAI endpoint custom provider and its key - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// Nothing was created, so there is nothing to delete.",
+                      "if (!pm.collectionVariables.get('ds_rt_provider')) { pm.execution.skipRequest(); }",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// DELETE answers 200 even when the provider is gone or its removal failed, so 455.21 confirms it.",
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('bedrock runtime disable store: custom provider delete accepted', function () {",
+                      "  pm.expect(code, 'failed, provider ' + pm.collectionVariables.get('ds_rt_provider') + ' may remain: ' + txt.slice(0, 400)).to.eql(200);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/{{ds_rt_provider}}",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "{{ds_rt_provider}}"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "455.21 bedrock cleanup: the runtime OpenAI endpoint custom provider is gone [EXPECT-404] - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ds_rt_provider')) { pm.execution.skipRequest(); }",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('bedrock runtime disable store: custom provider no longer registered', function () {",
+                      "  pm.expect(code, 'provider ' + pm.collectionVariables.get('ds_rt_provider') + ' is still registered, delete it by hand: ' + txt.slice(0, 400)).to.eql(404);",
+                      "});",
+                      "if (code === 404) {",
+                      "  pm.collectionVariables.unset('ds_rt_provider');",
+                      "  pm.collectionVariables.unset('ds_rt_key');",
+                      "  pm.collectionVariables.unset('ds_rt_ready');",
+                      "  pm.collectionVariables.unset('ds_rt_created');",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/{{ds_rt_provider}}",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "{{ds_rt_provider}}"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "455.D bedrock_mantle (disable store) [SERIAL] [PROVIDER:bedrock_mantle]",
+          "item": [
+            {
+              "name": "455.13 bedrock_mantle setup: read the provider config before turning on openai_config.disable_store - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.unset('ds_bedrockmantle_on');",
+                      "pm.collectionVariables.unset('ds_bedrockmantle_restore');",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var cfg = {};",
+                      "try { cfg = pm.response.json() || {}; } catch (e) { cfg = {}; }",
+                      "pm.test('bedrock_mantle disable store: provider config read', function () {",
+                      "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                      "  pm.expect(cfg.network_config, 'no network_config to send back: ' + txt.slice(0, 400)).to.be.an('object');",
+                      "});",
+                      "// Cleanup resets openai_config to the profile's null. If disable_store is already on, that would switch off",
+                      "// a policy this run did not set (or one a failed restore left behind), so the sequence stops before any write.",
+                      "var preset = !!(cfg.openai_config && cfg.openai_config.disable_store);",
+                      "pm.test('bedrock_mantle disable store: disable_store is off before the run', function () {",
+                      "  pm.expect(preset, 'bedrock_mantle already has openai_config.disable_store true; the harness would clear it at cleanup. Run against the harness profile, or turn it off by hand if a failed run left it on').to.eql(false);",
+                      "});",
+                      "if (code === 200 && cfg.network_config && !preset) {",
+                      "  // The PUT replaces network_config and concurrency_and_buffer_size whole and resets omitted send_back_raw_* to false, so all four go back unchanged.",
+                      "  var on = { network_config: cfg.network_config, concurrency_and_buffer_size: cfg.concurrency_and_buffer_size, send_back_raw_request: !!cfg.send_back_raw_request, send_back_raw_response: !!cfg.send_back_raw_response, openai_config: { disable_store: true } };",
+                      "  // The harness profile sets no openai_config for bedrock_mantle, so cleanup returns to that. A snapshot would not do:",
+                      "  // after a failed restore, a rerun would read disable_store true back as the original.",
+                      "  var restore = { network_config: cfg.network_config, concurrency_and_buffer_size: cfg.concurrency_and_buffer_size, send_back_raw_request: !!cfg.send_back_raw_request, send_back_raw_response: !!cfg.send_back_raw_response, openai_config: null };",
+                      "  pm.collectionVariables.set('ds_bedrockmantle_on', JSON.stringify(on));",
+                      "  pm.collectionVariables.set('ds_bedrockmantle_restore', JSON.stringify(restore));",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/bedrock_mantle",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "bedrock_mantle"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "455.14 bedrock_mantle setup: turn on openai_config.disable_store - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.unset('ds_bedrockmantle_ready');",
+                      "if (!pm.collectionVariables.get('ds_bedrockmantle_on')) { pm.execution.skipRequest(); }",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('bedrock_mantle disable store: turned on', function () {",
+                      "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                      "});",
+                      "if (code === 200) { pm.collectionVariables.set('ds_bedrockmantle_ready', '1'); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/bedrock_mantle",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "bedrock_mantle"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{ds_bedrockmantle_on}}"
+                }
+              }
+            },
+            {
+              "name": "455.15 bedrock_mantle/openai.gpt-5.6-terra /v1/responses store true is sent as store false on Bedrock Mantle Responses - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ds_bedrockmantle_ready')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var rr = (body.extra_fields || {}).raw_request;",
+                      "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                      "var wire = JSON.stringify(rr || null);",
+                      "// Bifrost has no response-delete route for this provider, so a stored response is named for deletion with AWS.",
+                      "var manual = typeof body.id === 'string' && body.id ? ' (response ' + body.id + ' may be stored on the bedrock-mantle Responses API; delete it with AWS)' : '';",
+                      "pm.test('bedrock_mantle disable store: request succeeds - disable store', function () {",
+                      "  pm.expect(code, 'want 200: ' + txt.slice(0, 600) + manual).to.eql(200);",
+                      "});",
+                      "pm.test('bedrock_mantle disable store: the upstream body carries store false although the client sent true - disable store', function () {",
+                      "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300) + manual).to.be.an('object');",
+                      "  pm.expect(rr.store, 'disable_store was ignored, so the provider keeps the response: ' + wire.slice(0, 600) + manual).to.eql(false);",
+                      "});",
+                      "if (Object.prototype.hasOwnProperty.call(body, 'store')) {",
+                      "  pm.test('bedrock_mantle disable store: the provider echoes store false - disable store', function () {",
+                      "    pm.expect(body.store, 'the provider reports the response as stored: ' + txt.slice(0, 600) + manual).to.eql(false);",
+                      "  });",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/responses",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "responses"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"bedrock_mantle/openai.gpt-5.6-terra\",\n  \"input\": \"Reply with exactly: OK\",\n  \"max_output_tokens\": 64,\n  \"store\": true\n}"
+                }
+              }
+            },
+            {
+              "name": "455.16 bedrock_mantle cleanup: restore the original openai_config - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// Nothing was read, so there is nothing to restore.",
+                      "if (!pm.collectionVariables.get('ds_bedrockmantle_restore')) { pm.execution.skipRequest(); }",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }",
+                      "// Rebuild the restore from the provider as it is now, so a setting another client changed during the run",
+                      "// is kept; only openai_config goes back to the profile's null. The read-time payload stays as the fallback.",
+                      "if (pm.collectionVariables.get('ds_bedrockmantle_restore')) {",
+                      "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/bedrock_mantle', method: 'GET', header: managementToken ? { Authorization: 'Bearer ' + managementToken } : {} }, function (err, res) {",
+                      "    var cur = null;",
+                      "    try { cur = (!err && res.code === 200) ? res.json() : null; } catch (e) { cur = null; }",
+                      "    if (!cur || !cur.network_config) { return; }",
+                      "    pm.collectionVariables.set('ds_bedrockmantle_restore', JSON.stringify({ network_config: cur.network_config, concurrency_and_buffer_size: cur.concurrency_and_buffer_size, send_back_raw_request: !!cur.send_back_raw_request, send_back_raw_response: !!cur.send_back_raw_response, openai_config: null }));",
+                      "  });",
+                      "}"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('bedrock_mantle disable store: original openai_config restored', function () {",
+                      "  pm.expect(code, 'failed, so disable_store is still on for this provider: ' + txt.slice(0, 400)).to.eql(200);",
+                      "});",
+                      "if (code === 200) {",
+                      "  pm.collectionVariables.unset('ds_bedrockmantle_on');",
+                      "  pm.collectionVariables.unset('ds_bedrockmantle_restore');",
+                      "  pm.collectionVariables.unset('ds_bedrockmantle_ready');",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/bedrock_mantle",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "bedrock_mantle"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{ds_bedrockmantle_restore}}"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "455.E vertex (disable store) [SERIAL] [PROVIDER:vertex]",
+          "item": [
+            {
+              "name": "455.22 vertex setup: read the provider config before turning on openai_config.disable_store - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.unset('ds_vertex_on');",
+                      "pm.collectionVariables.unset('ds_vertex_restore');",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var cfg = {};",
+                      "try { cfg = pm.response.json() || {}; } catch (e) { cfg = {}; }",
+                      "pm.test('vertex disable store: provider config read', function () {",
+                      "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                      "  pm.expect(cfg.network_config, 'no network_config to send back: ' + txt.slice(0, 400)).to.be.an('object');",
+                      "});",
+                      "// Cleanup resets openai_config to the profile's null. If disable_store is already on, that would switch off",
+                      "// a policy this run did not set (or one a failed restore left behind), so the sequence stops before any write.",
+                      "var preset = !!(cfg.openai_config && cfg.openai_config.disable_store);",
+                      "pm.test('vertex disable store: disable_store is off before the run', function () {",
+                      "  pm.expect(preset, 'vertex already has openai_config.disable_store true; the harness would clear it at cleanup. Run against the harness profile, or turn it off by hand if a failed run left it on').to.eql(false);",
+                      "});",
+                      "if (code === 200 && cfg.network_config && !preset) {",
+                      "  // The PUT replaces network_config and concurrency_and_buffer_size whole and resets omitted send_back_raw_* to false, so all four go back unchanged.",
+                      "  var on = { network_config: cfg.network_config, concurrency_and_buffer_size: cfg.concurrency_and_buffer_size, send_back_raw_request: !!cfg.send_back_raw_request, send_back_raw_response: !!cfg.send_back_raw_response, openai_config: { disable_store: true } };",
+                      "  // The harness profile sets no openai_config for vertex, so cleanup returns to that. A snapshot would not do:",
+                      "  // after a failed restore, a rerun would read disable_store true back as the original.",
+                      "  var restore = { network_config: cfg.network_config, concurrency_and_buffer_size: cfg.concurrency_and_buffer_size, send_back_raw_request: !!cfg.send_back_raw_request, send_back_raw_response: !!cfg.send_back_raw_response, openai_config: null };",
+                      "  pm.collectionVariables.set('ds_vertex_on', JSON.stringify(on));",
+                      "  pm.collectionVariables.set('ds_vertex_restore', JSON.stringify(restore));",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/vertex",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "vertex"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "455.23 vertex setup: turn on openai_config.disable_store - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.unset('ds_vertex_ready');",
+                      "if (!pm.collectionVariables.get('ds_vertex_on')) { pm.execution.skipRequest(); }",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('vertex disable store: turned on', function () {",
+                      "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                      "});",
+                      "if (code === 200) { pm.collectionVariables.set('ds_vertex_ready', '1'); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/vertex",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "vertex"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{ds_vertex_on}}"
+                }
+              }
+            },
+            {
+              "name": "455.24 vertex/gpt-6.2-sol /v1/responses store true is sent as store false on the openai publisher Responses API - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.unset('ds_vertex_gpt6_id');",
+                      "if (!pm.collectionVariables.get('ds_vertex_ready')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var rr = (body.extra_fields || {}).raw_request;",
+                      "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                      "var wire = JSON.stringify(rr || null);",
+                      "pm.test('vertex disable store: request succeeds - disable store', function () {",
+                      "  pm.expect(code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                      "});",
+                      "pm.test('vertex disable store: the upstream body carries store false although the client sent true - disable store', function () {",
+                      "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                      "  pm.expect(rr.store, 'disable_store was ignored, so the provider keeps the response: ' + wire.slice(0, 600)).to.eql(false);",
+                      "});",
+                      "if (Object.prototype.hasOwnProperty.call(body, 'store')) {",
+                      "  pm.test('vertex disable store: the provider echoes store false - disable store', function () {",
+                      "    pm.expect(body.store, 'the provider reports the response as stored: ' + txt.slice(0, 600)).to.eql(false);",
+                      "  });",
+                      "}",
+                      "pm.test('vertex disable store: the response has an id to retrieve - disable store', function () {",
+                      "  pm.expect(body.id, 'no response id, so 455.25 cannot check retrieval: ' + txt.slice(0, 600)).to.be.a('string').and.not.empty;",
+                      "});",
+                      "if (code === 200 && typeof body.id === 'string' && body.id) { pm.collectionVariables.set('ds_vertex_gpt6_id', body.id); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/responses",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "responses"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"vertex/gpt-6.2-sol\",\n  \"input\": \"Reply with exactly: OK\",\n  \"max_output_tokens\": 64,\n  \"store\": true\n}"
+                }
+              }
+            },
+            {
+              "name": "455.25 vertex/gpt-6.2-sol the response sent with store false cannot be retrieved [EXPECT-404] - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.unset('ds_vertex_leak_id');",
+                      "pm.collectionVariables.unset('ds_vertex_leaked');",
+                      "if (!pm.collectionVariables.get('ds_vertex_gpt6_id')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// Live 2026-12-11: with store true the same lookup returns the response, so a 404 here means Vertex did not keep it.",
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('vertex disable store: the response was not stored - disable store', function () {",
+                      "  pm.expect(code, 'want 404, the response was kept server-side: ' + txt.slice(0, 400)).to.eql(404);",
+                      "});",
+                      "// Anything but a confirmed 404 (a 200, a 5xx, or no response) may leave the response stored, so keep its id for 455.31. The 404 path sends no DELETE.",
+                      "if (code !== 404) { pm.collectionVariables.set('ds_vertex_leak_id', pm.collectionVariables.get('ds_vertex_gpt6_id')); pm.collectionVariables.set('ds_vertex_leaked', '1'); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/responses/{{ds_vertex_gpt6_id}}?provider=vertex",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "responses",
+                    "{{ds_vertex_gpt6_id}}"
+                  ],
+                  "query": [
+                    {
+                      "key": "provider",
+                      "value": "vertex"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "name": "455.26 vertex/muse-ember-1.1 /v1/responses store true is sent as store false on the meta publisher Responses API - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ds_vertex_ready')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var rr = (body.extra_fields || {}).raw_request;",
+                      "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                      "var wire = JSON.stringify(rr || null);",
+                      "// Bifrost has no response-delete route for this response, so a stored response is named for deletion by hand.",
+                      "var manual = typeof body.id === 'string' && body.id ? ' (response ' + body.id + ' may be stored on the Vertex meta publisher; delete it with the Vertex API)' : '';",
+                      "pm.test('vertex disable store: request succeeds - disable store', function () {",
+                      "  pm.expect(code, 'want 200: ' + txt.slice(0, 600) + manual).to.eql(200);",
+                      "});",
+                      "pm.test('vertex disable store: the upstream body carries store false although the client sent true - disable store', function () {",
+                      "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300) + manual).to.be.an('object');",
+                      "  pm.expect(rr.store, 'disable_store was ignored, so the provider keeps the response: ' + wire.slice(0, 600) + manual).to.eql(false);",
+                      "});",
+                      "if (Object.prototype.hasOwnProperty.call(body, 'store')) {",
+                      "  pm.test('vertex disable store: the provider echoes store false - disable store', function () {",
+                      "    pm.expect(body.store, 'the provider reports the response as stored: ' + txt.slice(0, 600) + manual).to.eql(false);",
+                      "  });",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/responses",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "responses"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"vertex/muse-ember-1.1\",\n  \"input\": \"Reply with exactly: OK\",\n  \"max_output_tokens\": 64,\n  \"store\": true\n}"
+                }
+              }
+            },
+            {
+              "name": "455.27 vertex cleanup: restore the original openai_config - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// Nothing was read, so there is nothing to restore.",
+                      "pm.collectionVariables.unset('ds_vertex_gpt6_id');",
+                      "pm.collectionVariables.unset('ds_vertex_restored');",
+                      "if (!pm.collectionVariables.get('ds_vertex_restore')) { pm.execution.skipRequest(); }",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }",
+                      "// Rebuild the restore from the provider as it is now, so a setting another client changed during the run",
+                      "// is kept; only openai_config goes back to the profile's null. The read-time payload stays as the fallback.",
+                      "if (pm.collectionVariables.get('ds_vertex_restore')) {",
+                      "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/vertex', method: 'GET', header: managementToken ? { Authorization: 'Bearer ' + managementToken } : {} }, function (err, res) {",
+                      "    var cur = null;",
+                      "    try { cur = (!err && res.code === 200) ? res.json() : null; } catch (e) { cur = null; }",
+                      "    if (!cur || !cur.network_config) { return; }",
+                      "    pm.collectionVariables.set('ds_vertex_restore', JSON.stringify({ network_config: cur.network_config, concurrency_and_buffer_size: cur.concurrency_and_buffer_size, send_back_raw_request: !!cur.send_back_raw_request, send_back_raw_response: !!cur.send_back_raw_response, openai_config: null }));",
+                      "  });",
+                      "}"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "pm.test('vertex disable store: original openai_config restored', function () {",
+                      "  pm.expect(code, 'failed, so disable_store is still on for this provider: ' + txt.slice(0, 400)).to.eql(200);",
+                      "});",
+                      "if (code === 200) {",
+                      "  pm.collectionVariables.unset('ds_vertex_on');",
+                      "  pm.collectionVariables.unset('ds_vertex_restore');",
+                      "  pm.collectionVariables.unset('ds_vertex_ready');",
+                      "  pm.collectionVariables.set('ds_vertex_restored', '1');",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/providers/vertex",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "vertex"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{ds_vertex_restore}}"
+                }
+              }
+            },
+            {
+              "name": "455.28 vertex/gpt-6.2-sol control: with disable_store off the same request is stored - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.unset('ds_vertex_ctrl_id');",
+                      "if (!pm.collectionVariables.get('ds_vertex_restored')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var rr = (body.extra_fields || {}).raw_request;",
+                      "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                      "pm.test('vertex disable store control: request succeeds - disable store', function () {",
+                      "  pm.expect(code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                      "});",
+                      "pm.test('vertex disable store control: store true reaches the publisher - disable store', function () {",
+                      "  pm.expect(rr, 'raw_request missing or unparseable: ' + txt.slice(0, 300)).to.be.an('object');",
+                      "  pm.expect(rr.store, 'store was not sent as true after restore: ' + JSON.stringify(rr).slice(0, 600)).to.eql(true);",
+                      "  pm.expect(body.id, 'no response id to retrieve: ' + txt.slice(0, 600)).to.be.a('string').and.not.empty;",
+                      "});",
+                      "if (code === 200 && typeof body.id === 'string' && body.id) { pm.collectionVariables.set('ds_vertex_ctrl_id', body.id); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/responses",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "responses"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"vertex/gpt-6.2-sol\",\n  \"input\": \"Reply with exactly: OK\",\n  \"max_output_tokens\": 64,\n  \"store\": true\n}"
+                }
+              }
+            },
+            {
+              "name": "455.29 vertex/gpt-6.2-sol control: the stored response is retrieved on the same lookup - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ds_vertex_ctrl_id')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// The same lookup 455.25 uses: a 200 here shows its 404 means the response was not kept.",
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var j = {};",
+                      "try { j = pm.response.json() || {}; } catch (e) { j = {}; }",
+                      "pm.test('vertex disable store control: stored response retrieved - disable store', function () {",
+                      "  pm.expect(code, 'the lookup failed for a stored response, so 455.25 proves nothing: ' + txt.slice(0, 400)).to.eql(200);",
+                      "  pm.expect(j.id).to.eql(pm.collectionVariables.get('ds_vertex_ctrl_id'));",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/responses/{{ds_vertex_ctrl_id}}?provider=vertex",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "responses",
+                    "{{ds_vertex_ctrl_id}}"
+                  ],
+                  "query": [
+                    {
+                      "key": "provider",
+                      "value": "vertex"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "name": "455.30 vertex cleanup: the control response is deleted [EXPECT-404] - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ds_vertex_ctrl_id')) { pm.execution.skipRequest(); }",
+                      "// The DELETE runs here, with retries on a transient failure; the row's own GET then gives the one verdict.",
+                      "pm.collectionVariables.unset('ds_vertex_ctrl_delete');",
+                      "var transient = function (code) { return !code || code === 429 || code >= 500; };",
+                      "var attempt = function (n) {",
+                      "  pm.sendRequest({ url: pm.variables.replaceIn(pm.request.url.toString()), method: 'DELETE', header: pm.request.headers.toObject() }, function (err, res) {",
+                      "    var code = err ? 0 : res.code;",
+                      "    if (transient(code) && n < 3) { setTimeout(function () { attempt(n + 1); }, 1000 * n); return; }",
+                      "    pm.collectionVariables.set('ds_vertex_ctrl_delete', code + ' ' + (err ? String(err) : res.text()).slice(0, 300));",
+                      "  });",
+                      "};",
+                      "if (pm.collectionVariables.get('ds_vertex_ctrl_id')) { attempt(1); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var id = pm.collectionVariables.get('ds_vertex_ctrl_id');",
+                      "var deleted = pm.collectionVariables.get('ds_vertex_ctrl_delete') || 'no answer';",
+                      "pm.test('vertex disable store control: stored response deleted - disable store', function () {",
+                      "  pm.expect(code, 'response ' + id + ' is still stored (DELETE answered ' + deleted + '), delete it by hand: ' + txt.slice(0, 300)).to.eql(404);",
+                      "});",
+                      "if (code === 404) {",
+                      "  pm.collectionVariables.unset('ds_vertex_ctrl_id');",
+                      "}",
+                      "pm.collectionVariables.unset('ds_vertex_ctrl_delete');",
+                      "pm.collectionVariables.unset('ds_vertex_restored');"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/responses/{{ds_vertex_ctrl_id}}?provider=vertex",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "responses",
+                    "{{ds_vertex_ctrl_id}}"
+                  ],
+                  "query": [
+                    {
+                      "key": "provider",
+                      "value": "vertex"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "name": "455.31 vertex cleanup: the store-false response is deleted if Vertex kept it [EXPECT-404] - disable store",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.variables.get('ds_vertex_leaked') !== '1') { pm.execution.skipRequest(); }",
+                      "// Gated on the flag, not the id, so the chained-variable guard stays quiet on the normal 404 path.",
+                      "// The DELETE runs here, with retries on a transient failure; the row's own GET then gives the one verdict.",
+                      "pm.collectionVariables.unset('ds_vertex_leak_delete');",
+                      "var transient = function (code) { return !code || code === 429 || code >= 500; };",
+                      "var attempt = function (n) {",
+                      "  pm.sendRequest({ url: pm.variables.replaceIn(pm.request.url.toString()), method: 'DELETE', header: pm.request.headers.toObject() }, function (err, res) {",
+                      "    var code = err ? 0 : res.code;",
+                      "    if (transient(code) && n < 3) { setTimeout(function () { attempt(n + 1); }, 1000 * n); return; }",
+                      "    pm.collectionVariables.set('ds_vertex_leak_delete', code + ' ' + (err ? String(err) : res.text()).slice(0, 300));",
+                      "  });",
+                      "};",
+                      "if (pm.collectionVariables.get('ds_vertex_leak_id')) { attempt(1); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// pm.response is undefined when the request got no response; read it once, guarded.",
+                      "var code = pm.response ? pm.response.code : 0;",
+                      "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                      "var id = pm.collectionVariables.get('ds_vertex_leak_id');",
+                      "var deleted = pm.collectionVariables.get('ds_vertex_leak_delete') || 'no answer';",
+                      "pm.test('vertex disable store: the kept store-false response is deleted - disable store', function () {",
+                      "  pm.expect(code, 'response ' + id + ' is still stored (DELETE answered ' + deleted + '), delete it by hand: ' + txt.slice(0, 300)).to.eql(404);",
+                      "});",
+                      "if (code === 404) {",
+                      "  pm.collectionVariables.unset('ds_vertex_leak_id');",
+                      "  pm.collectionVariables.unset('ds_vertex_leaked');",
+                      "}",
+                      "pm.collectionVariables.unset('ds_vertex_leak_delete');"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/responses/{{ds_vertex_leak_id}}?provider=vertex",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "v1",
+                    "responses",
+                    "{{ds_vertex_leak_id}}"
+                  ],
+                  "query": [
+                    {
+                      "key": "provider",
+                      "value": "vertex"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "456. Bedrock Converse stream closes each content block exactly once on Gemini (converse stop once)",
+      "description": "Gemini streams can end on a reasoning item that carries only a thought signature and streams no text. The /bedrock converse-stream egress opened no Converse block for that item, but its output_item.done still produced a contentBlockStop that defaulted to index 0, so the text block was closed twice and Converse clients saw an invalid event sequence. Each case streams a thinking Gemini model through /bedrock/model/{modelId}/converse-stream and requires every block index that a contentBlockStart or contentBlockDelta opened to be stopped exactly once, and no stop for an index that was never opened. Only the gemini row reproduces the bug: on 2026-12-11 gemini/gemini-2.5-flash ended every stream of this prompt on a signature-only reasoning item, while vertex/gemini-2.5-flash never did (with or without reasoning enabled, its reasoning item carried text and came first). The vertex row pins the same block rules on Vertex, which shares the egress.",
+      "item": [
+        {
+          "name": "456.1 gemini/gemini-2.5-flash /bedrock converse-stream closes each content block exactly once [PROVIDER:gemini] - converse stop once",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A Gemini stream can end on a signature-only reasoning item that opens no Converse block. Its output_item.done",
+                  "// used to emit a second contentBlockStop defaulting to index 0, closing the text block twice.",
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('gemini/gemini-2.5-flash /bedrock converse-stream - every content block is stopped exactly once', function () {",
+                  "  pm.expect(code, 'status ' + code + ': ' + txt).to.equal(200);",
+                  "  var buf = pm.response && Buffer.isBuffer(pm.response.stream) ? pm.response.stream : Buffer.from((pm.response && pm.response.stream) || []);",
+                  "  var state = {}, seq = [], offset = 0, sawStop = false, sawStart = false;",
+                  "  var fail = function (msg) { pm.expect.fail(msg + ': ' + seq.join(', ')); };",
+                  "  var crcTable = []; for (var c, k0 = 0; k0 < 256; k0++) { c = k0; for (var k1 = 0; k1 < 8; k1++) { c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; } crcTable[k0] = c >>> 0; }",
+                  "  var crc32 = function (from, to) { var c = 0xFFFFFFFF; for (var i = from; i < to; i++) { c = crcTable[(c ^ buf[i]) & 0xFF] ^ (c >>> 8); } return (c ^ 0xFFFFFFFF) >>> 0; };",
+                  "  while (offset < buf.length) {",
+                  "    if (offset + 12 > buf.length) { throw new Error('truncated EventStream prelude'); }",
+                  "    var total = buf.readUInt32BE(offset), headerLength = buf.readUInt32BE(offset + 4);",
+                  "    if (total < 16 || offset + total > buf.length || headerLength > total - 16) { throw new Error('invalid or truncated EventStream frame'); }",
+                  "    // An EventStream client drops the stream on a checksum mismatch, so a corrupted frame must not count.",
+                  "    if (crc32(offset, offset + 8) !== buf.readUInt32BE(offset + 8)) { throw new Error('EventStream prelude CRC mismatch at byte ' + offset); }",
+                  "    if (crc32(offset, offset + total - 4) !== buf.readUInt32BE(offset + total - 4)) { throw new Error('EventStream message CRC mismatch at byte ' + offset); }",
+                  "    var pos = offset + 12, headerEnd = pos + headerLength, headers = {};",
+                  "    while (pos < headerEnd) {",
+                  "      var nameLength = buf[pos++];",
+                  "      if (pos + nameLength + 3 > headerEnd) { throw new Error('EventStream header runs past the header section'); }",
+                  "      var name = buf.toString('utf8', pos, pos + nameLength); pos += nameLength;",
+                  "      if (buf[pos++] !== 7) { throw new Error('expected string EventStream header'); }",
+                  "      var length = buf.readUInt16BE(pos); pos += 2;",
+                  "      if (pos + length > headerEnd) { throw new Error('EventStream header value runs past the header section'); }",
+                  "      if (Object.prototype.hasOwnProperty.call(headers, name)) { throw new Error('duplicate EventStream header ' + name); }",
+                  "      headers[name] = buf.toString('utf8', pos, pos + length); pos += length;",
+                  "    }",
+                  "    var event = JSON.parse(buf.toString('utf8', headerEnd, offset + total - 4));",
+                  "    if (headers[':message-type'] !== 'event') { throw new Error(headers[':message-type'] + ': ' + JSON.stringify(event)); }",
+                  "    if (typeof headers[':event-type'] !== 'string' || !headers[':event-type']) { throw new Error('event frame without an :event-type header: ' + JSON.stringify(event)); }",
+                  "    var type = headers[':event-type'], idx = event.contentBlockIndex;",
+                  "    var block = type === 'contentBlockStart' || type === 'contentBlockDelta' || type === 'contentBlockStop';",
+                  "    seq.push(type + (block ? '#' + idx : ''));",
+                  "    offset += total;",
+                  "    // Converse sends every block event before one messageStop; only metadata may follow it.",
+                  "    if (sawStop && type !== 'metadata') { fail(type + ' after messageStop'); }",
+                  "    if (type === 'messageStart') {",
+                  "      if (sawStart) { fail('second messageStart'); }",
+                  "      if (Object.keys(state).length) { fail('messageStart after a content block'); }",
+                  "      sawStart = true;",
+                  "      continue;",
+                  "    }",
+                  "    if ((block || type === 'messageStop') && !sawStart) { fail(type + ' before messageStart'); }",
+                  "    if (type === 'messageStop') {",
+                  "      Object.keys(state).forEach(function (i) { if (state[i] !== 'closed') { fail('messageStop while content block ' + i + ' is open'); } });",
+                  "      sawStop = true;",
+                  "      continue;",
+                  "    }",
+                  "    if (!block) { continue; }",
+                  "    // State is checked as each frame arrives, so order matters: a delta may open a block, a stop must close an open one.",
+                  "    if (typeof idx !== 'number' || idx < 0 || Math.floor(idx) !== idx) { fail(type + ' without a valid contentBlockIndex (' + JSON.stringify(idx) + ')'); }",
+                  "    if (type === 'contentBlockStart' && state[idx]) { fail('contentBlockStart for index ' + idx + ' that was already ' + state[idx]); }",
+                  "    if (type === 'contentBlockDelta' && state[idx] === 'closed') { fail('contentBlockDelta for index ' + idx + ' after its stop'); }",
+                  "    if (type === 'contentBlockStop' && state[idx] !== 'open') { fail('contentBlockStop for index ' + idx + (state[idx] ? ' sent twice' : ' that no delta or start opened')); }",
+                  "    // Converse streams one block at a time: a block opens only after every earlier one is stopped.",
+                  "    if (!state[idx]) { Object.keys(state).forEach(function (i) { if (state[i] === 'open') { fail('content block ' + idx + ' opened while block ' + i + ' is open'); } }); }",
+                  "    state[idx] = type === 'contentBlockStop' ? 'closed' : 'open';",
+                  "  }",
+                  "  if (!sawStart) { fail('no messageStart in stream'); }",
+                  "  if (!sawStop) { fail('no messageStop in stream'); }",
+                  "  if (!Object.keys(state).length) { fail('no content block was streamed'); }",
+                  "  Object.keys(state).forEach(function (i) { if (state[i] !== 'closed') { fail('content block ' + i + ' was never stopped'); } });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [{ \"text\": \"List three planets.\" }]\n    }\n  ],\n  \"inferenceConfig\": { \"maxTokens\": 1024 }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/gemini%2Fgemini-2.5-flash/converse-stream",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "gemini%2Fgemini-2.5-flash",
+                "converse-stream"
+              ]
+            }
+          }
+        },
+        {
+          "name": "456.2 vertex/gemini-2.5-flash /bedrock converse-stream closes each content block exactly once [PROVIDER:vertex] - converse stop once",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A Gemini stream can end on a signature-only reasoning item that opens no Converse block. Its output_item.done",
+                  "// used to emit a second contentBlockStop defaulting to index 0, closing the text block twice.",
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('vertex/gemini-2.5-flash /bedrock converse-stream - every content block is stopped exactly once', function () {",
+                  "  pm.expect(code, 'status ' + code + ': ' + txt).to.equal(200);",
+                  "  var buf = pm.response && Buffer.isBuffer(pm.response.stream) ? pm.response.stream : Buffer.from((pm.response && pm.response.stream) || []);",
+                  "  var state = {}, seq = [], offset = 0, sawStop = false, sawStart = false;",
+                  "  var fail = function (msg) { pm.expect.fail(msg + ': ' + seq.join(', ')); };",
+                  "  var crcTable = []; for (var c, k0 = 0; k0 < 256; k0++) { c = k0; for (var k1 = 0; k1 < 8; k1++) { c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; } crcTable[k0] = c >>> 0; }",
+                  "  var crc32 = function (from, to) { var c = 0xFFFFFFFF; for (var i = from; i < to; i++) { c = crcTable[(c ^ buf[i]) & 0xFF] ^ (c >>> 8); } return (c ^ 0xFFFFFFFF) >>> 0; };",
+                  "  while (offset < buf.length) {",
+                  "    if (offset + 12 > buf.length) { throw new Error('truncated EventStream prelude'); }",
+                  "    var total = buf.readUInt32BE(offset), headerLength = buf.readUInt32BE(offset + 4);",
+                  "    if (total < 16 || offset + total > buf.length || headerLength > total - 16) { throw new Error('invalid or truncated EventStream frame'); }",
+                  "    // An EventStream client drops the stream on a checksum mismatch, so a corrupted frame must not count.",
+                  "    if (crc32(offset, offset + 8) !== buf.readUInt32BE(offset + 8)) { throw new Error('EventStream prelude CRC mismatch at byte ' + offset); }",
+                  "    if (crc32(offset, offset + total - 4) !== buf.readUInt32BE(offset + total - 4)) { throw new Error('EventStream message CRC mismatch at byte ' + offset); }",
+                  "    var pos = offset + 12, headerEnd = pos + headerLength, headers = {};",
+                  "    while (pos < headerEnd) {",
+                  "      var nameLength = buf[pos++];",
+                  "      if (pos + nameLength + 3 > headerEnd) { throw new Error('EventStream header runs past the header section'); }",
+                  "      var name = buf.toString('utf8', pos, pos + nameLength); pos += nameLength;",
+                  "      if (buf[pos++] !== 7) { throw new Error('expected string EventStream header'); }",
+                  "      var length = buf.readUInt16BE(pos); pos += 2;",
+                  "      if (pos + length > headerEnd) { throw new Error('EventStream header value runs past the header section'); }",
+                  "      if (Object.prototype.hasOwnProperty.call(headers, name)) { throw new Error('duplicate EventStream header ' + name); }",
+                  "      headers[name] = buf.toString('utf8', pos, pos + length); pos += length;",
+                  "    }",
+                  "    var event = JSON.parse(buf.toString('utf8', headerEnd, offset + total - 4));",
+                  "    if (headers[':message-type'] !== 'event') { throw new Error(headers[':message-type'] + ': ' + JSON.stringify(event)); }",
+                  "    if (typeof headers[':event-type'] !== 'string' || !headers[':event-type']) { throw new Error('event frame without an :event-type header: ' + JSON.stringify(event)); }",
+                  "    var type = headers[':event-type'], idx = event.contentBlockIndex;",
+                  "    var block = type === 'contentBlockStart' || type === 'contentBlockDelta' || type === 'contentBlockStop';",
+                  "    seq.push(type + (block ? '#' + idx : ''));",
+                  "    offset += total;",
+                  "    // Converse sends every block event before one messageStop; only metadata may follow it.",
+                  "    if (sawStop && type !== 'metadata') { fail(type + ' after messageStop'); }",
+                  "    if (type === 'messageStart') {",
+                  "      if (sawStart) { fail('second messageStart'); }",
+                  "      if (Object.keys(state).length) { fail('messageStart after a content block'); }",
+                  "      sawStart = true;",
+                  "      continue;",
+                  "    }",
+                  "    if ((block || type === 'messageStop') && !sawStart) { fail(type + ' before messageStart'); }",
+                  "    if (type === 'messageStop') {",
+                  "      Object.keys(state).forEach(function (i) { if (state[i] !== 'closed') { fail('messageStop while content block ' + i + ' is open'); } });",
+                  "      sawStop = true;",
+                  "      continue;",
+                  "    }",
+                  "    if (!block) { continue; }",
+                  "    // State is checked as each frame arrives, so order matters: a delta may open a block, a stop must close an open one.",
+                  "    if (typeof idx !== 'number' || idx < 0 || Math.floor(idx) !== idx) { fail(type + ' without a valid contentBlockIndex (' + JSON.stringify(idx) + ')'); }",
+                  "    if (type === 'contentBlockStart' && state[idx]) { fail('contentBlockStart for index ' + idx + ' that was already ' + state[idx]); }",
+                  "    if (type === 'contentBlockDelta' && state[idx] === 'closed') { fail('contentBlockDelta for index ' + idx + ' after its stop'); }",
+                  "    if (type === 'contentBlockStop' && state[idx] !== 'open') { fail('contentBlockStop for index ' + idx + (state[idx] ? ' sent twice' : ' that no delta or start opened')); }",
+                  "    // Converse streams one block at a time: a block opens only after every earlier one is stopped.",
+                  "    if (!state[idx]) { Object.keys(state).forEach(function (i) { if (state[i] === 'open') { fail('content block ' + idx + ' opened while block ' + i + ' is open'); } }); }",
+                  "    state[idx] = type === 'contentBlockStop' ? 'closed' : 'open';",
+                  "  }",
+                  "  if (!sawStart) { fail('no messageStart in stream'); }",
+                  "  if (!sawStop) { fail('no messageStop in stream'); }",
+                  "  if (!Object.keys(state).length) { fail('no content block was streamed'); }",
+                  "  Object.keys(state).forEach(function (i) { if (state[i] !== 'closed') { fail('content block ' + i + ' was never stopped'); } });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [{ \"text\": \"List three planets.\" }]\n    }\n  ],\n  \"inferenceConfig\": { \"maxTokens\": 1024 }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/vertex%2Fgemini-2.5-flash/converse-stream",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "vertex%2Fgemini-2.5-flash",
+                "converse-stream"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "457. Vertex Meta Muse on the meta publisher Responses API (vertex muse)",
+      "description": "Meta Muse models (muse-ember-1.0, muse-ember-1.1) on Vertex are served only by the meta publisher's OpenAI-compatible Responses API at /v1/projects/{p}/locations/global/publishers/meta/v1/responses, with a bare model name and at global only (us-central1 404, us/eu 500 on 2026-12-09). Bifrost uses the key's region and the model as written, so every row needs the Vertex key that serves muse-ember-1.1 to be in global, as GPT-6 does. Vertex routed only GPT-6 to a publisher Responses API, so Muse fell through to ChatCompletion and /endpoints/openapi/chat/completions, which answered 400 Malformed publisher model (bare name) or 404 (meta/ name). /v1/responses and /anthropic/v1/messages both reach Vertex as Responses requests, so both are pinned.\n\nThe passthrough row pins the log classification (folder 438 covers usage and cost on the same path but not the log row's object type): PassthroughWireFormat sent /publishers/{p}/v1/... paths to the Gemini parser, which found no request type or usage. It is [PREVIEW]-tagged because {{vertexProject}} must be overridden.\n\n/v1/chat/completions is not covered: Vertex has no chat route for publisher-only models (GPT-6 has the same gap), so it still goes to the openapi endpoint. Every row sends x-bf-expect-cost so dbverify checks cost>0 and total_tokens>0 on the logs row.",
+      "item": [
+        {
+          "name": "vertex muse-ember-1.1 /v1/responses reaches the meta publisher - vertex muse",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "vertex-muse-responses-{{$guid}}"
+              },
+              {
+                "key": "x-bf-expect-cost",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/muse-ember-1.1\",\n  \"input\": \"Reply with exactly: OK\",\n  \"max_output_tokens\": 600\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Muse is served only by the meta publisher's Responses API at global. Before the fix Vertex sent it to",
+                  "// /endpoints/openapi/chat/completions (400 Malformed publisher model).",
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var body = txt;",
+                  "pm.test('vertex muse /v1/responses: 200 - vertex muse', function () {",
+                  "  pm.expect(code, 'failed: ' + body).to.eql(200);",
+                  "});",
+                  "pm.test('vertex muse /v1/responses: not sent to the openapi MaaS endpoint - vertex muse', function () {",
+                  "  pm.expect(body, body.slice(0, 400)).to.not.include('Malformed publisher model');",
+                  "  pm.expect(body, body.slice(0, 400)).to.not.include('was not found or your project does not have access');",
+                  "});",
+                  "var j = {};",
+                  "try { j = pm.response.json() || {}; } catch (e) {}",
+                  "var dump = JSON.stringify(j).slice(0, 400);",
+                  "pm.test('vertex muse /v1/responses: completed with output text and usage - vertex muse', function () {",
+                  "  pm.expect(j.status, dump).to.eql('completed');",
+                  "  var parts = [];",
+                  "  (j.output || []).forEach(function (o) { if (o && o.type === 'message') { (o.content || []).forEach(function (c) { if (c && c.type === 'output_text') { parts.push(c.text); } }); } });",
+                  "  parts.forEach(function (t) { pm.expect(t, 'output_text without string text: ' + dump).to.be.a('string'); });",
+                  "  pm.expect(parts.join('').trim(), 'no answer text in a message item: ' + dump).to.not.equal('');",
+                  "  pm.expect(Number((j.usage || {}).total_tokens), dump).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex muse-ember-1.1 /v1/responses stream reaches the meta publisher - vertex muse",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "vertex-muse-responses-stream-{{$guid}}"
+              },
+              {
+                "key": "x-bf-expect-cost",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/muse-ember-1.1\",\n  \"input\": \"Count from 1 to 3.\",\n  \"max_output_tokens\": 600,\n  \"stream\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var body = txt;",
+                  "pm.test('vertex muse /v1/responses stream: 200 - vertex muse', function () {",
+                  "  pm.expect(code, 'failed: ' + body).to.eql(200);",
+                  "});",
+                  "pm.test('vertex muse /v1/responses stream: not sent to the openapi MaaS endpoint - vertex muse', function () {",
+                  "  pm.expect(body, body.slice(0, 400)).to.not.include('Malformed publisher model');",
+                  "  pm.expect(body, body.slice(0, 400)).to.not.include('was not found or your project does not have access');",
+                  "});",
+                  "pm.test('vertex muse /v1/responses stream: text deltas and response.completed with usage - vertex muse', function () {",
+                  "  // Events are dispatched only at a blank line, as an SSE client does: a frame cut before its blank line is dropped.",
+                  "  // A frame's data fields are joined with newlines; one optional space follows the colon. Each event is selected by its type.",
+                  "  var events = [], data = null;",
+                  "  // The text after the last line break is not a complete line, so it is dropped (an empty string when the body ends with a newline).",
+                  "  var lines = String(body || '').split(/\\r\\n|\\r|\\n/); lines.pop();",
+                  "  lines.forEach(function (l) {",
+                  "    if (l === '') { if (data !== null) { try { var ev = JSON.parse(data.join('\\n')); if (ev && typeof ev === 'object') { events.push(ev); } } catch (e) {} } data = null; return; }",
+                  "    if (l.indexOf('data:') !== 0) { return; }",
+                  "    var v = l.slice(5); if (v.charAt(0) === ' ') { v = v.slice(1); }",
+                  "    (data = data || []).push(v);",
+                  "  });",
+                  "  var doneAt = -1; events.forEach(function (e, i) { if (doneAt < 0 && e.type === 'response.completed') { doneAt = i; } });",
+                  "  // A client stops at response.completed, so only deltas before it count, and none may come after it.",
+                  "  var late = events.filter(function (e, i) { return doneAt >= 0 && i > doneAt && e.type === 'response.output_text.delta'; });",
+                  "  pm.expect(late.length, 'response.output_text.delta after response.completed: ' + body.slice(-600)).to.eql(0);",
+                  "  var deltas = events.filter(function (e, i) { return e.type === 'response.output_text.delta' && (doneAt < 0 || i < doneAt); }).map(function (e) { return e.delta; });",
+                  "  deltas.forEach(function (d) { pm.expect(d, 'response.output_text.delta without a string delta: ' + body.slice(0, 400)).to.be.a('string'); });",
+                  "  var text = deltas.join('');",
+                  "  pm.expect(text.trim(), 'no non-empty response.output_text.delta: ' + body.slice(0, 400)).to.not.equal('');",
+                  "  var done = events.filter(function (e) { return e.type === 'response.completed'; });",
+                  "  pm.expect(done.length, body.slice(-600)).to.eql(1);",
+                  "  pm.expect(Number(((done[0].response || {}).usage || {}).total_tokens), JSON.stringify(done[0]).slice(0, 400)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex muse-ember-1.1 /anthropic/v1/messages reaches the meta publisher - vertex muse",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "vertex-muse-anthropic-{{$guid}}"
+              },
+              {
+                "key": "x-bf-expect-cost",
+                "value": "true"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/muse-ember-1.1\",\n  \"max_tokens\": 600,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with exactly: OK\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// /anthropic/v1/messages reaches Vertex as a Responses request, so it takes the same meta publisher route.",
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var body = txt;",
+                  "pm.test('vertex muse /anthropic/v1/messages: 200 - vertex muse', function () {",
+                  "  pm.expect(code, 'failed: ' + body).to.eql(200);",
+                  "});",
+                  "pm.test('vertex muse /anthropic/v1/messages: not sent to the openapi MaaS endpoint - vertex muse', function () {",
+                  "  pm.expect(body, body.slice(0, 400)).to.not.include('Malformed publisher model');",
+                  "  pm.expect(body, body.slice(0, 400)).to.not.include('was not found or your project does not have access');",
+                  "});",
+                  "var j = {};",
+                  "try { j = pm.response.json() || {}; } catch (e) {}",
+                  "var dump = JSON.stringify(j).slice(0, 400);",
+                  "pm.test('vertex muse /anthropic/v1/messages: message with a text block and usage - vertex muse', function () {",
+                  "  pm.expect(j.type, dump).to.eql('message');",
+                  "  pm.expect((j.content || []).some(function (c) { return c && c.type === 'text' && typeof c.text === 'string' && c.text.trim() !== ''; }), 'no text block with non-blank string text: ' + dump).to.be.true;",
+                  "  pm.expect(Number((j.usage || {}).output_tokens), dump).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[PREVIEW] vertex muse-ember-1.1 passthrough /publishers/meta/v1/responses is logged as a Responses call - vertex muse",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "vertex-muse-passthrough-{{$guid}}"
+              },
+              {
+                "key": "x-bf-expect-cost",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"muse-ember-1.1\",\n  \"input\": \"Reply with exactly: OK\",\n  \"max_output_tokens\": 600\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1/projects/{{vertexProject}}/locations/global/publishers/meta/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1",
+                "projects",
+                "{{vertexProject}}",
+                "locations",
+                "global",
+                "publishers",
+                "meta",
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The passthrough body is forwarded verbatim; dbverify checks the logs row has usage and cost, which needs",
+                  "// the path classified as OpenAI Responses rather than handed to the Gemini parser.",
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var body = txt;",
+                  "pm.test('vertex muse passthrough: 200 - vertex muse', function () {",
+                  "  pm.expect(code, 'failed: ' + body).to.eql(200);",
+                  "});",
+                  "pm.test('vertex muse passthrough: not sent to the openapi MaaS endpoint - vertex muse', function () {",
+                  "  pm.expect(body, body.slice(0, 400)).to.not.include('Malformed publisher model');",
+                  "  pm.expect(body, body.slice(0, 400)).to.not.include('was not found or your project does not have access');",
+                  "});",
+                  "var j = {};",
+                  "try { j = pm.response.json() || {}; } catch (e) {}",
+                  "var dump = JSON.stringify(j).slice(0, 400);",
+                  "pm.test('vertex muse passthrough: Responses body with usage on the wire - vertex muse', function () {",
+                  "  pm.expect(j.object, dump).to.eql('response');",
+                  "  pm.expect(Number((j.usage || {}).total_tokens), dump).to.be.above(0);",
+                  "});",
+                  "// The log row is typed from the passthrough path. Poll by request id: the batching writer stores it shortly after.",
+                  "var reqId = (pm.response ? pm.response.headers.get('x-bifrost-request-id') : null);",
+                  "pm.test('vertex muse passthrough: x-bifrost-request-id echoed - vertex muse', function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "var lastParse = '';",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var row = null;",
+                  "    if (!err && res.code === 200) { try { row = res.json(); } catch (e) { lastParse = String(e); } }",
+                  "    if (row && row.is_passthrough && row.status && row.status !== 'processing') {",
+                  "      pm.test('vertex muse passthrough: logged as a Responses call - vertex muse', function () {",
+                  "        pm.expect(row.object, 'log ' + reqId + ' typed ' + row.object + ', not responses: ' + JSON.stringify(row).slice(0, 400)).to.eql('responses');",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('vertex muse passthrough: completed passthrough log row appeared - vertex muse', function () { pm.expect.fail('log ' + reqId + ' not complete after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 400))) + (lastParse ? '; last unparseable read: ' + lastParse : '')); });",
+                  "  });",
+                  "}",
+                  "if (reqId) { checkLog(0); }"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

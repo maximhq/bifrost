@@ -281,6 +281,7 @@
             "gpt-6.1-sol",
             "gpt-6.2-sol",
             "gpt-6.2-astra",
+            "muse-ember-1.0",
             "muse-ember-1.1"
           ]
         },
@@ -344,6 +345,19 @@
             "gpt-6.1-sol",
             "gpt-6.2-sol",
             "gpt-6.2-astra"
+          ]
+        },
+        {
+          "name": "Vertex Global (Meta)",
+          "vertex_key_config": {
+            "project_id": "env.VERTEX_PROJECT_ID",
+            "region": "global",
+            "auth_credentials": "env.VERTEX_CREDENTIALS"
+          },
+          "weight": 1,
+          "models": [
+            "muse-ember-1.0",
+            "muse-ember-1.1"
           ]
         }
       ],

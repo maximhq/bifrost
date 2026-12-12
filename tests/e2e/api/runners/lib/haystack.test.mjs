@@ -1,6 +1,6 @@
 // Unit tests for item→haystack reduction. Run directly: `node haystack.test.mjs`.
 import assert from "node:assert";
-import { buildHaystack, declaredProviderOf } from "./haystack.mjs";
+import { buildHaystack, declaredProviderOf, taggedProviderOf } from "./haystack.mjs";
 
 let passed = 0;
 function test(name, fn) {
@@ -132,6 +132,13 @@ test("a provider query parameter is the declared provider", () => {
   assert.strictEqual(declaredProviderOf(del({ raw: "{{baseUrl}}/openai/v1/files/{{id}}", query: [{ key: "provider", value: "azure", disabled: true }] })), undefined);
   assert.strictEqual(declaredProviderOf(del("{{baseUrl}}/openai/v1/files/x?limit=2&provider=Gemini")), "gemini", "a string URL is read too");
   assert.strictEqual(declaredProviderOf(del("{{baseUrl}}/openai/v1/files?limit=2")), undefined);
+});
+
+test("a [PROVIDER:x] tag on the row or the nearest tagged folder names the provider", () => {
+  assert.strictEqual(taggedProviderOf({ name: "row" }, ["root", "440.B fireworks (disable store) [SERIAL] [PROVIDER:fireworks]"]), "fireworks");
+  assert.strictEqual(taggedProviderOf({ name: "row [PROVIDER:Vertex]" }, ["x [PROVIDER:openai]"]), "vertex", "the row's own tag wins");
+  assert.strictEqual(taggedProviderOf({ name: "row" }, ["outer [PROVIDER:openai]", "inner [PROVIDER:bedrock_mantle]"]), "bedrock_mantle", "the nearest folder wins");
+  assert.strictEqual(taggedProviderOf({ name: "openai_config row" }, ["no tag here"]), undefined);
 });
 
 console.log(`\n${passed} passed`);
