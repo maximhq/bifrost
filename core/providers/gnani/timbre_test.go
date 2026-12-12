@@ -48,3 +48,19 @@ func TestTimbreAudioConfiguration(t *testing.T) {
 		require.Equal(t, tc.valid, audio.validate() == nil)
 	}
 }
+
+func BenchmarkTimbreRequest(b *testing.B) {
+	req := &schemas.BifrostSpeechRequest{
+		Model: "timbre-v3.0",
+		Input: &schemas.SpeechInput{Input: "Good morning"},
+		Params: &schemas.SpeechParameters{
+			VoiceConfig:    &schemas.SpeechVoiceInput{Voice: new("Avinash")},
+			ResponseFormat: "wav",
+		},
+	}
+	for b.Loop() {
+		if _, err := newTimbreRequest(req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

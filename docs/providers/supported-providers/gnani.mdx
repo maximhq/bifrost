@@ -12,7 +12,7 @@ The URLs below assume Bifrost is served at the root. If you set `server.base_pat
 | --- | --- | --- |
 | `evon-v3.5` | Chat, streaming, tools and Responses | Stateless Responses |
 | `prisma-v2.5`, `prisma-v3.0` | File transcription and realtime WebSocket | 30 seconds per file, mono PCM for realtime |
-| `timbre-v2.5`, `timbre-v3.0` | WebSocket speech | 2,048 characters per segment |
+| `timbre-v2.5`, `timbre-v3.0` | Speech, SSE and WebSocket | 2,048 characters per segment |
 
 ## Configure a key
 
@@ -136,7 +136,21 @@ In `audio.input.transcription`, set `format`, `enable_substitution` or `substitu
 
 For recorded audio, send chunks at roughly their playback rate. While Prisma catches up, Bifrost can queue up to 4096 incoming messages per session, with up to 1 MiB of encoded payloads in memory and 64 MiB in temporary files. Exceeding a backlog limit closes the WebSocket with code 1009. Bifrost removes the files as it consumes them and clears the session directory when the session ends.
 
-## Timbre WebSocket speech
+## Speech
+
+Use `gnani/timbre-v2.5` with a v2.5 voice such as Nalini, or `gnani/timbre-v3.0` with a v3.0 voice such as Avinash. Each request accepts up to 2,048 characters. Use numeric speeds from 0.85 to 1.15 for v2.5 or 0.8, 1 and 1.2 for v3.0.
+
+```bash
+curl --fail http://localhost:8080/v1/audio/speech \
+  -H "Authorization: Bearer $BIFROST_VIRTUAL_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gnani/timbre-v3.0","voice":"Avinash","input":"Welcome home.","language_code":"en-IN","response_format":"wav"}' \
+  --output welcome.wav
+```
+
+The default is MP3. Use `wav`, `pcm`, `opus`, `mulaw` or `alaw` for another format. Set `stream_format` to `sse` to receive base64 audio in `speech.audio.delta` events. Decode each chunk separately, in order, and check for `speech.audio.done`. Both modes also work on `/openai/v1/audio/speech`. [Timbre audio options](https://docs.gnani.ai/api/TTS/limits)
+
+### Timbre WebSocket speech
 
 Connect to `/v1/audio/speech/stream`. The first message selects the voice and audio format. Timbre v2.5 and v3.0 have separate [voice catalogs](https://docs.gnani.ai/api/TTS/available-voices).
 
