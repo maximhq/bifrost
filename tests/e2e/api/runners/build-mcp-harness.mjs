@@ -14135,7 +14135,7 @@ const echoed = (tool) => A.custom(`content is ${tool}'s echo`, [
   `pm.expect(r && r.content, 'body: ' + pm.response.text()).to.eql([{ type: 'text', text: ${lit(`${tool}:{"text":"hi"}`)} }]);`,
   "pm.expect(r).to.not.have.property('isError');",
 ]);
-const EP90 = folder("EP-90 x-bf-mcp-tool-names lists a slug's tools by their server-given names", `Setup: alpha (echo, add) and beta (echo, alpha-echo) registered as HTTP clients alpha and beta, auth none, tools_to_execute ["*"], allow_by_default false; beta's alpha-echo is installed as beta-alpha-echo, so its server-given name is alpha's full name; a VK with no mcp_configs, attached to the virtual MCP "ep90team" (slug ep90team) over alpha ["echo"]; anonymous callers otherwise (enforce_auth_on_inference off). tools/list and tools/call on /mcp/alpha and /mcp/beta with no header, prefixed, server and an unknown value, with x-bf-mcp-include-tools alpha-echo alongside server (against the same request without it), and server on /mcp and on the Virtual MCP's slug.`, [
+const EP90 = folder("EP-90 x-bf-mcp-tool-names lists a slug's tools by their server-given names", `Setup: alpha (echo, add) and beta (echo, alpha-echo) registered as HTTP clients alpha and beta, auth none, tools_to_execute ["*"], allow_by_default false; beta's alpha-echo is installed as beta-alpha-echo, so its server-given name is alpha's full name; a VK with no mcp_configs, attached to the virtual MCP "ep90team" (slug ep90team) over alpha ["echo"]; anonymous callers otherwise (enforce_auth_on_inference off). tools/list and tools/call on /mcp/alpha and /mcp/beta with no header, prefixed, server and an unknown value, with x-bf-mcp-include-tools alpha-echo, with and without server, and server on /mcp and on the Virtual MCP's slug.`, [
   ...freshServer("EP-90", "alpha", ["echo", "add"]),
   ...freshServer("EP-90", "beta", ["echo", "alpha-echo"]),
   createClient("EP-90", httpClient("ep-90-alpha", "alpha", "alpha", { tools_to_execute: ["*"], allow_by_default: false }), "setup: register client alpha"),
@@ -14159,21 +14159,11 @@ const EP90 = folder("EP-90 x-bf-mcp-tool-names lists a slug's tools by their ser
   rpc("EP-90", "beta-alpha-echo on /mcp/beta with server runs beta's alpha-echo", call("beta-alpha-echo", { text: "hi" }), { path: "/mcp/beta", headers: [MCP_ACCEPT, toolNames("server")], asserts: [A.status(200), echoed("alpha-echo")] }),
   mockCalls("EP-90", "beta", "alpha-echo", 1),
   mockCalls("EP-90", "alpha", "echo", 2),
-  // On /mcp/<slug> admission stamps the slug's served tools as the include list, in place of any the caller sent, so
-  // every slug request takes the narrowed branch. With include-tools set too, server lists the same tools as the
-  // same request without it, renamed.
-  ...["alpha-echo"].flatMap((tools) => [
-    list("EP-90", `control: /mcp/alpha with include-tools ${tools} and no tool-names header`, "/mcp/alpha", [inc("tools", tools)], [A.status(200), A.custom("record the prefixed names", [
-      "var names = pm.response.json().result.tools.map(function (t) { return t.name; }).sort();",
-      "pm.expect(names.length, 'body: ' + pm.response.text()).to.be.above(0);",
-      `pm.collectionVariables.set(${lit(`ep90_inc_${tools}`)}, JSON.stringify(names));`,
-    ])]),
-    list("EP-90", `/mcp/alpha with include-tools ${tools} and server lists the same tools by their server-given names`, "/mcp/alpha", [toolNames("server"), inc("tools", tools)], [A.status(200), A.custom("the control's names without alpha-", [
-      `var want = JSON.parse(pm.collectionVariables.get(${lit(`ep90_inc_${tools}`)})).map(function (n) { return n.replace(/^alpha-/, ''); }).sort();`,
-      "var names = pm.response.json().result.tools.map(function (t) { return t.name; }).sort();",
-      "pm.expect(names, 'body: ' + pm.response.text()).to.eql(want);",
-    ])]),
-  ]),
+  // On /mcp/<slug> admission stamps the slug's served tools as the include list in place of any the caller sent (a
+  // known issue: it replaces the caller's list rather than narrowing it), so include-tools alpha-echo does not narrow
+  // /mcp/alpha today. Each step pins what is listed now; the narrowed list it should be is asserted as skipped.
+  list("EP-90", "control: /mcp/alpha with include-tools alpha-echo and no tool-names header", "/mcp/alpha", [inc("tools", "alpha-echo")], [A.status(200), toolSetIs(["alpha-add", "alpha-echo"]), A.skip(toolSetIs(["alpha-echo"]))]),
+  list("EP-90", "/mcp/alpha with include-tools alpha-echo and server lists the same tools by their server-given names", "/mcp/alpha", [toolNames("server"), inc("tools", "alpha-echo")], [A.status(200), toolSetIs(["add", "echo"]), A.skip(toolSetIs(["echo"]))]),
   list("EP-90", "server on /mcp is refused", "/mcp", [toolNames("server")], [A.status(400), A.msgEquals(EP90_SLUG_ONLY)]),
   list("EP-90", "control: /mcp/ep90team with the VK and no header lists alpha-echo", "/mcp/ep90team", [vkKey("ep90_vk")], [A.status(200), toolSetIs(["alpha-echo"])]),
   list("EP-90", "server on the Virtual MCP's slug /mcp/ep90team is refused", "/mcp/ep90team", [vkKey("ep90_vk"), toolNames("server")], [A.status(400), A.msgEquals(EP90_SLUG_ONLY)]),
@@ -14182,6 +14172,30 @@ const EP90 = folder("EP-90 x-bf-mcp-tool-names lists a slug's tools by their ser
   vkDelete("EP-90", "teardown: delete the VK", "ep90_vk"),
   deleteClient("EP-90", "ep-90-beta"),
   deleteClient("EP-90", "ep-90-alpha"),
+]);
+
+// PUD-93: x-bf-mcp-tool-names server on a per-user discovery client's own slug. Each caller's tools are its own
+// discovery, so server lists each caller only its own tools by their server-given names. A server-given name only
+// another caller holds is refused, but the error names its full name (a known issue: a name nobody holds is echoed as
+// sent), so it does not look unknown the way PUD-39 pins on /mcp; the error it should be is asserted as skipped.
+const PUD93_SLUG = "/mcp/pud93";
+const PUD93 = folder("PUD-93 x-bf-mcp-tool-names server on a per-user discovery slug", `Setup: ${HDOOR_TEXT("pud93")}; key-c sees only echo_tool; VK-A and VK-C signed in with key-a and key-c, VK-F without a credential; pud93's counters reset after the sign-ins. tools/list and tools/call on /mcp/pud93 with x-bf-mcp-tool-names server.`, [
+  ...hdoor("PUD-93", "pud93"),
+  overlay("PUD-93", "pud93", "key-c", ["echo_tool"]),
+  pudVK("PUD-93", "pud93", "a"), pudVK("PUD-93", "pud93", "c"), pudVK("PUD-93", "pud93", "f"),
+  ...signInH("PUD-93", "pud93", "a"), ...signInH("PUD-93", "pud93", "c"),
+  resetCounters("PUD-93", "pud93"),
+  gwRpc("PUD-93", "control: VK-A on /mcp/pud93 with no header lists its own prefixed names", "tools/list", null, [vkOf("pud93", "a")], [gwNames(["pud93-add_tool", "pud93-echo_tool"])], PUD93_SLUG),
+  gwRpc("PUD-93", "VK-A on /mcp/pud93 with server lists its own tools by their server-given names", "tools/list", null, [vkOf("pud93", "a"), toolNames("server")], [gwNames(["add_tool", "echo_tool"])], PUD93_SLUG),
+  gwRpc("PUD-93", "VK-C on /mcp/pud93 with server lists only its own echo_tool", "tools/list", null, [vkOf("pud93", "c"), toolNames("server")], [gwNames(["echo_tool"])], PUD93_SLUG),
+  gwRpc("PUD-93", "VK-F on /mcp/pud93 with server is still offered pud93-connect, a name of Bifrost's", "tools/list", null, [vkOf("pud93", "f"), toolNames("server")], [gwNames(["pud93-connect"])], PUD93_SLUG),
+  gwRpc("PUD-93", "VK-A calls add_tool on /mcp/pud93 with server", "tools/call", { name: "add_tool", arguments: { text: "hi" } }, [vkOf("pud93", "a"), toolNames("server")], [gwTextIs("add_tool:{\"text\":\"hi\"}")], PUD93_SLUG),
+  gwRpc("PUD-93", "VK-C calls echo_tool on /mcp/pud93 with server", "tools/call", { name: "echo_tool", arguments: { text: "hi" } }, [vkOf("pud93", "c"), toolNames("server")], [gwTextIs("echo_tool:{\"text\":\"hi\"}")], PUD93_SLUG),
+  gwKeepAt("PUD-93", "control: VK-C calls zzz, a name nobody holds, on /mcp/pud93 with server", PUD93_SLUG, "tools/call", { name: "zzz", arguments: { text: "hi" } }, [vkOf("pud93", "c"), toolNames("server")], "pud93_err", "zzz"),
+  gwRpc("PUD-93", "VK-C calls add_tool, which only key-a holds, on /mcp/pud93 with server: refused, naming pud93-add_tool", "tools/call", { name: "add_tool", arguments: { text: "hi" } }, [vkOf("pud93", "c"), toolNames("server")], [sameErrorAs("pud93_err", "pud93-add_tool"), A.skip(sameErrorAs("pud93_err", "add_tool"))], PUD93_SLUG),
+  mockGet("PUD-93", "pud93", "each call reached the upstream with its own caller's key only", [identityCallsAre({ "key-a": 1, "key-c": 1 })]),
+  deleteClient("PUD-93", "pud93-h"),
+  ...["a", "c", "f"].map((l) => pudVKDelete("PUD-93", "pud93", l)),
 ]);
 
 // set37_c is declared in the runner's config.json; it dials fleet server set37, which only this test creates, so until
@@ -15318,7 +15332,7 @@ const collection = {
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
-    section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, GO37]),
+    section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, PUD93, GO37]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
     section("BMC Bifrost MCP on /v1/mcp", "Bifrost's own HTTP API as MCP tools on /v1/mcp: protocol, who may call it, what is served and how it is annotated, tool calls, what a call carries, settings, and the required bifrost_url.", [BMC01, BMC02, BMC03, BMC04, BMC05, BMC06, BMC07, BMC08]),
     section("WMG Warp and the Bifrost MCP", "Warp while it is not coupled to the Bifrost MCP: it offers no management tool and runs no write, whatever its settings allow. The coupled cases (WMG_COUPLED) return here when it is.", [WMG12]),

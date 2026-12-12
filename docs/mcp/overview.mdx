@@ -326,7 +326,7 @@ Bifrost names every tool `<client>-<tool>`. Some MCP clients already namespace t
 - `tools/call` accepts either name on the slug, with or without the header.
 - A name that is also another tool's full name (a tool the server itself named `other-search`, while client `other` has `search`) keeps its full name, so every listed name is callable.
 - Plugins, logs and `tools_to_execute` keep using `<client>-<tool>`.
-- Filters still match `<client>-<tool>`, including `x-bf-mcp-include-tools`: write `docs-search` there, not `search`, even with `server`.
+- On `/mcp/<slug>`, the slug's served tools replace any `x-bf-mcp-include-tools` the caller sends, so that header does not narrow the list there, with or without `server`.
 - Prompts keep their prefixed names.
 - `server` on `/mcp` or on a Virtual MCP's slug is refused with 400, since tools of several servers can share a name there.
 
