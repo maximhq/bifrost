@@ -253,6 +253,9 @@ func auditFrameworkConfig(cfg *configstoreTables.TableFrameworkConfig) map[strin
 		"mcp_library_sync_interval": cfg.MCPLibrarySyncInterval,
 		"live_models_sync_interval": cfg.LiveModelsSyncInterval,
 		"openapi_url":               url(cfg.OpenAPIURL),
+		// Only whether a key is set: the audit log never holds the key.
+		"artificial_analysis_api_key_set": cfg.ArtificialAnalysisAPIKey.IsSet(),
+		"capability_scores_sync_interval": cfg.CapabilityScoresSyncInterval,
 	}
 }
 

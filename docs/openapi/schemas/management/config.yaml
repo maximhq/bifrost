@@ -703,6 +703,20 @@ FrameworkConfig:
         client_config.bifrost_url never leaves the previous, broader tools in
         service: /v1/mcp either serves within the new settings or answers 503
         and retries in the background. Omit the field to keep the stored value.
+    artificial_analysis_api_key:
+      $ref: ./common.yaml#/EnvVar
+      description: >
+        Artificial Analysis API key. While it is set, the model catalog fetches
+        Artificial Analysis capability scores and GET /v1/models reports them
+        under benchmarks. Accepts an env var or vault reference. Redacted in
+        responses; sending the redacted value back, or omitting the field,
+        keeps the stored key, and an empty value removes it.
+    capability_scores_sync_interval:
+      type: integer
+      format: int64
+      minimum: 3600
+      maximum: 31536000
+      description: How often the capability scores are refreshed while a key is set, in seconds. Unset uses 21600 (6 hours).
 
 AuthConfig:
   type: object

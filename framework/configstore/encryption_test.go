@@ -54,6 +54,7 @@ func setupEncryptionTestStore(t testing.TB) (*RDBConfigStore, *gorm.DB) {
 		&tables.TempToken{},
 		&tables.TableRelay{},
 		&tables.TableRelayRoute{},
+		&tables.TableFrameworkConfig{},
 	)
 	require.NoError(t, err)
 
@@ -1842,4 +1843,26 @@ func TestEncryptPlaintextRelays(t *testing.T) {
 	count, err = store.encryptPlaintextRelays(ctx)
 	require.NoError(t, err)
 	assert.Zero(t, count, "an encrypted row is not processed again")
+}
+
+// A framework config row whose Artificial Analysis API key was saved before
+// encryption was turned on is encrypted by the startup pass and still reads back.
+func TestEncryptPlaintextRows_EncryptsFrameworkConfigAPIKey(t *testing.T) {
+	store, db := setupEncryptionTestStore(t)
+	ctx := context.Background()
+	insertPlaintextRow(t, db,
+		`INSERT INTO framework_configs (id, artificial_analysis_api_key, encryption_status) VALUES (1, ?, 'plain_text')`,
+		"aa-plaintext-key")
+
+	require.NoError(t, store.EncryptPlaintextRows(ctx))
+
+	var raw map[string]any
+	require.NoError(t, db.Raw("SELECT artificial_analysis_api_key, encryption_status FROM framework_configs WHERE id = 1").Scan(&raw).Error)
+	assert.Equal(t, "encrypted", raw["encryption_status"])
+	assert.NotEqual(t, "aa-plaintext-key", raw["artificial_analysis_api_key"])
+
+	found, err := ReadFrameworkConfig(ctx, db)
+	require.NoError(t, err)
+	require.NotNil(t, found)
+	assert.Equal(t, "aa-plaintext-key", found.ArtificialAnalysisAPIKey.GetValue())
 }

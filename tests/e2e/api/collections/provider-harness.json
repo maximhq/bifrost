@@ -392358,6 +392358,82 @@
           ]
         }
       ]
+    },
+    {
+      "name": "493. Model capability scores are absent without a key (list-models benchmarks)",
+      "description": "Pins the default /v1/models and /v1/models/{model} shape for the optional benchmarks object: with no Artificial Analysis API key configured (framework pricing.artificial_analysis_api_key unset), the model catalog fetches no capability scores, so no listed or retrieved model carries benchmarks. Run with FEATURE=\"list-models benchmarks\".",
+      "item": [
+        {
+          "name": "openai list models carries no benchmarks without a key - list-models benchmarks",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('list models succeeds', function () { pm.expect(pm.response.code, pm.response.text().slice(0, 800)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "pm.test('models are listed', function () { pm.expect(j.data, pm.response.text().slice(0, 800)).to.be.an('array').that.is.not.empty; });",
+                  "pm.test('no model carries benchmarks without a key', function () { var scored = (j.data || []).filter(function (m) { return Object.prototype.hasOwnProperty.call(m, 'benchmarks'); }).map(function (m) { return m.id; }); pm.expect(scored, 'models with benchmarks: ' + scored.join(', ')).to.be.empty; });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models?provider=openai",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "openai"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai retrieve model carries no benchmarks without a key - list-models benchmarks",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('retrieve model succeeds', function () { pm.expect(pm.response.code, pm.response.text().slice(0, 800)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "pm.test('the model is returned', function () { pm.expect(j.id, pm.response.text().slice(0, 800)).to.be.a('string').that.includes('gpt-4o-mini'); });",
+                  "pm.test('the retrieved model carries no benchmarks without a key', function () { pm.expect(Object.prototype.hasOwnProperty.call(j, 'benchmarks'), pm.response.text().slice(0, 800)).to.equal(false); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models/openai/gpt-4o-mini",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models",
+                "openai",
+                "gpt-4o-mini"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

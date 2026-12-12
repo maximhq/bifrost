@@ -264,7 +264,10 @@ func (mc *ModelCatalog) initCaches(live *livestore.Store) error {
 	if mc.modelsForProvider, err = live.NewTable[string, []string](ctx, modelsForProviderTable, gen); err != nil {
 		return err
 	}
-	mc.maxOutputTokens, err = live.NewTable[string, int](ctx, maxOutputTokensTable, gen)
+	if mc.maxOutputTokens, err = live.NewTable[string, int](ctx, maxOutputTokensTable, gen); err != nil {
+		return err
+	}
+	mc.scores, err = newCapabilityScores(live, mc.logger)
 	return err
 }
 

@@ -8648,6 +8648,19 @@
           "maxLength": 2048,
           "description": "OpenAPI spec /v1/mcp builds its tools from: an http(s) URL, or a path relative to the app directory (for air-gapped installs). Supports env var syntax (\"env.MY_VAR\"). Leave empty to read the default spec, https://getbifrost.ai/openapi-oss.json.",
           "optional": true
+        },
+        "artificial_analysis_api_key": {
+          "type": "string",
+          "description": "Artificial Analysis API key. While it is set, the model catalog fetches Artificial Analysis capability scores (intelligence, coding and agentic indices) and GET /v1/models reports them under benchmarks. Supports env var syntax (\"env.MY_VAR\") and vault references. Leave unset to send nothing to Artificial Analysis.",
+          "optional": true
+        },
+        "capability_scores_sync_interval": {
+          "type": "integer",
+          "description": "How often the capability scores are refreshed while an Artificial Analysis API key is set, in seconds. Default is 6 hours; minimum is 3600 seconds (1 hour), maximum 31536000 (365 days).",
+          "default": 21600,
+          "optional": true,
+          "minimum": 3600,
+          "maximum": 31536000
         }
       },
       "additionalProperties": false

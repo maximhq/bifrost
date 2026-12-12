@@ -828,7 +828,16 @@ export interface FrameworkConfig {
 	live_models_sync_interval?: number;
 	/** OpenAPI spec /v1/mcp builds its tools from; empty reads dev's openapi-oss.json. */
 	openapi_url?: string;
+	/** Artificial Analysis key for capability scores on /v1/models; redacted by the server. Unset turns them off. */
+	artificial_analysis_api_key?: SecretVar;
+	/** Seconds between capability score refreshes while a key is set. */
+	capability_scores_sync_interval?: number;
 }
+
+/** Seconds between capability score refreshes when the user has not set one. */
+export const DEFAULT_CAPABILITY_SCORES_SYNC_INTERVAL = 21600;
+/** Smallest capability scores refresh interval the server accepts, in seconds. */
+export const MIN_CAPABILITY_SCORES_SYNC_INTERVAL = 3600;
 
 /** Seconds between background model-list refreshes when the user has not set one. */
 export const DEFAULT_LIVE_MODELS_SYNC_INTERVAL = 3600;

@@ -2613,3 +2613,25 @@ func TestTableKey_AliasesJSON_LegacyInputRoundTrip(t *testing.T) {
 	assert.Nil(t, got.ModelName)
 	assert.Nil(t, got.ModelFamily)
 }
+
+// A literal Artificial Analysis key saved while encryption is off is stored as
+// plain text, also on a row an earlier save marked encrypted, so the row still
+// loads once encryption is turned on.
+func TestTableFrameworkConfig_PlaintextSaveClearsEncryptedMarker(t *testing.T) {
+	db := setupTestDB(t)
+	require.NoError(t, db.AutoMigrate(&TableFrameworkConfig{}))
+
+	row := &TableFrameworkConfig{ID: 1, ArtificialAnalysisAPIKey: schemas.NewSecretVar("env.AA_KEY")}
+	require.NoError(t, db.Create(row).Error)
+
+	encrypt.Init("", bifrost.NewNoOpLogger())
+	t.Cleanup(func() { encrypt.Init(testEncryptionKey, bifrost.NewDefaultLogger(schemas.LogLevelInfo)) })
+	row.ArtificialAnalysisAPIKey = schemas.NewSecretVar("aa-literal-key")
+	require.NoError(t, db.Save(row).Error)
+	assert.Equal(t, EncryptionStatusPlainText, rawRow(t, db, "framework_configs", 1)["encryption_status"])
+
+	encrypt.Init(testEncryptionKey, bifrost.NewDefaultLogger(schemas.LogLevelInfo))
+	var found TableFrameworkConfig
+	require.NoError(t, db.First(&found, 1).Error)
+	assert.Equal(t, "aa-literal-key", found.ArtificialAnalysisAPIKey.GetValue())
+}
