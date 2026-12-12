@@ -957,6 +957,61 @@ func TestPushGatewayPushesBifrostButNotRuntimeCollectors(t *testing.T) {
 	}
 }
 
+func TestPushGatewayFinalPushDrainsVirtualKeyDeletes(t *testing.T) {
+	p := newTestPlugin(t)
+	for _, id := range []string{"removed-key", "live-key"} {
+		labels := getPrometheusLabelValues(p.defaultBifrostLabels, map[string]string{"virtual_key_id": id})
+		p.UpstreamRequestsTotal.WithLabelValues(labels...).Inc()
+	}
+
+	// Leave wake and flush unset so the worker only sees the queued removal on shutdown.
+	p.virtualKeyDeletePending = make(map[string]struct{})
+	p.virtualKeyDeleteStop = make(chan struct{})
+	p.virtualKeyDeleteWG.Add(1)
+	go p.runVirtualKeyDeletes()
+
+	bodies := make(chan []byte, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		bodies <- body
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { _ = p.Cleanup() })
+	if err := p.EnablePushGateway(&PushGatewayConfig{
+		PushGatewayURL: schemas.NewSecretVar(srv.URL),
+		PushInterval:   3600,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case body := <-bodies:
+		if !bytes.Contains(body, []byte("removed-key")) {
+			t.Fatal("initial push is missing the key to be removed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("push gateway received no initial payload")
+	}
+	p.enqueueVirtualKeyDelete("removed-key")
+	if err := p.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case body := <-bodies:
+		if bytes.Contains(body, []byte("removed-key")) || !bytes.Contains(body, []byte("live-key")) {
+			t.Fatal("final push should contain the live key only")
+		}
+	default:
+		t.Fatal("push gateway received no final payload")
+	}
+}
+
 func boolPtr(b bool) *bool { return &b }
 
 // TestApplyCustomLabels covers applyCustomLabels' resolution behavior: values

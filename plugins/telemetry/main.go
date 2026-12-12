@@ -2067,7 +2067,6 @@ func (p *PrometheusPlugin) doPush() {
 }
 
 func (p *PrometheusPlugin) Cleanup() error {
-	p.DisablePushGateway()
 	p.cleanupOnce.Do(func() {
 		if p.virtualKeyUnsubscribe != nil {
 			p.virtualKeyUnsubscribe()
@@ -2082,5 +2081,7 @@ func (p *PrometheusPlugin) Cleanup() error {
 			p.overheadSweepWG.Wait()
 		}
 	})
+	// The final push must see the registry after queued deletions have drained.
+	p.DisablePushGateway()
 	return nil
 }
