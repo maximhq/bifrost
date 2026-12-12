@@ -146,6 +146,7 @@
                 "icon": "bars-progress",
                 "pages": [
                   "providers/supported-providers/overview",
+                  "providers/supported-providers/alchemy",
                   "providers/supported-providers/anthropic",
                   "providers/supported-providers/azure",
                   "providers/supported-providers/azure-model-router",
