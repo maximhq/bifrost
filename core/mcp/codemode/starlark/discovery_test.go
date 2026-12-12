@@ -312,7 +312,8 @@ func TestListToolFilesCollidingToolsReadTheirOwnFiles(t *testing.T) {
 }
 
 // A reference that names one tool exactly wins over another tool that only
-// matches when case is ignored.
+// matches when case is ignored. Case is ignored as file lookup ignores it, by
+// lowercasing: ſ (U+017F) does not stand for s, as EqualFold would have it.
 func TestListToolFilesExactReferencePrefersExactCase(t *testing.T) {
 	mode := newDiscoveryCodeMode(schemas.CodeModeBindingLevelTool)
 	manager := mode.clientManager.(*testClientManager)
@@ -324,6 +325,8 @@ func TestListToolFilesExactReferencePrefersExactCase(t *testing.T) {
 		discoveryTestTool("lookup", "Fetch a user by email", "email"),
 		discoveryTestTool("GetUser", "Look up a user record", "id"),
 		discoveryTestTool("getuser", "Fetch a user by email", "email"),
+		discoveryTestTool("search", "Search users", "q"),
+		discoveryTestTool("ſearch", "Search accounts", "q"),
 	}
 	for query, want := range map[string]string{
 		"servers/crm/lookup.pyi":  "servers/crm/lookup.pyi",
@@ -331,6 +334,8 @@ func TestListToolFilesExactReferencePrefersExactCase(t *testing.T) {
 		"crm.lookup":              "servers/crm/lookup.pyi",
 		"CRM.lookup":              "servers/CRM/lookup.pyi",
 		"servers/crm/getuser.pyi": "servers/crm/getuser.pyi",
+		"crm.ſEARCH":              "servers/crm/ſearch.pyi",
+		"crm.SEARCH":              "servers/crm/search.pyi",
 	} {
 		out := listToolFiles(t, mode, fmt.Sprintf(`{"query":%q}`, query))
 		if paths := shortlistPaths(out); len(paths) != 1 || paths[0] != want {
