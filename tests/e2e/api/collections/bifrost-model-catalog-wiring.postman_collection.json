@@ -11647,6 +11647,10 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.collectionVariables.unset('nace-decision-catalog-provider-state');",
+                  "pm.collectionVariables.unset('nace_advertised_override');",
+                  "pm.collectionVariables.unset('nace_advertised_recover');",
+                  "pm.collectionVariables.unset('nace_wire_override');",
+                  "pm.collectionVariables.unset('nace_wire_recover');",
                   "pm.collectionVariables.set('nace_run_id', pm.collectionVariables.get('run_id').replace(/[^A-Za-z0-9._-]/g, '-'));"
                 ]
               }
@@ -12141,7 +12145,11 @@
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
-                  "if (pm.response.code === 201) pm.collectionVariables.set('nace_advertised_override', pm.response.json().pricing_override.id);"
+                  "if (pm.response.code === 201) pm.collectionVariables.set('nace_advertised_override', pm.response.json().pricing_override.id);",
+                  "if (pm.response.code === 500) {",
+                  "  var code; try { code = pm.response.json()?.error?.code; } catch {}",
+                  "  if (code === 'saved_not_applied') pm.collectionVariables.set('nace_advertised_recover', true);",
+                  "}"
                 ]
               }
             }
@@ -12186,7 +12194,11 @@
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
-                  "if (pm.response.code === 201) pm.collectionVariables.set('nace_wire_override', pm.response.json().pricing_override.id);"
+                  "if (pm.response.code === 201) pm.collectionVariables.set('nace_wire_override', pm.response.json().pricing_override.id);",
+                  "if (pm.response.code === 500) {",
+                  "  var code; try { code = pm.response.json()?.error?.code; } catch {}",
+                  "  if (code === 'saved_not_applied') pm.collectionVariables.set('nace_wire_recover', true);",
+                  "}"
                 ]
               }
             }
@@ -15030,6 +15042,202 @@
         },
         {
           "id": "nace-decision-catalog-58",
+          "name": "Recover the saved advertised Nace billing override",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('nace_advertised_recover')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Recover the saved advertised Nace billing override', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var pattern = pm.variables.replaceIn('my-drex-{{nace_run_id}}');",
+                  "  var matches = pm.response.json().pricing_overrides.filter(row => row.name === pattern && row.pattern === pattern && row.match_type === 'exact' && row.scope_kind === 'provider' && row.provider_id === 'nace');",
+                  "  pm.expect(matches.length).to.equal(1);",
+                  "  pm.expect(typeof matches[0].id === 'string' && matches[0].id.length > 0).to.equal(true);",
+                  "  pm.collectionVariables.set('nace_advertised_override', matches[0].id);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/governance/pricing-overrides?scope_kind=provider&provider_id=nace",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "pricing-overrides"
+              ],
+              "query": [
+                {
+                  "key": "scope_kind",
+                  "value": "provider"
+                },
+                {
+                  "key": "provider_id",
+                  "value": "nace"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-59",
+          "name": "Clean up the advertised Nace billing override",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('nace_advertised_override')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Clean up the advertised Nace billing override\", function () {",
+                  "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/governance/pricing-overrides/{{nace_advertised_override}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "pricing-overrides",
+                "{{nace_advertised_override}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-60",
+          "name": "Recover the saved wire Nace billing override",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('nace_wire_recover')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Recover the saved wire Nace billing override', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var pattern = pm.variables.replaceIn('drex-latest-{{nace_run_id}}');",
+                  "  var matches = pm.response.json().pricing_overrides.filter(row => row.name === pattern && row.pattern === pattern && row.match_type === 'exact' && row.scope_kind === 'provider' && row.provider_id === 'nace');",
+                  "  pm.expect(matches.length).to.equal(1);",
+                  "  pm.expect(typeof matches[0].id === 'string' && matches[0].id.length > 0).to.equal(true);",
+                  "  pm.collectionVariables.set('nace_wire_override', matches[0].id);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/governance/pricing-overrides?scope_kind=provider&provider_id=nace",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "pricing-overrides"
+              ],
+              "query": [
+                {
+                  "key": "scope_kind",
+                  "value": "provider"
+                },
+                {
+                  "key": "provider_id",
+                  "value": "nace"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-61",
+          "name": "Clean up the wire Nace billing override",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('nace_wire_override')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Clean up the wire Nace billing override\", function () {",
+                  "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/governance/pricing-overrides/{{nace_wire_override}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "pricing-overrides",
+                "{{nace_wire_override}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-62",
           "name": "Deleted provider aliases disappear in the model list",
           "event": [
             {
@@ -15106,7 +15314,7 @@
           }
         },
         {
-          "id": "nace-decision-catalog-59",
+          "id": "nace-decision-catalog-63",
           "name": "Deleted provider aliases disappear in model details",
           "event": [
             {
@@ -15184,7 +15392,7 @@
           }
         },
         {
-          "id": "nace-decision-catalog-60",
+          "id": "nace-decision-catalog-64",
           "name": "A deleted Nace provider cannot serve decisions",
           "event": [
             {
@@ -15236,91 +15444,7 @@
           }
         },
         {
-          "id": "nace-decision-catalog-61",
-          "name": "Clean up the advertised Nace billing override",
-          "event": [
-            {
-              "listen": "prerequest",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "if (!pm.collectionVariables.get('nace_advertised_override')) pm.execution.skipRequest();"
-                ]
-              }
-            },
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test(\"Clean up the advertised Nace billing override\", function () {",
-                  "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
-                  "});"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "DELETE",
-            "header": [],
-            "url": {
-              "raw": "{{base_url}}/api/governance/pricing-overrides/{{nace_advertised_override}}",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "governance",
-                "pricing-overrides",
-                "{{nace_advertised_override}}"
-              ]
-            }
-          }
-        },
-        {
-          "id": "nace-decision-catalog-62",
-          "name": "Clean up the wire Nace billing override",
-          "event": [
-            {
-              "listen": "prerequest",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "if (!pm.collectionVariables.get('nace_wire_override')) pm.execution.skipRequest();"
-                ]
-              }
-            },
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test(\"Clean up the wire Nace billing override\", function () {",
-                  "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
-                  "});"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "DELETE",
-            "header": [],
-            "url": {
-              "raw": "{{base_url}}/api/governance/pricing-overrides/{{nace_wire_override}}",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "governance",
-                "pricing-overrides",
-                "{{nace_wire_override}}"
-              ]
-            }
-          }
-        },
-        {
-          "id": "nace-decision-catalog-63",
+          "id": "nace-decision-catalog-65",
           "name": "Remove canonical Nace datasheet row",
           "event": [
             {
@@ -15363,7 +15487,7 @@
           }
         },
         {
-          "id": "nace-decision-catalog-64",
+          "id": "nace-decision-catalog-66",
           "name": "Remove alternate Nace datasheet row",
           "event": [
             {
@@ -15406,7 +15530,7 @@
           }
         },
         {
-          "id": "nace-decision-catalog-65",
+          "id": "nace-decision-catalog-67",
           "name": "Remove stale Nace datasheet row",
           "event": [
             {

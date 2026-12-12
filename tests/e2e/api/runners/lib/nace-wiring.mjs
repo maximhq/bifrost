@@ -17,6 +17,11 @@ export function naceWiring(kind) {
   const keyID = "nace-catalog-key-{{nace_run_id}}";
   const updatedNames = [keyAlias, "updated-{{nace_run_id}}"];
   const overrides = ["api", "models", "datasheet", "overrides"];
+  const runtime = ["api", "governance", "pricing-overrides"];
+  const billingOverrides = [
+    {label: "advertised", pattern: keyAlias, price: 0.000011},
+    {label: "wire", pattern: nativeAlias, price: 0.000013},
+  ];
   const pricingRows = [
     { name: "canonical", model: canonical, price: 0.000004, limit: 64000 },
     { name: "alternate", model: alternateCanonical, price: 0.000007, limit: 32000 },
@@ -43,6 +48,7 @@ export function naceWiring(kind) {
     "  try { code = pm.response.json()?.error?.code; } catch {}",
     `  if (code === 'saved_not_applied') pm.collectionVariables.set('${setupState}', 'cleanup');`,
     "}"], null, [`pm.collectionVariables.unset('${setupState}');`,
+      ...(catalog ? billingOverrides.flatMap(({label}) => [`pm.collectionVariables.unset('nace_${label}_override');`, `pm.collectionVariables.unset('nace_${label}_recover');`]) : []),
       "pm.collectionVariables.set('nace_run_id', pm.collectionVariables.get('run_id').replace(/[^A-Za-z0-9._-]/g, '-'));"]);
   const keyBody = {
     name: "nace-wiring-{{nace_run_id}}", value: catalog ? "nace-catalog-{{nace_run_id}}" : "nace-fixture",
@@ -150,13 +156,16 @@ export function naceWiring(kind) {
       "pm.expect(priced.input_cost_per_token).to.equal(0.000009);",
       "pm.expect(priced.max_input_tokens).to.equal(4096);",
     ], cleanup), [...managementQuery, { key: "keys", value: "missing-{{nace_run_id}}" }]);
-    const runtime = ["api", "governance", "pricing-overrides"];
-    for (const [label, pattern, price] of [["advertised", keyAlias, 0.000011], ["wire", nativeAlias, 0.000013]]) {
+    for (const {label, pattern, price} of billingOverrides) {
       const name = "Override the " + label + " Nace name";
       add(name, "POST", runtime, {name: pattern, scope_kind: "provider", provider_id: "nace",
         match_type: "exact", pattern, request_types: ["decisions"], patch: {input_cost_per_token_decisions: price}},
         [...mutationTest(name, [201], cleanup),
-          `if (pm.response.code === 201) pm.collectionVariables.set('nace_${label}_override', pm.response.json().pricing_override.id);`]);
+          `if (pm.response.code === 201) pm.collectionVariables.set('nace_${label}_override', pm.response.json().pricing_override.id);`,
+          "if (pm.response.code === 500) {",
+          "  var code; try { code = pm.response.json()?.error?.code; } catch {}",
+          `  if (code === 'saved_not_applied') pm.collectionVariables.set('nace_${label}_recover', true);`,
+          "}"]);
     }
     const billing = "Match decision overrides on the model ID sent to Nace";
     add(billing, "GET", ["api", "models", "details"], null, singleTest(billing, [
@@ -348,17 +357,29 @@ export function naceWiring(kind) {
   }
   add(remove, "DELETE", provider, null, cleanupTest(remove));
   if (catalog) {
+    for (const {label, pattern} of billingOverrides) {
+      const variable = "nace_" + label + "_override";
+      const recover = "Recover the saved " + label + " Nace billing override";
+      add(recover, "GET", runtime, null, [
+        `pm.test('${recover}', function () {`,
+        "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+        `  var pattern = pm.variables.replaceIn('${pattern}');`,
+        "  var matches = pm.response.json().pricing_overrides.filter(row => row.name === pattern && row.pattern === pattern && row.match_type === 'exact' && row.scope_kind === 'provider' && row.provider_id === 'nace');",
+        "  pm.expect(matches.length).to.equal(1);",
+        "  pm.expect(typeof matches[0].id === 'string' && matches[0].id.length > 0).to.equal(true);",
+        `  pm.collectionVariables.set('${variable}', matches[0].id);`,
+        "});",
+      ], [{ key: "scope_kind", value: "provider" }, { key: "provider_id", value: "nace" }],
+        [`if (!pm.collectionVariables.get('nace_${label}_recover')) pm.execution.skipRequest();`]);
+      const name = "Clean up the " + label + " Nace billing override";
+      add(name, "DELETE", [...runtime, "{{" + variable + "}}"], null, cleanupTest(name), null,
+        [`if (!pm.collectionVariables.get('${variable}')) pm.execution.skipRequest();`]);
+    }
     const removeRows = "Remove canonical Nace datasheet row";
     checkCatalog("Deleted provider aliases disappear", false, removeRows);
     checkDecision("A deleted Nace provider cannot serve decisions", keyAlias, null, removeRows, {
       message: "failed to get config for provider nace: not found",
     });
-    for (const label of ["advertised", "wire"]) {
-      const variable = "nace_" + label + "_override";
-      const name = "Clean up the " + label + " Nace billing override";
-      add(name, "DELETE", ["api", "governance", "pricing-overrides", "{{" + variable + "}}"], null, cleanupTest(name), null,
-        [`if (!pm.collectionVariables.get('${variable}')) pm.execution.skipRequest();`]);
-    }
     for (const { name: label } of pricingRows) {
       const remove = "Remove " + label + " Nace datasheet row";
       const variable = "nace_" + label + "_row";

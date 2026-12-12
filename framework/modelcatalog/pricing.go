@@ -125,8 +125,9 @@ func (mc *ModelCatalog) NaceModelDetailsPricing(unfiltered bool, keys []string) 
 				continue
 			}
 			wire := model
+			allowed := true
 			if len(rows) == 0 || hasOverrides {
-				allowed := k.key.Allowed.IsAllowed(model) && !k.key.Blacklisted.IsBlocked(model)
+				allowed = k.key.Allowed.IsAllowed(model) && !k.key.Blacklisted.IsBlocked(model)
 				if len(rows) == 0 && !allowed {
 					continue
 				}
@@ -146,7 +147,7 @@ func (mc *ModelCatalog) NaceModelDetailsPricing(unfiltered bool, keys []string) 
 			} else {
 				sources = sources.With(rows)
 			}
-			if hasOverrides {
+			if hasOverrides && allowed {
 				for _, row := range rows {
 					c := candidate{wire, row}
 					if !slices.Contains(candidates, c) {
@@ -159,7 +160,7 @@ func (mc *ModelCatalog) NaceModelDetailsPricing(unfiltered bool, keys []string) 
 			sources = schemas.ListingSources{{}}
 		}
 		base := mc.naceListingPrice(model, sources)
-		if !hasOverrides {
+		if !hasOverrides || (len(candidates) == 0 && len(selected) > 0) {
 			return base, nil
 		}
 		if len(candidates) == 0 {
