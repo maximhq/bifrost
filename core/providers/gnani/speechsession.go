@@ -340,7 +340,7 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 	attach(first)
 	defer func() { s.cancel(); detach(); readers.Wait(); close(s.events); close(s.done) }()
 	for {
-		if len(p.queue) > 0 && p.conn == nil && connecting == nil {
+		if len(p.queue) > 0 && p.conn == nil && connecting == nil && p.event == nil {
 			dialCtx, cancel := schemas.NewBifrostContextWithCancel(s.ctx)
 			stopDial = cancel
 			result := make(chan timbreDialResult)

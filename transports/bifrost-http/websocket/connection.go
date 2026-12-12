@@ -274,16 +274,23 @@ func DialUpstream(url string, headers http.Header, provider schemas.ModelProvide
 // Dial creates a new WebSocket connection to the given URL with the provided headers,
 // routed through proxyConfig if set (nil/NoProxy dials directly).
 func Dial(url string, headers http.Header, proxyConfig *schemas.ProxyConfig) (*ws.Conn, *http.Response, error) {
-	return dialContext(context.Background(), url, headers, proxyConfig)
+	return dialContext(context.Background(), url, headers, DialConfig{Proxy: proxyConfig})
 }
 
-func dialContext(ctx context.Context, url string, headers http.Header, proxyConfig *schemas.ProxyConfig) (*ws.Conn, *http.Response, error) {
+// DialConfig carries the provider settings for a new upstream handshake.
+type DialConfig struct {
+	Proxy   *schemas.ProxyConfig
+	Network *schemas.NetworkConfig
+	Logger  schemas.Logger
+}
+
+func dialContext(ctx context.Context, url string, headers http.Header, config DialConfig) (*ws.Conn, *http.Response, error) {
 	dialer := &ws.Dialer{
 		HandshakeTimeout: 10 * time.Second,
 	}
-	dialer, err := providerUtils.ConfigureWebSocketProxy(dialer, proxyConfig)
+	dialer, err := providerUtils.ConfigureWebSocketDialer(dialer, config.Proxy, config.Network, config.Logger)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid proxy configuration: %w", err)
+		return nil, nil, fmt.Errorf("invalid websocket configuration: %w", err)
 	}
 	if ctx.Done() == nil {
 		return dialer.DialContext(ctx, url, headers)
@@ -297,6 +304,11 @@ func dialContext(ctx context.Context, url string, headers http.Header, proxyConf
 	conn, resp, err := dialer.DialContext(httptrace.WithClientTrace(ctx, trace), url, headers)
 	if stop != nil {
 		stop()
+	}
+	// A provider refusal already received is independent of a client
+	// cancellation that interrupted reading its response body.
+	if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols && err != nil {
+		return nil, resp, err
 	}
 	if ctx.Err() != nil {
 		if conn != nil {

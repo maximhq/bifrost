@@ -207,6 +207,7 @@ func (h *WSSpeechSessionHandler) serve(clientConn *realtimeClientConn, preReqCtx
 		Session: &schemas.SpeechSessionInfo{ID: session.ID(), Model: string(req.Provider) + "/" + req.Model, ResponseFormat: format, SampleRate: sampleRate},
 	}
 	if err := run.write(created); err != nil {
+		failure = speechSessionCreatedFailure(frames, err)
 		return
 	}
 
@@ -271,12 +272,15 @@ func speechSessionOpenFailure(ctx context.Context, failure *schemas.BifrostError
 
 // dialer opens a provider connection through the pool, which counts it and applies the provider's proxy.
 func (h *WSSpeechSessionHandler) dialer(providerKey schemas.ModelProvider, key schemas.Key) schemas.SpeechSessionDialer {
-	var proxyConfig *schemas.ProxyConfig
+	config := bfws.DialConfig{Network: &schemas.NetworkConfig{}, Logger: logger}
 	if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(providerKey)); ok {
-		proxyConfig = stored.Config.ProxyConfig
+		config.Proxy = stored.Config.ProxyConfig
+		if stored.Config.NetworkConfig != nil {
+			config.Network = stored.Config.NetworkConfig
+		}
 	}
 	return func(ctx *schemas.BifrostContext, url string, headers map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
-		upstream, err := h.pool.GetContext(ctx, bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: url}, mapToHTTPHeader(headers), proxyConfig)
+		upstream, err := h.pool.GetContext(ctx, bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: url}, mapToHTTPHeader(headers), config)
 		if err != nil {
 			// Only the status reaches the client; the URL and body stay in the server log.
 			if ctx.Err() == nil {
@@ -412,6 +416,21 @@ func readSpeechSessionFrames(client *realtimeClientConn) (<-chan speechSessionFr
 			}
 		}
 	}
+}
+
+// The setup reader may have handed off a terminal frame just as the open
+// completed. A failed Created write means the relay will never consume it.
+func speechSessionCreatedFailure(frames <-chan speechSessionFrame, writeErr error) *schemas.BifrostError {
+	select {
+	case frame := <-frames:
+		if frame.err != nil && !isExpectedRealtimeRelayShutdown(frame.err) {
+			return speechSessionReadError(frame.err)
+		}
+	default:
+	}
+	failure := newRealtimeWireBifrostError(500, "server_error", "failed to write speech.session.created")
+	failure.Error.Error = writeErr
+	return failure
 }
 
 func speechSessionReadError(err error) *schemas.BifrostError {

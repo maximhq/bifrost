@@ -315,6 +315,30 @@ func TestTimbreCancelPreservesCompletedSegment(t *testing.T) {
 	})
 }
 
+func TestTimbreReconnectFailureAfterPendingEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sock := newTimbreSocket()
+		s := timbreSessionFor(t, sock) // No second socket: reconnect will fail.
+		require.NoError(t, s.SendText("complete"))
+		require.NoError(t, s.Flush())
+		sock.written(t)
+		sock.complete()
+		timbreNext(t, s, schemas.SpeechSessionEventAudioDelta)
+		synctest.Wait()
+		require.NoError(t, s.Cancel())
+		require.NoError(t, s.SendText("new"))
+		require.NoError(t, s.Flush())
+		synctest.Wait()
+		require.Nil(t, s.Err())
+		require.Equal(t, 1, timbreNext(t, s, schemas.SpeechSessionEventSegmentDone).Segment)
+		require.Equal(t, 2, timbreNext(t, s, schemas.SpeechSessionEventCancelled).Segment)
+		_, ok := <-s.Events()
+		require.False(t, ok)
+		require.NotNil(t, s.Err())
+		require.Equal(t, "dial refused", s.Err().Error.Message)
+	})
+}
+
 func TestTimbreCancelStalledWriteAfterEnd(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sock := newTimbreSocket()
