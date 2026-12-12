@@ -14,6 +14,7 @@ const createdProviders: string[] = [];
 type SavedOAuthKey = {
   name: string;
   value?: { value?: string };
+  rapidmlx_key_config?: { url: { value: string } };
   oauth_key_config?: {
     grant_type: string;
     token_url?: { value?: string };
@@ -1409,6 +1410,29 @@ test.describe("Providers", () => {
       await providersPage.waitForErrorToast("Invalid base URL");
       await expect(providersPage.customProviderSheet).toBeVisible();
     });
+  });
+
+  test("should configure a keyless Rapid-MLX server", async ({ providersPage, request }) => {
+    if (!(await providersPage.providerExists("rapidmlx"))) {
+      await providersPage.addKnownProviderFromDropdown("rapidmlx");
+      createdProviders.push("rapidmlx");
+    }
+    await providersPage.selectProvider("rapidmlx");
+    await providersPage.addKeyBtn.click();
+    const serverURL = "http://localhost:8000/v1";
+    const url = providersPage.page.getByTestId("key-input-rapidmlx-url");
+    await expect(url).toBeVisible();
+    await expect(url).toHaveAttribute("placeholder", serverURL);
+    const name = `rapidmlx-local-${Date.now()}`;
+    await providersPage.page.getByLabel("Name", { exact: true }).fill(name);
+    await url.fill(serverURL);
+    createdKeys.push({ provider: "rapidmlx", keyName: name });
+    await providersPage.keySaveBtn.click();
+    await expect(providersPage.keyForm).not.toBeVisible();
+    expect(await providersPage.keyExists(name)).toBeTruthy();
+    const saved = await fetchOAuthKey(request, "rapidmlx", name);
+    expect(saved?.rapidmlx_key_config?.url.value).toBe(serverURL);
+    expect(saved?.value?.value ?? "").toBe("");
   });
 });
 

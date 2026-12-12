@@ -391,6 +391,24 @@ func TestClientConfigHash_ObjectStorageTags(t *testing.T) {
 	assert.Equal(t, h1, h2, "the hash follows the env ref, not its value")
 }
 
+func TestRapidMLXKeyHashIncludesURL(t *testing.T) {
+	key := schemas.Key{RapidMLXKeyConfig: &schemas.RapidMLXKeyConfig{URL: *schemas.NewSecretVar("http://localhost:8000/v1")}}
+	first, err := generateKeyHash(key, nil)
+	require.NoError(t, err)
+	key.RapidMLXKeyConfig.URL = *schemas.NewSecretVar("http://localhost:8001/v1")
+	second, err := generateKeyHash(key, nil)
+	require.NoError(t, err)
+	require.NotEqual(t, first, second)
+}
+
+func TestRedactedKeyRapidMLXURL(t *testing.T) {
+	// Like Ollama, the URL is a service address and is surfaced as is; env references stay redacted.
+	key := schemas.Key{RapidMLXKeyConfig: &schemas.RapidMLXKeyConfig{URL: *schemas.NewSecretVar("http://localhost:8000/v1")}}
+	got := RedactedKey(key).RapidMLXKeyConfig
+	require.Equal(t, "http://localhost:8000/v1", got.URL.GetValue())
+	require.NotSame(t, key.RapidMLXKeyConfig, got)
+}
+
 // cachedReadHashLimit is a rate limit with every hashed field set.
 func cachedReadHashLimit() tables.TableRateLimit {
 	tokens, requests := int64(5000), int64(50)

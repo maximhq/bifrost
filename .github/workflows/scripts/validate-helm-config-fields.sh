@@ -2515,6 +2515,14 @@ for case in 'no store id:storage.logsStore.objectStorage.enabled=true' 'store di
   fi
 done
 
+if helm template bifrost "$CHART_DIR" --set image.tag=v1.0.0 --set bifrost.plugins.semanticCache.enabled=true \
+     --set bifrost.plugins.semanticCache.config.provider=rapidmlx > "$TMPDIR/render-err.txt" 2>&1; then
+  report_result 'semanticCache provider rapidmlx is accepted' 0
+else
+  report_result 'semanticCache provider rapidmlx is accepted' 1
+  head -5 "$TMPDIR/render-err.txt" | sed 's/^/      /'
+fi
+
 echo ""
 echo "======================================================================"
 echo "🏁 Config JSON Field Validation Complete!"

@@ -5198,9 +5198,10 @@ func TestValidateConfigSchema_InjectedTools(t *testing.T) {
 		"ollama":     `, "ollama_key_config": {"url": "http://localhost:11434"}`,
 		"sgl":        `, "sgl_key_config": {"url": "http://localhost:30000"}`,
 		"vllm":       `, "vllm_key_config": {"url": "http://localhost:8000", "model_name": "m"}`,
+		"rapidmlx":   `, "rapidmlx_key_config": {"url": "http://localhost:8000"}`,
 		"databricks": `, "databricks_key_config": {"workspace_url": "https://dbc-1234abcd-5678.cloud.databricks.com"}`,
 	}
-	for _, provider := range []string{"openai", "anthropic", "bedrock", "bedrock_mantle", "azure", "vertex", "ollama", "sgl", "vllm", "replicate", "databricks", "deepseek", "fireworks", "github_copilot"} {
+	for _, provider := range []string{"openai", "anthropic", "bedrock", "bedrock_mantle", "azure", "vertex", "ollama", "sgl", "vllm", "rapidmlx", "replicate", "databricks", "deepseek", "fireworks", "github_copilot"} {
 		key := fmt.Sprintf(`{"name": "k", "value": "v", "weight": 1.0%s}`, keyConfigs[provider])
 		base := fmt.Sprintf(`{"providers": {%q: {"keys": [%s]}}}`, provider, key)
 		if err := ValidateConfigSchema([]byte(base), schema); err != nil {
@@ -5275,9 +5276,10 @@ func TestValidateConfigSchema_Passthrough(t *testing.T) {
 		"ollama":     `, "ollama_key_config": {"url": "http://localhost:11434"}`,
 		"sgl":        `, "sgl_key_config": {"url": "http://localhost:30000"}`,
 		"vllm":       `, "vllm_key_config": {"url": "http://localhost:8000", "model_name": "m"}`,
+		"rapidmlx":   `, "rapidmlx_key_config": {"url": "http://localhost:8000"}`,
 		"databricks": `, "databricks_key_config": {"workspace_url": "https://dbc-1234abcd-5678.cloud.databricks.com"}`,
 	}
-	for _, provider := range []string{"openai", "anthropic", "bedrock", "bedrock_mantle", "azure", "vertex", "ollama", "sgl", "vllm", "replicate", "databricks", "deepseek", "fireworks", "github_copilot"} {
+	for _, provider := range []string{"openai", "anthropic", "bedrock", "bedrock_mantle", "azure", "vertex", "ollama", "sgl", "vllm", "rapidmlx", "replicate", "databricks", "deepseek", "fireworks", "github_copilot"} {
 		key := fmt.Sprintf(`{"name": "k", "value": "v", "weight": 1.0%s}`, keyConfigs[provider])
 		base := fmt.Sprintf(`{"providers": {%q: {"keys": [%s]}}}`, provider, key)
 		if err := ValidateConfigSchema([]byte(base), schema); err != nil {
@@ -5668,6 +5670,51 @@ func TestValidateConfigSchema_MCPClientDescription(t *testing.T) {
 			}
 			if !tc.valid && err == nil {
 				t.Fatalf("expected description %q to fail validation", tc.description)
+			}
+		})
+	}
+}
+
+// Use a named provider to exercise the provider definition; arbitrary provider names
+// are allowed by additionalProperties and bypass its nested schema validation.
+func TestValidateConfigSchema_RapidMLXBaseProvider(t *testing.T) {
+	schema := loadLocalSchema(t)
+	for _, base := range []string{"openai", "rapidmlx"} {
+		t.Run(base, func(t *testing.T) {
+			config := fmt.Sprintf(`{"providers":{"openai":{"keys":[{"name":"local","value":"key","weight":1}],"custom_provider_config":{"base_provider_type":%q}}}}`, base)
+			err := ValidateConfigSchema([]byte(config), schema)
+			if (err != nil) != (base == "rapidmlx") {
+				t.Fatalf("base_provider_type %s: %v", base, err)
+			}
+		})
+	}
+}
+
+func TestValidateConfigSchema_RapidMLXRawRequestResponseMode(t *testing.T) {
+	schema := loadLocalSchema(t)
+	for _, mode := range []string{"errors_only", "bogus"} {
+		t.Run(mode, func(t *testing.T) {
+			config := fmt.Sprintf(`{"providers":{"rapidmlx":{"keys":[{"name":"local","weight":1,"rapidmlx_key_config":{"url":"http://localhost:8000"}}],"store_raw_request_response":true,"raw_request_response_mode":%q}}}`, mode)
+			err := ValidateConfigSchema([]byte(config), schema)
+			if (err != nil) != (mode == "bogus") {
+				t.Fatalf("raw_request_response_mode %s: %v", mode, err)
+			}
+		})
+	}
+}
+
+func TestValidateConfigSchema_RapidMLXSafeguardsClassifier(t *testing.T) {
+	schema := loadLocalSchema(t)
+	for name, block := range map[string]string{
+		"valid":          `{"classifier":{"provider":"rapidmlx","model":"qwen3.5-4b"},"reviewer":{"provider":"rapidmlx","model":"qwen3.5-4b"}}`,
+		"null":           `null`,
+		"missing review": `{"classifier":{"provider":"rapidmlx","model":"qwen3.5-4b"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := fmt.Sprintf(`{"providers":{"rapidmlx":{"keys":[{"name":"local","weight":1,"rapidmlx_key_config":{"url":"http://localhost:8000"}}],"safeguards_classifier":%s}}}`, block)
+			err := ValidateConfigSchema([]byte(config), schema)
+			if (err != nil) != (name == "missing review") {
+				t.Fatalf("safeguards_classifier %s: %v", name, err)
 			}
 		})
 	}

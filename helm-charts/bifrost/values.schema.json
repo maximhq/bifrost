@@ -1904,6 +1904,7 @@
                         "mistral",
                         "groq",
                         "ollama",
+                        "rapidmlx",
                         "openrouter",
                         "vertex",
                         "cerebras",
