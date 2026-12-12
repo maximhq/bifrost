@@ -9,12 +9,18 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestVertexEndpointAliasRoundTrip(t *testing.T) {
-	for _, method := range []string{"raw_predict", "chat_completions"} {
-		t.Run(method, func(t *testing.T) {
-			input := `{"vllm":{"model_id":"custom-model-version","vertex_endpoint":{"endpoint_id":"2222222222","format":"openai_chat","method":"` + method + `"}}}`
+	for name, endpoint := range map[string]string{
+		"raw_predict":      `{"endpoint_id":"2222222222","format":"openai_chat","method":"raw_predict"}`,
+		"chat_completions": `{"endpoint_id":"2222222222","format":"openai_chat","method":"chat_completions"}`,
+		"publisher":        `{"publisher":"meta","format":"openai_responses"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			input := `{"vllm":{"model_id":"custom-model-version","vertex_endpoint":` + endpoint + `}}`
 			var aliases KeyAliases
 			if err := json.Unmarshal([]byte(input), &aliases); err != nil {
 				t.Fatal(err)
@@ -26,9 +32,7 @@ func TestVertexEndpointAliasRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(string(encoded), `"vertex_endpoint"`) || !strings.Contains(string(encoded), `"format":"openai_chat"`) {
-				t.Fatalf("custom endpoint configuration lost on round trip: %s", encoded)
-			}
+			require.JSONEq(t, input, string(encoded))
 			if err := aliases.Validate(OpenAI); err == nil {
 				t.Fatal("Vertex endpoint must be rejected on an OpenAI key")
 			}
@@ -52,6 +56,18 @@ func TestVertexEndpointValidation(t *testing.T) {
 	for _, format := range []VertexEndpointFormat{"", "openai", "gemini", "predict"} {
 		if (&VertexEndpoint{EndpointID: "2222", Format: format}).Validate() == nil {
 			t.Errorf("accepted format %q; the body shape must be explicit and implemented", format)
+		}
+	}
+	for _, e := range []VertexEndpoint{
+		{Format: VertexEndpointOpenAIResponses},
+		{Format: VertexEndpointOpenAIResponses, Publisher: "../meta"},
+		{Format: VertexEndpointOpenAIResponses, Publisher: "Meta"},
+		{Format: VertexEndpointOpenAIResponses, Publisher: "meta", EndpointID: "123"},
+		{Format: VertexEndpointOpenAIResponses, Publisher: "meta", Method: VertexEndpointRawPredict},
+		{Format: VertexEndpointOpenAIChat, Publisher: "meta", EndpointID: "123"},
+	} {
+		if e.Validate() == nil {
+			t.Errorf("accepted invalid endpoint %+v", e)
 		}
 	}
 }

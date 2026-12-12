@@ -9047,17 +9047,22 @@
                   },
                   "vertex_endpoint": {
                     "type": "object",
-                    "description": "Routes this alias to a custom Vertex endpoint. format is the request body the deployment accepts and method the Vertex route that carries it; neither is inferred from the model name. model_id is the served model name in the JSON body; endpoint_id selects the Vertex endpoint. Uses the key's Google credentials and project/region, with per-alias overrides.",
+                    "description": "Routes this alias to a custom deployment or a publisher using the key's credentials and project/region with per-alias overrides.",
                     "properties": {
                       "endpoint_id": {
                         "type": "string",
                         "pattern": "^[A-Za-z0-9_-]+$",
                         "description": "Vertex endpoint resource ID, separate from the served model name."
                       },
+                      "publisher": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9-]+$",
+                        "description": "Vertex publisher serving /v1/responses. Only the final segment of model_id is sent."
+                      },
                       "format": {
                         "type": "string",
-                        "enum": ["openai_chat"],
-                        "description": "Request body the deployment accepts. openai_chat sends OpenAI chat completions and supports chat completions and the Responses-to-chat bridge only."
+                        "enum": ["openai_chat", "openai_responses"],
+                        "description": "Wire format for Chat Completions and Responses requests."
                       },
                       "method": {
                         "type": "string",
@@ -9066,7 +9071,17 @@
                         "description": "Vertex route for the format. raw_predict uses v1 :rawPredict / :streamRawPredict; chat_completions uses v1beta1 /chat/completions for both unary and streaming."
                       }
                     },
-                    "required": ["endpoint_id", "format"],
+                    "required": ["format"],
+                    "oneOf": [
+                      {
+                        "properties": { "format": { "const": "openai_chat" }, "publisher": false },
+                        "required": ["endpoint_id"]
+                      },
+                      {
+                        "properties": { "format": { "const": "openai_responses" }, "endpoint_id": false, "method": false },
+                        "required": ["publisher"]
+                      }
+                    ],
                     "additionalProperties": false
                   },
                   "inference_profile_arn": {

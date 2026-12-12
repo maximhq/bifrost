@@ -262,6 +262,8 @@ func TestVertexOpenAIPublisherResponses(t *testing.T) {
 		name, model, region, wantHost, wantPath, wantModel string
 		stream                                             bool
 	}{
+		{"explicit global", "other/gpt-6.2-sol", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/meta/v1/responses", "gpt-6.2-sol", false},
+		{"explicit regional stream", "meta/muse-ember-1.1", "us-central1", "us-central1-aiplatform.googleapis.com", "/v1/projects/project-123/locations/us-central1/publishers/meta/v1/responses", "muse-ember-1.1", true},
 		{"global", "gpt-6.2-sol", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/openai/v1/responses", "gpt-6.2-sol", false},
 		{"global stream", "gpt-6.2-sol", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/openai/v1/responses", "gpt-6.2-sol", true},
 		{"openai prefix is sent as given", "openai/gpt-6.2-astra", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/openai/v1/responses", "openai/gpt-6.2-astra", false},
@@ -297,6 +299,12 @@ func TestVertexOpenAIPublisherResponses(t *testing.T) {
 				Provider: schemas.Vertex, Model: tc.model,
 				Input:  []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
 				Params: &schemas.ResponsesParameters{Temperature: new(0.7)},
+			}
+
+			if strings.Contains(tc.wantPath, "/publishers/meta/") {
+				ctx = explicitPublisherContext("meta")
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+				request.RawRequestBody = []byte(`{"model":"raw"}`)
 			}
 
 			var text string
@@ -348,6 +356,9 @@ func TestVertexOpenAIPublisherResponses(t *testing.T) {
 				}
 			}
 
+			if request.Model != tc.model || (request.RawRequestBody != nil && ctx.Value(schemas.BifrostContextKeyUseRawRequestBody) != true) {
+				t.Fatal("publisher conversion changed the caller's request or raw body setting")
+			}
 			mu.Lock()
 			got := calls
 			mu.Unlock()
@@ -368,7 +379,12 @@ func TestVertexOpenAIPublisherResponses(t *testing.T) {
 				if !gjson.Get(call.body, "input").Exists() || gjson.Get(call.body, "messages").Exists() {
 					t.Fatalf("expected a native Responses body, got %s", call.body)
 				}
-				if gjson.Get(call.body, "temperature").Exists() {
+				temperature := gjson.Get(call.body, "temperature")
+				if strings.HasPrefix(tc.wantModel, "muse-") {
+					if temperature.Float() != 0.7 {
+						t.Fatalf("Muse must preserve temperature: %s", call.body)
+					}
+				} else if temperature.Exists() {
 					t.Fatalf("temperature must be dropped for a GPT-6 reasoning model: %s", call.body)
 				}
 				if gjson.Get(call.body, "stream").Bool() != tc.stream {
@@ -4222,4 +4238,193 @@ func BenchmarkVertexBatchJobLocationsRefusal(b *testing.B) {
 			_ = vertexBatchJobLocationsRefusal(listed, body)
 		}
 	})
+}
+
+func explicitPublisherContext(publisher string) *schemas.BifrostContext {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Config: &schemas.AliasConfig{
+		VertexAliasCfg: &schemas.VertexAliasCfg{VertexEndpoint: &schemas.VertexEndpoint{Format: schemas.VertexEndpointOpenAIResponses, Publisher: publisher}},
+	}})
+	return ctx
+}
+
+func TestVertexExplicitPublisherChat(t *testing.T) {
+	const result = `{"id":"resp_1","object":"response","created_at":42,"model":"served","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":3}}}`
+	const events = `data: {"type":"response.created","response":{"id":"resp_1","created_at":42,"model":"served"}}
+
+data: {"type":"response.output_text.delta","output_index":0,"delta":"hi"}
+
+data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"a","name":"first","arguments":""}}
+
+data: {"type":"response.output_item.added","output_index":2,"item":{"type":"reasoning","summary":[]}}
+
+data: {"type":"response.output_item.added","output_index":3,"item":{"type":"function_call","call_id":"b","name":"second","arguments":""}}
+
+data: {"type":"response.function_call_arguments.delta","output_index":3,"delta":"second"}
+
+data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"first"}
+
+data: {"type":"response.incomplete","response":` + result + "}\n\n"
+	const failed = `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"publisher failed"}}}` + "\n\n"
+	const limited = `{"error":{"code":429,"message":"quota exceeded","status":"RESOURCE_EXHAUSTED"}}`
+	for _, tc := range []struct {
+		name          string
+		stream, usage bool
+		status        int
+		body          string
+		wantError     string
+	}{
+		{"unary", false, false, 200, result, ""},
+		{"stream", true, false, 200, events, ""},
+		{"stream with usage", true, true, 200, events, ""},
+		{"HTTP error", false, false, 429, limited, "quota exceeded"},
+		{"stream error", true, false, 200, failed, "publisher failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if r.Host != "us-west1-aiplatform.googleapis.com" || r.URL.RequestURI() != "/v1/projects/project-123/locations/us-west1/publishers/openai/v1/responses" || r.Header.Get("Authorization") != "Bearer test-token" {
+					t.Errorf("unexpected target %s%s", r.Host, r.URL)
+				}
+				if gjson.GetBytes(body, "model").Str != "custom" || gjson.GetBytes(body, "stream").Bool() != tc.stream || !strings.Contains(gjson.GetBytes(body, "input").Raw, "hello") || gjson.GetBytes(body, "max_output_tokens").Int() != 32 || gjson.GetBytes(body, "messages").Exists() || gjson.GetBytes(body, "stream_options.include_usage").Exists() {
+					t.Errorf("unexpected body %s", body)
+				}
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			ctx := explicitPublisherContext("openai")
+			req := &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "meta/custom", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hello")}}}, Params: &schemas.ChatParameters{N: new(1), MaxCompletionTokens: new(32)}}
+			if !tc.stream {
+				resp, err := provider.ChatCompletion(ctx, key, req)
+				if tc.wantError != "" {
+					if resp != nil || err == nil || err.StatusCode == nil || *err.StatusCode != tc.status || err.Error.Message != tc.wantError {
+						t.Fatalf("unexpected HTTP error %+v", err)
+					}
+					return
+				}
+				if err != nil || resp == nil || resp.Usage == nil || resp.Usage.TotalTokens != 18 || len(resp.Choices) != 1 || *resp.Choices[0].FinishReason != "length" || *resp.Choices[0].Message.Content.ContentStr != "hi" {
+					t.Fatalf("chat=%+v error=%v", resp, err)
+				}
+				return
+			}
+			if tc.usage {
+				req.Params.StreamOptions = &schemas.ChatStreamOptions{IncludeUsage: new(true)}
+			}
+			var accounted *schemas.BifrostChatResponse
+			hook := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				if r != nil && r.ChatResponse != nil && r.ChatResponse.Usage != nil {
+					accounted = r.ChatResponse
+				}
+				return r, e
+			}
+			stream, err := provider.ChatCompletionStream(ctx, hook, nil, key, req)
+			if err != nil {
+				t.Fatal(err.GetErrorString())
+			}
+			if tc.wantError != "" {
+				chunk := <-stream
+				if chunk == nil || chunk.BifrostError == nil || chunk.BifrostError.Error.Message != tc.wantError || chunk.BifrostChatResponse != nil {
+					t.Fatalf("unexpected failure chunk %+v", chunk)
+				}
+				if _, ok := <-stream; ok {
+					t.Fatal("stream continued after failure")
+				}
+				return
+			}
+			indexes := map[string]uint16{}
+			var text, finish string
+			var usage bool
+			for chunk := range stream {
+				chat := chunk.BifrostChatResponse
+				if chunk.BifrostError != nil || chat == nil || chat.ID != "resp_1" || chat.Created != 42 || chat.Model != "served" || len(chat.Choices) != 1 {
+					t.Fatalf("unexpected chunk %+v, chat=%+v", chunk, chat)
+				}
+				choice := chat.Choices[0]
+				if choice.Delta.Content != nil {
+					text += *choice.Delta.Content
+				}
+				if choice.FinishReason != nil {
+					finish = *choice.FinishReason
+				}
+				if chat.Usage != nil {
+					usage = true
+				}
+				for _, call := range choice.Delta.ToolCalls {
+					if call.ID != nil {
+						indexes[*call.ID] = call.Index
+					}
+					if call.Function.Arguments != "" {
+						indexes[call.Function.Arguments] = call.Index
+					}
+				}
+			}
+			if text != "hi" || finish != "length" || usage != tc.usage {
+				t.Errorf("text=%q finish=%q usage=%t", text, finish, usage)
+			}
+			if !reflect.DeepEqual(indexes, map[string]uint16{"a": 0, "first": 0, "b": 1, "second": 1}) {
+				t.Errorf("tool indexes=%v", indexes)
+			}
+			if accounted == nil || accounted.Usage == nil || accounted.Usage.TotalTokens != 18 ||
+				accounted.Usage.PromptTokensDetails == nil || accounted.Usage.PromptTokensDetails.CachedReadTokens != 4 ||
+				accounted.Usage.CompletionTokensDetails == nil || accounted.Usage.CompletionTokensDetails.ReasoningTokens != 3 {
+				t.Errorf("unexpected hook usage: %+v", accounted)
+			}
+		})
+	}
+}
+
+func TestVertexExplicitPublisherRefusals(t *testing.T) {
+	provider := &VertexProvider{}
+	ctx := explicitPublisherContext("meta")
+	key := schemas.Key{}
+	check := func(err *schemas.BifrostError, want string) {
+		t.Helper()
+		if err == nil || err.StatusCode == nil || *err.StatusCode != 400 || !strings.Contains(err.Error.Message, want) {
+			t.Fatalf("want 400 containing %q, got %+v", want, err)
+		}
+	}
+	for option, params := range map[string]schemas.ChatParameters{
+		"n must be 1": {N: new(2)},
+		"stop":        {Stop: []string{"end"}},
+		"logprobs":    {LogProbs: new(false)},
+		"logit_bias":  {LogitBias: &map[string]float64{"1": -1}},
+	} {
+		req := &schemas.BifrostChatRequest{Params: &params}
+		_, err := provider.ChatCompletion(ctx, key, req)
+		check(err, option)
+		_, err = provider.ChatCompletionStream(ctx, nil, nil, key, req)
+		check(err, option)
+	}
+	const only = "supports only /v1/responses and /v1/chat/completions"
+	req := &schemas.BifrostResponsesRequest{}
+	_, err := provider.CountTokens(ctx, key, req)
+	check(err, only)
+	_, err = provider.Embedding(ctx, key, &schemas.BifrostEmbeddingRequest{})
+	check(err, only)
+	_, err = provider.Compaction(ctx, key, &schemas.BifrostCompactionRequest{})
+	check(err, only)
+	ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+	_, err = provider.Responses(ctx, key, req)
+	check(err, only)
+	_, err = provider.ResponsesStream(ctx, nil, nil, key, req)
+	check(err, only)
+}
+
+func BenchmarkVertexExplicitPublisherTarget(b *testing.B) {
+	ctx := explicitPublisherContext("meta")
+	key := schemas.Key{VertexKeyConfig: &schemas.VertexKeyConfig{ProjectID: *schemas.NewSecretVar("project"), Region: *schemas.NewSecretVar("global")}}
+	req := &schemas.BifrostResponsesRequest{Model: "meta/muse-ember-1.1"}
+	b.ReportAllocs()
+	for b.Loop() {
+		_, err := publisherResponsesURL(ctx, key, schemas.GetVertexEndpoint(ctx))
+		_ = publisherResponsesRequest(req)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
 }
