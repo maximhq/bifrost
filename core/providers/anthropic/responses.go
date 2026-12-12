@@ -388,6 +388,7 @@ func (s *anthropicToResponsesStreamState) missingTerminalText(blockIndex int, ag
 	return missing, missing != ""
 }
 
+// clearEmittedTextProgress forgets emitted text and tool arguments for the block identified by key.
 func (s *anthropicToResponsesStreamState) clearEmittedTextProgress(key string) {
 	if key == "" || s.blockIndexByItem == nil {
 		return
