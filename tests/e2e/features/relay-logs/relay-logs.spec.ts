@@ -62,6 +62,22 @@ test("shows the empty state until a relay has been called, and the table afterwa
   }
 });
 
+test("renders angle brackets in the relay log prerequisites", async ({ relayLogsPage: page }) => {
+  await page.page.route(
+    (url) => url.pathname.endsWith(RELAY_LOGS_API),
+    (route) => route.fulfill({
+      json: {
+        logs: [],
+        pagination: { limit: 25, offset: 0, sort_by: "timestamp", order: "desc", total_count: 0 },
+        has_logs: false,
+      },
+    }),
+  );
+
+  await page.goto();
+  await expect(page.emptyState.locator("ul code")).toContainText(["<relay-name>", "<path>"]);
+});
+
 // The Cost column prints a precise dollar amount, trailing zeros dropped ($0.033, not $0.0330).
 const costText = (cost: number) => `$${parseFloat(cost.toFixed(6))}`;
 
