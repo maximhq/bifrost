@@ -12,6 +12,96 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 )
 
+func TestGetModelsForProvider_VLLMServedName(t *testing.T) {
+	mc := catalogForTest(t, nil)
+	key := schemas.Key{
+		ID:                "pinned",
+		Models:            schemas.WhiteList{"*"},
+		BlacklistedModels: schemas.BlackList{"blocked"},
+		Aliases: schemas.KeyAliases{
+			"wrong-target": {ModelID: "alias-b"},
+			"blocked":      {ModelID: "alias-a"},
+		},
+		VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "alias-a"},
+	}
+	other := schemas.Key{
+		ID: "other", Models: schemas.WhiteList{"alias-c", "blocked"},
+		VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "alias-c"},
+	}
+	mc.SetKeyConfigForProvider(schemas.VLLM, []schemas.Key{key, other})
+	mc.UpsertLive(schemas.VLLM, key.ID, false, []string{"alias-a"})
+	mc.UpsertLive(schemas.VLLM, key.ID, true, []string{"alias-a", "alias-b"})
+
+	got := mc.GetModelsForProvider(schemas.VLLM)
+	slices.Sort(got)
+	if want := []string{"alias-a", "alias-c"}; !slices.Equal(got, want) {
+		t.Errorf("filtered catalog with wildcard = %v, want %v", got, want)
+	}
+
+	key.Models = schemas.WhiteList{"alias-a", "alias-b", "wrong-target", "blocked"}
+	mc.SetKeyConfigForProvider(schemas.VLLM, []schemas.Key{key, other})
+	got = mc.GetModelsForProvider(schemas.VLLM)
+	slices.Sort(got)
+	if want := []string{"alias-a", "alias-c"}; !slices.Equal(got, want) {
+		t.Errorf("filtered catalog with explicit allowlist = %v, want %v", got, want)
+	}
+	if got, want := mc.GetUnfilteredModelsForProvider(schemas.VLLM), []string{"alias-a", "alias-b"}; !slices.Equal(got, want) {
+		t.Errorf("unfiltered catalog = %v, want %v", got, want)
+	}
+
+	other.Models = schemas.WhiteList{"*"}
+	other.VLLMKeyConfig = nil
+	mc.SetKeyConfigForProvider(schemas.VLLM, []schemas.Key{key, other})
+	mc.InvalidateLive(schemas.VLLM, key.ID)
+	// Simulate a cached response that predates the first key's served-name pin.
+	mc.UpsertLive(schemas.VLLM, key.ID, false, []string{"alias-a", "alias-b"})
+	mc.UpsertLive(schemas.VLLM, other.ID, false, []string{"alias-c"})
+	if got, want := mc.GetModelsForProvider(schemas.VLLM), []string{"alias-a", "alias-c"}; !slices.Equal(got, want) {
+		t.Errorf("filtered catalog with unpinned sibling = %v, want %v", got, want)
+	}
+	if slices.Contains(mc.GetProvidersForModel("alias-b"), schemas.VLLM) {
+		t.Error("catalog resolved alias-b through the unpinned sibling before it discovered alias-b")
+	}
+
+	mc.UpsertLive(schemas.VLLM, other.ID, false, []string{"alias-b", "alias-c"})
+	if got, want := mc.GetModelsForProvider(schemas.VLLM), []string{"alias-a", "alias-b", "alias-c"}; !slices.Equal(got, want) {
+		t.Errorf("filtered catalog after sibling discovery = %v, want %v", got, want)
+	}
+	if !slices.Contains(mc.GetProvidersForModel("alias-b"), schemas.VLLM) {
+		t.Error("catalog did not resolve alias-b after the sibling discovered it")
+	}
+}
+
+func TestGetModelsForProvider_VLLMDatasheetFallbackAfterFiltering(t *testing.T) {
+	pricingPath := filepath.Join(t.TempDir(), "pricing.json")
+	pricingJSON := []byte(`{
+		"old-model": {"provider":"vllm","mode":"chat","base_model":"old-model","is_deprecated":true},
+		"current-model": {"provider":"vllm","mode":"chat","base_model":"current-model"}
+	}`)
+	if err := os.WriteFile(pricingPath, pricingJSON, 0o600); err != nil {
+		t.Fatalf("write pricing testdata: %v", err)
+	}
+	ds := datasheetForTest(t, nil, nil, datasheet.Config{URL: "file://" + pricingPath})
+	if err := ds.LoadFromURLIntoMemory(t.Context()); err != nil {
+		t.Fatalf("load pricing testdata: %v", err)
+	}
+	mc := catalogWithDatasheetForTest(t, ds)
+	mc.SetKeyConfigForProvider(schemas.VLLM, []schemas.Key{
+		{ID: "pinned", Models: schemas.WhiteList{"*"}, VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "current-model"}},
+		{ID: "unrestricted", Models: schemas.WhiteList{"*"}},
+	})
+
+	mc.UpsertLive(schemas.VLLM, "pinned", false, []string{"stale-model"})
+	if got, want := mc.GetModelsForProvider(schemas.VLLM), []string{"current-model", "old-model"}; !slices.Equal(got, want) {
+		t.Errorf("catalog after rejecting all live rows = %v, want %v", got, want)
+	}
+
+	mc.UpsertLive(schemas.VLLM, "unrestricted", false, []string{"live-model", "old-model"})
+	if got, want := mc.GetModelsForProvider(schemas.VLLM), []string{"live-model", "old-model"}; !slices.Equal(got, want) {
+		t.Errorf("catalog with eligible live rows = %v, want %v", got, want)
+	}
+}
+
 func elevenlabsScribeCatalog(tb testing.TB) *ModelCatalog {
 	tb.Helper()
 	path := filepath.Join(tb.TempDir(), "pricing.json")

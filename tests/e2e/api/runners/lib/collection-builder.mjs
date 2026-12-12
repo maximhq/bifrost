@@ -262,7 +262,7 @@ export function item(id, name, req, evts) {
 // setupToken opts a collection into sending the setup token on its /api calls: true uses the e2e
 // profile's token (tests/integrations/python/config.json), a string uses that token. Collections
 // that leave it unset are generated exactly as before.
-export function buildCollection({ id, name, description, expandedScenarios, extraVariables, setupToken }) {
+export function buildCollection({ id, name, description, expandedScenarios, extraVariables, setupToken, clearProviders = true }) {
   const tokenValue = setupToken === true ? "bifrost-e2e-setup-token" : setupToken;
   return {
     info: {
@@ -280,9 +280,7 @@ export function buildCollection({ id, name, description, expandedScenarios, extr
       ...(tokenValue ? [{ key: "setup_token", value: tokenValue, type: "string" }] : []),
     ],
     event: events(tokenValue ? [...collectionPrerequest(), ...setupTokenPrerequest()] : collectionPrerequest(), null),
-    // The clear-providers setup folder always runs first so every run starts
-    // from a clean provider slate.
-    item: [clearProvidersFolder(), ...expandedScenarios],
+    item: clearProviders ? [clearProvidersFolder(), ...expandedScenarios] : expandedScenarios,
   };
 }
 

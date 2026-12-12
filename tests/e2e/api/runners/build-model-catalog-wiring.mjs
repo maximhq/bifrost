@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Generate the model-catalog wiring Postman collection.
 //
-// Each scenario stands up an isolated, run-namespaced custom provider backed by
-// a real upstream (OpenAI, Anthropic, or Gemini), drives provider/key mutations
+// Live-upstream scenarios stand up isolated, run-namespaced custom providers
+// (OpenAI, Anthropic, or Gemini). The vLLM fixture needs a dedicated gateway.
+// Each scenario drives provider/key mutations
 // through the management API, and asserts the catalog read endpoints reflect
 // each mutation. The live-model cache is populated asynchronously by the key
 // hooks, so every post-mutation catalog read polls with exponential backoff; an
@@ -489,18 +490,160 @@ const GLOBAL_SCENARIOS = [
 
 const SCENARIOS = [...PROVIDERS.flatMap(scenariosFor), ...GLOBAL_SCENARIOS];
 
+// The runner supplies a credential-free vLLM fixture that advertises two names for the same model.
+function vllmServedNamesScenario() {
+  const sid = "vllm-served-names";
+  const cleanupName = `cleanup: delete provider [${sid}]`;
+  const key = (modelName, { keySlot = "k1", ...options } = {}) => ({
+    id: keyId(sid, keySlot),
+    name: keyName(sid, keySlot),
+    models: ["*"],
+    weight: 1,
+    vllm_key_config: { url: "{{vllm_fixture_url}}", model_name: modelName },
+    ...options,
+  });
+  const items = [];
+  const add = (tag, method, path, body, script, query = [], headers = []) => {
+    const name = `${tag} [${sid}]`;
+    items.push(item(`catwiring-${sid}-${tag}`, name, request(method, url(path, query), body, headers),
+      events(null, script(name))));
+  };
+  const assertNames = (tag, path, field, expected, unfiltered = false) => {
+    const query = [{ key: "provider", value: "vllm" }, { key: "limit", value: "1000" }];
+    if (unfiltered) query.push({ key: "unfiltered", value: "true" });
+    add(tag, "GET", path, null, (name) => [
+      "if (pm.response.code !== 200) {",
+      ...mutationTest(name, [200], cleanupName),
+      "} else {",
+      ...pollTest(name, [
+        `var rows = pm.response.json().${field};`,
+        "if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
+        "var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+        `var expected = ${JSON.stringify([...expected].sort())};`,
+        "if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
+      ], cleanupName),
+      "}",
+    ], query);
+  };
+  add("create-provider", "POST", ["api", "providers"], {
+    provider: "vllm", network_config: { allow_private_network: true },
+  }, (name) => mutationTest(name, [200, 201], null));
+  add("create-key", "POST", ["api", "providers", "vllm", "keys"], key("alias-a"),
+    (name) => mutationTest(name, [200, 201], cleanupName));
+  assertNames("configured-name-in-catalog", ["api", "models"], "models", ["alias-a"]);
+  assertNames("configured-name-in-details", ["api", "models", "details"], "models", ["alias-a"]);
+  assertNames("configured-name-in-inventory", ["v1", "models"], "data", ["alias-a"]);
+  assertNames("unfiltered-names", ["api", "models"], "models", ["alias-a", "alias-b"], true);
+  const keyPath = ["api", "providers", "vllm", "keys", keyId(sid, "k1")];
+  add("change-served-name", "PUT", keyPath, key("alias-b", { models: ["alias-a", "alias-b"] }),
+    (name) => mutationTest(name, [200], cleanupName));
+  assertNames("updated-name-in-catalog", ["api", "models"], "models", ["alias-b"]);
+  assertNames("updated-name-in-details", ["api", "models", "details"], "models", ["alias-b"]);
+  const aliasKey = key("alias-b", {
+    models: ["exact-b", "case-b", "regex-b", "regex:^unlisted-b$", "blocked-b", "wrong-target"],
+    blacklisted_models: ["blocked-b"],
+    aliases: {
+      "exact-b": "alias-b",
+      "Case-B": "alias-b",
+      "regex:^(?:regex|unlisted)-(b)$": "alias-$1",
+      "blocked-b": "alias-b",
+      "wrong-target": "alias-a",
+    },
+  });
+  add("allow-only-key-aliases", "PUT", keyPath, aliasKey,
+    (name) => mutationTest(name, [200], cleanupName));
+  // The catalog preserves both the alias spelling and the explicit allowlist spelling.
+  const allowedAliases = ["exact-b", "Case-B", "case-b", "regex-b"];
+  assertNames("key-aliases-in-catalog", ["api", "models"], "models", allowedAliases);
+  assertNames("key-aliases-in-details", ["api", "models", "details"], "models", allowedAliases);
+  const route = (tag, model, assertions, keySlot) => {
+    const headers = keySlot ? [{ key: "x-bf-api-key-id", value: keyId(sid, keySlot) }] : [];
+    add(tag, "POST", ["v1", "chat", "completions"], {
+      model,
+      messages: [{ role: "user", content: "hello" }],
+      max_tokens: 5,
+    }, (name) => singleTest(name, assertions, cleanupName), [], headers);
+  };
+  const resolvedKey = (keySlot, servedName) => [
+    ...inferenceAssertLines(servedName),
+    "var routing = (body.extra_fields || {}).routing_info || {};",
+    `var expectedKey = pm.variables.replaceIn(${JSON.stringify(keyName(sid, keySlot))});`,
+    `var expectedModel = ${JSON.stringify(servedName)};`,
+    "if (routing.provider !== 'vllm' || routing.key !== expectedKey || (routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected vllm key ' + expectedKey + ' and resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
+  ];
+  const resolved = resolvedKey("k1", "alias-b");
+  const unresolved = [
+    "if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
+    "var error = pm.response.json().error || {};",
+    "if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
+  ];
+  // The exact catalog assertions above exclude unlisted-b. Only the regex
+  // allowlist and regex alias can admit this concrete name during routing.
+  route("route-unlisted-regex-alias", "unlisted-b", resolved);
+  route("reject-bare-served-name-while-enabled", "alias-b", unresolved);
+  add("disable-key", "PUT", keyPath, { ...aliasKey, enabled: false },
+    (name) => mutationTest(name, [200], cleanupName));
+  assertNames("disabled-key-in-catalog", ["api", "models"], "models", []);
+  assertNames("disabled-key-in-details", ["api", "models", "details"], "models", []);
+  route("reject-bare-alias-while-disabled", "regex-b", unresolved);
+  add("reenable-key", "PUT", keyPath, { ...aliasKey, enabled: true },
+    (name) => mutationTest(name, [200], cleanupName));
+  assertNames("reenabled-key-in-catalog", ["api", "models"], "models", allowedAliases);
+  assertNames("reenabled-key-in-details", ["api", "models", "details"], "models", allowedAliases);
+  route("route-bare-alias", "regex-b", resolved);
+  add("delete-key", "DELETE", keyPath, null,
+    (name) => mutationTest(name, [200, 204], cleanupName));
+  assertNames("deleted-key-in-catalog", ["api", "models"], "models", []);
+  assertNames("deleted-key-in-details", ["api", "models", "details"], "models", []);
+  route("reject-bare-alias-after-delete", "regex-b", unresolved);
+
+  const sharedAlias = "shared-vllm";
+  // Each key permits its own served name. A sibling's served name appearing
+  // in discovery must not make an alias to that name valid on this key.
+  for (const [keySlot, suffix, servedName, otherServedName] of [
+    ["k1", "a", "alias-a", "alias-b"],
+    ["k2", "b", "alias-b", "alias-a"],
+  ]) {
+    const ownAlias = `only-${suffix}`;
+    const wrongAlias = `wrong-key-${suffix}`;
+    add(`create-sibling-key-${suffix}`, "POST", ["api", "providers", "vllm", "keys"], key(servedName, {
+      keySlot,
+      models: [sharedAlias, ownAlias, wrongAlias],
+      aliases: { [sharedAlias]: servedName, [ownAlias]: servedName, [wrongAlias]: otherServedName },
+    }), (name) => mutationTest(name, [200, 201], cleanupName));
+  }
+  const siblingAliases = ["only-a", "only-b", sharedAlias];
+  assertNames("sibling-keys-in-catalog", ["api", "models"], "models", siblingAliases);
+  assertNames("sibling-keys-in-details", ["api", "models", "details"], "models", siblingAliases);
+  assertNames("sibling-keys-in-inventory", ["v1", "models"], "data", siblingAliases);
+  route("route-shared-alias-on-key-a", sharedAlias, resolvedKey("k1", "alias-a"), "k1");
+  route("route-shared-alias-on-key-b", sharedAlias, resolvedKey("k2", "alias-b"), "k2");
+  route("reject-sibling-served-name-from-key-a", "wrong-key-a", unresolved);
+  route("reject-sibling-served-name-from-key-b", "wrong-key-b", unresolved);
+  return {
+    name: "vLLM configured served model names (#10831)",
+    description: "The local upstream lists alias-a and alias-b. Filtered discovery follows the configured model_name and alias allow/block lists after key updates. Unfiltered discovery exposes both upstream names. Two sibling keys each resolve the shared alias to their own served name.",
+    // vLLM is a standard provider only. The runner supplies this URL when it boots a clean gateway.
+    event: events(folderPrerequest(["vllm_fixture_url"]), null),
+    item: [...items, { name: "Cleanup", item: [item(`catwiring-${sid}-cleanup`, cleanupName,
+      request("DELETE", url(["api", "providers", "vllm"]), null), events(null, cleanupTest(cleanupName)))] }],
+  };
+}
+
 const collection = buildCollection({
   id: "bifrost-model-catalog-wiring",
   name: "Bifrost Model Catalog Wiring",
   description:
-    "End-to-end wiring tests between the management API and the model catalog. Each scenario stands up " +
-    "an isolated, run-namespaced custom provider backed by a real upstream (OpenAI, Anthropic, or Gemini), " +
-    "mutates its providers/keys, and asserts the catalog read endpoints reflect each mutation. Reads that " +
+    "End-to-end wiring tests between the management API and the model catalog. Live-upstream scenarios use " +
+    "run-namespaced custom providers (OpenAI, Anthropic, or Gemini). The local vLLM fixture uses a dedicated " +
+    "gateway started by the runner. Scenarios assert the catalog read endpoints reflect provider and key mutations. Reads that " +
     "depend on the asynchronously populated live-model cache poll with exponential backoff. " +
     "Machine-generated by runners/build-model-catalog-wiring.mjs — do not hand-edit.",
-  expandedScenarios: SCENARIOS.map(expandScenario),
+  expandedScenarios: [...SCENARIOS.map(expandScenario), vllmServedNamesScenario()],
+  extraVariables: [{ key: "vllm_fixture_url", value: "", type: "string" }],
+  clearProviders: false,
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
 });
 
-writeCollection(resolveOutPath(DEFAULT_OUT), collection, SCENARIOS.map((s) => s.id));
+writeCollection(resolveOutPath(DEFAULT_OUT), collection, [...SCENARIOS.map((s) => s.id), "vllm-served-names"]);

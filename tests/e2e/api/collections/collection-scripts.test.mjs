@@ -24,6 +24,10 @@ const routingWiring = JSON.parse(
   readFileSync(join(here, "bifrost-routing-wiring.postman_collection.json"), "utf8"),
 );
 
+const catalogWiring = JSON.parse(
+  readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"),
+);
+
 // Locate a request by "Folder / Request Name" and return one of its scripts.
 function scriptFor(path, listen, source = collection) {
   const wanted = path.split(" / ");
@@ -79,6 +83,7 @@ function sandbox({ responseBody = "", responseCode = 200, variables = {} } = {})
       },
     },
     variables: { get: (key) => (key in vars ? vars[key] : undefined) },
+    environment: { get: () => undefined },
     response: {
       code: responseCode,
       text: () => responseBody,
@@ -122,6 +127,17 @@ function test(name, fn) {
     console.log(`  FAIL - ${name}\n    ${err.message}`);
   }
 }
+
+test("model-catalog wiring leaves existing providers in place", () => {
+  assert.ok(!catalogWiring.item.some((item) => item.id === "setup-clear-providers"));
+});
+
+test("model-catalog wiring runs the standard vLLM scenario only with a fixture URL", () => {
+  const folder = catalogWiring.item.find((item) => item.name === "vLLM configured served model names (#10831)");
+  const script = folder.event.find((event) => event.listen === "prerequest").script.exec.join("\n");
+  assert.strictEqual(run(script, { variables: { vllm_fixture_url: "" } }).state.skipped, true);
+  assert.strictEqual(run(script, { variables: { vllm_fixture_url: "http://127.0.0.1:8123" } }).state.skipped, false);
+});
 
 const SPA_FALLBACK = "<!doctype html><html><body>bifrost</body></html>";
 

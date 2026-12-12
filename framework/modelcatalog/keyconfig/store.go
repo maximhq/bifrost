@@ -36,6 +36,14 @@ type KeyEntry struct {
 	Allowed     schemas.WhiteList
 	Blacklisted schemas.BlackList
 	Aliases     schemas.KeyAliases
+
+	vllmModelName string
+}
+
+// AllowsVLLMModel reports whether this key can serve the public model name.
+func (e KeyEntry) AllowsVLLMModel(model string) bool {
+	return e.Enabled && e.Allowed.IsAllowed(model) && !e.Blacklisted.IsBlocked(model) &&
+		e.Aliases.MatchesVLLMServedName(model, e.vllmModelName)
 }
 
 // AliasOwner identifies which key owns an alias and carries its AliasConfig.
@@ -383,12 +391,17 @@ func (s *Store) buildState(provider schemas.ModelProvider, keys []schemas.Key, k
 
 	for _, key := range keys {
 		enabled := key.Enabled == nil || *key.Enabled
+		var vllmModelName string
+		if provider == schemas.VLLM && key.VLLMKeyConfig != nil {
+			vllmModelName = key.VLLMKeyConfig.ModelName
+		}
 		entries = append(entries, KeyEntry{
-			KeyID:       key.ID,
-			Enabled:     enabled,
-			Allowed:     key.Models,
-			Blacklisted: key.BlacklistedModels,
-			Aliases:     key.Aliases,
+			KeyID:         key.ID,
+			Enabled:       enabled,
+			Allowed:       key.Models,
+			Blacklisted:   key.BlacklistedModels,
+			Aliases:       key.Aliases,
+			vllmModelName: vllmModelName,
 		})
 
 		if !enabled || key.BlacklistedModels.IsBlockAll() {
