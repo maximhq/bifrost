@@ -1,16 +1,23 @@
 package utils
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -273,6 +280,46 @@ func TestEnrichError_DoesNotSetLatencyWithoutExplicitValue(t *testing.T) {
 
 // TestEnrichError_RespectsFlags verifies that EnrichError respects
 // sendBackRawRequest and sendBackRawResponse flags
+// TestEnrichError_ErrorsOnlyMode pins that errors_only attaches raw bodies to a failure
+// while the success-path capture checks stay off, except for a side the request asked for.
+func TestEnrichError_ErrorsOnlyMode(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, true)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, true)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, true)
+
+	if ShouldSendBackRawRequest(ctx, true) || ShouldSendBackRawResponse(ctx, true) {
+		t.Fatal("success-path capture is on, want off in errors_only mode")
+	}
+
+	// A header-requested side is captured on success only when overrides are allowed.
+	ctx.SetValue(schemas.BifrostContextKeySendBackRawResponse, true)
+	if ShouldSendBackRawResponse(ctx, false) {
+		t.Fatal("success-path capture follows a header that is not allowed")
+	}
+	ctx.SetValue(schemas.BifrostContextKeyAllowPerRequestRawOverride, true)
+	if !ShouldSendBackRawResponse(ctx, false) || ShouldSendBackRawRequest(ctx, false) {
+		t.Fatal("want only the header-requested response side captured on success")
+	}
+
+	bifrostErr := EnrichError(ctx, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "Error"}},
+		[]byte(`{"model": "m"}`), []byte(`{"error": "boom"}`), false, false)
+	if got, _ := bifrostErr.ExtraFields.RawRequest.(json.RawMessage); string(got) != `{"model":"m"}` {
+		t.Errorf("RawRequest = %s, want the compacted request body", got)
+	}
+	if got, _ := bifrostErr.ExtraFields.RawResponse.(json.RawMessage); string(got) != `{"error":"boom"}` {
+		t.Errorf("RawResponse = %s, want the compacted error body", got)
+	}
+
+	// With both sides off, the same call strips them.
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, false)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, false)
+	bifrostErr = EnrichError(ctx, bifrostErr, []byte(`{"model": "m"}`), []byte(`{"error": "boom"}`), false, false)
+	if bifrostErr.ExtraFields.RawRequest != nil || bifrostErr.ExtraFields.RawResponse != nil {
+		t.Errorf("raw fields kept with every signal off: %v / %v", bifrostErr.ExtraFields.RawRequest, bifrostErr.ExtraFields.RawResponse)
+	}
+}
+
 func TestEnrichError_RespectsFlags(t *testing.T) {
 	tests := []struct {
 		name                string
@@ -2144,6 +2191,34 @@ func TestExtractPassthroughProviderResponseHeaders_StripsSensitiveCustomHeaders(
 	}
 }
 
+// TestExtractPassthroughProviderResponseHeaders_OmitsMissingContentType verifies that an upstream
+// response without content-type yields no content-type, so the stream handler applies its
+// text/event-stream fallback instead of fasthttp's text/plain default.
+func TestExtractPassthroughProviderResponseHeaders_OmitsMissingContentType(t *testing.T) {
+	resp := &fasthttp.Response{}
+	raw := "HTTP/1.1 200 OK\r\nX-Request-Id: req-789\r\nContent-Length: 0\r\n\r\n"
+	if err := resp.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatalf("parse response: %v", err)
+	}
+
+	headers := ExtractPassthroughProviderResponseHeaders(resp)
+	if v, ok := lookupHeaderFold(headers, "content-type"); ok {
+		t.Fatalf("missing upstream content-type was reported as %q", v)
+	}
+	if v, ok := lookupHeaderFold(headers, "x-request-id"); !ok || v != "req-789" {
+		t.Fatalf("benign header x-request-id was dropped: %v", headers)
+	}
+
+	sent := &fasthttp.Response{}
+	raw = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n"
+	if err := sent.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
+		t.Fatalf("parse response: %v", err)
+	}
+	if v, ok := lookupHeaderFold(ExtractPassthroughProviderResponseHeaders(sent), "content-type"); !ok || v != "text/plain; charset=utf-8" {
+		t.Fatalf("explicit upstream content-type was not preserved: got %q ok=%v", v, ok)
+	}
+}
+
 // TestExtractProviderResponseHeadersFromHTTP_StripsSensitiveCustomHeaders verifies the same for
 // the net/http extractor used by providers such as Bedrock, which shares the identical filter.
 func TestExtractProviderResponseHeadersFromHTTP_StripsSensitiveCustomHeaders(t *testing.T) {
@@ -2275,10 +2350,12 @@ func TestSanitizeAnthropicToolUseIDPtr(t *testing.T) {
 
 // finalizerTestTracer is a minimal schemas.Tracer that models only the
 // deferred-span lifecycle: a span stays parked until ClearDeferredSpan runs.
-// It records the status passed to EndSpan so tests can assert span outcomes.
+// It records the status passed to EndSpan so tests can assert span outcomes,
+// and reports chunks as the parked span's counted chunks.
 type finalizerTestTracer struct {
 	schemas.NoOpTracer
 	parked    bool
+	chunks    int
 	endStatus schemas.SpanStatus
 }
 
@@ -2289,100 +2366,107 @@ func (t *finalizerTestTracer) GetDeferredSpanHandle(_ string) schemas.SpanHandle
 	return nil
 }
 
+func (t *finalizerTestTracer) GetAccumulatedChunks(_ string) (*schemas.BifrostResponse, int64, int) {
+	return nil, 0, t.chunks
+}
+
 func (t *finalizerTestTracer) ClearDeferredSpan(_ string) { t.parked = false }
 
 func (t *finalizerTestTracer) EndSpan(_ schemas.SpanHandle, status schemas.SpanStatus, _ string) {
 	t.endStatus = status
 }
 
+func newFinalizerTestContext(tracer *finalizerTestTracer) *schemas.BifrostContext {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
+	ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
+	return ctx
+}
+
 // A streaming goroutine that exits without reaching the final-chunk path (a
 // failed final send with a live context, or a mid-stream death) must not leak
-// its deferred span. EnsureStreamFinalizerCalled runs on every goroutine exit
-// and clears it.
-func TestEnsureStreamFinalizerCalled_ClearsOrphanedDeferredSpan(t *testing.T) {
-	tracer := &finalizerTestTracer{parked: true}
+// its deferred span. CloseStream runs on every goroutine exit and clears it.
+func TestCloseStream_ClearsOrphanedDeferredSpan(t *testing.T) {
+	tracer := &finalizerTestTracer{parked: true, chunks: 1}
+	ctx := newFinalizerTestContext(tracer)
 
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
-	ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
-
-	if tracer.GetDeferredSpanHandle("trace-1") == nil {
-		t.Fatal("expected a parked deferred span before the finalizer runs")
-	}
-
-	EnsureStreamFinalizerCalled(ctx, func(context.Context) {})
+	CloseStream(ctx, make(chan *schemas.BifrostStreamChunk))
 
 	if tracer.GetDeferredSpanHandle("trace-1") != nil {
-		t.Error("deferred span should be cleared when the streaming goroutine exits")
+		t.Error("deferred span should be cleared when the streaming goroutine closes its stream")
 	}
 }
 
-// The clear must survive a nil finalizer (finalizer is optional; the span
-// cleanup is not).
-func TestEnsureStreamFinalizerCalled_ClearsDeferredSpanWithNilFinalizer(t *testing.T) {
-	tracer := &finalizerTestTracer{parked: true}
-
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
-	ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
-
-	EnsureStreamFinalizerCalled(ctx, nil)
-
-	if tracer.GetDeferredSpanHandle("trace-1") != nil {
-		t.Error("deferred span should be cleared even when no finalizer is registered")
-	}
-}
-
-// When the terminal path already cleared the span (the common case), the
-// safety-net completion is a no-op (handle == nil early return) but the
-// finalizer must still run exactly once.
-func TestEnsureStreamFinalizerCalled_NoParkedSpan_StillRunsFinalizerOnce(t *testing.T) {
-	tracer := &finalizerTestTracer{parked: false}
-
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
-	ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
+// After the close the trace's deferred span may already be the next attempt's,
+// so the finalizer safety net must leave spans alone and only run the finalizer.
+func TestEnsureStreamFinalizerCalled_LeavesDeferredSpanAlone(t *testing.T) {
+	tracer := &finalizerTestTracer{parked: true, chunks: 1}
+	ctx := newFinalizerTestContext(tracer)
 
 	calls := 0
 	EnsureStreamFinalizerCalled(ctx, func(context.Context) { calls++ })
 
+	if tracer.GetDeferredSpanHandle("trace-1") == nil || tracer.endStatus != "" {
+		t.Error("EnsureStreamFinalizerCalled must not complete a deferred span")
+	}
 	if calls != 1 {
-		t.Errorf("finalizer should run exactly once on the no-op path, ran %d times", calls)
+		t.Errorf("finalizer should run exactly once, ran %d times", calls)
 	}
 }
 
 // A stream that exits with its span parked and no terminal chunk
 // (StreamEndIndicator unset) died mid-flight and must be marked failed — not OK.
-func TestEnsureStreamFinalizerCalled_IncompleteStreamMarkedError(t *testing.T) {
-	tracer := &finalizerTestTracer{parked: true}
-
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
-	ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
+func TestCloseStream_IncompleteStreamMarkedError(t *testing.T) {
+	tracer := &finalizerTestTracer{parked: true, chunks: 1}
+	ctx := newFinalizerTestContext(tracer)
 	// StreamEndIndicator deliberately unset: the stream never reached its end.
 
-	EnsureStreamFinalizerCalled(ctx, func(context.Context) {})
+	CloseStream(ctx, make(chan *schemas.BifrostStreamChunk))
 
 	if tracer.endStatus != schemas.SpanStatusError {
 		t.Errorf("incomplete stream should end as %q, got %q", schemas.SpanStatusError, tracer.endStatus)
 	}
 }
 
+// An unended stream that produced no chunk is the retry loop's empty stream: its
+// span is left for the retry loop to end, without a fabricated error.
+func TestCloseStream_LeavesChunklessStreamToRetryLoop(t *testing.T) {
+	tracer := &finalizerTestTracer{parked: true}
+	ctx := newFinalizerTestContext(tracer)
+
+	CloseStream(ctx, make(chan *schemas.BifrostStreamChunk))
+
+	if tracer.GetDeferredSpanHandle("trace-1") == nil || tracer.endStatus != "" {
+		t.Errorf("a chunkless stream's span must stay for the retry loop, got status %q", tracer.endStatus)
+	}
+}
+
 // A stream that reached its terminal chunk (StreamEndIndicator set) but was left
 // parked — e.g. the final send failed — succeeded at the LLM level and must keep
 // its OK status, never a fabricated error.
-func TestEnsureStreamFinalizerCalled_CompletedStreamKeepsOkStatus(t *testing.T) {
-	tracer := &finalizerTestTracer{parked: true}
-
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
-	ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
+func TestCloseStream_CompletedStreamKeepsOkStatus(t *testing.T) {
+	tracer := &finalizerTestTracer{parked: true, chunks: 1}
+	ctx := newFinalizerTestContext(tracer)
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 
-	EnsureStreamFinalizerCalled(ctx, func(context.Context) {})
+	CloseStream(ctx, make(chan *schemas.BifrostStreamChunk))
 
 	if tracer.endStatus != schemas.SpanStatusOk {
 		t.Errorf("completed-but-undelivered stream should end as %q, got %q", schemas.SpanStatusOk, tracer.endStatus)
+	}
+}
+
+// When the terminal path already cleared the span (the common case), the
+// finalizer must still run exactly once.
+func TestEnsureStreamFinalizerCalled_NoParkedSpan_StillRunsFinalizerOnce(t *testing.T) {
+	tracer := &finalizerTestTracer{parked: false}
+	ctx := newFinalizerTestContext(tracer)
+
+	calls := 0
+	EnsureStreamFinalizerCalled(ctx, func(context.Context) { calls++ })
+
+	if calls != 1 {
+		t.Errorf("finalizer should run exactly once on the no-op path, ran %d times", calls)
 	}
 }
 
@@ -2412,6 +2496,44 @@ func TestProcessAndSendResponse_CompletesSpanWhenFinalSendFails(t *testing.T) {
 	}
 	if tracer.endStatus != schemas.SpanStatusOk {
 		t.Errorf("successful stream whose delivery failed should end as %q, got %q", schemas.SpanStatusOk, tracer.endStatus)
+	}
+}
+
+// A read error (an idle timeout) on the final chunk ends the span as failed and runs
+// the post-hook finalizer before CloseStream, not as OK from CloseStream's safety net.
+func TestProcessAndSendError_CompletesSpanAsError(t *testing.T) {
+	for name, skip := range map[string]bool{"sent": false, "skipped by a plugin": true} {
+		t.Run(name, func(t *testing.T) {
+			tracer := &finalizerTestTracer{parked: true, chunks: 1}
+			ctx := newFinalizerTestContext(tracer)
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			hook := func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				if skip {
+					err.StreamControl = &schemas.StreamControl{SkipStream: schemas.Ptr(true)}
+				}
+				return resp, err
+			}
+			calls := 0
+			finalizer := func(context.Context) { calls++ }
+			responseChan := make(chan *schemas.BifrostStreamChunk, 1)
+
+			ProcessAndSendError(ctx, hook, ErrStreamIdleTimeout, responseChan, nil, finalizer)
+
+			if tracer.GetDeferredSpanHandle("trace-1") != nil {
+				t.Fatal("deferred span must be completed by ProcessAndSendError, not left for CloseStream")
+			}
+			if tracer.endStatus != schemas.SpanStatusError {
+				t.Fatalf("read error should end the span as %q, got %q", schemas.SpanStatusError, tracer.endStatus)
+			}
+			if calls != 1 {
+				t.Fatalf("post-hook finalizer should run before the stream closes, ran %d times", calls)
+			}
+
+			CloseStream(ctx, responseChan)
+			if tracer.endStatus != schemas.SpanStatusError {
+				t.Errorf("CloseStream overwrote the span status with %q", tracer.endStatus)
+			}
+		})
 	}
 }
 
@@ -2699,6 +2821,53 @@ func TestFlattenResponsesNamespaceTools_AmbiguousToolChoiceReturns400(t *testing
 	}
 }
 
+// A namespace deferred as a whole stays deferred once flattened: a member without its
+// own defer_loading inherits the namespace's, and a member's own value wins. Codex
+// marks its MCP namespaces deferred, and on a flattening wire (Gemini, Vertex,
+// Anthropic) losing the flag sent every member eagerly.
+func boolPtrString(b *bool) string {
+	if b == nil {
+		return "unset"
+	}
+	return strconv.FormatBool(*b)
+}
+
+func TestFlattenResponsesNamespaceTools_MembersInheritNamespaceDeferLoading(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	eager := namespaceFunctionTool("eager")
+	eager.DeferLoading = new(false)
+	deferred := namespaceTool("mcp__demo", namespaceFunctionTool("inherits"), eager)
+	deferred.DeferLoading = new(true)
+	req := issue7048Request()
+	req.Params.Tools = []schemas.ResponsesTool{deferred, namespaceTool("plain", namespaceFunctionTool("js"))}
+
+	out, bifrostErr := FlattenResponsesNamespaceTools(ctx, req)
+	if bifrostErr != nil {
+		t.Fatalf("unexpected error: %v", bifrostErr.Error.Message)
+	}
+	want := map[string]*bool{"mcp__demo__inherits": new(true), "mcp__demo__eager": new(false), "plain__js": nil}
+	for _, tool := range out.Params.Tools {
+		got, expected := tool.DeferLoading, want[*tool.Name]
+		if (got == nil) != (expected == nil) || (got != nil && *got != *expected) {
+			t.Errorf("%s defer_loading = %s, want %s", *tool.Name, boolPtrString(got), boolPtrString(expected))
+		}
+	}
+	if req.Params.Tools[0].ResponsesToolNamespace.Tools[0].DeferLoading != nil {
+		t.Fatal("the shared request's member was mutated")
+	}
+
+	functions := namespaceTool(DefaultToolNamespace, namespaceFunctionTool("exec"))
+	functions.DeferLoading = new(true)
+	req.Params.Tools = []schemas.ResponsesTool{functions}
+	unwrapped, bifrostErr := UnwrapDefaultNamespaceTools(req)
+	if bifrostErr != nil {
+		t.Fatalf("unexpected error: %v", bifrostErr.Error.Message)
+	}
+	if got := unwrapped.Params.Tools[0].DeferLoading; got == nil || !*got {
+		t.Fatalf("an unwrapped default-namespace member must inherit defer_loading, got %v", got)
+	}
+}
+
 func TestFlattenResponsesNamespaceTools_DropsNonFunctionNestedTools(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	req := issue7048Request()
@@ -2862,7 +3031,7 @@ func TestRestoreResponsesNamespaceToolCalls_BareNameFallback(t *testing.T) {
 		Output: []schemas.ResponsesMessage{call("unique_fn"), call("js"), call("shadowed")},
 	}}
 
-	RestoreResponsesNamespaceToolCalls(prepared.NamespaceToolAliases, resp)
+	restoreResponsesNamespaceToolCalls(prepared.NamespaceToolAliases, prepared.PlaintextToolArgs, resp)
 
 	out := resp.ResponsesResponse.Output
 	if *out[0].Name != "unique_fn" || out[0].Namespace == nil || *out[0].Namespace != "namespace_a" {
@@ -2900,7 +3069,7 @@ func TestRestoreResponsesNamespaceToolCalls(t *testing.T) {
 		resp := &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
 			Output: []schemas.ResponsesMessage{functionCall("namespace_a__js"), functionCall("plain")},
 		}}
-		RestoreResponsesNamespaceToolCalls(aliasesFor(true), resp)
+		restoreResponsesNamespaceToolCalls(aliasesFor(true), false, resp)
 		assertRestored(t, &resp.ResponsesResponse.Output[0])
 		if plain := resp.ResponsesResponse.Output[1]; *plain.Name != "plain" || plain.Namespace != nil {
 			t.Fatal("a tool that was never aliased must not be touched")
@@ -2913,7 +3082,7 @@ func TestRestoreResponsesNamespaceToolCalls(t *testing.T) {
 			Type: schemas.ResponsesStreamResponseTypeOutputItemAdded,
 			Item: &item,
 		}}
-		RestoreResponsesNamespaceToolCalls(aliasesFor(true), resp)
+		restoreResponsesNamespaceToolCalls(aliasesFor(true), false, resp)
 		assertRestored(t, resp.ResponsesStreamResponse.Item)
 	})
 
@@ -2922,7 +3091,7 @@ func TestRestoreResponsesNamespaceToolCalls(t *testing.T) {
 			Type:     schemas.ResponsesStreamResponseTypeCompleted,
 			Response: &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{functionCall("namespace_a__js")}},
 		}}
-		RestoreResponsesNamespaceToolCalls(aliasesFor(true), resp)
+		restoreResponsesNamespaceToolCalls(aliasesFor(true), false, resp)
 		assertRestored(t, &resp.ResponsesStreamResponse.Response.Output[0])
 	})
 
@@ -2930,11 +3099,141 @@ func TestRestoreResponsesNamespaceToolCalls(t *testing.T) {
 		resp := &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
 			Output: []schemas.ResponsesMessage{functionCall("namespace_a__js")},
 		}}
-		RestoreResponsesNamespaceToolCalls(aliasesFor(false), resp)
+		restoreResponsesNamespaceToolCalls(aliasesFor(false), false, resp)
 		if got := resp.ResponsesResponse.Output[0]; *got.Name != "namespace_a__js" || got.Namespace != nil {
 			t.Fatal("without an alias map nothing may be rewritten")
 		}
 	})
+}
+
+// Codex hands a collaboration message to the subagent as plain text only when the call
+// carries encrypted_function_args: []. Wires Bifrost translates cannot encrypt arguments,
+// so their restored calls say so; OpenAI models, wherever hosted, and third-party wires don't.
+func TestRestoreResponsesToolCalls_MarksArgsUnencryptedOnTranslatedWires(t *testing.T) {
+	cases := []struct {
+		provider schemas.ModelProvider
+		model    string
+		want     bool
+	}{
+		{schemas.Gemini, "gemini-4-neon", true},
+		{schemas.Vertex, "gemini-4-neon", true},
+		{schemas.Vertex, "claude-sonnet-5-5", true},
+		{schemas.Anthropic, "claude-sonnet-5-5", true},
+		{schemas.Bedrock, "anthropic.claude-sonnet-5-5", true},
+		{schemas.Azure, "claude-sonnet-5-5", true},
+		{schemas.BedrockMantle, "claude-sonnet-5-5", true},
+		{schemas.Vertex, "gpt-6.2-sol", false},
+		{schemas.Bedrock, "openai.gpt-5.6-sol", false},
+		{schemas.Azure, "gpt-5.6-sol", false},
+		{schemas.DeepSeek, "deepseek-v4.1-flash", false},
+		{schemas.OpenRouter, "openai/gpt-5.6-sol", false},
+	}
+	passthrough := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return r, e
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.provider)+"/"+tc.model, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := issue7048Request()
+			req.Provider, req.Model = tc.provider, tc.model
+			req.Params.Tools = []schemas.ResponsesTool{namespaceTool("collaboration", namespaceFunctionTool("spawn_agent"))}
+			prepared, bifrostErr := FlattenResponsesNamespaceTools(ctx, req)
+			if bifrostErr != nil {
+				t.Fatalf("unexpected error: %v", bifrostErr.Error.Message)
+			}
+			call := func() *schemas.ResponsesMessage {
+				return &schemas.ResponsesMessage{
+					Type: new(schemas.ResponsesMessageTypeFunctionCall),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						CallID: new("call_1"), Name: prepared.Params.Tools[0].Name, Arguments: new(`{"message":"Fix the login test"}`),
+					},
+				}
+			}
+
+			unary := &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{*call()}}
+			RestoreResponsesToolCalls(prepared, unary)
+			stream := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeOutputItemDone,
+				Item: call(),
+			}}
+			WrapResponsesToolRestorePostHookRunner(passthrough, prepared)(ctx, stream, nil)
+
+			for route, item := range map[string]*schemas.ResponsesMessage{"unary": &unary.Output[0], "stream": stream.ResponsesStreamResponse.Item} {
+				if item.Namespace == nil || *item.Namespace != "collaboration" || *item.Name != "spawn_agent" {
+					t.Fatalf("%s: call not restored: name=%q namespace=%v", route, *item.Name, item.Namespace)
+				}
+				encoded, err := json.Marshal(item)
+				if err != nil {
+					t.Fatalf("%s: marshal: %v", route, err)
+				}
+				if got := strings.Contains(string(encoded), `"encrypted_function_args":[]`); got != tc.want {
+					t.Errorf("%s: encrypted_function_args:[] present = %v, want %v in %s", route, got, tc.want, encoded)
+				}
+			}
+		})
+	}
+}
+
+// namespaceBenchCases are the Codex collaboration namespace on a marked wire (Gemini, Vertex Gemini),
+// on an unmarked one (DeepSeek), and a request without namespaces as the control.
+var namespaceBenchCases = []struct {
+	name     string
+	provider schemas.ModelProvider
+	model    string
+	tool     schemas.ResponsesTool
+}{
+	{"gemini_marked", schemas.Gemini, "gemini-4-neon", namespaceTool("collaboration", namespaceFunctionTool("spawn_agent"))},
+	{"vertex_gemini_marked", schemas.Vertex, "gemini-4-neon", namespaceTool("collaboration", namespaceFunctionTool("spawn_agent"))},
+	{"deepseek_unmarked", schemas.DeepSeek, "deepseek-v4.1-flash", namespaceTool("collaboration", namespaceFunctionTool("spawn_agent"))},
+	{"no_namespace", schemas.Gemini, "gemini-4-neon", namespaceFunctionTool("spawn_agent")},
+}
+
+// BenchmarkFlattenResponsesNamespaceTools measures preparing a request's namespaced tools.
+func BenchmarkFlattenResponsesNamespaceTools(b *testing.B) {
+	for _, c := range namespaceBenchCases {
+		b.Run(c.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := issue7048Request()
+			req.Provider, req.Model = c.provider, c.model
+			req.Params.Tools = []schemas.ResponsesTool{c.tool}
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _ = FlattenResponsesNamespaceTools(ctx, req)
+			}
+		})
+	}
+}
+
+// BenchmarkNamespaceStreamRestore measures restoring one streamed output_item.done call.
+func BenchmarkNamespaceStreamRestore(b *testing.B) {
+	passthrough := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return r, e
+	}
+	for _, c := range namespaceBenchCases {
+		b.Run(c.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := issue7048Request()
+			req.Provider, req.Model = c.provider, c.model
+			req.Params.Tools = []schemas.ResponsesTool{c.tool}
+			prepared, bifrostErr := FlattenResponsesNamespaceTools(ctx, req)
+			if bifrostErr != nil {
+				b.Fatalf("unexpected error: %v", bifrostErr.Error.Message)
+			}
+			runner := WrapResponsesToolRestorePostHookRunner(passthrough, prepared)
+			name := *prepared.Params.Tools[0].Name
+			b.ReportAllocs()
+			for b.Loop() {
+				item := &schemas.ResponsesMessage{
+					Type:                 new(schemas.ResponsesMessageTypeFunctionCall),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: new("call_1"), Name: new(name)},
+				}
+				_, _ = runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+					Type: schemas.ResponsesStreamResponseTypeOutputItemDone,
+					Item: item,
+				}}, nil)
+			}
+		})
+	}
 }
 
 func TestResponsesNamespaceToolsSupported(t *testing.T) {
@@ -3053,7 +3352,7 @@ func TestFlattenResponsesNamespaceTools_CapsAliasLength(t *testing.T) {
 		Type:                 new(schemas.ResponsesMessageTypeFunctionCall),
 		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: new("c"), Name: new(names[0]), Arguments: new("{}")},
 	}}}}
-	RestoreResponsesNamespaceToolCalls(out.NamespaceToolAliases, resp)
+	restoreResponsesNamespaceToolCalls(out.NamespaceToolAliases, out.PlaintextToolArgs, resp)
 	restored := resp.ResponsesResponse.Output[0]
 	if *restored.Name != longFunction || restored.Namespace == nil || *restored.Namespace != longNamespace {
 		t.Fatalf("restore gave name=%q namespace=%v", *restored.Name, restored.Namespace)
@@ -3239,7 +3538,7 @@ func TestResolveToolNameLimit_RowBelowHashFloorKeepsDefault(t *testing.T) {
 func TestNamespaceToolAlias_TinyLimitNeverPanicsOrExceeds(t *testing.T) {
 	for _, max := range []int{1, 5, 8, 9, 10} {
 		limit := ToolNameLimit{MaxLength: max, unsafe: toolNameUnsafeStrict}
-		got := namespaceToolAlias("mcp__"+strings.Repeat("long_", 12), "read_repository_file_contents_v2", limit)
+		got := NamespaceToolAlias("mcp__"+strings.Repeat("long_", 12), "read_repository_file_contents_v2", limit)
 		if got == "" || len(got) > max {
 			t.Errorf("limit %d: alias %q (len %d) must be non-empty and within the limit", max, got, len(got))
 		}
@@ -3261,7 +3560,7 @@ func TestNamespaceToolAlias_HashedFormStartsWithLetter(t *testing.T) {
 		}
 		for _, max := range []int{64, 128, 12, 10, 9, 1} {
 			limit := ToolNameLimit{MaxLength: max, unsafe: toolNameUnsafeStrict}
-			got := namespaceToolAlias(namespace, function, limit)
+			got := NamespaceToolAlias(namespace, function, limit)
 			if len(namespace)+len(namespaceToolSeparator)+len(function) <= max {
 				continue
 			}
@@ -3336,6 +3635,21 @@ func TestHandleProviderAPIErrorRootMessage(t *testing.T) {
 		{
 			name:            "blank root message is ignored",
 			body:            `{"message":"   "}`,
+			expectedMessage: "",
+		},
+		{
+			name:            "FastAPI flat string detail",
+			body:            `{"detail":"Error: 400 - Bad Request - context length exceeded"}`,
+			expectedMessage: "Error: 400 - Bad Request - context length exceeded",
+		},
+		{
+			name:            "blank root message falls back to detail",
+			body:            `{"message":"   ","detail":"  downstream timeout  "}`,
+			expectedMessage: "downstream timeout",
+		},
+		{
+			name:            "non-string detail is ignored",
+			body:            `{"detail":[{"loc":["body"],"msg":"field required"}]}`,
 			expectedMessage: "",
 		},
 	}
@@ -3647,6 +3961,106 @@ func TestApplyToolSchemaPolicy_LookaroundIsCopyOnWrite(t *testing.T) {
 	newNote, _ := updated.Properties.Get("note")
 	if origNote != newNote {
 		t.Fatal("an unchanged nested schema was copied")
+	}
+}
+
+// A model that rejects tool-schema patterns loses the keyword wherever a schema can
+// carry one, and nothing else: sibling constraints, a property that is merely named
+// "pattern" and instance data stay, the caller's schema is never written through,
+// and an untouched subtree is shared rather than copied.
+func TestApplyToolSchemaPolicy_DropPatternRemovesEveryKeyword(t *testing.T) {
+	raw := `{
+		"type": "object",
+		"properties": {
+			"collection": {"type": "string", "minLength": 1, "pattern": "^[a-z]{1,200}(?:\\/[a-z]{1,200}){0,14}$"},
+			"pattern": {"type": "string", "pattern": "^x$", "default": {"pattern": "kept"}},
+			"rows": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string", "pattern": "^[a-z]+$"}}}},
+			"either": {"anyOf": [{"type": "string", "pattern": "^a$"}, {"type": "null"}]},
+			"plain": {"type": "string", "enum": ["a", "b"]}
+		},
+		"additionalProperties": {"type": "string", "pattern": "^extra$"},
+		"$defs": {"Id": {"type": "string", "pattern": "^id$"}}
+	}`
+	var params schemas.ToolFunctionParameters
+	if err := json.Unmarshal([]byte(raw), &params); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	policy := ToolSchemaPolicy{DropPattern: true}
+	if policy.IsZero() {
+		t.Fatal("a policy that drops patterns must not be the zero policy")
+	}
+
+	updated, changed := ApplyToolSchemaPolicy(&params, policy)
+	if !changed || updated == &params {
+		t.Fatal("expected a rewritten copy")
+	}
+	out, err := json.Marshal(updated)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("unmarshal output: %v", err)
+	}
+	props := got["properties"].(map[string]any)
+	collection := props["collection"].(map[string]any)
+	if _, ok := collection["pattern"]; ok || collection["minLength"] != float64(1) {
+		t.Fatalf("collection should lose only its pattern: %v", collection)
+	}
+	named := props["pattern"].(map[string]any)
+	if kept, _ := named["default"].(map[string]any); named["type"] != "string" || kept["pattern"] != "kept" || len(named) != 2 {
+		t.Fatalf("a property named pattern keeps itself and its default, loses its keyword: %v", named)
+	}
+	name := props["rows"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)["name"].(map[string]any)
+	either := props["either"].(map[string]any)["anyOf"].([]any)[0].(map[string]any)
+	extra := got["additionalProperties"].(map[string]any)
+	id := got["$defs"].(map[string]any)["Id"].(map[string]any)
+	for label, node := range map[string]map[string]any{"items": name, "anyOf": either, "additionalProperties": extra, "$defs": id} {
+		if _, ok := node["pattern"]; ok {
+			t.Fatalf("%s kept its pattern: %s", label, out)
+		}
+	}
+
+	if before, _ := json.Marshal(&params); !strings.Contains(string(before), `(?:`) || !strings.Contains(string(before), `^extra$`) {
+		t.Fatalf("caller's schema was mutated in place: %s", before)
+	}
+	origPlain, _ := params.Properties.Get("plain")
+	newPlain, _ := updated.Properties.Get("plain")
+	if origPlain != newPlain {
+		t.Fatal("an unchanged nested schema was copied")
+	}
+
+	clean := schemas.ToolFunctionParameters{Type: "object", Properties: schemas.NewOrderedMap()}
+	if out, changed := ApplyToolSchemaPolicy(&clean, policy); changed || out != &clean {
+		t.Fatal("a schema with no pattern must be returned as-is")
+	}
+	top := schemas.ToolFunctionParameters{Type: "string", Pattern: new("^[a-z]+$")}
+	if out, changed := ApplyToolSchemaPolicy(&top, policy); !changed || out.Pattern != nil || top.Pattern == nil {
+		t.Fatal("a root-level pattern must be dropped from the copy only")
+	}
+}
+
+// Only models whose row drops patterns pay for the walk: a schema with no pattern must
+// stay allocation-free, and one with patterns copies just the spine that changed.
+func BenchmarkApplyToolSchemaPolicy_DropPattern(b *testing.B) {
+	policy := ToolSchemaPolicy{DropPattern: true}
+	for name, raw := range map[string]string{
+		"no_pattern": `{"type":"object","properties":{"collection":{"type":"string","minLength":1},"doc_id":{"type":"string"}}}`,
+		"patterns": `{"type":"object","properties":{` +
+			`"collection":{"type":"string","pattern":"^[a-z]{1,200}(?:\\/[a-z]{1,200}){0,14}$"},` +
+			`"doc_id":{"type":"string","pattern":"^[a-z]{1,200}$"},` +
+			`"writes":{"type":"array","items":{"type":"object","properties":{"collection":{"type":"string","pattern":"^[a-z]+$"}}}}}}`,
+	} {
+		var params schemas.ToolFunctionParameters
+		if err := json.Unmarshal([]byte(raw), &params); err != nil {
+			b.Fatalf("unmarshal: %v", err)
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ApplyToolSchemaPolicy(&params, policy)
+			}
+		})
 	}
 }
 
@@ -4080,14 +4494,611 @@ func TestCompleteDeferredSpan_LeavesSpanOpenWhileStreamTurnPending(t *testing.T)
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 	ctx.SetValue(schemas.BifrostContextKeyStreamTurnPending, true)
 
-	EnsureStreamFinalizerCalled(ctx, nil)
+	CloseStream(ctx, make(chan *schemas.BifrostStreamChunk))
 	if tracer.GetDeferredSpanHandle("trace-1") == nil {
 		t.Fatal("the span must stay parked while another turn is pending")
 	}
 
 	ctx.SetValue(schemas.BifrostContextKeyStreamTurnPending, false)
-	EnsureStreamFinalizerCalled(ctx, nil)
+	CloseStream(ctx, make(chan *schemas.BifrostStreamChunk))
 	if tracer.GetDeferredSpanHandle("trace-1") != nil {
 		t.Error("the span completes once no turn is pending")
+	}
+}
+
+func decisionUserMessage(parts ...schemas.DecisionInputPart) schemas.DecisionInputMessage {
+	return schemas.DecisionInputMessage{Role: "user", Content: schemas.DecisionInputContent{Parts: parts}}
+}
+
+func decisionTextPart(text string) schemas.DecisionInputPart {
+	return schemas.DecisionInputPart{Type: schemas.DecisionInputPartTypeText, Text: schemas.NewDecisionText(text)}
+}
+
+func decisionImagePart(url string, detail *string) schemas.DecisionInputPart {
+	return schemas.DecisionInputPart{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr(url), Detail: detail}
+}
+
+// TestExtractDecisionImages_LeavesImageFreeInputsAlone pins that an input without images
+// comes back unchanged with a nil state, so callers keep the state they already send.
+func TestExtractDecisionImages_LeavesImageFreeInputsAlone(t *testing.T) {
+	for name, input := range map[string]schemas.DecisionInput{
+		"empty":      {},
+		"text":       {Text: schemas.Ptr("The sky is blue.")},
+		"structured": {Structured: map[string]any{"ticket": "A-4021"}},
+		"messages":   {Messages: []schemas.DecisionInputMessage{decisionUserMessage(decisionTextPart("hi"))}},
+	} {
+		textOnly, state, err := ExtractDecisionImages(input)
+		if err != nil {
+			t.Fatalf("%s: unexpected error %v", name, err)
+		}
+		if state != nil {
+			t.Errorf("%s: state = %#v, want nil", name, state)
+		}
+		want, _ := json.Marshal(input)
+		got, _ := json.Marshal(textOnly)
+		if string(got) != string(want) {
+			t.Errorf("%s: input = %s, want it unchanged %s", name, got, want)
+		}
+	}
+}
+
+// TestExtractDecisionImages_SendsPlainTextAndImageItems pins the state layout: text as
+// plain strings and images as image_url items, in their original order across messages,
+// with roles dropped. Message objects would reach the model as JSON text.
+func TestExtractDecisionImages_SendsPlainTextAndImageItems(t *testing.T) {
+	second := "data:image/jpeg;base64,/9j/4AAQ"
+	input := schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{
+		decisionUserMessage(decisionTextPart("Compare these"), decisionImagePart("data:image/png;base64,iVBORw0KGgo=", schemas.Ptr("high")), decisionTextPart("and this")),
+		{Role: "assistant", Content: schemas.DecisionInputContent{Text: schemas.Ptr("Send the next one")}},
+		decisionUserMessage(decisionImagePart(second, nil)),
+	}}
+	before, _ := json.Marshal(input)
+
+	textOnly, state, err := ExtractDecisionImages(input)
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+
+	gotState, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantState := `["Compare these",` +
+		`{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo=","detail":"high"}},` +
+		`"and this",` +
+		`"Send the next one",` +
+		`{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,/9j/4AAQ"}}]`
+	if string(gotState) != wantState {
+		t.Errorf("state =\n%s\nwant\n%s", gotState, wantState)
+	}
+	gotText, _ := json.Marshal(textOnly)
+	wantText := `[{"role":"user","content":[{"type":"input_text","text":"Compare these"},{"type":"input_text","text":"and this"}]},{"role":"assistant","content":"Send the next one"}]`
+	if string(gotText) != wantText {
+		t.Errorf("text-only input =\n%s\nwant\n%s", gotText, wantText)
+	}
+	after, _ := json.Marshal(input)
+	if string(before) != string(after) {
+		t.Errorf("extraction modified the input:\nbefore %s\nafter  %s", before, after)
+	}
+}
+
+// TestExtractDecisionImages_ConversationItems pins the conversation in the image layout: a
+// tool call or output is one JSON text item, which keeps the call an output answers, and an
+// assistant's output text and refusal and a JSON part are plain strings. Before, a tool call
+// added nothing to the state once any image was present. The payload is synthetic.
+func TestExtractDecisionImages_ConversationItems(t *testing.T) {
+	var input schemas.DecisionInput
+	if err := schemas.Unmarshal([]byte(`[
+		{"role":"user","content":[{"type":"input_text","text":"Is the receipt right?"},{"type":"input_json","data":{"total":49}},{"type":"input_image","image_url":"https://example.com/r.png"}]},
+		{"type":"function_call","call_id":"call_1","name":"render_receipt","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_1","output":"receipt total 49"},
+		{"role":"assistant","content":[{"type":"output_text","text":"Looks right."},{"type":"refusal","refusal":"Cannot verify tax."}]}
+	]`), &input); err != nil {
+		t.Fatal(err)
+	}
+	_, state, err := ExtractDecisionImages(input)
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+	got, _ := json.Marshal(state)
+	want := `["Is the receipt right?","{\"total\":49}",{"type":"image_url","image_url":{"url":"https://example.com/r.png"}},` +
+		`"{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"render_receipt\",\"arguments\":\"{}\"}",` +
+		`"{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"receipt total 49\"}",` +
+		`"Looks right.","Cannot verify tax."]`
+	if string(got) != want {
+		t.Errorf("state =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestExtractDecisionImages_ForwardsURLsForTheProviderToJudge pins that only a missing
+// image_url is rejected locally; a remote URL is passed on for the provider to accept or not.
+func TestExtractDecisionImages_ForwardsURLsForTheProviderToJudge(t *testing.T) {
+	_, state, err := ExtractDecisionImages(schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{
+		decisionUserMessage(decisionImagePart("https://example.com/red.png", nil)),
+	}})
+	if err != nil {
+		t.Fatalf("remote URL: unexpected error %v", err)
+	}
+	got, _ := json.Marshal(state)
+	if want := `[{"type":"image_url","image_url":{"url":"https://example.com/red.png"}}]`; string(got) != want {
+		t.Errorf("state = %s, want %s", got, want)
+	}
+
+	for name, part := range map[string]schemas.DecisionInputPart{
+		"nil image_url":   {Type: schemas.DecisionInputPartTypeImage},
+		"empty image_url": {Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("")},
+	} {
+		_, _, err := ExtractDecisionImages(schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{decisionUserMessage(decisionTextPart("hi"), part)}})
+		if _, ok := AsBifrostBadRequestError(err); !ok {
+			t.Errorf("%s: err = %v, want a 400 invalid-request error", name, err)
+		}
+	}
+}
+
+// BenchmarkStreamGoroutineExit measures the CloseStream + EnsureStreamFinalizerCalled
+// pair every provider goroutine runs on exit, for a stream whose terminal path already
+// completed its span (the common case).
+func BenchmarkStreamGoroutineExit(b *testing.B) {
+	ctx := newFinalizerTestContext(&finalizerTestTracer{})
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	finalizer := func(context.Context) {}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		CloseStream(ctx, make(chan *schemas.BifrostStreamChunk))
+		EnsureStreamFinalizerCalled(ctx, finalizer)
+	}
+}
+
+type typedNilBody struct{ Input *[]string }
+
+func (b *typedNilBody) GetExtraParams() map[string]interface{} { return nil }
+func (b *typedNilBody) MarshalJSON() ([]byte, error)           { return json.Marshal(*b.Input) }
+
+type rawBodyGetter struct{}
+
+func (rawBodyGetter) GetRawRequestBody() []byte { return nil }
+
+// A converter that returns a nil typed pointer must yield an error, not a nil-receiver MarshalJSON panic.
+func TestCheckContextAndGetRequestBody_TypedNilConverter(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	var (
+		body       []byte
+		bifrostErr *schemas.BifrostError
+		panicked   interface{}
+	)
+	func() {
+		defer func() { panicked = recover() }()
+		body, bifrostErr = CheckContextAndGetRequestBody(ctx, rawBodyGetter{}, func() (*typedNilBody, error) {
+			var nilBody *typedNilBody
+			return nilBody, nil
+		})
+	}()
+	if panicked != nil {
+		t.Fatalf("expected an error for a typed-nil converted body, got panic: %v", panicked)
+	}
+	if bifrostErr == nil {
+		t.Fatalf("expected an error for a typed-nil converted body, got body %q", body)
+	}
+}
+
+// TestCheckContextAndGetRequestBodyFromInterface pins the interface variant used by
+// converters that return more than one body type: a literal nil body is refused with an
+// error instead of being marshalled, and a real body produces exactly the bytes the
+// generic CheckContextAndGetRequestBody produces, since both share one marshal step.
+func TestCheckContextAndGetRequestBodyFromInterface(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	body, bifrostErr := CheckContextAndGetRequestBodyFromInterface(ctx, rawBodyGetter{}, func() (RequestBodyWithExtraParams, error) {
+		return nil, nil
+	})
+	if bifrostErr == nil {
+		t.Fatalf("expected an error for a nil converted body, got body %q", body)
+	}
+
+	input := []string{"hello"}
+	converted := &typedNilBody{Input: &input}
+	viaInterface, bifrostErr := CheckContextAndGetRequestBodyFromInterface(ctx, rawBodyGetter{}, func() (RequestBodyWithExtraParams, error) {
+		return converted, nil
+	})
+	if bifrostErr != nil {
+		t.Fatalf("unexpected error: %v", bifrostErr)
+	}
+	viaGeneric, bifrostErr := CheckContextAndGetRequestBody(ctx, rawBodyGetter{}, func() (*typedNilBody, error) {
+		return converted, nil
+	})
+	if bifrostErr != nil {
+		t.Fatalf("unexpected error: %v", bifrostErr)
+	}
+	if string(viaInterface) != string(viaGeneric) || string(viaGeneric) != `["hello"]` {
+		t.Fatalf("interface variant body %q, generic body %q, want both %q", viaInterface, viaGeneric, `["hello"]`)
+	}
+}
+
+func BenchmarkCheckContextAndGetRequestBody(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	input := []string{"hello"}
+	converted := &typedNilBody{Input: &input}
+	converter := func() (*typedNilBody, error) { return converted, nil }
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := CheckContextAndGetRequestBody(ctx, rawBodyGetter{}, converter); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCheckContextAndGetRequestBodyFromInterface(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	input := []string{"hello"}
+	converted := &typedNilBody{Input: &input}
+	converter := func() (RequestBodyWithExtraParams, error) { return converted, nil }
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := CheckContextAndGetRequestBodyFromInterface(ctx, rawBodyGetter{}, converter); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// runPanickingStreamGoroutine mirrors a provider streaming goroutine's defer stack
+// (finalizer, then the close, then RecoverStreamPanic) and panics in its body. It
+// returns every chunk the stream delivered before it closed.
+func runPanickingStreamGoroutine(t *testing.T, ctx *schemas.BifrostContext, runner schemas.PostHookRunner) []*schemas.BifrostStreamChunk {
+	t.Helper()
+	return runStreamGoroutine(t, ctx, runner, func(chan *schemas.BifrostStreamChunk) {
+		var resp *schemas.BifrostResponse
+		_ = resp.ChatResponse // nil dereference: a runtime.Error panic
+	})
+}
+
+// runStreamGoroutine is runPanickingStreamGoroutine with the goroutine body supplied,
+// so a test can send chunks through the real helpers before (or while) it panics.
+func runStreamGoroutine(t *testing.T, ctx *schemas.BifrostContext, runner schemas.PostHookRunner, body func(ch chan *schemas.BifrostStreamChunk)) []*schemas.BifrostStreamChunk {
+	t.Helper()
+	ch := make(chan *schemas.BifrostStreamChunk, 4)
+	go func() {
+		defer EnsureStreamFinalizerCalled(ctx, nil)
+		defer CloseStream(ctx, ch)
+		defer RecoverStreamPanic(ctx, runner, ch, getLogger(), nil)
+		body(ch)
+	}()
+	var got []*schemas.BifrostStreamChunk
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case c, ok := <-ch:
+			if !ok {
+				return got
+			}
+			got = append(got, c)
+		case <-timeout:
+			t.Fatal("stream did not close after the panic")
+			return got
+		}
+	}
+}
+
+// TestRecoverStreamPanic pins RecoverStreamPanic's contract: a panic on a provider stream
+// goroutine yields one terminal 500 error chunk through the post-hooks and a closed
+// stream, never a crash, and it sends nothing extra when the stream already ended.
+func TestRecoverStreamPanic(t *testing.T) {
+	passthrough := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return r, e
+	}
+	newCtx := func() *schemas.BifrostContext {
+		return schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	}
+
+	t.Run("sends one terminal error chunk", func(t *testing.T) {
+		var hookSaw *schemas.BifrostError
+		runner := func(c *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			hookSaw = e
+			return r, e
+		}
+		ctx := newCtx()
+		got := runPanickingStreamGoroutine(t, ctx, runner)
+		if len(got) != 1 || got[0].BifrostError == nil {
+			t.Fatalf("got %d chunks %+v, want one error chunk", len(got), got)
+		}
+		e := got[0].BifrostError
+		if e.Error == nil || e.Error.Message != ErrStreamPanicMessage || e.StatusCode == nil || *e.StatusCode != 500 {
+			t.Errorf("error chunk = %+v, want a 500 with %q", e, ErrStreamPanicMessage)
+		}
+		if hookSaw == nil {
+			t.Error("the error must pass through the post-hooks so logging records it")
+		}
+		if end, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool); !end {
+			t.Error("the error chunk must be marked as the stream's final chunk")
+		}
+	})
+	t.Run("final chunk already sent", func(t *testing.T) {
+		ctx := newCtx()
+		got := runStreamGoroutine(t, ctx, passthrough, func(ch chan *schemas.BifrostStreamChunk) {
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			ProcessAndSendResponse(ctx, passthrough, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}, ch, nil)
+			panic("after the final chunk")
+		})
+		if len(got) != 1 || got[0].BifrostError != nil {
+			t.Fatalf("got %d chunks %+v, want only the delivered final chunk", len(got), got)
+		}
+	})
+	// Providers set the end indicator before the final chunk runs through tracing and the
+	// post-hooks; a panic there means the final chunk never reached the client, so the
+	// indicator alone must not suppress the terminal error.
+	t.Run("panic while processing the final chunk", func(t *testing.T) {
+		ctx := newCtx()
+		runner := func(c *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			if r != nil {
+				panic("post-hook on the final chunk")
+			}
+			return r, e
+		}
+		got := runStreamGoroutine(t, ctx, runner, func(ch chan *schemas.BifrostStreamChunk) {
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			ProcessAndSendResponse(ctx, runner, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}, ch, nil)
+		})
+		if len(got) != 1 || got[0].BifrostError == nil || got[0].BifrostError.Error == nil || got[0].BifrostError.Error.Message != ErrStreamPanicMessage {
+			t.Fatalf("got %d chunks %+v, want the terminal panic error chunk", len(got), got)
+		}
+	})
+	// A provider-injected tool loop runs several upstream turns on one context. A turn's
+	// final chunk is skipped while another turn is pending, so it is not the client's
+	// terminal, and a panic in a later turn must still produce the error chunk.
+	t.Run("panic in a later turn of a tool loop", func(t *testing.T) {
+		ctx := newCtx()
+		skipFinal := func(c *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			if r != nil {
+				c.SetValue(schemas.BifrostContextKeyStreamTurnPending, true)
+				return nil, &schemas.BifrostError{StreamControl: &schemas.StreamControl{SkipStream: schemas.Ptr(true)}}
+			}
+			return r, e
+		}
+		turn1 := runStreamGoroutine(t, ctx, skipFinal, func(ch chan *schemas.BifrostStreamChunk) {
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			ProcessAndSendResponse(ctx, skipFinal, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}, ch, nil)
+		})
+		if len(turn1) != 0 {
+			t.Fatalf("turn 1 delivered %d chunks, want its final chunk skipped", len(turn1))
+		}
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false) // resetStreamTurnState between turns
+		turn2 := runPanickingStreamGoroutine(t, ctx, passthrough)
+		if len(turn2) != 1 || turn2[0].BifrostError == nil || turn2[0].BifrostError.Error == nil || turn2[0].BifrostError.Error.Message != ErrStreamPanicMessage {
+			t.Fatalf("turn 2 got %d chunks %+v, want the terminal panic error chunk", len(turn2), turn2)
+		}
+	})
+	t.Run("cancelled stream leaves the terminal to the cancellation path", func(t *testing.T) {
+		ctx := newCtx()
+		ctx.Cancel()
+		if got := runPanickingStreamGoroutine(t, ctx, passthrough); len(got) != 0 {
+			t.Fatalf("got %d chunks, want none on a cancelled stream", len(got))
+		}
+	})
+	t.Run("post-hook panicking on the error too", func(t *testing.T) {
+		runner := func(*schemas.BifrostContext, *schemas.BifrostResponse, *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			panic("hook")
+		}
+		if got := runPanickingStreamGoroutine(t, newCtx(), runner); len(got) != 0 {
+			t.Fatalf("got %d chunks, want the stream closed with none", len(got))
+		}
+	})
+}
+
+// TestProviderStreamGoroutinesRecoverPanics guards every provider streaming goroutine:
+// any `go func()` that defers EnsureStreamFinalizerCalled must also defer
+// RecoverStreamPanic, registered after the defer that closes the stream so it runs
+// first, while the channel is still open for the terminal error chunk.
+func TestProviderStreamGoroutinesRecoverPanics(t *testing.T) {
+	calls := func(n ast.Node, name string) bool {
+		found := false
+		ast.Inspect(n, func(x ast.Node) bool {
+			if c, ok := x.(*ast.CallExpr); ok {
+				switch f := c.Fun.(type) {
+				case *ast.Ident:
+					found = found || f.Name == name
+				case *ast.SelectorExpr:
+					found = found || f.Sel.Name == name
+				}
+			}
+			return !found
+		})
+		return found
+	}
+	files, err := filepath.Glob("../*/*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, path := range files {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(src), "EnsureStreamFinalizerCalled(") {
+			continue
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			goStmt, ok := n.(*ast.GoStmt)
+			if !ok {
+				return true
+			}
+			lit, ok := goStmt.Call.Fun.(*ast.FuncLit)
+			if !ok {
+				return true
+			}
+			var finalizer bool
+			closeAt, recoverAt := -1, -1
+			for i, stmt := range lit.Body.List {
+				d, ok := stmt.(*ast.DeferStmt)
+				if !ok {
+					continue
+				}
+				switch {
+				case calls(d.Call, "EnsureStreamFinalizerCalled"):
+					finalizer = true
+				case calls(d.Call, "RecoverStreamPanic"):
+					recoverAt = i
+				case calls(d.Call, "CloseStream"):
+					closeAt = i
+				}
+			}
+			if !finalizer {
+				return true
+			}
+			checked++
+			pos := fset.Position(goStmt.Pos())
+			if recoverAt < 0 {
+				t.Errorf("%s: streaming goroutine defers EnsureStreamFinalizerCalled but not RecoverStreamPanic", pos)
+			} else if closeAt >= 0 && recoverAt < closeAt {
+				t.Errorf("%s: RecoverStreamPanic must be deferred after the defer that closes the stream", pos)
+			}
+			return true
+		})
+	}
+	if checked < 30 {
+		t.Fatalf("checked only %d streaming goroutines; the scan is not finding the providers", checked)
+	}
+}
+
+// BenchmarkRecoverStreamPanicNoPanic is the cost every stream pays when nothing panics:
+// one deferred call per stream goroutine (not per chunk).
+func BenchmarkRecoverStreamPanicNoPanic(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ch := make(chan *schemas.BifrostStreamChunk, 1)
+	logger := getLogger()
+	b.ReportAllocs()
+	for b.Loop() {
+		func() {
+			defer RecoverStreamPanic(ctx, nil, ch, logger, nil)
+		}()
+	}
+}
+
+// BenchmarkProcessAndSendResponseFinalChunk is the final-chunk send of a provider stream,
+// the one place the stream marks its terminal chunk as handled. Each iteration is a fresh
+// stream context, as in production.
+func BenchmarkProcessAndSendResponseFinalChunk(b *testing.B) {
+	runner := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return r, e
+	}
+	resp := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}
+	ch := make(chan *schemas.BifrostStreamChunk, 1)
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		ProcessAndSendResponse(ctx, runner, resp, ch, nil)
+		<-ch
+	}
+}
+
+// BenchmarkRootErrorMessage measures root-level "message" / "detail" extraction from
+// parsed error bodies along the provider error handling path.
+func BenchmarkRootErrorMessage(b *testing.B) {
+	cases := []struct {
+		name string
+		raw  interface{}
+	}{
+		{"Message", map[string]interface{}{"message": "rate limit exceeded"}},
+		{"Detail", map[string]interface{}{"detail": "Error: 400 - Bad Request - context length exceeded"}},
+		{"NestedError", map[string]interface{}{"error": map[string]interface{}{"message": "bad request"}}},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = rootErrorMessage(tc.raw)
+			}
+		})
+	}
+}
+
+// TestHeldStreamRaw pins how held raw payloads ride on later chunks: the oldest goes to the next
+// chunk without a payload, a chunk with its own payload takes held ones only as the stream's last
+// chunk (ahead of its own), and a chunk carrying several events declares no raw format.
+func TestHeldStreamRaw(t *testing.T) {
+	const format = schemas.RawResponseFormatAnthropicMessagesStreamEvent
+	attach := func(h *HeldStreamRaw, own string, last bool) schemas.BifrostResponseExtraFields {
+		var extra schemas.BifrostResponseExtraFields
+		if own != "" {
+			extra.RawResponse = own
+			extra.RawResponseFormat = format
+		}
+		h.Attach(&extra, last)
+		return extra
+	}
+	check := func(t *testing.T, extra schemas.BifrostResponseExtraFields, wantRaw string, wantFormat schemas.RawResponseFormat) {
+		t.Helper()
+		if wantRaw == "" {
+			if extra.RawResponse != nil {
+				t.Fatalf("raw = %v, want none", extra.RawResponse)
+			}
+			return
+		}
+		if extra.RawResponse != wantRaw || extra.RawResponseFormat != wantFormat {
+			t.Fatalf("raw = %q format %q, want %q format %q", extra.RawResponse, extra.RawResponseFormat, wantRaw, wantFormat)
+		}
+	}
+
+	t.Run("oldest held payload goes to the next chunk without one", func(t *testing.T) {
+		h := HeldStreamRaw{Format: format}
+		h.Hold("a")
+		h.Hold("b")
+		check(t, attach(&h, "", false), "a", format)
+		check(t, attach(&h, "", false), "b", format)
+		check(t, attach(&h, "", false), "", "")
+	})
+	t.Run("a chunk with its own payload takes none before the last chunk", func(t *testing.T) {
+		h := HeldStreamRaw{Format: format}
+		h.Hold("a")
+		check(t, attach(&h, "own", false), "own", format)
+		check(t, attach(&h, "", true), "a", format)
+	})
+	t.Run("last chunk without a payload takes every held one", func(t *testing.T) {
+		h := HeldStreamRaw{Format: format}
+		h.Hold("a")
+		h.Hold("b")
+		check(t, attach(&h, "", true), "a\n\nb", "")
+	})
+	t.Run("last chunk with its own payload takes held ones ahead of it", func(t *testing.T) {
+		h := HeldStreamRaw{Format: format}
+		h.Hold(`{"type":"message_delta"}`)
+		check(t, attach(&h, `{"type":"message_stop"}`, true), "{\"type\":\"message_delta\"}\n\n{\"type\":\"message_stop\"}", "")
+		check(t, attach(&h, "", true), "", "")
+	})
+	t.Run("nothing held leaves a chunk alone", func(t *testing.T) {
+		var h HeldStreamRaw
+		check(t, attach(&h, "own", true), "own", format)
+		check(t, attach(&h, "", true), "", "")
+	})
+}
+
+// BenchmarkHeldStreamRawStreamEnd measures what a converse stream with raw responses on now does
+// at its end: hold the three payload-free events (contentBlockStop, messageStop, metadata) and hand
+// them to the four closing chunks. With raw responses off none of this runs.
+func BenchmarkHeldStreamRawStreamEnd(b *testing.B) {
+	events := [][]byte{
+		[]byte(`{"contentBlockIndex":0,"p":"abcdefghij"}`),
+		[]byte(`{"additionalModelResponseFields":{"stop_sequence":"three"},"p":"abcdefghijklmnop","stopReason":"stop_sequence"}`),
+		[]byte(`{"metrics":{"latencyMs":760},"p":"abcdefghijklmnopqrstuvwxyzABCDEF","usage":{"inputTokens":32,"outputTokens":5,"totalTokens":37}}`),
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		held := HeldStreamRaw{Format: schemas.RawResponseFormatBedrockConverseStreamEvent}
+		for _, e := range events {
+			held.Hold(string(e))
+		}
+		for i := 0; i < 4; i++ {
+			var extra schemas.BifrostResponseExtraFields
+			held.Attach(&extra, i == 3)
+		}
 	}
 }

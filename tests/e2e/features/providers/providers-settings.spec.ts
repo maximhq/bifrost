@@ -1,4 +1,6 @@
 import { expect, test } from "../../core/fixtures/base.fixture";
+import type { Page } from "@playwright/test";
+import { createHTTPClientData } from "../mcp-registry/mcp-registry.data";
 
 // All describes below mutate config fields on the same shared singleton
 // "openai" provider row (concurrency, buffer size, timeouts, proxy/network
@@ -487,29 +489,437 @@ test.describe("Provider Settings", () => {
       );
       await expect(debuggingContent).toBeVisible();
     });
+
+    test("should save the raw mode and hide it when every raw toggle is off", async ({
+      providersPage,
+      providerSettingsPage,
+    }) => {
+      const openTab = async () => {
+        await providersPage.goto();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("debugging");
+      };
+      await providerSettingsPage.selectConfigTab("debugging");
+      const page = providerSettingsPage.page;
+      const rawRequestSwitch = providerSettingsPage.getRawRequestSwitch();
+      const rawResponseSwitch = providerSettingsPage.getRawResponseSwitch();
+      const storeRawSwitch = page.getByTestId(
+        "provider-debugging-store-raw-request-response-switch",
+      );
+      const rawModeSelect = providerSettingsPage.getRawModeSelect();
+      const switches = [rawRequestSwitch, rawResponseSwitch, storeRawSwitch];
+      const original: boolean[] = [];
+      for (const switchEl of switches) {
+        original.push((await switchEl.getAttribute("data-state")) === "checked");
+      }
+      // Unset until the test has changed nothing worth restoring.
+      let originalMode: "all" | "errors_only" | undefined;
+
+      try {
+        // With every toggle off there is nothing for the mode to apply to.
+        for (const switchEl of switches) {
+          if ((await switchEl.getAttribute("data-state")) === "checked") {
+            await switchEl.click();
+          }
+        }
+        await expect(rawModeSelect).toBeHidden();
+
+        await storeRawSwitch.click();
+        await expect(rawModeSelect).toBeVisible();
+        // The form still holds the saved mode, even when the selector started hidden.
+        originalMode = ((await rawModeSelect.textContent()) ?? "").includes("Failed requests only")
+          ? "errors_only"
+          : "all";
+        await rawModeSelect.click();
+        await page.getByTestId("provider-debugging-raw-mode-option-errors_only").click();
+        // Leave the raw request toggle opposite to its saved value, so the form always differs
+        // from the saved config and Save is enabled whatever the provider started with.
+        if (!original[0]) {
+          await rawRequestSwitch.click();
+        }
+        await providerSettingsPage.saveDebuggingConfig();
+
+        // The saved mode comes back from the server after a reload.
+        await page.reload();
+        await openTab();
+        await expect(rawRequestSwitch).toHaveAttribute(
+          "data-state",
+          original[0] ? "unchecked" : "checked",
+        );
+        await expect(storeRawSwitch).toHaveAttribute("data-state", "checked");
+        await expect(rawModeSelect).toContainText("Failed requests only");
+      } finally {
+        // Restore the provider, also when an assertion above failed.
+        await openTab();
+        // What the server has now. Save only when restoring changes it: Save is disabled on an
+        // unchanged form, and waiting on it here would hide the failure that led to this cleanup.
+        const loaded: boolean[] = [];
+        for (const switchEl of switches) {
+          loaded.push((await switchEl.getAttribute("data-state")) === "checked");
+        }
+        let dirty = loaded.some((checked, index) => checked !== original[index]);
+        // The mode first: restoring the toggles can hide the selector.
+        if (originalMode) {
+          if (!(await rawModeSelect.isVisible())) {
+            await storeRawSwitch.click();
+          }
+          const current = ((await rawModeSelect.textContent()) ?? "").includes(
+            "Failed requests only",
+          )
+            ? "errors_only"
+            : "all";
+          if (current !== originalMode) {
+            await rawModeSelect.click();
+            await page.getByTestId(`provider-debugging-raw-mode-option-${originalMode}`).click();
+            dirty = true;
+          }
+        }
+        for (const [index, switchEl] of switches.entries()) {
+          const checked = (await switchEl.getAttribute("data-state")) === "checked";
+          if (checked !== original[index]) {
+            await switchEl.click();
+          }
+        }
+        if (dirty) {
+          await providerSettingsPage.saveDebuggingConfig();
+        }
+      }
+    });
   });
 
-  test.describe("Web Search Tab", () => {
+  test.describe("Tools Tab", () => {
     test.beforeEach(async ({ providersPage }) => {
       await providersPage.goto();
       await providersPage.selectProvider("openai");
     });
 
-    test("should navigate to the web search tab", async ({ providerSettingsPage }) => {
-      await providerSettingsPage.selectConfigTab("web-search");
+    test("should navigate to the tools tab", async ({ providerSettingsPage }) => {
+      await providerSettingsPage.selectConfigTab("tools");
 
       const page = providerSettingsPage.page;
-      await expect(page.getByTestId("provider-tab-web-search")).toHaveAttribute("data-state", "active");
-      await expect(page.getByTestId("provider-config-web-search-content")).toBeVisible();
-      await expect(page.getByTestId("provider-web-search-client-select")).toBeVisible();
+      await expect(page.getByTestId("provider-tab-tools")).toHaveAttribute("data-state", "active");
+      await expect(page.getByTestId("provider-config-tools-content")).toBeVisible();
+      await expect(page.getByTestId("provider-tools-add-btn")).toBeVisible();
     });
 
-    test("should require an MCP server before a tool can be picked", async ({ providerSettingsPage }) => {
-      await providerSettingsPage.selectConfigTab("web-search");
+    test("should require an MCP server before a row's tool can be picked", async ({ providerSettingsPage }) => {
+      await providerSettingsPage.selectConfigTab("tools");
 
       const page = providerSettingsPage.page;
-      await expect(page.getByTestId("provider-web-search-tool-select")).toBeDisabled();
-      await expect(page.getByTestId("provider-web-search-save-btn")).toBeDisabled();
+      const rows = page.getByTestId("provider-tools-table").locator("tbody tr");
+      const before = await rows.count();
+      await page.getByTestId("provider-tools-add-btn").click();
+      await expect(rows).toHaveCount(before + 1);
+
+      const row = `provider-tools-row-${before}`;
+      await expect(page.getByTestId(`${row}-client-select`)).toBeVisible();
+      await expect(page.getByTestId(`${row}-tool-select`)).toBeDisabled();
+      await expect(page.getByTestId("provider-tools-save-btn")).toBeDisabled();
+    });
+
+    test("should mark a row named web_search as replacing native web search", async ({ providerSettingsPage }) => {
+      await providerSettingsPage.selectConfigTab("tools");
+
+      const page = providerSettingsPage.page;
+      const before = await page.getByTestId("provider-tools-table").locator("tbody tr").count();
+      await page.getByTestId("provider-tools-add-btn").click();
+      const row = `provider-tools-row-${before}`;
+
+      await page.getByTestId(`${row}-name`).fill("lookup");
+      await expect(page.getByTestId(`${row}-replaces-web-search`)).toHaveCount(0);
+      await page.getByTestId(`${row}-name`).fill("web_search");
+      await expect(page.getByTestId(`${row}-replaces-web-search`)).toBeVisible();
+    });
+
+    test("should flag an invalid or repeated tool name inline", async ({ providerSettingsPage }) => {
+      await providerSettingsPage.selectConfigTab("tools");
+
+      const page = providerSettingsPage.page;
+      const before = await page.getByTestId("provider-tools-table").locator("tbody tr").count();
+      await page.getByTestId("provider-tools-add-btn").click();
+      await page.getByTestId("provider-tools-add-btn").click();
+      const first = `provider-tools-row-${before}`;
+      const second = `provider-tools-row-${before + 1}`;
+
+      await page.getByTestId(`${first}-name`).fill("web search");
+      await expect(page.getByTestId(first)).toContainText("Use 1-64 letters, digits, _ or -");
+
+      await page.getByTestId(`${first}-name`).fill("lookup");
+      await page.getByTestId(`${second}-name`).fill("lookup");
+      await expect(page.getByTestId(second)).toContainText("Another tool already uses this name");
+      await expect(page.getByTestId("provider-tools-save-btn")).toBeDisabled();
+    });
+
+    test("should save two named tools and show them after a reload", async ({
+      providersPage,
+      providerSettingsPage,
+      mcpRegistryPage,
+    }) => {
+      // Creating an MCP client waits for the backend to connect to the fixture server.
+      test.setTimeout(180000);
+      const page = providerSettingsPage.page;
+      // http-no-ping-server (examples/mcps, started by global setup on :3001) exposes echo, add and greet.
+      const clientData = createHTTPClientData({ name: `tools_tab_${Date.now()}` });
+      await mcpRegistryPage.goto();
+      expect(await mcpRegistryPage.createClient(clientData)).toBe(true);
+
+      const openToolsTab = async () => {
+        await providersPage.goto();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("tools");
+      };
+      const rows = page.getByTestId("provider-tools-table").locator("tbody tr");
+      // Rows that existed before this test; null until counted, so cleanup never removes them.
+      let before: number | null = null;
+      try {
+        await openToolsTab();
+        const initial = await rows.count();
+        before = initial;
+        await addToolRow(page, `provider-tools-row-${initial}`, clientData.name, "echo", "say_back");
+        await addToolRow(
+          page,
+          `provider-tools-row-${initial + 1}`,
+          clientData.name,
+          "greet",
+          "web_search",
+        );
+
+        const saved = page.waitForResponse(
+          (response) =>
+            response.url().includes("/api/providers/openai") &&
+            response.request().method() === "PUT",
+        );
+        await page.getByTestId("provider-tools-save-btn").click();
+        const response = await saved;
+        expect(response.status(), await response.text()).toBe(200);
+
+        await page.reload();
+        await openToolsTab();
+        await expect(rows).toHaveCount(initial + 2);
+        for (const [offset, name, tool] of [
+          [0, "say_back", "echo"],
+          [1, "web_search", "greet"],
+        ] as const) {
+          const row = `provider-tools-row-${initial + offset}`;
+          await expect(page.getByTestId(`${row}-name`)).toHaveValue(name);
+          // The saved server is resolved by name, so its label coming back proves the stored client name.
+          await expect(page.getByTestId(`${row}-client-select`)).toContainText(clientData.name);
+          await expect(page.getByTestId(`${row}-tool-select`)).toContainText(tool);
+        }
+        await expect(
+          page.getByTestId(`provider-tools-row-${initial + 1}-replaces-web-search`),
+        ).toBeVisible();
+      } finally {
+        // Put the provider's tools back the way they were, then drop the client. Without an
+        // initial count there is no telling which rows are ours, so the rows are left alone.
+        if (before !== null) {
+          await openToolsTab();
+          const count = await rows.count();
+          for (let index = count - 1; index >= before; index--) {
+            await page.getByTestId(`provider-tools-row-${index}-remove-btn`).click();
+          }
+          const saveBtn = page.getByTestId("provider-tools-save-btn");
+          if (count > before && (await saveBtn.isEnabled())) {
+            // The button is also disabled while the PUT is in flight, so wait for the response:
+            // leaving early could cut the save off and strand the provider on the deleted client.
+            const restored = page.waitForResponse(
+              (response) => response.url().includes("/api/providers/openai") && response.request().method() === "PUT",
+            );
+            await saveBtn.click();
+            const response = await restored;
+            expect(response.status(), await response.text()).toBe(200);
+          }
+        }
+        await mcpRegistryPage.goto();
+        await mcpRegistryPage.cleanupMCPClients([clientData.name]);
+      }
+    });
+
+    test("should remove a row that was added", async ({ providerSettingsPage }) => {
+      await providerSettingsPage.selectConfigTab("tools");
+
+      const page = providerSettingsPage.page;
+      const rows = page.getByTestId("provider-tools-table").locator("tbody tr");
+      const before = await rows.count();
+      await page.getByTestId("provider-tools-add-btn").click();
+      await expect(rows).toHaveCount(before + 1);
+
+      await page.getByTestId(`provider-tools-row-${before}-remove-btn`).click();
+      if (before === 0) {
+        await expect(page.getByTestId("provider-tools-empty")).toBeVisible();
+      } else {
+        await expect(rows).toHaveCount(before);
+      }
+    });
+  });
+
+  // The shared e2e config ships openai with no passthrough policy, so every test that saves
+  // starts from and returns to that default.
+  test.describe("Passthrough Tab", () => {
+    test.beforeEach(async ({ providersPage }) => {
+      await providersPage.goto();
+      await providersPage.selectProvider("openai");
+    });
+
+    test("should show the openai passthrough route", async ({ providerSettingsPage }) => {
+      await providerSettingsPage.selectConfigTab("passthrough");
+
+      const page = providerSettingsPage.page;
+      await expect(page.getByTestId("provider-tab-passthrough")).toHaveAttribute("data-state", "active");
+      await expect(page.getByTestId("provider-config-passthrough-content")).toBeVisible();
+      const hint = page.getByTestId("provider-passthrough-endpoint-hint");
+      await expect(hint).toContainText("/openai_passthrough/");
+      await expect(hint).not.toContainText("x-model-provider");
+    });
+
+    test("should save a custom path rule and keep it after a reload", async ({ providersPage, providerSettingsPage }) => {
+      const page = providerSettingsPage.page;
+      const openTab = async () => {
+        await providersPage.goto();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("passthrough");
+      };
+      const first = "provider-passthrough-row-0";
+      const row = "provider-passthrough-row-1";
+      try {
+        await providerSettingsPage.resetPassthroughToDefault("openai");
+        await providerSettingsPage.selectPassthroughMode("custom");
+        // Custom starts with one empty rule, which blocks saving until it has a path.
+        await expect(page.getByTestId(`${first}-path-input`)).toHaveValue("");
+        await expect(providerSettingsPage.getPassthroughSaveBtn()).toBeDisabled();
+        await page.getByTestId(`${first}-path-input`).fill("/v1/chat/completions");
+        await page.getByTestId(`${first}-methods-select`).click();
+        await page.getByRole("option", { name: /^POST,/ }).click();
+        await page.keyboard.press("Escape");
+
+        await page.getByTestId("provider-passthrough-add-btn").click();
+        await page.getByTestId(`${row}-path-input`).fill("v1/files");
+        await expect(page.getByTestId(row)).toContainText("Path must start with /");
+        await expect(providerSettingsPage.getPassthroughSaveBtn()).toBeDisabled();
+        await page.getByTestId(`${row}-path-input`).fill("/v1/files/**");
+        await expect(page.getByTestId(row)).not.toContainText("Path must start with /");
+        await page.getByTestId(`${row}-methods-select`).click();
+        await page.getByRole("option", { name: /^GET,/ }).last().click();
+        await page.keyboard.press("Escape");
+
+        const body = await providerSettingsPage.savePassthrough("openai");
+        expect(body.passthrough).toEqual({
+          allowed_routes: [
+            { methods: ["POST"], path: "/v1/chat/completions" },
+            { methods: ["GET"], path: "/v1/files/**" },
+          ],
+        });
+
+        await page.reload();
+        await openTab();
+        await expect(providerSettingsPage.getPassthroughModeSelect()).toContainText("Custom");
+        await expect(page.getByTestId(`${first}-path-input`)).toHaveValue("/v1/chat/completions");
+        await expect(page.getByTestId(`${first}-methods-select`)).toContainText("POST");
+        await expect(page.getByTestId(`${row}-path-input`)).toHaveValue("/v1/files/**");
+        await expect(page.getByTestId(`${row}-methods-select`)).toContainText("GET");
+      } finally {
+        await openTab();
+        await providerSettingsPage.resetPassthroughToDefault("openai");
+      }
+    });
+
+    test("should keep an explicit every-route rule as Custom and reset it to the default", async ({
+      providersPage,
+      providerSettingsPage,
+    }) => {
+      const page = providerSettingsPage.page;
+      const openTab = async () => {
+        await providersPage.goto();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("passthrough");
+      };
+      const first = "provider-passthrough-row-0";
+      const description = page.getByTestId("provider-passthrough-mode-description");
+      try {
+        await providerSettingsPage.resetPassthroughToDefault("openai");
+        await providerSettingsPage.selectPassthroughMode("custom");
+        // A custom list governs every caller, virtual key or not.
+        await expect(description).toContainText("The list applies to every caller, with or without a virtual key");
+        await page.getByTestId(`${first}-path-input`).fill("/**");
+        const body = await providerSettingsPage.savePassthrough("openai");
+        expect(body.passthrough).toEqual({ allowed_routes: [{ path: "/**" }] });
+
+        // The explicit rule forwards every route to virtual keys too, so it reopens as Custom with
+        // the rule intact, not as the inference-only default.
+        await page.reload();
+        await openTab();
+        await expect(providerSettingsPage.getPassthroughModeSelect()).toContainText("Custom");
+        await expect(page.getByTestId(`${first}-path-input`)).toHaveValue("/**");
+        await expect(page.getByTestId("provider-passthrough-all-routes-warning")).toHaveCount(0);
+        // The rule opens every route to virtual keys too, so Custom warns about it.
+        await expect(page.getByTestId("provider-passthrough-every-route-rule-warning")).toContainText(
+          "including virtual keys",
+        );
+        await page.getByTestId(`${first}-path-input`).fill("/v1/**");
+        await expect(page.getByTestId("provider-passthrough-every-route-rule-warning")).toHaveCount(0);
+
+        await providerSettingsPage.selectPassthroughMode("all");
+        const reset = await providerSettingsPage.savePassthrough("openai");
+        expect(reset).toHaveProperty("passthrough", null);
+        await page.reload();
+        await openTab();
+        await expect(providerSettingsPage.getPassthroughModeSelect()).toContainText("All routes");
+      } finally {
+        await openTab();
+        await providerSettingsPage.resetPassthroughToDefault("openai");
+      }
+    });
+
+    test("should reset to the default by sending null", async ({ providersPage, providerSettingsPage }) => {
+      const page = providerSettingsPage.page;
+      const openTab = async () => {
+        await providersPage.goto();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("passthrough");
+      };
+      const warning = page.getByTestId("provider-passthrough-all-routes-warning");
+      try {
+        await providerSettingsPage.resetPassthroughToDefault("openai");
+        await providerSettingsPage.selectPassthroughMode("off");
+        await expect(warning).toHaveCount(0);
+        const offBody = await providerSettingsPage.savePassthrough("openai");
+        expect(offBody.passthrough).toEqual({ allowed_routes: [] });
+
+        await providerSettingsPage.selectPassthroughMode("all");
+        await expect(warning).toBeVisible();
+        // The default is every route, except that virtual keys reach only inference routes.
+        await expect(warning).toContainText("Virtual keys reach only inference routes");
+        await expect(warning).toContainText("Only the Codex routes sent on a caller's own ChatGPT sign-in token");
+        await expect(page.getByTestId("provider-passthrough-mode-description")).toContainText(
+          "Virtual keys reach only inference routes unless you list routes under Custom.",
+        );
+        // Only the Codex sign-in routes are exempt; every other caller credential gets the default.
+        await expect(page.getByTestId("provider-passthrough-mode-description")).toContainText(
+          "Only the Codex routes sent on a caller's own ChatGPT sign-in token are not restricted.",
+        );
+        const body = await providerSettingsPage.savePassthrough("openai");
+        expect(body).toHaveProperty("passthrough", null);
+
+        await page.reload();
+        await openTab();
+        await expect(providerSettingsPage.getPassthroughModeSelect()).toContainText("All routes");
+        await expect(warning).toBeVisible();
+      } finally {
+        await openTab();
+        await providerSettingsPage.resetPassthroughToDefault("openai");
+      }
     });
   });
 });
+
+// addToolRow appends a Tools row and fills it: the MCP server by name through its
+// search picker, then the tool, then the name the model will see.
+async function addToolRow(page: Page, row: string, clientName: string, tool: string, name: string) {
+  await page.getByTestId("provider-tools-add-btn").click();
+  await page.getByTestId(`${row}-client-select`).getByRole("combobox").click();
+  await page.locator("[cmdk-input]").fill(clientName);
+  await page.getByRole("option", { name: clientName }).click();
+  await page.getByTestId(`${row}-tool-select`).click();
+  await page.getByTestId(`${row}-tool-option-${tool}`).click();
+  await page.getByTestId(`${row}-name`).fill(name);
+}

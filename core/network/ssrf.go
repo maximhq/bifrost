@@ -3,13 +3,19 @@ package network
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 )
 
 // cgnat is the RFC 6598 Carrier-Grade NAT shared address space (100.64.0.0/10).
@@ -127,7 +133,8 @@ func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
 	case b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b:
 		// NAT64 well-known 64:ff9b::/96 -> IPv4 in the low 32 bits (bytes 12..15).
-		if b[4] == 0x00 && b[5] == 0x00 {
+		// The whole /96 must match: 64:ff9b:0:1:: is an ordinary address.
+		if b[4]|b[5]|b[6]|b[7]|b[8]|b[9]|b[10]|b[11] == 0 {
 			return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
 		}
 		// NAT64 local-use 64:ff9b:1::/48 -> per RFC 6052 the IPv4 occupies
@@ -256,11 +263,18 @@ func NewAllowlist(entries []string) (*Allowlist, error) {
 		if e == "" {
 			continue
 		}
+		// IPv4-mapped entries are stored as IPv4, because Permits unmaps the
+		// dialed address and a prefix never contains an address of the
+		// other family.
 		if prefix, err := netip.ParsePrefix(e); err == nil {
+			if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+				prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+			}
 			al.prefixes = append(al.prefixes, prefix)
 			continue
 		}
 		if addr, err := netip.ParseAddr(e); err == nil {
+			addr = addr.Unmap()
 			bits := 32
 			if addr.Is6() {
 				bits = 128
@@ -367,8 +381,8 @@ func isValidHostnameLiteral(s string) bool {
 // endpoints are refused; everything else, loopback and private ranges
 // included, is permitted. IPv6 forms that embed an IPv4 address (IPv4-mapped,
 // 6to4, NAT64) are judged by the embedded IPv4 as well, as IsPublicIP does,
-// so a blocked endpoint cannot be reached through a transition
-// representation.
+// so a blocked address (unspecified, link-local, metadata) cannot be reached
+// through a transition representation, whatever an allowlist permits.
 func checkPrivateNetworkPolicy(ip net.IP, host string) error {
 	if ip.IsUnspecified() {
 		return fmt.Errorf("blocked connection to unspecified address %s (host %s)", ip, host)
@@ -383,6 +397,9 @@ func checkPrivateNetworkPolicy(ip net.IP, host string) error {
 	addr = addr.Unmap()
 	if embedded, ok := embeddedIPv4(addr); ok {
 		addr = embedded
+		if addr.IsUnspecified() {
+			return fmt.Errorf("blocked connection to unspecified address %s (host %s)", ip, host)
+		}
 		if addr.IsLinkLocalUnicast() {
 			return fmt.Errorf("blocked connection to link-local address %s (host %s)", ip, host)
 		}
@@ -477,6 +494,154 @@ func PrivateNetworkDialContext(dialTimeout time.Duration) func(ctx context.Conte
 	}
 }
 
+// AllowlistedPrivateDialContext returns a DialContext that permits public
+// destinations, plus private ones that the allowlist returned by allow
+// permits. Link-local, cloud metadata, and unspecified addresses stay blocked
+// even when allowlisted (the PrivateNetworkDialContext policy). allow is read
+// on every dial, so a hot-reloaded allowlist applies to the next connection
+// without rebuilding the transport; a nil allowlist permits only public
+// destinations.
+func AllowlistedPrivateDialContext(dialTimeout time.Duration, allow func() *Allowlist) func(ctx context.Context, netw, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: dialTimeout}
+	return allowlistedPrivateDialContext(net.DefaultResolver, dialer.DialContext, allow)
+}
+
+// ResolveAllowlistedPrivateTarget resolves and validates every address before
+// a proxy tunnel is opened. Metadata and link-local targets remain forbidden
+// even when their hostname or network is allowlisted.
+func ResolveAllowlistedPrivateTarget(ctx context.Context, host string, allow *Allowlist) ([]net.IP, error) {
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("DNS lookup for %s returned no addresses", host)
+	}
+	for _, ip := range ips {
+		if err := checkAllowlistedPrivatePolicy(ip, host, allow); err != nil {
+			return nil, err
+		}
+	}
+	return ips, nil
+}
+
+// allowlistedPrivateDialContext is the seam behind AllowlistedPrivateDialContext,
+// with injectable resolver and dial for tests.
+func allowlistedPrivateDialContext(resolver ipLookuper, dial func(ctx context.Context, network, addr string) (net.Conn, error), allow func() *Allowlist) func(ctx context.Context, netw, addr string) (net.Conn, error) {
+	return func(ctx context.Context, netw, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
+		}
+		ips, err := resolver.LookupIP(ctx, "ip", host)
+		if err != nil {
+			return nil, fmt.Errorf("DNS lookup failed for %s: %w", host, err)
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("DNS lookup for %s returned no addresses", host)
+		}
+		al := allow()
+		for _, ip := range ips {
+			if err := checkAllowlistedPrivatePolicy(ip, host, al); err != nil {
+				return nil, err
+			}
+		}
+		// Every address passed the policy, so trying them in turn dials nothing
+		// outside the validated set (see PrivateNetworkDialContext for why
+		// pinning the first one would break a dual-stack "localhost").
+		var lastErr error
+		for _, ip := range ips {
+			conn, err := dial(ctx, netw, net.JoinHostPort(ip.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+}
+
+// PrivateTargetNotAllowedError identifies a private destination missing operator permission.
+type PrivateTargetNotAllowedError struct {
+	Host string
+	IP   net.IP
+}
+
+// Error describes the rejected destination without prescribing a product-specific setting.
+func (e *PrivateTargetNotAllowedError) Error() string {
+	return fmt.Sprintf("blocked connection to non-public address %s (host %s)", e.IP, e.Host)
+}
+
+// checkAllowlistedPrivatePolicy applies the AllowlistedPrivateDialContext
+// policy to one resolved address of host.
+func checkAllowlistedPrivatePolicy(ip net.IP, host string, allow *Allowlist) error {
+	if IsPublicIP(ip) {
+		return nil
+	}
+	if err := checkPrivateNetworkPolicy(ip, host); err != nil {
+		return err
+	}
+	if !allow.Permits(host, ip) {
+		return &PrivateTargetNotAllowedError{Host: host, IP: ip}
+	}
+	return nil
+}
+
+// CheckAllowlistedPrivateLiteral applies the AllowlistedPrivateDialContext
+// policy to host without any DNS lookup: an IP literal (with or without IPv6
+// brackets) must be public, or allowlisted and outside the link-local,
+// metadata, and unspecified ranges; a hostname is accepted as-is. It is the
+// proxied-path counterpart of the dialer, for the same reason as
+// CheckPrivateNetworkLiteral.
+func CheckAllowlistedPrivateLiteral(host string, allow *Allowlist) error {
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return nil
+	}
+	return checkAllowlistedPrivatePolicy(ip, host, allow)
+}
+
+// ValidatePrivateTargetAllowlist parses entries with NewAllowlist and also
+// refuses entries the AllowlistedPrivateDialContext policy would never let
+// through anyway (link-local and cloud metadata ranges, the unspecified
+// address, and the metadata hostnames), so an operator who lists one gets an
+// error instead of an entry that silently does nothing.
+func ValidatePrivateTargetAllowlist(entries []string) (*Allowlist, error) {
+	al, err := NewAllowlist(entries)
+	if err != nil {
+		return nil, err
+	}
+	for name := range al.hostnames {
+		if name != "localhost" && IsLocalOrMetadataHost(name) {
+			return nil, fmt.Errorf("invalid allowlist entry %q: cloud metadata hosts can never be allowlisted", name)
+		}
+	}
+	for _, prefix := range al.prefixes {
+		for _, blocked := range neverAllowlistedPrefixes {
+			if prefix.Overlaps(blocked) {
+				return nil, fmt.Errorf("invalid allowlist entry %q: overlaps %s, which can never be allowlisted", prefix, blocked)
+			}
+		}
+		for _, endpoint := range metadataEndpoints {
+			if prefix.Contains(endpoint) {
+				return nil, fmt.Errorf("invalid allowlist entry %q: contains the cloud metadata endpoint %s", prefix, endpoint)
+			}
+		}
+	}
+	return al, nil
+}
+
+// neverAllowlistedPrefixes are the ranges ValidatePrivateTargetAllowlist
+// refuses: link-local (which holds 169.254.169.254) and the unspecified
+// addresses, written as the single-address prefixes an all-addresses entry
+// like 0.0.0.0/0 also overlaps.
+var neverAllowlistedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("0.0.0.0/32"),
+	netip.MustParsePrefix("::/128"),
+}
+
 // maxRedirectHops caps how many redirects a guarded HTTP client follows. Five
 // is enough for any legitimate well-known/CDN hop chain and keeps a hostile
 // server from using a long chain to probe many internal addresses per request.
@@ -511,6 +676,18 @@ func NewSSRFSafeHTTPClient(timeout time.Duration) *http.Client {
 		}
 		return nil
 	})
+}
+
+// NewStrictSSRFSafeHTTPClient is NewSSRFSafeHTTPClient for a URL an unauthenticated caller chose:
+// on the proxied path it also refuses a destination the local resolver cannot answer, instead of
+// leaving it to the proxy (the strict rule of CheckProxiedDestination).
+func NewStrictSSRFSafeHTTPClient(timeout time.Duration) *http.Client {
+	return newGuardedHTTPClientWithPolicy(timeout, SSRFSafeDialContext(timeout), func(ip net.IP, host string) error {
+		if !IsPublicIP(ip) {
+			return fmt.Errorf("blocked redirect to non-public address %s (host %s)", ip, host)
+		}
+		return nil
+	}, DefaultProxyFunc(ClientPurposeAPI), net.DefaultResolver, false)
 }
 
 // NewPrivateNetworkHTTPClient is the PrivateNetworkDialContext counterpart of
@@ -548,6 +725,13 @@ func newGuardedHTTPClient(timeout time.Duration, dial func(ctx context.Context, 
 // operator's proxy on a private or loopback address is the normal self-hosted setup,
 // and the destination itself is vetted by guardedProxySelector before the proxy sees it.
 func newGuardedHTTPClientWith(timeout time.Duration, dial func(ctx context.Context, netw, addr string) (net.Conn, error), checkIP func(ip net.IP, host string) error, proxy func(*http.Request) (*url.URL, error), resolver ipLookuper) *http.Client {
+	return newGuardedHTTPClientWithPolicy(timeout, dial, checkIP, proxy, resolver, true)
+}
+
+// newGuardedHTTPClientWithPolicy is newGuardedHTTPClientWith with the proxied-path rule for a
+// destination the local resolver cannot answer: deferUnresolved leaves it to the proxy; strict
+// clients pass false and refuse it.
+func newGuardedHTTPClientWithPolicy(timeout time.Duration, dial func(ctx context.Context, netw, addr string) (net.Conn, error), checkIP func(ip net.IP, host string) error, proxy func(*http.Request) (*url.URL, error), resolver ipLookuper, deferUnresolved bool) *http.Client {
 	newTransport := func(selector func(*http.Request) (*url.URL, error), dial func(ctx context.Context, netw, addr string) (net.Conn, error)) *http.Transport {
 		return &http.Transport{
 			Proxy:                 selector,
@@ -556,6 +740,9 @@ func newGuardedHTTPClientWith(timeout time.Duration, dial func(ctx context.Conte
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: time.Second,
 			ForceAttemptHTTP2:     true,
+			// net/http's defaults: zero would keep every idle connection to every host forever.
+			MaxIdleConns:    100,
+			IdleConnTimeout: 90 * time.Second,
 		}
 	}
 	var transport http.RoundTripper = newTransport(nil, dial)
@@ -563,7 +750,7 @@ func newGuardedHTTPClientWith(timeout time.Duration, dial func(ctx context.Conte
 		transport = &ProxyAwareTransport{
 			Proxy:    proxy,
 			Direct:   newTransport(nil, dial),
-			ViaProxy: newTransport(guardedProxySelector(proxy, checkIP, resolver), PrivateNetworkDialContext(timeout)),
+			ViaProxy: newTransport(guardedProxySelectorWith(proxy, checkIP, resolver, deferUnresolved), PrivateNetworkDialContext(timeout)),
 		}
 	}
 	return &http.Client{
@@ -590,7 +777,7 @@ func newGuardedHTTPClientWith(timeout time.Duration, dial func(ctx context.Conte
 			}
 			ctx, cancel := context.WithTimeout(req.Context(), guardedRedirectDNSTimeout)
 			defer cancel()
-			if err := vetGuardedDestination(ctx, host, proxied, resolver, checkIP); err != nil {
+			if err := vetGuardedDestination(ctx, host, proxied && deferUnresolved, resolver, checkIP); err != nil {
 				return fmt.Errorf("blocked redirect to %s: %w", host, err)
 			}
 			return nil
@@ -609,6 +796,12 @@ func newGuardedHTTPClientWith(timeout time.Duration, dial func(ctx context.Conte
 // policy boundary for anything resolved only there; the dialer still refuses a
 // proxy that sits on a blocked address. A nil selector stays nil.
 func guardedProxySelector(next func(*http.Request) (*url.URL, error), checkIP func(ip net.IP, host string) error, resolver ipLookuper) func(*http.Request) (*url.URL, error) {
+	return guardedProxySelectorWith(next, checkIP, resolver, true)
+}
+
+// guardedProxySelectorWith is guardedProxySelector with the unresolved-destination rule chosen:
+// deferUnresolved false refuses a hostname the local resolver cannot answer.
+func guardedProxySelectorWith(next func(*http.Request) (*url.URL, error), checkIP func(ip net.IP, host string) error, resolver ipLookuper, deferUnresolved bool) func(*http.Request) (*url.URL, error) {
 	if next == nil {
 		return nil
 	}
@@ -619,7 +812,7 @@ func guardedProxySelector(next func(*http.Request) (*url.URL, error), checkIP fu
 		}
 		ctx, cancel := context.WithTimeout(req.Context(), guardedRedirectDNSTimeout)
 		defer cancel()
-		if err := vetGuardedDestination(ctx, req.URL.Hostname(), true, resolver, checkIP); err != nil {
+		if err := vetGuardedDestination(ctx, req.URL.Hostname(), deferUnresolved, resolver, checkIP); err != nil {
 			return nil, err
 		}
 		return proxyURL, nil
@@ -634,9 +827,15 @@ func guardedProxySelector(next func(*http.Request) (*url.URL, error), checkIP fu
 // nothing may reach the proxy unvetted); true leaves the name to the proxy,
 // which resolves it on its own side (the private-network proxied path, where a
 // proxy-only DNS deployment is the documented reason local resolution fails).
+// An internationalized hostname is looked up and checked in its ASCII form,
+// the name net/http sends to the proxy; one with no valid ASCII form is refused.
 func vetGuardedDestination(ctx context.Context, host string, deferUnresolved bool, resolver ipLookuper, checkIP func(ip net.IP, host string) error) error {
 	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
 		return checkIP(ip, host)
+	}
+	host, err := asciiHostname(host)
+	if err != nil {
+		return err
 	}
 	ips, err := resolver.LookupIP(ctx, "ip", host)
 	if err != nil {
@@ -651,6 +850,34 @@ func vetGuardedDestination(ctx context.Context, host string, deferUnresolved boo
 		}
 	}
 	return nil
+}
+
+// IsTemporaryLookupFailure reports whether err, from a destination check, is a
+// lookup that ran out of time or failed temporarily, as opposed to a refusal by
+// policy or a name that does not exist: a retry may succeed, and editing the
+// request cannot fix it.
+func IsTemporaryLookupFailure(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && !dnsErr.IsNotFound && (dnsErr.IsTimeout || dnsErr.IsTemporary)
+}
+
+// asciiHostname returns host in the ASCII form net/http puts on the wire (the
+// IDNA lookup profile), host itself when it is already ASCII, so the common case
+// allocates nothing.
+func asciiHostname(host string) (string, error) {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= utf8.RuneSelf {
+			ascii, err := idna.Lookup.ToASCII(host)
+			if err != nil {
+				return "", fmt.Errorf("invalid host name %q: %w", host, err)
+			}
+			return ascii, nil
+		}
+	}
+	return host, nil
 }
 
 // CheckProxiedDestination applies the dial-time destination policy to a
@@ -678,6 +905,18 @@ func CheckProxiedDestination(ctx context.Context, host string, strict bool, reso
 	return vetGuardedDestination(ctx, host, !strict, resolver, checkIP)
 }
 
+// CheckAllowlistedProxiedDestination is CheckProxiedDestination for the
+// AllowlistedPrivateDialContext policy: an IP literal, and every address a hostname
+// resolves to, must be public, or permitted by allow (by hostname or address) and
+// outside the link-local, metadata and unspecified ranges. A hostname the resolver
+// cannot answer, a lookup that ends with ctx included, is left to the proxy, as the
+// private-network policy does.
+func CheckAllowlistedProxiedDestination(ctx context.Context, host string, resolver IPLookuper, allow *Allowlist) error {
+	return vetGuardedDestination(ctx, host, true, resolver, func(ip net.IP, host string) error {
+		return checkAllowlistedPrivatePolicy(ip, host, allow)
+	})
+}
+
 // ProxyAwareTransport routes each request, by that request's own proxy
 // decision, to one of two transports: Direct, which never uses a proxy and
 // dials the destination under the destination policy, and ViaProxy, which
@@ -691,9 +930,14 @@ type ProxyAwareTransport struct {
 	// Proxy decides the route: nil means direct. It is the operator's proxy
 	// configuration (http.ProxyFromEnvironment), not a policy check; the
 	// destination policy for the proxied path runs in ViaProxy.Proxy.
-	Proxy    func(*http.Request) (*url.URL, error)
-	Direct   *http.Transport
+	Proxy  func(*http.Request) (*url.URL, error)
+	Direct *http.Transport
+	// ViaProxy is used as is unless the global proxy is on for API traffic; then
+	// requests run on a copy that trusts the global proxy's TLS (see proxiedTransport).
 	ViaProxy *http.Transport
+
+	viaOnce sync.Once
+	via     *proxiedTransport
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -704,7 +948,7 @@ func (t *ProxyAwareTransport) RoundTrip(req *http.Request) (*http.Response, erro
 			return nil, err
 		}
 		if proxyURL != nil {
-			return t.ViaProxy.RoundTrip(req)
+			return t.proxied().transport().RoundTrip(req)
 		}
 	}
 	return t.Direct.RoundTrip(req)
@@ -713,5 +957,84 @@ func (t *ProxyAwareTransport) RoundTrip(req *http.Request) (*http.Response, erro
 // CloseIdleConnections closes idle connections on both transports.
 func (t *ProxyAwareTransport) CloseIdleConnections() {
 	t.Direct.CloseIdleConnections()
-	t.ViaProxy.CloseIdleConnections()
+	t.proxied().closeIdleConnections()
+}
+
+func (t *ProxyAwareTransport) proxied() *proxiedTransport {
+	t.viaOnce.Do(func() { t.via = &proxiedTransport{base: t.ViaProxy} })
+	return t.via
+}
+
+// proxiedTransport gives the proxied side of a ProxyAwareTransport the global proxy's
+// TLS settings while the global proxy is on for API traffic: its CA is added to the
+// target roots (a TLS-inspecting proxy re-signs targets with it), and an https:// proxy
+// is dialed with the hop TLS (the CA, and skip_tls_verify, which never reaches a
+// target). The settings are read from the registered factory on every request, and a
+// copy of base is built once per proxy config, so a CA saved later reaches clients
+// built before it. Otherwise base is used as is: an environment proxy never trusts the
+// global CA.
+type proxiedTransport struct {
+	base *http.Transport
+
+	mu      sync.Mutex
+	config  *GlobalProxyConfig // the factory config current was built for
+	current *http.Transport
+}
+
+// transport returns the transport for the factory's current proxy config.
+func (p *proxiedTransport) transport() *http.Transport {
+	var config *GlobalProxyConfig
+	var roots *x509.CertPool
+	if factory := defaultFactory.Load(); factory != nil {
+		factory.mu.RLock()
+		if factory.proxyURLForPurpose(ClientPurposeAPI) != nil {
+			config, roots = factory.proxyConfig, factory.proxyRoots
+		}
+		factory.mu.RUnlock()
+	}
+	if config == nil {
+		return p.base
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.current != nil && p.config == config {
+		return p.current
+	}
+	previous := p.current
+	p.current, p.config = withGlobalProxyTLS(p.base, config, roots), config
+	if previous != nil {
+		previous.CloseIdleConnections()
+	}
+	return p.current
+}
+
+func (p *proxiedTransport) closeIdleConnections() {
+	p.base.CloseIdleConnections()
+	p.mu.Lock()
+	current := p.current
+	p.mu.Unlock()
+	if current != nil {
+		current.CloseIdleConnections()
+	}
+}
+
+// withGlobalProxyTLS returns a copy of base that trusts the global proxy's CA for its
+// targets, on top of base's own roots, and dials an https:// proxy with the proxy's hop
+// TLS. base is not modified.
+func withGlobalProxyTLS(base *http.Transport, config *GlobalProxyConfig, roots *x509.CertPool) *http.Transport {
+	transport := base.Clone()
+	if roots != nil {
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		if transport.TLSClientConfig.RootCAs == nil {
+			transport.TLSClientConfig.RootCAs = roots
+		} else {
+			merged := transport.TLSClientConfig.RootCAs.Clone()
+			merged.AppendCertsFromPEM([]byte(config.CACertPEM))
+			transport.TLSClientConfig.RootCAs = merged
+		}
+	}
+	DialHTTPSProxyWithHopTLS(transport, config.proxyTLS(roots))
+	return transport
 }

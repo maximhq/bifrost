@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -24,9 +25,11 @@ type Config struct {
 	ShouldConvertParams                 bool `json:"should_convert_params"`
 	AzureDeepseek                       bool `json:"azure_deepseek"`
 	ForceReasoningOnlyModelsToResponses bool `json:"force_reasoning_only_models_to_responses"`
+	ConvertDecisionToResponses          bool `json:"convert_decision_to_responses"`
 }
 
-// UnmarshalJSON defaults all bool fields to true when absent from JSON.
+// UnmarshalJSON defaults all bool fields to true when absent from JSON, except
+// ConvertDecisionToResponses: emulating a decision through a chat model is opt-in.
 func (c *Config) UnmarshalJSON(data []byte) error {
 	type config struct {
 		ConvertTextToChat                   *bool `json:"convert_text_to_chat"`
@@ -35,6 +38,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		ShouldConvertParams                 *bool `json:"should_convert_params"`
 		AzureDeepseek                       *bool `json:"azure_deepseek"`
 		ForceReasoningOnlyModelsToResponses *bool `json:"force_reasoning_only_models_to_responses"`
+		ConvertDecisionToResponses          *bool `json:"convert_decision_to_responses"`
 	}
 	var s config
 	if err := sonic.Unmarshal(data, &s); err != nil {
@@ -46,12 +50,13 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 	c.ShouldConvertParams = s.ShouldConvertParams == nil || *s.ShouldConvertParams
 	c.AzureDeepseek = s.AzureDeepseek == nil || *s.AzureDeepseek
 	c.ForceReasoningOnlyModelsToResponses = s.ForceReasoningOnlyModelsToResponses == nil || *s.ForceReasoningOnlyModelsToResponses
+	c.ConvertDecisionToResponses = s.ConvertDecisionToResponses != nil && *s.ConvertDecisionToResponses
 	return nil
 }
 
 // IsEnabled returns true if any compat feature is enabled
 func (c Config) IsEnabled() bool {
-	return c.ConvertTextToChat || c.ConvertChatToResponses || c.ShouldDropParams || c.ShouldConvertParams || c.AzureDeepseek || c.ForceReasoningOnlyModelsToResponses
+	return c.ConvertTextToChat || c.ConvertChatToResponses || c.ShouldDropParams || c.ShouldConvertParams || c.AzureDeepseek || c.ForceReasoningOnlyModelsToResponses || c.ConvertDecisionToResponses
 }
 
 // CompatPlugin provides LiteLLM-compatible request/response transformations.
@@ -63,7 +68,7 @@ func (c Config) IsEnabled() bool {
 // anything PreLLMHook needs to hand to PostLLMHook travels on the request's
 // BifrostContext instead.
 type CompatPlugin struct {
-	config       Config
+	config       atomic.Pointer[Config]
 	logger       schemas.Logger
 	modelCatalog *modelcatalog.ModelCatalog
 }
@@ -74,11 +79,18 @@ type CompatPlugin struct {
 // convert all text completion requests to chat completion and all chat
 // completion requests to responses.
 func Init(config Config, logger schemas.Logger, mc *modelcatalog.ModelCatalog) (*CompatPlugin, error) {
-	return &CompatPlugin{
-		config:       config,
+	p := &CompatPlugin{
 		logger:       logger,
 		modelCatalog: mc,
-	}, nil
+	}
+	p.UpdateConfig(config)
+	return p, nil
+}
+
+// UpdateConfig replaces the plugin's configuration. A request already in PreLLMHook finishes on the
+// configuration it started with.
+func (p *CompatPlugin) UpdateConfig(config Config) {
+	p.config.Store(&config)
 }
 
 // GetName returns the plugin name
@@ -135,23 +147,32 @@ func (p *CompatPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	shouldConvertParamsOverride, shouldConvertParamsOverrideEnabled := ctx.Value(schemas.BifrostContextKeyCompatShouldConvertParams).(bool)
 	azureDeepseekOverride, azureDeepseekOverrideEnabled := ctx.Value(schemas.BifrostContextKeyCompatAzureDeepseek).(bool)
 	reasoningOnlyOverride, reasoningOnlyOverrideEnabled := ctx.Value(schemas.BifrostContextKeyCompatForceReasoningOnlyToResponses).(bool)
+	decisionToResponsesOverride, decisionToResponsesOverrideEnabled := ctx.Value(schemas.BifrostContextKeyCompatConvertDecisionToResponses).(bool)
 
+	config := p.config.Load()
 	modifiedReq := req
-	if (shouldDropParamsOverrideEnabled && shouldDropParamsOverride) || (shouldConvertParamsOverrideEnabled && shouldConvertParamsOverride) || p.config.ShouldConvertParams || p.config.ShouldDropParams {
+	if (shouldDropParamsOverrideEnabled && shouldDropParamsOverride) || (shouldConvertParamsOverrideEnabled && shouldConvertParamsOverride) || config.ShouldConvertParams || config.ShouldDropParams {
 		modifiedReq = cloneBifrostReq(req)
 	}
 
 	// Text completion → chat conversion
-	if (convertTextToChatOverrideEnabled && convertTextToChatOverride) || p.config.ConvertTextToChat {
+	if (convertTextToChatOverrideEnabled && convertTextToChatOverride) || config.ConvertTextToChat {
 		if (modifiedReq.RequestType == schemas.TextCompletionRequest || modifiedReq.RequestType == schemas.TextCompletionStreamRequest) && modifiedReq.TextCompletionRequest != nil {
 			p.markForConversion(ctx, modifiedReq.TextCompletionRequest.Provider, modifiedReq.TextCompletionRequest.Model, schemas.TextCompletionRequest, schemas.ChatCompletionRequest)
 		}
 	}
 
 	// Chat completion → responses conversion
-	if (convertChatToResponsesOverrideEnabled && convertChatToResponsesOverride) || p.config.ConvertChatToResponses {
+	if (convertChatToResponsesOverrideEnabled && convertChatToResponsesOverride) || config.ConvertChatToResponses {
 		if (modifiedReq.RequestType == schemas.ChatCompletionRequest || modifiedReq.RequestType == schemas.ChatCompletionStreamRequest) && modifiedReq.ChatRequest != nil {
 			p.markForConversion(ctx, modifiedReq.ChatRequest.Provider, modifiedReq.ChatRequest.Model, schemas.ChatCompletionRequest, schemas.ResponsesRequest)
+		}
+	}
+
+	// Decision → responses emulation
+	if (decisionToResponsesOverrideEnabled && decisionToResponsesOverride) || config.ConvertDecisionToResponses {
+		if modifiedReq.RequestType == schemas.DecisionRequest && modifiedReq.DecisionRequest != nil {
+			p.markDecisionForEmulation(ctx, modifiedReq.DecisionRequest.Provider, modifiedReq.DecisionRequest.Model)
 		}
 	}
 
@@ -159,21 +180,21 @@ func (p *CompatPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	// supports on Azure, so their Responses requests are converted by core (see azure.go).
 	// This must run before the param drop below, which reads the conversion decision.
 	// With AzureDeepseek off the request stays on /v1/responses and the drop below strips reasoning.
-	if ((azureDeepseekOverrideEnabled && azureDeepseekOverride) || p.config.AzureDeepseek) && shouldConvertAzureDeepSeekResponsesToChat(ctx, modifiedReq) {
+	if ((azureDeepseekOverrideEnabled && azureDeepseekOverride) || config.AzureDeepseek) && shouldConvertAzureDeepSeekResponsesToChat(ctx, modifiedReq) {
 		ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, schemas.ChatCompletionRequest)
 	}
 
 	// Chat requests on models that reject reasoning alongside tools go to Responses,
 	// which keeps reasoning. Must run before the param drop below, which would otherwise force reasoning off.
-	if (reasoningOnlyOverrideEnabled && reasoningOnlyOverride) || p.config.ForceReasoningOnlyModelsToResponses {
+	if (reasoningOnlyOverrideEnabled && reasoningOnlyOverride) || config.ForceReasoningOnlyModelsToResponses {
 		p.markReasoningWithToolsForResponses(ctx, modifiedReq)
 	}
 
 	// Compute unsupported parameters to drop based on model catalog allowlist
-	if ((shouldDropParamsOverrideEnabled && shouldDropParamsOverride) || p.config.ShouldDropParams) && p.modelCatalog != nil {
-		_, model, _ := modifiedReq.GetRequestFields()
+	if ((shouldDropParamsOverrideEnabled && shouldDropParamsOverride) || config.ShouldDropParams) && p.modelCatalog != nil {
+		reqProvider, model, _ := modifiedReq.GetRequestFields()
 		if model != "" {
-			supportedParams := p.modelCatalog.GetSupportedParameters(model)
+			supportedParams := p.supportedParametersFor(reqProvider, model)
 			if supportedParams == nil {
 				ctx.Log(schemas.LogLevelDebug, fmt.Sprintf("model catalog has no supported-parameter list for model %s, no params dropped", model))
 			} else {
@@ -202,7 +223,7 @@ func (p *CompatPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	// dropped param is never converted. Fallbacks rerun this hook, so each attempt
 	// is fitted to its own model. Namespace-tool flattening used to live under
 	// this flag too; it moved to core dispatch (prepareResponsesRequest).
-	if ((shouldConvertParamsOverrideEnabled && shouldConvertParamsOverride) || p.config.ShouldConvertParams) && p.modelCatalog != nil {
+	if ((shouldConvertParamsOverrideEnabled && shouldConvertParamsOverride) || config.ShouldConvertParams) && p.modelCatalog != nil {
 		provider, model, _ := modifiedReq.GetRequestFields()
 		if model != "" {
 			if changes := p.convertUnsupportedParamValues(modifiedReq, provider, model); len(changes) > 0 {
@@ -269,6 +290,42 @@ func (p *CompatPlugin) markForConversion(ctx *schemas.BifrostContext, provider s
 	}
 }
 
+// markDecisionForEmulation marks a decision request for emulation through the
+// Responses API unless the model catalog lists the model as a native decisions
+// model: its supports_decisions row, or without a row the decisions model
+// families the providers recognize by name (gpt-6-luna on OpenAI, Typesafe's
+// typesafe/ models, Clef on Cloudflare, deciders on Perplexity, System One
+// models on Ollama, Microsoft's decision models and gpt-6-luna on Azure,
+// ai_decide and System One models on Databricks, decision-models/ on Baseten,
+// Gemini Decision models on Gemini, Rune on Fireworks). gpt-6-luna is native by name only on OpenAI and
+// Azure (its /openai/v1/decisions route): another provider hosting it
+// (OpenRouter's gpt-6-luna chat models) serves it as a chat model, so it is
+// emulated unless that provider's datasheet row says otherwise (OpenRouter's
+// openai/gpt-6-luna-decisions).
+// Typesafe, vLLM and SGLang serve every model natively, so they are never marked. Custom
+// providers have no catalog rows and are matched by their own name, so one
+// serving a decisions model (on the Typesafe base, or gpt-6-luna on the OpenAI
+// base) would be emulated; the docs ask users to leave the setting off for them.
+func (p *CompatPlugin) markDecisionForEmulation(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) {
+	if provider == schemas.Typesafe || provider == schemas.VLLM || provider == schemas.SGL {
+		return
+	}
+	fallback := (provider == schemas.OpenAI && schemas.DefaultSupportsDecisions(model)) || schemas.IsTypesafeModel(model) ||
+		(provider == schemas.Cloudflare && schemas.IsClefModel(model)) ||
+		(provider == schemas.Perplexity && schemas.IsPerplexityDeciderModel(model)) ||
+		(provider == schemas.Ollama && schemas.IsOllamaDecisionModel(model)) ||
+		(provider == schemas.Azure && (schemas.IsMicrosoftDecisionModel(model) || schemas.DefaultSupportsDecisions(model))) ||
+		(provider == schemas.Databricks && schemas.IsDatabricksDecisionModel(model)) ||
+		(provider == schemas.Baseten && schemas.IsBasetenDecisionModel(model)) ||
+		(provider == schemas.Gemini && schemas.IsGeminiDecisionModel(model)) ||
+		(provider == schemas.Fireworks && schemas.IsFireworksDecisionModel(model))
+	if schemas.ResolveModelCaps(provider, model).SupportsDecisions(fallback) {
+		return
+	}
+	ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, schemas.ResponsesRequest)
+	ctx.Log(schemas.LogLevelInfo, fmt.Sprintf("model %s (%s) does not serve %s natively, emulating it through %s", model, provider, schemas.DecisionRequest, schemas.ResponsesRequest))
+}
+
 // markReasoningWithToolsForResponses routes a chat request to Responses when the
 // datasheet sets supports_reasoning_with_tool_calls false for the model.
 func (p *CompatPlugin) markReasoningWithToolsForResponses(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) {
@@ -279,7 +336,7 @@ func (p *CompatPlugin) markReasoningWithToolsForResponses(ctx *schemas.BifrostCo
 		return
 	}
 	provider, model := req.ChatRequest.Provider, req.ChatRequest.Model
-	supported := p.modelCatalog.GetSupportedParameters(model)
+	supported := p.supportedParametersFor(provider, model)
 	// reasoning_with_tool_calls is listed unless the datasheet sets it explicitly false.
 	if supported == nil || !slices.Contains(supported, "reasoning") || slices.Contains(supported, "reasoning_with_tool_calls") {
 		return

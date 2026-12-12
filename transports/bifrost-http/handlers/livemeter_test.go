@@ -15,12 +15,13 @@ import (
 // fakeLiveRunner stands in for the plugin pipeline: it records every unit it admits and every
 // post-hook that closes one, and refuses units once refuse is set.
 type fakeLiveRunner struct {
-	mu       sync.Mutex
-	opens    []fakeLiveOpen
-	posts    []fakeLivePost
-	cleanups int
-	refuse   bool
-	keyIDs   map[string][]string
+	mu          sync.Mutex
+	opens       []fakeLiveOpen
+	posts       []fakeLivePost
+	cleanups    int
+	refuse      bool
+	panicOnPost bool // the post hook panics, the way a billing plugin might
+	keyIDs      map[string][]string
 }
 
 type fakeLiveOpen struct {
@@ -62,6 +63,10 @@ func (f *fakeLiveRunner) RunRealtimeTurnPreHooks(ctx *schemas.BifrostContext, re
 		PostHookRunner: func(postCtx *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
+			if f.panicOnPost {
+				f.panicOnPost = false // once: the next billing pass, which ends the session, goes through
+				panic("billing post-hook exploded")
+			}
 			post := fakeLivePost{model: model, err: bifrostErr}
 			post.continuation, _ = postCtx.Value(schemas.BifrostContextKeySessionContinuation).(bool)
 			post.parentID, _ = postCtx.Value(schemas.BifrostContextKeyParentRequestID).(string)
@@ -83,6 +88,12 @@ func (f *fakeLiveRunner) RunRealtimeTurnPreHooks(ctx *schemas.BifrostContext, re
 			f.mu.Unlock()
 		},
 	}, nil
+}
+
+func (f *fakeLiveRunner) setPanicOnPost(panicOnPost bool) {
+	f.mu.Lock()
+	f.panicOnPost = panicOnPost
+	f.mu.Unlock()
 }
 
 func (f *fakeLiveRunner) setRefuse(refuse bool) {
@@ -290,6 +301,31 @@ func TestLiveMeterSumsBackendUsageWhileRefused(t *testing.T) {
 	require.NotNil(t, backend)
 	assert.Equal(t, 200, backend.Usage.InputTokens, "both responses bill on the admitted unit")
 	assert.Equal(t, 220, backend.Usage.TotalTokens)
+}
+
+// TestLiveMeterFailStartOnlyBeforeTheSessionExists: an error ends the session only while the
+// provider has not created it; a WebRTC session exists from its create response on.
+func TestLiveMeterFailStartOnlyBeforeTheSessionExists(t *testing.T) {
+	t.Parallel()
+	refused := newRealtimeWireBifrostError(400, "unsupported_feature", "Stored Live sessions are not available yet.")
+
+	created := &fakeLiveRunner{}
+	meter := newTestLiveMeter(created)
+	require.Nil(t, meter.admit("gpt-live-1", ""))
+	require.NoError(t, meter.setProviderSessionID("live_1"))
+	assert.False(t, meter.failStart(refused), "an error on a created session is not a startup failure")
+	_, posts, _ := created.snapshot()
+	assert.Empty(t, posts, "the session goes on")
+
+	notCreated := &fakeLiveRunner{}
+	meter = newTestLiveMeter(notCreated)
+	require.Nil(t, meter.admit("gpt-live-1", ""))
+	assert.True(t, meter.failStart(refused))
+	_, posts, _ = notCreated.snapshot()
+	require.Len(t, posts, 1)
+	require.NotNil(t, posts[0].err)
+	assert.Equal(t, "Stored Live sessions are not available yet.", posts[0].err.Error.Message)
+	assert.True(t, posts[0].end)
 }
 
 func TestLiveMeterFailedDelegationClosesItsUnitWithTheError(t *testing.T) {
@@ -660,4 +696,21 @@ func TestLiveMeterTerminalBackendFailureWithoutErrorDetails(t *testing.T) {
 	require.Len(t, posts, 1)
 	assert.Equal(t, failure.Status, posts[0].resp.Status)
 	assert.Zero(t, posts[0].resp.Usage.TotalTokens)
+}
+
+// BenchmarkLiveMeterSessionRotationAndClose measures one live session's billing lifecycle:
+// admission, five window rotations as usage snapshots arrive, and session close. Rotation and
+// close are where a post-hook panic is now contained per lane.
+func BenchmarkLiveMeterSessionRotationAndClose(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		meter := newTestLiveMeter(&fakeLiveRunner{})
+		if err := meter.admit("gpt-live-1", ""); err != nil {
+			b.Fatal(err)
+		}
+		for seconds := 30.0; seconds <= 150; seconds += 30 {
+			meter.onUsage(seconds)
+		}
+		meter.finish(165)
+	}
 }

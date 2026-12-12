@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/logstore"
-	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -83,11 +83,14 @@ func liveStartRequest(model string) *schemas.BifrostRequest {
 
 func TestLiveSessionLogsAsOneRowWithItsDelegations(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 
 	// The first voice unit opens the session; the row is registered under the session id.
-	_, _, err = plugin.PreLLMHook(liveUnitCtx("bfsess-1", "unit-1", "voice", true, false), liveStartRequest("gpt-live-1"))
+	startedAt := time.Now().UTC().Truncate(time.Millisecond).Add(-time.Second)
+	openCtx := liveUnitCtx("bfsess-1", "unit-1", "voice", true, false)
+	openCtx.SetValue(schemas.BifrostContextKeyRequestStartTime, startedAt)
+	_, _, err = plugin.PreLLMHook(openCtx, liveStartRequest("gpt-live-1"))
 	require.NoError(t, err)
 	// Later units register nothing of their own.
 	_, _, err = plugin.PreLLMHook(liveUnitCtx("bfsess-1", "unit-2", "backend", false, false), liveStartRequest("gpt-5.6-luna"))
@@ -138,6 +141,7 @@ func TestLiveSessionLogsAsOneRowWithItsDelegations(t *testing.T) {
 
 	root, err := store.FindByID(context.Background(), "bfsess-1")
 	require.NoError(t, err)
+	assert.True(t, root.Timestamp.Equal(startedAt))
 	assert.Equal(t, liveSessionObject, root.Object)
 	assert.Equal(t, logStatusSuccess, root.Status)
 	assert.Equal(t, "gpt-live-1", root.Model)
@@ -199,7 +203,7 @@ func TestLiveSessionLogsAsOneRowWithItsDelegations(t *testing.T) {
 
 func TestLiveSessionEndingOnARefusalKeepsItsRow(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 
 	_, _, err = plugin.PreLLMHook(liveUnitCtx("bfsess-2", "unit-1", "voice", true, false), liveStartRequest("gpt-live-1"))
@@ -233,7 +237,7 @@ func TestLiveSessionEndingOnARefusalKeepsItsRow(t *testing.T) {
 
 func TestLiveSessionRowStaysSuccessfulWhenADelegationFails(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 
 	_, _, err = plugin.PreLLMHook(liveUnitCtx("bfsess-5", "unit-1", "voice", true, false), liveStartRequest("gpt-live-1"))
@@ -271,7 +275,7 @@ func TestLiveSessionRowStaysSuccessfulWhenADelegationFails(t *testing.T) {
 
 func TestLiveSessionPendingEntryOutlivesIdleEviction(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 
 	// Two sessions admitted long before the TTL: one keeps closing units, the other went silent.
@@ -315,7 +319,7 @@ func TestLiveSessionPendingEntryOutlivesIdleEviction(t *testing.T) {
 
 func TestLiveContentDownloadLogsItsOwnRow(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 
 	// A recording download is an ordinary request like a file download, with the provider's
@@ -356,7 +360,7 @@ func TestLiveContentDownloadLogsItsOwnRow(t *testing.T) {
 // looking like a call where nothing was said.
 func TestLiveSessionRowFollowsTheContentPolicy(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 
 	hidden := func(sessionID, requestID string, start, end bool) *schemas.BifrostContext {
@@ -385,7 +389,7 @@ func TestLiveSessionRowFollowsTheContentPolicy(t *testing.T) {
 // context the meter stamps, instead of writing neither.
 func TestLiveSessionAbortedRowKeepsItsSessionFacts(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 
 	_, _, err = plugin.PreLLMHook(liveUnitCtx("bfsess-aborted", "unit-1", "voice", true, false), liveStartRequest("gpt-live-1"))
@@ -411,10 +415,10 @@ func TestLiveSessionAbortedRowKeepsItsSessionFacts(t *testing.T) {
 func TestLiveSessionSetupFailureKeepsBilledUsage(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pricing.json")
 	require.NoError(t, os.WriteFile(path, []byte(`{"gpt-live-1":{"provider":"openai","mode":"live","input_cost_per_second":0.001}}`), 0o600))
-	ds := datasheet.New(nil, testLogger{}, datasheet.Config{URL: "file://" + path})
+	ds := datasheetForTest(t, nil, testLogger{}, datasheet.Config{URL: "file://" + path})
 	require.NoError(t, ds.LoadFromURLIntoMemory(context.Background()))
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, modelcatalog.NewTestCatalogWithDatasheet(ds), nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), catalogWithDatasheetForTest(t, ds), nil)
 	require.NoError(t, err)
 
 	_, _, err = plugin.PreLLMHook(liveUnitCtx("bfsess-billed-abort", "voice-1", "voice", true, false), liveStartRequest("gpt-live-1"))
@@ -468,7 +472,7 @@ func TestLiveSessionTerminalBackendFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newTestStore(t)
-			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 			require.NoError(t, err)
 			_, _, err = plugin.PreLLMHook(liveUnitCtx("bfsess-failed", "voice-1", "voice", true, false), liveStartRequest("gpt-live-1"))
 			require.NoError(t, err)
@@ -501,4 +505,69 @@ func TestLiveSessionTerminalBackendFailure(t *testing.T) {
 			assert.Empty(t, row.LiveSessionParsed.Delegations[1].Error)
 		})
 	}
+}
+
+// A sideband is logged as a request of its own, like a download: it names the provider session it
+// joined and the keys it attached with, carries how long it stayed, and never folds into the
+// session's row.
+func TestLiveSidebandIsLoggedAsItsOwnRow(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	require.NoError(t, err)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "sb-1")
+	ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, "key-1")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
+	ctx.SetValue(schemas.BifrostContextKeyRealtimeProviderSessionID, "live_abc")
+	req := &schemas.BifrostRequest{RequestType: schemas.LiveSidebandRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI}}
+	_, _, err = plugin.PreLLMHook(ctx, req)
+	require.NoError(t, err)
+	resp := &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+		Object:      "live.sideband",
+		ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.LiveSidebandRequest, Provider: schemas.OpenAI, Latency: 1234},
+	}}
+	_, _, err = plugin.PostLLMHook(ctx, resp, nil)
+	require.NoError(t, err)
+	require.NoError(t, plugin.Cleanup())
+
+	row, err := store.FindByID(context.Background(), "sb-1")
+	require.NoError(t, err)
+	assert.Equal(t, string(schemas.LiveSidebandRequest), row.Object)
+	assert.Equal(t, logStatusSuccess, row.Status)
+	assert.Equal(t, "openai", row.Provider)
+	assert.Equal(t, "key-1", row.SelectedKeyID)
+	require.NotNil(t, row.VirtualKeyID)
+	assert.Equal(t, "vk-1", *row.VirtualKeyID)
+	assert.Equal(t, "live_abc", row.MetadataParsed["provider_session_id"])
+	require.NotNil(t, row.Latency)
+	assert.EqualValues(t, 1234, *row.Latency)
+	assert.Nil(t, row.LiveSessionParsed, "a sideband is not a session")
+}
+
+// TestLiveSessionRowKeepsVirtualKeyMetadata: a live session row is built by buildLiveSessionEntry,
+// not the PostLLMHook tail, so the realtime merge there must not overwrite the virtual key's
+// metadata on a key collision (realtime_transport here), and the key's other entries must land.
+func TestLiveSessionRowKeepsVirtualKeyMetadata(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	require.NoError(t, err)
+
+	vkMetadata := map[string]string{"cost_center": "cc-live", "realtime_transport": "vk-wins"}
+	withVK := func(ctx *schemas.BifrostContext) *schemas.BifrostContext {
+		ctx.SetValue(virtualKeyMetadataContextKey, vkMetadata)
+		return ctx
+	}
+
+	_, _, err = plugin.PreLLMHook(withVK(liveUnitCtx("bfsess-vk", "unit-1", "voice", true, false)), liveStartRequest("gpt-live-1"))
+	require.NoError(t, err)
+	session := &schemas.LiveSessionLog{Transport: "websocket", ProviderSessionID: "live_vk"}
+	_, _, err = plugin.PostLLMHook(withVK(liveUnitCtx("bfsess-vk", "unit-1", "voice", false, true)), liveVoiceResponse(5, session), nil)
+	require.NoError(t, err)
+	require.NoError(t, plugin.Cleanup())
+
+	row, err := store.FindByID(context.Background(), "bfsess-vk")
+	require.NoError(t, err)
+	require.NotNil(t, row.MetadataParsed)
+	assert.Equal(t, "cc-live", row.MetadataParsed["cost_center"], "the key's metadata lands on the session row")
+	assert.Equal(t, "vk-wins", row.MetadataParsed["realtime_transport"], "the key's value beats the realtime merge")
 }

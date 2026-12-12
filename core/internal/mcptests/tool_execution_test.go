@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -609,7 +610,9 @@ func TestToolExecutionMultipleClients(t *testing.T) {
 // PROVIDER-INJECTED TOOL TESTS
 // =============================================================================
 
-const injectedSearchTool = "bifrostInternal-web_search"
+// injectedSearchTool is the name the model sees for the injected search tool. The MCP
+// tool behind it is bifrostInternal-web_search.
+const injectedSearchTool = "web_search"
 
 // fakeOpenAI answers /v1/chat/completions from a script and records every body it got.
 type fakeOpenAI struct {
@@ -695,6 +698,7 @@ func chatCompletionJSON(content string, finish string, toolCall string) string {
 type injectedToolsAccount struct {
 	provider schemas.ModelProvider
 	baseURL  string
+	tools    []schemas.InjectedTool // nil means the single web_search row
 }
 
 func (a *injectedToolsAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
@@ -709,13 +713,30 @@ func (a *injectedToolsAccount) GetConfigForProvider(provider schemas.ModelProvid
 	network := schemas.DefaultNetworkConfig
 	network.BaseURL = a.baseURL
 	network.MaxRetries = 0
+	tools := a.tools
+	if tools == nil {
+		tools = []schemas.InjectedTool{{Name: injectedSearchTool, MCPClientName: "bifrostInternal", ToolName: "web_search"}}
+	}
 	return &schemas.ProviderConfig{
 		NetworkConfig:            network,
 		ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
-		InjectedTools: &schemas.InjectedToolsConfig{
-			WebSearch: &schemas.InjectedToolRef{MCPClientName: "bifrostInternal", ToolName: "web_search"},
-		},
+		InjectedTools:            tools,
 	}, nil
+}
+
+// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+func (a *injectedToolsAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClient finds no MCP client: this account configures none.
+func (a *injectedToolsAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (a *injectedToolsAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
 }
 
 func setupInjectedToolsBifrost(t *testing.T, fake *fakeOpenAI, searches *[]string) *bifrost.Bifrost {
@@ -826,6 +847,74 @@ func TestInjectedWebSearch_ClientToolCallsPassThrough(t *testing.T) {
 	assert.Equal(t, []string{"get_weather", injectedSearchTool}, fake.toolNames(0))
 	require.Len(t, resp.Choices[0].Message.ToolCalls, 1, "a client tool call goes back to the client")
 	assert.Equal(t, "get_weather", *resp.Choices[0].Message.ToolCalls[0].Function.Name)
+}
+
+// TestInjectedTools_SeveralToolsUnderTheirOwnNames configures two injected tools, one
+// of them not a search. Each reaches the model under its configured name, a turn that
+// calls both runs both MCP tools, and the client's web_search_options are kept because
+// no row is named web_search.
+func TestInjectedTools_SeveralToolsUnderTheirOwnNames(t *testing.T) {
+	twoCalls, _ := json.Marshal(map[string]any{
+		"id": "chatcmpl-1", "object": "chat.completion", "created": 1, "model": "gpt-4o",
+		"choices": []any{map[string]any{"index": 0, "finish_reason": "tool_calls", "message": map[string]any{
+			"role": "assistant", "content": nil,
+			"tool_calls": []any{
+				map[string]any{"id": "call_1", "type": "function", "function": map[string]any{"name": "lookup", "arguments": `{"query":"paris"}`}},
+				map[string]any{"id": "call_2", "type": "function", "function": map[string]any{"name": "read_page", "arguments": `{"url":"https://example.com"}`}},
+			},
+		}}},
+		"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+	})
+	fake := &fakeOpenAI{replies: []string{string(twoCalls), chatCompletionJSON("Done.", "stop", "")}}
+	server := httptest.NewServer(fake)
+	t.Cleanup(server.Close)
+
+	b, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: &injectedToolsAccount{provider: schemas.OpenAI, baseURL: server.URL, tools: []schemas.InjectedTool{
+			{Name: "lookup", MCPClientName: "bifrostInternal", ToolName: "web_search"},
+			{Name: "read_page", MCPClientName: "bifrostInternal", ToolName: "fetch_url"},
+		}},
+		Logger:    bifrost.NewDefaultLogger(schemas.LogLevelError),
+		MCPConfig: &schemas.MCPConfig{ToolManagerConfig: &schemas.MCPToolManagerConfig{DisableAutoToolInject: true}},
+	})
+	require.NoError(t, err)
+	t.Cleanup(b.Shutdown)
+
+	var mu sync.Mutex
+	var ran []string
+	register := func(name, param string) {
+		schema := schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{
+			Name: name,
+			Parameters: &schemas.ToolFunctionParameters{
+				Type:       "object",
+				Properties: schemas.NewOrderedMapFromPairs(schemas.KV(param, map[string]any{"type": "string"})),
+			},
+		}}
+		require.NoError(t, b.RegisterMCPTool(name, name, func(args any) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			ran = append(ran, name+":"+args.(map[string]any)[param].(string))
+			return "ok", nil
+		}, schema))
+	}
+	register("web_search", "query")
+	register("fetch_url", "url")
+
+	resp, bifrostErr := b.ChatCompletionRequest(createTestContext(), &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o",
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Go")}}},
+		Params:   &schemas.ChatParameters{WebSearchOptions: &schemas.ChatWebSearchOptions{}},
+	})
+
+	require.Nil(t, bifrostErr, "%v", bifrostErr)
+	assert.Equal(t, []string{"lookup", "read_page"}, fake.toolNames(0))
+	assert.Contains(t, fake.requests()[0], "web_search_options", "only a row named web_search replaces native web search")
+	mu.Lock()
+	assert.ElementsMatch(t, []string{"web_search:paris", "fetch_url:https://example.com"}, ran, "each name ran its own MCP tool")
+	mu.Unlock()
+	assert.Equal(t, "Done.", *resp.Choices[0].Message.Content.ContentStr)
+	assert.Len(t, fake.requests(), 2)
 }
 
 // sseChat renders chat completion chunks as an OpenAI SSE body.
@@ -1501,6 +1590,21 @@ func (a *retryingInjectedAccount) GetConfigForProvider(provider schemas.ModelPro
 	return config, nil
 }
 
+// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+func (a *retryingInjectedAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClient finds no MCP client: this account configures none.
+func (a *retryingInjectedAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (a *retryingInjectedAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
 // TestInjectedWebSearch_RetryDoesNotReplayTools pins that a retryable failure after the
 // injected tool ran ends the request instead of restarting the loop: the search (a side
 // effect) runs once, the first turn is not sent again, and the error bills that turn.
@@ -1550,4 +1654,109 @@ func TestInjectedWebSearch_RetryDoesNotReplayTools(t *testing.T) {
 	assert.Equal(t, 2, requests, "turn 1 is not replayed: one tool-call turn, one failed turn")
 	require.NotNil(t, bifrostErr.ExtraFields.BilledUsage, "the failure bills the finished turn")
 	assert.Equal(t, 10, bifrostErr.ExtraFields.BilledUsage.PromptTokens)
+}
+
+// TestToolExecution_InputRequiredUpstream runs Bifrost against a real server whose tools ask for
+// input mid-call (examples/mcps/input-required-server). A gateway caller that can answer gets each
+// request unchanged and completes the call on its retry; anyone else gets a clear error, except a
+// "retry later" answer, which Bifrost retries itself.
+func TestToolExecution_InputRequiredUpstream(t *testing.T) {
+	url := startInputRequiredServer(t)
+	form := &mcpgo.ClientCapabilities{Elicitation: &mcpgo.ElicitationCapability{}}
+	formAndURL := &mcpgo.ClientCapabilities{Elicitation: &mcpgo.ElicitationCapability{Form: &struct{}{}, URL: &struct{}{}}}
+	accept := func(content map[string]any) mcpgo.InputResponse {
+		return mcpgo.NewElicitationInputResponse(mcpgo.ElicitationResult{ElicitationResponse: mcpgo.ElicitationResponse{
+			Action: mcpgo.ElicitationResponseActionAccept, Content: content,
+		}})
+	}
+
+	for _, sticky := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sticky=%t", sticky), func(t *testing.T) {
+			cfg := GetSampleHTTPClientConfig(url)
+			cfg.ID, cfg.Name = fmt.Sprintf("input_required_%t", sticky), "inputs"
+			cfg.NeedsSessionStickiness = schemas.Ptr(sticky)
+			manager := setupMCPManager(t, cfg)
+
+			call := func(t *testing.T, tool string, caller *mcpgo.ClientCapabilities, resume *mcpgo.MultiRoundTripParams) (*schemas.ChatMessage, *schemas.BifrostError) {
+				t.Helper()
+				ctx, cancel := CreateTestContextWithCustomTimeout(30 * time.Second)
+				t.Cleanup(cancel)
+				if caller != nil {
+					ctx.SetValue(schemas.BifrostContextKeyMCPCallerCapabilities, caller)
+				}
+				if resume != nil {
+					ctx.SetValue(schemas.BifrostContextKeyMCPInputResumption, resume)
+				}
+				name := "inputs-" + tool
+				return manager.ExecuteChatTool(ctx, &schemas.ChatAssistantMessageToolCall{
+					Function: schemas.ChatAssistantMessageToolCallFunction{Name: &name, Arguments: "{}"},
+				})
+			}
+			text := func(t *testing.T, msg *schemas.ChatMessage) string {
+				t.Helper()
+				require.NotNil(t, msg)
+				require.NotNil(t, msg.Content)
+				require.NotNil(t, msg.Content.ContentStr)
+				return *msg.Content.ContentStr
+			}
+			inputRequired := func(t *testing.T, msg *schemas.ChatMessage, bErr *schemas.BifrostError) *mcpgo.CallToolResult {
+				t.Helper()
+				require.Nil(t, bErr)
+				result := msg.ChatToolMessage.MCPResult(msg.Content)
+				require.NotNil(t, result, "the upstream result must reach the caller unchanged")
+				require.True(t, result.NeedsInput())
+				return result
+			}
+
+			t.Run("no gateway caller", func(t *testing.T) {
+				_, bErr := call(t, "ask_environment", nil, nil)
+				require.NotNil(t, bErr)
+				assert.Contains(t, bErr.Error.Message, "input from the user (elicitation)")
+				msg, bErr := call(t, "busy", nil, nil)
+				require.Nil(t, bErr, "Bifrost retries a retry-later answer itself")
+				assert.Equal(t, "done after retry", text(t, msg))
+			})
+
+			t.Run("form elicitation is answered through the caller", func(t *testing.T) {
+				first, bErr := call(t, "ask_environment", form, nil)
+				result := inputRequired(t, first, bErr)
+				require.Contains(t, result.InputRequests, "environment")
+				msg, bErr := call(t, "ask_environment", form, &mcpgo.MultiRoundTripParams{
+					InputResponses: mcpgo.InputResponses{"environment": accept(map[string]any{"environment": "staging"})},
+					RequestState:   result.RequestState,
+				})
+				require.Nil(t, bErr)
+				assert.Equal(t, "deployed to staging", text(t, msg))
+			})
+
+			t.Run("url elicitation needs a caller that declared url mode", func(t *testing.T) {
+				_, bErr := call(t, "connect_account", form, nil)
+				require.NotNil(t, bErr)
+				assert.Contains(t, bErr.Error.Message, "https://example.com/connect")
+				first, bErr := call(t, "connect_account", formAndURL, nil)
+				result := inputRequired(t, first, bErr)
+				msg, bErr := call(t, "connect_account", formAndURL, &mcpgo.MultiRoundTripParams{
+					InputResponses: mcpgo.InputResponses{"connect": accept(nil)},
+					RequestState:   result.RequestState,
+				})
+				require.Nil(t, bErr)
+				assert.Equal(t, "account connected", text(t, msg))
+			})
+
+			t.Run("sampling is not relayed", func(t *testing.T) {
+				_, bErr := call(t, "summarize", formAndURL, nil)
+				require.NotNil(t, bErr)
+				assert.Contains(t, bErr.Error.Message, "an LLM completion (sampling)")
+			})
+
+			t.Run("retry later reaches the caller", func(t *testing.T) {
+				first, bErr := call(t, "busy", form, nil)
+				result := inputRequired(t, first, bErr)
+				assert.Empty(t, result.InputRequests)
+				msg, bErr := call(t, "busy", form, &mcpgo.MultiRoundTripParams{RequestState: result.RequestState})
+				require.Nil(t, bErr)
+				assert.Equal(t, "done after retry", text(t, msg))
+			})
+		})
+	}
 }

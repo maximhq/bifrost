@@ -19,8 +19,8 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/logstore"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
-	bifrostServer "github.com/maximhq/bifrost/transports/bifrost-http/server"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	bifrostServer "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
 )
 
 // RunMigrateOffload is the entry point for `bifrost migrate-offload`. It
