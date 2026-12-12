@@ -341,6 +341,9 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		schemas.Cloudflare: {withKey("k-cloudflare", func(k *schemas.Key) {
 			k.CloudflareKeyConfig = &schemas.CloudflareKeyConfig{AccountID: *secret("account")}
 		})},
+		schemas.CoreWeaveForge: {withKey("k-coreweave-forge", func(k *schemas.Key) {
+			k.CoreWeaveForgeKeyConfig = &schemas.CoreWeaveForgeKeyConfig{Project: "team/project"}
+		})},
 		schemas.Anthropic: {withKey("k-anthropic", func(k *schemas.Key) {
 			k.AnthropicKeyConfig = &schemas.AnthropicKeyConfig{WorkloadIdentity: &schemas.AnthropicWorkloadIdentityConfig{
 				FederationRuleID: *secret("fdrl_1"), OrganizationID: *secret("org"), ServiceAccountID: *secret("svac_1"),
