@@ -1092,6 +1092,277 @@ test("routing-wiring: the alias-collision case checks each key's alias target on
   assert.deepStrictEqual([...pinned].sort(), ["k1-{{run_id}}", "k2-{{run_id}}"]);
 });
 
+const catalogWiring = JSON.parse(readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"));
+
+const semanticWiring = JSON.parse(readFileSync(join(here, "bifrost-semantic-cache-wiring.postman_collection.json"), "utf8"));
+
+test("wiring: validate the whole provider list before scheduling a purge", () => {
+  for (const collection of [catalogWiring, routingWiring, semanticWiring]) {
+    const check = new Function("pm", listenScript(collection.item[0].item[0], "test"));
+    const verify = (providers, disposable, responseCode = 200) => {
+      const { pm, state, vars } = sandbox({ responseBody: JSON.stringify({ providers }), responseCode });
+      pm.expect = (actual) => ({ to: { equal: (expected) => assert.equal(actual, expected) } });
+      pm.environment = { get: () => disposable };
+      pm.execution.setNextRequest = (name) => { state.next = name; };
+      return { run: () => check(pm), state, vars };
+    };
+    for (const invalid of [null, {}, { name: " " }, { name: 12 }, { name: ".." }]) {
+      const result = verify([{ name: "gnani" }, invalid], "1");
+      assert.throws(result.run, /provider name/);
+      assert.equal(result.state.next, null);
+      assert.equal(result.vars.__purge_target, undefined);
+    }
+    const empty = verify([]);
+    empty.run();
+    assert.strictEqual(empty.state.next, undefined);
+    const external = verify([{ name: "gnani" }]);
+    external.run();
+    assert.strictEqual(external.state.next, null);
+    assert.equal(external.state.tests.at(-1).passed, false);
+    const failed = verify([{ name: "gnani" }], "1", 503);
+    failed.run();
+    assert.equal(failed.state.tests[0].passed, false);
+    assert.equal(failed.state.next, null);
+    assert.equal(failed.vars.__purge_target, undefined);
+    const owned = verify([{ name: "gnani" }], "1");
+    owned.run();
+    assert.equal(owned.vars.__purge_target, "gnani");
+    const encoded = verify([{ name: "test~provider" }, { name: "a,b #1" }], "1");
+    encoded.run();
+    assert.equal(encoded.vars.__purge_target, "test~provider");
+    assert.equal(encoded.vars.__purge_queue, "a%2Cb%20%231");
+  }
+});
+
+test("wiring: a lost list or delete response blocks scenario requests", () => {
+  for (const collection of [catalogWiring, routingWiring, semanticWiring]) {
+    for (const step of collection.item[0].item) {
+      const { pm, state } = sandbox({ variables: { run_id: "run7", __purge_target: "gnani" } });
+      delete pm.response;
+      pm.execution.setNextRequest = (name) => { state.next = name; };
+      new Function("pm", listenScript(step, "prerequest"))(pm);
+      assert.equal(state.skipped, false);
+      new Function("pm", listenScript(collection, "prerequest"))(pm);
+      assert.equal(state.skipped, true);
+      assert.equal(state.next, null);
+    }
+  }
+});
+
+test("semantic cache: namespaces retain the runner's full cleanup seed independently of provider names", () => {
+  const seed = "scw179700000012345";
+  const { pm, vars } = sandbox({ variables: { e2e_seed_prefix: seed + "-weaviate" } });
+  pm.variables.replaceIn = () => "12345678-1234-4567-8901-123456789abc";
+  new Function("pm", listenScript(semanticWiring, "prerequest"))(pm);
+  assert.ok(vars.run_id.length <= 12);
+  assert.ok(vars.ns.startsWith(seed + "weaviate"));
+  assert.match(vars.ns, /^[a-zA-Z0-9]+$/);
+});
+
+test("wiring: generated provider names fit the PostgreSQL column and stay distinct", () => {
+  for (const collection of [catalogWiring, routingWiring]) {
+    for (const seed of ["", "sqlstate-".repeat(40)]) {
+      const { pm, vars } = sandbox({ variables: { e2e_seed_prefix: seed } });
+      pm.environment = { get: () => undefined };
+      pm.variables.replaceIn = (v) => v === "{{$guid}}" ? "12345678-1234-4567-8901-123456789abc" : v;
+      pm.request.url = { getPath: () => "/v1" };
+      new Function("pm", listenScript(collection, "prerequest"))(pm);
+      const names = new Set();
+      for (const { request } of wiringRequests(collection)) {
+        if (request.method !== "POST" || !request.url.raw.endsWith("/api/providers")) continue;
+        const name = JSON.parse(request.body.raw).provider;
+        if (!name.includes("{{run_id}}")) continue;
+        const resolved = name.replace("{{run_id}}", vars.run_id);
+        assert.ok(resolved.length <= 50, resolved);
+        assert.ok(!names.has(resolved), resolved);
+        names.add(resolved);
+      }
+      assert.ok(names.size > 0);
+    }
+  }
+});
+
+test("catalog-wiring: the native model list includes exactly the supported alias and its target", () => {
+  const folder = catalogWiring.item.find((item) => item.name.startsWith("Gnani lists concrete aliases"));
+  const row = folder.item.find((item) => item.name.includes("provider expands only the alias"));
+  const target = { id: "gnani/catalog-run7-evon", alias: "evon-V3.5" };
+  for (const [data, valid] of [
+    [[target], true],
+    [[{ ...target, id: "gnani/catalog-other-evon" }], false],
+    [[target, { id: "gnani/catalog-run7-unknown", alias: "unknown-v3.5" }], false],
+    [[{ ...target, alias: "unknown-V3.5" }], false],
+    [[{ ...target, alias: "evon-v3.5" }], false],
+  ]) {
+    const { pm, state } = sandbox({ responseBody: JSON.stringify({ data }), variables: { run_id: "run7" } });
+    pm.variables.replaceIn = (s) => s.replace("{{run_id}}", pm.variables.get("run_id"));
+    pm.expect = (actual) => ({ to: { have: { deep: { members: (expected) => assert.deepEqual(actual.toSorted(), expected.toSorted()) } } } });
+    pm.execution.setNextRequest = (name) => { state.next = name; };
+    new Function("pm", listenScript(row, "test"))(pm);
+    assert.deepEqual(state.tests.map((test) => test.passed), [valid]);
+    assert.equal(state.next, valid ? undefined : folder.item.at(-1).item[0].name);
+  }
+  const direct = folder.item.find((item) => item.name.includes("provider excludes the blacklisted alias"));
+  for (const alias of [undefined, null, "", "evon-v3.5"]) {
+    const data = [{ id: "gnani/evon-v3.5", alias }];
+    const { pm, state } = sandbox({ responseBody: JSON.stringify({ data }) });
+    pm.variables.replaceIn = (s) => s;
+    pm.expect = (actual) => ({ to: { have: { deep: { members: (expected) => assert.deepStrictEqual(actual, expected) } } } });
+    pm.execution.setNextRequest = (name) => { state.next = name; };
+    new Function("pm", listenScript(direct, "test"))(pm);
+    assert.strictEqual(state.tests[0].passed, alias == null, "alias " + JSON.stringify(alias));
+    assert.equal(state.next, alias == null ? undefined : folder.item.at(-1).item[0].name);
+  }
+  const { pm, state } = sandbox({ responseCode: 502, responseBody: "gateway unavailable" });
+  pm.execution.setNextRequest = (name) => { state.next = name; };
+  new Function("pm", listenScript(row, "test"))(pm);
+  assert.match(state.tests[0].err.message, /502.*gateway unavailable/);
+  assert.equal(state.next, folder.item.at(-1).item[0].name);
+});
+
+test("catalog-wiring: Gnani mutations require the exact model list, including an explicit empty list", () => {
+  for (const [label, expected] of [
+    ["removing the provider clears its catalog entries", []],
+    ["removing the provider clears its model details", []],
+    ["model gone while disabled", []],
+    ["details omit the disabled key", []],
+    ["details restore the re-enabled key", ["evon-v3.5"]],
+    ["catalog lists union of both keys' models", ["evon-v3.5", "catwiring-gnani-sibling-run7"]],
+  ]) {
+    const folder = catalogWiring.item.find((f) => f.item.some((r) => r.name.includes(label) && r.name.includes("[gnani-")));
+    const row = folder.item.find((r) => r.name.includes(label));
+    const models = expected.map((name) => ({ provider: "gnani", name }));
+    for (const [body, valid] of [[{ models }, true], [{}, false], [{ models: null }, false],
+      [{ models: [...models, { provider: "openai", name: "foreign" }] }, false],
+      [{ models: [...models, { provider: "gnani", name: "unexpected" }] }, false]]) {
+      const { pm, state } = sandbox({ responseBody: JSON.stringify(body) });
+      pm.variables.replaceIn = (s) => s.replace("{{run_id}}", "run7");
+      pm.info = { requestName: row.name };
+      pm.collectionVariables.set("__poll_" + row.name, "99");
+      pm.execution.setNextRequest = (name) => { state.next = name; };
+      new Function("pm", listenScript(row, "test"))(pm);
+      assert.deepEqual(state.tests.map((test) => test.passed), [valid], label);
+      assert.equal(state.next, valid ? undefined : folder.item.at(-1).item[0].name);
+    }
+  }
+});
+
+test("catalog-wiring: custom provider details reject foreign rows even while disabled", () => {
+  const folder = catalogWiring.item.find((item) => item.name.startsWith("Disabled key drops models, re-enable restores (openai)"));
+  const details = folder.item.filter((item) => item.name.includes("details "));
+  assert.equal(details.length, 2);
+  for (const row of details) {
+    const provider = JSON.parse(folder.item[0].request.body.raw).provider.replace("{{run_id}}", "run7");
+    const expected = row.name.includes("restore") ? [{ provider, name: "gpt-4o" }] : [];
+    for (const models of [expected, [...expected, { provider: "gemini", name: "foreign" }]]) {
+      const { pm, state } = sandbox({ responseBody: JSON.stringify({ models }), variables: { run_id: "run7" } });
+      pm.variables.replaceIn = (s) => s.replace("{{run_id}}", "run7");
+      pm.info = { requestName: row.name };
+      pm.collectionVariables.set("__poll_" + row.name, "99");
+      pm.execution.setNextRequest = (name) => { state.next = name; };
+      new Function("pm", listenScript(row, "test"))(pm);
+      assert.deepEqual(state.tests.map((t) => t.passed), [models === expected], row.name);
+      assert.equal(state.next, models === expected ? undefined : folder.item.at(-1).item[0].name);
+    }
+  }
+});
+
+test("native provider teardown distinguishes a saved create from a rejected create", () => {
+  for (const [collection, title] of [[catalogWiring, "Gnani lists concrete aliases"], [routingWiring, "Gnani routes a concrete regex alias"], [routingWiring, "Wildcard blacklist and key deletion"]]) {
+    const folder = collection.item.find((item) => item.name.startsWith(title));
+    const create = folder.item[0];
+    const cleanup = folder.item.at(-1).item[0];
+    for (const [responseCode, responseBody, saved, disposable] of [
+      [200, "{}", true], [201, "{}", true], [409, "{}", false], [500, '{"error":{"code":"saved_not_applied"}}', true],
+      [500, '{"error":{"code":"internal_error"}}', false], [500, "invalid JSON", false],
+      [504, "", false], [504, "", true, "1"], [409, "{}", false, "1"],
+      [null, "", false], [null, "", true, "1"],
+    ]) {
+      const owner = collection === catalogWiring ? "owns_provider_gnani-pattern-alias" : "owns_gnani";
+      const variables = responseCode === 409 ? { [owner]: "1" } : {};
+      const { pm, state } = sandbox({ responseCode, responseBody, variables });
+      pm.environment = { get: (name) => name === "wiring_disposable_gateway" ? disposable : undefined };
+      pm.expect = (allowed) => ({ to: { include: (code) => assert.ok(allowed.includes(code)) } });
+      pm.execution.setNextRequest = (name) => { state.next = name; };
+      new Function("pm", listenScript(create, "prerequest"))(pm);
+      const created = responseCode === 200 || responseCode === 201;
+      if (responseCode !== null) {
+        new Function("pm", listenScript(create, "test"))(pm);
+        assert.equal(state.tests[0].passed, created);
+        assert.equal(state.next, created ? undefined : cleanup.name);
+      }
+      for (const mutation of folder.item.filter((row) => row !== create && row.request?.method !== "GET" && row.request?.url.raw.includes("/api/providers/"))) {
+        state.skipped = false;
+        state.next = undefined;
+        new Function("pm", listenScript(mutation, "prerequest"))(pm);
+        assert.equal(state.skipped, !created, mutation.name);
+        assert.equal(state.next, created ? undefined : cleanup.name);
+      }
+      state.skipped = false;
+      if (created) {
+        pm.response.code = 400;
+        new Function("pm", listenScript(folder.item[1], "test"))(pm);
+        assert.equal(state.next, cleanup.name);
+      }
+      new Function("pm", listenScript(cleanup, "prerequest"))(pm);
+      assert.equal(state.skipped, !saved);
+    }
+  }
+});
+
+test("routing-wiring: a seed with quotes, backslashes and regex metacharacters produces a literal routable alias", () => {
+  const folder = routingWiring.item.find((item) => item.name.startsWith("Gnani routes a concrete regex alias"));
+  const { pm, vars } = sandbox({ variables: { gnaniConfigured: "1", e2e_seed_prefix: 'sqlstate+.\\x"y' } });
+  pm.request.url = { getPath: () => "/v1" };
+  pm.variables.replaceIn = (v) => v === "{{$guid}}" ? "12345678-1234-4567-8901-123456789abc" : v;
+  new Function("pm", listenScript(routingWiring, "prerequest"))(pm);
+  assert.match(vars.run_id, /^[a-z0-9-]+$/);
+  assert.doesNotMatch(vars.run_id, /sqlstate/i);
+  new Function("pm", listenScript(folder, "prerequest"))(pm);
+  const row = folder.item.find((item) => item.name.includes("add key k1"));
+  const body = JSON.parse(row.request.body.raw.replace(/{{(\w+)}}/g, (_, key) => vars[key]));
+  const [pattern] = Object.keys(body.aliases);
+  const alias = new RegExp(pattern.slice("regex:".length));
+  assert.deepStrictEqual(alias.exec(body.models[0])?.slice(1), ["evon"]);
+  assert.strictEqual(alias.test(body.models[0].replace(vars.run_id, "other")), false);
+});
+
+test("catalog-wiring: an alias must resolve through the expected Gnani key", () => {
+  const folder = catalogWiring.item.find((f) => f.name === "Alias resolves to underlying model at inference (gnani)");
+  const row = folder.item.find((item) => item.name.includes("alias resolves to underlying model"));
+  const route = { provider: "gnani", key: "catwiring-mc-gnani-alias-resolution-k1-run7", resolved_key_alias: { model_id: "evon-v3.5" } };
+  for (const routing_info of [route, undefined, { ...route, key: "other" }, { ...route, provider: "openai" }, { ...route, resolved_key_alias: undefined }]) {
+    const body = { choices: [{}], model: "evon-v3.5", extra_fields: { routing_info } };
+    const { pm, state } = sandbox({ responseBody: JSON.stringify(body) });
+    pm.variables.replaceIn = (s) => s.replace("{{run_id}}", "run7");
+    pm.execution.setNextRequest = (name) => { state.next = name; };
+    new Function("pm", listenScript(row, "test"))(pm);
+    assert.deepStrictEqual(state.tests.map((t) => t.passed), [routing_info === route]);
+    assert.strictEqual(state.next, routing_info === route ? undefined : folder.item.at(-1).item[0].name);
+  }
+});
+
+test("routing-wiring: a Gnani key refusal identifies the exact model and provider without a selected key", () => {
+  const row = requestsIn("Gnani routes a concrete regex alias").find((item) => item.name.includes("key rejects a direct request"));
+  const check = new Function("pm", listenScript(row, "test"));
+  const expected = { type: "no_key_supports_model", error: { message: "no keys found that support model: evon-v3.5" }, extra_fields: { provider: "gnani", routing_info: {} } };
+  const folder = routingWiring.item.find((item) => item.name.startsWith("Gnani routes a concrete regex alias"));
+  function verify(body, error, headerKey) {
+    const { pm, state } = sandbox({ responseCode: 400, responseBody: JSON.stringify(body) });
+    pm.variables.replaceIn = (value) => value;
+    pm.response.headers = { get: () => headerKey };
+    pm.execution.setNextRequest = (name) => { state.next = name; };
+    check(pm);
+    assert.deepStrictEqual(state.tests.map((test) => test.passed), [!error]);
+    if (error) assert.match(state.tests[0].err.message, error);
+    assert.strictEqual(state.next, error ? folder.item.at(-1).item[0].name : undefined);
+  }
+  verify(expected);
+  verify({ ...expected, error: { message: "no keys found that support model: another" } }, /error message/);
+  verify({ ...expected, extra_fields: { provider: "openai" } }, /error provider/);
+  verify({ ...expected, extra_fields: { provider: "gnani", routing_info: { key: "selected" } } }, /unexpected selected key/);
+  verify(expected, /unexpected selected key/, "selected");
+});
+
 // With two equal keys, n samples all land on one key one run in 2^(n-1): 8 samples fail one run in
 // 128, 24 about one in eight million.
 test("routing-wiring: the weighted key split takes enough samples that a fair split shows both keys", () => {
@@ -1099,15 +1370,15 @@ test("routing-wiring: the weighted key split takes enough samples that a fair sp
   assert.ok(samples.length >= 24, `only ${samples.length} samples`);
 });
 
-// routingWiringRequests lists every request of the routing-wiring collection, in order.
-function routingWiringRequests() {
+// List every request in collection order, including nested cleanup folders.
+function wiringRequests(collection) {
   const out = [];
   (function walk(items) {
     for (const item of items) {
       if (item.item) walk(item.item);
       else out.push(item);
     }
-  })(routingWiring.item);
+  })(collection.item);
   return out;
 }
 
@@ -1121,7 +1392,7 @@ function listenScript(item, listen) {
 // JSON.stringify that builds the body, never built up and changed field by field, so the payload's
 // field order is fixed (the repository's rule for E2E payloads).
 test("routing-wiring: a virtual key update builds its provider configs as literals", () => {
-  const updates = routingWiringRequests().filter((item) => listenScript(item, "prerequest").includes("provider_configs"));
+  const updates = wiringRequests(routingWiring).filter((item) => listenScript(item, "prerequest").includes("provider_configs"));
   assert.ok(updates.length > 0, "no virtual key update found");
   for (const item of updates) {
     const src = listenScript(item, "prerequest");
@@ -1146,7 +1417,7 @@ test("routing-wiring: a virtual key update builds its provider configs as litera
 // Every entry of a trail check's expectAbsent is resolved like its expectSubstrings, so an entry
 // naming the run's resources ({{run_id}}) is checked against what the trail really says.
 test("routing-wiring: a trail check resolves run variables in the lines it expects absent", () => {
-  const check = routingWiringRequests().find((item) => /var absent = \[/.test(listenScript(item, "test")));
+  const check = wiringRequests(routingWiring).find((item) => /var absent = \[/.test(listenScript(item, "test")));
   assert.ok(check, "no trail check with expectAbsent found");
   let src = listenScript(check, "test");
   const body = src.slice(src.indexOf("function assertNow() {") + "function assertNow() {".length, src.indexOf("\n}\nvar ok = true"));
