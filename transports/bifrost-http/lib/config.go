@@ -2329,6 +2329,9 @@ func processProvider(
 	if !providerCfgInFile.RawRequestResponseMode.IsValid() {
 		return fmt.Errorf("invalid raw_request_response_mode %q for provider %s: must be \"all\" or \"errors_only\"", providerCfgInFile.RawRequestResponseMode, provider)
 	}
+	if err := NormalizeProviderLabels(&providerCfgInFile); err != nil {
+		return err
+	}
 
 	baseProvider := provider
 	if providerCfgInFile.CustomProviderConfig != nil && providerCfgInFile.CustomProviderConfig.BaseProviderType != "" {
@@ -2381,6 +2384,12 @@ func processAuthoritativeProvider(
 	if !providerCfgInFile.RawRequestResponseMode.IsValid() {
 		logger.Warn("invalid raw_request_response_mode %q for provider %s (writing through): must be \"all\" or \"errors_only\"", providerCfgInFile.RawRequestResponseMode, provider)
 	}
+	// Invalid labels cannot be written through: the provider row would be refused and fail the
+	// whole sync. NormalizeProviderLabels clears only the invalid field, so a bad tag does not
+	// drop valid metadata (or the reverse); the rest of the provider is kept.
+	if err := NormalizeProviderLabels(&providerCfgInFile); err != nil {
+		logger.Warn("invalid metadata or tags for provider %s (dropping the invalid field): %v", provider, err)
+	}
 	baseProvider := provider
 	if providerCfgInFile.CustomProviderConfig != nil && providerCfgInFile.CustomProviderConfig.BaseProviderType != "" {
 		baseProvider = providerCfgInFile.CustomProviderConfig.BaseProviderType
@@ -2405,6 +2414,7 @@ func processAuthoritativeProvider(
 		keysInFile = mergeProviderKeys(provider, keysInFile, existingKeys)
 		providerCfgInFile.Status = existingCfg.Status
 		providerCfgInFile.Description = existingCfg.Description
+		keepStoredProviderLabels(&providerCfgInFile, existingCfg)
 	}
 	providers[provider] = providerCfgInFile
 	keys[provider] = keysInFile
@@ -2448,17 +2458,20 @@ func mergeProviderWithHash(
 		logger.Warn("provider %s has too many request_path_overrides to verify its stored config hash, syncing settings from config file and keeping API-added keys", provider)
 		noteConfigFileApplied("provider", string(provider))
 		keysInConfigStore[provider] = reconcileProviderKeys(provider, keysInFile, existingKeys)
+		keepStoredProviderLabels(&providerCfgInFile, existingCfg)
 		providersInConfigStore[provider] = providerCfgInFile
 	} else if !hashMatches {
 		// Hash mismatch - config.json was changed, sync from file
 		logger.Debug("config hash mismatch for provider %s, syncing from config file", provider)
 		noteConfigFileApplied("provider", string(provider))
 		keysInConfigStore[provider] = mergeProviderKeys(provider, keysInFile, existingKeys)
+		keepStoredProviderLabels(&providerCfgInFile, existingCfg)
 		providersInConfigStore[provider] = providerCfgInFile
 	} else {
 		// Provider hash matches - but still check individual keys
 		logger.Debug("config hash matches for provider %s, checking individual keys", provider)
 		keysInConfigStore[provider] = reconcileProviderKeys(provider, keysInFile, existingKeys)
+		applyExplicitProviderLabelClears(&existingCfg, providerCfgInFile)
 		providersInConfigStore[provider] = existingCfg
 	}
 }
@@ -10628,6 +10641,75 @@ func ValidateCustomProvider(config configstore.ProviderConfig, provider schemas.
 	}
 
 	return nil
+}
+
+// NormalizeProviderLabels validates a provider's metadata and normalizes its tags in place
+// (trimmed, de-duplicated, sorted), using the same rules the config store applies on save, so
+// the config hash is computed from what will be stored. The two fields are checked
+// independently: a field that fails is cleared and the other is kept, so a caller that drops
+// invalid labels instead of rejecting the provider loses only the invalid one. The returned
+// error is the metadata error if there is one, otherwise the tags error.
+//
+// A field that is absent (nil) stays nil, which means "keep the stored labels". A field that is
+// present but empty ({} or []) stays an explicit empty value, which clears them; an invalid
+// field that is cleared becomes nil (keep).
+func NormalizeProviderLabels(config *configstore.ProviderConfig) error {
+	var firstErr error
+	metadataSet := config.Metadata != nil
+	if err := configstoreTables.ValidateMetadata(config.Metadata, nil); err != nil {
+		firstErr = err
+		config.Metadata = nil
+		metadataSet = false
+	}
+	if len(config.Metadata) == 0 {
+		config.Metadata = nil
+		if metadataSet {
+			config.Metadata = map[string]string{}
+		}
+	}
+	tagsSet := config.Tags != nil
+	tags, err := configstoreTables.NormalizeTags(config.Tags)
+	if err != nil {
+		if firstErr == nil {
+			firstErr = err
+		}
+		tags = nil
+		tagsSet = false
+	}
+	if len(tags) == 0 {
+		tags = nil
+		if tagsSet {
+			tags = []string{}
+		}
+	}
+	config.Tags = tags
+	return firstErr
+}
+
+// keepStoredProviderLabels fills labels the config.json entry leaves out (nil) from the stored
+// provider, so a sync does not erase labels set through the API or UI. Explicit empty values in
+// the file are left alone and clear the stored labels.
+func keepStoredProviderLabels(fromFile *configstore.ProviderConfig, stored configstore.ProviderConfig) {
+	if fromFile.Metadata == nil {
+		fromFile.Metadata = stored.Metadata
+	}
+	if fromFile.Tags == nil {
+		fromFile.Tags = stored.Tags
+	}
+}
+
+// applyExplicitProviderLabelClears applies the file's explicit empty labels ({} or []) to the
+// stored provider. Labels are hashed only when non-empty, so adding "metadata": {} or "tags": []
+// to a file that omitted them leaves the config hash unchanged; without this the hash-match path
+// would keep the stored labels and silently ignore the clear. Omitted (nil) labels keep the
+// stored value, as on the hash-mismatch path.
+func applyExplicitProviderLabelClears(stored *configstore.ProviderConfig, fromFile configstore.ProviderConfig) {
+	if fromFile.Metadata != nil && len(fromFile.Metadata) == 0 && len(stored.Metadata) > 0 {
+		stored.Metadata = map[string]string{}
+	}
+	if fromFile.Tags != nil && len(fromFile.Tags) == 0 && len(stored.Tags) > 0 {
+		stored.Tags = []string{}
+	}
 }
 
 // PromptCacheTTLExtended is the only explicit prompt-cache TTL the gateway accepts.

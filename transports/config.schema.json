@@ -10101,9 +10101,36 @@
         }
       ]
     },
+    "provider_metadata": {
+      "type": "object",
+      "description": "Custom key/value metadata for this provider (for example owner, region, cost_center). Keys may contain letters, digits, '.', '_' and '-' (max 256 characters); values are strings of at most 512 characters; at most 50 entries.",
+      "maxProperties": 50,
+      "propertyNames": {
+        "pattern": "^[a-zA-Z0-9._-]{1,256}$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 512
+      }
+    },
+    "tags": {
+      "type": "array",
+      "description": "Free-form labels (for example prod, eu, approved-for-pii). Each tag is 1-64 characters of letters, digits, '.', '_' and '-' after surrounding whitespace is trimmed; at most 50 tags. Tags are trimmed, de-duplicated and sorted when the config is loaded.",
+      "maxItems": 50,
+      "items": {
+        "type": "string",
+        "pattern": "^\\s*[a-zA-Z0-9._-]{1,64}\\s*$"
+      }
+    },
     "provider": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "keys": {
           "type": "array",
           "items": {
@@ -10168,6 +10195,12 @@
     "provider_with_bedrock_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10226,6 +10259,12 @@
     "provider_with_bedrock_mantle_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10284,6 +10323,12 @@
     "provider_with_sagemaker_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10342,6 +10387,12 @@
     "provider_with_vllm_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10400,6 +10451,12 @@
     "provider_with_replicate_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10458,6 +10515,12 @@
     "provider_with_databricks_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10516,6 +10579,12 @@
     "provider_with_azure_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10574,6 +10643,12 @@
     "provider_with_github_copilot_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10632,6 +10707,12 @@
     "provider_with_vertex_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10690,6 +10771,12 @@
     "provider_with_ollama_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10745,6 +10832,12 @@
     "provider_with_sgl_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10800,6 +10893,12 @@
     "provider_with_cloudflare_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10855,6 +10954,12 @@
     "provider_with_deepseek_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10913,6 +11018,12 @@
     "provider_with_fireworks_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",

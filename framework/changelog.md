@@ -29,3 +29,4 @@
 - fix: jobaccounting - Seedance video settlements record output tokens
 - fix: openapimcp - every tool argument gets a name clients accept
 - chore: upgraded Go to 1.27.4 and core to v1.16.0
+- feat: configstore - providers carry metadata and tags, models carry tags (shared label validation, migrated, included in the provider config hash only when set) (thanks [@jimseiwert](https://github.com/jimseiwert)!)
