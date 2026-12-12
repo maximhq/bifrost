@@ -536,6 +536,11 @@ function expandScenario(sc) {
         if (step.pinKey) {
           headers.push({ key: "x-bf-api-key-id", value: keyId(step.pinKey) });
         }
+        // headers adds what a particular client sends, such as a CLI's user agent and its own
+        // credential (Claude Code's subscription token on /anthropic).
+        if (step.headers) {
+          headers.push(...step.headers);
+        }
         const body = {
           // bareModel routes without a provider prefix so an upstream routing
           // layer (governance LB) resolves the provider. routeRef targets a
@@ -1216,6 +1221,29 @@ const SCENARIOS = [
       { type: "addProvider", ref: "b", providerType: "openai", keys: [key({ id: "kb", models: ["catwiring-mce04-{{run_id}}"], aliases: { "catwiring-mce04-{{run_id}}": MODEL_B } })] },
       { type: "route", endpoint: "anthropic", model: "catwiring-mce04-{{run_id}}", bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["self", "b"], label: "/anthropic resolves the alias to one of the two providers (Messages-shaped 200)" },
       { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["[model-catalog]", "No provider specified for model catwiring-mce04-{{run_id}}, found 2 options in model catalog: [", "catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}", "catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}"], waitSeconds: 2, label: "trail: the catalog's candidates are exactly the two providers, not Anthropic" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "anthropic-subscription-vk-refusal",
+    title: "A Claude Code subscription request for a model its VK does not permit is refused by the VK",
+    description: "Claude Code on a subscription sends its own OAuth token on /anthropic, so Bifrost skips key selection. The VK permits only gpt-4o-mini on a run-scoped provider, so no provider is allowed for the bare Claude model. The request is pinned to anthropic and governance refuses it with a 403 that names the VK, rather than failing provider resolution with a 400. The token is never sent upstream.",
+    steps: [
+      { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_B] })] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: [MODEL_B] })] },
+      {
+        type: "route",
+        endpoint: "anthropic",
+        model: PROVIDERS.anthropic.model,
+        bareModel: true,
+        headers: [
+          { key: "user-agent", value: "claude-cli/2.9.0 (external, cli)" },
+          { key: "authorization", value: "Bearer sk-ant-oat01-routing-harness-not-a-real-token" },
+        ],
+        expectStatus: 403,
+        expectErrorSubstr: "Provider 'anthropic' is not allowed for virtual key 'catwiring-rtvk-anthropic-subscription-vk-refusal-{{run_id}}'",
+        label: "subscription request for a model the VK permits nowhere: 403 naming the VK, not a provider-resolution 400",
+      },
       { type: "cleanup" },
     ],
   },

@@ -167,10 +167,12 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 // nothing to the catalog, so without this its bare-model requests fail provider validation.
 // Whenever the catalog does resolve, its pick, candidates and fallbacks stand unchanged:
 // isKeySkippingAllowed gates the flag per attempt, so a non-Anthropic fallback uses its own
-// stored keys. The pin also respects the routing allowlist; governance would refuse a provider
-// the allowlist excludes. On the HTTP routes only checkAnthropicPassthrough sets the flag for a
-// request that reaches this resolver: applyPassthroughCallerAuth sets it for generic passthrough,
-// which PreRequestHook skips, and the realtime callers pass a nil ctx.
+// stored keys. The pin does not consult the routing allowlist: the request is bound for the
+// route's provider whatever it lists, and governance refuses a provider the allowlist excludes
+// with a reason that names the virtual key, which an empty provider would never reach (core
+// rejects it before governance evaluates). On the HTTP routes only checkAnthropicPassthrough
+// sets the flag for a request that reaches this resolver: applyPassthroughCallerAuth sets it for
+// generic passthrough, which PreRequestHook skips, and the realtime callers pass a nil ctx.
 func ResolveProviderFromCatalog(ctx *schemas.BifrostContext, catalog *modelcatalog.ModelCatalog, model string) (schemas.ModelProvider, []schemas.ModelProvider) {
 	selected, candidates, _ := resolveProvider(ctx, catalog, model)
 	return selected, candidates
@@ -190,8 +192,8 @@ func resolveProvider(ctx *schemas.BifrostContext, catalog *modelcatalog.ModelCat
 }
 
 // keySelectionBypassProvider returns the integration's canonical provider for a request that skips
-// key selection, or "" when the flag is unset, the route has no canonical provider, or a routing
-// allowlist excludes that provider.
+// key selection, or "" when the flag is unset or the route has no canonical provider. A routing
+// allowlist that excludes the provider does not prevent the pin; governance refuses it instead.
 func keySelectionBypassProvider(ctx *schemas.BifrostContext) schemas.ModelProvider {
 	if ctx == nil {
 		return ""
@@ -200,14 +202,7 @@ func keySelectionBypassProvider(ctx *schemas.BifrostContext) schemas.ModelProvid
 		return ""
 	}
 	integrationType, _ := ctx.Value(schemas.BifrostContextKeyIntegrationType).(string)
-	provider := integrationTypeToDefaultProvider[integrationType]
-	if provider == "" {
-		return ""
-	}
-	if allowed, ok := ctx.Value(schemas.BifrostContextKeyRoutingAllowedProviders).([]schemas.ModelProvider); ok && !slices.Contains(allowed, provider) {
-		return ""
-	}
-	return provider
+	return integrationTypeToDefaultProvider[integrationType]
 }
 
 // resolveFromCatalog is the catalog-only pick behind ResolveProviderFromCatalog.
