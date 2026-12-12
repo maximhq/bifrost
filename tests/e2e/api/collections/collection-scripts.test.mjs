@@ -1309,6 +1309,20 @@ test("native provider teardown distinguishes a saved create from a rejected crea
   }
 });
 
+test("Prisma wiring sends its virtual key only to a local fixture on a disposable gateway", () => {
+  const folder = routingWiring.item.find((item) => item.name.startsWith("Prisma transcription checks"));
+  const local = "http://127.0.0.1:18432";
+  for (const [marker, fixture, gateway, skip] of [
+    ["1", local, local, false], ["0", local, local, true], [undefined, local, local, true],
+    ["1", "https://example.com", local, true], ["1", local, "https://example.com", true],
+  ]) {
+    const { pm, state } = sandbox({ variables: { prismaFixture: fixture, base_url: gateway } });
+    pm.environment = { get: () => marker };
+    new Function("pm", listenScript(folder, "prerequest"))(pm);
+    assert.equal(state.skipped, skip);
+  }
+});
+
 test("routing-wiring: a seed with quotes, backslashes and regex metacharacters produces a literal routable alias", () => {
   const folder = routingWiring.item.find((item) => item.name.startsWith("Gnani routes a concrete regex alias"));
   const { pm, vars } = sandbox({ variables: { gnaniConfigured: "1", e2e_seed_prefix: 'sqlstate+.\\x"y' } });

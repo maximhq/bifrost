@@ -120,5 +120,6 @@ func refuseUngrantedRealtimeModel(bifrostCtx *schemas.BifrostContext, provider s
 	if !modelAllowed {
 		return newRealtimeWireBifrostError(403, string(schemas.ErrorTypePolicyModelBlocked), fmt.Sprintf("Model '%s' is not allowed", model))
 	}
+	governance.ApplyRecordedKeyRestrictions(bifrostCtx, provider, model)
 	return nil
 }

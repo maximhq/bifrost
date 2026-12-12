@@ -6333,6 +6333,557 @@
       ]
     },
     {
+      "name": "Prisma transcription checks the virtual key before each upstream connection",
+      "description": "A local Prisma socket sees only the selected credential. Removing access to the model blocks the next connection before any upstream handshake.",
+      "item": [
+        {
+          "id": "rt-gnani-prisma-realtime-01-add-provider",
+          "name": "01. add provider [gnani-prisma-realtime]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset(\"owns_gnani\");",
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_gnani\", 'cleanup'); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var created = pm.response.code === 200 || pm.response.code === 201;",
+                  "if (pm.response.code === 500) {",
+                  "  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(\"owns_gnani\", 'cleanup'); } } catch (_) {}",
+                  "}",
+                  "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_gnani\"); }",
+                  "if (created) { pm.collectionVariables.set(\"owns_gnani\", '1'); }",
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [gnani-prisma-realtime]\";",
+                  "pm.test(\"01. add provider [gnani-prisma-realtime]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"gnani\",\"network_config\":{\"base_url\":\"{{prismaFixture}}\",\"allow_private_network\":true,\"max_retries\":0}}"
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-prisma-realtime-02-add-key",
+          "name": "02. add key other [gnani-prisma-realtime]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_gnani\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete vk [gnani-prisma-realtime]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [gnani-prisma-realtime]\";",
+                  "pm.test(\"02. add key other [gnani-prisma-realtime]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/gnani/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "gnani",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"other-{{run_id}}\",\"name\":\"catwiring-rt-gnani-prisma-realtime-other-{{run_id}}\",\"models\":[\"prisma-v3.0\"],\"enabled\":true,\"value\":\"fixture-other\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-prisma-realtime-03-add-key",
+          "name": "03. add key selected [gnani-prisma-realtime]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_gnani\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete vk [gnani-prisma-realtime]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [gnani-prisma-realtime]\";",
+                  "pm.test(\"03. add key selected [gnani-prisma-realtime]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/gnani/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "gnani",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"selected-{{run_id}}\",\"name\":\"catwiring-rt-gnani-prisma-realtime-selected-{{run_id}}\",\"models\":[\"prisma-v3.0\"],\"enabled\":true,\"value\":\"fixture-selected\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-prisma-realtime-04-create-vk",
+          "name": "04. create vk [gnani-prisma-realtime]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [gnani-prisma-realtime]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"04. create vk [gnani-prisma-realtime]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_gnani-prisma-realtime', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_gnani-prisma-realtime', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_gnani-prisma-realtime', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-gnani-prisma-realtime-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"gnani\",\"key_ids\":[\"selected-{{run_id}}\"],\"allowed_models\":[\"prisma-v3.0\"],\"blacklisted_models\":[],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-prisma-realtime-05-await-catalog",
+          "name": "05. wait for the catalog to list the provider's models [gnani-prisma-realtime]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [gnani-prisma-realtime]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expected = [\"prisma-v3.0\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [gnani-prisma-realtime]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [gnani-prisma-realtime]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-prisma-realtime-06-prisma-session",
+          "name": "06. Prisma opens with the selected key [gnani-prisma-realtime]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [gnani-prisma-realtime]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('realtime probe status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var result = pm.response.json();",
+                  "  pm.expect(result.event.type).to.equal('session.created');",
+                  "  pm.expect(result.event.session.audio.input.transcription.model).to.equal('prisma-v3.0');",
+                  "  pm.expect(result.dials).to.equal(1);",
+                  "  pm.expect(result.selected).to.equal(true);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"06. Prisma opens with the selected key [gnani-prisma-realtime]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_gnani-prisma-realtime}}"
+              }
+            ],
+            "url": {
+              "raw": "{{prismaFixture}}/probe",
+              "host": [
+                "{{prismaFixture}}"
+              ],
+              "path": [
+                "probe"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-prisma-realtime-07-update-vk",
+          "name": "07. remove access to Prisma v3.0 [gnani-prisma-realtime]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pcIds = JSON.parse(pm.collectionVariables.get('vkpc_gnani-prisma-realtime') || '{}');",
+                  "pm.request.body.update(JSON.stringify({ provider_configs: [{ provider: \"gnani\", allowed_models: [\"prisma-v2.5\"], key_ids: [\"*\"], id: pcIds[\"gnani\"] != null ? pcIds[\"gnani\"] : undefined }] }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [gnani-prisma-realtime]\";",
+                  "pm.test(\"07. remove access to Prisma v3.0 [gnani-prisma-realtime]\", function () {",
+                  "  pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_gnani-prisma-realtime}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "{{vkid_gnani-prisma-realtime}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-prisma-realtime-08-prisma-session",
+          "name": "08. the next connection is refused before dialing Prisma [gnani-prisma-realtime]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [gnani-prisma-realtime]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('realtime probe status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var result = pm.response.json();",
+                  "  pm.expect(result.event.type).to.equal('error');",
+                  "  pm.expect(result.event.error.type).to.equal('server_error');",
+                  "  pm.expect(result.event.error.message).to.equal(\"Model 'prisma-v3.0' is not allowed\");",
+                  "  pm.expect(result.dials).to.equal(0);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"08. the next connection is refused before dialing Prisma [gnani-prisma-realtime]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_gnani-prisma-realtime}}"
+              }
+            ],
+            "url": {
+              "raw": "{{prismaFixture}}/probe",
+              "host": [
+                "{{prismaFixture}}"
+              ],
+              "path": [
+                "probe"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-gnani-prisma-realtime-cleanup-vk",
+              "name": "cleanup: delete vk [gnani-prisma-realtime]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [gnani-prisma-realtime]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_gnani-prisma-realtime}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_gnani-prisma-realtime}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-gnani-prisma-realtime-cleanup-provider-self",
+              "name": "cleanup: delete provider [gnani-prisma-realtime]",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!['1', 'cleanup'].includes(pm.collectionVariables.get(\"owns_gnani\"))) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [gnani-prisma-realtime]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/gnani",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "gnani"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [\"prismaFixture\"];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}",
+              "var local = /^http:\\/\\/127\\.0\\.0\\.1:\\d+$/;",
+              "if (pm.environment.get('wiring_disposable_gateway') !== '1' || !local.test(pm.variables.get('prismaFixture')) || !local.test(pm.variables.get('base_url'))) {",
+              "  pm.execution.skipRequest();",
+              "  return;",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
       "name": "A bare alias includes Gnani in catalog routing",
       "description": "The native provider resolves a literal alias case-insensitively. The catalog infers Gnani as the peer’s fallback until the provider is deleted.",
       "item": [

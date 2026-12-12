@@ -492,7 +492,7 @@ function expandScenario(sc) {
     }
     catalogPending = [];
   };
-  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution"]);
+  const inferenceSteps = new Set(["route", "prismaSession", "storageRoute", "keyDistribution", "providerDistribution"]);
 
   for (const step of sc.steps) {
     if (inferenceSteps.has(step.type) && catalogPending.length) awaitCatalog();
@@ -505,6 +505,9 @@ function expandScenario(sc) {
         // the handler rejects a custom config on a standard provider name.
         const isStandard = step.providerKind === "standard" || !!prov.standardOnly;
         const body = { provider: pseg };
+        if (step.prismaFixture) {
+          body.network_config = { base_url: "{{prismaFixture}}", allow_private_network: true, max_retries: 0 };
+        }
         if (!isStandard) {
           body.custom_provider_config = { base_provider_type: prov.base, is_key_less: false };
         }
@@ -513,8 +516,10 @@ function expandScenario(sc) {
           prov.base === "gnani" ? nativeProviderCreateEvents(name, cleanupTarget, "owns_" + pseg) : events(null, mutationTest(name, [200, 201], cleanupTarget))));
         for (const k of step.keys || []) {
           const kname = uniq("add key " + k.id + plabel);
+          const keyConfig = keyBody(k, keyNameSeg(sid, k.id), prov);
+          if (step.prismaFixture) keyConfig.value = "fixture-" + k.id;
           items.push(item(nextId("add-key"), kname,
-            request("POST", url(["api", "providers", pseg, "keys"]), keyBody(k, keyNameSeg(sid, k.id), prov)),
+            request("POST", url(["api", "providers", pseg, "keys"]), keyConfig),
             events(prov.base === "gnani" ? skipUnownedProvider("owns_" + pseg, cleanupTarget) : null, mutationTest(kname, [200, 201], cleanupTarget))));
         }
         catalogPending.push({ ref: step.ref || "self", keys: step.keys || [] });
@@ -540,6 +545,29 @@ function expandScenario(sc) {
         const name = uniq("create vk");
         items.push(item(nextId("create-vk"), name, request("POST", url(["api", "governance", "virtual-keys"]), body),
           events(null, captureVkTest(name, sid, cleanupTarget))));
+        break;
+      }
+      case "prismaSession": {
+        const name = uniq(step.label);
+        const headers = [{ key: "x-bf-vk", value: "{{vkval_" + sid + "}}" }];
+        const probe = { raw: "{{prismaFixture}}/probe", host: ["{{prismaFixture}}"], path: ["probe"] };
+        const lines = [
+          "if (pm.response.code !== 200) { throw new Error('realtime probe status ' + pm.response.code + ' body ' + pm.response.text()); }",
+          "var result = pm.response.json();",
+          ...(step.denied ? [
+            "pm.expect(result.event.type).to.equal('error');",
+            "pm.expect(result.event.error.type).to.equal('server_error');",
+            "pm.expect(result.event.error.message).to.equal(\"Model 'prisma-v3.0' is not allowed\");",
+            "pm.expect(result.dials).to.equal(0);",
+          ] : [
+            "pm.expect(result.event.type).to.equal('session.created');",
+            "pm.expect(result.event.session.audio.input.transcription.model).to.equal('prisma-v3.0');",
+            "pm.expect(result.dials).to.equal(1);",
+            "pm.expect(result.selected).to.equal(true);",
+          ]),
+        ];
+        items.push(item(nextId("prisma-session"), name, request("POST", probe, null, headers),
+          events(null, singleTest(name, lines, cleanupTarget))));
         break;
       }
       case "route": {
@@ -847,11 +875,21 @@ function expandScenario(sc) {
       events(nameOf(ref) === "gnani" ? skipUnownedProvider("owns_" + nameOf(ref)) : null, cleanupTest(cname))));
   }
 
+  const prerequest = folderPrerequest(sc.requiredVars || []);
+  if (sc.steps.some((step) => step.prismaFixture)) {
+    prerequest.push(
+      "var local = /^http:\\/\\/127\\.0\\.0\\.1:\\d+$/;",
+      "if (pm.environment.get('wiring_disposable_gateway') !== '1' || !local.test(pm.variables.get('prismaFixture')) || !local.test(pm.variables.get('base_url'))) {",
+      "  pm.execution.skipRequest();",
+      "  return;",
+      "}",
+    );
+  }
   return {
     name: sc.title,
     description: sc.description,
     item: [...items, { name: "Cleanup", item: cleanupItems }],
-    event: events(folderPrerequest(sc.requiredVars || []), null),
+    event: events(prerequest, null),
   };
 }
 
@@ -1000,6 +1038,23 @@ const SCENARIOS = [
       refusedGnaniRoute(PROVIDERS.gnani.model, "the disabled key immediately refuses Evon"),
       { type: "updateKey", key: evonKey(true), label: "re-enable the Evon key" },
       { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 200, expectKeyId: "k1", expectDirectModel: true, label: "the same key immediately serves Evon again" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "gnani-prisma-realtime",
+    title: "Prisma transcription checks the virtual key before each upstream connection",
+    description: "A local Prisma socket sees only the selected credential. Removing access to the model blocks the next connection before any upstream handshake.",
+    requiredVars: ["prismaFixture"],
+    steps: [
+      { type: "addProvider", providerType: "gnani", prismaFixture: true, keys: [
+        key({ id: "other", models: ["prisma-v3.0"] }),
+        key({ id: "selected", models: ["prisma-v3.0"] }),
+      ] },
+      { type: "createVK", providerConfigs: [vkProvider({ keyIds: ["selected"], allowedModels: ["prisma-v3.0"] })] },
+      { type: "prismaSession", label: "Prisma opens with the selected key" },
+      { type: "updateVK", providerConfigs: [{ providerRef: "self", allowedModels: ["prisma-v2.5"] }], expectStatus: 200, label: "remove access to Prisma v3.0" },
+      { type: "prismaSession", denied: true, label: "the next connection is refused before dialing Prisma" },
       { type: "cleanup" },
     ],
   },
