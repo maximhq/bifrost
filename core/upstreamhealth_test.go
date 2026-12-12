@@ -783,12 +783,28 @@ func TestUpstreamHealthFullTrackerEvictsOldestPairNotCoolingDown(t *testing.T) {
 		cooling.recordFailure(schemas.OpenAI, fmt.Sprintf("model-%d", i), schemas.FailureClassRateLimit, schemas.Ptr(429), 60_000, cooldownStart, t0)
 	}
 	cooling.recordFailure(schemas.OpenAI, "late-b", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(time.Second))
-	if _, ok := cooling.entries[upstreamHealthKey{schemas.OpenAI, "late-b"}]; ok || !cooling.nextPruneAt.Equal(t0.Add(time.Minute)) {
-		t.Fatalf("expected the new pair dropped while every pair cools down and no scan before %s, got next scan %s", t0.Add(time.Minute), cooling.nextPruneAt)
+	if _, ok := cooling.entries[upstreamHealthKey{schemas.OpenAI, "late-b"}]; ok || cooling.nextPruneAt.Load() != t0.Add(time.Minute).UnixNano() {
+		t.Fatalf("expected the new pair dropped while every pair cools down and no scan before %s, got next scan %d", t0.Add(time.Minute), cooling.nextPruneAt.Load())
 	}
 	cooling.recordFailure(schemas.OpenAI, "late-c", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(time.Minute+time.Second))
 	if _, ok := cooling.entries[upstreamHealthKey{schemas.OpenAI, "late-c"}]; !ok {
 		t.Fatal("expected a new pair admitted once the cooldowns ended")
+	}
+
+	// A success that ends one pair's cooldown makes that pair evictable before the soonest
+	// cooldown end the last scan recorded, so the next new pair is admitted in its place.
+	var resumed upstreamHealthTracker
+	for i := range upstreamHealthMaxEntries {
+		resumed.recordFailure(schemas.OpenAI, fmt.Sprintf("model-%d", i), schemas.FailureClassRateLimit, schemas.Ptr(429), 60_000, cooldownStart, t0)
+	}
+	resumed.recordFailure(schemas.OpenAI, "late-d", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(time.Second))
+	resumed.recordSuccess(schemas.OpenAI, "model-7", t0.Add(2*time.Second))
+	resumed.recordFailure(schemas.OpenAI, "late-e", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(3*time.Second))
+	if _, ok := resumed.entries[upstreamHealthKey{schemas.OpenAI, "late-e"}]; !ok {
+		t.Fatal("expected a new pair admitted once a success ended a cooldown")
+	}
+	if _, ok := resumed.entries[upstreamHealthKey{schemas.OpenAI, "model-7"}]; ok {
+		t.Fatal("expected the pair whose cooldown ended evicted for the new one")
 	}
 }
 
@@ -797,7 +813,7 @@ func TestUpstreamHealthFullTrackerEvictsOldestPairNotCoolingDown(t *testing.T) {
 // the tracker and push out real pairs. A pair already tracked still records such a refusal.
 func TestUpstreamHealthModelRefusalTracksOnlyKnownModels(t *testing.T) {
 	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, model string) *schemas.ModelCapabilities {
-		if provider == schemas.OpenAI && model == "gpt-4o" {
+		if provider == schemas.OpenAI && (model == "gpt-4o" || model == "o3") {
 			return &schemas.ModelCapabilities{}
 		}
 		return nil
@@ -815,6 +831,11 @@ func TestUpstreamHealthModelRefusalTracksOnlyKnownModels(t *testing.T) {
 	}
 	if len(tracker.entries) != 0 {
 		t.Fatalf("expected no pairs for models the catalog does not know, got %d", len(tracker.entries))
+	}
+	// A known model's first failure being a model refusal starts tracking it.
+	tracker.recordFailure(schemas.OpenAI, "o3", schemas.FailureClassModelGone, schemas.Ptr(404), 0, cooldownStart, t0)
+	if h := findUpstreamHealth(t, tracker.snapshot(t0, nil), schemas.OpenAI, "o3"); h.FailureClass != schemas.FailureClassModelGone || h.Available {
+		t.Fatalf("expected a known model's first refusal tracked, got %+v", h)
 	}
 	tracker.recordFailure(schemas.OpenAI, "gpt-4o", schemas.FailureClassRateLimit, schemas.Ptr(429), 0, cooldownStart, t0.Add(30*time.Minute))
 	if h := findUpstreamHealth(t, tracker.snapshot(t0.Add(30*time.Minute), nil), schemas.OpenAI, "gpt-4o"); h.Available {

@@ -2400,6 +2400,25 @@ func TestGovernanceStore_ModelAccessAllowsKeyAliases(t *testing.T) {
 	assert.True(t, store.ModelAccessAllows(schemas.OpenAI, "friendly", schemas.WhiteList{"gpt-4o", "friendly"}, schemas.BlackList{"gpt-4o"}, schemas.WhiteList{"key-2"}))
 }
 
+// A keyless custom provider skips key selection, so its stored keys, disabled ones included, do not
+// narrow ModelAccessAllows; a keyed provider whose last key was removed serves nothing.
+func TestGovernanceStore_ModelAccessAllowsKeylessProviderIgnoresKeys(t *testing.T) {
+	store, h := modelKeyStore(t)
+	all := schemas.WhiteList{"*"}
+	disabled := false
+	keylessName := schemas.ModelProvider("keyless-custom")
+	h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{
+		keylessName:    {CustomProviderConfig: &schemas.CustomProviderConfig{IsKeyLess: true, BaseProviderType: schemas.OpenAI}},
+		schemas.OpenAI: {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		keylessName: {{ID: "key-off", Models: all, Enabled: &disabled}},
+	})
+	allowed := schemas.WhiteList{"any-model", "gpt-4o"}
+	assert.True(t, store.ModelAccessAllows(keylessName, "any-model", allowed, nil, all))
+	assert.False(t, store.ModelAccessAllows(keylessName, "any-model", allowed, schemas.BlackList{"any-model"}, all))
+	assert.False(t, store.ModelAccessAllows(schemas.OpenAI, "gpt-4o", allowed, nil, all), "a keyed provider without keys serves nothing")
+}
+
 // ModelAccessAllows needs one of the keys the config allows to be enabled and to serve the model,
 // as core's key selection does: with every model allowed, a config limited to a key that serves
 // only gpt-4o does not reach gpt-4o-mini, though another key of the provider serves it.

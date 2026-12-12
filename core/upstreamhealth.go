@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -75,10 +76,10 @@ type upstreamHealthState struct {
 type upstreamHealthTracker struct {
 	mu      sync.RWMutex
 	entries map[upstreamHealthKey]*upstreamHealthState
-	// nextPruneAt is the earliest time a full tracker can free an entry: every tracked pair is
-	// cooling down until at least then, so a new pair arriving earlier is dropped without
-	// scanning every entry.
-	nextPruneAt time.Time
+	// nextPruneAt is the earliest time (Unix nanoseconds, 0 for none) a full tracker can free an
+	// entry: every tracked pair is cooling down until at least then, so a new pair arriving
+	// earlier is dropped without scanning every entry. A cooldown that ends or shortens clears it.
+	nextPruneAt atomic.Int64
 	// generations counts each provider's removals. A stream outlives the worker that started it,
 	// so it records only while its provider is still in the generation the stream started in.
 	generations map[schemas.ModelProvider]uint64
@@ -251,6 +252,10 @@ func (t *upstreamHealthTracker) recordSuccessIn(provider schemas.ModelProvider, 
 	}
 	st.lastSuccessAt = now
 	st.consecutiveFailures = 0
+	if now.Before(st.cooldownUntil) {
+		// The pair can be evicted now, so a full tracker must scan again.
+		t.nextPruneAt.Store(0)
+	}
 	st.cooldownUntil = time.Time{}
 	st.mu.Unlock()
 }
@@ -297,7 +302,7 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 			return
 		}
 		if st = t.entries[key]; st == nil {
-			if len(t.entries) >= upstreamHealthMaxEntries && !now.Before(t.nextPruneAt) {
+			if len(t.entries) >= upstreamHealthMaxEntries && now.UnixNano() >= t.nextPruneAt.Load() {
 				t.makeRoomLocked(now)
 			}
 			if len(t.entries) >= upstreamHealthMaxEntries {
@@ -342,15 +347,18 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 	if stale {
 		return
 	}
+	previous := st.cooldownUntil
 	switch effect {
 	case cooldownEnd:
 		st.cooldownUntil = time.Time{}
-		return
-	case cooldownKeep:
-		return
+	case cooldownStart:
+		if d, ok := cooldown(st.consecutiveFailures); ok {
+			st.cooldownUntil = now.Add(d)
+		}
 	}
-	if d, ok := cooldown(st.consecutiveFailures); ok {
-		st.cooldownUntil = now.Add(d)
+	if now.Before(previous) && st.cooldownUntil.Before(previous) {
+		// A running cooldown ended or got shorter, so a full tracker may free an entry sooner.
+		t.nextPruneAt.Store(0)
 	}
 }
 
@@ -405,9 +413,9 @@ func (t *upstreamHealthTracker) makeRoomLocked(now time.Time) {
 		delete(t.entries, oldestKey)
 		freed = true
 	}
-	t.nextPruneAt = time.Time{}
-	if !freed {
-		t.nextPruneAt = nextFree
+	t.nextPruneAt.Store(0)
+	if !freed && !nextFree.IsZero() {
+		t.nextPruneAt.Store(nextFree.UnixNano())
 	}
 }
 
@@ -530,7 +538,8 @@ func (t *upstreamHealthTracker) snapshot(now time.Time, include func(schemas.Mod
 // upstream provider/model pair it dispatched to: which pairs are cooling down after their
 // whole key pool was refused, until when, and recent failure counts. Pairs that have only
 // ever succeeded are omitted, and so are pairs of a provider include rejects (a nil include
-// keeps every provider); an absent pair is available.
+// keeps every provider). An absent pair has no reported observation: it has only succeeded, or
+// its failure was not tracked (a model the catalog does not know, a full tracker) or was evicted.
 func (bifrost *Bifrost) UpstreamHealthSnapshot(now time.Time, include func(schemas.ModelProvider) bool) []schemas.UpstreamHealth {
 	return bifrost.upstreamHealth.snapshot(now, include)
 }

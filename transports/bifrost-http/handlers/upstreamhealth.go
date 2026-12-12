@@ -123,6 +123,10 @@ func vkUpstreamHealth(now time.Time, snapshot []schemas.UpstreamHealth, provider
 			if !access(entry.Provider, entry.Model, pc.AllowedModels, pc.BlacklistedModels, keyIDs) {
 				continue
 			}
+		} else if !access(entry.Provider, entry.Model, allProviderKeys, nil, allProviderKeys) {
+			// allow_all_providers grants every model on a provider it names no config for, but
+			// the provider's own keys must still serve the model.
+			continue
 		}
 		if entry.Available {
 			if pc != nil {

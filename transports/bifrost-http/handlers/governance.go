@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -6160,6 +6161,42 @@ func (h *GovernanceHandler) collectVKModelUsage(ctx context.Context, vk *configs
 	return models, providerWide, nil
 }
 
+// liveQuotaLimits returns copies of the provider configs' and the model configs' budgets and rate
+// limits carrying the usage the governance store counts in memory. The rows passed in are left as
+// they are.
+func (h *GovernanceHandler) liveQuotaLimits(ctx context.Context, providerConfigs []configstoreTables.TableVirtualKeyProviderConfig, models, providerWide []quotaModelUsage) ([]configstoreTables.TableVirtualKeyProviderConfig, []quotaModelUsage, []quotaModelUsage) {
+	var budgets [][]configstoreTables.TableBudget
+	var rateLimits []*configstoreTables.TableRateLimit
+	track := func(b []configstoreTables.TableBudget, rl *configstoreTables.TableRateLimit) ([]configstoreTables.TableBudget, *configstoreTables.TableRateLimit) {
+		b = slices.Clone(b)
+		if rl != nil {
+			copied := *rl
+			rl = &copied
+		}
+		budgets = append(budgets, b)
+		rateLimits = append(rateLimits, rl)
+		return b, rl
+	}
+	configs := slices.Clone(providerConfigs)
+	for i := range configs {
+		pc := &configs[i]
+		pc.Budgets, pc.RateLimit = track(pc.Budgets, pc.RateLimit)
+		pc.ModelBudgets = slices.Clone(pc.ModelBudgets)
+		for j := range pc.ModelBudgets {
+			mb := &pc.ModelBudgets[j]
+			mb.Budgets, mb.RateLimit = track(mb.Budgets, mb.RateLimit)
+		}
+	}
+	groups := [2][]quotaModelUsage{slices.Clone(models), slices.Clone(providerWide)}
+	for _, group := range groups {
+		for i := range group {
+			group[i].Budgets, group[i].RateLimit = track(group[i].Budgets, group[i].RateLimit)
+		}
+	}
+	h.manager.OverlayLiveUsage(ctx, budgets, rateLimits)
+	return configs, groups[0], groups[1]
+}
+
 // quotaModelSpend is one model's actual usage drawn from request logs (independent of
 // whether any governance config exists for that model) within a budget's current cycle.
 type quotaModelSpend struct {
@@ -6329,19 +6366,11 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 		}
 		// The limit rows come from the database, but inference checks the usage the governance
 		// store counts in memory, which reaches the rows only on the next flush: fold the live
-		// usage, as inference reads it.
-		h.overlayVirtualKeyUsage(ctx, vk)
-		modelBudgets := make([][]configstoreTables.TableBudget, 0, len(models)+len(providerWide))
-		modelRateLimits := make([]*configstoreTables.TableRateLimit, 0, len(models)+len(providerWide))
-		for _, group := range [][]quotaModelUsage{models, providerWide} {
-			for i := range group {
-				modelBudgets = append(modelBudgets, group[i].Budgets)
-				modelRateLimits = append(modelRateLimits, group[i].RateLimit)
-			}
-		}
-		h.manager.OverlayLiveUsage(ctx, modelBudgets, modelRateLimits)
+		// usage, as inference reads it. The fold reads copies, so the existing fields keep
+		// reporting the stored rows.
+		healthConfigs, healthModels, healthWide := h.liveQuotaLimits(ctx, vk.ProviderConfigs, models, providerWide)
 		now := time.Now()
-		upstreamHealth = vkUpstreamHealth(now, source(now, vkReachableProviders(vk.ProviderConfigs, vk.AllowAllProviders)), vk.ProviderConfigs, vk.AllowAllProviders, models, providerWide, match, access, h.keylessProvider)
+		upstreamHealth = vkUpstreamHealth(now, source(now, vkReachableProviders(vk.ProviderConfigs, vk.AllowAllProviders)), healthConfigs, vk.AllowAllProviders, healthModels, healthWide, match, access, h.keylessProvider)
 	}
 	// The provider configs' keys are loaded only to resolve key aliases above; the response has
 	// never carried them, and a self-service caller has no use for provider key IDs.

@@ -163993,7 +163993,7 @@
           },
           "upstream_health": {
             "type": "array",
-            "description": "What the gateway has recently observed from each upstream provider/model pair this key can reach (its provider configs, allowed and blacklisted models, and with `allow_all_providers` every configured provider it names no config for). A pair appears once a request to it failed upstream; a pair that has only succeeded is absent and available. Only requests served from the provider's shared key pool are recorded: one pinned to a key by ID or name, one bringing its own credential, or one limited to some of the provider's keys is not. A streamed request is recorded when its stream ends. A refusal saying the model does not exist or is not served (model access, retired model) starts tracking a pair only for a model the model catalog knows. The gateway tracks at most 4096 pairs: a new pair beyond that replaces the pair not cooling down whose last failure is oldest, and is not tracked while every tracked pair is cooling down, so an absent pair is not proof that it is available. State is in memory per gateway process and starts empty on restart.\n",
+            "description": "What the gateway has recently observed from each upstream provider/model pair this key can reach (its provider configs, allowed and blacklisted models, and with `allow_all_providers` every configured provider it names no config for). A pair appears once a request to it failed upstream; a pair that has only succeeded is absent and available. Only requests served from the provider's shared key pool are recorded: one pinned to a key by ID or name, one bringing its own credential, or one limited to some of the provider's keys is not. A streamed request is recorded when its stream ends. A refusal saying the model does not exist or is not served (model access, retired model) starts tracking a pair only for a model the model catalog knows. The gateway tracks at most 4096 pairs: a new pair beyond that replaces the pair not cooling down whose last failure is oldest, and is not tracked while every tracked pair is cooling down. An absent pair therefore has no reported observation: it has only succeeded, or its failure was not tracked or was evicted. State is in memory per gateway process and starts empty on restart.\n",
             "items": {
               "type": "object",
               "required": [
@@ -164030,7 +164030,7 @@
                 },
                 "effective_remaining_fraction": {
                   "type": "number",
-                  "description": "0 while cooling down; otherwise the smallest remaining fraction of this key's static budgets and rate limits on the provider, on the model under it and on the model across all providers (1 when none).\n"
+                  "description": "0 while cooling down; otherwise the smallest remaining fraction of this key's static budgets and rate limits on the provider, on the model under it and on the model across all providers (1 when none). A budget or counter whose reset window has closed is left out until the reset sweep clears its usage, as inference skips it.\n"
                 },
                 "failure_class": {
                   "type": "string",
@@ -164073,7 +164073,7 @@
           },
           "upstream_health_window_seconds": {
             "type": "integer",
-            "description": "Trailing window `recent_failures` and `recent_rate_limits` count over."
+            "description": "Trailing window `recent_failures` and `recent_rate_limits` count over. The counts use 10-second steps, so a failure can leave them up to 10 seconds before the window ends.\n"
           }
         }
       },

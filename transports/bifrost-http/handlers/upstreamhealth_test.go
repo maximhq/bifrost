@@ -64,6 +64,13 @@ func TestVKUpstreamHealthAllowAllProvidersReachesUnnamedProviders(t *testing.T) 
 	if got := vkUpstreamHealth(time.Now(), snapshot, nil, true, nil, nil, canonicalModelConfigMatch, literalModelAccess, nil); len(got) != 3 {
 		t.Fatalf("a key allowing all providers with no configs reaches every pair, got %+v", got)
 	}
+	// On an unnamed provider, the provider's own keys must still serve the model.
+	keysServe := func(provider schemas.ModelProvider, model string, allowed schemas.WhiteList, blacklisted schemas.BlackList, keyIDs schemas.WhiteList) bool {
+		return literalModelAccess(provider, model, allowed, blacklisted, keyIDs) && (provider != schemas.OpenAI || model != "gpt-x")
+	}
+	if got := vkUpstreamHealth(time.Now(), snapshot, configs, true, nil, nil, canonicalModelConfigMatch, keysServe, nil); len(got) != 1 || got[0].Model != "claude-a" {
+		t.Fatalf("expected the unnamed provider's pair its keys no longer serve dropped, got %+v", got)
+	}
 }
 
 // A per-model limit reaches every pair the matcher says it governs, not only the model it is

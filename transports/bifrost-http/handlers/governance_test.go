@@ -2607,9 +2607,10 @@ func TestGetVirtualKeyQuota_UpstreamHealthReadsLiveUsage(t *testing.T) {
 	now := time.Now()
 	store := &mockQuotaConfigStore{
 		vk: &configstoreTables.TableVirtualKey{
-			ID:       "vk-1",
-			Name:     "Production",
-			IsActive: &active,
+			ID:        "vk-1",
+			Name:      "Production",
+			IsActive:  &active,
+			RateLimit: &configstoreTables.TableRateLimit{ID: "rl-vk", RequestMaxLimit: &maxRequests, RequestResetDuration: schemas.Ptr("1d"), CreatedAt: now, RequestLastReset: now},
 			ProviderConfigs: []configstoreTables.TableVirtualKeyProviderConfig{{
 				ID: 7, VirtualKeyID: "vk-1", Provider: "openai", AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true,
 				RateLimit: &configstoreTables.TableRateLimit{ID: "rl-openai", RequestMaxLimit: &maxRequests, RequestResetDuration: schemas.Ptr("1d"), CreatedAt: now, RequestLastReset: now},
@@ -2627,7 +2628,7 @@ func TestGetVirtualKeyQuota_UpstreamHealthReadsLiveUsage(t *testing.T) {
 	}
 	manager := &quotaLiveUsageManager{
 		budgetUsage:  map[string]float64{"b-claude": 10},
-		requestUsage: map[string]int64{"rl-openai": 100},
+		requestUsage: map[string]int64{"rl-openai": 100, "rl-vk": 100},
 	}
 	h := &GovernanceHandler{configStore: store, manager: manager}
 	h.SetUpstreamHealthSource(func(time.Time, func(schemas.ModelProvider) bool) []schemas.UpstreamHealth {
@@ -2646,10 +2647,24 @@ func TestGetVirtualKeyQuota_UpstreamHealthReadsLiveUsage(t *testing.T) {
 		t.Fatalf("expected status 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
 	}
 	var resp struct {
-		UpstreamHealth []schemas.UpstreamHealth `json:"upstream_health"`
+		UpstreamHealth  []schemas.UpstreamHealth                       `json:"upstream_health"`
+		RateLimit       *configstoreTables.TableRateLimit              `json:"rate_limit"`
+		RateLimits      []configstoreTables.TableRateLimit             `json:"rate_limits"`
+		ProviderConfigs []configstoreTables.TableVirtualKeyProviderConfig `json:"provider_configs"`
+		ModelConfigs    []quotaModelUsage                              `json:"model_configs"`
 	}
 	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
 		t.Fatalf("failed to parse response: %v", err)
+	}
+	// The existing fields keep reporting the stored rows; only upstream_health reads the live usage.
+	if resp.RateLimit == nil || resp.RateLimit.RequestCurrentUsage != 0 || len(resp.RateLimits) != 1 || resp.RateLimits[0].RequestCurrentUsage != 0 {
+		t.Fatalf("expected rate_limit and rate_limits to report the stored usage 0, got %+v and %+v", resp.RateLimit, resp.RateLimits)
+	}
+	if len(resp.ProviderConfigs) == 0 || resp.ProviderConfigs[0].RateLimit == nil || resp.ProviderConfigs[0].RateLimit.RequestCurrentUsage != 0 {
+		t.Fatalf("expected provider_configs to report the stored usage 0, got %+v", resp.ProviderConfigs)
+	}
+	if len(resp.ModelConfigs) != 1 || len(resp.ModelConfigs[0].Budgets) != 1 || resp.ModelConfigs[0].Budgets[0].CurrentUsage != 0 {
+		t.Fatalf("expected model_configs to report the stored usage 0, got %+v", resp.ModelConfigs)
 	}
 	want := map[string]float64{"claude-x": 0, "claude-y": 1, "gpt-4o": 0}
 	if len(resp.UpstreamHealth) != len(want) {

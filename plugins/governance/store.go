@@ -2279,8 +2279,9 @@ func (gs *LocalGovernanceStore) ModelConfigGoverns(configModel string, configPro
 // model check decides it (GovernancePlugin.modelMatcher, then the access's alias-target blacklist):
 // by name through the model catalog, or as a key alias those keys map to an allowed model, and
 // refused when the name, or a model those keys' aliases map it to, is blacklisted, or when none of
-// those keys that is enabled lists the model. Without a catalog names match as written, as they do
-// for inference.
+// those keys that is enabled lists the model. A keyless custom provider skips key selection, so its
+// keys (enabled or not) do not narrow it; any other provider with no usable key serves nothing.
+// Without a catalog names match as written, as they do for inference.
 func (gs *LocalGovernanceStore) ModelAccessAllows(provider schemas.ModelProvider, model string, allowed schemas.WhiteList, blacklisted schemas.BlackList, keyIDs schemas.WhiteList) bool {
 	if blacklisted.IsBlocked(model) {
 		return false
@@ -2288,6 +2289,11 @@ func (gs *LocalGovernanceStore) ModelAccessAllows(provider schemas.ModelProvider
 	var keys []schemas.Key
 	if list, ok := gs.live.Views.ProviderKeyLists.Get(string(provider)); ok {
 		keys = *list
+	}
+	keyless := false
+	if stored, ok := gs.live.Collections.Providers.Get(string(provider)); ok {
+		custom := stored.Config.CustomProviderConfig
+		keyless = custom != nil && custom.IsKeyLess && custom.BaseProviderType != schemas.Bedrock
 	}
 	if gs.modelCatalog == nil {
 		if !allowed.IsAllowed(model) {
@@ -2303,7 +2309,7 @@ func (gs *LocalGovernanceStore) ModelAccessAllows(provider schemas.ModelProvider
 			return false
 		}
 	}
-	if !keysServeModel(keys, keyIDs, model) {
+	if !keyless && !keysServeModel(keys, keyIDs, model) {
 		return false
 	}
 	if blacklisted.IsEmpty() || !modelcatalog.HasKeyAliases(keys) || !modelcatalog.MayBeKeyAlias(provider, model, keys) {
@@ -2319,11 +2325,8 @@ func (gs *LocalGovernanceStore) ModelAccessAllows(provider schemas.ModelProvider
 // keysServeModel reports whether one of the provider's keys that keyIDs allows is enabled and
 // lists model, as core's key selection requires before it sends the request: a config whose
 // usable keys all leave the model out cannot serve it, whatever its own lists allow. A provider
-// with no keys (a keyless provider) skips key selection, so nothing narrows it here.
+// with no keys has none to serve it; callers skip this check for a keyless provider.
 func keysServeModel(keys []schemas.Key, keyIDs schemas.WhiteList, model string) bool {
-	if len(keys) == 0 {
-		return true
-	}
 	for i := range keys {
 		key := &keys[i]
 		if key.Enabled != nil && !*key.Enabled {
