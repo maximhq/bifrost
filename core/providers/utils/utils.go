@@ -2081,7 +2081,8 @@ func ApplyLargePayloadRequestBodyWithModelNormalization(
 		bodySize = contentLength
 	}
 
-	if contentType, ok := ctx.Value(schemas.BifrostContextKeyLargePayloadContentType).(string); ok && contentType != "" {
+	contentType, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadContentType).(string)
+	if contentType != "" {
 		ctLower := strings.ToLower(contentType)
 		if metadata, ok := ctx.Value(schemas.BifrostContextKeyLargePayloadMetadata).(*schemas.LargePayloadMetadata); ok && metadata != nil {
 			if rawModel := strings.TrimSpace(metadata.Model); rawModel != "" && defaultProvider != "" {
@@ -2104,6 +2105,15 @@ func ApplyLargePayloadRequestBodyWithModelNormalization(
 			}
 		}
 		req.Header.SetContentType(contentType)
+	}
+	// disable_store (set by the provider for its attempt) holds on a body streamed as is too. A
+	// body without a content type is sent as JSON by the OpenAI-compatible handlers.
+	if ctx.Value(schemas.BifrostContextKeyDisableStore) == true &&
+		(contentType == "" || strings.Contains(strings.ToLower(contentType), "application/json")) {
+		bodyReader = newLargePayloadStoreFalseReader(bodyReader)
+		if bodySize >= 0 {
+			bodySize += largePayloadStoreFalseGrowth
+		}
 	}
 	req.SetBodyStream(bodyReader, bodySize)
 	return true
@@ -2225,6 +2235,305 @@ func RewriteLargePayloadModelInMultipartPrefix(reader io.Reader, fromModel, toMo
 		return io.MultiReader(bytes.NewReader(rewritten), reader), len(rewritten) - len(prefix)
 	}
 	return io.MultiReader(bytes.NewReader(prefix), reader), 0
+}
+
+// largePayloadStoreFalseGrowth is the number of bytes largePayloadStoreFalseReader adds to every
+// body, whatever store the client sent, so the upstream Content-Length is known before the body
+// is read: len(`,"store":false`).
+const largePayloadStoreFalseGrowth = 14
+
+// Top-level JSON object positions tracked by largePayloadStoreFalseReader outside strings.
+const (
+	storeScanBeforeObject = iota // before the top-level '{'
+	storeScanKey                 // after '{' or ',': a key or the closing '}'
+	storeScanColon               // after a key: ':'
+	storeScanValue               // after ':': the value
+	storeScanAfterValue          // after a value: ',' or the closing '}'
+	storeScanDone                // top-level object closed, or the body is not an object
+)
+
+// largePayloadStoreFalseReader streams a JSON object body unchanged except for its top-level
+// store: a true or null value is rewritten to false in place, and when no top-level store holds
+// a literal, `,"store":false` is added before the closing '}'. Whatever the body held, the
+// output is exactly largePayloadStoreFalseGrowth bytes longer: the shortfall is made up with
+// whitespace before the closing '}' (or at the end of a body that is not a JSON object), so
+// the streamed body keeps a Content-Length set before it is read. Nested objects and strings
+// are copied as is; only the top-level object is parsed, a byte at a time, while string
+// contents and nested values are skipped with IndexByte/IndexAny.
+type largePayloadStoreFalseReader struct {
+	src    io.Reader
+	srcErr error
+	buf    []byte
+	pos    int
+	end    int
+
+	ins    [largePayloadStoreFalseGrowth]byte // bytes to emit before resuming buf
+	insPos int
+	insEnd int
+
+	drop  int // input bytes of a rewritten literal still to skip
+	grown int // bytes added so far
+
+	state      int
+	depth      int
+	inString   bool
+	escaped    bool // the next string byte is escaped
+	inKey      bool
+	key        [32]byte
+	keyLen     int
+	keyEscaped bool
+	keyLong    bool
+	isStore    bool // the value being read belongs to a top-level store key
+	storeSet   bool // a top-level store literal was seen (and rewritten to false if needed)
+	members    bool
+	notObject  bool // the body is not a JSON object: copied as is, padded once at EOF
+}
+
+func newLargePayloadStoreFalseReader(src io.Reader) io.Reader {
+	return &largePayloadStoreFalseReader{src: src, buf: make([]byte, 32*1024)}
+}
+
+func (r *largePayloadStoreFalseReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		if r.insPos < r.insEnd {
+			n := copy(p, r.ins[r.insPos:r.insEnd])
+			r.insPos += n
+			return n, nil
+		}
+		if r.pos == r.end {
+			if r.srcErr != nil {
+				if r.srcErr == io.EOF && (r.state != storeScanDone || r.notObject) {
+					// The body ended without closing a top-level object, or is not an object at all;
+					// pad to the declared length, once.
+					r.state, r.notObject = storeScanDone, false
+					r.pad(largePayloadStoreFalseGrowth - r.grown)
+					continue
+				}
+				return 0, r.srcErr
+			}
+			n, err := r.src.Read(r.buf)
+			r.pos, r.end, r.srcErr = 0, n, err
+			continue
+		}
+		if r.drop > 0 {
+			d := min(r.drop, r.end-r.pos)
+			r.pos += d
+			r.drop -= d
+			continue
+		}
+		seg := r.buf[r.pos:min(r.end, r.pos+len(p))]
+		i, err := r.scan(seg)
+		if err != nil {
+			return 0, err
+		}
+		n := copy(p, seg[:i])
+		r.pos += n
+		if n > 0 {
+			return n, nil
+		}
+	}
+}
+
+// pad queues n spaces to be emitted next.
+func (r *largePayloadStoreFalseReader) pad(n int) {
+	r.insPos, r.insEnd = 0, n
+	for i := range n {
+		r.ins[i] = ' '
+	}
+}
+
+// scan advances the parser over seg and returns how many of its bytes to emit before the next
+// queued insertion; it stops at a byte the output changes at, after queuing the change.
+func (r *largePayloadStoreFalseReader) scan(seg []byte) (int, error) {
+	i := 0
+	for i < len(seg) {
+		if r.state == storeScanDone {
+			return len(seg), nil
+		}
+		if r.inString {
+			if r.inKey {
+				i = r.scanKey(seg, i)
+				continue
+			}
+			j, escaped := largePayloadStringEnd(seg[i:], r.escaped)
+			if j < 0 {
+				r.escaped = escaped
+				return len(seg), nil
+			}
+			r.escaped = false
+			r.inString = false
+			i += j + 1
+			continue
+		}
+		if r.depth > 1 {
+			j := bytes.IndexAny(seg[i:], `"{}[]`)
+			if j < 0 {
+				return len(seg), nil
+			}
+			i += j
+			switch seg[i] {
+			case '"':
+				r.inString = true
+			case '{', '[':
+				r.depth++
+			default:
+				r.depth--
+			}
+			i++
+			continue
+		}
+
+		b := seg[i]
+		if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+			i++
+			continue
+		}
+		switch r.state {
+		case storeScanBeforeObject:
+			if b != '{' {
+				r.state, r.notObject = storeScanDone, true // not an object: copied as is, padded at EOF
+				continue
+			}
+			r.depth = 1
+			r.state = storeScanKey
+		case storeScanKey:
+			switch b {
+			case '"':
+				r.inString, r.inKey, r.members = true, true, true
+				r.keyLen, r.keyEscaped, r.keyLong = 0, false, false
+			case '}':
+				return i, r.closeObject()
+			}
+		case storeScanColon:
+			if b == ':' {
+				r.state = storeScanValue
+			}
+		case storeScanValue:
+			r.state = storeScanAfterValue
+			if r.isStore {
+				r.isStore = false
+				switch b {
+				case 't', 'n':
+					if r.grown+1 > largePayloadStoreFalseGrowth {
+						return 0, errors.New("large payload has too many top-level store keys to rewrite")
+					}
+					r.storeSet = true
+					r.grown++
+					// Emit seg[:i], then false in place of the 4-byte true or null.
+					r.insPos, r.insEnd = 0, copy(r.ins[:], "false")
+					r.drop = 4
+					return i, nil
+				case 'f':
+					r.storeSet = true
+				}
+			}
+			switch b {
+			case '"':
+				r.inString = true
+			case '{', '[':
+				r.depth++
+			}
+		case storeScanAfterValue:
+			switch b {
+			case ',':
+				r.state = storeScanKey
+			case '}':
+				return i, r.closeObject()
+			}
+		}
+		i++
+	}
+	return len(seg), nil
+}
+
+// scanKey reads a top-level key from seg[i:] and returns where scanning resumes.
+func (r *largePayloadStoreFalseReader) scanKey(seg []byte, i int) int {
+	for ; i < len(seg); i++ {
+		b := seg[i]
+		if r.escaped {
+			r.escaped = false
+		} else if b == '\\' {
+			r.escaped, r.keyEscaped = true, true
+		} else if b == '"' {
+			r.inString, r.inKey = false, false
+			r.isStore = !r.keyLong && r.keyIs("store")
+			r.state = storeScanColon
+			return i + 1
+		}
+		if r.keyLen == len(r.key) {
+			r.keyLong = true
+		} else {
+			r.key[r.keyLen] = b
+			r.keyLen++
+		}
+	}
+	return i
+}
+
+// keyIs reports whether the key just read decodes to name.
+func (r *largePayloadStoreFalseReader) keyIs(name string) bool {
+	raw := r.key[:r.keyLen]
+	if !r.keyEscaped {
+		return string(raw) == name
+	}
+	quoted := make([]byte, 0, len(raw)+2)
+	quoted = append(append(append(quoted, '"'), raw...), '"')
+	var decoded string
+	return json.Unmarshal(quoted, &decoded) == nil && decoded == name
+}
+
+// closeObject queues what goes before the top-level '}': `,"store":false` when no top-level
+// store literal was seen, then whitespace up to largePayloadStoreFalseGrowth bytes in all.
+func (r *largePayloadStoreFalseReader) closeObject() error {
+	r.state, r.depth = storeScanDone, 0
+	n := 0
+	if !r.storeSet {
+		field := `,"store":false`
+		if !r.members {
+			field = field[1:]
+		}
+		n = copy(r.ins[:], field)
+	}
+	for ; n < largePayloadStoreFalseGrowth-r.grown; n++ {
+		r.ins[n] = ' '
+	}
+	r.insPos, r.insEnd = 0, n
+	return nil
+}
+
+// largePayloadStringEnd returns the index of the '"' that closes the JSON string seg continues,
+// or -1 and whether seg's last byte leaves the next one escaped. escaped reports that seg[0] is
+// escaped by a backslash before seg.
+func largePayloadStringEnd(seg []byte, escaped bool) (int, bool) {
+	start := 0
+	if escaped {
+		if len(seg) == 0 {
+			return -1, true
+		}
+		start = 1
+	}
+	for {
+		j := bytes.IndexByte(seg[start:], '"')
+		if j < 0 {
+			k := len(seg)
+			for k > start && seg[k-1] == '\\' {
+				k--
+			}
+			return -1, (len(seg)-k)%2 == 1
+		}
+		j += start
+		k := j
+		for k > start && seg[k-1] == '\\' {
+			k--
+		}
+		if (j-k)%2 == 0 {
+			return j, false
+		}
+		start = j + 1
+	}
 }
 
 // DrainLargePayloadRemainder drains any unread bytes from the large payload reader.
