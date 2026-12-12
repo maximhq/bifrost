@@ -768,6 +768,155 @@ Refer to [Anthropic Responses API](/providers/supported-providers/anthropic#2-re
 
 ---
 
+## Service Tiers
+
+Azure OpenAI offers three processing tiers: **Flex** (50% discount, variable
+latency), **Priority** (low latency, pay-as-you-go), and **Batch** (50%
+discount, 24-hour turnaround — see [Batch API](#batch-api)). Bifrost supports
+Flex and Priority on the OpenAI-family Chat Completions and Responses APIs via
+either the request body or the `x-ms-service-tier` header.
+
+### 1. Request body `service_tier`
+
+Set `service_tier` per request on the Chat Completions or Responses API:
+
+| Value      | Processing tier                |
+| ---------- | ------------------------------ |
+| `flex`     | Flex processing (50% discount) |
+| `priority` | Priority processing            |
+| `default`  | Standard processing            |
+| `auto`     | Deployment-configured tier     |
+
+<Tabs>
+<Tab title="Gateway">
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "api-key: YOUR_API_KEY" \
+  -d '{
+    "model": "azure/my-gpt-deployment",
+    "messages": [{"role": "user", "content": "Analyze these records"}],
+    "service_tier": "flex"
+  }'
+```
+
+</Tab>
+<Tab title="Go SDK">
+
+```go
+flex := schemas.BifrostServiceTierFlex
+resp, err := client.ChatCompletionRequest(schemas.NewBifrostContext(ctx, schemas.NoDeadline), &schemas.BifrostChatRequest{
+    Provider: schemas.Azure,
+    Model:    "my-gpt-deployment",
+    Input:    messages,
+    Params: &schemas.ChatParameters{
+        ServiceTier: &flex,
+    },
+})
+```
+
+</Tab>
+</Tabs>
+
+The served tier is echoed back in the response's `service_tier` field, which is
+also what Bifrost bills from — Flex and Priority requests are priced at their
+tier rates.
+
+### 2. `x-ms-service-tier` header
+
+For gateway, proxy, or centralized routing use cases, Azure accepts the
+processing tier through the `x-ms-service-tier` request header instead of the
+body, where **a valid header takes precedence over the body's `service_tier`**.
+
+Header forwarding is governed by Bifrost's
+[Header Filtering](/deployment-guides/config-json/client#header-filtering)
+configuration (`client.header_filter_config`), so operators can allow or deny
+tier overrides (for example, denylisting `x-ms-service-tier` to keep callers off
+Priority pricing):
+
+- **Prefix mode (`x-bf-eh-`):** Send `x-bf-eh-x-ms-service-tier: flex`. Works
+  out of the box when no `allowlist` is configured (unless denylisted).
+- **Direct header mode (allowlist):** Add `"x-ms-service-tier"` to
+  `client.header_filter_config.allowlist` in `config.json`, then send
+  `x-ms-service-tier: flex` directly without the `x-bf-eh-` prefix.
+
+<Tabs>
+<Tab title="Gateway (x-bf-eh- prefix)">
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "api-key: YOUR_API_KEY" \
+  -H "x-bf-eh-x-ms-service-tier: flex" \
+  -d '{
+    "model": "azure/my-gpt-deployment",
+    "messages": [{"role": "user", "content": "Analyze these records"}]
+  }'
+```
+
+</Tab>
+<Tab title="Gateway (allowlist)">
+
+```json
+{
+  "client": {
+    "header_filter_config": {
+      "allowlist": ["x-ms-service-tier"]
+    }
+  }
+}
+```
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "api-key: YOUR_API_KEY" \
+  -H "x-ms-service-tier: flex" \
+  -d '{
+    "model": "azure/my-gpt-deployment",
+    "messages": [{"role": "user", "content": "Analyze these records"}]
+  }'
+```
+
+</Tab>
+<Tab title="Go SDK">
+
+```go
+bfCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+bfCtx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{
+    "x-ms-service-tier": {"flex"},
+})
+resp, err := client.ChatCompletionRequest(bfCtx, &schemas.BifrostChatRequest{
+    Provider: schemas.Azure,
+    Model:    "my-gpt-deployment",
+    Input:    messages,
+})
+```
+
+</Tab>
+</Tabs>
+
+Header values map to `flex` (Flex), `priority` (Priority), `default` (Standard),
+and `auto` (Priority). Unlike the header, body `service_tier: auto` uses the
+tier configured for the deployment. An invalid header value is rejected with
+HTTP 400 before the request reaches Azure — Azure itself does not fall back to
+the body value in that case either.
+
+### Notes
+
+- Flex and Priority are **request-level** choices on a Global Standard
+  deployment; Priority can also be enabled **deployment-level** in the Foundry
+  portal (or via the deployment REST API's `service_tier` property).
+- Flex has limited model availability. A `service_tier: flex` request to an
+  unsupported model returns HTTP 400 from Azure with no automatic fallback to
+  Standard — retry with `service_tier: default` when Standard pricing and
+  performance are acceptable.
+- Priority requests can be re-routed to Standard during ramp-rate limits or
+  peak load; the response's `service_tier` reflects the tier actually served.
+
+---
+
 # 3. Embeddings
 
 Embeddings are supported for OpenAI models only (not available for Anthropic models on Azure).
