@@ -1,2 +1,1 @@
 - [feat]: expose trace export failures and circuit-breaker skips as OTLP counters [@Constantine3](https://github.com/Constantine3)
-- chore: upgraded core to v1.20.0 and framework to v1.17.0
