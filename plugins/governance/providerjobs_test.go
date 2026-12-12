@@ -2550,3 +2550,30 @@ func mergedExtraParamsCtx(virtualKeyValue string) *schemas.BifrostContext {
 	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
 	return ctx
 }
+
+func TestGnaniBatchOwnership(t *testing.T) {
+	p, _ := newProviderJobTestPlugin(t)
+	ctxFor := func(id string) *schemas.BifrostContext {
+		ctx := emptyCtx()
+		settleTestIdentity(ctx)
+		recordVirtualKeyIdentity(ctx, &registry.VirtualKey{ID: id, Name: id}, keyOrganization{})
+		return ctx
+	}
+	const jobs = "/stt/v3/batch/jobs"
+	owner, other := ctxFor("owner"), ctxFor("other")
+	p.recordProviderObjectLifecycle(owner, schemas.PassthroughRequest, "gnani", &schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{Path: jobs, StatusCode: 201, Body: []byte(`{"job_id":"a"}`)}})
+	for _, path := range []string{"/a", "/a/files", "/a/start", "/a/cancel"} {
+		method := "GET"
+		if path == "/a/start" || path == "/a/cancel" {
+			method = "POST"
+		}
+		req := &schemas.BifrostRequest{RequestType: schemas.PassthroughRequest, PassthroughRequest: &schemas.BifrostPassthroughRequest{Provider: schemas.Gnani, Method: method, Path: jobs + path}}
+		require.Nil(t, p.enforceProviderObjectOwnership(owner, req))
+		denied := p.enforceProviderObjectOwnership(other, req)
+		require.NotNil(t, denied)
+		require.Equal(t, 404, *denied.Error.StatusCode)
+	}
+	page := &schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{Path: jobs, StatusCode: 200, Body: []byte(`{"data":[{"job_id":"a"},{"job_id":"b"}],"pagination":{"has_more":true}}`)}}
+	require.NoError(t, p.filterProviderObjectList(other, "gnani", page))
+	require.JSONEq(t, `{"data":[{"job_id":"b"}],"pagination":{"has_more":true}}`, string(page.PassthroughResponse.Body))
+}

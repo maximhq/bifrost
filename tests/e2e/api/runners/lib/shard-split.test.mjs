@@ -14,8 +14,8 @@
 //
 // Run directly: `node shard-split.test.mjs`.
 import assert from "node:assert";
-import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -715,6 +715,10 @@ test("Azure live session rows run only in the azure partition", () => {
           item: [
             live("azure-live-native", "http://localhost:8080/v1/live/sessions", "azure/gpt-live-1"),
             live("azure-live-openai-route", "http://localhost:8080/openai/v1/live/sessions", "azure/gpt-live-1"),
+            { name: "live-content", request: { method: "GET", url: "{{baseUrl}}/openai/v1/live/sessions/{{id}}/content?provider=azure" } },
+            { name: "live-attach", request: { method: "GET", url: {
+              raw: "{{baseUrl}}/v1/live/sessions/{{id}}/attach?provider=azure", query: [{ key: "provider", value: "azure" }],
+            } } },
             live("openai-live", "http://localhost:8080/v1/live/sessions", "openai/gpt-live-1"),
             { ...live("azure-sdk-live", "http://localhost:8080/openai/v1/live/sessions", "gpt-live-1"), request: { ...live("", "http://localhost:8080/openai/v1/live/sessions", "gpt-live-1").request, header: [{ key: "User-Agent", value: "AzureOpenAI/Python 1.109.1" }] } },
             { ...live("azure-sdk-bare-ua-live", "http://localhost:8080/openai/v1/live/sessions", "gpt-live-1"), request: { ...live("", "http://localhost:8080/openai/v1/live/sessions", "gpt-live-1").request, header: [{ key: "User-Agent", value: "AzureOpenAI" }] } },
@@ -728,7 +732,7 @@ test("Azure live session rows run only in the azure partition", () => {
     }),
   );
   assert.deepEqual(runFilter(["--provider", "openai"], { source }), ["openai-live", "azure-chat-openai-route"]);
-  assert.deepEqual(runFilter(["--provider", "azure"], { source }), ["azure-live-native", "azure-live-openai-route", "azure-sdk-live", "azure-sdk-bare-ua-live", "azure-chat-openai-route"]);
+  assert.deepEqual(runFilter(["--provider", "azure"], { source }), ["azure-live-native", "azure-live-openai-route", "live-content", "live-attach", "azure-sdk-live", "azure-sdk-bare-ua-live", "azure-chat-openai-route"]);
 });
 
 // A Baseten model sent through the Anthropic Messages ingress names "anthropic" only in its route,
@@ -826,6 +830,127 @@ test("Soniox rows run only in the soniox partition", () => {
   );
   assert.deepEqual(runFilter(["--provider", "openai"], { source }), ["openai-speech-openai-route", "openai-speech-prompt-names-another-vendor"]);
   assert.deepEqual(runFilter(["--provider", "soniox"], { source }), ["soniox-speech-native", "soniox-speech-openai-route", "soniox-transcription-openai-route", "soniox-models"]);
+});
+
+test("native batch creates prefer the body model to the provider query", () => {
+  const source = join(WORK, "batch-provider.json");
+  const raw = "http://localhost/v1/batches?provider=openai";
+  const query = [{ key: "provider", value: "openai" }];
+  const create = (name, url, model) => ({ name, request: { method: "POST", url,
+    body: { mode: "raw", raw: JSON.stringify({ model, input_file_id: "file-1" }) },
+  } });
+  const item = [
+    create("raw", { raw }, "azure/gpt-4o-mini"),
+    create("structured", { raw, query }, "azure/gpt-4o-mini"),
+    create("no-model", { raw }),
+    { name: "get", request: { method: "GET", url: { raw: raw.replace("?", "/batch-1?"), query } } },
+  ];
+  writeFileSync(source, JSON.stringify({ info: { name: "providers" }, item }));
+  assert.deepEqual(runFilter(["--provider", "azure"], { source }), ["raw", "structured"]);
+  assert.deepEqual(runFilter(["--provider", "openai"], { source }), ["no-model", "get"]);
+});
+
+test("raw and structured requests use the same provider as the handler", () => {
+  const source = join(WORK, "provider-precedence.json");
+  const rows = (path, body) => {
+    const query = [{ key: "provider", value: "anthropic" }];
+    const raw = "http://localhost/" + path + "?provider=anthropic";
+    return [{ raw }, { path: path.split("/"), query }].map((url, i) => ({
+      name: path + i, request: { method: "POST", url, body: { mode: "raw", raw: JSON.stringify(body) } },
+    }));
+  };
+  const chat = rows("v1/chat/completions", { model: "openai/gpt-4o-mini" });
+  const batch = rows("openai/v1/batches", { provider: "anthropic", model: "claude-haiku-4-5" });
+  const override = rows("openai/batches", { provider: "azure", model: "gpt-4o" });
+  const item = [{ name: "451. Gnani AI", item: chat }, ...batch, ...override];
+  writeFileSync(source, JSON.stringify({ info: { name: "providers" }, item }));
+  assert.deepEqual(runFilter(["--provider", "openai"], { source }), chat.map((r) => r.name));
+  assert.deepEqual(runFilter(["--provider", "anthropic"], { source }), batch.map((r) => r.name));
+  assert.deepEqual(runFilter(["--provider", "azure"], { source }), override.map((r) => r.name));
+  assert.deepEqual(runFilter(["--provider", "gnani"], { source }), []);
+});
+
+test("Gnani folder and model take precedence over provider names in prompts", () => {
+  const source = join(WORK, "source-gnani.json");
+  const item = { name: "Evon", request: { method: "POST", url: "http://localhost/openai/v1/chat/completions",
+    body: { mode: "raw", raw: JSON.stringify({ model: "gnani/evon-v3.5", messages: [{ role: "user", content: "Explain OpenRouter." }] }) } } };
+  const list = { name: "List Evon", request: { method: "GET", url: "http://localhost/v1/models?provider=gnani" } };
+  const upload = { name: "Prisma", request: { method: "POST", url: "http://localhost/openai/v1/audio/transcriptions",
+    body: { mode: "formdata", formdata: [{ key: "model", value: "openai/whisper-1", disabled: true }, { key: "model", value: "gnani/prisma-v3.0" }] } } };
+  const openai = { name: "OpenAI using raw JSON", request: { method: "POST", url: "http://localhost/openai/v1/chat/completions",
+    body: { mode: "raw", raw: JSON.stringify({ model: "openai/gpt-4o" }), formdata: upload.request.body.formdata } } };
+  openai.request.body.raw = JSON.stringify({ metadata: { model: "gnani/evon-v3.5" }, model: "openai/gpt-4o" });
+  const chat = { name: "Chat ignores provider query", request: {
+    ...openai.request, url: "http://localhost/v1/chat/completions?provider=gnani",
+  } };
+  const explicitChat = { name: "Chat routes by model despite prompt", request: {
+    ...chat.request, url: "http://localhost/v1/chat/completions?provider=openai",
+    body: { mode: "raw", raw: JSON.stringify({ model: "openai/gpt-4o", messages: [{ role: "user", content: "Explain OpenRouter." }] }) },
+  } };
+  const gnaniChat = { name: "Gnani chat", request: { ...item.request, url: "http://localhost/v1/chat/completions?provider=openai" } };
+  const models = { name: "Model list", request: { method: "GET", url: { raw: "http://localhost/v1/models?provider=gnani" } } };
+  const disabledQuery = { name: "Inactive query", request: { method: "GET", url: {
+    raw: "http://localhost/v1/models?provider=gnani", query: [{ key: "provider", value: "gnani", disabled: true }],
+  } } };
+  const templated = { name: "Templated Evon", request: { ...item.request, body: {
+    mode: "raw", raw: '{"model":"\\u0067nani/evon-v3.5","max_tokens":{{budget}}}',
+  } } };
+  const braces = { name: "Literal braces", request: { ...item.request, body: { mode: "raw",
+    raw: '{"user":"{{","model":"gnani/evon-v3.5","stop":"}}"}',
+  } } };
+  const collection = { info: { name: "providers" }, item: [item, upload, openai, chat, explicitChat, gnaniChat, models, disabledQuery, templated, braces, { name: "451. Gnani AI", item: [list] }] };
+  writeFileSync(source, JSON.stringify(collection));
+  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Evon", "Gnani chat", "List Evon", "Literal braces", "Model list", "Prisma", "Templated Evon"]);
+  assert.deepEqual(runFilter(["--provider", "openai"], { source }), [openai.name, chat.name, explicitChat.name]);
+  assert.deepEqual(runFilter(["--provider", "openrouter"], { source }), []);
+});
+
+test("Gnani detection follows Newman raw JSON comments", () => {
+  const source = join(WORK, "source-json-comments.json");
+  const request = (name, model, language) => ({ name, request: {
+    method: "POST", url: "http://localhost/v1/chat/completions", body: {
+      mode: "raw", options: { raw: { language } },
+      raw: `{/* "model":"gnani/ignored" */ "note":${JSON.stringify('URL https://example.org and "/* literal */"')},\n` +
+        `"model":"${model}", // request budget\n "max_tokens":{{budget}}}`,
+    },
+  } });
+  const splitNumber = request("Split number", "gnani/evon-v3.5", "json");
+  splitNumber.request.body.raw = splitNumber.request.body.raw.replace("{{budget}}", "6/*budget*/4");
+  const headerOnly = request("Header JSON", "gnani/evon-v3.5");
+  headerOnly.request.header = [{ key: "Content-Type", value: "application/vnd.test+json" }];
+  writeFileSync(source, JSON.stringify({ info: { name: "providers" }, item: [
+    { ...headerOnly, name: "Uppercase JSON", request: { ...headerOnly.request, header: [{ key: "Content-Type", value: "Application/JSON" }] } },
+    { ...headerOnly, name: "String JSON", request: { ...headerOnly.request, header: "X-Foo: bar\r\nContent-Type: application/json" } },
+    splitNumber, headerOnly, request("Commented Evon", "gnani/evon-v3.5", "json"),
+    request("Comment mentions Gnani", "openai/gpt-4o", "json"),
+    request("Plain text", "gnani/evon-v3.5", "text"),
+  ] }));
+  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Commented Evon", "Header JSON", "Split number", "String JSON"]);
+});
+
+test("independent Gnani requests run serially within the selected feature", () => {
+  const source = join(WORK, "source-independent.json");
+  const folder = { name: "451. Gnani AI [SERIAL] [INDEPENDENT]", item: [
+    { name: "Evon web search", request: { method: "POST", url: "http://localhost/v1/chat/completions" } },
+    { name: "Prisma transcription", request: { method: "POST", url: "http://localhost/v1/audio/transcriptions" } },
+  ] };
+  writeFileSync(source, JSON.stringify({ info: { name: "providers" }, item: [folder] }));
+  const scoped = ["--provider", "gnani", "--feature", "audio"];
+  assert.deepEqual(runFilter([...scoped, "--only-serial"], { source }), ["Prisma transcription"]);
+  assert.deepEqual(runFilter([...scoped, "--exclude-serial"], { source }), []);
+  assert.deepEqual(runFilter([...scoped, "--shard", "2/2"], { source }), []);
+});
+
+test("an explicit Gnani run requires a key or the configured-gateway override", () => {
+  symlinkSync(join(dirname(MAKEFILE), "recipes"), join(WORK, "recipes"), "dir");
+  const env = { ...process.env };
+  for (const flag of ["MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"]) delete env[flag];
+  const result = spawnSync("make", [
+    "-f", MAKEFILE, "-o", "install-newman", "run-provider-harness-test", "PROVIDER=gnani",
+    "HELP=", "COMPAT=off", "GNANI_API_KEY=", "GNANI_CONFIGURED=", "ENV_FILE=", "EXPOSE_ENV=:", "USE_NODE=:",
+  ], { cwd: WORK, env, encoding: "utf8", timeout: 10000 });
+  assert.strictEqual(result.status, 2, result.stderr);
+  assert.match(result.stderr, /Gnani harness requires GNANI_API_KEY or GNANI_CONFIGURED=1/);
 });
 
 rmSync(WORK, { recursive: true, force: true });

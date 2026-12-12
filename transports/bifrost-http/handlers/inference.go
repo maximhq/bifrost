@@ -1781,18 +1781,9 @@ func prepareSpeechRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*Speech
 	if req.SpeechInput == nil || req.SpeechInput.Input == "" {
 		return nil, nil, fmt.Errorf("input is required for speech completion")
 	}
-	// Voice is required for text-to-speech, but the transport layer cannot resolve
-	// virtual-key aliases, so it cannot distinguish a voice-less ElevenLabs
-	// sound-effect model (eleven_text_to_sound_*, including aliases that resolve to
-	// one) from a text-to-speech model that simply omitted its voice. A name-based
-	// check here (IsElevenlabsSoundModel(base.ModelName)) matches only literal
-	// model ids, so an alias like "my-sfx" → "eleven_text_to_sound_v2" would be
-	// wrongly rejected before reaching the provider. For ElevenLabs we therefore
-	// defer the voice check to ElevenlabsProvider.Speech, which runs after alias
-	// resolution: it routes sound models to /v1/sound-generation and still rejects
-	// voice-less text-to-speech with "voice parameter is required". Every other
-	// provider keeps the original handler-level 400, so TTS behavior is unchanged.
-	if base.Provider != schemas.Elevenlabs {
+	// Validate after alias resolution for ElevenLabs sound effects and Gnani
+	// speaker embeddings. Their providers still require a voice for named speech.
+	if base.Provider != schemas.Elevenlabs && !(base.Provider == schemas.Gnani && base.ExtraParams["speaker_embedding"] != nil) {
 		if req.SpeechParameters == nil || req.VoiceConfig == nil || (req.VoiceConfig.Voice == nil && len(req.VoiceConfig.MultiVoiceConfig) == 0) {
 			return nil, nil, fmt.Errorf("voice is required for speech completion")
 		}

@@ -11,14 +11,16 @@ import (
 // virtual-key aliases, so it cannot tell a voice-less ElevenLabs sound-effect
 // model (including an alias that resolves to one) from a text-to-speech model
 // that omitted its voice. For ElevenLabs the voice check is therefore deferred
-// to ElevenlabsProvider.Speech (which runs after alias resolution); every other
-// provider keeps the handler-level "voice is required" 400.
+// to ElevenlabsProvider.Speech. Gnani can instead receive a speaker embedding.
 func TestPrepareSpeechRequestVoiceValidation(t *testing.T) {
 	tests := []struct {
 		name      string
 		body      string
 		wantError bool
 	}{
+		{name: "Gnani speaker embedding replaces a named voice", body: `{"model":"gnani/vachana-vc-v1","input":"hello","speaker_embedding":{"embedding":"opaque","shape":[1,768],"dtype":"torch.bfloat16"}}`},
+		{name: "Gnani missing both voice and embedding", body: `{"model":"gnani/timbre-v3.0","input":"hello"}`, wantError: true},
+		{name: "other providers still need a named voice", body: `{"model":"openai/tts-1","input":"hello","speaker_embedding":{}}`, wantError: true},
 		{
 			// Regression: an alias like "my-sfx" -> "eleven_text_to_sound_v2"
 			// carries no "eleven_text_to_sound" substring, so a name-based check

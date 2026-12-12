@@ -1,3 +1,4 @@
+[feat]: scope Gnani batch jobs and result files to the creating virtual key [@ANAMASGARD](https://github.com/ANAMASGARD)
 - feat: a request whose access settles on a resolved virtual key is marked so providers can limit the storage locations its caller names to the ones a key allows
 - feat: the Codex passthrough model list is filtered to the caller's allowed models
 - feat: virtual keys are read from the `xi-api-key` header for ElevenLabs clients
