@@ -17,12 +17,13 @@ type timbreAudioConfig struct {
 	Bitrate     string `json:"bitrate,omitempty"`
 }
 type timbreRequest struct {
-	Text        string            `json:"text"`
-	Model       string            `json:"model"`
-	Voice       string            `json:"voice"`
-	Language    string            `json:"language"`
-	Speed       *float64          `json:"speed,omitempty"`
-	AudioConfig timbreAudioConfig `json:"audio_config"`
+	SpeakerEmbedding any               `json:"speaker_embedding,omitempty"`
+	Text             string            `json:"text"`
+	Model            string            `json:"model"`
+	Voice            string            `json:"voice,omitempty"`
+	Language         string            `json:"language,omitempty"`
+	Speed            *float64          `json:"speed,omitempty"`
+	AudioConfig      timbreAudioConfig `json:"audio_config"`
 }
 
 func timbreContainer(format string) string {
@@ -98,11 +99,55 @@ func timbreOptions(req *schemas.BifrostSpeechRequest) (*timbreRequest, error) {
 	if req == nil {
 		return nil, fmt.Errorf("speech configuration is required")
 	}
+	p := req.Params
+	if p == nil {
+		return nil, fmt.Errorf("speech parameters are required")
+	}
+	audio := timbreAudioConfig{}
+	if raw, ok := p.ExtraParams["audio_config"]; ok {
+		data, e := providerUtils.MarshalSorted(raw)
+		if e != nil {
+			return nil, e
+		}
+		if e = sonic.Unmarshal(data, &audio); e != nil {
+			return nil, fmt.Errorf("invalid audio_config: %w", e)
+		}
+	}
+	if audio.Container == "" {
+		audio.Container = timbreContainer(p.ResponseFormat)
+	} else {
+		audio.Container = timbreContainer(audio.Container)
+	}
+	if audio.Container == "" {
+		return nil, fmt.Errorf("unsupported audio format")
+	}
+	if err := audio.validate(); err != nil {
+		return nil, err
+	}
+	if p.ResponseFormat != "" && timbreContainer(p.ResponseFormat) != audio.Container {
+		return nil, fmt.Errorf("response_format conflicts with the configured audio encoding")
+	}
+	embedding, provided := p.ExtraParams["speaker_embedding"]
+	if req.Model == "vachana-vc-v1" {
+		if p.VoiceConfig != nil || p.LanguageCode != nil || p.Speed != nil || p.ExtraParams["language"] != nil {
+			return nil, fmt.Errorf("omit voice, language and speed for Vachana")
+		}
+		data, err := providerUtils.MarshalSorted(embedding)
+		if err != nil || providerUtils.GetJSONField(data, "embedding").Str == "" || !providerUtils.GetJSONField(data, "shape").IsArray() || providerUtils.GetJSONField(data, "dtype").Str == "" {
+			return nil, fmt.Errorf("provide the complete Vachana speaker_embedding object")
+		}
+		if audio.SampleRate > 44100 || audio.Container == "alaw" || audio.Bitrate == "32k" || audio.Bitrate == "64k" {
+			return nil, fmt.Errorf("unsupported Vachana audio configuration")
+		}
+		return &timbreRequest{Model: req.Model, SpeakerEmbedding: embedding, AudioConfig: audio}, nil
+	}
+	if provided {
+		return nil, fmt.Errorf("speaker_embedding requires vachana-vc-v1")
+	}
 	if req.Model != "timbre-v2.5" && req.Model != "timbre-v3.0" {
 		return nil, fmt.Errorf("unsupported Timbre model %q", req.Model)
 	}
-	p := req.Params
-	if p == nil || p.VoiceConfig == nil || p.VoiceConfig.Voice == nil {
+	if p.VoiceConfig == nil || p.VoiceConfig.Voice == nil {
 		return nil, fmt.Errorf("a Timbre voice is required")
 	}
 	v := *p.VoiceConfig.Voice
@@ -130,31 +175,6 @@ func timbreOptions(req *schemas.BifrostSpeechRequest) (*timbreRequest, error) {
 	case "auto", "hi-en", "hi-IN", "en-IN", "ta-IN", "te-IN", "kn-IN", "ml-IN", "mr-IN", "pa-IN", "bn-IN", "gu-IN":
 	default:
 		return nil, fmt.Errorf("unsupported Timbre language %q", language)
-	}
-	audio := timbreAudioConfig{}
-	if raw, ok := p.ExtraParams["audio_config"]; ok {
-		data, e := providerUtils.MarshalSorted(raw)
-		if e != nil {
-			return nil, e
-		}
-		if e = sonic.Unmarshal(data, &audio); e != nil {
-			return nil, fmt.Errorf("invalid audio_config: %w", e)
-		}
-	}
-	if audio.Container == "" {
-		audio.Container = timbreContainer(p.ResponseFormat)
-	} else {
-		audio.Container = timbreContainer(audio.Container)
-
-	}
-	if audio.Container == "" {
-		return nil, fmt.Errorf("unsupported audio format")
-	}
-	if err := audio.validate(); err != nil {
-		return nil, err
-	}
-	if p.ResponseFormat != "" && timbreContainer(p.ResponseFormat) != audio.Container {
-		return nil, fmt.Errorf("response_format conflicts with the configured audio encoding")
 	}
 	return &timbreRequest{Model: req.Model, Voice: v, Language: language, Speed: p.Speed, AudioConfig: audio}, nil
 }

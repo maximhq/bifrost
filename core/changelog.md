@@ -1,3 +1,4 @@
+[feat]: create Gnani Vachana speaker embeddings and synthesize cloned speech [@ANAMASGARD](https://github.com/ANAMASGARD)
 [feat]: support Prisma batch transcription through Gnani passthrough [@ANAMASGARD](https://github.com/ANAMASGARD)
 [feat]: support Gnani Timbre speech over HTTP and SSE [@ANAMASGARD](https://github.com/ANAMASGARD)
 [feat]: support voice activity detection and transcription options in Prisma realtime sessions [@ANAMASGARD](https://github.com/ANAMASGARD)

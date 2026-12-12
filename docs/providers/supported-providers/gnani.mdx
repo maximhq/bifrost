@@ -1,6 +1,6 @@
 ---
 title: "Gnani AI"
-description: "Use Evon for chat, Prisma for transcription and Timbre for speech."
+description: "Use Evon for chat, Prisma for transcription, Timbre for speech and Vachana for voice cloning."
 icon: "g"
 ---
 
@@ -11,8 +11,9 @@ The URLs below assume Bifrost is served at the root. If you set `server.base_pat
 | Model | Operations | Limits |
 | --- | --- | --- |
 | `evon-v3.5` | Chat, streaming, tools and Responses | Stateless Responses |
-| `prisma-v2.5`, `prisma-v3.0` | File transcription and realtime WebSocket | 30 seconds per file, mono PCM for realtime |
+| `prisma-v2.5`, `prisma-v3.0` | File, batch and realtime transcription | 30 seconds for synchronous files, mono PCM for realtime |
 | `timbre-v2.5`, `timbre-v3.0` | Speech, SSE and WebSocket | 2,048 characters per segment |
+| `vachana-vc-v1` | Speaker embedding, speech, SSE and WebSocket | 5–30 seconds of reference audio |
 
 ## Configure a key
 
@@ -169,7 +170,7 @@ Decode `audio` from each `speech.audio.delta`. Each `speech.segment.done` ends a
 
 ## Batch transcription
 
-For long recordings, use [Prisma batch jobs](https://docs.gnani.ai/api/STTBatch/Introduction) through `/gnani_passthrough`. This preserves Gnani’s upload and start steps. A virtual key needs an explicit provider `passthrough.allowed_routes` policy. Job IDs belong to the upstream account. Dedicate a provider key to each trust boundary and use that key throughout a job. Grant list, read and cancel only to callers trusted with that account.
+For long recordings, use [Prisma batch jobs](https://docs.gnani.ai/api/STTBatch/Introduction) through `/gnani_passthrough`. This preserves Gnani’s upload and start steps. A virtual key needs an explicit provider `passthrough.allowed_routes` policy. Use the same virtual key to create, start and read a job. Management calls name a job without a model, so the virtual key must allow all Gnani models. Use a dedicated provider account for each trust boundary. With virtual-key object ownership enabled, Bifrost hides jobs recorded for other keys. Jobs created outside Bifrost have no recorded owner.
 
 ```json
 {
@@ -192,6 +193,8 @@ job=$(curl -fsS -H "$auth" "$jobs" \
   -F 'config={"model":"prisma-v3.0","language_code":"en-IN","with_diarization":true,"with_denoise":true}' \
   -F files=@meeting.wav | jq -er .job_id)
 curl -fsS -X POST -H "$auth" "$jobs/$job/start"
+# Check progress after at least 10 seconds. Fetch the files when the job finishes.
+sleep 10
 curl -fsS -H "$auth" "$jobs/$job"
 curl -fsS -H "$auth" "$jobs/$job/files?status=COMPLETED"
 ```
@@ -199,3 +202,22 @@ curl -fsS -H "$auth" "$jobs/$job/files?status=COMPLETED"
 Repeat `files` for multiple recordings. Add `callback_url` for an HTTPS webhook, or poll at least 10 seconds apart (30 seconds for 100 or more files). List jobs with `GET $jobs`. Use `limit` and `cursor` to paginate. To stop a job, post `{"reason":"cancelled"}` to `$jobs/$job/cancel`. Inspect each file on partial failure. Download each `data[].transcript_url` directly without the gateway or provider key. These signed URLs expire after one hour.
 
 For cloud sources, send JSON with `config` and `source`. For large files, separately allow `POST /stt/v3/batch/v2/jobs`, create a [direct upload](https://docs.gnani.ai/api/STTBatch/Create_Job) and PUT each file to its signed URL before starting the job.
+
+## Vachana voice cloning
+
+Use only recordings you have permission to clone. Choose a single speaker and 5–30 seconds of clear WAV or MP3 audio. For a virtual key, grant `vachana-vc-v1` and explicitly allow `POST /api/v1/tts/voice-clone/embeddings` in the provider’s passthrough policy. Keep the recording and the returned embedding private.
+
+```bash
+base=http://localhost:8080
+auth="Authorization: Bearer $BIFROST_VIRTUAL_KEY"
+curl -fsS -H "$auth" -F audio_file=@speaker.wav \
+  "$base/gnani_passthrough/api/v1/tts/voice-clone/embeddings" |
+  jq -ce '{model:"gnani/vachana-vc-v1", input:"Welcome home.", response_format:"wav", speaker_embedding:.data.voice_clone_embedding}' |
+  curl -fsS "$base/v1/audio/speech" -H "$auth" \
+    -H 'Content-Type: application/json' -H 'x-bf-passthrough-extra-params: true' \
+    --data-binary @- --output cloned.wav
+```
+
+Pass the complete [embedding object](https://docs.gnani.ai/api/VC/voice-clone-embeddings) unchanged. Omit `voice`, `language_code` and `speed`. Add `"stream_format":"sse"` for streamed speech. On `/openai/v1/audio/speech`, put `speaker_embedding` inside `extra_params`. With the Go SDK, set `SpeechParameters.ExtraParams["speaker_embedding"]`.
+
+For WebSocket speech, include the object as `speaker_embedding` in the initial `speech.config` frame with `model` set to `gnani/vachana-vc-v1`. Then send text and flush as for Timbre. Vachana supports WAV, PCM, Opus, MP3 and μ-law up to 44.1 kHz, subject to the [audio format limits](https://docs.gnani.ai/api/VC/limits).

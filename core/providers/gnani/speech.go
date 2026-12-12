@@ -73,7 +73,7 @@ func (provider *GnaniProvider) Speech(ctx *schemas.BifrostContext, key schemas.K
 	}
 	result := &schemas.BifrostSpeechResponse{Audio: bytes.Clone(audio), ExtraFields: schemas.BifrostResponseExtraFields{Latency: latency.Milliseconds(), ProviderResponseHeaders: headers}}
 	result.BackfillParams(request)
-	if providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest) {
+	if request.Model != "vachana-vc-v1" && providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest) {
 		providerUtils.ParseAndSetRawRequest(&result.ExtraFields, req.Body())
 	}
 	return result, nil
