@@ -54,20 +54,8 @@ import {
 	pricingFieldError,
 } from "./pricingFields";
 import type { FieldErrors, FormState, PricingFieldKey, ScopeRoot } from "./pricingFields";
-
-export function patternError(matchType: PricingOverrideMatchType, pattern: string): string | undefined {
-	const trimmed = pattern.trim();
-	if (!trimmed) return i18n.t("customPricing.patternRequired", { ns: "models" });
-	if (matchType === "exact") {
-		if (trimmed.includes("*")) return i18n.t("customPricing.exactNoStar", { ns: "models" });
-	} else if (matchType === "wildcard") {
-		const starCount = (trimmed.match(/\*/g) || []).length;
-		if (starCount === 0) return i18n.t("customPricing.wildcardMustEndStar", { ns: "models" });
-		if (starCount > 1) return i18n.t("customPricing.wildcardOneStar", { ns: "models" });
-		if (!trimmed.endsWith("*")) return i18n.t("customPricing.wildcardPrefixOnly", { ns: "models" });
-	}
-	return undefined;
-}
+import { patternError } from "./pricingOverridePattern";
+export { patternError } from "./pricingOverridePattern";
 
 function toFormState(override: PricingOverride): FormState {
 	const values: Partial<Record<PricingFieldKey, string>> = {};
