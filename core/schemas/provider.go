@@ -626,7 +626,12 @@ type CustomProviderConfig struct {
 	AllowedRequests       *AllowedRequests       `json:"allowed_requests,omitempty"`       // Allowed requests for the custom provider
 	RequestPathOverrides  map[RequestType]string `json:"request_path_overrides,omitempty"` // Mapping of request type to its custom path which will override the default path of the provider (not allowed for Bedrock)
 	DoesNotSendDoneMarker bool                   `json:"does_not_send_done_marker"`        // Upstream ends its SSE stream after finish_reason without sending data: [DONE]
-	WaitForUsage          bool                   `json:"wait_for_usage"`                   // With DoesNotSendDoneMarker, keep reading past finish_reason so the trailing usage-only chunk is not dropped (#7143). A silent upstream then ends on network_config.stream_idle_timeout_in_seconds
+	// RealtimeCallPassthrough sends WebRTC realtime calls for this provider to the provider itself: POST
+	// /v1/realtime/calls?model=<provider>/<model> is forwarded verbatim to its /v1/realtime/calls, and the
+	// call's sideband (GET /v1/realtime?model=...&call_id=<id>) is relayed frame for frame. For upstreams
+	// that signal calls themselves (another gateway); Bifrost then terminates neither media nor events.
+	RealtimeCallPassthrough bool `json:"realtime_call_passthrough,omitempty"`
+	WaitForUsage            bool `json:"wait_for_usage"` // With DoesNotSendDoneMarker, keep reading past finish_reason so the trailing usage-only chunk is not dropped (#7143). A silent upstream then ends on network_config.stream_idle_timeout_in_seconds
 }
 
 // IsOperationAllowed checks if a specific operation is allowed for this custom provider

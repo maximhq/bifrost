@@ -25,6 +25,7 @@ type WebRTCRealtimeHandler struct {
 	config       *lib.Config
 	handlerStore lib.HandlerStore
 	legacyRoutes map[string]schemas.ModelProvider // path → default provider (legacy raw-SDP routes)
+	calls        *realtimeCallPassthrough
 }
 
 func NewWebRTCRealtimeHandler(client *bifrost.Bifrost, config *lib.Config) *WebRTCRealtimeHandler {
@@ -33,6 +34,7 @@ func NewWebRTCRealtimeHandler(client *bifrost.Bifrost, config *lib.Config) *WebR
 		config:       config,
 		handlerStore: config,
 		legacyRoutes: make(map[string]schemas.ModelProvider),
+		calls:        newRealtimeCallPassthrough(client, config),
 	}
 }
 
@@ -79,6 +81,11 @@ func (h *WebRTCRealtimeHandler) handleRequest(ctx *fasthttp.RequestCtx) {
 // Raw SDP bodies (application/sdp) fall back to ?model= for the legacy
 // raw-SDP path only; the multipart contract has no ?model= fallback.
 func (h *WebRTCRealtimeHandler) handleCallsRequest(ctx *fasthttp.RequestCtx) {
+	// A provider that signals calls itself receives the offer verbatim.
+	if h.calls.isCallSignaling(ctx) {
+		h.calls.handleSignaling(ctx)
+		return
+	}
 	sdpOffer, providerKey, model, normalizedSession, transcriptionSession, bifrostErr := parseCallsWebRTCRequest(ctx, h.config)
 	if bifrostErr != nil {
 		SendBifrostError(ctx, bifrostErr)
