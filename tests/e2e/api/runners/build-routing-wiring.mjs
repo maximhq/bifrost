@@ -40,6 +40,8 @@ import {
   singleTest,
   catalogReadyAssertLines,
   mutationTest,
+  nativeProviderCreateEvents,
+  skipUnownedProvider,
   cleanupTest,
   buildCollection,
   writeCollection,
@@ -512,7 +514,7 @@ function expandScenario(sc) {
         }
         const name = uniq("add provider" + plabel);
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
-          events(null, mutationTest(name, [200, 201], prov.base === "gnani" ? null : cleanupTarget))));
+          prov.base === "gnani" ? nativeProviderCreateEvents(name, cleanupTarget, "owns_" + pseg) : events(null, mutationTest(name, [200, 201], cleanupTarget))));
         for (const k of step.keys || []) {
           const kname = uniq("add key " + k.id + plabel);
           items.push(item(nextId("add-key"), kname,
@@ -832,7 +834,7 @@ function expandScenario(sc) {
     const cname = ref === "self" ? cleanupProvider : `cleanup: delete provider ${ref} [${sid}]`;
     cleanupItems.push(item(`rt-${sid}-cleanup-provider-${ref}`, cname,
       request("DELETE", url(["api", "providers", nameOf(ref)]), null),
-      events(null, cleanupTest(cname))));
+      events(nameOf(ref) === "gnani" ? skipUnownedProvider("owns_" + nameOf(ref)) : null, cleanupTest(cname))));
   }
 
   return {

@@ -163,6 +163,26 @@ export function mutationTest(testname, acceptable, cleanupName) {
   ];
 }
 
+// A failed create can still own the stored provider when only its runtime reload failed.
+export function nativeProviderCreateEvents(name, cleanup, owner) {
+  const key = JSON.stringify(owner);
+  return events(
+    [`pm.collectionVariables.unset(${key});`],
+    [
+      "var saved = pm.response.code === 200 || pm.response.code === 201;",
+      "if (pm.response.code === 500) {",
+      "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+      "}",
+      `if (saved) { pm.collectionVariables.set(${key}, '1'); }`,
+      ...mutationTest(name, [200, 201], cleanup),
+    ],
+  );
+}
+
+export function skipUnownedProvider(owner) {
+  return [`if (pm.collectionVariables.get(${JSON.stringify(owner)}) !== '1') { pm.execution.skipRequest(); }`];
+}
+
 // Cleanup steps accept already-deleted (404) so they pass whether the scenario
 // reached its own delete or jumped here mid-flight.
 export function cleanupTest(testname) {

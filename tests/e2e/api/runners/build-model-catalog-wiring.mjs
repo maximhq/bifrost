@@ -22,6 +22,8 @@ import {
   pollTest,
   singleTest,
   mutationTest,
+  nativeProviderCreateEvents,
+  skipUnownedProvider,
   cleanupTest,
   buildCollection,
   writeCollection,
@@ -38,6 +40,7 @@ const DEFAULT_OUT = join(HERE, "..", "collections", "bifrost-model-catalog-wirin
 // base_url is omitted — the base provider type's default applies.
 const GNANI = {
   type: "gnani", keyEnv: "GNANI_API_KEY", modelA: "evon-v3.5", inferenceModel: "evon-v3.5",
+  catalogSiblings: [],
   standardOnly: true, requiredVars: ["gnaniConfigured"], hasBaseModel: false,
 };
 const PROVIDERS = [
@@ -172,6 +175,7 @@ function expandScenario(sc) {
   const seg = provider.standardOnly ? provider.type : providerSeg(sid);
   const jsName = provider.standardOnly ? JSON.stringify(seg) : jsProviderName(sid);
   const cleanupName = `cleanup: delete provider [${sid}]`;
+  const owner = "owns_provider_" + sid;
   const items = [];
   let counter = 0;
   let ordinal = 0;
@@ -199,7 +203,7 @@ function expandScenario(sc) {
         if (step.baseUrl) body.network_config = { base_url: step.baseUrl };
         const name = uniq("add provider");
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
-          events(null, mutationTest(name, [200, 201], provider.standardOnly ? null : cleanupName))));
+          provider.standardOnly ? nativeProviderCreateEvents(name, cleanupName, owner) : events(null, mutationTest(name, [200, 201], cleanupName))));
         for (const k of step.keys || []) items.push(addKey(k));
         break;
       }
@@ -224,7 +228,10 @@ function expandScenario(sc) {
         const name = uniq("delete provider");
         items.push(item(nextId("delete-provider"), name,
           request("DELETE", url(["api", "providers", seg]), null),
-          events(null, mutationTest(name, [200, 204], cleanupName))));
+          events(null, [
+            ...mutationTest(name, [200, 204], cleanupName),
+            ...(provider.standardOnly ? [`if ([200, 204, 404].indexOf(pm.response.code) >= 0) { pm.collectionVariables.unset(${JSON.stringify(owner)}); }`] : []),
+          ])));
         break;
       }
       case "assertModels": {
@@ -297,7 +304,7 @@ function expandScenario(sc) {
     `catwiring-${sid}-cleanup`,
     cleanupName,
     request("DELETE", url(["api", "providers", seg]), null),
-    events(null, cleanupTest(cleanupName))
+    events(provider.standardOnly ? skipUnownedProvider(owner) : null, cleanupTest(cleanupName))
   );
 
   return {
@@ -406,9 +413,13 @@ function scenariosFor(provider) {
         "from the live list at run time because some upstreams only report dated ids.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: ["*"] })] },
-        { type: "captureModel", varName: BL_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" },
-        { type: "updateKey", key: key({ id: "k1", models: ["*"], blacklisted: [`{{${BL_VAR}}}`] }) },
-        { type: "assertModels", absentVars: [BL_VAR], nonEmpty: !!provider.modelB, waitSeconds: 2, label: "blacklisted model gated out, catalog still populated" },
+        provider.catalogSiblings
+          ? { type: "assertModels", subset: [MODEL_A, ...provider.catalogSiblings], waitSeconds: 2, label: "wildcard catalog serves live models" }
+          : { type: "captureModel", varName: BL_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" },
+        { type: "updateKey", key: key({ id: "k1", models: ["*"], blacklisted: [provider.catalogSiblings ? MODEL_A : `{{${BL_VAR}}}`] }) },
+        { type: "assertModels", ...(provider.catalogSiblings
+          ? { subset: provider.catalogSiblings, absent: [MODEL_A] }
+          : { absentVars: [BL_VAR], nonEmpty: true }), waitSeconds: 2, label: provider.catalogSiblings ? "blacklist removes only its target" : "blacklisted model gated out, catalog still populated" },
         { type: "cleanup" },
       ],
     },

@@ -4765,12 +4765,26 @@
           "name": "01. add provider [gnani-pattern-alias-route]",
           "event": [
             {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset(\"owns_gnani\");"
+                ]
+              }
+            },
+            {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "var saved = pm.response.code === 200 || pm.response.code === 201;",
+                  "if (pm.response.code === 500) {",
+                  "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+                  "}",
+                  "if (saved) { pm.collectionVariables.set(\"owns_gnani\", '1'); }",
                   "var acceptable = [200,201];",
-                  "var cleanupReq = null;",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias-route]\";",
                   "pm.test(\"01. add provider [gnani-pattern-alias-route]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -5198,6 +5212,15 @@
               "id": "rt-gnani-pattern-alias-route-cleanup-provider-self",
               "name": "cleanup: delete provider [gnani-pattern-alias-route]",
               "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.collectionVariables.get(\"owns_gnani\") !== '1') { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
                 {
                   "listen": "test",
                   "script": {

@@ -1113,17 +1113,29 @@ test("catalog-wiring: the native model list includes exactly the supported alias
   }
 });
 
-test("wiring stops when the native provider create fails and cleans up after a later failure", () => {
+test("native provider teardown distinguishes a saved create from a rejected create", () => {
   for (const [collection, title] of [[catalogWiring, "Gnani lists concrete aliases"], [routingWiring, "Gnani routes a concrete regex alias"]]) {
     const folder = collection.item.find((item) => item.name.startsWith(title));
-    const cleanup = folder.item.at(-1).item[0].name;
-    for (const [row, responseCode, next] of [[0, 409, null], [0, 201, undefined], [1, 400, cleanup]]) {
-      const { pm, state } = sandbox({ responseCode });
+    const create = folder.item[0];
+    const cleanup = folder.item.at(-1).item[0];
+    for (const [responseCode, responseBody, saved] of [
+      [201, "{}", true], [409, "{}", false], [500, '{"error":{"code":"saved_not_applied"}}', true],
+      [500, '{"error":{"code":"internal_error"}}', false], [500, "invalid JSON", false],
+    ]) {
+      const { pm, state } = sandbox({ responseCode, responseBody });
       pm.expect = (allowed) => ({ to: { include: (code) => assert.ok(allowed.includes(code)) } });
       pm.execution.setNextRequest = (name) => { state.next = name; };
-      new Function("pm", listenScript(folder.item[row], "test"))(pm);
+      new Function("pm", listenScript(create, "prerequest"))(pm);
+      new Function("pm", listenScript(create, "test"))(pm);
       assert.equal(state.tests[0].passed, responseCode === 201);
-      assert.equal(state.next, next);
+      assert.equal(state.next, responseCode === 201 ? undefined : cleanup.name);
+      if (responseCode === 201) {
+        pm.response.code = 400;
+        new Function("pm", listenScript(folder.item[1], "test"))(pm);
+        assert.equal(state.next, cleanup.name);
+      }
+      new Function("pm", listenScript(cleanup, "prerequest"))(pm);
+      assert.equal(state.skipped, !saved);
     }
   }
 });
