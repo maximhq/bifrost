@@ -48,6 +48,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/mistral"
 	"github.com/maximhq/bifrost/core/providers/nebius"
 	"github.com/maximhq/bifrost/core/providers/ollama"
+	"github.com/maximhq/bifrost/core/providers/omlx"
 	"github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/providers/opencode"
 	"github.com/maximhq/bifrost/core/providers/openrouter"
@@ -5154,6 +5155,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 		return mistral.NewMistralProvider(config, bifrost.logger), nil
 	case schemas.Ollama:
 		return ollama.NewOllamaProvider(config, bifrost.logger)
+	case schemas.Omlx:
+		return omlx.NewOmlxProvider(config, bifrost.logger)
 	case schemas.Groq:
 		return groq.NewGroqProvider(config, bifrost.logger)
 	case schemas.OpencodeGo:
@@ -6096,6 +6099,9 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	if continuation != nil {
 		requested = requestedRouteFromContext(ctx)
 	}
+	// Read now: a provider may raise the passthrough flag for its own attempt, and every
+	// fallback must encode against the caller's value.
+	callerPassthrough, _ := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool)
 	// Read now: the first fallback clears a direct key from the context.
 	_, directKey := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
 	var served *schemas.Route
@@ -6216,6 +6222,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Trying fallback %d/%d: %s/%s (previous attempt failed: %s)", i+1, len(fallbacks), fallback.Provider, fallback.Model, routingErrorSummary(lastErr)))
 		ctx.SetValue(schemas.BifrostContextKeyFallbackRequestID, uuid.New().String())
 		clearCtxForFallback(ctx)
+		restorePassthroughForFallback(ctx, callerPassthrough)
 		// Re-pin after the clear: RunPreRequestHooks, which commits a target's pin, runs once per request, not per fallback.
 		if keyID := strings.TrimSpace(fallback.KeyID); keyID != "" {
 			ctx.SetFallbackPinnedAPIKeyID(keyID)
@@ -6385,6 +6392,9 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	// What the caller asked for, before any hook rewrites it: the name under which a session
 	// remembers where these requests were served. Reported back with how the request ended.
 	requested := schemas.Route{Provider: provider, Model: model}
+	// Read now: a provider may raise the passthrough flag for its own attempt, and every
+	// fallback must encode against the caller's value.
+	callerPassthrough, _ := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool)
 	// Read now: the first fallback clears a direct key from the context.
 	_, directKey := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
 	var served *schemas.Route
@@ -6484,6 +6494,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Trying fallback %d/%d: %s/%s (previous attempt failed: %s)", i+1, len(fallbacks), fallback.Provider, fallback.Model, routingErrorSummary(lastErr)))
 		ctx.SetValue(schemas.BifrostContextKeyFallbackRequestID, uuid.New().String())
 		clearCtxForFallback(ctx)
+		restorePassthroughForFallback(ctx, callerPassthrough)
 		// Re-pin after the clear: RunPreRequestHooks, which commits a target's pin, runs once per request, not per fallback.
 		if keyID := strings.TrimSpace(fallback.KeyID); keyID != "" {
 			ctx.SetFallbackPinnedAPIKeyID(keyID)

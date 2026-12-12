@@ -2511,6 +2511,7 @@ func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys 
 					Aliases:                dbKey.Aliases,
 					VLLMKeyConfig:          dbKey.VLLMKeyConfig,
 					OllamaKeyConfig:        dbKey.OllamaKeyConfig,
+					OmlxKeyConfig:          dbKey.OmlxKeyConfig,
 					SGLKeyConfig:           dbKey.SGLKeyConfig,
 					DatabricksKeyConfig:    dbKey.DatabricksKeyConfig,
 					CloudflareKeyConfig:    dbKey.CloudflareKeyConfig,
@@ -2607,6 +2608,7 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 					Aliases:                dbKey.Aliases,
 					VLLMKeyConfig:          dbKey.VLLMKeyConfig,
 					OllamaKeyConfig:        dbKey.OllamaKeyConfig,
+					OmlxKeyConfig:          dbKey.OmlxKeyConfig,
 					SGLKeyConfig:           dbKey.SGLKeyConfig,
 					DatabricksKeyConfig:    dbKey.DatabricksKeyConfig,
 					CloudflareKeyConfig:    dbKey.CloudflareKeyConfig,
@@ -11724,7 +11726,7 @@ func grantableAgentNames(ctx context.Context, store configstore.ConfigStore, gra
 // a model the datasheet marks supports_decisions, or without a row the
 // provider's name-based fallback (the gpt-6-luna family on OpenAI, a TypeSafe
 // System One model on OpenRouter, a Clef model on Cloudflare, a decider model on
-// Perplexity, a System One model on Ollama, a decision-models/ slug on Baseten,
+// Perplexity, a System One model on Ollama or oMLX, a decision-models/ slug on Baseten,
 // a Gemini Decision model on Gemini, Rune on Fireworks, a Microsoft decision model or the
 // gpt-6-luna family on Azure, which serves it on /openai/v1/decisions). vLLM
 // and SGLang serve decisions for every model they load, so every listed model qualifies.
@@ -11783,6 +11785,10 @@ func nativeDecisionModel(provider schemas.ModelProvider, listed, model string) b
 	case provider == schemas.Perplexity:
 		fallback = schemas.IsPerplexityDeciderModel(model)
 	case provider == schemas.Ollama:
+		fallback = schemas.IsOllamaDecisionModel(model)
+	case provider == schemas.Omlx:
+		// oMLX serves the same System One families as Ollama (nimble, tev1,
+		// clef, laya) on its /v1/systemone, so the name rule is shared.
 		fallback = schemas.IsOllamaDecisionModel(model)
 	case provider == schemas.Databricks:
 		fallback = schemas.IsDatabricksDecisionModel(model)

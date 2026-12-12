@@ -24,6 +24,7 @@ import { MCPSettingsPage } from "../../features/mcp-settings/pages/mcp-settings.
 import { ClaudeCodeGatewayPage } from "../../features/claude-code-gateway/pages/claude-code-gateway.page";
 import { MCPToolGroupsPage } from "../../features/mcp-tool-groups/pages/mcp-tool-groups.page";
 import { ModelLimitsPage } from "../../features/model-limits/pages/model-limits.page";
+import { DecisionModelsPage } from "../../features/decision-models/pages/decision-models.page";
 import { DatasheetPage } from "../../features/datasheet/pages/datasheet.page";
 
 /**
@@ -51,6 +52,7 @@ type BifrostFixtures = {
 	configSettingsPage: ConfigSettingsPage;
 	governancePage: GovernancePage;
 	modelLimitsPage: ModelLimitsPage;
+	decisionModelsPage: DecisionModelsPage;
 	datasheetPage: DatasheetPage;
 	mcpSettingsPage: MCPSettingsPage;
 	claudeCodeGatewayPage: ClaudeCodeGatewayPage;
@@ -238,6 +240,10 @@ export const test = base.extend<BifrostFixtures>({
 
 	modelLimitsPage: async ({ page }, use) => {
 		await use(new ModelLimitsPage(page));
+	},
+
+	decisionModelsPage: async ({ page }, use) => {
+		await use(new DecisionModelsPage(page));
 	},
 
 	datasheetPage: async ({ page }, use) => {

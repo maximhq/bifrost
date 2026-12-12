@@ -49,6 +49,7 @@ Every routing change sits on some of these axes. Section 3 says which ones a kin
 - **Session:** `x-bf-session-id` (and the client session headers it falls back to), `x-bf-session-ttl`, `x-bf-session-affinity` off; the route binding and the key binding.
 - **Fallback source:** the caller's (the body's `fallbacks`), a rule's or a router's (which replace the caller's), the virtual key's auto-attached ones, and the catalog's inferred ones.
 - **Upstream outcome:** success, a caller fault (400, 409, 413, 415, 422), a 429 with and without a retry hint, a 5xx, a dropped connection, a slow first token, a refused key.
+- **Upstream body:** a provider-native field no neutral schema models (`rawFields` on `route`), pinned present or absent on the served attempt (`expectUpstreamParam`, `expectUpstreamAbsent`, read back through `rawRequest`), on the unary and the stream route (`stream`) alike — the axis that catches a context flag a provider raises for its own attempt, like passthrough extra params, leaking into the next fallback's body.
 - **Where the outcome shows:** `routing_info` (provider, model, key, `resolved_key_alias`, `is_fallback`, `primary_*`, `requested_*`), the `x-bifrost-routing-info-*` headers, the error's status, message and type, `fallback_attempts`, the log row (selected key, virtual key, `fallback_index`, `parent_request_id`) and `routing_engine_logs`.
 - **Where the config comes from and when it changes:** created through the API, edited, disabled and deleted between requests, and from `config.json` at boot.
 
