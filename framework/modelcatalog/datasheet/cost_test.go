@@ -7014,6 +7014,45 @@ func lunaDecisionCost(s *Store, prompt, completion int) float64 {
 	}), nil)
 }
 
+// The Nace feed uses evaluation mode. Both the model list and billing must use
+// that row, while an explicit decisions row takes precedence over it.
+func TestNaceDecisionPricingMatchesModelList(t *testing.T) {
+	const model = "drex-example"
+	rows := map[string]configstoreTables.TableModelPricing{}
+	for i, mode := range []string{"chat", "evaluation", "decisions"} {
+		rate := float64(i+1) * 0.000001
+		rows[makeKeyNormalized(model, "nace", mode)] = configstoreTables.TableModelPricing{
+			Provider: "nace", Model: model, Mode: mode, InputCostPerToken: schemas.Ptr(0.2), InputCostPerTokenDecisions: &rate, OutputCostPerTokenDecisions: schemas.Ptr(0.0),
+		}
+		store := testStoreWithPricing(t, rows)
+		entry := store.GetPricingEntryForModel(model, schemas.Nace)
+		require.NotNil(t, entry, mode)
+		require.Equal(t, rate, *entry.InputCostPerToken)
+		require.Equal(t, schemas.Ptr(0.0), entry.OutputCostPerToken)
+		resp := makeDecisionResponse(schemas.Nace, model, &schemas.BifrostLLMUsage{PromptTokens: 100, TotalTokens: 100})
+		require.InDelta(t, rate*100, store.CalculateCost(resp, nil), 1e-12)
+	}
+}
+
+func TestNaceNativeAliasCost(t *testing.T) {
+	const model = "drex-max-v2"
+	rate := 0.00000004
+	aliasRate := 0.00000003
+	rows := map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(model, "nace", "decisions"): {Provider: "nace", Model: model, Mode: "decisions", InputCostPerToken: &rate},
+	}
+	for _, staleAliasRow := range []bool{false, true} {
+		if staleAliasRow {
+			rows[makeKeyNormalized("drex-latest", "nace", "evaluation")] = configstoreTables.TableModelPricing{Provider: "nace", Model: "drex-latest", Mode: "evaluation", InputCostPerToken: &aliasRate}
+		}
+		store := testStoreWithPricing(t, rows)
+		resp := makeDecisionResponse(schemas.Nace, "drex-latest", &schemas.BifrostLLMUsage{PromptTokens: 100, TotalTokens: 100})
+		resp.DecisionResponse.Model = model
+		require.InDelta(t, rate*100, store.CalculateCost(resp, nil), 1e-12)
+		require.Equal(t, "drex-latest", resp.DecisionResponse.ExtraFields.RoutingInfo.Model)
+	}
+}
+
 // TestDecisionPricing_NativeUsesDecisionRates pins that a chat row carrying
 // decision rates prices a decision from them, not from its chat rates.
 func TestDecisionPricing_NativeUsesDecisionRates(t *testing.T) {

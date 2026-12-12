@@ -44,6 +44,7 @@ export const KnownProvidersNames = [
 	"github-copilot",
 	"typesafe",
 	"soniox",
+	"nace",
 ] as const;
 
 // Local Provider type derived from KNOWN_PROVIDERS constant
@@ -89,7 +90,7 @@ export const EmbeddingSupportedProviders: readonly ProviderName[] = [
 // Built-in providers whose Bifrost implementation rejects chat requests (Chat
 // Completions and Responses). Also checked against a custom provider's base type,
 // since the base decides what the provider can serve.
-export const ChatUnsupportedProviders: readonly ProviderName[] = ["elevenlabs", "machgen", "runway", "soniox", "typesafe"] as const;
+export const ChatUnsupportedProviders: readonly ProviderName[] = ["elevenlabs", "machgen", "nace", "runway", "soniox", "typesafe"] as const;
 
 export const Statuses = ["success", "error", "processing", "cancelled"] as const;
 
@@ -214,6 +215,7 @@ export const ProviderLabels: Record<ProviderName, string> = {
 	"github-copilot": "GitHub Copilot",
 	typesafe: "TypeSafe",
 	soniox: "Soniox",
+	nace: "Nace",
 } as const;
 
 // Helper function to get provider label, supporting custom providers

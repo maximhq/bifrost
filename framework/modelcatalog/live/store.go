@@ -37,6 +37,7 @@ type Key struct {
 
 // Entry is a single cached response.
 type Entry struct {
+	Pricing map[string]schemas.ListingSources // pricing identities for this key’s listing
 	Models  []string
 	Created map[string]int64 // provider-reported creation time in Unix seconds; untimed models are absent
 }
@@ -112,11 +113,14 @@ func (s *Store) keysOf(provider schemas.ModelProvider) []Key {
 // models is copied; the store takes ownership of created, so callers must not
 // modify it after the call.
 func (s *Store) Upsert(provider schemas.ModelProvider, keyID string, unfiltered bool, models []string, created map[string]int64) {
-	cp := make([]string, len(models))
-	copy(cp, models)
+	s.UpsertEntry(provider, keyID, unfiltered, Entry{Models: append([]string{}, models...), Created: created})
+}
+
+// UpsertEntry takes ownership of the freshly extracted listing and its metadata.
+func (s *Store) UpsertEntry(provider schemas.ModelProvider, keyID string, unfiltered bool, entry Entry) {
 	k := Key{Provider: provider, KeyID: keyID, Unfiltered: unfiltered}
 	s.mu.Lock()
-	s.entries.Put(k, Entry{Models: cp, Created: created})
+	s.entries.Put(k, entry)
 	s.mu.Unlock()
 	s.writeGen.Add(1)
 }
@@ -146,15 +150,18 @@ func (s *Store) Generation(provider schemas.ModelProvider) uint64 {
 // prunes a key that is no longer configured, so an unguarded commit would
 // advertise that key's models until the process restarted.
 func (s *Store) UpsertIfCurrent(provider schemas.ModelProvider, keyID string, unfiltered bool, models []string, created map[string]int64, gen uint64) bool {
-	cp := make([]string, len(models))
-	copy(cp, models)
+	return s.UpsertEntryIfCurrent(provider, keyID, unfiltered, Entry{Models: append([]string{}, models...), Created: created}, gen)
+}
+
+// UpsertEntryIfCurrent takes ownership of the freshly extracted listing and its metadata.
+func (s *Store) UpsertEntryIfCurrent(provider schemas.ModelProvider, keyID string, unfiltered bool, entry Entry, gen uint64) bool {
 	k := Key{Provider: provider, KeyID: keyID, Unfiltered: unfiltered}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if current, _ := s.gen.Get(provider); current != gen {
 		return false
 	}
-	s.entries.Put(k, Entry{Models: cp, Created: created})
+	s.entries.Put(k, entry)
 	s.writeGen.Add(1)
 	return true
 }
@@ -261,6 +268,30 @@ func (s *Store) Providers() []schemas.ModelProvider {
 	})
 	slices.Sort(out)
 	return out
+}
+
+// PricingByKey snapshots one provider's per-key model indexes for a details
+// page. Upsert replaces whole entries. The returned indexes and sources are
+// read-only and remain valid until the caller finishes reading its snapshot.
+func (s *Store) PricingByKey(provider schemas.ModelProvider, unfiltered bool, keys []string) map[string]map[string]schemas.ListingSources {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	listings := make(map[string]map[string]schemas.ListingSources)
+	if len(keys) > 0 {
+		for _, id := range keys {
+			if entry, ok := s.entries.Get(Key{Provider: provider, KeyID: id, Unfiltered: unfiltered}); ok {
+				listings[id] = entry.Pricing
+			}
+		}
+		return listings
+	}
+	s.entries.Range(func(k Key, entry Entry) bool {
+		if k.Provider == provider && k.Unfiltered == unfiltered {
+			listings[k.KeyID] = entry.Pricing
+		}
+		return true
+	})
+	return listings
 }
 
 // CreatedForProvider returns the provider creation time of each model across

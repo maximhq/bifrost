@@ -29545,6 +29545,664 @@
           }
         }
       ]
+    },
+    {
+      "name": "nace-decision-classifier",
+      "description": "Native Nace discovery and decisions against the local scripted upstream.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [\"wiring_fixture_url\"];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}",
+              "var state = pm.collectionVariables.get('nace-decision-classifier-provider-state');",
+              "var savedCleanup = state === 'cleanup' && pm.info.requestName === 'Remove Nace classifier provider';",
+              "if (pm.info.requestName !== 'Configure native Nace' && state !== 'ready' && !savedCleanup) pm.execution.skipRequest();"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "id": "nace-decision-classifier-0",
+          "name": "Configure native Nace",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('nace-decision-classifier-provider-state');",
+                  "pm.collectionVariables.set('nace_run_id', pm.collectionVariables.get('run_id').replace(/[^A-Za-z0-9._-]/g, '-'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"Remove Nace classifier provider\";",
+                  "pm.test(\"Configure native Nace\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "if ([200, 201].includes(pm.response.code)) {",
+                  "  pm.collectionVariables.set('nace-decision-classifier-provider-state', 'ready');",
+                  "} else if (pm.response.code === 500) {",
+                  "  var code;",
+                  "  try { code = pm.response.json()?.error?.code; } catch {}",
+                  "  if (code === 'saved_not_applied') pm.collectionVariables.set('nace-decision-classifier-provider-state', 'cleanup');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"nace\",\"network_config\":{\"base_url\":\"{{wiring_fixture_url}}\",\"allow_private_network\":true,\"max_retries\":0}}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-classifier-1",
+          "name": "Add wildcard discovery key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"Remove Nace classifier router\";",
+                  "pm.test(\"Add wildcard discovery key\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/nace/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "nace",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"nace-wiring-{{nace_run_id}}\",\"value\":\"nace-fixture\",\"models\":[\"*\"],\"enabled\":true,\"weight\":1}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-classifier-2",
+          "name": "Configure fixture chat targets",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"Remove Nace classifier router\";",
+                  "pm.test(\"Configure fixture chat targets\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"nace-chat-{{nace_run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\"},\"network_config\":{\"base_url\":\"{{wiring_fixture_url}}\",\"allow_private_network\":true}}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-classifier-3",
+          "name": "Add fixture chat key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"Remove Nace classifier router\";",
+                  "pm.test(\"Add fixture chat key\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/nace-chat-{{nace_run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "nace-chat-{{nace_run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"chat-{{nace_run_id}}\",\"value\":\"test-key\",\"models\":[\"upstream-ok\",\"upstream-zero-cost\"],\"weight\":1}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-classifier-4",
+          "name": "Configure Drex Max v2 as the classifier",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"Remove Nace classifier router\";",
+                  "pm.test(\"Configure Drex Max v2 as the classifier\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/routing/model-routers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "routing",
+                "model-routers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"nace-{{nace_run_id}}\",\"name\":\"Nace fixture\",\"classifier\":\"decision\",\"decision\":{\"provider\":\"nace\",\"model\":\"drex-max-v2\"},\"keywords\":{\"simple_keywords\":[\"simple\"],\"medium_keywords\":[\"medium\"],\"complex_keywords\":[\"complex\"]}}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-classifier-5",
+          "name": "Publish the Drex decision tier",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"Remove Nace classifier router\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var result = pm.response.json().results[0];",
+                  "  pm.expect(result.tier).to.equal('SIMPLE');",
+                  "  pm.expect(result.mechanism).to.equal('decision');",
+                  "  pm.expect(result.model).to.equal('nace/drex-max-v2');",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"Publish the Drex decision tier\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/routing/model-routers/nace-{{nace_run_id}}/classify",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "routing",
+                "model-routers",
+                "nace-{{nace_run_id}}",
+                "classify"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"inputs\":[{\"text\":\"What is two plus two?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-classifier-6",
+          "name": "Skip the failed Drex classification",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"Remove Nace classifier router\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var result = pm.response.json().results[0];",
+                  "  pm.expect(result.tier).to.be.undefined;",
+                  "  pm.expect(result.mechanism).to.equal('skipped');",
+                  "  pm.expect(JSON.stringify(result.trace)).to.include('fixture refusal');",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"Skip the failed Drex classification\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/routing/model-routers/nace-{{nace_run_id}}/classify",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "routing",
+                "model-routers",
+                "nace-{{nace_run_id}}",
+                "classify"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"inputs\":[{\"text\":\"Trigger fixture refusal\"}]}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-classifier-7",
+          "name": "Set the SIMPLE inference target",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"Remove Nace classifier router\";",
+                  "pm.test(\"Set the SIMPLE inference target\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/routing/model-routers/nace-{{nace_run_id}}/targets",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "routing",
+                "model-routers",
+                "nace-{{nace_run_id}}",
+                "targets"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"targets\":[{\"tier\":\"SIMPLE\",\"provider\":\"nace-chat-{{nace_run_id}}\",\"model\":\"upstream-zero-cost\",\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-classifier-8",
+          "name": "Enable routing for fixture chats",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"Remove Nace classifier router\";",
+                  "pm.test(\"Enable routing for fixture chats\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/routing/model-routers/nace-{{nace_run_id}}/routing",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "routing",
+                "model-routers",
+                "nace-{{nace_run_id}}",
+                "routing"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"enabled\":true,\"scope\":\"global\",\"cel_expression\":\"provider == \\\"nace-chat-{{nace_run_id}}\\\"\"}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-classifier-9",
+          "name": "SIMPLE classification serves the tier target",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"Remove Nace classifier router\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.model).to.equal('upstream-zero-cost');",
+                  "  pm.expect(body.extra_fields.routing_info.model).to.equal('upstream-zero-cost');",
+                  "  pm.expect(body.extra_fields.routing_info.provider).to.equal(pm.variables.replaceIn('nace-chat-{{nace_run_id}}'));",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"SIMPLE classification serves the tier target\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"nace-chat-{{nace_run_id}}/upstream-ok\",\"messages\":[{\"role\":\"user\",\"content\":\"What is two plus two?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-classifier-10",
+          "name": "Classifier refusal serves the original chat model",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"Remove Nace classifier router\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.model).to.equal('upstream-ok');",
+                  "  pm.expect(body.extra_fields.routing_info.model).to.equal('upstream-ok');",
+                  "  pm.expect(body.extra_fields.routing_info.provider).to.equal(pm.variables.replaceIn('nace-chat-{{nace_run_id}}'));",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"Classifier refusal serves the original chat model\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"nace-chat-{{nace_run_id}}/upstream-ok\",\"messages\":[{\"role\":\"user\",\"content\":\"Trigger fixture refusal\"}]}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-classifier-11",
+          "name": "Remove Nace classifier router",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Remove Nace classifier router\", function () {",
+                  "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/routing/model-routers/nace-{{nace_run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "routing",
+                "model-routers",
+                "nace-{{nace_run_id}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-classifier-12",
+          "name": "Remove fixture chat provider",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Remove fixture chat provider\", function () {",
+                  "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers/nace-chat-{{nace_run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "nace-chat-{{nace_run_id}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-classifier-13",
+          "name": "Remove Nace classifier provider",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Remove Nace classifier provider\", function () {",
+                  "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers/nace",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "nace"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

@@ -4,6 +4,7 @@ package handlers
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -583,41 +584,43 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	// Add provider to store (env vars will be processed by store)
-	if err := h.config.AddProvider(ctx, payload.Provider, config); err != nil {
+	if err := h.config.InsertProvider(ctx, payload.Provider, config); err != nil {
 		logger.Warn("Failed to add provider %s: %v", payload.Provider, err)
 		if errors.Is(err, lib.ErrAlreadyExists) {
 			SendError(ctx, fasthttp.StatusConflict, err.Error())
 			return
 		}
-		if lib.IsSavedNotApplied(err) {
-			lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
-			SendReloadFailure(ctx, "Provider created")
-			return
-		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to add provider: %v", err))
 		return
 	}
-	logger.Info("Provider %s added successfully", payload.Provider)
+	rec := lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
+	if err := h.config.RefreshProvider(ctx, payload.Provider); err != nil {
+		logger.Warn("Failed to refresh newly added provider %s: %v", payload.Provider, err)
+		SendReloadFailure(ctx, "Provider created")
+		return
+	}
 
 	if err := h.reloadProviderAfterCreate(ctx, payload.Provider); err != nil {
 		logger.Warn("Failed to reload provider %s after add: %v", payload.Provider, err)
 		if lib.IsSavedNotApplied(err) {
 			// The provider is saved; only memory did not follow, so the row stays.
-			lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
 			SendReloadFailure(ctx, "Provider created")
 			return
 		}
 		// Configuration first: while it is stored, a request can lazily prepare a stopped provider again.
 		rollbackErr := h.config.RemoveProvider(context.Background(), payload.Provider)
 		h.stopRuntimeProvider(payload.Provider)
-		if rollbackErr != nil && !errors.Is(rollbackErr, lib.ErrNotFound) {
+		if rollbackErr != nil && (lib.IsSavedNotApplied(rollbackErr) || !errors.Is(rollbackErr, lib.ErrNotFound)) {
 			logger.Error("Failed to rollback provider %s after reload failure: %v", payload.Provider, rollbackErr)
 			if !lib.IsSavedNotApplied(rollbackErr) { // the delete failed, so the add is still stored
-				lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
+				SendReloadFailure(ctx, "Provider created")
+				return
 			}
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to initialize provider after add: %v (rollback failed: %v)", err, rollbackErr))
+			rec.Discard()
+			SendError(ctx, fasthttp.StatusInternalServerError, "Provider initialization failed. The provider was removed from the database, but rollback failed to refresh in-memory state.")
 			return
 		}
+		rec.Discard()
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to initialize provider after add: %v", err))
 		return
 	}
@@ -625,7 +628,6 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 	stored, ok := h.config.LiveStore.Collections.Providers.Get(string(payload.Provider))
 	if !ok {
 		logger.Warn("Failed to get redacted config for provider %s: %v", payload.Provider, lib.ErrNotFound)
-		lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
 		// Fall back to the saved config, redacted
 		sanitized := config.Redacted()
 		response := h.getProviderResponseFromConfig(payload.Provider, *sanitized, ProviderStatusActive)
@@ -636,7 +638,7 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 	redactedConfig := stored.Config.Redacted()
 	response := h.getProviderResponseFromConfig(payload.Provider, *redactedConfig, ProviderStatusActive)
 
-	lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(redactedConfig))
+	rec.SetAfter(auditProviderConfig(redactedConfig))
 	SendJSON(ctx, response)
 }
 
@@ -1174,6 +1176,7 @@ type listedModel struct {
 	Provider         schemas.ModelProvider
 	IsDeprecated     bool
 	AccessibleByKeys []string
+	listingKeyIDs    []string // effective key filter for this provider; nil is provider-wide
 }
 
 // listModels handles GET /api/models - List models with filtering
@@ -1282,6 +1285,7 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 
 	responseModels := make([]ModelDetailsResponse, 0, len(allModels))
 	overrideIndex := map[string]ModelPricingOverrideSummary{}
+	var nacePrice func(string) (*modelcatalog.PricingEntry, []modelcatalog.ModelBillingRate)
 	for _, model := range allModels {
 		details := ModelDetailsResponse{
 			Name:     model.Name,
@@ -1290,7 +1294,17 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		if len(model.AccessibleByKeys) > 0 {
 			details.AccessibleByKeys = model.AccessibleByKeys
 		}
-		capabilities := modelCatalog.GetModelCapabilityEntryForModel(model.Name, model.Provider)
+		var capabilities *modelcatalog.PricingEntry
+		var rates []modelcatalog.ModelBillingRate
+		if model.Provider == schemas.Nace {
+			if nacePrice == nil {
+				nacePrice = modelCatalog.NaceModelDetailsPricing(query.Unfiltered, model.listingKeyIDs)
+			}
+			capabilities, rates = nacePrice(model.Name)
+		} else {
+			capabilities = modelCatalog.GetModelCapabilityEntryForModel(model.Name, model.Provider)
+			rates = []modelcatalog.ModelBillingRate{{Model: model.Name, Base: capabilities}}
+		}
 		if capabilities != nil {
 			details.ContextLength = capabilities.ContextLength
 			details.MaxInputTokens = capabilities.MaxInputTokens
@@ -1308,25 +1322,12 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		// (usually chat, but embedding/responses for those models) so an
 		// override scoped to a different mode never strikes this row's price.
 		mode := defaultCatalogPricingMode
-		if capabilities != nil && capabilities.Mode != "" {
+		if model.Provider == schemas.Nace {
+			mode = "decisions"
+		} else if capabilities != nil && capabilities.Mode != "" {
 			mode = capabilities.Mode
 		}
-		overrides := modelCatalog.GetCatalogPricingOverrides(model.Name, model.Provider, mode)
-		if len(overrides.Matching) > 0 {
-			details.PricingOverrideIDs = make([]string, 0, len(overrides.Matching))
-			for _, o := range overrides.Matching {
-				details.PricingOverrideIDs = append(details.PricingOverrideIDs, o.ID)
-				if _, seen := overrideIndex[o.ID]; !seen {
-					overrideIndex[o.ID] = toPricingOverrideSummary(o)
-				}
-			}
-		}
-		if overrides.AppliedPatch != nil {
-			if overridden := buildOverriddenPricing(capabilities, overrides.AppliedPatch); overridden != nil {
-				details.OverriddenPricing = overridden
-				details.AppliedOverrideID = overrides.AppliedID
-			}
-		}
+		applyDetailsOverrides(&details, model.Provider, mode, rates, modelCatalog, overrideIndex)
 
 		responseModels = append(responseModels, details)
 	}
@@ -1339,6 +1340,91 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		response.PricingOverrides = overrideIndex
 	}
 	SendJSON(ctx, response)
+}
+
+// A management row can represent multiple keys. Only report a changed cost
+// when all contributors would be billed the same amount for that field.
+type catalogCost struct {
+	effective *float64
+	changed   bool
+	disputed  bool
+}
+
+func (c *catalogCost) include(first bool, base, change *float64) {
+	effective := cmp.Or(change, base)
+	c.changed = c.changed || change != nil
+	if first {
+		c.effective = effective
+		return
+	}
+	if effective == nil || c.effective == nil {
+		c.disputed = c.disputed || effective != c.effective
+	} else if *effective != *c.effective {
+		c.disputed = true
+	}
+}
+
+func (c catalogCost) override(base **float64) *float64 {
+	if !c.changed {
+		return nil
+	}
+	if c.disputed {
+		*base = nil
+		return nil
+	}
+	return changedCost(*base, c.effective)
+}
+
+func applyDetailsOverrides(details *ModelDetailsResponse, provider schemas.ModelProvider, mode string, rates []modelcatalog.ModelBillingRate, catalog *modelcatalog.ModelCatalog, index map[string]ModelPricingOverrideSummary) {
+	var input, output, write, read catalogCost
+	var id string
+	for i, rate := range rates {
+		overrides := catalog.GetCatalogPricingOverrides(rate.Model, provider, mode)
+		for _, o := range overrides.Matching {
+			if !slices.Contains(details.PricingOverrideIDs, o.ID) {
+				details.PricingOverrideIDs = append(details.PricingOverrideIDs, o.ID)
+			}
+			if _, exists := index[o.ID]; !exists {
+				index[o.ID] = toPricingOverrideSummary(o)
+			}
+		}
+		change := buildOverriddenPricing(provider, rate.Base, overrides.AppliedPatch)
+		if len(rates) == 1 {
+			if change != nil {
+				details.OverriddenPricing = change
+				details.AppliedOverrideID = overrides.AppliedID
+			}
+			return
+		}
+		if i == 0 {
+			id = overrides.AppliedID
+		} else if id != overrides.AppliedID {
+			id = ""
+		}
+		if change == nil {
+			change = &ModelOverriddenPricing{}
+		}
+		var base modelcatalog.PricingOptions
+		if rate.Base != nil {
+			base = rate.Base.Options
+		}
+		input.include(i == 0, base.InputCostPerToken, change.InputCostPerToken)
+		output.include(i == 0, base.OutputCostPerToken, change.OutputCostPerToken)
+		write.include(i == 0, base.CacheCreationInputTokenCost, change.CacheWriteCost)
+		read.include(i == 0, base.CacheReadInputTokenCost, change.CacheReadCost)
+	}
+	// A union of matches across wire models has no single specificity order.
+	slices.Sort(details.PricingOverrideIDs)
+	shared := ModelOverriddenPricing{
+		InputCostPerToken:  input.override(&details.InputCostPerToken),
+		OutputCostPerToken: output.override(&details.OutputCostPerToken),
+		CacheWriteCost:     write.override(&details.CacheWriteCost),
+		CacheReadCost:      read.override(&details.CacheReadCost),
+	}
+	if shared != (ModelOverriddenPricing{}) {
+		details.OverriddenPricing = &shared
+		details.AppliedOverrideID = id
+	}
 }
 
 // defaultCatalogPricingMode is the pricing mode used to resolve overrides for
@@ -1360,7 +1446,7 @@ func changedCost(base, patched *float64) *float64 {
 // buildOverriddenPricing projects the four displayed costs through the applied
 // patch. base may be nil (an override priced a model absent from the catalog).
 // Returns nil when the patch changes none of the displayed fields.
-func buildOverriddenPricing(base *modelcatalog.PricingEntry, patch *modelcatalog.PricingOptions) *ModelOverriddenPricing {
+func buildOverriddenPricing(provider schemas.ModelProvider, base *modelcatalog.PricingEntry, patch *modelcatalog.PricingOptions) *ModelOverriddenPricing {
 	if patch == nil {
 		return nil
 	}
@@ -1373,6 +1459,12 @@ func buildOverriddenPricing(base *modelcatalog.PricingEntry, patch *modelcatalog
 		OutputCostPerToken: changedCost(baseOptions.OutputCostPerToken, patch.OutputCostPerToken),
 		CacheWriteCost:     changedCost(baseOptions.CacheCreationInputTokenCost, patch.CacheCreationInputTokenCost),
 		CacheReadCost:      changedCost(baseOptions.CacheReadInputTokenCost, patch.CacheReadInputTokenCost),
+	}
+	if provider == schemas.Nace {
+		// An existing decision-specific rate also takes precedence over a
+		// patch to the generic rate. An explicit zero is a real rate.
+		overridden.InputCostPerToken = changedCost(baseOptions.InputCostPerToken, cmp.Or(patch.InputCostPerTokenDecisions, baseOptions.InputCostPerTokenDecisions, patch.InputCostPerToken))
+		overridden.OutputCostPerToken = changedCost(baseOptions.OutputCostPerToken, cmp.Or(patch.OutputCostPerTokenDecisions, baseOptions.OutputCostPerTokenDecisions, patch.OutputCostPerToken))
 	}
 	if overridden.InputCostPerToken == nil && overridden.OutputCostPerToken == nil &&
 		overridden.CacheWriteCost == nil && overridden.CacheReadCost == nil {
@@ -1588,13 +1680,13 @@ func (h *ProviderHandler) listManagementModelsForProvider(
 	}
 
 	if len(query.KeyIDs) == 0 || query.Unfiltered {
-		return buildListedModels(provider, models, nil, query.Query), nil
+		return buildListedModels(provider, models, nil, nil, query.Query), nil
 	}
 
 	keys, err := h.providerKeys(ctx, provider) // read only: may be the live store's
 	if errors.Is(err, lib.ErrNotFound) {
 		logger.Warn("Failed to get config for provider %s: %v", provider, err)
-		return buildListedModels(provider, models, nil, query.Query), nil
+		return buildListedModels(provider, models, nil, nil, query.Query), nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get keys of provider %s: %w", provider, err)
@@ -1602,7 +1694,7 @@ func (h *ProviderHandler) listManagementModelsForProvider(
 
 	validKeyIDs := getValidKeyIDsForProvider(keys, query.KeyIDs)
 	if len(validKeyIDs) == 0 {
-		return buildListedModels(provider, models, nil, query.Query), nil
+		return buildListedModels(provider, models, nil, nil, query.Query), nil
 	}
 
 	filteredModels, accessByModel := filterModelsByKeysWithAccessMap(
@@ -1613,7 +1705,7 @@ func (h *ProviderHandler) listManagementModelsForProvider(
 		validKeyIDs,
 	)
 
-	return buildListedModels(provider, filteredModels, accessByModel, query.Query), nil
+	return buildListedModels(provider, filteredModels, accessByModel, validKeyIDs, query.Query), nil
 }
 
 // buildListedModels filters model names by query and projects them into internal rows.
@@ -1621,6 +1713,7 @@ func buildListedModels(
 	provider schemas.ModelProvider,
 	models []string,
 	accessByModel map[string][]string,
+	listingKeyIDs []string,
 	query string,
 ) []listedModel {
 	listedModels := make([]listedModel, 0, len(models))
@@ -1630,8 +1723,9 @@ func buildListedModels(
 		}
 
 		entry := listedModel{
-			Name:     model,
-			Provider: provider,
+			listingKeyIDs: listingKeyIDs,
+			Name:          model,
+			Provider:      provider,
 		}
 		if len(accessByModel[model]) > 0 {
 			entry.AccessibleByKeys = accessByModel[model]
