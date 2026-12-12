@@ -1553,11 +1553,10 @@ func TestCommitPoint_ProviderCreateRollback(t *testing.T) {
 			} else {
 				require.Nil(t, response.Error.Code)
 			}
-			changes := liveAuditChanges(ctx)
-			requireRecordedOrNone(t, changes, tc.wantRecorded, "provider.created")
-			if tc.wantRecorded {
-				requireNoSecret(t, changes[0], commitPointProxySecret)
-			}
+			change := requireSingleAuditChange(t, ctx, "provider.created")
+			require.Equal(t, !tc.wantRecorded, change.Discarded)
+			requireNoSecret(t, change, commitPointProxySecret)
+			requireRecordedOrNone(t, liveAuditChanges(ctx), tc.wantRecorded, "provider.created")
 		})
 	}
 }

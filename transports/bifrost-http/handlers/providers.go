@@ -597,23 +597,25 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to add provider: %v", err))
 		return
 	}
+	rec := lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
 	logger.Info("Provider %s added successfully", payload.Provider)
 
 	if err := h.reloadProviderAfterCreate(ctx, payload.Provider); err != nil {
 		logger.Warn("Failed to reload provider %s after add: %v", payload.Provider, err)
 		if lib.IsSavedNotApplied(err) {
 			// The provider is saved; only memory did not follow, so the row stays.
-			lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
 			SendReloadFailure(ctx, "Provider created")
 			return
 		}
 		// Configuration first: while it is stored, a request can lazily prepare a stopped provider again.
 		rollbackErr := h.config.RemoveProvider(context.Background(), payload.Provider)
+		if rollbackErr == nil || errors.Is(rollbackErr, lib.ErrNotFound) || lib.IsSavedNotApplied(rollbackErr) {
+			rec.Discard()
+		}
 		h.stopRuntimeProvider(payload.Provider)
 		if rollbackErr != nil && !errors.Is(rollbackErr, lib.ErrNotFound) {
 			logger.Error("Failed to rollback provider %s after reload failure: %v", payload.Provider, rollbackErr)
 			if !lib.IsSavedNotApplied(rollbackErr) { // the delete failed, so the add is still stored
-				lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
 				SendReloadFailure(ctx, "Provider created")
 				return
 			}
@@ -627,7 +629,6 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 	stored, ok := h.config.LiveStore.Collections.Providers.Get(string(payload.Provider))
 	if !ok {
 		logger.Warn("Failed to get redacted config for provider %s: %v", payload.Provider, lib.ErrNotFound)
-		lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
 		// Fall back to the saved config, redacted
 		sanitized := config.Redacted()
 		response := h.getProviderResponseFromConfig(payload.Provider, *sanitized, ProviderStatusActive)
@@ -638,7 +639,7 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 	redactedConfig := stored.Config.Redacted()
 	response := h.getProviderResponseFromConfig(payload.Provider, *redactedConfig, ProviderStatusActive)
 
-	lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(redactedConfig))
+	rec.SetAfter(auditProviderConfig(redactedConfig))
 	SendJSON(ctx, response)
 }
 
