@@ -338,7 +338,7 @@ A router created without routing starts off, global, at the priority after the l
 
 #### Conditions
 
-A condition uses the same CEL variables as [routing rules](/providers/routing-rules): `model`, `provider`, `request_type`, `headers`, `params`, `virtual_key_id`, `virtual_key_name`, `user_id`, `team_id`, `team_name`, `customer_id`, `customer_name`, `budget_used`, `tokens_used`, and `request`. They describe the request as the routing rules left it. A missing header or parameter makes the condition false.
+A condition uses the same CEL variables as [routing rules](/providers/routing-rules): `model`, `provider`, `request_type`, `headers`, `params`, `virtual_key_id`, `virtual_key_name`, `user_id`, `team_id`, `team_name`, `customer_id`, `customer_name`, `budget_used`, `tokens_used`, `request`, and `current_time`, the time of the request as a CEL timestamp that is read once when the router is matched. They describe the request as the routing rules left it. A missing header or parameter makes the condition false.
 
 It cannot use `complexity_tier`: the router decides the tier only after it takes the request. A condition that does not compile, or that uses `complexity_tier`, is refused when you save it.
 
@@ -346,6 +346,7 @@ It cannot use `complexity_tier`: the router decides the tier only after it takes
 headers["x-app"] == "support"                       // One application
 request_type == "chat_completion"                   // Chat only, not streaming
 team_name == "research" && budget_used < 80         // A team, while it has budget left
+current_time.getHours('UTC') >= 4 && current_time.getHours('UTC') < 6   // An off-peak window, UTC
 ```
 
 ### Classifier settings reference

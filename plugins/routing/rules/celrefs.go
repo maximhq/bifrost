@@ -1,6 +1,8 @@
 package rules
 
 import (
+	"strings"
+
 	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/common"
 	celast "github.com/google/cel-go/common/ast"
@@ -56,6 +58,11 @@ func celExprReferencesIdentifier(expr celast.Expr, identifier string, scopedIden
 
 	switch expr.Kind() {
 	case celast.IdentKind:
+		// A leading dot (".complexity_tier") resolves from the root scope, so it
+		// names the declared variable even inside a comprehension that shadows it.
+		if root, ok := strings.CutPrefix(expr.AsIdent(), "."); ok {
+			return root == identifier
+		}
 		return expr.AsIdent() == identifier && scopedIdents[identifier] == 0
 	case celast.CallKind:
 		call := expr.AsCall()
