@@ -853,6 +853,63 @@ test.describe("Provider Settings", () => {
       }
     });
   });
+
+  // disable_store is honoured by openai, fireworks, bedrock, bedrock_mantle and vertex. The shared e2e
+  // config ships only openai, so the bedrock and vertex cases add the provider and delete it afterwards.
+  test.describe("OpenAI Config Tab", () => {
+    for (const provider of ["openai", "bedrock", "vertex"]) {
+      test(`should enable disable_store on ${provider} and keep it after a reload`, async ({
+        providersPage,
+        providerSettingsPage,
+      }) => {
+        const page = providerSettingsPage.page;
+        const storeSwitch = providerSettingsPage.getDisableStoreSwitch();
+        const openTab = async () => {
+          await providersPage.goto();
+          await providersPage.selectProvider(provider);
+          await providerSettingsPage.selectConfigTab("openai-config");
+        };
+        await providersPage.goto();
+        let created = false;
+        if (!(await providersPage.providerExists(provider))) {
+          await providersPage.addKnownProviderFromDropdown(provider);
+          created = true;
+        }
+        await openTab();
+        await expect(page.getByTestId("provider-config-openai-content")).toBeVisible();
+        const original = (await storeSwitch.getAttribute("data-state")) === "checked";
+
+        try {
+          // Start from off so the test always exercises turning it on.
+          if (original) {
+            await storeSwitch.click();
+            await providerSettingsPage.saveOpenAIConfig(provider);
+          }
+          await expect(storeSwitch).toHaveAttribute("data-state", "unchecked");
+          await storeSwitch.click();
+          const body = await providerSettingsPage.saveOpenAIConfig(provider);
+          expect(body.openai_config).toEqual({ disable_store: true });
+
+          await page.reload();
+          await openTab();
+          await expect(storeSwitch).toHaveAttribute("data-state", "checked");
+        } finally {
+          if (created) {
+            await providersPage.goto();
+            await providersPage.deleteProvider(provider, { skipToastWait: true });
+          } else {
+            // Restore the seeded provider, also when an assertion above failed.
+            await openTab();
+            const checked = (await storeSwitch.getAttribute("data-state")) === "checked";
+            if (checked !== original) {
+              await storeSwitch.click();
+              await providerSettingsPage.saveOpenAIConfig(provider);
+            }
+          }
+        }
+      });
+    }
+  });
 });
 
 // addToolRow appends a Tools row and fills it: the MCP server by name through its

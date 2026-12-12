@@ -176,6 +176,7 @@ type VertexProvider struct {
 	networkConfig       schemas.NetworkConfig // Network configuration including extra headers
 	sendBackRawRequest  bool                  // Whether to include raw request in BifrostResponse
 	sendBackRawResponse bool                  // Whether to include raw response in BifrostResponse
+	disableStore        bool                  // Whether to force store=false on publisher Responses API requests
 
 	// tokenSources caches oauth2.TokenSource instances keyed by a hash of the auth
 	// credentials. The Google TokenSource handles token refresh and expiry, so caching
@@ -214,6 +215,7 @@ func NewVertexProvider(config *schemas.ProviderConfig, logger schemas.Logger) (*
 		networkConfig:       config.NetworkConfig,
 		sendBackRawRequest:  config.SendBackRawRequest,
 		sendBackRawResponse: config.SendBackRawResponse,
+		disableStore:        config.OpenAIConfig != nil && config.OpenAIConfig.DisableStore,
 	}, nil
 }
 

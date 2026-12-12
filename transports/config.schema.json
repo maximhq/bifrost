@@ -8812,11 +8812,11 @@
     },
     "openai_config": {
       "type": "object",
-      "description": "OpenAI Responses API settings, honoured by the openai and fireworks providers",
+      "description": "OpenAI Responses API settings, honoured by the openai, fireworks, bedrock, bedrock_mantle and vertex providers",
       "properties": {
         "disable_store": {
           "type": "boolean",
-          "description": "Force store=false on outgoing Responses API requests (openai and fireworks)."
+          "description": "Force store=false on outgoing Responses API requests (openai, fireworks, the OpenAI-compatible bedrock and bedrock_mantle surfaces, and the vertex publisher Responses API)."
         }
       },
       "additionalProperties": false
@@ -10123,6 +10123,9 @@
     "provider_with_bedrock_config": {
       "type": "object",
       "properties": {
+        "openai_config": {
+          "$ref": "#/$defs/openai_config"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10181,6 +10184,9 @@
     "provider_with_bedrock_mantle_config": {
       "type": "object",
       "properties": {
+        "openai_config": {
+          "$ref": "#/$defs/openai_config"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10587,6 +10593,9 @@
     "provider_with_vertex_config": {
       "type": "object",
       "properties": {
+        "openai_config": {
+          "$ref": "#/$defs/openai_config"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
@@ -10868,6 +10877,9 @@
     "provider_with_fireworks_config": {
       "type": "object",
       "properties": {
+        "openai_config": {
+          "$ref": "#/$defs/openai_config"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
