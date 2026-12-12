@@ -1842,34 +1842,28 @@ func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.T
 }
 
 // boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.
-// Raw parameters are bounded as bytes and stay raw.
+// The bounded schema is returned as raw parameters, typed input included, so numbers reach
+// Gemini as written: decoding it into typed fields would round an integer past 2^53.
 func boundGeminiInteractionsParameters(params *schemas.ToolFunctionParameters) (*schemas.ToolFunctionParameters, error) {
-	if raw := params.RawJSON(); raw != nil {
+	raw := params.RawJSON()
+	if raw != nil {
 		if !gjson.GetBytes(raw, `\$defs`).Exists() && !gjson.GetBytes(raw, "definitions").Exists() {
 			return params, nil
 		}
-		out := schemas.BoundRecursiveToolSchemaMaps(raw)
-		if bytes.Equal(out, raw) {
+	} else {
+		if params == nil || (params.Defs.Len() == 0 && params.Definitions.Len() == 0) {
 			return params, nil
 		}
-		return schemas.NewRawToolFunctionParameters(out)
-	}
-	if params == nil || (params.Defs.Len() == 0 && params.Definitions.Len() == 0) {
-		return params, nil
-	}
-	raw, err := providerUtils.MarshalSorted(params)
-	if err != nil {
-		return nil, err
+		var err error
+		if raw, err = providerUtils.MarshalSorted(params); err != nil {
+			return nil, err
+		}
 	}
 	out := schemas.BoundRecursiveToolSchemaMaps(raw)
 	if bytes.Equal(out, raw) {
 		return params, nil
 	}
-	var bounded schemas.ToolFunctionParameters
-	if err := schemas.Unmarshal(out, &bounded); err != nil {
-		return nil, err
-	}
-	return &bounded, nil
+	return schemas.NewRawToolFunctionParameters(out)
 }
 
 // convertBifrostToolsToGemini converts Bifrost tools to Gemini format. flattenRoot merges a

@@ -707,6 +707,26 @@ func BenchmarkToGeminiInteractionsRequest(b *testing.B) {
 	}
 }
 
+// BenchmarkToGeminiInteractionsToolsRecursiveParameters measures converting a tool whose typed
+// parameters hold a recursive map, the one case where the parameters are bounded and rewritten.
+func BenchmarkToGeminiInteractionsToolsRecursiveParameters(b *testing.B) {
+	var params schemas.ToolFunctionParameters
+	if err := schemas.Unmarshal([]byte(`{"type":"object","properties":{"filter":{"$ref":"#/$defs/Filter"}},"$defs":{"Filter":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/Filter"}}]}}}`), &params); err != nil {
+		b.Fatal(err)
+	}
+	tools := []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("search_records"), ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &params}}}
+	b.ReportAllocs()
+	for b.Loop() {
+		native, err := toGeminiInteractionsTools(tools)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := providerUtils.MarshalSorted(native); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // BenchmarkGeminiInteractionsStreamEvent measures parsing and converting one text delta event, the
 // per-chunk cost of an Interactions stream.
 func BenchmarkGeminiInteractionsStreamEvent(b *testing.B) {
@@ -1029,21 +1049,36 @@ func TestToGeminiInteractionsToolsBoundRecursiveParameters(t *testing.T) {
 	}
 }
 
-// The rewrite keeps every number exactly as written, so a raw schema with a number past
-// float64 precision is still bounded for Gemini, and the number reaches it unchanged.
-func TestToGeminiInteractionsToolsKeepRawNumbers(t *testing.T) {
+// The rewrite keeps every number exactly as written, so a schema with a number past float64
+// precision is still bounded for Gemini, and the number reaches it unchanged. Raw parameters
+// carry the number as written; typed parameters from the Go SDK can hold it as an int64.
+func TestToGeminiInteractionsToolsKeepNumbersAsWritten(t *testing.T) {
 	const recursive = `{"type":"object","properties":{"id":{"const":9007199254740993.0},"filter":{"$ref":"#/$defs/Filter"}},"$defs":{"Filter":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/Filter"}}]}}}`
 	raw, err := schemas.NewRawToolFunctionParameters([]byte(recursive))
 	require.NoError(t, err)
-	tools, err := toGeminiInteractionsTools([]schemas.ResponsesTool{{
-		Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("search_records"),
-		ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: raw},
-	}})
-	require.NoError(t, err)
-	wire, err := providerUtils.MarshalSorted(tools[0].Parameters)
-	require.NoError(t, err)
-	assert.NotContains(t, string(wire), `"$ref"`, "the recursive map must be bounded: %s", wire)
-	assert.Equal(t, `9007199254740993.0`, gjson.GetBytes(wire, "properties.id.const").Raw, "the number must reach Gemini as written: %s", wire)
+	var typed schemas.ToolFunctionParameters
+	require.NoError(t, schemas.Unmarshal([]byte(recursive), &typed))
+	typed.Properties.Set("id", schemas.NewOrderedMapFromPairs(schemas.KV("const", int64(9007199254740993))))
+	for _, tc := range []struct {
+		form   string
+		params *schemas.ToolFunctionParameters
+		want   string
+	}{
+		{"raw", raw, `9007199254740993.0`},
+		{"typed", &typed, `9007199254740993`},
+	} {
+		t.Run(tc.form, func(t *testing.T) {
+			tools, err := toGeminiInteractionsTools([]schemas.ResponsesTool{{
+				Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("search_records"),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: tc.params},
+			}})
+			require.NoError(t, err)
+			wire, err := providerUtils.MarshalSorted(tools[0].Parameters)
+			require.NoError(t, err)
+			assert.NotContains(t, string(wire), `"$ref"`, "the recursive map must be bounded: %s", wire)
+			assert.Equal(t, tc.want, gjson.GetBytes(wire, "properties.id.const").Raw, "the number must reach Gemini as written: %s", wire)
+		})
+	}
 }
 
 func TestToGeminiInteractionsToolsComputerUse(t *testing.T) {
