@@ -29581,7 +29581,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.collectionVariables.unset('nace-decision-classifier-provider-state');"
+                  "pm.collectionVariables.unset('nace-decision-classifier-provider-state');",
+                  "pm.collectionVariables.set('nace_run_id', pm.collectionVariables.get('run_id').replace(/[^A-Za-z0-9._-]/g, '-'));"
                 ]
               }
             },
@@ -29672,7 +29673,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"nace-wiring-{{run_id}}\",\"value\":\"nace-fixture\",\"models\":[\"*\"],\"enabled\":true,\"weight\":1}"
+              "raw": "{\"name\":\"nace-wiring-{{nace_run_id}}\",\"value\":\"nace-fixture\",\"models\":[\"*\"],\"enabled\":true,\"weight\":1}"
             }
           }
         },
@@ -29715,7 +29716,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"nace-chat-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\"},\"network_config\":{\"base_url\":\"{{wiring_fixture_url}}\",\"allow_private_network\":true}}"
+              "raw": "{\"provider\":\"nace-chat-{{nace_run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\"},\"network_config\":{\"base_url\":\"{{wiring_fixture_url}}\",\"allow_private_network\":true}}"
             }
           }
         },
@@ -29747,20 +29748,20 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/nace-chat-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/nace-chat-{{nace_run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "nace-chat-{{run_id}}",
+                "nace-chat-{{nace_run_id}}",
                 "keys"
               ]
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"chat-{{run_id}}\",\"value\":\"test-key\",\"models\":[\"upstream-ok\",\"upstream-zero-cost\"],\"weight\":1}"
+              "raw": "{\"name\":\"chat-{{nace_run_id}}\",\"value\":\"test-key\",\"models\":[\"upstream-ok\",\"upstream-zero-cost\"],\"weight\":1}"
             }
           }
         },
@@ -29804,7 +29805,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"id\":\"nace-{{run_id}}\",\"name\":\"Nace fixture\",\"classifier\":\"decision\",\"decision\":{\"provider\":\"nace\",\"model\":\"drex-max-v2\"},\"keywords\":{\"simple_keywords\":[\"simple\"],\"medium_keywords\":[\"medium\"],\"complex_keywords\":[\"complex\"]}}"
+              "raw": "{\"id\":\"nace-{{nace_run_id}}\",\"name\":\"Nace fixture\",\"classifier\":\"decision\",\"decision\":{\"provider\":\"nace\",\"model\":\"drex-max-v2\"},\"keywords\":{\"simple_keywords\":[\"simple\"],\"medium_keywords\":[\"medium\"],\"complex_keywords\":[\"complex\"]}}"
             }
           }
         },
@@ -29842,7 +29843,7 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/routing/model-routers/nace-{{run_id}}/classify",
+              "raw": "{{base_url}}/api/routing/model-routers/nace-{{nace_run_id}}/classify",
               "host": [
                 "{{base_url}}"
               ],
@@ -29850,7 +29851,7 @@
                 "api",
                 "routing",
                 "model-routers",
-                "nace-{{run_id}}",
+                "nace-{{nace_run_id}}",
                 "classify"
               ]
             },
@@ -29894,7 +29895,7 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/routing/model-routers/nace-{{run_id}}/classify",
+              "raw": "{{base_url}}/api/routing/model-routers/nace-{{nace_run_id}}/classify",
               "host": [
                 "{{base_url}}"
               ],
@@ -29902,7 +29903,7 @@
                 "api",
                 "routing",
                 "model-routers",
-                "nace-{{run_id}}",
+                "nace-{{nace_run_id}}",
                 "classify"
               ]
             },
@@ -29940,7 +29941,7 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/routing/model-routers/nace-{{run_id}}/targets",
+              "raw": "{{base_url}}/api/routing/model-routers/nace-{{nace_run_id}}/targets",
               "host": [
                 "{{base_url}}"
               ],
@@ -29948,13 +29949,13 @@
                 "api",
                 "routing",
                 "model-routers",
-                "nace-{{run_id}}",
+                "nace-{{nace_run_id}}",
                 "targets"
               ]
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"targets\":[{\"tier\":\"SIMPLE\",\"provider\":\"nace-chat-{{run_id}}\",\"model\":\"upstream-zero-cost\",\"weight\":1}]}"
+              "raw": "{\"targets\":[{\"tier\":\"SIMPLE\",\"provider\":\"nace-chat-{{nace_run_id}}\",\"model\":\"upstream-zero-cost\",\"weight\":1}]}"
             }
           }
         },
@@ -29986,7 +29987,7 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/routing/model-routers/nace-{{run_id}}/routing",
+              "raw": "{{base_url}}/api/routing/model-routers/nace-{{nace_run_id}}/routing",
               "host": [
                 "{{base_url}}"
               ],
@@ -29994,13 +29995,13 @@
                 "api",
                 "routing",
                 "model-routers",
-                "nace-{{run_id}}",
+                "nace-{{nace_run_id}}",
                 "routing"
               ]
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"enabled\":true,\"scope\":\"global\",\"cel_expression\":\"provider == \\\"nace-chat-{{run_id}}\\\"\"}"
+              "raw": "{\"enabled\":true,\"scope\":\"global\",\"cel_expression\":\"provider == \\\"nace-chat-{{nace_run_id}}\\\"\"}"
             }
           }
         },
@@ -30019,7 +30020,7 @@
                   "  var body = pm.response.json();",
                   "  pm.expect(body.model).to.equal('upstream-zero-cost');",
                   "  pm.expect(body.extra_fields.routing_info.model).to.equal('upstream-zero-cost');",
-                  "  pm.expect(body.extra_fields.routing_info.provider).to.equal(pm.variables.replaceIn('nace-chat-{{run_id}}'));",
+                  "  pm.expect(body.extra_fields.routing_info.provider).to.equal(pm.variables.replaceIn('nace-chat-{{nace_run_id}}'));",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
@@ -30050,7 +30051,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"nace-chat-{{run_id}}/upstream-ok\",\"messages\":[{\"role\":\"user\",\"content\":\"What is two plus two?\"}]}"
+              "raw": "{\"model\":\"nace-chat-{{nace_run_id}}/upstream-ok\",\"messages\":[{\"role\":\"user\",\"content\":\"What is two plus two?\"}]}"
             }
           }
         },
@@ -30069,7 +30070,7 @@
                   "  var body = pm.response.json();",
                   "  pm.expect(body.model).to.equal('upstream-ok');",
                   "  pm.expect(body.extra_fields.routing_info.model).to.equal('upstream-ok');",
-                  "  pm.expect(body.extra_fields.routing_info.provider).to.equal(pm.variables.replaceIn('nace-chat-{{run_id}}'));",
+                  "  pm.expect(body.extra_fields.routing_info.provider).to.equal(pm.variables.replaceIn('nace-chat-{{nace_run_id}}'));",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
@@ -30100,7 +30101,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"nace-chat-{{run_id}}/upstream-ok\",\"messages\":[{\"role\":\"user\",\"content\":\"Trigger fixture refusal\"}]}"
+              "raw": "{\"model\":\"nace-chat-{{nace_run_id}}/upstream-ok\",\"messages\":[{\"role\":\"user\",\"content\":\"Trigger fixture refusal\"}]}"
             }
           }
         },
@@ -30124,7 +30125,7 @@
             "method": "DELETE",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/routing/model-routers/nace-{{run_id}}",
+              "raw": "{{base_url}}/api/routing/model-routers/nace-{{nace_run_id}}",
               "host": [
                 "{{base_url}}"
               ],
@@ -30132,7 +30133,7 @@
                 "api",
                 "routing",
                 "model-routers",
-                "nace-{{run_id}}"
+                "nace-{{nace_run_id}}"
               ]
             }
           }
@@ -30157,14 +30158,14 @@
             "method": "DELETE",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/providers/nace-chat-{{run_id}}",
+              "raw": "{{base_url}}/api/providers/nace-chat-{{nace_run_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "nace-chat-{{run_id}}"
+                "nace-chat-{{nace_run_id}}"
               ]
             }
           }

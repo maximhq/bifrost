@@ -134,7 +134,7 @@ for (const [suite, folderName] of [["model-catalog", "nace-decision-catalog"], [
     const [create, ...dependent] = folder.item;
     const execute = (item, event, pm) => new Function("pm",
       item.event.find(e => e.listen === event).script.exec.join("\n"))(pm);
-    const { pm, state } = sandbox({ variables: { wiring_fixture_url: "http://fixture.invalid" } });
+    const { pm, state } = sandbox({ variables: { wiring_fixture_url: "http://fixture.invalid", run_id: "qa+east-nonce-123" } });
     const remove = dependent.find(item => item.request.method === "DELETE" &&
       item.request.url.path.join("/") === "api/providers/nace");
     let next;
@@ -143,10 +143,12 @@ for (const [suite, folderName] of [["model-catalog", "nace-decision-catalog"], [
     for (const [status, body, saved] of [[201, "{}", true], [409, "{}", false],
       [500, '{"error":{"code":"saved_not_applied"}}', true], [500, "{}", false],
       [500, "bad gateway", false]]) {
+      next = undefined;
       pm.info = { requestName: create.name };
       pm.response.code = status;
       pm.response.json = () => JSON.parse(body);
       execute(create, "prerequest", pm);
+      assert.equal(pm.collectionVariables.get("nace_run_id"), "qa-east-nonce-123");
       execute(create, "test", pm);
       if (status >= 400) assert.equal(next, remove.name);
       for (const item of dependent) {

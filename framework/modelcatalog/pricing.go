@@ -78,44 +78,102 @@ func (mc *ModelCatalog) naceListingPrice(model string, sources schemas.ListingSo
 	return price
 }
 
-// NaceModelDetailsPricing captures the keys and discovery state once for a
-// details page. A completed listing is authoritative about its own models.
-// A key still awaiting discovery contributes its configured pricing identity.
-func (mc *ModelCatalog) NaceModelDetailsPricing(unfiltered bool, keys []string) func(string) *PricingEntry {
+// ModelBillingRate pairs the model ID used to match runtime overrides with
+// the datasheet entry supplying its base rate.
+type ModelBillingRate struct {
+	Model string
+	Base  *PricingEntry
+}
+
+type naceKeyListing struct {
+	key        KeyConfigEntry
+	listing    map[string]schemas.ListingSources
+	discovered bool
+}
+
+// NaceModelDetailsPricing captures discovery and key configuration once per
+// page. A native alias is sent to Nace under the advertised name. Only a
+// configured key alias changes the wire ID used to match billing overrides.
+func (mc *ModelCatalog) NaceModelDetailsPricing(unfiltered bool, keys []string) func(string) (*PricingEntry, []ModelBillingRate) {
 	listings := mc.live.PricingByKey(schemas.Nace, unfiltered, keys)
-	var configured, undiscovered []KeyConfigEntry
+	hasOverrides := mc.datasheet.HasPricingOverrides()
+	var selected []naceKeyListing
 	for _, key := range mc.KeyConfigEntries(schemas.Nace) {
-		if !key.Enabled || (len(keys) > 0 && !slices.Contains(keys, key.KeyID)) {
+		if len(keys) > 0 && !slices.Contains(keys, key.KeyID) {
 			continue
 		}
-		configured = append(configured, key)
-		if _, ok := listings[key.KeyID]; !ok {
-			undiscovered = append(undiscovered, key)
+		listing, discovered := listings[key.KeyID]
+		delete(listings, key.KeyID) // the outer map belongs to this snapshot
+		if key.Enabled {
+			selected = append(selected, naceKeyListing{key, listing, discovered})
 		}
 	}
-	return func(model string) *PricingEntry {
+	for _, listing := range listings {
+		selected = append(selected, naceKeyListing{listing: listing, discovered: true})
+	}
+	return func(model string) (*PricingEntry, []ModelBillingRate) {
+		type candidate struct {
+			wire   string
+			source schemas.ListingPricing
+		}
+		var candidates []candidate
 		var sources schemas.ListingSources
-		for _, listing := range listings {
+		published := slices.ContainsFunc(selected, func(k naceKeyListing) bool { return len(k.listing[model]) > 0 })
+		for _, k := range selected {
+			rows := k.listing[model]
+			if len(rows) == 0 && published && k.discovered {
+				continue
+			}
+			wire := model
+			if len(rows) == 0 || hasOverrides {
+				allowed := k.key.Allowed.IsAllowed(model) && !k.key.Blacklisted.IsBlocked(model)
+				if len(rows) == 0 && !allowed {
+					continue
+				}
+				var alias *schemas.AliasConfig
+				if allowed {
+					alias = k.key.Aliases.ResolveConfig(model)
+				}
+				if alias != nil {
+					wire = alias.ModelID
+				}
+				if len(rows) == 0 {
+					rows = schemas.ListingSources{naceAliasPrice(alias)}
+				}
+			}
 			if len(sources) == 0 {
-				sources = listing[model]
+				sources = rows
 			} else {
-				sources = sources.With(listing[model])
+				sources = sources.With(rows)
 			}
-		}
-		fallback := undiscovered
-		if len(sources) == 0 {
-			// Static and backfilled management rows may have no live publisher.
-			fallback = configured
-		}
-		for _, key := range fallback {
-			if key.Allowed.IsAllowed(model) && !key.Blacklisted.IsBlocked(model) {
-				sources = sources.With(schemas.ListingSources{naceAliasPrice(key.Aliases.ResolveConfig(model))})
+			if hasOverrides {
+				for _, row := range rows {
+					c := candidate{wire, row}
+					if !slices.Contains(candidates, c) {
+						candidates = append(candidates, c)
+					}
+				}
 			}
 		}
 		if len(sources) == 0 {
-			return mc.GetPricingEntryForModel(model, schemas.Nace)
+			sources = schemas.ListingSources{{}}
 		}
-		return mc.naceListingPrice(model, sources)
+		base := mc.naceListingPrice(model, sources)
+		if !hasOverrides {
+			return base, nil
+		}
+		if len(candidates) == 0 {
+			return base, []ModelBillingRate{{Model: model, Base: base}}
+		}
+		rates := make([]ModelBillingRate, 0, len(candidates))
+		for _, c := range candidates {
+			entry := base
+			if base == nil && len(sources) > 1 {
+				entry = mc.naceListingPrice(model, schemas.ListingSources{c.source})
+			}
+			rates = append(rates, ModelBillingRate{Model: c.wire, Base: entry})
+		}
+		return base, rates
 	}
 }
 

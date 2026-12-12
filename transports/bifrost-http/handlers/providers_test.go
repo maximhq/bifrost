@@ -2847,6 +2847,57 @@ func TestListModelDetails_NaceConsensusAcrossDiscovery(t *testing.T) {
 	check("a,b", schemas.Ptr(3.0))
 }
 
+func TestListModelDetails_NaceOverrideUsesBilledWireModel(t *testing.T) {
+	SetLogger(&mockLogger{})
+	const alias = "my-drex"
+	keys := []schemas.Key{
+		{ID: "configured", Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{alias: {ModelID: "drex-max-v2"}}},
+		{ID: "native", Models: schemas.WhiteList{"*"}},
+	}
+	h := providerHandlerForTest(t, schemas.Nace, keys, []string{alias}, nil)
+	mc := modelCatalogForPricingJSON(t, []byte(`{"drex-max-v2":{"provider":"nace","mode":"decisions","input_cost_per_token":4,"max_input_tokens":64000}}`))
+	h.config.ModelCatalog = mc
+	mc.SetKeyConfigForProvider(schemas.Nace, keys)
+	for _, key := range keys {
+		mc.UpsertLiveFromResponse(schemas.Nace, key.ID, false, &schemas.BifrostListModelsResponse{Data: []schemas.Model{{ID: "nace/" + alias, Alias: schemas.Ptr("drex-max-v2"), CanonicalSlug: schemas.Ptr("drex-max-v2")}}})
+	}
+	override := func(model string, rate float64) configstoreTables.TablePricingOverride {
+		return configstoreTables.TablePricingOverride{ID: model, Name: model, ScopeKind: string(modelcatalog.ScopeKindProvider),
+			ProviderID: schemas.Ptr("nace"), MatchType: string(modelcatalog.MatchTypeExact), Pattern: model,
+			RequestTypes: []schemas.RequestType{schemas.DecisionRequest}, PricingPatchJSON: fmt.Sprintf(`{"input_cost_per_token_decisions":%g}`, rate)}
+	}
+	read := func(filter string) ModelDetailsResponse {
+		resp, _ := listModelDetailsForTest(t, h, "/api/models/details?provider=nace&keys="+filter)
+		require.Len(t, resp.Models, 1)
+		return resp.Models[0]
+	}
+	for _, sameRate := range []bool{false, true} {
+		nativeRate := 9.0
+		if sameRate {
+			nativeRate = 7
+		}
+		require.NoError(t, mc.SetPricingOverrides([]configstoreTables.TablePricingOverride{override(alias, nativeRate), override("drex-max-v2", 7)}))
+		configured := read("configured")
+		require.Equal(t, "drex-max-v2", configured.AppliedOverrideID)
+		require.Equal(t, []string{"drex-max-v2"}, configured.PricingOverrideIDs)
+		require.Equal(t, schemas.Ptr(7.0), configured.OverriddenPricing.InputCostPerToken)
+		native := read("native")
+		require.Equal(t, alias, native.AppliedOverrideID)
+		require.Equal(t, schemas.Ptr(nativeRate), native.OverriddenPricing.InputCostPerToken)
+		both := read("")
+		require.ElementsMatch(t, []string{alias, "drex-max-v2"}, both.PricingOverrideIDs)
+		require.Empty(t, both.AppliedOverrideID)
+		require.Equal(t, schemas.Ptr(64000), both.MaxInputTokens)
+		if sameRate {
+			require.NotNil(t, both.OverriddenPricing)
+			require.Equal(t, schemas.Ptr(7.0), both.OverriddenPricing.InputCostPerToken)
+		} else {
+			require.Nil(t, both.OverriddenPricing)
+			require.Nil(t, both.InputCostPerToken)
+		}
+	}
+}
+
 func TestListModelDetails_NaceEffectiveOverrides(t *testing.T) {
 	SetLogger(&mockLogger{})
 	for _, tt := range []struct {

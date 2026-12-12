@@ -615,6 +615,8 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 			logger.Error("Failed to rollback provider %s after reload failure: %v", payload.Provider, rollbackErr)
 			if !lib.IsSavedNotApplied(rollbackErr) { // the delete failed, so the add is still stored
 				lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
+				SendReloadFailure(ctx, "Provider created")
+				return
 			}
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to initialize provider after add: %v (rollback failed: %v)", err, rollbackErr))
 			return
@@ -1284,7 +1286,7 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 
 	responseModels := make([]ModelDetailsResponse, 0, len(allModels))
 	overrideIndex := map[string]ModelPricingOverrideSummary{}
-	var nacePrice func(string) *modelcatalog.PricingEntry
+	var nacePrice func(string) (*modelcatalog.PricingEntry, []modelcatalog.ModelBillingRate)
 	for _, model := range allModels {
 		details := ModelDetailsResponse{
 			Name:     model.Name,
@@ -1294,13 +1296,15 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 			details.AccessibleByKeys = model.AccessibleByKeys
 		}
 		var capabilities *modelcatalog.PricingEntry
+		var rates []modelcatalog.ModelBillingRate
 		if model.Provider == schemas.Nace {
 			if nacePrice == nil {
 				nacePrice = modelCatalog.NaceModelDetailsPricing(query.Unfiltered, model.listingKeyIDs)
 			}
-			capabilities = nacePrice(model.Name)
+			capabilities, rates = nacePrice(model.Name)
 		} else {
 			capabilities = modelCatalog.GetModelCapabilityEntryForModel(model.Name, model.Provider)
+			rates = []modelcatalog.ModelBillingRate{{Model: model.Name, Base: capabilities}}
 		}
 		if capabilities != nil {
 			details.ContextLength = capabilities.ContextLength
@@ -1324,22 +1328,7 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		} else if capabilities != nil && capabilities.Mode != "" {
 			mode = capabilities.Mode
 		}
-		overrides := modelCatalog.GetCatalogPricingOverrides(model.Name, model.Provider, mode)
-		if len(overrides.Matching) > 0 {
-			details.PricingOverrideIDs = make([]string, 0, len(overrides.Matching))
-			for _, o := range overrides.Matching {
-				details.PricingOverrideIDs = append(details.PricingOverrideIDs, o.ID)
-				if _, seen := overrideIndex[o.ID]; !seen {
-					overrideIndex[o.ID] = toPricingOverrideSummary(o)
-				}
-			}
-		}
-		if overrides.AppliedPatch != nil {
-			if overridden := buildOverriddenPricing(model.Provider, capabilities, overrides.AppliedPatch); overridden != nil {
-				details.OverriddenPricing = overridden
-				details.AppliedOverrideID = overrides.AppliedID
-			}
-		}
+		applyDetailsOverrides(&details, model.Provider, mode, rates, modelCatalog, overrideIndex)
 
 		responseModels = append(responseModels, details)
 	}
@@ -1352,6 +1341,91 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		response.PricingOverrides = overrideIndex
 	}
 	SendJSON(ctx, response)
+}
+
+// A management row can represent multiple keys. Only report a changed cost
+// when all contributors would be billed the same amount for that field.
+type catalogCost struct {
+	effective *float64
+	changed   bool
+	disputed  bool
+}
+
+func (c *catalogCost) include(first bool, base, change *float64) {
+	effective := cmp.Or(change, base)
+	c.changed = c.changed || change != nil
+	if first {
+		c.effective = effective
+		return
+	}
+	if effective == nil || c.effective == nil {
+		c.disputed = c.disputed || effective != c.effective
+	} else if *effective != *c.effective {
+		c.disputed = true
+	}
+}
+
+func (c catalogCost) override(base **float64) *float64 {
+	if !c.changed {
+		return nil
+	}
+	if c.disputed {
+		*base = nil
+		return nil
+	}
+	return changedCost(*base, c.effective)
+}
+
+func applyDetailsOverrides(details *ModelDetailsResponse, provider schemas.ModelProvider, mode string, rates []modelcatalog.ModelBillingRate, catalog *modelcatalog.ModelCatalog, index map[string]ModelPricingOverrideSummary) {
+	var input, output, write, read catalogCost
+	var id string
+	for i, rate := range rates {
+		overrides := catalog.GetCatalogPricingOverrides(rate.Model, provider, mode)
+		for _, o := range overrides.Matching {
+			if !slices.Contains(details.PricingOverrideIDs, o.ID) {
+				details.PricingOverrideIDs = append(details.PricingOverrideIDs, o.ID)
+			}
+			if _, exists := index[o.ID]; !exists {
+				index[o.ID] = toPricingOverrideSummary(o)
+			}
+		}
+		change := buildOverriddenPricing(provider, rate.Base, overrides.AppliedPatch)
+		if len(rates) == 1 {
+			if change != nil {
+				details.OverriddenPricing = change
+				details.AppliedOverrideID = overrides.AppliedID
+			}
+			return
+		}
+		if i == 0 {
+			id = overrides.AppliedID
+		} else if id != overrides.AppliedID {
+			id = ""
+		}
+		if change == nil {
+			change = &ModelOverriddenPricing{}
+		}
+		var base modelcatalog.PricingOptions
+		if rate.Base != nil {
+			base = rate.Base.Options
+		}
+		input.include(i == 0, base.InputCostPerToken, change.InputCostPerToken)
+		output.include(i == 0, base.OutputCostPerToken, change.OutputCostPerToken)
+		write.include(i == 0, base.CacheCreationInputTokenCost, change.CacheWriteCost)
+		read.include(i == 0, base.CacheReadInputTokenCost, change.CacheReadCost)
+	}
+	// A union of matches across wire models has no single specificity order.
+	slices.Sort(details.PricingOverrideIDs)
+	shared := ModelOverriddenPricing{
+		InputCostPerToken:  input.override(&details.InputCostPerToken),
+		OutputCostPerToken: output.override(&details.OutputCostPerToken),
+		CacheWriteCost:     write.override(&details.CacheWriteCost),
+		CacheReadCost:      read.override(&details.CacheReadCost),
+	}
+	if shared != (ModelOverriddenPricing{}) {
+		details.OverriddenPricing = &shared
+		details.AppliedOverrideID = id
+	}
 }
 
 // defaultCatalogPricingMode is the pricing mode used to resolve overrides for
