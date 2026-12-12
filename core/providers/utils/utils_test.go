@@ -195,6 +195,51 @@ func TestApplyLargePayloadRequestBodyDisableStore(t *testing.T) {
 	})
 }
 
+// TestApplyLargePayloadRequestBodyDisableStoreNonObject verifies that a large payload that is not
+// a JSON object is streamed upstream as is, padded with whitespace at the end so the body length
+// still matches the Content-Length set before the body is read.
+func TestApplyLargePayloadRequestBodyDisableStoreNonObject(t *testing.T) {
+	cases := map[string]string{
+		"array":               `[1,2]`,
+		"array holding store": ` [ {"store":true} ] `,
+		"string":              `"store"`,
+		"number":              `42`,
+		"null":                `null`,
+		"empty body":          ``,
+		"whitespace only":     " \n\t ",
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			req := &fasthttp.Request{}
+			if !ApplyLargePayloadRequestBodyWithModelNormalization(largePayloadDisableStoreCtx(body, true), req, schemas.OpenAI) {
+				t.Fatal("expected large payload body to be applied")
+			}
+			sent := req.Body()
+			if got, want := req.Header.ContentLength(), len(sent); got != want {
+				t.Fatalf("Content-Length %d does not match the %d bytes sent: %q", got, want, sent)
+			}
+			if want := body + strings.Repeat(" ", largePayloadStoreFalseGrowth); string(sent) != want {
+				t.Fatalf("body sent upstream = %q, want %q", sent, want)
+			}
+		})
+	}
+}
+
+// TestLargePayloadStoreFalseReaderNonObjectLength reads non-object bodies straight through the
+// store reader, one byte at a time, and checks that every one grows by exactly
+// largePayloadStoreFalseGrowth bytes.
+func TestLargePayloadStoreFalseReaderNonObjectLength(t *testing.T) {
+	for _, body := range []string{`[1,2]`, `[{"store":true}]`, `"x"`, `true`, ``} {
+		got, err := io.ReadAll(newLargePayloadStoreFalseReader(iotest.OneByteReader(strings.NewReader(body))))
+		if err != nil {
+			t.Fatalf("%q: read error: %v", body, err)
+		}
+		if want := len(body) + largePayloadStoreFalseGrowth; len(got) != want {
+			t.Fatalf("%q: read %d bytes, want %d: %q", body, len(got), want, got)
+		}
+	}
+}
+
 // BenchmarkApplyLargePayloadRequestBodyDisableStore streams a 1 MiB large payload upstream with
 // disable_store off and on, and a request outside large payload mode, to record what the store
 // rewrite adds to the passthrough.
