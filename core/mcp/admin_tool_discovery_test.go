@@ -1,17 +1,22 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,6 +34,7 @@ type fakeAdminCredStore struct {
 	headers http.Header
 	err     error
 	calls   int
+	sticky  bool // a long-lived connection instead of one per call
 }
 
 func (f *fakeAdminCredStore) ConnectionHeaders(_ *schemas.BifrostContext, _ *schemas.MCPClientConfig) (http.Header, error) {
@@ -40,7 +46,7 @@ func (f *fakeAdminCredStore) RequestHeaders(_ *schemas.BifrostContext, _ *schema
 }
 
 func (f *fakeAdminCredStore) RequiresPerCallConnection(_ *schemas.MCPClientConfig) bool {
-	return true
+	return !f.sticky
 }
 
 func (f *fakeAdminCredStore) ForceRefresh(_ *schemas.BifrostContext, _ *schemas.MCPClientConfig) error {
@@ -145,7 +151,7 @@ func TestPerformAdminToolDiscovery_PerUserOAuth_ExtractsBearerTokenAndDispatches
 	ts, rec := buildAdminDiscoveryHTTPServer(t)
 
 	cred := &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer admin-secret-token"}}}
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}}
+	m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 	config := &schemas.MCPClientConfig{
 		ID:               "client-1",
@@ -155,10 +161,9 @@ func TestPerformAdminToolDiscovery_PerUserOAuth_ExtractsBearerTokenAndDispatches
 		ConnectionString: schemas.NewSecretVar(ts.URL),
 	}
 
-	tools, mapping, _, err := m.performAdminToolDiscovery(context.Background(), config)
+	tools, _, err := discoveryParts(m.performAdminToolDiscovery(context.Background(), config, 0))
 	require.NoError(t, err)
 	require.Contains(t, tools, "oauth-client-echo", "discovered tool should be present, prefixed by client name")
-	require.Equal(t, "echo", mapping["echo"])
 	require.Equal(t, 1, cred.callCount())
 
 	authVals := rec.headerValues("Authorization")
@@ -174,7 +179,7 @@ func TestPerformAdminToolDiscovery_PerUserOAuth_ExtractsBearerTokenAndDispatches
 // own error instead of ever attempting a connection.
 func TestPerformAdminToolDiscovery_PerUserOAuth_EmptyBearerToken_ErrorsWithoutDialing(t *testing.T) {
 	cred := &fakeAdminCredStore{headers: http.Header{}} // no Authorization header at all
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}}
+	m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 	config := &schemas.MCPClientConfig{
 		ID:       "client-1b",
@@ -185,10 +190,9 @@ func TestPerformAdminToolDiscovery_PerUserOAuth_EmptyBearerToken_ErrorsWithoutDi
 		// ran first. Its absence here proves the guard short-circuits.
 	}
 
-	tools, mapping, _, err := m.performAdminToolDiscovery(context.Background(), config)
+	tools, _, err := discoveryParts(m.performAdminToolDiscovery(context.Background(), config, 0))
 	require.Error(t, err)
 	require.Nil(t, tools)
-	require.Nil(t, mapping)
 	require.Contains(t, err.Error(), "admin credential resolved no access token")
 }
 
@@ -204,7 +208,7 @@ func TestPerformAdminToolDiscovery_PerUserHeaders_ConvertsHeadersAndDispatches(t
 		"X-Api-Key":   []string{"admin-key-1"},
 		"X-Tenant-Id": []string{"tenant-42"},
 	}}
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}}
+	m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 	config := &schemas.MCPClientConfig{
 		ID:                "client-2",
@@ -215,10 +219,9 @@ func TestPerformAdminToolDiscovery_PerUserHeaders_ConvertsHeadersAndDispatches(t
 		PerUserHeaderKeys: []string{"x-api-key", "x-tenant-id"},
 	}
 
-	tools, mapping, _, err := m.performAdminToolDiscovery(context.Background(), config)
+	tools, _, err := discoveryParts(m.performAdminToolDiscovery(context.Background(), config, 0))
 	require.NoError(t, err)
 	require.Contains(t, tools, "headers-client-echo")
-	require.Equal(t, "echo", mapping["echo"])
 	require.Equal(t, 1, cred.callCount())
 
 	apiKeyVals := rec.headerValues("X-Api-Key")
@@ -239,7 +242,7 @@ func TestPerformAdminToolDiscovery_PerUserHeaders_ConvertsHeadersAndDispatches(t
 // instead of attempting discovery.
 func TestPerformAdminToolDiscovery_UnsupportedAuthType_ReturnsError(t *testing.T) {
 	cred := &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer x"}}}
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}}
+	m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 	config := &schemas.MCPClientConfig{
 		ID:       "client-3",
@@ -247,10 +250,9 @@ func TestPerformAdminToolDiscovery_UnsupportedAuthType_ReturnsError(t *testing.T
 		AuthType: schemas.MCPAuthType("something_unknown"),
 	}
 
-	tools, mapping, _, err := m.performAdminToolDiscovery(context.Background(), config)
+	tools, _, err := discoveryParts(m.performAdminToolDiscovery(context.Background(), config, 0))
 	require.Error(t, err)
 	require.Nil(t, tools)
-	require.Nil(t, mapping)
 	require.True(t, strings.Contains(err.Error(), "admin tool discovery not supported for auth_type"))
 }
 
@@ -264,7 +266,7 @@ func TestPerformAdminToolDiscovery_SharedOAuth_PerCall_ExtractsBearerTokenAndDis
 	ts, rec := buildAdminDiscoveryHTTPServer(t)
 
 	cred := &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer shared-secret-token"}}}
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}}
+	m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 	config := &schemas.MCPClientConfig{
 		ID:               "client-5",
@@ -275,16 +277,188 @@ func TestPerformAdminToolDiscovery_SharedOAuth_PerCall_ExtractsBearerTokenAndDis
 		// NeedsSessionStickiness left nil: the default per-call value.
 	}
 
-	tools, mapping, _, err := m.performAdminToolDiscovery(context.Background(), config)
+	tools, _, err := discoveryParts(m.performAdminToolDiscovery(context.Background(), config, 0))
 	require.NoError(t, err)
 	require.Contains(t, tools, "shared-oauth-client-echo")
-	require.Equal(t, "echo", mapping["echo"])
 	require.Equal(t, 1, cred.callCount())
 
 	authVals := rec.headerValues("Authorization")
 	require.NotEmpty(t, authVals)
 	for _, v := range authVals {
 		require.Equal(t, "Bearer shared-secret-token", v)
+	}
+}
+
+// initializeRecorder holds what a recording upstream saw: the Authorization value of
+// every POST and the capability extensions each initialize request declared.
+type initializeRecorder struct {
+	mu         sync.Mutex
+	auths      []string
+	extensions []map[string]any
+}
+
+// declaredGrant reports, for each initialize the upstream received, whether it declared
+// the OAuth Client Credentials extension.
+func (r *initializeRecorder) declaredGrant() []bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	declared := make([]bool, 0, len(r.extensions))
+	for _, extensions := range r.extensions {
+		_, ok := extensions[schemas.MCPOAuthClientCredentialsExtension]
+		declared = append(declared, ok)
+	}
+	return declared
+}
+
+// authorizations returns the Authorization value of every POST the upstream received.
+func (r *initializeRecorder) authorizations() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.auths...)
+}
+
+// buildInitializeRecordingServer starts a streamable HTTP upstream serving one echo tool
+// that records every POST into the returned recorder. It speaks 2025-11-25 only, so a
+// client negotiates through initialize, where capabilities are declared.
+func buildInitializeRecordingServer(t *testing.T) (*httptest.Server, *initializeRecorder) {
+	t.Helper()
+	s := server.NewMCPServer("initialize-recorder", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool("echo", mcpgo.WithDescription("Echo tool")), func(_ context.Context, _ mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	streamable := server.NewStreamableHTTPServer(s, server.WithStreamableHTTPProtocolVersions(mcpgo.ProtocolVersion20251125))
+	rec := &initializeRecorder{}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			var msg struct {
+				Method string `json:"method"`
+				Params struct {
+					Capabilities struct {
+						Extensions map[string]any `json:"extensions"`
+					} `json:"capabilities"`
+				} `json:"params"`
+			}
+			_ = json.Unmarshal(body, &msg)
+			rec.mu.Lock()
+			rec.auths = append(rec.auths, r.Header.Get("Authorization"))
+			if msg.Method == "initialize" {
+				rec.extensions = append(rec.extensions, msg.Params.Capabilities.Extensions)
+			}
+			rec.mu.Unlock()
+		}
+		streamable.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	return ts, rec
+}
+
+// TestPerformAdminToolDiscovery_BearerAuthTypes_DeclareTheirCapabilities checks that a
+// shared oauth and a client_credentials client both discover tools through the bearer
+// path, with the resolved token on every request, and that only the client_credentials
+// client declares the OAuth Client Credentials extension on initialize.
+func TestPerformAdminToolDiscovery_BearerAuthTypes_DeclareTheirCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		authType      schemas.MCPAuthType
+		declaresGrant bool
+	}{
+		{schemas.MCPAuthTypeOauth, false},
+		{schemas.MCPAuthTypeClientCredentials, true},
+	} {
+		t.Run(string(tc.authType), func(t *testing.T) {
+			ts, rec := buildInitializeRecordingServer(t)
+			cred := &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer bearer-token-1"}}}
+			m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
+			config := &schemas.MCPClientConfig{
+				ID:               "client-bearer",
+				Name:             "bearer-client",
+				AuthType:         tc.authType,
+				ConnectionType:   schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar(ts.URL),
+			}
+
+			tools, _, err := discoveryParts(m.performAdminToolDiscovery(context.Background(), config, 0))
+			require.NoError(t, err)
+			require.Contains(t, tools, "bearer-client-echo")
+
+			auths := rec.authorizations()
+			require.NotEmpty(t, auths)
+			for _, v := range auths {
+				require.Equal(t, "Bearer bearer-token-1", v)
+			}
+			require.Equal(t, []bool{tc.declaresGrant}, rec.declaredGrant(), "one initialize per discovery, declaring the extension only for client_credentials")
+		})
+	}
+}
+
+// TestEveryHandshakeDeclaresTheCapabilitiesOfTheClientsAuthType checks the initialize of
+// a per-call dial, of a headers verification and of a long-lived connect: each declares
+// the OAuth Client Credentials extension for a client_credentials client and leaves it
+// out for a headers client.
+func TestEveryHandshakeDeclaresTheCapabilitiesOfTheClientsAuthType(t *testing.T) {
+	handshakes := []struct {
+		name string
+		// run performs the handshake against config's upstream on a manager whose
+		// credential store is cred.
+		run func(t *testing.T, cred *fakeAdminCredStore, config *schemas.MCPClientConfig)
+	}{
+		{"per-call dial", func(t *testing.T, cred *fakeAdminCredStore, config *schemas.MCPClientConfig) {
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), cred, &MockLogger{}, nil)
+			t.Cleanup(func() { _ = m.Cleanup() })
+			require.True(t, m.RequiresPerCallConnection(config))
+			conn, release, _, err := m.dialClientConn(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config})
+			require.NoError(t, err)
+			require.NotNil(t, conn)
+			release()
+		}},
+		{"headers verification", func(t *testing.T, cred *fakeAdminCredStore, config *schemas.MCPClientConfig) {
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), cred, &MockLogger{}, nil)
+			t.Cleanup(func() { _ = m.Cleanup() })
+			tools, _, err := discoveryParts(m.VerifyHeadersConnection(context.Background(), config, map[string]string{"X-Team": "a"}))
+			require.NoError(t, err)
+			require.Contains(t, tools, config.Name+"-echo")
+		}},
+		{"long-lived connect", func(t *testing.T, cred *fakeAdminCredStore, config *schemas.MCPClientConfig) {
+			cred.sticky = true
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), cred, &MockLogger{}, nil)
+			t.Cleanup(func() { _ = m.Cleanup() })
+			require.False(t, m.RequiresPerCallConnection(config))
+			require.NoError(t, addClient(context.Background(), m, config))
+		}},
+	}
+	for _, handshake := range handshakes {
+		for _, tc := range []struct {
+			authType      schemas.MCPAuthType
+			declaresGrant bool
+		}{
+			{schemas.MCPAuthTypeClientCredentials, true},
+			{schemas.MCPAuthTypeHeaders, false},
+		} {
+			t.Run(handshake.name+"/"+string(tc.authType), func(t *testing.T) {
+				ts, rec := buildInitializeRecordingServer(t)
+				config := &schemas.MCPClientConfig{
+					ID:               "client-handshake",
+					Name:             "handshake",
+					AuthType:         tc.authType,
+					ConnectionType:   schemas.MCPConnectionTypeHTTP,
+					ConnectionString: schemas.NewSecretVar(ts.URL),
+					ToolsToExecute:   []string{"*"},
+				}
+				if tc.authType == schemas.MCPAuthTypeClientCredentials {
+					config.ClientCredentials = &schemas.MCPClientCredentialsConfig{
+						TokenURL: "https://as.example.com/token", ClientID: schemas.NewSecretVar("C1"), ClientSecret: schemas.NewSecretVar("S1"),
+					}
+				}
+				handshake.run(t, &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer bearer-token-1"}}}, config)
+
+				declared := rec.declaredGrant()
+				require.NotEmpty(t, declared, "the handshake sent an initialize")
+				for i, got := range declared {
+					require.Equal(t, tc.declaresGrant, got, "initialize %d of %d", i+1, len(declared))
+				}
+			})
+		}
 	}
 }
 
@@ -297,7 +471,7 @@ func TestPerformAdminToolDiscovery_SharedHeadersAndNone_PerCall_ConvertsHeadersA
 			ts, rec := buildAdminDiscoveryHTTPServer(t)
 
 			cred := &fakeAdminCredStore{headers: http.Header{"X-Api-Key": []string{"shared-key-1"}}}
-			m := &MCPManager{credStore: cred, logger: &MockLogger{}}
+			m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 			config := &schemas.MCPClientConfig{
 				ID:               "client-6",
@@ -307,10 +481,9 @@ func TestPerformAdminToolDiscovery_SharedHeadersAndNone_PerCall_ConvertsHeadersA
 				ConnectionString: schemas.NewSecretVar(ts.URL),
 			}
 
-			tools, mapping, _, err := m.performAdminToolDiscovery(context.Background(), config)
+			tools, _, err := discoveryParts(m.performAdminToolDiscovery(context.Background(), config, 0))
 			require.NoError(t, err)
 			require.Contains(t, tools, "shared-headers-client-echo")
-			require.Equal(t, "echo", mapping["echo"])
 			require.Equal(t, 1, cred.callCount())
 
 			apiKeyVals := rec.headerValues("X-Api-Key")
@@ -332,7 +505,7 @@ func TestPerformAdminToolDiscovery_SharedHeaders_PerCall_EmptyHeadersStillDispat
 	ts, _ := buildAdminDiscoveryHTTPServer(t)
 
 	cred := &fakeAdminCredStore{headers: http.Header{}} // resolves to nothing
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}}
+	m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 	config := &schemas.MCPClientConfig{
 		ID:               "client-7",
@@ -342,7 +515,7 @@ func TestPerformAdminToolDiscovery_SharedHeaders_PerCall_EmptyHeadersStillDispat
 		ConnectionString: schemas.NewSecretVar(ts.URL),
 	}
 
-	tools, _, _, err := m.performAdminToolDiscovery(context.Background(), config)
+	tools, _, err := discoveryParts(m.performAdminToolDiscovery(context.Background(), config, 0))
 	require.NoError(t, err)
 	require.Contains(t, tools, "shared-none-client-echo")
 }
@@ -353,7 +526,7 @@ func TestPerformAdminToolDiscovery_SharedHeaders_PerCall_EmptyHeadersStillDispat
 func TestPerformAdminToolDiscovery_CredStoreError_Propagates(t *testing.T) {
 	credErr := errors.New("admin credential store unavailable")
 	cred := &fakeAdminCredStore{err: credErr}
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}}
+	m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 	config := &schemas.MCPClientConfig{
 		ID:       "client-4",
@@ -361,10 +534,51 @@ func TestPerformAdminToolDiscovery_CredStoreError_Propagates(t *testing.T) {
 		AuthType: schemas.MCPAuthTypePerUserOauth,
 	}
 
-	tools, mapping, _, err := m.performAdminToolDiscovery(context.Background(), config)
+	tools, _, err := discoveryParts(m.performAdminToolDiscovery(context.Background(), config, 0))
 	require.Error(t, err)
 	require.Nil(t, tools)
-	require.Nil(t, mapping)
 	require.True(t, errors.Is(err, credErr), "expected the credStore error to be wrapped (%%w), got: %v", err)
 	require.Contains(t, err.Error(), "failed to resolve admin credential")
+}
+
+// discoveryParts unpacks a discovery result for assertions, nil-safe on error.
+func discoveryParts(discovery *schemas.MCPDiscovery, err error) (map[string]schemas.ChatTool, string, error) {
+	if discovery == nil {
+		return nil, "", err
+	}
+	return discovery.Tools, discovery.Instructions, err
+}
+
+// TestVerifyHeadersConnection_DialsAnSSEClientOverSSE: verifying an SSE
+// client's headers dials it over SSE with the headers attached, as its live
+// connection does. A streamable-HTTP dial cannot reach an SSE-only server, so
+// an edit to an SSE client could not be tried before it was stored.
+func TestVerifyHeadersConnection_DialsAnSSEClientOverSSE(t *testing.T) {
+	s := server.NewMCPServer("sse-verify", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool("echo"), func(_ context.Context, _ mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	sse := server.NewSSEServer(s)
+	var sawHeader atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Key") == "v2" {
+			sawHeader.Store(true)
+		}
+		sse.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+
+	discovery, err := m.VerifyHeadersConnection(context.Background(), &schemas.MCPClientConfig{
+		ID:               "sse-verify",
+		Name:             "sse_verify",
+		ConnectionType:   schemas.MCPConnectionTypeSSE,
+		ConnectionString: schemas.NewSecretVar(ts.URL + "/sse"),
+		AuthType:         schemas.MCPAuthTypeHeaders,
+		Headers:          map[string]schemas.SecretVar{"X-Key": *schemas.NewSecretVar("v2")},
+	}, nil)
+	require.NoError(t, err)
+	assert.Contains(t, discovery.Tools, "sse_verify-echo")
+	assert.True(t, sawHeader.Load(), "the headers reach the SSE server")
 }

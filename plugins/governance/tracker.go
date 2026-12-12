@@ -15,10 +15,17 @@ import (
 
 // UsageUpdate contains data for VK-level usage tracking
 type UsageUpdate struct {
-	Success    bool    `json:"success"`
-	TokensUsed int64   `json:"tokens_used"`
-	Cost       float64 `json:"cost"` // Cost in dollars
-	RequestID  string  `json:"request_id"`
+	// RequestStartedAt is the timestamp used to attribute the request in logs.
+	RequestStartedAt time.Time `json:"-"`
+
+	Success    bool  `json:"success"`
+	TokensUsed int64 `json:"tokens_used"`
+	// CachedReadTokens is the part of TokensUsed the provider served from its prompt cache.
+	// Rate limits that leave cached reads out charge TokensUsed minus this; zero when the
+	// usage has no read detail.
+	CachedReadTokens int64   `json:"cached_read_tokens,omitempty"`
+	Cost             float64 `json:"cost"` // Cost in dollars
+	RequestID        string  `json:"request_id"`
 
 	// BillingNonce is minted internally per physical HTTP request (never read
 	// from headers). It is part of the billing-idempotency key because
@@ -45,9 +52,12 @@ type UsageUpdate struct {
 
 	// AttemptNumber distinguishes physical provider calls within one logical
 	// request (the retry loop reuses RequestID across attempts). Billing is
-	// deduped on RequestID+AttemptNumber so each token-consuming attempt bills
-	// at most once while distinct attempts each bill.
+	// deduped on RequestID+FallbackIndex+AttemptNumber so each token-consuming
+	// attempt bills at most once while distinct attempts each bill.
 	AttemptNumber int `json:"attempt_number,omitempty"`
+
+	// Position in the fallback chain; 0 for the primary.
+	FallbackIndex int `json:"fallback_index,omitempty"`
 	// BilledReason is auditing metadata only ("success" | "partial_usage_on_error"):
 	// it makes it possible to assert we never bill both a success and a failure
 	// for the same physical call. Not used for dedup.
@@ -119,6 +129,68 @@ func NewUsageTracker(ctx context.Context, store GovernanceStore, resolver *Budge
 	return tracker
 }
 
+type usageContextKey uint8
+
+const usageSettlementKey usageContextKey = iota
+
+// usageSettlement is what a charge knows about the usage it settles beyond its
+// counts: when the request started (compared against usage resets) and how many
+// of its tokens were prompt cache reads (left out by rate limits that opt out).
+// The start time is kept as Unix nanoseconds, zero meaning none, so the value is
+// 16 bytes; startedAt converts it back where a time is needed.
+type usageSettlement struct {
+	startedAtUnixNano int64
+	cachedReadTokens  int64
+}
+
+// startedAt returns the request start time the settlement carries, or the zero
+// time when it carries none.
+func (s usageSettlement) startedAt() time.Time {
+	if s.startedAtUnixNano == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, s.startedAtUnixNano)
+}
+
+// settlementUnixNano returns startedAt as Unix nanoseconds, or 0 for the zero time,
+// which the settlement reads as no start time.
+func settlementUnixNano(startedAt time.Time) int64 {
+	if startedAt.IsZero() {
+		return 0
+	}
+	return startedAt.UnixNano()
+}
+
+// withUsageSettlement returns ctx carrying the request start time and cached read
+// count a charge settles. It returns ctx itself when there is neither, so a charge
+// without them adds no context value.
+func withUsageSettlement(ctx context.Context, startedAt time.Time, cachedReadTokens int64) context.Context {
+	startedAtUnixNano := settlementUnixNano(startedAt)
+	if startedAtUnixNano == 0 && cachedReadTokens <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, usageSettlementKey, usageSettlement{startedAtUnixNano: startedAtUnixNano, cachedReadTokens: cachedReadTokens})
+}
+
+// withCachedReadTokens returns ctx with its settlement's cached read count set to
+// cachedReadTokens, keeping the start time ctx carries. Each charge derives its
+// context from the same parent, so one charge's count never reaches another.
+func withCachedReadTokens(ctx context.Context, cachedReadTokens int64) context.Context {
+	cur, ok := ctx.Value(usageSettlementKey).(usageSettlement)
+	if (!ok && cachedReadTokens <= 0) || (ok && cur.cachedReadTokens == cachedReadTokens) {
+		return ctx
+	}
+	cur.cachedReadTokens = cachedReadTokens
+	return context.WithValue(ctx, usageSettlementKey, cur)
+}
+
+// usageSettlementOf returns the settlement ctx carries, or the zero value (no start
+// time, no cached reads) when it carries none.
+func usageSettlementOf(ctx context.Context) usageSettlement {
+	s, _ := ctx.Value(usageSettlementKey).(usageSettlement)
+	return s
+}
+
 // UpdateUsage applies request usage to its resolved budgets and rate limits.
 func (t *UsageTracker) UpdateUsage(ctx context.Context, update *UsageUpdate) {
 	// Bill for tokens the provider actually processed, even when the
@@ -140,7 +212,7 @@ func (t *UsageTracker) UpdateUsage(ctx context.Context, update *UsageUpdate) {
 	// prior behavior.
 	isTerminal := !update.IsStreaming || update.IsFinalChunk
 	if isTerminal && !t.tryClaimBilling(update) {
-		t.logger.Debug("Usage already billed for request %s attempt %d (billing nonce %q), skipping", update.RequestID, update.AttemptNumber, update.BillingNonce)
+		t.logger.Debug("Usage already billed for request %s fallback %d attempt %d (billing nonce %q), skipping", update.RequestID, update.FallbackIndex, update.AttemptNumber, update.BillingNonce)
 		return
 	}
 
@@ -159,6 +231,7 @@ func (t *UsageTracker) UpdateUsage(ctx context.Context, update *UsageUpdate) {
 	//
 	// The list already names the deployment's provider limits, the model configs that apply in every
 	// scope, and whatever funds the holder. Nothing here asks which of those a limit is.
+	ctx = withUsageSettlement(ctx, update.RequestStartedAt, update.CachedReadTokens)
 	if len(update.RateLimits) > 0 && (shouldUpdateTokens || shouldUpdateRequests) {
 		if err := t.store.ChargeRateLimits(ctx, update.RateLimits, update.TokensUsed, shouldUpdateTokens, shouldUpdateRequests); err != nil {
 			t.logger.Error("failed to count request %s against its rate limits: %v", update.RequestID, err)
@@ -243,7 +316,8 @@ func (t *UsageTracker) resetExpiredCounters(ctx context.Context) {
 	}
 
 	// ==== PART 3: Dump all rate limits and budgets to database ====
-	if err := t.store.DumpRateLimits(ctx, nil, nil); err != nil {
+	dumper := t.store.GetRateLimitDumper(ctx, nil, nil)
+	if err := dumper(ctx); err != nil {
 		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 			return
 		}
@@ -252,7 +326,8 @@ func (t *UsageTracker) resetExpiredCounters(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	if err := t.store.DumpBudgets(ctx, nil); err != nil {
+	dumper = t.store.GetBudgetDumper(ctx, nil)
+	if err := dumper(ctx); err != nil {
 		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 			return
 		}
@@ -271,24 +346,26 @@ func (t *UsageTracker) resetExpiredCounters(ctx context.Context) {
 }
 
 // tryClaimBilling records that the physical provider call identified by
-// (BillingNonce, RequestID, AttemptNumber) is being billed and returns true if
+// (BillingNonce, RequestID, FallbackIndex, AttemptNumber) is being billed and returns true if
 // this is the first claim. Subsequent calls for the same key return false so
 // the same physical call is never billed twice. An empty RequestID is treated
 // as non-dedupable (always returns true) to preserve behavior for SDK-direct
 // callers that carry no request id.
 //
-// All three components are load-bearing: the nonce alone is not enough because
+// All four components are load-bearing: the nonce alone is not enough because
 // MCP agent mode and codemode mint a fresh RequestID per nested inference call
 // while sharing one HTTP request (one nonce), and those nested calls must each
 // bill; RequestID+attempt alone is not enough because RequestID may be
 // caller-supplied (x-request-id) and two unrelated requests sharing a chosen
-// ID must not collide. The success-vs-cancellation race for one physical call
-// matches on all three, which is what this dedup exists to guard.
+// ID must not collide; and the attempt number restarts at 0 for every provider
+// in the fallback chain, so the fallback index tells a fallback's attempts from
+// the primary's. The success-vs-cancellation race for one physical call
+// matches on all four, which is what this dedup exists to guard.
 func (t *UsageTracker) tryClaimBilling(update *UsageUpdate) bool {
 	if update.RequestID == "" {
 		return true
 	}
-	key := fmt.Sprintf("%s:%s:%d", update.BillingNonce, update.RequestID, update.AttemptNumber)
+	key := fmt.Sprintf("%s:%s:%d:%d", update.BillingNonce, update.RequestID, update.FallbackIndex, update.AttemptNumber)
 	t.billedMu.Lock()
 	defer t.billedMu.Unlock()
 	if _, seen := t.billed[key]; seen {
@@ -433,10 +510,12 @@ func (t *UsageTracker) Cleanup() error {
 	// Flush all in-memory state after the worker has fully stopped. The plugin
 	// waits for its asynchronous accounting goroutines before calling Cleanup,
 	// so these snapshots include every accepted update since the last tick.
-	if err := t.store.DumpBudgets(context.Background(), nil); err != nil {
+	dumper := t.store.GetBudgetDumper(context.Background(), nil)
+	if err := dumper(context.Background()); err != nil {
 		t.logger.Error("final budget dump on shutdown failed: %v", err)
 	}
-	if err := t.store.DumpRateLimits(context.Background(), nil, nil); err != nil {
+	dumper = t.store.GetRateLimitDumper(context.Background(), nil, nil)
+	if err := dumper(context.Background()); err != nil {
 		t.logger.Error("final rate-limit dump on shutdown failed: %v", err)
 	}
 

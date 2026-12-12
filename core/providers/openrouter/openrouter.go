@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/providers/openai"
-	"github.com/maximhq/bifrost/core/providers/typesafe"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
@@ -70,8 +69,8 @@ func (provider *OpenRouterProvider) GetProviderKey() schemas.ModelProvider {
 }
 
 // validateKey verifies the API key is valid using OpenRouter's /v1/auth/key endpoint.
-// OpenRouter's /v1/models endpoint doesn't require authentication, so list models
-// will succeed even with an invalid key. This method catches invalid keys.
+// The public /v1/models catalog is available without authentication, so a
+// successful listing alone does not validate a key during provider add/update.
 func (provider *OpenRouterProvider) validateKey(ctx *schemas.BifrostContext, key schemas.Key) *schemas.BifrostError {
 	keyValue := key.Value.GetValue()
 	if keyValue == "" {
@@ -111,9 +110,14 @@ func (provider *OpenRouterProvider) validateKey(ctx *schemas.BifrostContext, key
 	return nil
 }
 
-// fetchEmbeddingModels fetches OpenRouter's embedding-model catalog. Best-effort: any
+// openRouterEmbeddingModelsPath lists the embedding models, which OpenRouter's
+// default /v1/models omits.
+const openRouterEmbeddingModelsPath = "/v1/embeddings/models"
+
+// fetchSupplementalModels fetches one of the model catalogs OpenRouter's default
+// /v1/models omits (embedding models, decision models) from path. Best-effort: any
 // failure is logged and swallowed so it never fails the primary ListModels call.
-func (provider *OpenRouterProvider) fetchEmbeddingModels(ctx *schemas.BifrostContext, key schemas.Key) []schemas.Model {
+func (provider *OpenRouterProvider) fetchSupplementalModels(ctx *schemas.BifrostContext, key schemas.Key, path string) []schemas.Model {
 	req := fasthttp.AcquireRequest()
 	resp := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseRequest(req)
@@ -121,7 +125,7 @@ func (provider *OpenRouterProvider) fetchEmbeddingModels(ctx *schemas.BifrostCon
 
 	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
 
-	req.SetRequestURI(provider.networkConfig.BaseURL + "/v1/embeddings/models")
+	req.SetRequestURI(provider.networkConfig.BaseURL + path)
 	req.Header.SetMethod(http.MethodGet)
 	req.Header.SetContentType("application/json")
 	if keyValue := key.Value.GetValue(); keyValue != "" {
@@ -131,28 +135,37 @@ func (provider *OpenRouterProvider) fetchEmbeddingModels(ctx *schemas.BifrostCon
 	_, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
 	defer wait()
 	if bifrostErr != nil || resp.StatusCode() != fasthttp.StatusOK {
-		provider.logger.Debug("openrouter: failed to fetch embedding models, skipping")
+		provider.logger.Debug(fmt.Sprintf("openrouter: failed to fetch models from %s, skipping", path))
 		return nil
 	}
 
-	var embeddingResponse schemas.BifrostListModelsResponse
-	if _, _, bifrostErr := providerUtils.HandleProviderResponse(resp.Body(), &embeddingResponse, nil, false, false); bifrostErr != nil {
-		provider.logger.Debug("openrouter: failed to parse embedding models response, skipping")
+	var modelsResponse schemas.BifrostListModelsResponse
+	if _, _, bifrostErr := providerUtils.HandleProviderResponse(resp.Body(), &modelsResponse, nil, false, false); bifrostErr != nil {
+		provider.logger.Debug(fmt.Sprintf("openrouter: failed to parse models from %s, skipping", path))
 		return nil
 	}
-	return embeddingResponse.Data
+	return modelsResponse.Data
 }
 
 // listModelsByKey performs a list models request for a single key.
 // Returns the response and latency, or an error if the request fails.
 func (provider *OpenRouterProvider) listModelsByKey(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
+	path := "/v1/models/user?output_modalities=all"
+	if request.Unfiltered {
+		path = "/v1/models"
+	}
+
 	// Validate the key first using /v1/auth/key (only during provider add/update).
 	// OpenRouter's /v1/models doesn't require auth, so we need this extra check.
+	// /v1/models/user authenticates directly and does not need this extra check,
+	// while still preserving the soft-failure path for transient non-auth errors.
 	shouldValidate := false
 	if v, ok := ctx.Value(schemas.BifrostContextKeyValidateKeys).(bool); ok && v {
 		shouldValidate = true
-		if validateErr := provider.validateKey(ctx, key); validateErr != nil {
-			return nil, validateErr
+		if request.Unfiltered {
+			if validateErr := provider.validateKey(ctx, key); validateErr != nil {
+				return nil, validateErr
+			}
 		}
 	}
 
@@ -165,7 +178,7 @@ func (provider *OpenRouterProvider) listModelsByKey(ctx *schemas.BifrostContext,
 	// Set any extra headers from network config
 	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
 
-	req.SetRequestURI(provider.networkConfig.BaseURL + providerUtils.GetPathFromContext(ctx, "/v1/models"))
+	req.SetRequestURI(provider.networkConfig.BaseURL + providerUtils.GetPathFromContext(ctx, path))
 	req.Header.SetMethod(http.MethodGet)
 	req.Header.SetContentType("application/json")
 	keyValue := key.Value.GetValue()
@@ -178,8 +191,8 @@ func (provider *OpenRouterProvider) listModelsByKey(ctx *schemas.BifrostContext,
 	defer wait()
 	if bifrostErr != nil {
 		if shouldValidate {
-			// Key is valid (validated above) but transport error on models endpoint.
-			// Return empty response; allowed models will be backfilled below.
+			// Transport error on models endpoint is not an auth failure.
+			// Return empty response so the key stays healthy during background refresh.
 			return &schemas.BifrostListModelsResponse{}, nil
 		}
 		return nil, bifrostErr
@@ -188,8 +201,10 @@ func (provider *OpenRouterProvider) listModelsByKey(ctx *schemas.BifrostContext,
 	// Handle error response
 	modelsFetched := true
 	if resp.StatusCode() != fasthttp.StatusOK {
-		if shouldValidate {
-			// Key is valid (validated above) but /v1/models returned error (e.g., privacy/guardrail settings).
+		statusCode := resp.StatusCode()
+		isAuthError := statusCode == fasthttp.StatusUnauthorized || statusCode == fasthttp.StatusForbidden
+		if shouldValidate && (request.Unfiltered || !isAuthError) {
+			// Key is valid (validated above, or /v1/models/user returned a transient non-auth error).
 			// Continue with empty response; allowed models will be backfilled below.
 			modelsFetched = false
 		} else {
@@ -222,12 +237,14 @@ func (provider *OpenRouterProvider) listModelsByKey(ctx *schemas.BifrostContext,
 
 	// Merge in the embedding-model and decision-model catalogs, which OpenRouter's
 	// default /v1/models response omits entirely.
-	if modelsFetched {
+	// Only supplement the public catalog; /v1/models/user?output_modalities=all
+	// already includes all modalities permitted for this key.
+	if modelsFetched && request.Unfiltered {
 		existing := make(map[string]bool, len(openrouterResponse.Data))
 		for _, m := range openrouterResponse.Data {
 			existing[strings.ToLower(m.ID)] = true
 		}
-		for _, m := range slices.Concat(provider.fetchEmbeddingModels(ctx, key), openRouterDecisionModels) {
+		for _, m := range slices.Concat(provider.fetchSupplementalModels(ctx, key, openRouterEmbeddingModelsPath), provider.fetchSupplementalModels(ctx, key, openRouterDecisionModelsPath)) {
 			if !existing[strings.ToLower(m.ID)] {
 				openrouterResponse.Data = append(openrouterResponse.Data, m)
 				existing[strings.ToLower(m.ID)] = true
@@ -291,7 +308,30 @@ func (provider *OpenRouterProvider) listModelsByKey(ctx *schemas.BifrostContext,
 				included[strings.ToLower(result.ResolvedID)] = true
 			}
 		}
-		filteredData = append(filteredData, pipeline.BackfillModels(included)...)
+		if backfilled := pipeline.BackfillModels(included); len(backfilled) > 0 {
+			if modelsFetched && !request.Unfiltered {
+				upstream := make(map[string]struct{}, len(openrouterResponse.Data))
+				for i := range openrouterResponse.Data {
+					upstream[strings.ToLower(openrouterResponse.Data[i].ID)] = struct{}{}
+				}
+				backfilled = slices.DeleteFunc(backfilled, func(m schemas.Model) bool {
+					target := strings.TrimPrefix(m.ID, providerPrefix)
+					if m.Alias != nil && *m.Alias != "" {
+						target = *m.Alias
+					}
+					lower := strings.ToLower(target)
+					if _, ok := upstream[lower]; ok {
+						return false
+					}
+					if base, _, hasVariant := strings.Cut(lower, ":"); hasVariant {
+						_, ok := upstream[base]
+						return !ok
+					}
+					return true
+				})
+			}
+			filteredData = append(filteredData, backfilled...)
+		}
 		openrouterResponse.Data = filteredData
 	}
 
@@ -484,18 +524,17 @@ func (provider *OpenRouterProvider) Rerank(ctx *schemas.BifrostContext, key sche
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.RerankRequest, provider.GetProviderKey())
 }
 
-// Decision sends TypeSafe System One models to OpenRouter's native decisions
-// endpoint. Other models are unsupported so core emulates them via chat.
+// Decision answers a decision request on OpenRouter's native decisions
+// endpoint. OpenRouter decides which models it serves there, so every model is
+// sent, and one it does not serve, such as a chat model, comes back as
+// OpenRouter's own error. A request the compat plugin marked for emulation
+// never reaches here: core answers it through the model's Responses API.
 func (provider *OpenRouterProvider) Decision(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
-	if !schemas.IsTypesafeModelFamily(ctx, request.Model) {
-		return nil, providerUtils.NewUnsupportedOperationError(schemas.DecisionRequest, provider.GetProviderKey())
-	}
-
 	jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
-			return typesafe.ToTypesafeDecisionRequest(request)
+		func() (*OpenRouterDecisionRequest, error) {
+			return ToOpenRouterDecisionRequest(request)
 		})
 	if bifrostErr != nil {
 		return nil, bifrostErr
@@ -523,6 +562,9 @@ func (provider *OpenRouterProvider) Decision(ctx *schemas.BifrostContext, key sc
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
+
+	providerResponseHeaders := providerUtils.ExtractProviderResponseHeaders(resp)
+	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, providerResponseHeaders)
 
 	if resp.StatusCode() != fasthttp.StatusOK {
 		return nil, providerUtils.EnrichError(ctx, parseOpenRouterError(resp), jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
@@ -554,6 +596,7 @@ func (provider *OpenRouterProvider) Decision(ctx *schemas.BifrostContext, key sc
 	}
 
 	bifrostResp.ExtraFields.Latency = latency.Milliseconds()
+	bifrostResp.ExtraFields.ProviderResponseHeaders = providerResponseHeaders
 	if sendBackRawRequest {
 		bifrostResp.ExtraFields.RawRequest = rawRequest
 	}

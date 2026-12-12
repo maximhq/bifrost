@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -33,17 +34,18 @@ const GatewayPushCallbackPathSuffix = "/push/callback"
 const PushNotificationTokenHeader = "A2A-Notification-Token"
 
 // startPushTrace owns only traces that have no transport owner. Relay attempts
-// always use a fresh context, so retries never share an ingress trace.
-func (m *Manager) startPushTrace(ctx *schemas.BifrostContext, name string) func(error) {
+// always use a fresh context, so retries never share an ingress trace. The
+// returned function ends the trace and exports it only when export is true.
+func (m *Manager) startPushTrace(ctx *schemas.BifrostContext, name string) func(error, bool) {
 	if traceID, _ := ctx.Value(schemas.BifrostContextKeyTraceID).(string); traceID != "" {
-		return func(error) { ctx.StampUpstreamLatency() }
+		return func(error, bool) { ctx.StampUpstreamLatency() }
 	}
 	tracer := m.tracer
 	if m.tracerProvider != nil {
 		tracer = m.tracerProvider()
 	}
 	if tracer == nil {
-		return func(error) {}
+		return func(error, bool) {}
 	}
 	requestID := uuid.NewString()
 	traceID := tracer.CreateTrace("", requestID)
@@ -52,14 +54,18 @@ func (m *Manager) startPushTrace(ctx *schemas.BifrostContext, name string) func(
 	ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
 	id, root := tracer.StartSpanID(ctx, name, schemas.SpanKindHTTPRequest)
 	ctx.SetValue(schemas.BifrostContextKeySpanID, id)
-	return func(err error) {
+	return func(err error, export bool) {
 		ctx.StampUpstreamLatency()
 		if err != nil {
 			tracer.EndSpan(root, schemas.SpanStatusError, err.Error())
 		} else {
 			tracer.EndSpan(root, schemas.SpanStatusOk, "")
 		}
-		tracer.CompleteAndFlushTrace(traceID)
+		if export {
+			tracer.CompleteAndFlushTrace(traceID)
+		} else if trace := tracer.EndTrace(traceID); trace != nil {
+			tracer.ReleaseTrace(trace)
+		}
 	}
 }
 
@@ -102,6 +108,59 @@ const (
 // immediately instead of retrying.
 var errPushConfigMissing = errors.New("push configuration no longer exists")
 
+// errPushSecretsSuspended marks a delivery whose push configuration's callback
+// secrets cannot be sent: the store suspended them (AgentPushConfig.
+// SecretsSuspended), or a secret is a gateway env or vault reference rather
+// than the caller's own value. It is permanent, so the delivery dead-letters
+// immediately.
+var errPushSecretsSuspended = errors.New("push callback secrets are not deliverable")
+
+// checkPushSecretsDeliverable refuses a push configuration the store suspended
+// or whose token or callback credentials are reference-typed. The store never
+// resolves stored push secrets; the reference check keeps any store that does
+// from sending a gateway-owned value to a caller's callback. The error never
+// carries a secret or an identifier (the delivery row already names the agent,
+// task and config). It allocates only on refusal.
+func checkPushSecretsDeliverable(config *schemas.AgentPushConfig) error {
+	reason := config.SecretsSuspended
+	if reason == "" && (config.Token.IsFromSecret() || config.AuthCredentials.IsFromSecret()) {
+		reason = "a callback secret is a gateway env or vault reference, not the caller's value; register the push configuration again"
+	}
+	if reason == "" {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", errPushSecretsSuspended, reason)
+}
+
+// PushConfigPreparer seals a registration's callback secrets and returns the
+// save to run later; an error means they cannot be stored here. Explicit
+// registration calls it before any upstream change.
+type PushConfigPreparer interface {
+	PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error)
+}
+
+// preparePushConfigSave returns the save for one push configuration, sealing
+// its secrets now (PushStore embeds PushConfigPreparer). A store
+// refusal is reported as an invalid request naming the remedy.
+func (m *Manager) preparePushConfigSave(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error) {
+	save, err := m.pushStore.PrepareAgentPushConfig(config)
+	if err != nil {
+		return nil, pushSaveError(err)
+	}
+	return save, nil
+}
+
+// pushSaveError wraps a failure to persist a push configuration. A refusal
+// because the secrets need an encryption key is the client's to fix by
+// configuration, so it is reported as invalid params (a 4xx on REST) with the
+// remedy; other failures stay internal.
+func pushSaveError(err error) error {
+	if errors.Is(err, schemas.ErrAgentPushSecretsNeedEncryptionKey) {
+		return fmt.Errorf("%w: %w", a2a.ErrInvalidParams, err)
+	}
+	return fmt.Errorf("persist push configuration: %w", err)
+}
+
 // PushStore is the durable persistence contract for the push relay, declared
 // here (like Store) so core does not depend on the framework config store. The
 // config-store getters report a missing row as (nil, nil) so this package needs
@@ -109,12 +168,19 @@ var errPushConfigMissing = errors.New("push configuration no longer exists")
 // Store that does not implement it simply leaves push notifications
 // unsupported and unadvertised.
 type PushStore interface {
+	PushConfigPreparer
 	SaveAgentPushConfig(ctx context.Context, config *schemas.AgentPushConfig) error
 	// BindAgentPushConfigTask attaches a task id to a pending embedded push
 	// config identified by its ingress token hash and exact internal pending
 	// task id. It must not touch rows that have already been bound.
 	BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error
+	// GetAgentPushConfig is the delivery read: it returns the callback secrets.
 	GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
+	// GetAgentPushConfigMetadata is the protocol read: the same row without
+	// its callback secrets, which protocol responses never return.
+	GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
+	// The ingress lookup and both lists need only metadata; a store may leave
+	// the callback secrets out of their results.
 	GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentName, hash string) (*schemas.AgentPushConfig, error)
 	ListAgentPushConfigs(ctx context.Context, agentName, taskID string) ([]schemas.AgentPushConfig, error)
 	ListAgentPushConfigsPaginated(ctx context.Context, query schemas.AgentPushConfigQuery) ([]schemas.AgentPushConfig, int64, error)
@@ -171,11 +237,26 @@ func validatePushCallbackURL(rawURL string) error {
 	return nil
 }
 
+// validatePushCallbackAuth accepts only callback authentication Bifrost can
+// reproduce from the durable push configuration without upstream participation.
+func validatePushCallbackAuth(auth *a2a.PushAuthInfo) error {
+	if auth == nil {
+		return nil
+	}
+	if auth.Credentials == "" {
+		return fmt.Errorf("%w: push callback authentication credentials are required", a2a.ErrInvalidParams)
+	}
+	if !strings.EqualFold(auth.Scheme, "basic") && !strings.EqualFold(auth.Scheme, "bearer") {
+		return fmt.Errorf("%w: push callback authentication scheme must be Basic or Bearer", a2a.ErrInvalidParams)
+	}
+	return nil
+}
+
 // redactedPushConfig projects a stored push configuration for protocol reads.
 // Downstream secrets are write-only: the token is omitted entirely and the
 // auth block keeps only its scheme.
 func redactedPushConfig(stored *schemas.AgentPushConfig) *a2a.PushConfig {
-	out := &a2a.PushConfig{TaskID: a2a.TaskID(stored.TaskID), ID: stored.ConfigID, URL: stored.URL}
+	out := &a2a.PushConfig{Tenant: stored.Tenant, TaskID: a2a.TaskID(stored.TaskID), ID: stored.ConfigID, URL: stored.URL}
 	if stored.AuthScheme != "" {
 		out.Auth = &a2a.PushAuthInfo{Scheme: stored.AuthScheme}
 	}
@@ -267,6 +348,9 @@ func (h *proxyRequestHandler) CreateTaskPushConfig(ctx context.Context, config *
 	if err := validatePushCallbackURL(config.URL); err != nil {
 		return nil, err
 	}
+	if err := validatePushCallbackAuth(config.Auth); err != nil {
+		return nil, err
+	}
 	envelope := h.pushEnvelope(schemas.A2ARequestTypeCreateTaskPushConfig, config.TaskID, config.ID, redactedPushConfigRequest(config))
 	return forwardUpstream(ctx, h, envelope, func(ctx context.Context, client sdkClient) (*a2a.PushConfig, error) {
 		return m.createPushConfig(ctx, client, h.config.name, config)
@@ -287,6 +371,7 @@ func storedPushConfig(agentName, taskID, configID, tokenHash string, cfg *a2a.Pu
 		AgentName:        agentName,
 		TaskID:           taskID,
 		ConfigID:         configID,
+		Tenant:           cfg.Tenant,
 		URL:              cfg.URL,
 		IngressTokenHash: tokenHash,
 		CreatedAt:        now,
@@ -314,8 +399,16 @@ func (m *Manager) createPushConfig(ctx context.Context, client sdkClient, agentN
 	if err != nil {
 		return nil, err
 	}
+	// Seal the secrets before the upstream call: a refusal must leave an
+	// existing registration untouched on both sides.
+	stored := storedPushConfig(agentName, string(config.TaskID), config.ID, hash, config)
+	save, err := m.preparePushConfigSave(stored)
+	if err != nil {
+		return nil, err
+	}
 	callStart := time.Now()
 	created, err := client.CreateTaskPushConfig(ctx, &a2a.PushConfig{
+		Tenant: config.Tenant,
 		TaskID: config.TaskID,
 		ID:     config.ID,
 		URL:    m.pushCallbackURL(agentName),
@@ -329,15 +422,15 @@ func (m *Manager) createPushConfig(ctx context.Context, client sdkClient, agentN
 	if created != nil && created.ID != "" {
 		configID = created.ID
 	}
-	stored := storedPushConfig(agentName, string(config.TaskID), configID, hash, config)
+	stored.ConfigID = configID
 	phase := startPhaseSpan(schemas.NewBifrostContext(ctx, schemas.NoDeadline), "a2a.push.db.save")
-	saveErr := m.pushStore.SaveAgentPushConfig(ctx, stored)
+	saveErr := save(ctx)
 	endPhaseSpan(phase)
 	if err := saveErr; err != nil {
 		rollbackStart := time.Now()
 		_ = client.DeleteTaskPushConfig(ctx, &a2a.DeleteTaskPushConfigRequest{TaskID: config.TaskID, ID: configID})
 		schemas.AddUpstreamLatency(ctx, time.Since(rollbackStart))
-		return nil, fmt.Errorf("persist push configuration: %w", err)
+		return nil, pushSaveError(err)
 	}
 	return redactedPushConfig(stored), nil
 }
@@ -378,6 +471,9 @@ func (h *proxyRequestHandler) rewriteEmbeddedPushConfig(ctx context.Context, req
 	if err := validatePushCallbackURL(original.URL); err != nil {
 		return nil, err
 	}
+	if err := validatePushCallbackAuth(original.Auth); err != nil {
+		return nil, err
+	}
 	token, hash, err := mintPushIngressToken()
 	if err != nil {
 		return nil, err
@@ -397,9 +493,14 @@ func (h *proxyRequestHandler) rewriteEmbeddedPushConfig(ctx context.Context, req
 	saveErr := m.pushStore.SaveAgentPushConfig(ctx, stored)
 	endPhaseSpan(phase)
 	if err := saveErr; err != nil {
-		return nil, fmt.Errorf("persist push configuration: %w", err)
+		return nil, pushSaveError(err)
 	}
-	req.Config.PushConfig = &a2a.PushConfig{ID: configID, URL: m.pushCallbackURL(agentName), Token: token}
+	req.Config.PushConfig = &a2a.PushConfig{
+		Tenant: original.Tenant,
+		ID:     configID,
+		URL:    m.pushCallbackURL(agentName),
+		Token:  token,
+	}
 	settled := false
 	return func(ctx context.Context, taskID a2a.TaskID) {
 		if settled {
@@ -464,7 +565,7 @@ func (h *proxyRequestHandler) GetTaskPushConfig(ctx context.Context, req *a2a.Ge
 	}
 	envelope := h.pushEnvelope(schemas.A2ARequestTypeGetTaskPushConfig, req.TaskID, req.ID, req)
 	return runPushLocal(ctx, h, envelope, func(ctx context.Context) (*a2a.PushConfig, error) {
-		stored, err := m.pushStore.GetAgentPushConfig(ctx, h.config.name, string(req.TaskID), req.ID)
+		stored, err := m.pushStore.GetAgentPushConfigMetadata(ctx, h.config.name, string(req.TaskID), req.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -546,7 +647,7 @@ func (h *proxyRequestHandler) DeleteTaskPushConfig(ctx context.Context, req *a2a
 func (m *Manager) AcceptPushCallback(ctx context.Context, agentName, token string, body []byte) (status int, resultErr error) {
 	gateCtx := gateContext(ctx)
 	finish := m.startPushTrace(gateCtx, "a2a.push.callback")
-	defer func() { finish(resultErr) }()
+	defer func() { finish(resultErr, true) }()
 	ctx = gateCtx
 	if !m.pushEnabled() {
 		return http.StatusNotFound, errors.New("push notifications are not supported")
@@ -610,6 +711,10 @@ func (m *Manager) AcceptPushCallback(ctx context.Context, agentName, token strin
 	markPushNotificationTransport(gateCtx)
 	var opErr error
 	_, gateErr := m.RunWithPluginPipeline(gateCtx, envelope, func(*schemas.BifrostA2ARequest, func(*schemas.BifrostA2AEvent)) (*schemas.BifrostA2AResponse, error) {
+		// Ingress has no upstream client to observe, but body contains the exact received bytes.
+		if capture := schemas.GetA2ARawCapture(gateCtx); capture != nil {
+			capture.Append(body, true)
+		}
 		now := time.Now().UTC()
 		enqueue := startPhaseSpan(gateCtx, "a2a.push.db.enqueue")
 		_, err := m.pushStore.CreateAgentPushDeliveryIfNotExists(gateCtx, &schemas.AgentPushDelivery{
@@ -746,11 +851,12 @@ func (r *pushRelay) run() {
 func (r *pushRelay) prune() {
 	m := r.manager
 	ctx := gateContext(m.ctx)
+	defer ctx.Cancel()
 	finish := m.startPushTrace(ctx, "a2a.push.maintenance.prune")
 	phase := startPhaseSpan(ctx, "a2a.push.db.prune")
 	err := m.pushStore.PruneAgentPushDeliveries(m.ctx, time.Now().UTC().Add(-pushDeliveryRetention))
 	endPhaseSpan(phase)
-	finish(err)
+	finish(err, true)
 	if err != nil && m.logger != nil && m.ctx.Err() == nil {
 		m.logger.Error("push relay failed to prune terminal deliveries: %v", err)
 	}
@@ -767,7 +873,8 @@ func (r *pushRelay) processDue() {
 		phase := startPhaseSpan(ctx, "a2a.push.db.list-due")
 		due, err := m.pushStore.ListDueAgentPushDeliveries(m.ctx, time.Now().UTC(), pushDeliveryBatchSize)
 		endPhaseSpan(phase)
-		finish(err)
+		finish(err, err != nil || len(due) > 0)
+		ctx.Cancel()
 		if err != nil {
 			if m.logger != nil && m.ctx.Err() == nil {
 				m.logger.Error("push relay failed to list due deliveries: %v", err)
@@ -816,9 +923,10 @@ func (r *pushRelay) deliver(delivery *schemas.AgentPushDelivery, leaseUntil time
 	}
 	start := time.Now()
 	gateCtx := gateContext(m.ctx)
+	defer gateCtx.Cancel()
 	finish := m.startPushTrace(gateCtx, "a2a.push.delivery")
 	var traceErr error
-	defer func() { finish(traceErr) }()
+	defer func() { finish(traceErr, true) }()
 	markPushNotificationTransport(gateCtx)
 	var opErr error
 	_, gateErr := m.RunWithPluginPipeline(gateCtx, envelope, func(*schemas.BifrostA2ARequest, func(*schemas.BifrostA2AEvent)) (*schemas.BifrostA2AResponse, error) {
@@ -827,6 +935,9 @@ func (r *pushRelay) deliver(delivery *schemas.AgentPushDelivery, leaseUntil time
 		endPhaseSpan(lookup)
 		if err == nil && config == nil {
 			err = errPushConfigMissing
+		}
+		if err == nil {
+			err = checkPushSecretsDeliverable(config)
 		}
 		if err == nil {
 			err = m.sendPushDownstream(gateCtx, config, delivery.Payload)
@@ -850,7 +961,7 @@ func (r *pushRelay) deliver(delivery *schemas.AgentPushDelivery, leaseUntil time
 	case err == nil:
 		delivery.Status = schemas.AgentPushDeliveryStatusDelivered
 		delivery.LastError = ""
-	case errors.Is(err, errPushConfigMissing) || delivery.Attempts >= pushMaxAttempts:
+	case errors.Is(err, errPushConfigMissing) || errors.Is(err, errPushSecretsSuspended) || delivery.Attempts >= pushMaxAttempts:
 		delivery.Status = schemas.AgentPushDeliveryStatusDead
 		delivery.LastError = bounded(err.Error())
 		if m.logger != nil {
@@ -882,11 +993,17 @@ func pushBackoff(attempts int) time.Duration {
 
 // newPushDeliveryClient creates the dedicated client for untrusted callback
 // URLs. Address validation happens on every dial so DNS changes cannot bypass
-// the private-network boundary between configuration and delivery.
-func newPushDeliveryClient() *http.Client {
+// the private-network boundary between configuration and delivery. When
+// allowPrivate is true the address check is skipped so loopback and private
+// callbacks work; this is only for controlled test environments.
+func newPushDeliveryClient(allowPrivate bool) *http.Client {
+	dial := network.SSRFSafeDialContext(pushSendTimeout)
+	if allowPrivate {
+		dial = (&net.Dialer{Timeout: pushSendTimeout}).DialContext
+	}
 	return &http.Client{
 		Transport: &http.Transport{
-			DialContext:           network.SSRFSafeDialContext(pushSendTimeout),
+			DialContext:           dial,
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          100,
 			IdleConnTimeout:       90 * time.Second,
@@ -908,7 +1025,7 @@ func (m *Manager) sendPushDownstream(ctx context.Context, config *schemas.AgentP
 	if err != nil {
 		return fmt.Errorf("create push delivery request: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", "application/a2a+json")
 	if token := config.Token.GetValue(); token != "" {
 		req.Header.Set(PushNotificationTokenHeader, token)
 	}
@@ -922,14 +1039,35 @@ func (m *Manager) sendPushDownstream(ctx context.Context, config *schemas.AgentP
 	}
 	callStart := time.Now()
 	defer func() { schemas.AddUpstreamLatency(ctx, time.Since(callStart)) }()
+	capture := schemas.GetA2ARawCapture(ctx)
+	if capture != nil {
+		capture.Reset()
+		req.Body = &captureReadCloser{ReadCloser: req.Body, capture: capture, request: true, expected: req.ContentLength}
+		if getBody := req.GetBody; getBody != nil {
+			// HTTP transport retries recreate the body instead of reading the original wrapper.
+			req.GetBody = func() (io.ReadCloser, error) {
+				body, err := getBody()
+				if err != nil {
+					return nil, err
+				}
+				capture.Reset()
+				return &captureReadCloser{ReadCloser: body, capture: capture, request: true, expected: req.ContentLength}, nil
+			}
+		}
+	}
 	resp, err := m.pushDeliveryClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("send push delivery: %w", err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if capture != nil {
+		resp.Body = &captureReadCloser{ReadCloser: resp.Body, capture: capture, expected: resp.ContentLength}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, (1<<20)+1))
+	} else {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// Status only: the body is downstream-controlled and must not reach logs.
+		// Error metadata stays status-only; an explicitly enabled raw capture is stored separately.
 		return fmt.Errorf("push delivery endpoint returned HTTP status %s", resp.Status)
 	}
 	return nil

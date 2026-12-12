@@ -2,13 +2,17 @@ package databricks_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -17,7 +21,10 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/internal/llmtests"
 	"github.com/maximhq/bifrost/core/providers/databricks"
+	"github.com/maximhq/bifrost/core/providers/gemini"
+	"github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 )
 
 func TestDatabricks(t *testing.T) {
@@ -59,7 +66,7 @@ func TestDatabricks(t *testing.T) {
 			CompleteEnd2End:       true,
 			Embedding:             true,
 			Reasoning:             true,
-			// listModelsByKey intentionally returns nothing; the datasheet is the catalog.
+			// listModelsByKey returns only configured models and aliases; the datasheet is the catalog.
 			ListModels: false,
 			// Text completions are not exposed by either Databricks surface.
 			TextCompletion:       false,
@@ -468,6 +475,80 @@ func TestDatabricksChatStripsUnsupportedFields(t *testing.T) {
 	}
 }
 
+// TestDatabricksChatSendsLegacyMaxTokens pins the output ceiling field. Llama, gpt-oss and Qwen
+// endpoints answer max_completion_tokens with 400 "unknown field", while every chat endpoint
+// checked on a live workspace (GPT, Claude, Gemini, Grok, GLM, Kimi included) accepts max_tokens,
+// so the ceiling always goes out under the legacy name, unary and streaming.
+func TestDatabricksChatSendsLegacyMaxTokens(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var gotBody map[string]any
+	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request body: %v", err)
+		}
+		mu.Lock()
+		gotBody = body
+		mu.Unlock()
+		if stream, _ := body["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(stubChatResponse))
+	})
+	key := schemas.Key{
+		Models: []string{"*"},
+		Value:  *schemas.NewSecretVar("dapi-test"),
+		DatabricksKeyConfig: &schemas.DatabricksKeyConfig{
+			WorkspaceURL: *schemas.NewSecretVar(serverHost(t, server)),
+		},
+	}
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, model := range []string{"databricks-meta-llama-3-3-70b-instruct", "databricks-gpt-oss-120b", "system.ai.qwen35-122b-a10b", "databricks-gpt-5-5"} {
+		for _, stream := range []bool{false, true} {
+			name := model + "/unary"
+			if stream {
+				name = model + "/stream"
+			}
+			t.Run(name, func(t *testing.T) {
+				request := &schemas.BifrostChatRequest{
+					Provider: schemas.Databricks,
+					Model:    model,
+					Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+					Params:   &schemas.ChatParameters{MaxCompletionTokens: schemas.Ptr(321)},
+				}
+				if stream {
+					ch, bErr := provider.ChatCompletionStream(ctx, noopPostHook, nil, key, request)
+					if bErr != nil {
+						t.Fatalf("ChatCompletionStream returned an error: %v", bErr)
+					}
+					for range ch {
+					}
+				} else if _, bErr := provider.ChatCompletion(ctx, key, request); bErr != nil {
+					t.Fatalf("ChatCompletion returned an error: %v", bErr)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if _, exists := gotBody["max_completion_tokens"]; exists {
+					t.Errorf("max_completion_tokens reached Databricks: %#v", gotBody["max_completion_tokens"])
+				}
+				if gotBody["max_tokens"] != float64(321) {
+					t.Errorf("max_tokens: got %#v, want 321", gotBody["max_tokens"])
+				}
+				if request.Params.MaxCompletionTokens == nil || *request.Params.MaxCompletionTokens != 321 {
+					t.Error("converting the wire request mutated the original request")
+				}
+			})
+		}
+	}
+}
+
 // TestDatabricksChatStreamStripsUnsupportedFields covers the streaming handler
 // used by Claude Code. It must apply the same field filtering as the unary path.
 func TestDatabricksChatStreamStripsUnsupportedFields(t *testing.T) {
@@ -852,7 +933,7 @@ func TestDatabricksChatStripsAnthropicOnlyFields(t *testing.T) {
 			TaskBudget:        &schemas.ChatTaskBudget{},
 			Container:         &schemas.ChatContainer{},
 			MCPServers:        []schemas.ChatMCPServer{{Name: "docs"}},
-			ExtraParams:       map[string]any{"databricks_test_param": "kept"},
+			ExtraParams:       map[string]any{"databricks_test_param": "kept", "safeguards": json.RawMessage(`{"z":1}`)},
 		},
 	}
 
@@ -866,7 +947,7 @@ func TestDatabricksChatStripsAnthropicOnlyFields(t *testing.T) {
 	defer mu.Unlock()
 	for _, field := range []string{
 		"context_management", "cache_control", "speed", "inference_geo",
-		"task_budget", "container", "mcp_servers",
+		"task_budget", "container", "mcp_servers", "safeguards",
 	} {
 		if _, exists := gotBody[field]; exists {
 			t.Errorf("%s reached Databricks: %#v", field, gotBody[field])
@@ -875,8 +956,130 @@ func TestDatabricksChatStripsAnthropicOnlyFields(t *testing.T) {
 	if gotBody["databricks_test_param"] != "kept" {
 		t.Errorf("unrelated extra param: got %#v, want %q", gotBody["databricks_test_param"], "kept")
 	}
-	if request.Params.CacheControl == nil || request.Params.Speed == nil || len(request.Params.MCPServers) == 0 {
+	if request.Params.CacheControl == nil || request.Params.Speed == nil || len(request.Params.MCPServers) == 0 ||
+		request.Params.ExtraParams["safeguards"] == nil {
 		t.Error("sanitizing the wire request mutated the original request")
+	}
+}
+
+// TestDatabricksChatStripsSafeguardsOnly pins safeguards as the sole trigger: with no other
+// Anthropic-only field set, it alone must still be dropped from the wire.
+func TestDatabricksChatStripsSafeguardsOnly(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var gotBody map[string]any
+	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request body: %v", err)
+		}
+		mu.Lock()
+		gotBody = body
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(stubChatResponse))
+	})
+
+	key := schemas.Key{
+		Models: []string{"*"},
+		Value:  *schemas.NewSecretVar("dapi-test"),
+		DatabricksKeyConfig: &schemas.DatabricksKeyConfig{
+			WorkspaceURL: *schemas.NewSecretVar(serverHost(t, server)),
+		},
+	}
+	request := &schemas.BifrostChatRequest{
+		Provider: schemas.Databricks,
+		Model:    "databricks-claude-sonnet-4-5",
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hey")}}},
+		Params: &schemas.ChatParameters{
+			ExtraParams: map[string]any{"databricks_test_param": "kept", "safeguards": json.RawMessage(`{"z":1}`)},
+		},
+	}
+
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, bErr := provider.ChatCompletion(ctx, key, request); bErr != nil {
+		t.Fatalf("ChatCompletion returned an error: %v", bErr)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if _, exists := gotBody["safeguards"]; exists {
+		t.Errorf("safeguards reached Databricks: %#v", gotBody["safeguards"])
+	}
+	if gotBody["databricks_test_param"] != "kept" {
+		t.Errorf("unrelated extra param: got %#v, want %q", gotBody["databricks_test_param"], "kept")
+	}
+	if request.Params.ExtraParams["safeguards"] == nil || request.Params.ExtraParams["databricks_test_param"] != "kept" {
+		t.Errorf("sanitizing the wire request mutated the caller's ExtraParams: %#v", request.Params.ExtraParams)
+	}
+}
+
+// TestDatabricksResponsesStripsAnthropicOnlyFields pins the Claude Code shape on the
+// Responses surface: /anthropic/v1/messages carries context_management and safeguards in
+// ExtraParams, and Databricks forwards ExtraParams, so both reached the wire and the endpoint
+// answered "safeguards: Extra inputs are not permitted".
+func TestDatabricksResponsesStripsAnthropicOnlyFields(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var gotBody map[string]any
+	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request body: %v", err)
+		}
+		mu.Lock()
+		gotBody = body
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(stubResponsesResponse))
+	})
+
+	key := schemas.Key{
+		Models: []string{"*"},
+		Value:  *schemas.NewSecretVar("dapi-test"),
+		DatabricksKeyConfig: &schemas.DatabricksKeyConfig{
+			WorkspaceURL: *schemas.NewSecretVar(serverHost(t, server)),
+		},
+	}
+	tests := []struct {
+		name  string
+		extra map[string]any
+	}{
+		{"safeguards only", map[string]any{"databricks_test_param": "kept", "safeguards": json.RawMessage(`{"z":1}`)}},
+		{"safeguards and context_management", map[string]any{
+			"databricks_test_param": "kept",
+			"safeguards":            json.RawMessage(`{"z":1}`),
+			"context_management":    json.RawMessage(`{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}`),
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := responsesRequest("databricks-claude-sonnet-4-5")
+			request.Params = &schemas.ResponsesParameters{ExtraParams: tt.extra}
+
+			ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if _, bErr := provider.Responses(ctx, key, request); bErr != nil {
+				t.Fatalf("Responses returned an error: %v", bErr)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			for _, field := range []string{"safeguards", "context_management"} {
+				if _, exists := gotBody[field]; exists {
+					t.Errorf("%s reached Databricks: %#v", field, gotBody[field])
+				}
+			}
+			if gotBody["databricks_test_param"] != "kept" {
+				t.Errorf("unrelated extra param: got %#v, want %q", gotBody["databricks_test_param"], "kept")
+			}
+			if request.Params.ExtraParams["safeguards"] == nil {
+				t.Error("sanitizing the wire request mutated the original request")
+			}
+		})
 	}
 }
 
@@ -1313,6 +1516,66 @@ func TestDatabricksListModelsIgnoresWorkspaceErrors(t *testing.T) {
 	}
 }
 
+// TestDatabricksListModelsReturnsConfiguredAliases verifies that a key's aliases and explicit
+// models are listed, without calling any Databricks inventory API.
+func TestDatabricksListModelsReturnsConfiguredAliases(t *testing.T) {
+	t.Parallel()
+
+	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("Databricks model inventory API was called")
+	})
+
+	tests := []struct {
+		name    string
+		models  schemas.WhiteList
+		wantIDs []string
+	}{
+		{
+			name:    "wildcard lists aliases only",
+			models:  schemas.WhiteList{"*"},
+			wantIDs: []string{"databricks/my-claude", "databricks/my-gpt"},
+		},
+		{
+			name:    "explicit list adds its entries",
+			models:  schemas.WhiteList{"my-claude", "databricks-gte-large-en"},
+			wantIDs: []string{"databricks/databricks-gte-large-en", "databricks/my-claude"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			keys := []schemas.Key{{
+				Models: tt.models,
+				Aliases: schemas.KeyAliases{
+					"my-claude": {ModelID: "databricks-claude-sonnet-4-5"},
+					"my-gpt":    {ModelID: "system.ai.gpt-oss-120b"},
+				},
+				Value: *schemas.NewSecretVar("dapi-test"),
+				DatabricksKeyConfig: &schemas.DatabricksKeyConfig{
+					WorkspaceURL: *schemas.NewSecretVar(serverHost(t, server)),
+				},
+			}}
+			ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			response, bErr := provider.ListModels(ctx, keys, &schemas.BifrostListModelsRequest{Provider: schemas.Databricks})
+			if bErr != nil {
+				t.Fatalf("ListModels returned an error: %v", bErr)
+			}
+			ids := make([]string, 0, len(response.Data))
+			for _, model := range response.Data {
+				ids = append(ids, model.ID)
+			}
+			slices.Sort(ids)
+			if !slices.Equal(ids, tt.wantIDs) {
+				t.Fatalf("ListModels IDs = %v, want %v", ids, tt.wantIDs)
+			}
+		})
+	}
+}
+
 // TestDatabricksMissingCredentials covers the two misconfigurations the provider must reject
 // locally rather than sending an unauthenticated request upstream.
 func TestDatabricksMissingCredentials(t *testing.T) {
@@ -1429,4 +1692,782 @@ func TestDatabricksGatewayTagsDoNotMutateCallerHeaders(t *testing.T) {
 	if ctxHeaders, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string); len(ctxHeaders) != 1 {
 		t.Errorf("context extra headers has %d entries after the request, want the caller's 1", len(ctxHeaders))
 	}
+}
+
+// databricksDecisionResponseBody is an ai_decide reply for newDatabricksDecisionRequest,
+// as returned live: answers under response, the noul value as probability, no usage.
+const databricksDecisionResponseBody = `{"response":{"answers":{
+	"escalate":{"type":"noul","probability":0.83},
+	"team":{"type":"choice","choice":"engineering","probabilities":{"billing":0.0,"engineering":1.0},"confidence":0.99},
+	"severity":{"type":"score","score":1.82,"legend":{"0":"Minor","1":"Major","2":"Critical"},"probabilities":{"0":0.02,"1":0.14,"2":0.84},"confidence":0.82}
+}},"metadata":{"version":"1.0"}}`
+
+func newDatabricksDecisionRequest(input schemas.DecisionInput) *schemas.BifrostDecisionRequest {
+	return &schemas.BifrostDecisionRequest{
+		Provider: schemas.Databricks,
+		Model:    "ai_decide",
+		Input:    input,
+		Questions: []schemas.DecisionQuestion{
+			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("escalate"), Instructions: schemas.NewDecisionText("Does this ticket need escalation?")},
+			{
+				Type:         schemas.DecisionTypeChoice,
+				Name:         schemas.Ptr("team"),
+				Instructions: schemas.NewDecisionText("Which team should handle this ticket?"),
+				Choices: []schemas.DecisionChoice{
+					{Value: schemas.DecisionScalar{Str: schemas.Ptr("billing")}, Description: schemas.NewDecisionText("Charges and refunds")},
+					{Value: schemas.DecisionScalar{Str: schemas.Ptr("engineering")}, Description: schemas.NewDecisionText("Bugs and outages")},
+				},
+			},
+			{
+				Type:         schemas.DecisionTypeScore,
+				Name:         schemas.Ptr("severity"),
+				Instructions: schemas.NewDecisionText("How severe is this incident?"),
+				Levels: []schemas.DecisionLevel{
+					{Label: "0", Description: schemas.NewDecisionText("Minor")},
+					{Label: "1", Description: schemas.NewDecisionText("Major")},
+					{Label: "2", Description: schemas.NewDecisionText("Critical")},
+				},
+			},
+		},
+	}
+}
+
+func newDatabricksDecisionKey(t *testing.T, server *httptest.Server) schemas.Key {
+	t.Helper()
+	return schemas.Key{
+		Models:              []string{"*"},
+		Value:               *schemas.NewSecretVar("dapi-secret-token"),
+		DatabricksKeyConfig: &schemas.DatabricksKeyConfig{WorkspaceURL: *schemas.NewSecretVar(serverHost(t, server))},
+	}
+}
+
+// TestDatabricksDecisionSendsAIDecideBody pins the native call: the body is Typesafe's
+// systemone request without model and with the function version pinned, it goes to the
+// workspace's /api/2.0/ai-functions/ai-decide with the PAT, and the reply is unwrapped from
+// response with each noul probability read as the predicate's probability.
+func TestDatabricksDecisionSendsAIDecideBody(t *testing.T) {
+	t.Parallel()
+
+	type capturedRequest struct {
+		path, auth string
+		body       []byte
+	}
+	// The handler runs on the server's goroutine, so the request is handed over on a channel.
+	captured := make(chan capturedRequest, 1)
+	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		captured <- capturedRequest{path: r.URL.Path, auth: r.Header.Get("Authorization"), body: body}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-request-id", "req-1")
+		_, _ = w.Write([]byte(databricksDecisionResponseBody))
+	})
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bErr := provider.Decision(ctx, newDatabricksDecisionKey(t, server), newDatabricksDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("Checkout is down for every customer.")}))
+	if bErr != nil {
+		t.Fatalf("Decision returned an error: %v", bErr.Error)
+	}
+	sent := <-captured
+
+	if sent.path != "/api/2.0/ai-functions/ai-decide" {
+		t.Errorf("path = %q, want /api/2.0/ai-functions/ai-decide", sent.path)
+	}
+	if sent.auth != "Bearer dapi-secret-token" {
+		t.Errorf("Authorization = %q, want the PAT as Bearer", sent.auth)
+	}
+	var gotBody, wantBody map[string]any
+	if err := json.Unmarshal(sent.body, &gotBody); err != nil {
+		t.Fatalf("decode sent body: %v", err)
+	}
+	if err := json.Unmarshal([]byte(`{
+		"state": "Checkout is down for every customer.",
+		"questions": {
+			"escalate": {"type": "noul", "instructions": "Does this ticket need escalation?"},
+			"team": {"type": "choice", "instructions": "Which team should handle this ticket?", "criteria": {"billing": "Charges and refunds", "engineering": "Bugs and outages"}},
+			"severity": {"type": "score", "instructions": "How severe is this incident?", "criteria": ["Minor", "Major", "Critical"]}
+		},
+		"options": {"version": "1.0"}
+	}`), &wantBody); err != nil {
+		t.Fatalf("decode want body: %v", err)
+	}
+	if !reflect.DeepEqual(gotBody, wantBody) {
+		t.Errorf("sent body = %s, want no model and the pinned version", sent.body)
+	}
+
+	if resp.Model != "ai_decide" {
+		t.Errorf("model = %q, want the requested ai_decide", resp.Model)
+	}
+	if len(resp.Answers) != 3 {
+		t.Fatalf("answers = %+v, want 3", resp.Answers)
+	}
+	if p := resp.Answers[0].Probability; p == nil || *p != 0.83 {
+		t.Errorf("escalate probability = %v, want 0.83 from the noul probability", p)
+	}
+	if c := resp.Answers[1].Choice; c == nil || c.Str == nil || *c.Str != "engineering" {
+		t.Errorf("team choice = %+v, want engineering", c)
+	}
+	if s := resp.Answers[2].Score; s == nil || *s != 1.82 {
+		t.Errorf("severity score = %v, want 1.82", s)
+	}
+	if resp.Usage != nil && resp.Usage.TotalTokens != 0 {
+		t.Errorf("usage = %+v, want none: ai_decide reports no usage", resp.Usage)
+	}
+}
+
+// databricksSystemOneResponseBody is a Unity Gateway systemone reply for
+// newDatabricksDecisionRequest: Typesafe's answers map, the model as the gateway reports
+// it, and usage. The shape is as returned live; the values are synthetic.
+const databricksSystemOneResponseBody = `{"model":"databricks-openjev-qwen35-4b","answers":{
+	"escalate":{"type":"noul","noul":0.83},
+	"team":{"type":"choice","choice":"engineering","confidence":0.99,"probabilities":{"billing":0.0,"engineering":1.0}},
+	"severity":{"type":"score","score":1.82,"confidence":0.82,"legend":{"0":"Minor","1":"Major","2":"Critical"},"probabilities":{"0":0.02,"1":0.14,"2":0.84}}
+},"usage":{"input_tokens":66,"output_tokens":0}}`
+
+// TestDatabricksDecisionSendsSystemOneBody pins the System One call: an OpenJev model goes
+// to the workspace's Unity Gateway /ai-gateway/typesafe/v1/systemone with the PAT, the body
+// is Typesafe's systemone request with the Unity Catalog name as the model, a text-only
+// request carries no images header, and the reply's answers and usage are read as Typesafe's.
+func TestDatabricksDecisionSendsSystemOneBody(t *testing.T) {
+	t.Parallel()
+
+	type capturedRequest struct {
+		path, auth, images string
+		body               []byte
+	}
+	// The handler runs on the server's goroutine, so the request is handed over on a channel.
+	captured := make(chan capturedRequest, 1)
+	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		captured <- capturedRequest{path: r.URL.Path, auth: r.Header.Get("Authorization"), images: r.Header.Get("TypeSafe-Danger-Zone-Images"), body: body}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(databricksSystemOneResponseBody))
+	})
+
+	request := newDatabricksDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("Checkout is down for every customer.")})
+	request.Model = "system.ai.openjev-qwen35-4b"
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bErr := provider.Decision(ctx, newDatabricksDecisionKey(t, server), request)
+	if bErr != nil {
+		t.Fatalf("Decision returned an error: %v", bErr.Error)
+	}
+	sent := <-captured
+
+	if sent.path != "/ai-gateway/typesafe/v1/systemone" {
+		t.Errorf("path = %q, want /ai-gateway/typesafe/v1/systemone", sent.path)
+	}
+	if sent.auth != "Bearer dapi-secret-token" {
+		t.Errorf("Authorization = %q, want the PAT as Bearer", sent.auth)
+	}
+	if sent.images != "" {
+		t.Errorf("TypeSafe-Danger-Zone-Images = %q, want none on a text-only request", sent.images)
+	}
+	var gotBody, wantBody map[string]any
+	if err := json.Unmarshal(sent.body, &gotBody); err != nil {
+		t.Fatalf("decode sent body: %v", err)
+	}
+	if err := json.Unmarshal([]byte(`{
+		"model": "system.ai.openjev-qwen35-4b",
+		"state": "Checkout is down for every customer.",
+		"questions": {
+			"escalate": {"type": "noul", "instructions": "Does this ticket need escalation?"},
+			"team": {"type": "choice", "instructions": "Which team should handle this ticket?", "criteria": {"billing": "Charges and refunds", "engineering": "Bugs and outages"}},
+			"severity": {"type": "score", "instructions": "How severe is this incident?", "criteria": ["Minor", "Major", "Critical"]}
+		}
+	}`), &wantBody); err != nil {
+		t.Fatalf("decode want body: %v", err)
+	}
+	if !reflect.DeepEqual(gotBody, wantBody) {
+		t.Errorf("sent body = %s, want Typesafe's systemone request with the Unity Catalog model", sent.body)
+	}
+
+	if len(resp.Answers) != 3 {
+		t.Fatalf("answers = %+v, want 3", resp.Answers)
+	}
+	if p := resp.Answers[0].Probability; p == nil || *p != 0.83 {
+		t.Errorf("escalate probability = %v, want 0.83", p)
+	}
+	if c := resp.Answers[1].Choice; c == nil || c.Str == nil || *c.Str != "engineering" {
+		t.Errorf("team choice = %+v, want engineering", c)
+	}
+	if s := resp.Answers[2].Score; s == nil || *s != 1.82 {
+		t.Errorf("severity score = %v, want 1.82", s)
+	}
+	if resp.Usage == nil || resp.Usage.PromptTokens != 66 {
+		t.Errorf("usage = %+v, want 66 input tokens", resp.Usage)
+	}
+}
+
+// TestDatabricksDecisionSystemOneSendsImagesByReference pins images on a System One model:
+// an image part with an id reaches the gateway as a Typesafe asset, and the request carries
+// Typesafe's images header, which Jev requires (live, Jev 1.14.0 rejects images without it).
+func TestDatabricksDecisionSystemOneSendsImagesByReference(t *testing.T) {
+	t.Parallel()
+
+	type capturedRequest struct {
+		images string
+		body   []byte
+	}
+	captured := make(chan capturedRequest, 1)
+	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		captured <- capturedRequest{images: r.Header.Get("TypeSafe-Danger-Zone-Images"), body: body}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{"red":{"type":"noul","noul":0.99}},"usage":{"input_tokens":1066,"output_tokens":54}}`))
+	})
+
+	request := &schemas.BifrostDecisionRequest{
+		Provider: schemas.Databricks,
+		Model:    "system.ai.typesafeai-jev-1-14-0",
+		Input: schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{Role: "user", Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+			{Type: schemas.DecisionInputPartTypeText, Text: schemas.NewDecisionText("The photo is img1.")},
+			{Type: schemas.DecisionInputPartTypeImage, ID: schemas.Ptr("img1"), Data: schemas.DecisionData{File: []byte("\x89PNG\r\n\x1a\nIMG")}},
+		}}}}},
+		Questions: []schemas.DecisionQuestion{{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("red"), Instructions: schemas.NewDecisionText("Is img1 mostly red?")}},
+	}
+	resp, bErr := provider.Decision(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), newDatabricksDecisionKey(t, server), request)
+	if bErr != nil {
+		t.Fatalf("Decision returned an error: %v", bErr.Error)
+	}
+	sent := <-captured
+
+	if sent.images != "true" {
+		t.Errorf("TypeSafe-Danger-Zone-Images = %q, want true on a request with an image", sent.images)
+	}
+	var gotBody, wantBody map[string]any
+	if err := json.Unmarshal(sent.body, &gotBody); err != nil {
+		t.Fatalf("decode sent body: %v", err)
+	}
+	if err := json.Unmarshal([]byte(`{
+		"model": "system.ai.typesafeai-jev-1-14-0",
+		"state": "The photo is img1.",
+		"assets": {"img1": {"type": "image", "format": "png", "data_base64": "iVBORw0KGgpJTUc="}},
+		"questions": {"red": {"type": "noul", "instructions": "Is img1 mostly red?"}}
+	}`), &wantBody); err != nil {
+		t.Fatalf("decode want body: %v", err)
+	}
+	if !reflect.DeepEqual(gotBody, wantBody) {
+		t.Errorf("sent body = %s, want the image as a Typesafe asset", sent.body)
+	}
+	if len(resp.Answers) != 1 {
+		t.Fatalf("answers = %+v, want 1", resp.Answers)
+	}
+	if p := resp.Answers[0].Probability; p == nil || *p != 0.99 {
+		t.Errorf("red probability = %v, want 0.99", p)
+	}
+}
+
+// TestDatabricksDecisionSystemOnePassesDatabricksErrors pins that the Unity Gateway's own
+// error reaches the caller as Databricks sent it: status, error_code and message. The body is
+// as captured live for a score question with 11 levels.
+func TestDatabricksDecisionSystemOnePassesDatabricksErrors(t *testing.T) {
+	t.Parallel()
+
+	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"error_code":"INTERNAL_ERROR","message":"Bad Request"}`))
+	})
+
+	request := newDatabricksDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("hi")})
+	request.Model = "system.ai.openjev-qwen35-4b"
+	_, bErr := provider.Decision(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), newDatabricksDecisionKey(t, server), request)
+	if bErr == nil {
+		t.Fatal("expected an error")
+	}
+	if bErr.StatusCode == nil || *bErr.StatusCode != http.StatusUnprocessableEntity {
+		t.Errorf("status = %v, want 422", bErr.StatusCode)
+	}
+	if bErr.Error == nil || bErr.Error.Code == nil || *bErr.Error.Code != "INTERNAL_ERROR" || bErr.Error.Message != "Bad Request" {
+		t.Errorf("error = %+v, want Databricks' INTERNAL_ERROR and message", bErr.Error)
+	}
+}
+
+// TestDatabricksDecisionRejectsLocally pins the requests answered without calling Databricks:
+// a model other than ai_decide is unsupported (compat emulates it), an empty input is a 400
+// because ai_decide answers a null state with no answers, and an image part is a 400 because
+// ai_decide, like a System One model's systemone endpoint, reads it as JSON text.
+func TestDatabricksDecisionRejectsLocally(t *testing.T) {
+	t.Parallel()
+
+	image := schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{
+		Role: "user",
+		Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+			{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("data:image/png;base64,AAAA")},
+		}},
+	}}}
+	cases := map[string]struct {
+		model      string
+		input      schemas.DecisionInput
+		wantStatus int
+	}{
+		"serving endpoint model":           {model: "databricks-claude-sonnet-4", input: schemas.DecisionInput{Text: schemas.Ptr("hi")}},
+		"empty input":                      {model: "ai_decide", wantStatus: http.StatusBadRequest},
+		"image part":                       {model: "ai_decide", input: image, wantStatus: http.StatusBadRequest},
+		"image part on a System One model": {model: "system.ai.openjev-qwen35-4b", input: image, wantStatus: http.StatusBadRequest},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("unexpected call to %s", r.URL.Path)
+			})
+			request := newDatabricksDecisionRequest(tc.input)
+			request.Model = tc.model
+			_, bErr := provider.Decision(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), newDatabricksDecisionKey(t, server), request)
+			if bErr == nil {
+				t.Fatal("expected an error")
+			}
+			if tc.wantStatus == 0 {
+				if bErr.Error == nil || bErr.Error.Code == nil || *bErr.Error.Code != "unsupported_operation" {
+					t.Errorf("error = %+v, want unsupported_operation", bErr.Error)
+				}
+				return
+			}
+			if bErr.StatusCode == nil || *bErr.StatusCode != tc.wantStatus {
+				t.Errorf("status = %v, want %d (%+v)", bErr.StatusCode, tc.wantStatus, bErr.Error)
+			}
+		})
+	}
+}
+
+// TestDatabricksDecisionPassesDatabricksErrorsThrough pins that ai_decide's own validation
+// errors reach the caller with their status, code and message, and that its response headers
+// are kept on the context for error replies too.
+func TestDatabricksDecisionPassesDatabricksErrorsThrough(t *testing.T) {
+	t.Parallel()
+
+	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-request-id", "req-400")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error_code":"BAD_REQUEST","message":"Invalid decision request: question 's' of type 'score' requires 'criteria' to be an ordered array of 2 to 10 level descriptions, but got an array of 11 level(s)."}`))
+	})
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, bErr := provider.Decision(ctx, newDatabricksDecisionKey(t, server), newDatabricksDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("hi")}))
+	if bErr == nil {
+		t.Fatal("expected an error")
+	}
+	if bErr.StatusCode == nil || *bErr.StatusCode != http.StatusBadRequest {
+		t.Errorf("status = %v, want 400", bErr.StatusCode)
+	}
+	if bErr.Error == nil || bErr.Error.Code == nil || *bErr.Error.Code != "BAD_REQUEST" || !strings.Contains(bErr.Error.Message, "2 to 10 level descriptions") {
+		t.Errorf("error = %+v, want Databricks' BAD_REQUEST and message", bErr.Error)
+	}
+	headers, _ := ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string)
+	found := false
+	for k, v := range headers {
+		if strings.EqualFold(k, "x-request-id") && v == "req-400" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("context headers = %v, want x-request-id from the error reply", headers)
+	}
+}
+
+// TestDatabricksDecisionWithoutAnswersFails pins that a 200 carrying "response": null, which
+// ai_decide returns for a null state, is an error rather than an empty decision.
+func TestDatabricksDecisionWithoutAnswersFails(t *testing.T) {
+	t.Parallel()
+
+	resp, bErr := databricks.ToBifrostDecisionResponse(&databricks.DatabricksDecisionResponse{}, newDatabricksDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("hi")}))
+	if bErr == nil || bErr.Error == nil || bErr.Error.Message != "databricks returned no answers" {
+		t.Errorf("got %+v, %+v; want the no-answers error", resp, bErr)
+	}
+}
+
+// geminiSignatureBytes stands in for the opaque bytes behind a Gemini thought signature, about as
+// long as a real one. The 0xfb 0xff 0xbf run makes its standard and URL-safe base64 spellings differ.
+var geminiSignatureBytes = strings.Repeat("gemini-thought-\xfb\xff\xbf-signature ", 8)
+
+var (
+	geminiSignature       = base64.StdEncoding.EncodeToString([]byte(geminiSignatureBytes))
+	geminiSignatureCallID = "get_weather_ts_" + base64.RawURLEncoding.EncodeToString([]byte(geminiSignatureBytes))
+)
+
+var (
+	geminiToolCallResponse = `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"get_weather","type":"function","thoughtSignature":"` + geminiSignature + `","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+
+	geminiToolCallStream = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"get_weather","type":"function","thoughtSignature":"` + geminiSignature + `","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":null}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}` + "\n\n" +
+		"data: [DONE]\n\n"
+)
+
+// geminiWorkspace is a Model Serving workspace serving a Gemini endpoint. It declines the
+// Responses surface, answers a chat turn without a tool result with a get_weather call that
+// carries a thought signature, answers one with a tool result in text, and keeps every chat
+// body it receives.
+type geminiWorkspace struct {
+	mu     sync.Mutex
+	bodies [][]byte
+}
+
+func (w *geminiWorkspace) handler(t *testing.T) http.HandlerFunc {
+	return func(rw http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
+		switch r.URL.Path {
+		case "/serving-endpoints/responses":
+			rw.Header().Set("Content-Type", "application/json")
+			rw.WriteHeader(http.StatusBadRequest)
+			_, _ = rw.Write([]byte(passthroughUnsupportedBody))
+		case "/serving-endpoints/chat/completions":
+			w.mu.Lock()
+			w.bodies = append(w.bodies, body)
+			w.mu.Unlock()
+			stream := gjson.GetBytes(body, "stream").Bool()
+			callsTool := !gjson.GetBytes(body, `messages.#(role=="tool")`).Exists()
+			switch {
+			case callsTool && stream:
+				rw.Header().Set("Content-Type", "text/event-stream")
+				_, _ = rw.Write([]byte(geminiToolCallStream))
+			case callsTool:
+				rw.Header().Set("Content-Type", "application/json")
+				_, _ = rw.Write([]byte(geminiToolCallResponse))
+			case stream:
+				rw.Header().Set("Content-Type", "text/event-stream")
+				_, _ = rw.Write([]byte(stubChatStream))
+			default:
+				rw.Header().Set("Content-Type", "application/json")
+				_, _ = rw.Write([]byte(stubChatResponse))
+			}
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			rw.WriteHeader(http.StatusNotFound)
+		}
+	}
+}
+
+func (w *geminiWorkspace) lastBody() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.bodies) == 0 {
+		return nil
+	}
+	return w.bodies[len(w.bodies)-1]
+}
+
+func newGeminiWorkspace(t *testing.T) (*databricks.DatabricksProvider, *geminiWorkspace, schemas.Key) {
+	t.Helper()
+	workspace := &geminiWorkspace{}
+	provider, server := newStubProvider(t, workspace.handler(t))
+	key := schemas.Key{
+		Models: []string{"*"},
+		Value:  *schemas.NewSecretVar("dapi-test"),
+		DatabricksKeyConfig: &schemas.DatabricksKeyConfig{
+			WorkspaceURL: *schemas.NewSecretVar(serverHost(t, server)),
+		},
+	}
+	return provider, workspace, key
+}
+
+// assertThoughtSignatureOnWire checks that a replayed turn reached Databricks the way Databricks
+// returned it: the signature in the tool call's thoughtSignature field, and the call and its
+// result paired by the bare id.
+func assertThoughtSignatureOnWire(t *testing.T, body []byte) {
+	t.Helper()
+	toolCall := gjson.GetBytes(body, `messages.#(role=="assistant").tool_calls.0`)
+	if got := toolCall.Get("thoughtSignature").String(); got != geminiSignature {
+		t.Errorf("thoughtSignature on the wire: got %q, want %q\nbody: %s", got, geminiSignature, body)
+	}
+	if got := toolCall.Get("id").String(); got != "get_weather" {
+		t.Errorf("tool call id on the wire: got %q, want get_weather", got)
+	}
+	if got := gjson.GetBytes(body, `messages.#(role=="tool").tool_call_id`).String(); got != "get_weather" {
+		t.Errorf("tool result id on the wire: got %q, want get_weather", got)
+	}
+	if details := gjson.GetBytes(body, `messages.#(role=="assistant").reasoning_details`); details.Exists() {
+		t.Errorf("reasoning_details must not reach Databricks: %s", details.Raw)
+	}
+}
+
+// assertSignatureDetail checks that details carry the reasoning.encrypted entry for the get_weather call at index.
+func assertSignatureDetail(t *testing.T, details []schemas.ChatReasoningDetails, index int) {
+	t.Helper()
+	for _, detail := range details {
+		if detail.ID != nil && *detail.ID == "tool_call_get_weather" {
+			if detail.Type != schemas.BifrostReasoningDetailsTypeEncrypted || detail.Index != index ||
+				detail.Signature == nil || *detail.Signature != geminiSignature {
+				t.Errorf("reasoning_details entry: got %+v, want reasoning.encrypted at index %d carrying the signature", detail, index)
+			}
+			return
+		}
+	}
+	t.Errorf("no reasoning_details entry for tool_call_get_weather in %+v", details)
+}
+
+// TestDatabricksGeminiThoughtSignatureChat pins the thought-signature round trip on the chat
+// surface: Databricks returns it as tool_calls[].thoughtSignature, the client receives it inside
+// the tool call id after "_ts_" (as the Gemini provider returns it), and the next turn sends it
+// back to Databricks as thoughtSignature. It also pins a model switch in each direction.
+func TestDatabricksGeminiThoughtSignatureChat(t *testing.T) {
+	t.Parallel()
+	provider, workspace, key := newGeminiWorkspace(t)
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const model = "databricks-gemini-3-8-flash"
+	user := schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("What is the weather in Paris?")}}
+	toolResult := func(id string) schemas.ChatMessage {
+		return schemas.ChatMessage{
+			Role:            schemas.ChatMessageRoleTool,
+			ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: new(id)},
+			Content:         &schemas.ChatMessageContent{ContentStr: new(`{"temp_c":18}`)},
+		}
+	}
+	request := func(model string, input ...schemas.ChatMessage) *schemas.BifrostChatRequest {
+		return &schemas.BifrostChatRequest{Provider: schemas.Databricks, Model: model, Input: input}
+	}
+	// clientReplay decodes a turn the way the OpenAI-compatible routes do.
+	clientReplay := func(t *testing.T, toolCallJSON, toolCallID string, assistantFields ...string) []schemas.ChatMessage {
+		t.Helper()
+		var openaiReq openai.OpenAIChatRequest
+		body := `{"model":"m","messages":[{"role":"user","content":"What is the weather in Paris?"},` +
+			`{"role":"assistant","content":null,` + strings.Join(append(assistantFields, ""), ",") + `"tool_calls":[` + toolCallJSON + `]},` +
+			`{"role":"tool","tool_call_id":` + strconv.Quote(toolCallID) + `,"content":"{\"temp_c\":18}"}]}`
+		if err := json.Unmarshal([]byte(body), &openaiReq); err != nil {
+			t.Fatalf("decode client request: %v", err)
+		}
+		return openai.ConvertOpenAIMessagesToBifrostMessages(openaiReq.Messages)
+	}
+	clientToolCall := func(id string) string {
+		return `{"id":` + strconv.Quote(id) + `,"type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}`
+	}
+
+	t.Run("response carries the signature in the id and the replay sends it back", func(t *testing.T) {
+		resp, bErr := provider.ChatCompletion(ctx, key, request(model, user))
+		if bErr != nil {
+			t.Fatalf("ChatCompletion returned an error: %v", bErr.Error)
+		}
+		message := resp.Choices[0].Message
+		toolCall := message.ChatAssistantMessage.ToolCalls[0]
+		if toolCall.ID == nil || *toolCall.ID != geminiSignatureCallID {
+			t.Errorf("tool call id: got %v, want %q", toolCall.ID, geminiSignatureCallID)
+		}
+		wire, err := json.Marshal(toolCall)
+		if err != nil {
+			t.Fatalf("marshal tool call: %v", err)
+		}
+		if gjson.GetBytes(wire, "thoughtSignature").Exists() {
+			t.Errorf("the client must see the signature only in the id: %s", wire)
+		}
+		assertSignatureDetail(t, message.ChatAssistantMessage.ReasoningDetails, 0)
+
+		if _, bErr := provider.ChatCompletion(ctx, key, request(model, user, *message, toolResult(*toolCall.ID))); bErr != nil {
+			t.Fatalf("replay returned an error: %v", bErr.Error)
+		}
+		assertThoughtSignatureOnWire(t, workspace.lastBody())
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		stream, bErr := provider.ChatCompletionStream(ctx, noopPostHook, nil, key, request(model, user))
+		if bErr != nil {
+			t.Fatalf("ChatCompletionStream returned an error: %v", bErr.Error)
+		}
+		var id string
+		var details []schemas.ChatReasoningDetails
+		for chunk := range stream {
+			if chunk.BifrostChatResponse == nil {
+				continue
+			}
+			for _, choice := range chunk.BifrostChatResponse.Choices {
+				if choice.ChatStreamResponseChoice == nil || choice.Delta == nil {
+					continue
+				}
+				details = append(details, choice.Delta.ReasoningDetails...)
+				for _, toolCall := range choice.Delta.ToolCalls {
+					if wire, err := json.Marshal(toolCall); err != nil || gjson.GetBytes(wire, "thoughtSignature").Exists() {
+						t.Errorf("the client must see the signature only in the id: %s", wire)
+					}
+					if toolCall.ID != nil {
+						id = *toolCall.ID
+					}
+				}
+			}
+		}
+		if id != geminiSignatureCallID {
+			t.Errorf("streamed tool call id: got %q, want %q", id, geminiSignatureCallID)
+		}
+		assertSignatureDetail(t, details, 1)
+	})
+
+	t.Run("OpenAI SDK replay", func(t *testing.T) {
+		input := clientReplay(t, clientToolCall(geminiSignatureCallID), geminiSignatureCallID)
+		if _, bErr := provider.ChatCompletion(ctx, key, request(model, input...)); bErr != nil {
+			t.Fatalf("ChatCompletion returned an error: %v", bErr.Error)
+		}
+		assertThoughtSignatureOnWire(t, workspace.lastBody())
+	})
+
+	t.Run("a client that shortens the id replays the signature from reasoning_details", func(t *testing.T) {
+		detail := `"reasoning_details":[{"type":"reasoning.encrypted","index":0,"id":"tool_call_get_weather","signature":` + strconv.Quote(geminiSignature) + `}]`
+		input := clientReplay(t, clientToolCall("get_weather"), "get_weather", detail)
+		if _, bErr := provider.ChatCompletion(ctx, key, request(model, input...)); bErr != nil {
+			t.Fatalf("ChatCompletion returned an error: %v", bErr.Error)
+		}
+		assertThoughtSignatureOnWire(t, workspace.lastBody())
+	})
+
+	t.Run("switching to another Databricks model sends neither the signature nor the signed id", func(t *testing.T) {
+		input := clientReplay(t, clientToolCall(geminiSignatureCallID), geminiSignatureCallID)
+		if _, bErr := provider.ChatCompletion(ctx, key, request("databricks-claude-sonnet-4-5", input...)); bErr != nil {
+			t.Fatalf("ChatCompletion returned an error: %v", bErr.Error)
+		}
+		body := workspace.lastBody()
+		toolCall := gjson.GetBytes(body, `messages.#(role=="assistant").tool_calls.0`)
+		if toolCall.Get("thoughtSignature").Exists() {
+			t.Errorf("a non-Gemini endpoint must not receive thoughtSignature: %s", toolCall.Raw)
+		}
+		if got := toolCall.Get("id").String(); got != "get_weather" {
+			t.Errorf("tool call id on the wire: got %q, want get_weather", got)
+		}
+		if got := gjson.GetBytes(body, `messages.#(role=="tool").tool_call_id`).String(); got != "get_weather" {
+			t.Errorf("tool result id on the wire: got %q, want get_weather", got)
+		}
+	})
+
+	t.Run("switching from another model sends Google's placeholder for the unsigned call", func(t *testing.T) {
+		input := clientReplay(t, clientToolCall("call_abc"), "call_abc")
+		if _, bErr := provider.ChatCompletion(ctx, key, request(model, input...)); bErr != nil {
+			t.Fatalf("ChatCompletion returned an error: %v", bErr.Error)
+		}
+		toolCall := gjson.GetBytes(workspace.lastBody(), `messages.#(role=="assistant").tool_calls.0`)
+		if got := toolCall.Get("thoughtSignature").String(); got != "skip_thought_signature_validator" {
+			t.Errorf("thoughtSignature on the wire: got %q, want the placeholder\ntool call: %s", got, toolCall.Raw)
+		}
+		if got := toolCall.Get("id").String(); got != "call_abc" {
+			t.Errorf("tool call id on the wire: got %q, want call_abc", got)
+		}
+	})
+}
+
+// TestDatabricksGeminiThoughtSignatureResponses pins the round trip on the Responses surface,
+// which Databricks serves through chat completions: the signature rides in the function call's
+// call_id after "_ts_" (the convention the GenAI route reads), and a replayed call_id is split
+// back into the bare id and thoughtSignature on the chat wire.
+func TestDatabricksGeminiThoughtSignatureResponses(t *testing.T) {
+	t.Parallel()
+	provider, workspace, key := newGeminiWorkspace(t)
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const model = "databricks-gemini-3-8-flash"
+
+	t.Run("call_id carries the signature and the replay sends it back", func(t *testing.T) {
+		resp, bErr := provider.Responses(ctx, key, responsesRequest(model))
+		if bErr != nil {
+			t.Fatalf("Responses returned an error: %v", bErr.Error)
+		}
+		var callID string
+		for _, item := range resp.Output {
+			if item.Type != nil && *item.Type == schemas.ResponsesMessageTypeFunctionCall && item.ResponsesToolMessage != nil && item.CallID != nil {
+				callID = *item.CallID
+			}
+			if item.Type != nil && *item.Type == schemas.ResponsesMessageTypeReasoning {
+				t.Errorf("the signature entry must not add a reasoning item: %+v", item)
+			}
+		}
+		if callID != geminiSignatureCallID {
+			t.Errorf("function_call call_id: got %q, want %q", callID, geminiSignatureCallID)
+		}
+
+		replay := responsesRequest(model)
+		replay.Input = append(replay.Input,
+			schemas.ResponsesMessage{
+				Type: new(schemas.ResponsesMessageTypeFunctionCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: new(geminiSignatureCallID), Name: new("get_weather"), Arguments: new(`{"city":"Paris"}`),
+				},
+			},
+			schemas.ResponsesMessage{
+				Type: new(schemas.ResponsesMessageTypeFunctionCallOutput),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: new(geminiSignatureCallID),
+					Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: new(`{"temp_c":18}`)},
+				},
+			},
+		)
+		if _, bErr := provider.Responses(ctx, key, replay); bErr != nil {
+			t.Fatalf("replay returned an error: %v", bErr.Error)
+		}
+		assertThoughtSignatureOnWire(t, workspace.lastBody())
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		stream, bErr := provider.ResponsesStream(ctx, noopPostHook, nil, key, responsesRequest(model))
+		if bErr != nil {
+			t.Fatalf("ResponsesStream returned an error: %v", bErr.Error)
+		}
+		var callID string
+		for chunk := range stream {
+			if chunk.BifrostResponsesStreamResponse == nil || chunk.BifrostResponsesStreamResponse.Item == nil {
+				continue
+			}
+			item := chunk.BifrostResponsesStreamResponse.Item
+			if item.Type != nil && *item.Type == schemas.ResponsesMessageTypeFunctionCall && item.ResponsesToolMessage != nil && item.CallID != nil {
+				callID = *item.CallID
+			}
+		}
+		if callID != geminiSignatureCallID {
+			t.Errorf("streamed function_call call_id: got %q, want %q", callID, geminiSignatureCallID)
+		}
+	})
+}
+
+// TestDatabricksGeminiThoughtSignatureGenAI pins the round trip through the GenAI route: the
+// functionCall part a Google SDK client receives carries the signature, and replaying that part
+// unchanged sends the signature back to Databricks.
+func TestDatabricksGeminiThoughtSignatureGenAI(t *testing.T) {
+	t.Parallel()
+	provider, workspace, key := newGeminiWorkspace(t)
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const model = "databricks-gemini-3-8-flash"
+	const tools = `"tools":[{"functionDeclarations":[{"name":"get_weather","description":"Get weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]}]`
+	const userTurn = `{"role":"user","parts":[{"text":"What is the weather in Paris?"}]}`
+	generate := func(t *testing.T, body string) *gemini.GenerateContentResponse {
+		t.Helper()
+		var geminiReq gemini.GeminiGenerationRequest
+		if err := json.Unmarshal([]byte(body), &geminiReq); err != nil {
+			t.Fatalf("decode GenAI request: %v", err)
+		}
+		bifrostReq := geminiReq.ToBifrostResponsesRequest(ctx)
+		bifrostReq.Provider = schemas.Databricks
+		bifrostReq.Model = model
+		resp, bErr := provider.Responses(ctx, key, bifrostReq)
+		if bErr != nil {
+			t.Fatalf("Responses returned an error: %v", bErr.Error)
+		}
+		return gemini.ToGeminiResponsesResponse(resp)
+	}
+
+	first := generate(t, `{"contents":[`+userTurn+`],`+tools+`}`)
+	if len(first.Candidates) == 0 || first.Candidates[0].Content == nil {
+		t.Fatalf("no candidate content: %+v", first)
+	}
+	modelTurn := first.Candidates[0].Content
+	var callPart *gemini.Part
+	for _, part := range modelTurn.Parts {
+		if part != nil && part.FunctionCall != nil {
+			callPart = part
+		}
+	}
+	if callPart == nil {
+		t.Fatalf("no functionCall part in %+v", modelTurn.Parts)
+	}
+	if string(callPart.ThoughtSignature) != geminiSignatureBytes {
+		t.Errorf("functionCall part thoughtSignature: got %q, want %q", callPart.ThoughtSignature, geminiSignatureBytes)
+	}
+
+	modelTurnJSON, err := json.Marshal(modelTurn)
+	if err != nil {
+		t.Fatalf("marshal model turn: %v", err)
+	}
+	functionResponse := `{"role":"user","parts":[{"functionResponse":{"id":` + strconv.Quote(callPart.FunctionCall.ID) + `,"name":"get_weather","response":{"temp_c":18}}}]}`
+	generate(t, `{"contents":[`+userTurn+`,`+string(modelTurnJSON)+`,`+functionResponse+`],`+tools+`}`)
+	assertThoughtSignatureOnWire(t, workspace.lastBody())
 }

@@ -25,7 +25,7 @@ func init() {
 
 // setupEncryptionTestStore creates an in-memory SQLite database with all tables
 // migrated and returns an RDBConfigStore for testing the startup encryption pass.
-func setupEncryptionTestStore(t *testing.T) (*RDBConfigStore, *gorm.DB) {
+func setupEncryptionTestStore(t testing.TB) (*RDBConfigStore, *gorm.DB) {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
@@ -52,6 +52,8 @@ func setupEncryptionTestStore(t *testing.T) (*RDBConfigStore, *gorm.DB) {
 		&tables.TableVirtualKeyMCPConfig{},
 		&tables.TableModel{},
 		&tables.TempToken{},
+		&tables.TableRelay{},
+		&tables.TableRelayRoute{},
 	)
 	require.NoError(t, err)
 
@@ -879,9 +881,11 @@ func TestBeforeSave_DoesNotMutateSharedProviderConfigs(t *testing.T) {
 	// save it to DB, and verify the original config structs are not mutated by BeforeSave
 	// (encryption uses value-copies so shared pointers are never corrupted).
 	azureCfg := &schemas.AzureKeyConfig{
-		Endpoint: *schemas.NewSecretVar("https://myresource.openai.azure.com"),
-		ClientID: schemas.NewSecretVar("my-azure-client-id"),
-		TenantID: schemas.NewSecretVar("my-azure-tenant-id"),
+		Endpoint:              *schemas.NewSecretVar("https://myresource.openai.azure.com"),
+		ClientID:              schemas.NewSecretVar("my-azure-client-id"),
+		TenantID:              schemas.NewSecretVar("my-azure-tenant-id"),
+		UseSpeechEndpoints:    true,
+		UseVoiceLiveEndpoints: true,
 	}
 	azureCfg.ClientSecret = schemas.NewSecretVar("azure-client-secret")
 
@@ -891,6 +895,7 @@ func TestBeforeSave_DoesNotMutateSharedProviderConfigs(t *testing.T) {
 		Region:            *schemas.NewSecretVar("us-central1"),
 		AuthCredentials:   *schemas.NewSecretVar("vertex-creds"),
 		ForceSingleRegion: true,
+		UseSessionRouting: true,
 	}
 
 	bedrockCfg := &schemas.BedrockKeyConfig{
@@ -961,6 +966,10 @@ func TestBeforeSave_DoesNotMutateSharedProviderConfigs(t *testing.T) {
 	assert.Equal(t, "azure-client-secret", found.AzureKeyConfig.ClientSecret.GetValue())
 	assert.Equal(t, "my-azure-client-id", found.AzureKeyConfig.ClientID.GetValue())
 	assert.Equal(t, "my-azure-tenant-id", found.AzureKeyConfig.TenantID.GetValue())
+	assert.True(t, found.AzureKeyConfig.UseSpeechEndpoints,
+		"UseSpeechEndpoints must survive the save/reload round-trip")
+	assert.True(t, found.AzureKeyConfig.UseVoiceLiveEndpoints,
+		"UseVoiceLiveEndpoints must survive the save/reload round-trip")
 	require.NotNil(t, found.VertexKeyConfig)
 	assert.Equal(t, "vertex-creds", found.VertexKeyConfig.AuthCredentials.GetValue())
 	assert.Equal(t, "my-project", found.VertexKeyConfig.ProjectID.GetValue())
@@ -968,6 +977,8 @@ func TestBeforeSave_DoesNotMutateSharedProviderConfigs(t *testing.T) {
 	assert.Equal(t, "us-central1", found.VertexKeyConfig.Region.GetValue())
 	assert.True(t, found.VertexKeyConfig.ForceSingleRegion,
 		"ForceSingleRegion must survive the save/reload round-trip")
+	assert.True(t, found.VertexKeyConfig.UseSessionRouting,
+		"UseSessionRouting must survive the save/reload round-trip")
 	require.NotNil(t, found.BedrockKeyConfig)
 	assert.Equal(t, "AKIAEXAMPLE", found.BedrockKeyConfig.AccessKey.GetValue())
 	assert.Equal(t, "secret-key", found.BedrockKeyConfig.SecretKey.GetValue())
@@ -1506,6 +1517,130 @@ func TestVertexAWSWorkloadIdentity_GORMRoundTrip(t *testing.T) {
 	assert.Nil(t, adc.VertexKeyConfig.AWSWorkloadIdentity)
 }
 
+// TestVertexBatchGCSConfig_GORMRoundTrip saves a key through the hooks (BeforeSave serializes and
+// encrypts, AfterFind decrypts and rebuilds) and checks the bucket list comes back intact, and that
+// a key without one leaves the column NULL.
+func TestVertexBatchGCSConfig_GORMRoundTrip(t *testing.T) {
+	_, db := setupEncryptionTestStore(t)
+
+	withBuckets := tables.TableKey{
+		Name: "vertex-buckets", ProviderID: 1, Provider: "vertex", KeyID: "vx-gcs-1",
+		VertexKeyConfig: &schemas.VertexKeyConfig{
+			ProjectID: *schemas.NewSecretVar("my-gcp-project"),
+			Region:    *schemas.NewSecretVar("us-central1"),
+			BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{
+				{BucketName: "team-batch", Prefix: "jobs/"},
+				{BucketName: "team-files"},
+			}},
+		},
+	}
+	withoutBuckets := tables.TableKey{
+		Name: "vertex-open", ProviderID: 1, Provider: "vertex", KeyID: "vx-gcs-2",
+		VertexKeyConfig: &schemas.VertexKeyConfig{
+			ProjectID: *schemas.NewSecretVar("my-gcp-project"),
+			Region:    *schemas.NewSecretVar("us-central1"),
+		},
+	}
+	require.NoError(t, db.Create(&withBuckets).Error)
+	require.NoError(t, db.Create(&withoutBuckets).Error)
+
+	var raw map[string]any
+	db.Table("config_keys").Where("name = ?", "vertex-buckets").Take(&raw)
+	require.NotNil(t, raw["vertex_batch_gcs_config_json"], "the bucket list must be stored")
+	assert.NotContains(t, fmt.Sprintf("%v", raw["vertex_batch_gcs_config_json"]), "team-batch", "stored encrypted")
+	raw = nil
+	db.Table("config_keys").Where("name = ?", "vertex-open").Take(&raw)
+	assert.Nil(t, raw["vertex_batch_gcs_config_json"], "keys without a bucket list keep the column NULL")
+
+	var found tables.TableKey
+	require.NoError(t, db.Where("name = ?", "vertex-buckets").First(&found).Error)
+	require.NotNil(t, found.VertexKeyConfig)
+	require.NotNil(t, found.VertexKeyConfig.BatchGCSConfig)
+	assert.Equal(t, []schemas.GCSBucketConfig{{BucketName: "team-batch", Prefix: "jobs/"}, {BucketName: "team-files"}}, found.VertexKeyConfig.BatchGCSConfig.Buckets)
+
+	// A fresh receiver: First() on a populated struct also filters by its primary key.
+	var open tables.TableKey
+	require.NoError(t, db.Where("name = ?", "vertex-open").First(&open).Error)
+	require.NotNil(t, open.VertexKeyConfig)
+	assert.Nil(t, open.VertexKeyConfig.BatchGCSConfig)
+}
+
+// TestEncryptPlaintextKeys_VertexBatchGCSConfig_EncryptsAndDecryptsCorrectly pins the
+// vertex_batch_gcs_config_json column: a plaintext row is encrypted by the startup pass like the
+// other JSON key columns, and the GORM hooks rebuild the bucket list.
+func TestEncryptPlaintextKeys_VertexBatchGCSConfig_EncryptsAndDecryptsCorrectly(t *testing.T) {
+	store, db := setupEncryptionTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+
+	insertPlaintextRow(t, db,
+		`INSERT INTO config_keys (name, provider_id, provider, key_id, value, vertex_project_id, vertex_region, vertex_batch_gcs_config_json, encryption_status, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'plain_text', ?, ?)`,
+		"vertex-buckets-key", 1, "vertex", "vx-gcs", "",
+		"my-gcp-project", "us-central1", `{"buckets":[{"bucket_name":"team-batch","prefix":"jobs/"}]}`, now, now)
+
+	count, err := store.encryptPlaintextKeys(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
+
+	var raw map[string]any
+	db.Table("config_keys").Where("name = ?", "vertex-buckets-key").Take(&raw)
+	assert.Equal(t, "encrypted", raw["encryption_status"])
+	assert.NotContains(t, fmt.Sprintf("%v", raw["vertex_batch_gcs_config_json"]), "team-batch")
+
+	var found tables.TableKey
+	require.NoError(t, db.Where("name = ?", "vertex-buckets-key").First(&found).Error)
+	require.NotNil(t, found.VertexKeyConfig)
+	require.NotNil(t, found.VertexKeyConfig.BatchGCSConfig)
+	assert.Equal(t, []schemas.GCSBucketConfig{{BucketName: "team-batch", Prefix: "jobs/"}}, found.VertexKeyConfig.BatchGCSConfig.Buckets)
+}
+
+// TestMigrationAddVertexBatchGCSConfigColumn verifies the upgrade path: a config_keys table
+// provisioned before this release gains the column, and replaying the migration is a no-op.
+func TestMigrationAddVertexBatchGCSConfigColumn(t *testing.T) {
+	_, db := setupEncryptionTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableKey{}, "vertex_batch_gcs_config_json"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableKey{}, "vertex_batch_gcs_config_json"),
+		"precondition: the column must be absent before the migration runs")
+
+	require.NoError(t, migrationAddVertexBatchGCSConfigColumn(ctx, db, testMigrationLogger))
+	assert.True(t, db.Migrator().HasColumn(&tables.TableKey{}, "vertex_batch_gcs_config_json"))
+
+	require.NoError(t, migrationAddVertexBatchGCSConfigColumn(ctx, db, testMigrationLogger))
+	assert.True(t, db.Migrator().HasColumn(&tables.TableKey{}, "vertex_batch_gcs_config_json"))
+}
+
+// TestMigrationAddVertexBatchGCSConfigColumn_RollbackRefuses pins the down path: the column holds
+// operator-entered bucket lists, so a rollback must refuse instead of dropping it (the same contract
+// as the other non-rollbackable operator-settings columns), leaving the schema and data intact.
+func TestMigrationAddVertexBatchGCSConfigColumn_RollbackRefuses(t *testing.T) {
+	_, db := setupEncryptionTestStore(t)
+	ctx := context.Background()
+	require.True(t, db.Migrator().HasColumn(&tables.TableKey{}, "vertex_batch_gcs_config_json"))
+
+	seed := tables.TableKey{
+		Name: "vertex-buckets", ProviderID: 1, Provider: "vertex", KeyID: "vx-gcs-rollback",
+		VertexKeyConfig: &schemas.VertexKeyConfig{
+			ProjectID:      *schemas.NewSecretVar("my-gcp-project"),
+			Region:         *schemas.NewSecretVar("us-central1"),
+			BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-files"}}},
+		},
+	}
+	require.NoError(t, db.Create(&seed).Error)
+
+	err := rollbackVertexBatchGCSConfigColumn(ctx, db, testMigrationLogger)
+	require.Error(t, err, "rollback must refuse: dropping the column removes every stored bucket list")
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	assert.True(t, db.Migrator().HasColumn(&tables.TableKey{}, "vertex_batch_gcs_config_json"),
+		"a refused rollback must leave the column intact")
+
+	var found tables.TableKey
+	require.NoError(t, db.Where("name = ?", "vertex-buckets").First(&found).Error)
+	require.NotNil(t, found.VertexKeyConfig)
+	require.NotNil(t, found.VertexKeyConfig.BatchGCSConfig, "the stored bucket list must survive the refused rollback")
+}
+
 // TestMigrationAddVertexAWSWorkloadIdentityColumn verifies the upgrade path: a config_keys table
 // provisioned before this release gains the column, and replaying the migration is a no-op.
 func TestMigrationAddVertexAWSWorkloadIdentityColumn(t *testing.T) {
@@ -1552,4 +1687,159 @@ func TestMigrationAddVertexAWSWorkloadIdentityColumn_RollbackRefuses(t *testing.
 	require.NoError(t, db.Where("name = ?", "vertex-wif").First(&found).Error)
 	require.NotNil(t, found.VertexKeyConfig)
 	require.NotNil(t, found.VertexKeyConfig.AWSWorkloadIdentity, "the stored federation config must survive the refused rollback")
+}
+
+// ============================================================================
+// Plaintext lookup fallbacks only match rows that are still plaintext
+// ============================================================================
+
+// Once a session is encrypted, only its plaintext token resolves it, through the hash. The
+// value stored in the token column is ciphertext and must not act as the token, for reads or
+// deletes. The legacy plaintext fallback keeps serving rows that are still plaintext.
+func TestGetSession_StoredCiphertextDoesNotResolve(t *testing.T) {
+	store, db := setupEncryptionTestStore(t)
+	ctx := context.Background()
+
+	session := &tables.SessionsTable{Token: "session-plain-token", ExpiresAt: time.Now().Add(time.Hour)}
+	require.NoError(t, db.Create(session).Error)
+	var raw map[string]any
+	db.Table("sessions").Where("id = ?", session.ID).Take(&raw)
+	ciphertext, _ := raw["token"].(string)
+	require.NotEmpty(t, ciphertext)
+	require.NotEqual(t, "session-plain-token", ciphertext, "the row stores ciphertext")
+
+	found, err := store.GetSession(ctx, "session-plain-token")
+	require.NoError(t, err)
+	require.NotNil(t, found, "the plaintext token resolves the session")
+	assert.Equal(t, "session-plain-token", found.Token)
+
+	found, err = store.GetSession(ctx, ciphertext)
+	require.NoError(t, err)
+	assert.Nil(t, found, "the at-rest ciphertext must not resolve the session")
+
+	require.NoError(t, store.DeleteSession(ctx, ciphertext))
+	var remaining int64
+	db.Table("sessions").Where("id = ?", session.ID).Count(&remaining)
+	assert.Equal(t, int64(1), remaining, "deleting by ciphertext removes nothing")
+
+	// A row still stored in plaintext is marked plain_text, or was written before the status
+	// column existed and carries NULL or an empty status. All three resolve by token and delete
+	// by token.
+	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+	later := time.Now().UTC().Add(time.Hour).Format("2006-01-02 15:04:05")
+	for label, status := range legacyPlaintextStatuses {
+		token := "legacy-session-token-" + label
+		insertPlaintextRow(t, db,
+			`INSERT INTO sessions (token, expires_at, created_at, updated_at, encryption_status) VALUES (?, ?, ?, ?, ?)`,
+			token, later, now, now, status)
+		found, err = store.GetSession(ctx, token)
+		require.NoError(t, err)
+		require.NotNil(t, found, "a row still stored in plaintext (status %s) resolves by token", label)
+		assert.Equal(t, token, found.Token)
+
+		require.NoError(t, store.DeleteSession(ctx, token))
+		found, err = store.GetSession(ctx, token)
+		require.NoError(t, err)
+		assert.Nil(t, found, "the plaintext row (status %s) is deleted by its token", label)
+	}
+}
+
+// legacyPlaintextStatuses are the encryption_status values of a row whose sensitive columns are
+// still plaintext: marked so, or written before the column existed (NULL or empty).
+var legacyPlaintextStatuses = map[string]any{"plain_text": "plain_text", "null": nil, "empty": ""}
+
+// The same holds for virtual keys: the stored ciphertext of a key value is not the key.
+func TestFindVirtualKeyByValue_StoredCiphertextDoesNotResolve(t *testing.T) {
+	store, db := setupEncryptionTestStore(t)
+
+	vk := &tables.TableVirtualKey{ID: "vk-cipher", Name: "cipher-vk", Value: *schemas.NewSecretVar("vk-plain-secret"), IsActive: bifrost.Ptr(true)}
+	require.NoError(t, db.Create(vk).Error)
+	var raw map[string]any
+	db.Table("governance_virtual_keys").Where("id = ?", "vk-cipher").Take(&raw)
+	ciphertext, _ := raw["value"].(string)
+	require.NotEmpty(t, ciphertext)
+	require.NotEqual(t, "vk-plain-secret", ciphertext)
+
+	found, err := store.findVirtualKeyByValue(db, "vk-plain-secret")
+	require.NoError(t, err)
+	assert.Equal(t, "vk-cipher", found.ID)
+
+	_, err = store.findVirtualKeyByValue(db, ciphertext)
+	assert.ErrorIs(t, err, ErrNotFound, "the at-rest ciphertext must not resolve the key")
+
+	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+	for label, status := range legacyPlaintextStatuses {
+		id := "vk-legacy-" + label
+		insertPlaintextRow(t, db,
+			`INSERT INTO governance_virtual_keys (id, name, value, is_active, encryption_status, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			id, "legacy-vk-"+label, id+"-secret", true, status, now, now)
+		found, err = store.findVirtualKeyByValue(db, id+"-secret")
+		require.NoError(t, err)
+		assert.Equal(t, id, found.ID, "a row still stored in plaintext (status %s) resolves by value", label)
+	}
+}
+
+// BenchmarkCredentialLookupFallback measures the credential lookups on the auth path against an
+// encrypted SQLite store: a virtual key found by its hash (the common case), a value that matches
+// nothing and falls back to the legacy plaintext lookup, and a session token that does the same.
+func BenchmarkCredentialLookupFallback(b *testing.B) {
+	store, db := setupEncryptionTestStore(b)
+	vk := &tables.TableVirtualKey{ID: "vk-bench", Name: "bench-vk", Value: *schemas.NewSecretVar("vk-bench-secret"), IsActive: bifrost.Ptr(true)}
+	if err := db.Create(vk).Error; err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	b.Run("virtual_key_hit", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := store.findVirtualKeyByValue(db, "vk-bench-secret"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("virtual_key_miss", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_, _ = store.findVirtualKeyByValue(db, "vk-unknown-secret")
+		}
+	})
+	b.Run("session_miss", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_, _ = store.GetSession(ctx, "unknown-session-token")
+		}
+	})
+}
+
+func TestEncryptPlaintextRelays(t *testing.T) {
+	store, db := setupEncryptionTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+
+	// A row written before encryption was enabled: plaintext credential and header.
+	insertPlaintextRow(t, db,
+		`INSERT INTO config_relays (name, config_json, credential_value, extra_headers_json, encryption_status, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, 'plain_text', ?, ?)`,
+		"tavily", `{"base_url":"https://search.example.com","auth":{"type":"bearer"}}`, "tvly-plain", `{"X-Tenant":{"value":"acme"}}`, now, now)
+
+	count, err := store.encryptPlaintextRelays(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
+
+	var raw tables.TableRelay
+	require.NoError(t, db.Session(&gorm.Session{SkipHooks: true}).First(&raw, "name = ?", "tavily").Error)
+	assert.Equal(t, encryptionStatusEncrypted, raw.EncryptionStatus)
+	assert.NotEqual(t, "tvly-plain", raw.CredentialValue.Val)
+	assert.NotContains(t, raw.ExtraHeadersJSON, "acme")
+
+	cfg, err := store.GetRelay(ctx, "tavily")
+	require.NoError(t, err)
+	assert.Equal(t, "tvly-plain", cfg.Credential.Value.GetValue(), "the encrypted row still decrypts")
+	tenant := cfg.ExtraHeaders["X-Tenant"]
+	assert.Equal(t, "acme", tenant.GetValue())
+
+	count, err = store.encryptPlaintextRelays(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, count, "an encrypted row is not processed again")
 }

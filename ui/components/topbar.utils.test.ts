@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { deriveTitleFromPathname } from "./topbar.utils";
+import { deriveTitleFromPathname, getRouteTitleI18nKey } from "./topbar.utils";
 
 describe("deriveTitleFromPathname", () => {
 	it("title-cases the last path segment", () => {
@@ -55,5 +55,12 @@ describe("deriveTitleFromPathname", () => {
 		expect(deriveTitleFromPathname("/workspace/logs")).toBe("LLM Logs");
 		expect(deriveTitleFromPathname("/workspace/logs/connectors")).toBe("Log Connectors");
 		expect(deriveTitleFromPathname("/workspace/config/branding")).toBe("Branding");
+	});
+});
+
+describe("getRouteTitleI18nKey", () => {
+	it("translates the titles of the System Health pages for In-Memory Data and Settings", () => {
+		expect(getRouteTitleI18nKey("/workspace/cluster/memory")).toBe("nav.inMemoryData");
+		expect(getRouteTitleI18nKey("/workspace/cluster/settings")).toBe("titles.systemHealthSettings");
 	});
 });

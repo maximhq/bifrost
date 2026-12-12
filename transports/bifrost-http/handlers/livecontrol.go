@@ -7,8 +7,8 @@ import (
 	"github.com/fasthttp/router"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/transports/bifrost-http/integrations"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
@@ -17,9 +17,16 @@ type LiveControlHandler struct {
 	gateway *liveGateway
 }
 
-// NewLiveControlHandler creates a new GPT Live session control handler.
-func NewLiveControlHandler(client *bifrost.Bifrost, config *lib.Config) *LiveControlHandler {
-	return &LiveControlHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}}
+// NewLiveControlHandler creates a new GPT Live session control handler. client and config are
+// required.
+func NewLiveControlHandler(client *bifrost.Bifrost, config *lib.Config) (*LiveControlHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("live control", "client")
+	}
+	if config == nil {
+		return nil, MissingDependency("live control", "config")
+	}
+	return &LiveControlHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}}, nil
 }
 
 // RegisterRoutes registers the session routes at the base path and the OpenAI integration paths.
@@ -44,7 +51,7 @@ func (h *LiveControlHandler) handleContent(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	defer req.cancel()
-	bifrostCtx, cancel := h.gateway.sessionContext(req.auth, req.preReqCtx, req.middlewareValues, req.path)
+	bifrostCtx, cancel := h.gateway.sessionContext(req.setupHeaders, req.preReqCtx, req.middlewareValues, req.path)
 	serveLiveContent(ctx, bifrostCtx, h.gateway.client, req.providerKey, req.sessionID, cancel)
 }
 
@@ -75,17 +82,34 @@ func serveLiveContent(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostConte
 }
 
 // liveContentBody is a recording being sent: closing it releases the upstream response, then the
-// request context.
+// request context. A client that hangs up midway ends the request first, so the upstream stream
+// is abandoned the way a cancelled SSE stream is, instead of being drained to its end for nobody.
 type liveContentBody struct {
 	io.ReadCloser
 	release func()
+	sent    bool // the whole recording was read
+}
+
+func (b *liveContentBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		b.sent = true
+	}
+	return n, err
 }
 
 func (b *liveContentBody) Close() error {
+	if !b.sent {
+		b.endRequest()
+	}
 	err := b.ReadCloser.Close()
+	b.endRequest()
+	return err
+}
+
+func (b *liveContentBody) endRequest() {
 	if b.release != nil {
 		b.release()
 		b.release = nil
 	}
-	return err
 }
