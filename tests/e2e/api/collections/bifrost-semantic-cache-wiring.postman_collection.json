@@ -50,9 +50,9 @@
         "exec": [
           "if (!pm.collectionVariables.get('run_id')) {",
           "  var seed = pm.variables.get('e2e_seed_prefix') || pm.environment.get('e2e_seed_prefix') || 'local';",
-          "  seed = String(seed).slice(0, 12).split('').map(function (c) { return c.charCodeAt(0).toString(16).padStart(4, '0'); }).join('');",
-          "  var nonce = Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000000).toString(36);",
-          "  pm.collectionVariables.set('run_id', seed + '-' + nonce);",
+          "  var tag = String(seed).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 3) || 'run';",
+          "  var nonce = pm.variables.replaceIn('{{$guid}}').slice(0, 8);",
+          "  pm.collectionVariables.set('run_id', tag + '-' + nonce);",
           "  console.log('run_id = ' + pm.collectionVariables.get('run_id'));",
           "}",
           "if (!pm.collectionVariables.get('ns')) {",

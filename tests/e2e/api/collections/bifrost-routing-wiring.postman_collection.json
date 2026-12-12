@@ -45,9 +45,9 @@
         "exec": [
           "if (!pm.collectionVariables.get('run_id')) {",
           "  var seed = pm.variables.get('e2e_seed_prefix') || pm.environment.get('e2e_seed_prefix') || 'local';",
-          "  seed = String(seed).slice(0, 12).split('').map(function (c) { return c.charCodeAt(0).toString(16).padStart(4, '0'); }).join('');",
-          "  var nonce = Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000000).toString(36);",
-          "  pm.collectionVariables.set('run_id', seed + '-' + nonce);",
+          "  var tag = String(seed).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 3) || 'run';",
+          "  var nonce = pm.variables.replaceIn('{{$guid}}').slice(0, 8);",
+          "  pm.collectionVariables.set('run_id', tag + '-' + nonce);",
           "  console.log('run_id = ' + pm.collectionVariables.get('run_id'));",
           "}",
           "var __setupToken = pm.variables.get('setup_token');",
@@ -3071,7 +3071,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-weightless-vk-allowlist-via-logs-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-weightless-vk-a-4e0f355e-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -3103,14 +3103,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-weightless-vk-allowlist-via-logs-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-weightless-vk-a-4e0f355e-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-weightless-vk-allowlist-via-logs-{{run_id}}",
+                "catwiring-rt-weightless-vk-a-4e0f355e-{{run_id}}",
                 "keys"
               ]
             },
@@ -3159,7 +3159,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-weightless-vk-allowlist-via-logs-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-weightless-vk-a-192801cb-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -3191,14 +3191,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-weightless-vk-allowlist-via-logs-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-weightless-vk-a-192801cb-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-weightless-vk-allowlist-via-logs-b-{{run_id}}",
+                "catwiring-rt-weightless-vk-a-192801cb-{{run_id}}",
                 "keys"
               ]
             },
@@ -3255,7 +3255,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-weightless-vk-allowlist-via-logs-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-weightless-vk-allowlist-via-logs-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[]},{\"provider\":\"catwiring-rt-weightless-vk-allowlist-via-logs-b-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[]}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-weightless-vk-allowlist-via-logs-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-weightless-vk-a-4e0f355e-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[]},{\"provider\":\"catwiring-rt-weightless-vk-a-192801cb-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[]}]}"
             }
           }
         },
@@ -3285,7 +3285,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [weightless-vk-allowlist-via-logs]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-weightless-vk-allowlist-via-logs-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-weightless-vk-a-4e0f355e-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -3329,7 +3329,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-weightless-vk-allowlist-via-logs-{{run_id}}"
+                  "value": "catwiring-rt-weightless-vk-a-4e0f355e-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -3369,7 +3369,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [weightless-vk-allowlist-via-logs]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-weightless-vk-allowlist-via-logs-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-weightless-vk-a-192801cb-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -3413,7 +3413,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-weightless-vk-allowlist-via-logs-b-{{run_id}}"
+                  "value": "catwiring-rt-weightless-vk-a-192801cb-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -3442,7 +3442,7 @@
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
-                  "  var allowedProviders = ['catwiring-rt-weightless-vk-allowlist-via-logs-' + pm.variables.get('run_id')];",
+                  "  var allowedProviders = ['catwiring-rt-weightless-vk-a-4e0f355e-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -3675,14 +3675,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-weightless-vk-allowlist-via-logs-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-weightless-vk-a-4e0f355e-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-weightless-vk-allowlist-via-logs-{{run_id}}"
+                    "catwiring-rt-weightless-vk-a-4e0f355e-{{run_id}}"
                   ]
                 }
               }
@@ -3707,14 +3707,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-weightless-vk-allowlist-via-logs-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-weightless-vk-a-192801cb-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-weightless-vk-allowlist-via-logs-b-{{run_id}}"
+                    "catwiring-rt-weightless-vk-a-192801cb-{{run_id}}"
                   ]
                 }
               }
@@ -3785,7 +3785,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-governance-lb-distributes-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-governance-lb-d-24ea5378-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -3817,14 +3817,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-governance-lb-distributes-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-governance-lb-d-24ea5378-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-governance-lb-distributes-{{run_id}}",
+                "catwiring-rt-governance-lb-d-24ea5378-{{run_id}}",
                 "keys"
               ]
             },
@@ -3873,7 +3873,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-governance-lb-distributes-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-governance-lb-d-c6d33130-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -3905,14 +3905,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-governance-lb-distributes-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-governance-lb-d-c6d33130-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-governance-lb-distributes-b-{{run_id}}",
+                "catwiring-rt-governance-lb-d-c6d33130-{{run_id}}",
                 "keys"
               ]
             },
@@ -3969,7 +3969,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-governance-lb-distributes-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-governance-lb-distributes-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"catwiring-rt-governance-lb-distributes-b-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-governance-lb-distributes-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-governance-lb-d-24ea5378-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"catwiring-rt-governance-lb-d-c6d33130-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -3999,7 +3999,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [governance-lb-distributes]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-governance-lb-distributes-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-governance-lb-d-24ea5378-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -4043,7 +4043,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-governance-lb-distributes-{{run_id}}"
+                  "value": "catwiring-rt-governance-lb-d-24ea5378-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -4083,7 +4083,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [governance-lb-distributes]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-governance-lb-distributes-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-governance-lb-d-c6d33130-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -4127,7 +4127,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-governance-lb-distributes-b-{{run_id}}"
+                  "value": "catwiring-rt-governance-lb-d-c6d33130-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -4156,7 +4156,7 @@
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
-                  "  var allowedProviders = ['catwiring-rt-governance-lb-distributes-' + pm.variables.get('run_id'), 'catwiring-rt-governance-lb-distributes-b-' + pm.variables.get('run_id')];",
+                  "  var allowedProviders = ['catwiring-rt-governance-lb-d-24ea5378-' + pm.variables.get('run_id'), 'catwiring-rt-governance-lb-d-c6d33130-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -4389,14 +4389,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-governance-lb-distributes-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-governance-lb-d-24ea5378-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-governance-lb-distributes-{{run_id}}"
+                    "catwiring-rt-governance-lb-d-24ea5378-{{run_id}}"
                   ]
                 }
               }
@@ -4421,14 +4421,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-governance-lb-distributes-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-governance-lb-d-c6d33130-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-governance-lb-distributes-b-{{run_id}}"
+                    "catwiring-rt-governance-lb-d-c6d33130-{{run_id}}"
                   ]
                 }
               }
@@ -5952,7 +5952,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-alias-case-insensitive-fallback-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-alias-case-inse-de062fd5-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -5984,14 +5984,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-alias-case-insensitive-fallback-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-alias-case-inse-de062fd5-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-alias-case-insensitive-fallback-{{run_id}}",
+                "catwiring-rt-alias-case-inse-de062fd5-{{run_id}}",
                 "keys"
               ]
             },
@@ -6027,7 +6027,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [alias-case-insensitive-fallback]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-alias-case-insensitive-fallback-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-alias-case-inse-de062fd5-' + pm.variables.get('run_id');",
                   "  var expected = [\"CatWiring-CI-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -6071,7 +6071,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-alias-case-insensitive-fallback-{{run_id}}"
+                  "value": "catwiring-rt-alias-case-inse-de062fd5-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -6100,7 +6100,7 @@
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
-                  "  var providerName = 'catwiring-rt-alias-case-insensitive-fallback-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-alias-case-inse-de062fd5-' + pm.variables.get('run_id');",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
                   "  var expectedKey = 'catwiring-rt-alias-case-insensitive-fallback-k1-' + pm.variables.get('run_id');",
                   "  if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }",
@@ -6135,7 +6135,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-alias-case-insensitive-fallback-{{run_id}}/catwiring-ci-{{run_id}}\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-alias-case-inse-de062fd5-{{run_id}}/catwiring-ci-{{run_id}}\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -6162,14 +6162,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-alias-case-insensitive-fallback-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-alias-case-inse-de062fd5-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-alias-case-insensitive-fallback-{{run_id}}"
+                    "catwiring-rt-alias-case-inse-de062fd5-{{run_id}}"
                   ]
                 }
               }
@@ -8279,7 +8279,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-cross-provider-same-model-openai-azure-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-cross-provider--99fad673-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -8311,14 +8311,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-cross-provider-same-model-openai-azure-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-cross-provider--99fad673-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-cross-provider-same-model-openai-azure-{{run_id}}",
+                "catwiring-rt-cross-provider--99fad673-{{run_id}}",
                 "keys"
               ]
             },
@@ -8463,7 +8463,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-cross-provider-same-model-openai-azure-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-cross-provider-same-model-openai-azure-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"azure\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-cross-provider-same-model-openai-azure-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-cross-provider--99fad673-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"azure\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -8493,7 +8493,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [cross-provider-same-model-openai-azure]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-cross-provider-same-model-openai-azure-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-cross-provider--99fad673-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -8537,7 +8537,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-cross-provider-same-model-openai-azure-{{run_id}}"
+                  "value": "catwiring-rt-cross-provider--99fad673-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -8650,7 +8650,7 @@
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
-                  "  var allowedProviders = ['catwiring-rt-cross-provider-same-model-openai-azure-' + pm.variables.get('run_id'), \"azure\"];",
+                  "  var allowedProviders = ['catwiring-rt-cross-provider--99fad673-' + pm.variables.get('run_id'), \"azure\"];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -8883,14 +8883,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-cross-provider-same-model-openai-azure-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-cross-provider--99fad673-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-cross-provider-same-model-openai-azure-{{run_id}}"
+                    "catwiring-rt-cross-provider--99fad673-{{run_id}}"
                   ]
                 }
               }
@@ -9567,7 +9567,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-vk-explicit-allowed-key-cant-serve-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-vk-explicit-all-b2fcb0c2-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -9599,14 +9599,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-vk-explicit-allowed-key-cant-serve-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-vk-explicit-all-b2fcb0c2-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-vk-explicit-allowed-key-cant-serve-{{run_id}}",
+                "catwiring-rt-vk-explicit-all-b2fcb0c2-{{run_id}}",
                 "keys"
               ]
             },
@@ -9663,7 +9663,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-vk-explicit-allowed-key-cant-serve-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-vk-explicit-allowed-key-cant-serve-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"gpt-4o\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-vk-explicit-allowed-key-cant-serve-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-vk-explicit-all-b2fcb0c2-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"gpt-4o\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -9693,7 +9693,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [vk-explicit-allowed-key-cant-serve]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-vk-explicit-allowed-key-cant-serve-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-vk-explicit-all-b2fcb0c2-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -9737,7 +9737,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-vk-explicit-allowed-key-cant-serve-{{run_id}}"
+                  "value": "catwiring-rt-vk-explicit-all-b2fcb0c2-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -9801,7 +9801,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-vk-explicit-allowed-key-cant-serve-{{run_id}}/gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-vk-explicit-all-b2fcb0c2-{{run_id}}/gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -9861,14 +9861,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-vk-explicit-allowed-key-cant-serve-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-vk-explicit-all-b2fcb0c2-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-vk-explicit-allowed-key-cant-serve-{{run_id}}"
+                    "catwiring-rt-vk-explicit-all-b2fcb0c2-{{run_id}}"
                   ]
                 }
               }
@@ -9939,7 +9939,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-key-gate-beats-key-weight-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -9971,14 +9971,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-key-gate-beats-key-weight-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-key-gate-beats-key-weight-{{run_id}}",
+                "catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}",
                 "keys"
               ]
             },
@@ -10016,14 +10016,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-key-gate-beats-key-weight-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-key-gate-beats-key-weight-{{run_id}}",
+                "catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}",
                 "keys"
               ]
             },
@@ -10059,7 +10059,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [key-gate-beats-key-weight]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-key-gate-beats-key-weight-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-key-gate-beats--0bd9dfec-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o\",\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -10103,7 +10103,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-key-gate-beats-key-weight-{{run_id}}"
+                  "value": "catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -10163,7 +10163,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-gate-beats-key-weight-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -10212,7 +10212,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-gate-beats-key-weight-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -10261,7 +10261,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-gate-beats-key-weight-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -10310,7 +10310,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-gate-beats-key-weight-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -10359,7 +10359,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-gate-beats-key-weight-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -10408,7 +10408,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-gate-beats-key-weight-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -10457,7 +10457,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-gate-beats-key-weight-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -10506,7 +10506,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-gate-beats-key-weight-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -10555,7 +10555,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-gate-beats-key-weight-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -10604,7 +10604,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-gate-beats-key-weight-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -10670,14 +10670,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-key-gate-beats-key-weight-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-key-gate-beats-key-weight-{{run_id}}"
+                    "catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}"
                   ]
                 }
               }
@@ -10748,7 +10748,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-key-blacklist-intersection-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -10780,14 +10780,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-key-blacklist-intersection-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-key-blacklist-intersection-{{run_id}}",
+                "catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}",
                 "keys"
               ]
             },
@@ -10825,14 +10825,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-key-blacklist-intersection-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-key-blacklist-intersection-{{run_id}}",
+                "catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}",
                 "keys"
               ]
             },
@@ -10868,7 +10868,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [key-blacklist-intersection]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-key-blacklist-intersection-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-key-blacklist-i-7c75ef2f-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -10912,7 +10912,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-key-blacklist-intersection-{{run_id}}"
+                  "value": "catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -10972,7 +10972,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-blacklist-intersection-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -11021,7 +11021,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-blacklist-intersection-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -11070,7 +11070,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-blacklist-intersection-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -11119,7 +11119,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-blacklist-intersection-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -11168,7 +11168,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-blacklist-intersection-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -11217,7 +11217,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-blacklist-intersection-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -11266,7 +11266,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-blacklist-intersection-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -11315,7 +11315,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-blacklist-intersection-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -11364,7 +11364,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-blacklist-intersection-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -11413,7 +11413,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-key-blacklist-intersection-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -11479,14 +11479,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-key-blacklist-intersection-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-key-blacklist-intersection-{{run_id}}"
+                    "catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}"
                   ]
                 }
               }
@@ -11557,7 +11557,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-lb-partial-exclusion-3-providers-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-lb-partial-excl-8f06af94-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -11589,14 +11589,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-partial-exclusion-3-providers-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-partial-excl-8f06af94-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-lb-partial-exclusion-3-providers-{{run_id}}",
+                "catwiring-rt-lb-partial-excl-8f06af94-{{run_id}}",
                 "keys"
               ]
             },
@@ -11645,7 +11645,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-lb-partial-exclusion-3-providers-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-lb-partial-excl-2493560e-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -11677,14 +11677,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-partial-exclusion-3-providers-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-partial-excl-2493560e-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-lb-partial-exclusion-3-providers-b-{{run_id}}",
+                "catwiring-rt-lb-partial-excl-2493560e-{{run_id}}",
                 "keys"
               ]
             },
@@ -11733,7 +11733,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-lb-partial-exclusion-3-providers-c-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-lb-partial-excl-92429cff-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -11765,14 +11765,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-partial-exclusion-3-providers-c-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-partial-excl-92429cff-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-lb-partial-exclusion-3-providers-c-{{run_id}}",
+                "catwiring-rt-lb-partial-excl-92429cff-{{run_id}}",
                 "keys"
               ]
             },
@@ -11829,7 +11829,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-lb-partial-exclusion-3-providers-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-lb-partial-exclusion-3-providers-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"catwiring-rt-lb-partial-exclusion-3-providers-b-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"catwiring-rt-lb-partial-exclusion-3-providers-c-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-lb-partial-exclusion-3-providers-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-lb-partial-excl-8f06af94-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"catwiring-rt-lb-partial-excl-2493560e-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"catwiring-rt-lb-partial-excl-92429cff-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -11859,7 +11859,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [lb-partial-exclusion-3-providers]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-lb-partial-exclusion-3-providers-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-lb-partial-excl-8f06af94-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -11903,7 +11903,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-lb-partial-exclusion-3-providers-{{run_id}}"
+                  "value": "catwiring-rt-lb-partial-excl-8f06af94-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -11943,7 +11943,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [lb-partial-exclusion-3-providers]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-lb-partial-exclusion-3-providers-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-lb-partial-excl-2493560e-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -11987,7 +11987,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-lb-partial-exclusion-3-providers-b-{{run_id}}"
+                  "value": "catwiring-rt-lb-partial-excl-2493560e-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -12027,7 +12027,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [lb-partial-exclusion-3-providers]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-lb-partial-exclusion-3-providers-c-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-lb-partial-excl-92429cff-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -12071,7 +12071,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-lb-partial-exclusion-3-providers-c-{{run_id}}"
+                  "value": "catwiring-rt-lb-partial-excl-92429cff-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -12735,9 +12735,9 @@
                   "var ok = true, errMsg = '';",
                   "try {",
                   "  var seen = (pm.collectionVariables.get('pdist_lb-partial-exclusion-3-providers') || '').split(',').filter(Boolean);",
-                  "  var only = ['catwiring-rt-lb-partial-exclusion-3-providers-b-' + pm.variables.get('run_id'), 'catwiring-rt-lb-partial-exclusion-3-providers-c-' + pm.variables.get('run_id')];",
-                  "  var never = ['catwiring-rt-lb-partial-exclusion-3-providers-' + pm.variables.get('run_id')];",
-                  "  var all = ['catwiring-rt-lb-partial-exclusion-3-providers-b-' + pm.variables.get('run_id'), 'catwiring-rt-lb-partial-exclusion-3-providers-c-' + pm.variables.get('run_id')];",
+                  "  var only = ['catwiring-rt-lb-partial-excl-2493560e-' + pm.variables.get('run_id'), 'catwiring-rt-lb-partial-excl-92429cff-' + pm.variables.get('run_id')];",
+                  "  var never = ['catwiring-rt-lb-partial-excl-8f06af94-' + pm.variables.get('run_id')];",
+                  "  var all = ['catwiring-rt-lb-partial-excl-2493560e-' + pm.variables.get('run_id'), 'catwiring-rt-lb-partial-excl-92429cff-' + pm.variables.get('run_id')];",
                   "  if (seen.length === 0) throw new Error('no provider observed across samples');",
                   "  seen.forEach(function (p) {",
                   "    if (only.length && only.indexOf(p) < 0) throw new Error('provider ' + p + ' served but not in expectOnly ' + JSON.stringify(only));",
@@ -12821,14 +12821,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-partial-exclusion-3-providers-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-partial-excl-8f06af94-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-lb-partial-exclusion-3-providers-{{run_id}}"
+                    "catwiring-rt-lb-partial-excl-8f06af94-{{run_id}}"
                   ]
                 }
               }
@@ -12853,14 +12853,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-partial-exclusion-3-providers-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-partial-excl-2493560e-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-lb-partial-exclusion-3-providers-b-{{run_id}}"
+                    "catwiring-rt-lb-partial-excl-2493560e-{{run_id}}"
                   ]
                 }
               }
@@ -12885,14 +12885,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-partial-exclusion-3-providers-c-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-partial-excl-92429cff-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-lb-partial-exclusion-3-providers-c-{{run_id}}"
+                    "catwiring-rt-lb-partial-excl-92429cff-{{run_id}}"
                   ]
                 }
               }
@@ -12963,7 +12963,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-lb-skips-model-gated-provider-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-lb-skips-model--a02c6cb2-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -12995,14 +12995,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-model-gated-provider-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-model--a02c6cb2-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-lb-skips-model-gated-provider-{{run_id}}",
+                "catwiring-rt-lb-skips-model--a02c6cb2-{{run_id}}",
                 "keys"
               ]
             },
@@ -13051,7 +13051,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-lb-skips-model-gated-provider-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-lb-skips-model--9b601ee7-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -13083,14 +13083,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-model-gated-provider-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-model--9b601ee7-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-lb-skips-model-gated-provider-b-{{run_id}}",
+                "catwiring-rt-lb-skips-model--9b601ee7-{{run_id}}",
                 "keys"
               ]
             },
@@ -13147,7 +13147,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-lb-skips-model-gated-provider-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-lb-skips-model-gated-provider-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":99},{\"provider\":\"catwiring-rt-lb-skips-model-gated-provider-b-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-lb-skips-model-gated-provider-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-lb-skips-model--a02c6cb2-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":99},{\"provider\":\"catwiring-rt-lb-skips-model--9b601ee7-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -13177,7 +13177,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [lb-skips-model-gated-provider]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-lb-skips-model-gated-provider-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-lb-skips-model--a02c6cb2-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -13221,7 +13221,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-lb-skips-model-gated-provider-{{run_id}}"
+                  "value": "catwiring-rt-lb-skips-model--a02c6cb2-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -13261,7 +13261,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [lb-skips-model-gated-provider]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-lb-skips-model-gated-provider-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-lb-skips-model--9b601ee7-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -13305,7 +13305,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-lb-skips-model-gated-provider-b-{{run_id}}"
+                  "value": "catwiring-rt-lb-skips-model--9b601ee7-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -13863,8 +13863,8 @@
                   "var ok = true, errMsg = '';",
                   "try {",
                   "  var seen = (pm.collectionVariables.get('pdist_lb-skips-model-gated-provider') || '').split(',').filter(Boolean);",
-                  "  var only = ['catwiring-rt-lb-skips-model-gated-provider-b-' + pm.variables.get('run_id')];",
-                  "  var never = ['catwiring-rt-lb-skips-model-gated-provider-' + pm.variables.get('run_id')];",
+                  "  var only = ['catwiring-rt-lb-skips-model--9b601ee7-' + pm.variables.get('run_id')];",
+                  "  var never = ['catwiring-rt-lb-skips-model--a02c6cb2-' + pm.variables.get('run_id')];",
                   "  var all = [];",
                   "  if (seen.length === 0) throw new Error('no provider observed across samples');",
                   "  seen.forEach(function (p) {",
@@ -13949,14 +13949,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-model-gated-provider-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-model--a02c6cb2-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-lb-skips-model-gated-provider-{{run_id}}"
+                    "catwiring-rt-lb-skips-model--a02c6cb2-{{run_id}}"
                   ]
                 }
               }
@@ -13981,14 +13981,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-model-gated-provider-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-model--9b601ee7-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-lb-skips-model-gated-provider-b-{{run_id}}"
+                    "catwiring-rt-lb-skips-model--9b601ee7-{{run_id}}"
                   ]
                 }
               }
@@ -14059,7 +14059,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-lb-skips-blacklisted-provider-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-lb-skips-blackl-fd6c640c-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -14091,14 +14091,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-blacklisted-provider-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-blackl-fd6c640c-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-lb-skips-blacklisted-provider-{{run_id}}",
+                "catwiring-rt-lb-skips-blackl-fd6c640c-{{run_id}}",
                 "keys"
               ]
             },
@@ -14147,7 +14147,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-lb-skips-blacklisted-provider-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-lb-skips-blackl-b9fc1d71-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -14179,14 +14179,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-blacklisted-provider-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-blackl-b9fc1d71-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-lb-skips-blacklisted-provider-b-{{run_id}}",
+                "catwiring-rt-lb-skips-blackl-b9fc1d71-{{run_id}}",
                 "keys"
               ]
             },
@@ -14243,7 +14243,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-lb-skips-blacklisted-provider-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-lb-skips-blacklisted-provider-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":99},{\"provider\":\"catwiring-rt-lb-skips-blacklisted-provider-b-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-lb-skips-blacklisted-provider-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-lb-skips-blackl-fd6c640c-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":99},{\"provider\":\"catwiring-rt-lb-skips-blackl-b9fc1d71-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -14273,7 +14273,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [lb-skips-blacklisted-provider]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-lb-skips-blacklisted-provider-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-lb-skips-blackl-fd6c640c-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -14317,7 +14317,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-lb-skips-blacklisted-provider-{{run_id}}"
+                  "value": "catwiring-rt-lb-skips-blackl-fd6c640c-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -14357,7 +14357,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [lb-skips-blacklisted-provider]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-lb-skips-blacklisted-provider-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-lb-skips-blackl-b9fc1d71-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -14401,7 +14401,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-lb-skips-blacklisted-provider-b-{{run_id}}"
+                  "value": "catwiring-rt-lb-skips-blackl-b9fc1d71-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -14959,8 +14959,8 @@
                   "var ok = true, errMsg = '';",
                   "try {",
                   "  var seen = (pm.collectionVariables.get('pdist_lb-skips-blacklisted-provider') || '').split(',').filter(Boolean);",
-                  "  var only = ['catwiring-rt-lb-skips-blacklisted-provider-b-' + pm.variables.get('run_id')];",
-                  "  var never = ['catwiring-rt-lb-skips-blacklisted-provider-' + pm.variables.get('run_id')];",
+                  "  var only = ['catwiring-rt-lb-skips-blackl-b9fc1d71-' + pm.variables.get('run_id')];",
+                  "  var never = ['catwiring-rt-lb-skips-blackl-fd6c640c-' + pm.variables.get('run_id')];",
                   "  var all = [];",
                   "  if (seen.length === 0) throw new Error('no provider observed across samples');",
                   "  seen.forEach(function (p) {",
@@ -15045,14 +15045,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-blacklisted-provider-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-blackl-fd6c640c-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-lb-skips-blacklisted-provider-{{run_id}}"
+                    "catwiring-rt-lb-skips-blackl-fd6c640c-{{run_id}}"
                   ]
                 }
               }
@@ -15077,14 +15077,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-blacklisted-provider-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-blackl-b9fc1d71-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-lb-skips-blacklisted-provider-b-{{run_id}}"
+                    "catwiring-rt-lb-skips-blackl-b9fc1d71-{{run_id}}"
                   ]
                 }
               }
@@ -15155,7 +15155,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-lb-skips-disabled-key-provider-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-lb-skips-disabl-b4db374c-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -15187,14 +15187,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-disabled-key-provider-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-disabl-b4db374c-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-lb-skips-disabled-key-provider-{{run_id}}",
+                "catwiring-rt-lb-skips-disabl-b4db374c-{{run_id}}",
                 "keys"
               ]
             },
@@ -15243,7 +15243,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-lb-skips-disabled-key-provider-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-lb-skips-disabl-f646ef34-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -15275,14 +15275,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-disabled-key-provider-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-disabl-f646ef34-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-lb-skips-disabled-key-provider-b-{{run_id}}",
+                "catwiring-rt-lb-skips-disabl-f646ef34-{{run_id}}",
                 "keys"
               ]
             },
@@ -15339,7 +15339,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-lb-skips-disabled-key-provider-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-lb-skips-disabled-key-provider-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":99},{\"provider\":\"catwiring-rt-lb-skips-disabled-key-provider-b-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-lb-skips-disabled-key-provider-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-lb-skips-disabl-b4db374c-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":99},{\"provider\":\"catwiring-rt-lb-skips-disabl-f646ef34-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -15369,7 +15369,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [lb-skips-disabled-key-provider]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-lb-skips-disabled-key-provider-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-lb-skips-disabl-f646ef34-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -15413,7 +15413,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-lb-skips-disabled-key-provider-b-{{run_id}}"
+                  "value": "catwiring-rt-lb-skips-disabl-f646ef34-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -15971,8 +15971,8 @@
                   "var ok = true, errMsg = '';",
                   "try {",
                   "  var seen = (pm.collectionVariables.get('pdist_lb-skips-disabled-key-provider') || '').split(',').filter(Boolean);",
-                  "  var only = ['catwiring-rt-lb-skips-disabled-key-provider-b-' + pm.variables.get('run_id')];",
-                  "  var never = ['catwiring-rt-lb-skips-disabled-key-provider-' + pm.variables.get('run_id')];",
+                  "  var only = ['catwiring-rt-lb-skips-disabl-f646ef34-' + pm.variables.get('run_id')];",
+                  "  var never = ['catwiring-rt-lb-skips-disabl-b4db374c-' + pm.variables.get('run_id')];",
                   "  var all = [];",
                   "  if (seen.length === 0) throw new Error('no provider observed across samples');",
                   "  seen.forEach(function (p) {",
@@ -16057,14 +16057,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-disabled-key-provider-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-disabl-b4db374c-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-lb-skips-disabled-key-provider-{{run_id}}"
+                    "catwiring-rt-lb-skips-disabl-b4db374c-{{run_id}}"
                   ]
                 }
               }
@@ -16089,14 +16089,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-disabled-key-provider-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-lb-skips-disabl-f646ef34-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-lb-skips-disabled-key-provider-b-{{run_id}}"
+                    "catwiring-rt-lb-skips-disabl-f646ef34-{{run_id}}"
                   ]
                 }
               }
@@ -16255,7 +16255,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-cross-provider-allowlist-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-cross-provider--99fa00b0-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
             }
           }
         },
@@ -16287,14 +16287,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-cross-provider-allowlist-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-cross-provider--99fa00b0-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-cross-provider-allowlist-b-{{run_id}}",
+                "catwiring-rt-cross-provider--99fa00b0-{{run_id}}",
                 "keys"
               ]
             },
@@ -16465,7 +16465,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [cross-provider-allowlist]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-cross-provider-allowlist-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-cross-provider--99fa00b0-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -16509,7 +16509,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-cross-provider-allowlist-b-{{run_id}}"
+                  "value": "catwiring-rt-cross-provider--99fa00b0-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -16631,7 +16631,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-cross-provider-allowlist-b-{{run_id}}/claude-haiku-4-5\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-cross-provider--99fa00b0-{{run_id}}/claude-haiku-4-5\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -16723,14 +16723,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-cross-provider-allowlist-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-cross-provider--99fa00b0-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-cross-provider-allowlist-b-{{run_id}}"
+                    "catwiring-rt-cross-provider--99fa00b0-{{run_id}}"
                   ]
                 }
               }
@@ -16801,7 +16801,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-cross-provider-same-model-lb-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-cross-provider--6dfb8b6b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
             }
           }
         },
@@ -16833,14 +16833,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-cross-provider-same-model-lb-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-cross-provider--6dfb8b6b-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-cross-provider-same-model-lb-{{run_id}}",
+                "catwiring-rt-cross-provider--6dfb8b6b-{{run_id}}",
                 "keys"
               ]
             },
@@ -17073,7 +17073,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-cross-provider-same-model-lb-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-cross-provider-same-model-lb-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"vertex\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"bedrock\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-cross-provider-same-model-lb-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-cross-provider--6dfb8b6b-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"vertex\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"bedrock\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -17103,7 +17103,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [cross-provider-same-model-lb]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-cross-provider-same-model-lb-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-cross-provider--6dfb8b6b-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -17147,7 +17147,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-cross-provider-same-model-lb-{{run_id}}"
+                  "value": "catwiring-rt-cross-provider--6dfb8b6b-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -17344,7 +17344,7 @@
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
-                  "  var allowedProviders = ['catwiring-rt-cross-provider-same-model-lb-' + pm.variables.get('run_id'), \"vertex\", \"bedrock\"];",
+                  "  var allowedProviders = ['catwiring-rt-cross-provider--6dfb8b6b-' + pm.variables.get('run_id'), \"vertex\", \"bedrock\"];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -17577,14 +17577,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-cross-provider-same-model-lb-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-cross-provider--6dfb8b6b-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-cross-provider-same-model-lb-{{run_id}}"
+                    "catwiring-rt-cross-provider--6dfb8b6b-{{run_id}}"
                   ]
                 }
               }
@@ -17807,7 +17807,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-fallback-cross-provider-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-fallback-cross--daeaedb9-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -17839,14 +17839,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-cross-provider-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-cross--daeaedb9-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-fallback-cross-provider-b-{{run_id}}",
+                "catwiring-rt-fallback-cross--daeaedb9-{{run_id}}",
                 "keys"
               ]
             },
@@ -17966,7 +17966,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [fallback-cross-provider]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-fallback-cross-provider-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-fallback-cross--daeaedb9-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -18010,7 +18010,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-fallback-cross-provider-b-{{run_id}}"
+                  "value": "catwiring-rt-fallback-cross--daeaedb9-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -18039,7 +18039,7 @@
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
-                  "  var allowedProviders = ['catwiring-rt-fallback-cross-provider-b-' + pm.variables.get('run_id')];",
+                  "  var allowedProviders = ['catwiring-rt-fallback-cross--daeaedb9-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
                   "  if (Boolean(ri.is_fallback) !== true) { throw new Error('is_fallback=' + ri.is_fallback); }",
                   "  var expectedPrimary = 'catwiring-rt-fallback-cross-provider-' + pm.variables.get('run_id');",
@@ -18075,7 +18075,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-fallback-cross-provider-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-fallback-cross-provider-b-{{run_id}}/gpt-4o-mini\"]}"
+              "raw": "{\"model\":\"catwiring-rt-fallback-cross-provider-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-fallback-cross--daeaedb9-{{run_id}}/gpt-4o-mini\"]}"
             }
           }
         },
@@ -18134,14 +18134,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-cross-provider-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-cross--daeaedb9-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-fallback-cross-provider-b-{{run_id}}"
+                    "catwiring-rt-fallback-cross--daeaedb9-{{run_id}}"
                   ]
                 }
               }
@@ -18212,7 +18212,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-fallback-chain-first-healthy-wins-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-fallback-chain--bc735004-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -18244,14 +18244,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-chain-first-healthy-wins-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-chain--bc735004-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-fallback-chain-first-healthy-wins-{{run_id}}",
+                "catwiring-rt-fallback-chain--bc735004-{{run_id}}",
                 "keys"
               ]
             },
@@ -18300,7 +18300,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-fallback-chain-first-healthy-wins-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-fallback-chain--5b6aa81c-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -18332,14 +18332,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-chain-first-healthy-wins-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-chain--5b6aa81c-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-fallback-chain-first-healthy-wins-b-{{run_id}}",
+                "catwiring-rt-fallback-chain--5b6aa81c-{{run_id}}",
                 "keys"
               ]
             },
@@ -18388,7 +18388,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-fallback-chain-first-healthy-wins-c-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-fallback-chain--3d678723-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -18420,14 +18420,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-chain-first-healthy-wins-c-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-chain--3d678723-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-fallback-chain-first-healthy-wins-c-{{run_id}}",
+                "catwiring-rt-fallback-chain--3d678723-{{run_id}}",
                 "keys"
               ]
             },
@@ -18463,7 +18463,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [fallback-chain-first-healthy-wins]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-fallback-chain-first-healthy-wins-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-fallback-chain--bc735004-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -18507,7 +18507,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-fallback-chain-first-healthy-wins-{{run_id}}"
+                  "value": "catwiring-rt-fallback-chain--bc735004-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -18547,7 +18547,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [fallback-chain-first-healthy-wins]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-fallback-chain-first-healthy-wins-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-fallback-chain--5b6aa81c-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -18591,7 +18591,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-fallback-chain-first-healthy-wins-b-{{run_id}}"
+                  "value": "catwiring-rt-fallback-chain--5b6aa81c-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -18631,7 +18631,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [fallback-chain-first-healthy-wins]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-fallback-chain-first-healthy-wins-c-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-fallback-chain--3d678723-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -18675,7 +18675,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-fallback-chain-first-healthy-wins-c-{{run_id}}"
+                  "value": "catwiring-rt-fallback-chain--3d678723-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -18704,10 +18704,10 @@
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
-                  "  var allowedProviders = ['catwiring-rt-fallback-chain-first-healthy-wins-c-' + pm.variables.get('run_id')];",
+                  "  var allowedProviders = ['catwiring-rt-fallback-chain--3d678723-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
                   "  if (Boolean(ri.is_fallback) !== true) { throw new Error('is_fallback=' + ri.is_fallback); }",
-                  "  var expectedPrimary = 'catwiring-rt-fallback-chain-first-healthy-wins-' + pm.variables.get('run_id');",
+                  "  var expectedPrimary = 'catwiring-rt-fallback-chain--bc735004-' + pm.variables.get('run_id');",
                   "  if (ri.primary_provider !== expectedPrimary) { throw new Error('primary_provider=' + ri.primary_provider + ' expected ' + expectedPrimary); }",
                   "  if (ri.primary_model !== \"gpt-4o-mini\") { throw new Error('primary_model=' + ri.primary_model); }",
                   "}",
@@ -18740,7 +18740,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-fallback-chain-first-healthy-wins-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-fallback-chain-first-healthy-wins-b-{{run_id}}/gpt-4o-mini\",\"catwiring-rt-fallback-chain-first-healthy-wins-c-{{run_id}}/gpt-4o-mini\"]}"
+              "raw": "{\"model\":\"catwiring-rt-fallback-chain--bc735004-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-fallback-chain--5b6aa81c-{{run_id}}/gpt-4o-mini\",\"catwiring-rt-fallback-chain--3d678723-{{run_id}}/gpt-4o-mini\"]}"
             }
           }
         },
@@ -18771,7 +18771,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [fallback-chain-first-healthy-wins]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-fallback-chain-first-healthy-wins-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-fallback-chain--bc735004-' + pm.variables.get('run_id');",
                   "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
                   "  var logs = (pm.response.json() || {}).logs || [];",
                   "  var model = \"gpt-4o-mini\";",
@@ -18806,7 +18806,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/logs?providers=catwiring-rt-fallback-chain-first-healthy-wins-{{run_id}}&limit=10",
+              "raw": "{{base_url}}/api/logs?providers=catwiring-rt-fallback-chain--bc735004-{{run_id}}&limit=10",
               "host": [
                 "{{base_url}}"
               ],
@@ -18817,7 +18817,7 @@
               "query": [
                 {
                   "key": "providers",
-                  "value": "catwiring-rt-fallback-chain-first-healthy-wins-{{run_id}}"
+                  "value": "catwiring-rt-fallback-chain--bc735004-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -18853,7 +18853,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [fallback-chain-first-healthy-wins]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-fallback-chain-first-healthy-wins-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-fallback-chain--5b6aa81c-' + pm.variables.get('run_id');",
                   "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
                   "  var logs = (pm.response.json() || {}).logs || [];",
                   "  var model = \"gpt-4o-mini\";",
@@ -18888,7 +18888,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/logs?providers=catwiring-rt-fallback-chain-first-healthy-wins-b-{{run_id}}&limit=10",
+              "raw": "{{base_url}}/api/logs?providers=catwiring-rt-fallback-chain--5b6aa81c-{{run_id}}&limit=10",
               "host": [
                 "{{base_url}}"
               ],
@@ -18899,7 +18899,7 @@
               "query": [
                 {
                   "key": "providers",
-                  "value": "catwiring-rt-fallback-chain-first-healthy-wins-b-{{run_id}}"
+                  "value": "catwiring-rt-fallback-chain--5b6aa81c-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -18935,7 +18935,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [fallback-chain-first-healthy-wins]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-fallback-chain-first-healthy-wins-c-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-fallback-chain--3d678723-' + pm.variables.get('run_id');",
                   "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
                   "  var logs = (pm.response.json() || {}).logs || [];",
                   "  var model = \"gpt-4o-mini\";",
@@ -18970,7 +18970,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/logs?providers=catwiring-rt-fallback-chain-first-healthy-wins-c-{{run_id}}&limit=10",
+              "raw": "{{base_url}}/api/logs?providers=catwiring-rt-fallback-chain--3d678723-{{run_id}}&limit=10",
               "host": [
                 "{{base_url}}"
               ],
@@ -18981,7 +18981,7 @@
               "query": [
                 {
                   "key": "providers",
-                  "value": "catwiring-rt-fallback-chain-first-healthy-wins-c-{{run_id}}"
+                  "value": "catwiring-rt-fallback-chain--3d678723-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -19014,14 +19014,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-chain-first-healthy-wins-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-chain--bc735004-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-fallback-chain-first-healthy-wins-{{run_id}}"
+                    "catwiring-rt-fallback-chain--bc735004-{{run_id}}"
                   ]
                 }
               }
@@ -19046,14 +19046,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-chain-first-healthy-wins-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-chain--5b6aa81c-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-fallback-chain-first-healthy-wins-b-{{run_id}}"
+                    "catwiring-rt-fallback-chain--5b6aa81c-{{run_id}}"
                   ]
                 }
               }
@@ -19078,14 +19078,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-chain-first-healthy-wins-c-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-chain--3d678723-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-fallback-chain-first-healthy-wins-c-{{run_id}}"
+                    "catwiring-rt-fallback-chain--3d678723-{{run_id}}"
                   ]
                 }
               }
@@ -19156,7 +19156,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-fallback-pruned-by-vk-allowlist-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-fallback-pruned-f1646a07-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -19188,14 +19188,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-pruned-by-vk-allowlist-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-pruned-f1646a07-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-fallback-pruned-by-vk-allowlist-{{run_id}}",
+                "catwiring-rt-fallback-pruned-f1646a07-{{run_id}}",
                 "keys"
               ]
             },
@@ -19244,7 +19244,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-fallback-pruned-by-vk-allowlist-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-fallback-pruned-64b2cc2f-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -19276,14 +19276,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-pruned-by-vk-allowlist-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-pruned-64b2cc2f-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-fallback-pruned-by-vk-allowlist-b-{{run_id}}",
+                "catwiring-rt-fallback-pruned-64b2cc2f-{{run_id}}",
                 "keys"
               ]
             },
@@ -19340,7 +19340,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-fallback-pruned-by-vk-allowlist-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-fallback-pruned-by-vk-allowlist-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-fallback-pruned-by-vk-allowlist-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-fallback-pruned-f1646a07-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -19370,7 +19370,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [fallback-pruned-by-vk-allowlist]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-fallback-pruned-by-vk-allowlist-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-fallback-pruned-f1646a07-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -19414,7 +19414,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-fallback-pruned-by-vk-allowlist-{{run_id}}"
+                  "value": "catwiring-rt-fallback-pruned-f1646a07-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -19454,7 +19454,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [fallback-pruned-by-vk-allowlist]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-fallback-pruned-by-vk-allowlist-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-fallback-pruned-64b2cc2f-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -19498,7 +19498,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-fallback-pruned-by-vk-allowlist-b-{{run_id}}"
+                  "value": "catwiring-rt-fallback-pruned-64b2cc2f-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -19562,7 +19562,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-fallback-pruned-by-vk-allowlist-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-fallback-pruned-by-vk-allowlist-b-{{run_id}}/gpt-4o-mini\"]}"
+              "raw": "{\"model\":\"catwiring-rt-fallback-pruned-f1646a07-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-fallback-pruned-64b2cc2f-{{run_id}}/gpt-4o-mini\"]}"
             }
           }
         },
@@ -19622,14 +19622,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-pruned-by-vk-allowlist-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-pruned-f1646a07-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-fallback-pruned-by-vk-allowlist-{{run_id}}"
+                    "catwiring-rt-fallback-pruned-f1646a07-{{run_id}}"
                   ]
                 }
               }
@@ -19654,14 +19654,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-pruned-by-vk-allowlist-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-fallback-pruned-64b2cc2f-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-fallback-pruned-by-vk-allowlist-b-{{run_id}}"
+                    "catwiring-rt-fallback-pruned-64b2cc2f-{{run_id}}"
                   ]
                 }
               }
@@ -19732,7 +19732,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-exhausted-fallback-headers-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-exhausted-fallb-2faab706-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -19764,14 +19764,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-exhausted-fallback-headers-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-exhausted-fallb-2faab706-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-exhausted-fallback-headers-{{run_id}}",
+                "catwiring-rt-exhausted-fallb-2faab706-{{run_id}}",
                 "keys"
               ]
             },
@@ -19820,7 +19820,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-exhausted-fallback-headers-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-exhausted-fallb-5467025d-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
             }
           }
         },
@@ -19852,14 +19852,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-exhausted-fallback-headers-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-exhausted-fallb-5467025d-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-exhausted-fallback-headers-b-{{run_id}}",
+                "catwiring-rt-exhausted-fallb-5467025d-{{run_id}}",
                 "keys"
               ]
             },
@@ -19895,7 +19895,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [exhausted-fallback-headers]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-exhausted-fallback-headers-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-exhausted-fallb-2faab706-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -19939,7 +19939,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-exhausted-fallback-headers-{{run_id}}"
+                  "value": "catwiring-rt-exhausted-fallb-2faab706-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -19979,7 +19979,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [exhausted-fallback-headers]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-exhausted-fallback-headers-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-exhausted-fallb-5467025d-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -20023,7 +20023,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-exhausted-fallback-headers-b-{{run_id}}"
+                  "value": "catwiring-rt-exhausted-fallb-5467025d-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -20064,7 +20064,7 @@
                   "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
                   "  var expectedSubstr = pm.variables.replaceIn(\"gpt-harness-missing-model\");",
                   "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
-                  "  var headerProvider = 'catwiring-rt-exhausted-fallback-headers-' + pm.variables.get('run_id');",
+                  "  var headerProvider = 'catwiring-rt-exhausted-fallb-2faab706-' + pm.variables.get('run_id');",
                   "  if (pm.response.headers.get('x-bifrost-routing-info-provider') !== headerProvider) { throw new Error('x-bifrost-routing-info-provider=' + pm.response.headers.get('x-bifrost-routing-info-provider') + ' expected ' + headerProvider); }",
                   "  var bannedPrefix = \"anthropic-\";",
                   "  pm.response.headers.each(function (h) { if (String(h.key).toLowerCase().indexOf(bannedPrefix) === 0) { throw new Error('response carries header ' + h.key + ': ' + h.value); } });",
@@ -20098,7 +20098,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-exhausted-fallback-headers-{{run_id}}/gpt-harness-missing-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-exhausted-fallback-headers-b-{{run_id}}/claude-harness-missing-model\"]}"
+              "raw": "{\"model\":\"catwiring-rt-exhausted-fallb-2faab706-{{run_id}}/gpt-harness-missing-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-exhausted-fallb-5467025d-{{run_id}}/claude-harness-missing-model\"]}"
             }
           }
         },
@@ -20131,7 +20131,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
                   "  var logs = (pm.response.json() || {}).logs || [];",
-                  "  var providerName = 'catwiring-rt-exhausted-fallback-headers-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-exhausted-fallb-5467025d-' + pm.variables.get('run_id');",
                   "  var row = logs.filter(function (l) { return l.provider === providerName && l.fallback_index === 1; })[0];",
                   "  if (!row) { throw new Error('no fallback attempt on ' + providerName + ' at index 1 among ' + JSON.stringify(logs.map(function (l) { return [l.provider, l.fallback_index, l.status]; }))); }",
                   "  if (row.status !== \"error\") { throw new Error('fallback attempt status=' + row.status); }",
@@ -20208,7 +20208,7 @@
                   "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
                   "  var expectedSubstr = pm.variables.replaceIn(\"gpt-harness-missing-model\");",
                   "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
-                  "  var headerProvider = 'catwiring-rt-exhausted-fallback-headers-' + pm.variables.get('run_id');",
+                  "  var headerProvider = 'catwiring-rt-exhausted-fallb-2faab706-' + pm.variables.get('run_id');",
                   "  if (pm.response.headers.get('x-bifrost-routing-info-provider') !== headerProvider) { throw new Error('x-bifrost-routing-info-provider=' + pm.response.headers.get('x-bifrost-routing-info-provider') + ' expected ' + headerProvider); }",
                   "  var bannedPrefix = \"anthropic-\";",
                   "  pm.response.headers.each(function (h) { if (String(h.key).toLowerCase().indexOf(bannedPrefix) === 0) { throw new Error('response carries header ' + h.key + ': ' + h.value); } });",
@@ -20243,7 +20243,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-exhausted-fallback-headers-{{run_id}}/gpt-harness-missing-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-exhausted-fallback-headers-b-{{run_id}}/claude-harness-missing-model\"]}"
+              "raw": "{\"model\":\"catwiring-rt-exhausted-fallb-2faab706-{{run_id}}/gpt-harness-missing-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-exhausted-fallb-5467025d-{{run_id}}/claude-harness-missing-model\"]}"
             }
           }
         },
@@ -20276,7 +20276,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
                   "  var logs = (pm.response.json() || {}).logs || [];",
-                  "  var providerName = 'catwiring-rt-exhausted-fallback-headers-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-exhausted-fallb-5467025d-' + pm.variables.get('run_id');",
                   "  var row = logs.filter(function (l) { return l.provider === providerName && l.fallback_index === 1; })[0];",
                   "  if (!row) { throw new Error('no fallback attempt on ' + providerName + ' at index 1 among ' + JSON.stringify(logs.map(function (l) { return [l.provider, l.fallback_index, l.status]; }))); }",
                   "  if (row.status !== \"error\") { throw new Error('fallback attempt status=' + row.status); }",
@@ -20349,14 +20349,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-exhausted-fallback-headers-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-exhausted-fallb-2faab706-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-exhausted-fallback-headers-{{run_id}}"
+                    "catwiring-rt-exhausted-fallb-2faab706-{{run_id}}"
                   ]
                 }
               }
@@ -20381,14 +20381,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-exhausted-fallback-headers-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-exhausted-fallb-5467025d-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-exhausted-fallback-headers-b-{{run_id}}"
+                    "catwiring-rt-exhausted-fallb-5467025d-{{run_id}}"
                   ]
                 }
               }
@@ -20459,7 +20459,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-anthropic-route-95c28a4a-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -20491,14 +20491,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-anthropic-route-95c28a4a-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}",
+                "catwiring-rt-anthropic-route-95c28a4a-{{run_id}}",
                 "keys"
               ]
             },
@@ -20547,7 +20547,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-anthropic-route-b987eac9-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -20579,14 +20579,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-anthropic-route-b987eac9-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}",
+                "catwiring-rt-anthropic-route-b987eac9-{{run_id}}",
                 "keys"
               ]
             },
@@ -20622,7 +20622,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [anthropic-route-catalog-candidates]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-anthropic-route-catalog-candidates-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-anthropic-route-95c28a4a-' + pm.variables.get('run_id');",
                   "  var expected = [\"catwiring-mce04-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -20666,7 +20666,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}"
+                  "value": "catwiring-rt-anthropic-route-95c28a4a-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -20706,7 +20706,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [anthropic-route-catalog-candidates]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-anthropic-route-catalog-candidates-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-anthropic-route-b987eac9-' + pm.variables.get('run_id');",
                   "  var expected = [\"catwiring-mce04-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -20750,7 +20750,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}"
+                  "value": "catwiring-rt-anthropic-route-b987eac9-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -20789,7 +20789,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  if (body.type !== 'message' || !Array.isArray(body.content) || body.content.length === 0) { throw new Error('not a Messages-shaped answer: ' + pm.response.text()); }",
-                  "  var allowedProviders = ['catwiring-rt-anthropic-route-catalog-candidates-' + pm.variables.get('run_id'), 'catwiring-rt-anthropic-route-catalog-candidates-b-' + pm.variables.get('run_id')];",
+                  "  var allowedProviders = ['catwiring-rt-anthropic-route-95c28a4a-' + pm.variables.get('run_id'), 'catwiring-rt-anthropic-route-b987eac9-' + pm.variables.get('run_id')];",
                   "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
                   "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
                   "}",
@@ -20856,7 +20856,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
                   "  var row = pm.response.json() || {};",
                   "  var trail = row.routing_engine_logs || '';",
-                  "  var expected = [\"[model-catalog]\",\"No provider specified for model catwiring-mce04-{{run_id}}, found 2 options in model catalog: [\",\"catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}\",\"catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}\"].map(function (s) { return pm.variables.replaceIn(s); });",
+                  "  var expected = [\"[model-catalog]\",\"No provider specified for model catwiring-mce04-{{run_id}}, found 2 options in model catalog: [\",\"catwiring-rt-anthropic-route-95c28a4a-{{run_id}}\",\"catwiring-rt-anthropic-route-b987eac9-{{run_id}}\"].map(function (s) { return pm.variables.replaceIn(s); });",
                   "  expected.forEach(function (s) {",
                   "    if (String(trail).indexOf(s) < 0) { throw new Error('routing_engine_logs missing ' + JSON.stringify(s) + '; got ' + JSON.stringify(trail)); }",
                   "  });",
@@ -20923,14 +20923,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-anthropic-route-95c28a4a-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}"
+                    "catwiring-rt-anthropic-route-95c28a4a-{{run_id}}"
                   ]
                 }
               }
@@ -20955,14 +20955,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-anthropic-route-b987eac9-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}"
+                    "catwiring-rt-anthropic-route-b987eac9-{{run_id}}"
                   ]
                 }
               }
@@ -21033,7 +21033,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-vk-auto-attached-fallback-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-vk-auto-attache-cb252f6d-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -21065,14 +21065,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-vk-auto-attached-fallback-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-vk-auto-attache-cb252f6d-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-vk-auto-attached-fallback-{{run_id}}",
+                "catwiring-rt-vk-auto-attache-cb252f6d-{{run_id}}",
                 "keys"
               ]
             },
@@ -21121,7 +21121,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-vk-auto-attached-fallback-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-vk-auto-attache-a2937163-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -21153,14 +21153,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-vk-auto-attached-fallback-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-vk-auto-attache-a2937163-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-vk-auto-attached-fallback-b-{{run_id}}",
+                "catwiring-rt-vk-auto-attache-a2937163-{{run_id}}",
                 "keys"
               ]
             },
@@ -21217,7 +21217,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-vk-auto-attached-fallback-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-vk-auto-attached-fallback-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":100},{\"provider\":\"catwiring-rt-vk-auto-attached-fallback-b-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-vk-auto-attached-fallback-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-vk-auto-attache-cb252f6d-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":100},{\"provider\":\"catwiring-rt-vk-auto-attache-a2937163-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -21247,7 +21247,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [vk-auto-attached-fallback]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-vk-auto-attached-fallback-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-vk-auto-attache-cb252f6d-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -21291,7 +21291,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-vk-auto-attached-fallback-{{run_id}}"
+                  "value": "catwiring-rt-vk-auto-attache-cb252f6d-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -21331,7 +21331,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [vk-auto-attached-fallback]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-vk-auto-attached-fallback-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-vk-auto-attache-a2937163-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -21375,7 +21375,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-vk-auto-attached-fallback-b-{{run_id}}"
+                  "value": "catwiring-rt-vk-auto-attache-a2937163-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -21721,7 +21721,7 @@
                   "var ok = true, errMsg = '';",
                   "try {",
                   "  var seen = (pm.collectionVariables.get('pdist_vk-auto-attached-fallback') || '').split(',').filter(Boolean);",
-                  "  var only = ['catwiring-rt-vk-auto-attached-fallback-b-' + pm.variables.get('run_id')];",
+                  "  var only = ['catwiring-rt-vk-auto-attache-a2937163-' + pm.variables.get('run_id')];",
                   "  var never = [];",
                   "  var all = [];",
                   "  if (seen.length === 0) throw new Error('no provider observed across samples');",
@@ -21807,14 +21807,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-vk-auto-attached-fallback-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-vk-auto-attache-cb252f6d-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-vk-auto-attached-fallback-{{run_id}}"
+                    "catwiring-rt-vk-auto-attache-cb252f6d-{{run_id}}"
                   ]
                 }
               }
@@ -21839,14 +21839,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-vk-auto-attached-fallback-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-vk-auto-attache-a2937163-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-vk-auto-attached-fallback-b-{{run_id}}"
+                    "catwiring-rt-vk-auto-attache-a2937163-{{run_id}}"
                   ]
                 }
               }
@@ -22719,7 +22719,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-vk-allowed-models-exclude-provider-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-vk-allowed-mode-f76e74e4-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -22751,14 +22751,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-vk-allowed-models-exclude-provider-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-vk-allowed-mode-f76e74e4-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-vk-allowed-models-exclude-provider-{{run_id}}",
+                "catwiring-rt-vk-allowed-mode-f76e74e4-{{run_id}}",
                 "keys"
               ]
             },
@@ -22807,7 +22807,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-vk-allowed-models-exclude-provider-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-vk-allowed-mode-e1e20e77-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -22839,14 +22839,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-vk-allowed-models-exclude-provider-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-vk-allowed-mode-e1e20e77-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-vk-allowed-models-exclude-provider-b-{{run_id}}",
+                "catwiring-rt-vk-allowed-mode-e1e20e77-{{run_id}}",
                 "keys"
               ]
             },
@@ -22903,7 +22903,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-vk-allowed-models-exclude-provider-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-vk-allowed-models-exclude-provider-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"gpt-4o-mini\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"catwiring-rt-vk-allowed-models-exclude-provider-b-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"gpt-4o\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-vk-allowed-models-exclude-provider-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-vk-allowed-mode-f76e74e4-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"gpt-4o-mini\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"catwiring-rt-vk-allowed-mode-e1e20e77-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"gpt-4o\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -22933,7 +22933,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [vk-allowed-models-exclude-provider]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-vk-allowed-models-exclude-provider-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-vk-allowed-mode-f76e74e4-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -22977,7 +22977,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-vk-allowed-models-exclude-provider-{{run_id}}"
+                  "value": "catwiring-rt-vk-allowed-mode-f76e74e4-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -23017,7 +23017,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [vk-allowed-models-exclude-provider]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-vk-allowed-models-exclude-provider-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-vk-allowed-mode-e1e20e77-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -23061,7 +23061,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-vk-allowed-models-exclude-provider-b-{{run_id}}"
+                  "value": "catwiring-rt-vk-allowed-mode-e1e20e77-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -23619,8 +23619,8 @@
                   "var ok = true, errMsg = '';",
                   "try {",
                   "  var seen = (pm.collectionVariables.get('pdist_vk-allowed-models-exclude-provider') || '').split(',').filter(Boolean);",
-                  "  var only = ['catwiring-rt-vk-allowed-models-exclude-provider-' + pm.variables.get('run_id')];",
-                  "  var never = ['catwiring-rt-vk-allowed-models-exclude-provider-b-' + pm.variables.get('run_id')];",
+                  "  var only = ['catwiring-rt-vk-allowed-mode-f76e74e4-' + pm.variables.get('run_id')];",
+                  "  var never = ['catwiring-rt-vk-allowed-mode-e1e20e77-' + pm.variables.get('run_id')];",
                   "  var all = [];",
                   "  if (seen.length === 0) throw new Error('no provider observed across samples');",
                   "  seen.forEach(function (p) {",
@@ -23742,7 +23742,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
                   "  var row = pm.response.json() || {};",
                   "  var trail = row.routing_engine_logs || '';",
-                  "  var expected = [\"Provider catwiring-rt-vk-allowed-models-exclude-provider-b-{{run_id}} excluded: model gpt-4o-mini is not permitted\",\"(from 1 weighted:\"].map(function (s) { return pm.variables.replaceIn(s); });",
+                  "  var expected = [\"Provider catwiring-rt-vk-allowed-mode-e1e20e77-{{run_id}} excluded: model gpt-4o-mini is not permitted\",\"(from 1 weighted:\"].map(function (s) { return pm.variables.replaceIn(s); });",
                   "  expected.forEach(function (s) {",
                   "    if (String(trail).indexOf(s) < 0) { throw new Error('routing_engine_logs missing ' + JSON.stringify(s) + '; got ' + JSON.stringify(trail)); }",
                   "  });",
@@ -23842,14 +23842,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-vk-allowed-models-exclude-provider-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-vk-allowed-mode-f76e74e4-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-vk-allowed-models-exclude-provider-{{run_id}}"
+                    "catwiring-rt-vk-allowed-mode-f76e74e4-{{run_id}}"
                   ]
                 }
               }
@@ -23874,14 +23874,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-vk-allowed-models-exclude-provider-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-vk-allowed-mode-e1e20e77-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-vk-allowed-models-exclude-provider-b-{{run_id}}"
+                    "catwiring-rt-vk-allowed-mode-e1e20e77-{{run_id}}"
                   ]
                 }
               }
@@ -23952,7 +23952,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-named-provider-skips-load-balancing-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-named-provider--24a03784-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -23984,14 +23984,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-named-provider-skips-load-balancing-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-named-provider--24a03784-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-named-provider-skips-load-balancing-{{run_id}}",
+                "catwiring-rt-named-provider--24a03784-{{run_id}}",
                 "keys"
               ]
             },
@@ -24040,7 +24040,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-named-provider--3d6de299-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -24072,14 +24072,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-named-provider--3d6de299-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}}",
+                "catwiring-rt-named-provider--3d6de299-{{run_id}}",
                 "keys"
               ]
             },
@@ -24136,7 +24136,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-named-provider-skips-load-balancing-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-named-provider-skips-load-balancing-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-named-provider-skips-load-balancing-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-named-provider--24a03784-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1},{\"provider\":\"catwiring-rt-named-provider--3d6de299-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -24166,7 +24166,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [named-provider-skips-load-balancing]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-named-provider-skips-load-balancing-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-named-provider--24a03784-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -24210,7 +24210,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-named-provider-skips-load-balancing-{{run_id}}"
+                  "value": "catwiring-rt-named-provider--24a03784-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -24250,7 +24250,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [named-provider-skips-load-balancing]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-named-provider-skips-load-balancing-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-named-provider--3d6de299-' + pm.variables.get('run_id');",
                   "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -24294,7 +24294,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}}"
+                  "value": "catwiring-rt-named-provider--3d6de299-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -24334,7 +24334,7 @@
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
-                  "  var allowedProviders = ['catwiring-rt-named-provider-skips-load-balancing-b-' + pm.variables.get('run_id')];",
+                  "  var allowedProviders = ['catwiring-rt-named-provider--3d6de299-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
                   "  if (Boolean(ri.is_fallback) !== false) { throw new Error('is_fallback=' + ri.is_fallback); }",
                   "}",
@@ -24371,7 +24371,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-named-provider--3d6de299-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -24405,7 +24405,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
                   "  var row = pm.response.json() || {};",
                   "  var trail = row.routing_engine_logs || '';",
-                  "  var expected = [\"Skipping load balancing for model gpt-4o-mini: provider catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}} already set\"].map(function (s) { return pm.variables.replaceIn(s); });",
+                  "  var expected = [\"Skipping load balancing for model gpt-4o-mini: provider catwiring-rt-named-provider--3d6de299-{{run_id}} already set\"].map(function (s) { return pm.variables.replaceIn(s); });",
                   "  expected.forEach(function (s) {",
                   "    if (String(trail).indexOf(s) < 0) { throw new Error('routing_engine_logs missing ' + JSON.stringify(s) + '; got ' + JSON.stringify(trail)); }",
                   "  });",
@@ -24475,7 +24475,7 @@
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
-                  "  var allowedProviders = ['catwiring-rt-named-provider-skips-load-balancing-b-' + pm.variables.get('run_id')];",
+                  "  var allowedProviders = ['catwiring-rt-named-provider--3d6de299-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
                   "  if (Boolean(ri.is_fallback) !== false) { throw new Error('is_fallback=' + ri.is_fallback); }",
                   "}",
@@ -24508,7 +24508,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-named-provider--3d6de299-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -24542,7 +24542,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
                   "  var row = pm.response.json() || {};",
                   "  var trail = row.routing_engine_logs || '';",
-                  "  var expected = [\"Skipping load balancing for model gpt-4o-mini: provider catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}} already set\"].map(function (s) { return pm.variables.replaceIn(s); });",
+                  "  var expected = [\"Skipping load balancing for model gpt-4o-mini: provider catwiring-rt-named-provider--3d6de299-{{run_id}} already set\"].map(function (s) { return pm.variables.replaceIn(s); });",
                   "  expected.forEach(function (s) {",
                   "    if (String(trail).indexOf(s) < 0) { throw new Error('routing_engine_logs missing ' + JSON.stringify(s) + '; got ' + JSON.stringify(trail)); }",
                   "  });",
@@ -24642,14 +24642,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-named-provider-skips-load-balancing-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-named-provider--24a03784-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-named-provider-skips-load-balancing-{{run_id}}"
+                    "catwiring-rt-named-provider--24a03784-{{run_id}}"
                   ]
                 }
               }
@@ -24674,14 +24674,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-named-provider--3d6de299-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}}"
+                    "catwiring-rt-named-provider--3d6de299-{{run_id}}"
                   ]
                 }
               }
@@ -24752,7 +24752,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-vk-weight-update-validation-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-vk-weight-updat-1a84157b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -24784,14 +24784,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-vk-weight-update-validation-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-vk-weight-updat-1a84157b-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-vk-weight-update-validation-{{run_id}}",
+                "catwiring-rt-vk-weight-updat-1a84157b-{{run_id}}",
                 "keys"
               ]
             },
@@ -24848,7 +24848,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-vk-weight-update-validation-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-vk-weight-update-validation-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-vk-weight-update-validation-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-vk-weight-updat-1a84157b-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -24862,7 +24862,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var pcIds = JSON.parse(pm.collectionVariables.get('vkpc_vk-weight-update-validation') || '{}');",
-                  "pm.request.body.update(JSON.stringify({ provider_configs: [{ provider: 'catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id'), allowed_models: [\"*\"], key_ids: [\"*\"], id: pcIds['catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id')] != null ? pcIds['catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id')] : undefined, weight: -1 }] }));"
+                  "pm.request.body.update(JSON.stringify({ provider_configs: [{ provider: 'catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id'), allowed_models: [\"*\"], key_ids: [\"*\"], id: pcIds['catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id')] != null ? pcIds['catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id')] : undefined, weight: -1 }] }));"
                 ]
               }
             },
@@ -24920,7 +24920,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('get vk status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var vk = (pm.response.json() || {}).virtual_key || {};",
-                  "  var name = 'catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id');",
+                  "  var name = 'catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id');",
                   "  var pc = (vk.provider_configs || []).filter(function (c) { return c.provider === name; })[0];",
                   "  if (!pc) { throw new Error('no provider config for ' + name + ' in ' + JSON.stringify(vk.provider_configs)); }",
                   "  var want = 1;",
@@ -24962,7 +24962,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var pcIds = JSON.parse(pm.collectionVariables.get('vkpc_vk-weight-update-validation') || '{}');",
-                  "pm.request.body.update(JSON.stringify({ provider_configs: [{ provider: 'catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id'), allowed_models: [\"*\"], key_ids: [\"*\"], id: pcIds['catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id')] != null ? pcIds['catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id')] : undefined, weight: 0 }] }));"
+                  "pm.request.body.update(JSON.stringify({ provider_configs: [{ provider: 'catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id'), allowed_models: [\"*\"], key_ids: [\"*\"], id: pcIds['catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id')] != null ? pcIds['catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id')] : undefined, weight: 0 }] }));"
                 ]
               }
             },
@@ -25019,7 +25019,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('get vk status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var vk = (pm.response.json() || {}).virtual_key || {};",
-                  "  var name = 'catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id');",
+                  "  var name = 'catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id');",
                   "  var pc = (vk.provider_configs || []).filter(function (c) { return c.provider === name; })[0];",
                   "  if (!pc) { throw new Error('no provider config for ' + name + ' in ' + JSON.stringify(vk.provider_configs)); }",
                   "  var want = 0;",
@@ -25061,7 +25061,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var pcIds = JSON.parse(pm.collectionVariables.get('vkpc_vk-weight-update-validation') || '{}');",
-                  "pm.request.body.update(JSON.stringify({ provider_configs: [{ provider: 'catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id'), allowed_models: [\"*\"], key_ids: [\"*\"], id: pcIds['catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id')] != null ? pcIds['catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id')] : undefined, weight: 0.5 }] }));"
+                  "pm.request.body.update(JSON.stringify({ provider_configs: [{ provider: 'catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id'), allowed_models: [\"*\"], key_ids: [\"*\"], id: pcIds['catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id')] != null ? pcIds['catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id')] : undefined, weight: 0.5 }] }));"
                 ]
               }
             },
@@ -25118,7 +25118,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('get vk status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var vk = (pm.response.json() || {}).virtual_key || {};",
-                  "  var name = 'catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id');",
+                  "  var name = 'catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id');",
                   "  var pc = (vk.provider_configs || []).filter(function (c) { return c.provider === name; })[0];",
                   "  if (!pc) { throw new Error('no provider config for ' + name + ' in ' + JSON.stringify(vk.provider_configs)); }",
                   "  var want = 0.5;",
@@ -25160,7 +25160,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var pcIds = JSON.parse(pm.collectionVariables.get('vkpc_vk-weight-update-validation') || '{}');",
-                  "pm.request.body.update(JSON.stringify({ provider_configs: [{ provider: 'catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id'), allowed_models: [\"*\"], key_ids: [\"*\"], id: pcIds['catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id')] != null ? pcIds['catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id')] : undefined, weight: null }] }));"
+                  "pm.request.body.update(JSON.stringify({ provider_configs: [{ provider: 'catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id'), allowed_models: [\"*\"], key_ids: [\"*\"], id: pcIds['catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id')] != null ? pcIds['catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id')] : undefined, weight: null }] }));"
                 ]
               }
             },
@@ -25217,7 +25217,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('get vk status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var vk = (pm.response.json() || {}).virtual_key || {};",
-                  "  var name = 'catwiring-rt-vk-weight-update-validation-' + pm.variables.get('run_id');",
+                  "  var name = 'catwiring-rt-vk-weight-updat-1a84157b-' + pm.variables.get('run_id');",
                   "  var pc = (vk.provider_configs || []).filter(function (c) { return c.provider === name; })[0];",
                   "  if (!pc) { throw new Error('no provider config for ' + name + ' in ' + JSON.stringify(vk.provider_configs)); }",
                   "  var want = null;",
@@ -25305,14 +25305,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-vk-weight-update-validation-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-vk-weight-updat-1a84157b-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-vk-weight-update-validation-{{run_id}}"
+                    "catwiring-rt-vk-weight-updat-1a84157b-{{run_id}}"
                   ]
                 }
               }
@@ -27002,7 +27002,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-vk-wildcard-bounded-by-key-gate-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-vk-wildcard-bou-fe1d22ad-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -27034,14 +27034,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-vk-wildcard-bounded-by-key-gate-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-vk-wildcard-bou-fe1d22ad-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-vk-wildcard-bounded-by-key-gate-{{run_id}}",
+                "catwiring-rt-vk-wildcard-bou-fe1d22ad-{{run_id}}",
                 "keys"
               ]
             },
@@ -27098,7 +27098,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-vk-wildcard-bounded-by-key-gate-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-vk-wildcard-bounded-by-key-gate-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-vk-wildcard-bounded-by-key-gate-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-vk-wildcard-bou-fe1d22ad-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -27128,7 +27128,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [vk-wildcard-bounded-by-key-gate]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-vk-wildcard-bounded-by-key-gate-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-vk-wildcard-bou-fe1d22ad-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -27172,7 +27172,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-vk-wildcard-bounded-by-key-gate-{{run_id}}"
+                  "value": "catwiring-rt-vk-wildcard-bou-fe1d22ad-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -27237,7 +27237,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-vk-wildcard-bounded-by-key-gate-{{run_id}}/gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-vk-wildcard-bou-fe1d22ad-{{run_id}}/gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -27297,14 +27297,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-vk-wildcard-bounded-by-key-gate-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-vk-wildcard-bou-fe1d22ad-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-vk-wildcard-bounded-by-key-gate-{{run_id}}"
+                    "catwiring-rt-vk-wildcard-bou-fe1d22ad-{{run_id}}"
                   ]
                 }
               }
@@ -27375,7 +27375,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-catalog-gate-blocks-no-vk-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-catalog-gate-bl-bf2b37ee-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -27407,14 +27407,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-catalog-gate-blocks-no-vk-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-catalog-gate-bl-bf2b37ee-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-catalog-gate-blocks-no-vk-{{run_id}}",
+                "catwiring-rt-catalog-gate-bl-bf2b37ee-{{run_id}}",
                 "keys"
               ]
             },
@@ -27450,7 +27450,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [catalog-gate-blocks-no-vk]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-catalog-gate-blocks-no-vk-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-catalog-gate-bl-bf2b37ee-' + pm.variables.get('run_id');",
                   "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -27494,7 +27494,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-catalog-gate-blocks-no-vk-{{run_id}}"
+                  "value": "catwiring-rt-catalog-gate-bl-bf2b37ee-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -27554,7 +27554,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-catalog-gate-blocks-no-vk-{{run_id}}/gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-catalog-gate-bl-bf2b37ee-{{run_id}}/gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -27581,14 +27581,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-catalog-gate-blocks-no-vk-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-catalog-gate-bl-bf2b37ee-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-catalog-gate-blocks-no-vk-{{run_id}}"
+                    "catwiring-rt-catalog-gate-bl-bf2b37ee-{{run_id}}"
                   ]
                 }
               }
@@ -27659,7 +27659,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-alias-whitelisted-by-name-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-rt-alias-whitelist-1c4aab5d-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -27691,14 +27691,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-alias-whitelisted-by-name-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-rt-alias-whitelist-1c4aab5d-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-alias-whitelisted-by-name-{{run_id}}",
+                "catwiring-rt-alias-whitelist-1c4aab5d-{{run_id}}",
                 "keys"
               ]
             },
@@ -27755,7 +27755,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"catwiring-rtvk-alias-whitelisted-by-name-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-alias-whitelisted-by-name-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"catwiring-alias-{{run_id}}\"],\"blacklisted_models\":[],\"weight\":1}]}"
+              "raw": "{\"name\":\"catwiring-rtvk-alias-whitelisted-by-name-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-alias-whitelist-1c4aab5d-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"catwiring-alias-{{run_id}}\"],\"blacklisted_models\":[],\"weight\":1}]}"
             }
           }
         },
@@ -27785,7 +27785,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete vk [alias-whitelisted-by-name]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-alias-whitelisted-by-name-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-alias-whitelist-1c4aab5d-' + pm.variables.get('run_id');",
                   "  var expected = [\"catwiring-alias-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
@@ -27829,7 +27829,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-alias-whitelisted-by-name-{{run_id}}"
+                  "value": "catwiring-rt-alias-whitelist-1c4aab5d-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -27858,7 +27858,7 @@
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
-                  "  var providerName = 'catwiring-rt-alias-whitelisted-by-name-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-alias-whitelist-1c4aab5d-' + pm.variables.get('run_id');",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
                   "  if (!ri.resolved_key_alias || ri.resolved_key_alias.model_id !== \"gpt-4o-mini\") { throw new Error('resolved_key_alias=' + JSON.stringify(ri.resolved_key_alias)); }",
                   "}",
@@ -27895,7 +27895,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-alias-whitelisted-by-name-{{run_id}}/catwiring-alias-{{run_id}}\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+              "raw": "{\"model\":\"catwiring-rt-alias-whitelist-1c4aab5d-{{run_id}}/catwiring-alias-{{run_id}}\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -27955,14 +27955,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-alias-whitelisted-by-name-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-alias-whitelist-1c4aab5d-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-alias-whitelisted-by-name-{{run_id}}"
+                    "catwiring-rt-alias-whitelist-1c4aab5d-{{run_id}}"
                   ]
                 }
               }
