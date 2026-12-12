@@ -403,6 +403,14 @@ CloudflareKeyConfig:
   required:
     - account_id
 
+CoreWeaveForgeKeyConfig:
+  type: object
+  description: CoreWeave Forge-specific key configuration
+  properties:
+    project:
+      type: string
+      description: CoreWeave "<team>/<project>" to bill usage to, sent as the OpenAI-Project header. When omitted, Forge bills the default team and project "inference".
+
 VLLMKeyConfig:
   type: object
   description: vLLM-specific key configuration for per-key routing to different vLLM instances
@@ -558,6 +566,8 @@ Key:
       $ref: '#/GithubCopilotKeyConfig'
     cloudflare_key_config:
       $ref: '#/CloudflareKeyConfig'
+    coreweave_forge_key_config:
+      $ref: '#/CoreWeaveForgeKeyConfig'
     replicate_key_config:
       $ref: '#/ReplicateKeyConfig'
     oauth_key_config:
