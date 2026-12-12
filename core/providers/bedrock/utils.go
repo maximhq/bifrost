@@ -3598,6 +3598,10 @@ var (
 	bedrockConverseGLMEffortLevels = &schemas.EffortControl{
 		Levels: []string{"low", "medium", "high", "xhigh", "max"},
 	}
+	// Amazon Ergo cannot turn reasoning off and rejects "minimal".
+	bedrockConverseErgoEffortLevels = &schemas.EffortControl{
+		Levels: []string{"low", "medium", "high", "xhigh", "max"},
+	}
 )
 
 // resolveConverseReasoningEffort resolves the field shape and effort policy for
@@ -3607,6 +3611,7 @@ var (
 // Verified against bedrock-runtime: gpt-5.6 accepts the nested reasoning.effort
 // field and rejects Nova's reasoningConfig outright. Grok accepts both shapes
 // but honors only the nested field, so Nova's shape cannot disable reasoning.
+// Amazon Ergo takes the nested field too.
 // GLM ignores the nested field but honors flat reasoning_effort, as do Kimi
 // K3.1 and K2.5.
 // DeepSeek R1 fails on any additionalModelRequestFields, and DeepSeek V3.2,
@@ -3631,6 +3636,8 @@ func resolveConverseReasoningEffort(ctx *schemas.BifrostContext, caps schemas.Mo
 	// Match canonical families first: an OpenAI-looking alias key must not override its target.
 	case schemas.IsOpenAIModelFamily(ctx, caps.Model()):
 		return converseEffortConfig{field: "reasoning", levels: bedrockConverseOpenAIEffortLevels, canDisable: true}
+	case schemas.IsAmazonErgoModel(caps.Model()):
+		return converseEffortConfig{field: "reasoning", levels: bedrockConverseErgoEffortLevels}
 	default:
 		return converseEffortConfig{}
 	}
