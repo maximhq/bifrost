@@ -1250,6 +1250,7 @@ func TestNetworkConfig_ListModelsTimeout(t *testing.T) {
 	cfgOverflow.CheckAndSetDefaults()
 	assert.Equal(t, ListModelsTimeoutUpperBoundSeconds, cfgOverflow.NetworkConfig.ListModelsTimeoutInSeconds)
 
+	// Whole-valued JSON numbers (12 and 12.0) must both decode to 12 while fractional values (12.5) must fail.
 	for _, tc := range []struct {
 		name    string
 		payload string
@@ -1257,6 +1258,7 @@ func TestNetworkConfig_ListModelsTimeout(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "integer 12", payload: `{"list_models_timeout_in_seconds":12}`, want: 12},
+		{name: "whole float 12.0", payload: `{"list_models_timeout_in_seconds":12.0}`, want: 12},
 		{name: "fractional 12.5", payload: `{"list_models_timeout_in_seconds":12.5}`, wantErr: true},
 		{name: "string 12", payload: `{"list_models_timeout_in_seconds":"12"}`, wantErr: true},
 		{name: "null", payload: `{"list_models_timeout_in_seconds":null}`, want: 0},

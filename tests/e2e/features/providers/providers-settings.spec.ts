@@ -391,7 +391,7 @@ test.describe("Provider Settings", () => {
         await openNetworkTab();
         await expect(page.getByTestId("network-config-list-models-timeout-input")).toHaveValue("10");
 
-        // Clear the field and save to restore the 5-second default after reload
+        // Clear the field and save to reset to the core default after reload
         const reloadedInput = page.getByTestId("network-config-list-models-timeout-input");
         await reloadedInput.click();
         await reloadedInput.fill("");
@@ -401,12 +401,14 @@ test.describe("Provider Settings", () => {
 
         await page.reload();
         await openNetworkTab();
-        await expect(page.getByTestId("network-config-list-models-timeout-input")).toHaveValue("5");
+        const resetInput = page.getByTestId("network-config-list-models-timeout-input");
+        await expect(resetInput).toHaveValue("");
+        await expect(resetInput).toHaveAttribute("placeholder", "10");
       } finally {
         await openNetworkTab();
         const cleanupInput = page.getByTestId("network-config-list-models-timeout-input");
         if ((await cleanupInput.inputValue()) !== originalValue) {
-          await providerSettingsPage.fillNumberInput(cleanupInput, originalValue || "5");
+          await providerSettingsPage.fillNumberInput(cleanupInput, originalValue);
           await providerSettingsPage.saveNetworkConfig();
         }
       }
