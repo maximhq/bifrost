@@ -1520,7 +1520,7 @@ func TestCommitPoint_ProviderCreateRollback(t *testing.T) {
 	}{
 		{"rollback removes the provider", false, nil, false},
 		{"rollback fails so the provider stays", true, nil, true},
-		{"rollback removes the provider, then fails", false, &lib.SavedNotAppliedError{Err: errCommitPointInjected}, false},
+		{"delete reports a post-commit error", false, &lib.SavedNotAppliedError{Err: errCommitPointInjected}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			SetLogger(&mockLogger{})
@@ -1558,6 +1558,102 @@ func TestCommitPoint_ProviderCreateRollback(t *testing.T) {
 			if tc.wantRecorded {
 				requireNoSecret(t, changes[0], commitPointProxySecret)
 			}
+		})
+	}
+}
+
+// rollbackProbeStore injects a linked virtual key before the compensating delete.
+type rollbackProbeStore struct {
+	configstore.ConfigStore
+	inserted bool
+	remove   func(context.Context, schemas.ModelProvider) error
+}
+
+func (s *rollbackProbeStore) AddProvider(ctx context.Context, p schemas.ModelProvider, config configstore.ProviderConfig, tx ...*gorm.DB) error {
+	err := s.ConfigStore.AddProvider(ctx, p, config, tx...)
+	s.inserted = err == nil
+	return err
+}
+
+func (s *rollbackProbeStore) DeleteProvider(ctx context.Context, p schemas.ModelProvider, tx ...*gorm.DB) error {
+	return s.remove(ctx, p)
+}
+
+func TestCommitPoint_ProviderCreateRollbackLinkedRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		alreadyDeleted, exhaust bool
+	}{
+		{"linked read recovers on retry", false, false},
+		{"delete commits but linked reads fail", false, true},
+		{"another writer deleted the row and linked reads fail", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := &errorRecordingLogger{}
+			SetLogger(log)
+			lib.SetLogger(&mockLogger{})
+			cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
+			dbStore := cfg.ConfigStore
+			probe := &rollbackProbeStore{ConfigStore: dbStore}
+			cfg.ConfigStore = probe
+			ctx := newTestRequestCtx(string(commitPointProviderBody(t)))
+			armed, sawFirstRead := false, false
+			reads := 0
+			require.NoError(t, dbStore.DB().Callback().Query().Before("gorm:query").Register("test:provider_rollback_reads", func(tx *gorm.DB) {
+				if probe.inserted && !sawFirstRead {
+					sawFirstRead = true
+					requireSingleAuditChange(t, ctx, "provider.created")
+				}
+				if armed && tx.Statement.Table == (configstoreTables.TableVirtualKey{}).TableName() {
+					reads++
+					if tc.exhaust || reads == 1 {
+						_ = tx.AddError(errors.New("sql: database is closed"))
+					}
+				}
+			}))
+			probe.remove = func(c context.Context, p schemas.ModelProvider) error {
+				seedVirtualKey(t, c, dbStore, "vk-rollback", "", "")
+				require.NoError(t, dbStore.CreateVirtualKeyProviderConfig(c, &configstoreTables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-rollback", Provider: string(p)}))
+				require.NoError(t, cfg.LiveStore.Refresh(c, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-rollback"}}))
+				if tc.alreadyDeleted {
+					require.NoError(t, dbStore.DeleteProvider(c, p))
+				}
+				err := dbStore.DeleteProvider(c, p)
+				if tc.alreadyDeleted {
+					require.ErrorIs(t, err, configstore.ErrNotFound)
+				} else {
+					require.NoError(t, err)
+				}
+				armed = true
+				return err
+			}
+			handler := &ProviderHandler{config: cfg, client: newProviderTestClient(t, cfg), manager: &mockProviderManager{reloadErr: errCommitPointInjected}}
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			handler.addProvider(ctx)
+			armed = false
+			require.True(t, sawFirstRead)
+			require.GreaterOrEqual(t, reads, 2)
+			requireStatus(t, ctx, fasthttp.StatusInternalServerError)
+			var response schemas.BifrostError
+			require.NoError(t, json.Unmarshal(ctx.Response.Body(), &response))
+			require.NotEqual(t, schemas.Ptr(SavedNotAppliedCode), response.Error.Code)
+			if tc.exhaust {
+				require.Contains(t, response.Error.Message, "rollback failed")
+				require.Contains(t, strings.Join(log.errors, " "), "Failed to rollback provider")
+				require.Contains(t, strings.Join(log.errors, " "), "sql: database is closed")
+			} else {
+				require.NotContains(t, response.Error.Message, "rollback failed")
+			}
+			require.Empty(t, liveAuditChanges(ctx))
+			_, err := dbStore.GetProvider(context.Background(), "audit-openai")
+			require.ErrorIs(t, err, configstore.ErrNotFound)
+			require.False(t, cfg.IsProviderConfigured("audit-openai"))
+			key, err := dbStore.GetVirtualKey(context.Background(), "vk-rollback")
+			require.NoError(t, err)
+			require.Empty(t, key.ProviderConfigs)
+			live, ok := cfg.LiveStore.Collections.VirtualKeys.Get("vk-rollback")
+			require.True(t, ok)
+			require.Equal(t, tc.exhaust, live.Grants != nil && len(live.Grants.Providers) > 0)
 		})
 	}
 }

@@ -2746,6 +2746,33 @@ func BenchmarkListModelDetailsNace(b *testing.B) {
 			}
 		})
 	}
+	b.Run("multi-key-overrides", func(b *testing.B) {
+		var overrides []configstoreTables.TablePricingOverride
+		for i := range keys {
+			wire := fmt.Sprintf("wire-%d", i)
+			keys[i].Aliases = schemas.KeyAliases{models[0]: {ModelID: wire}}
+			overrides = append(overrides, configstoreTables.TablePricingOverride{
+				ID: wire, Name: wire, ScopeKind: "provider", ProviderID: schemas.Ptr("nace"),
+				MatchType: "exact", Pattern: wire, RequestTypes: []schemas.RequestType{schemas.DecisionRequest},
+				PricingPatchJSON: `{"input_cost_per_token_decisions":0.000007}`,
+			})
+		}
+		catalog.SetKeyConfigForProvider(schemas.Nace, keys)
+		require.NoError(b, catalog.SetPricingOverrides(overrides))
+		ctx := newBareRequestCtx()
+		ctx.Request.SetRequestURI("/api/models/details?provider=nace&query=alias-000&limit=1")
+		h.listModelDetails(ctx)
+		var response ListModelDetailsResponse
+		require.NoError(b, json.Unmarshal(ctx.Response.Body(), &response))
+		require.Len(b, response.Models, 1)
+		require.Len(b, response.Models[0].PricingOverrideIDs, len(keys))
+		require.Equal(b, schemas.Ptr(0.000007), response.Models[0].OverriddenPricing.InputCostPerToken)
+		b.ReportAllocs()
+		for b.Loop() {
+			ctx.Response.Reset()
+			h.listModelDetails(ctx)
+		}
+	})
 }
 
 func TestListModelDetails_NativeAliasPricing(t *testing.T) {
@@ -2854,7 +2881,7 @@ func TestListModelDetails_NaceOverrideUsesBilledWireModel(t *testing.T) {
 		{ID: "configured", Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{alias: {ModelID: "drex-max-v2"}}},
 		{ID: "native", Models: schemas.WhiteList{"*"}},
 	}
-	h := providerHandlerForTest(t, schemas.Nace, keys, []string{alias}, nil)
+	h := providerHandlerForTest(t, schemas.Nace, keys, []string{alias}, []string{alias})
 	mc := modelCatalogForPricingJSON(t, []byte(`{"drex-max-v2":{"provider":"nace","mode":"decisions","input_cost_per_token":4,"max_input_tokens":64000}}`))
 	h.config.ModelCatalog = mc
 	mc.SetKeyConfigForProvider(schemas.Nace, keys)
@@ -2896,6 +2923,25 @@ func TestListModelDetails_NaceOverrideUsesBilledWireModel(t *testing.T) {
 			require.Nil(t, both.InputCostPerToken)
 		}
 	}
+	// Unfiltered discovery can still display a model blacklisted on a key.
+	// Only the keys that can serve it contribute billing overrides.
+	require.NoError(t, mc.SetPricingOverrides([]configstoreTables.TablePricingOverride{override(alias, 9), override("drex-max-v2", 7)}))
+	for _, key := range keys {
+		mc.UpsertLiveFromResponse(schemas.Nace, key.ID, true, &schemas.BifrostListModelsResponse{Data: []schemas.Model{{ID: "nace/" + alias, Alias: schemas.Ptr("drex-max-v2"), CanonicalSlug: schemas.Ptr("drex-max-v2")}}})
+	}
+	keys[1].BlacklistedModels = []string{alias}
+	mc.SetKeyConfigForProvider(schemas.Nace, keys)
+	details := read("&unfiltered=true")
+	require.Equal(t, []string{"drex-max-v2"}, details.PricingOverrideIDs)
+	require.NotNil(t, details.OverriddenPricing)
+	require.Equal(t, schemas.Ptr(7.0), details.OverriddenPricing.InputCostPerToken)
+	keys[0].BlacklistedModels = []string{alias}
+	mc.SetKeyConfigForProvider(schemas.Nace, keys)
+	details = read("&unfiltered=true")
+	require.Empty(t, details.PricingOverrideIDs)
+	require.Nil(t, details.OverriddenPricing)
+	require.Equal(t, schemas.Ptr(64000), details.MaxInputTokens)
+
 }
 
 func TestListModelDetails_NaceEffectiveOverrides(t *testing.T) {

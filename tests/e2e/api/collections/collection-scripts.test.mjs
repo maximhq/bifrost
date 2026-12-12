@@ -125,6 +125,42 @@ function test(name, fn) {
 
 const SPA_FALLBACK = "<!doctype html><html><body>bifrost</body></html>";
 
+test("Nace override recovery deletes only a unique matching fixture row after a saved create", () => {
+  const source = JSON.parse(readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"));
+  const folder = source.item.find(item => item.name === "nace-decision-catalog");
+  const names = folder.item.map(item => item.name);
+  for (const [label, prefix] of [["advertised", "my-drex"], ["wire", "drex-latest"]]) {
+    const recover = "Recover the saved " + label + " Nace billing override";
+    const cleanup = "Clean up the " + label + " Nace billing override";
+    const script = (name, event = "test") => scriptFor(folder.name + " / " + name, event, source);
+    const pattern = prefix + "-run42";
+    const row = { id: "owned", name: pattern, pattern, match_type: "exact", scope_kind: "provider", provider_id: "nace" };
+    const others = [{name: "other"}, {pattern: "other"}, {scope_kind: "global"}, {provider_id: "other"}, {match_type: "prefix"}]
+      .map(patch => ({...row, id: "unrelated", ...patch}));
+    assert.ok(names.indexOf(recover) < names.indexOf(cleanup));
+    assert.ok(names.indexOf(cleanup) < names.indexOf("Deleted provider aliases disappear in the model list"));
+    for (const matches of [[], [row], [row, {...row, id: "duplicate"}]]) {
+      const {pm, state} = sandbox({responseCode: 500, responseBody: '{"error":{"code":"saved_not_applied"}}'});
+      let next;
+      pm.execution.setNextRequest = target => { next = target; };
+      pm.expect = actual => ({to: {equal: wanted => assert.strictEqual(actual, wanted), include: value => assert.ok(actual.includes(value))}});
+      new Function("pm", script("Override the " + label + " Nace name"))(pm);
+      assert.equal(state.tests.at(-1).passed, false);
+      assert.equal(next, "Remove Nace catalog provider");
+      new Function("pm", script(recover, "prerequest"))(pm);
+      assert.equal(state.skipped, false);
+      pm.variables.replaceIn = value => value.replace("{{nace_run_id}}", "run42");
+      pm.response.code = 200;
+      pm.response.json = () => ({pricing_overrides: [...others, ...matches]});
+      new Function("pm", script(recover))(pm);
+      assert.equal(state.tests.at(-1).passed, matches.length === 1);
+      assert.equal(pm.collectionVariables.get("nace_" + label + "_override"), matches.length === 1 ? "owned" : undefined);
+      new Function("pm", script(cleanup, "prerequest"))(pm);
+      assert.equal(state.skipped, matches.length !== 1);
+    }
+  }
+});
+
 // After a failed create, only a confirmed saved row belongs to this run.
 for (const [suite, folderName] of [["model-catalog", "nace-decision-catalog"], ["routing", "nace-decision-classifier"]]) {
   test(folderName + " only runs against a provider created by this attempt", () => {
