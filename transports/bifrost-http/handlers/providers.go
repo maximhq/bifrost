@@ -1052,9 +1052,10 @@ func redactedKeys(keysByProvider map[schemas.ModelProvider][]schemas.Key) []tabl
 				ReplicateKeyConfig:     redacted.ReplicateKeyConfig,
 				OllamaKeyConfig:        redacted.OllamaKeyConfig,
 				SGLKeyConfig:           redacted.SGLKeyConfig,
-				DatabricksKeyConfig:    redacted.DatabricksKeyConfig,
-				CloudflareKeyConfig:    redacted.CloudflareKeyConfig,
-				AnthropicKeyConfig:     redacted.AnthropicKeyConfig,
+				DatabricksKeyConfig:     redacted.DatabricksKeyConfig,
+				CloudflareKeyConfig:     redacted.CloudflareKeyConfig,
+				CoreWeaveForgeKeyConfig: redacted.CoreWeaveForgeKeyConfig,
+				AnthropicKeyConfig:      redacted.AnthropicKeyConfig,
 				OAuthKeyConfig:         redacted.OAuthKeyConfig,
 			})
 		}

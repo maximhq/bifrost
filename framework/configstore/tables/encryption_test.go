@@ -2449,6 +2449,44 @@ func TestTableKey_CloudflareUnresolvedSecretVar_RoundTrip(t *testing.T) {
 	assert.True(t, found.CloudflareKeyConfig.AccountID.IsFromSecret())
 }
 
+func TestTableKey_CoreWeaveForgeProject_PlainTextRoundTrip(t *testing.T) {
+	db := setupTestDB(t)
+
+	key := &TableKey{
+		Name:       "coreweave-forge-key",
+		ProviderID: 1,
+		Provider:   "coreweave_forge",
+		KeyID:      "coreweave-forge-uuid-1",
+		Value:      *schemas.NewSecretVar("cw-secret-token"),
+		CoreWeaveForgeKeyConfig: &schemas.CoreWeaveForgeKeyConfig{
+			Project: "acme-team/prod-inference",
+		},
+	}
+
+	require.NoError(t, db.Create(key).Error)
+
+	// Verify stored column is plain text (not encrypted).
+	var rawProject *string
+	require.NoError(t, db.Raw("SELECT coreweave_forge_project FROM config_keys WHERE id = ?", key.ID).Scan(&rawProject).Error)
+	require.NotNil(t, rawProject)
+	assert.Equal(t, "acme-team/prod-inference", *rawProject)
+
+	// Verify AfterFind rebuilds CoreWeaveForgeKeyConfig.
+	var found TableKey
+	require.NoError(t, db.First(&found, key.ID).Error)
+	require.NotNil(t, found.CoreWeaveForgeKeyConfig)
+	assert.Equal(t, "acme-team/prod-inference", found.CoreWeaveForgeKeyConfig.Project)
+
+	// Clearing the config clears the column and reloads as nil.
+	found.CoreWeaveForgeKeyConfig = nil
+	require.NoError(t, db.Save(&found).Error)
+
+	var cleared TableKey
+	require.NoError(t, db.First(&cleared, key.ID).Error)
+	assert.Nil(t, cleared.CoreWeaveForgeProject)
+	assert.Nil(t, cleared.CoreWeaveForgeKeyConfig)
+}
+
 // TestTableKey_VertexPlainValue_RoundTrip is a sanity check ensuring that plain
 // (non-env-backed) values still round-trip cleanly through the persistence layer
 // after the IsSet() change. Both branches of the BeforeSave check matter.

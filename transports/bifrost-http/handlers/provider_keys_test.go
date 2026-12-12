@@ -2318,3 +2318,106 @@ func TestProviderKeyWrites_RejectUnknownOAuthKeyConfigFields(t *testing.T) {
 		}
 	})
 }
+
+func TestProviderKey_CoreWeaveForgeProjectRoundTrip(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	ctx := context.Background()
+
+	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.CoreWeaveForge: {},
+	}, nil)
+	h := &ProviderHandler{
+		config:      cfg,
+		configStore: cfg.ConfigStore,
+		manager:     &mockProviderManager{},
+	}
+	attachBifrostClient(t, cfg)
+
+	// 1. Create a key without coreweave_forge_key_config — optional, no validation error.
+	createNoCfg := newTestRequestCtx(`{"name":"cw-default","value":"cw-secret-1","models":["*"],"weight":1}`)
+	createNoCfg.SetUserValue("provider", string(schemas.CoreWeaveForge))
+	h.createProviderKey(createNoCfg)
+	if createNoCfg.Response.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("create without project: status=%d body=%s", createNoCfg.Response.StatusCode(), createNoCfg.Response.Body())
+	}
+
+	// 2. Create/save a key with coreweave_forge_key_config.project.
+	createCtx := newTestRequestCtx(`{"name":"cw-proj","value":"cw-secret-2","models":["*"],"weight":1,"coreweave_forge_key_config":{"project":"acme-team/prod"}}`)
+	createCtx.SetUserValue("provider", string(schemas.CoreWeaveForge))
+	h.createProviderKey(createCtx)
+	if createCtx.Response.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("create with project: status=%d body=%s", createCtx.Response.StatusCode(), createCtx.Response.Body())
+	}
+	var created schemas.Key
+	if err := sonic.Unmarshal(createCtx.Response.Body(), &created); err != nil {
+		t.Fatalf("unmarshal create response: %v", err)
+	}
+	if created.CoreWeaveForgeKeyConfig == nil || created.CoreWeaveForgeKeyConfig.Project != "acme-team/prod" {
+		t.Fatalf("create response lost project: %+v", created.CoreWeaveForgeKeyConfig)
+	}
+
+	// 3. Load from DB and verify persisted project.
+	stored, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.CoreWeaveForge, created.ID)
+	if err != nil {
+		t.Fatalf("GetProviderKey: %v", err)
+	}
+	if stored.CoreWeaveForgeKeyConfig == nil || stored.CoreWeaveForgeKeyConfig.Project != "acme-team/prod" {
+		t.Fatalf("stored key lost project: %+v", stored.CoreWeaveForgeKeyConfig)
+	}
+
+	// 4. API GET response surfaces project in plaintext (unredacted).
+	getCtx := keyRouteRequest(h.getProviderKey, schemas.CoreWeaveForge, created.ID)
+	if getCtx.Response.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("get key: status=%d body=%s", getCtx.Response.StatusCode(), getCtx.Response.Body())
+	}
+	var fetched schemas.Key
+	if err := sonic.Unmarshal(getCtx.Response.Body(), &fetched); err != nil {
+		t.Fatalf("unmarshal get response: %v", err)
+	}
+	if fetched.CoreWeaveForgeKeyConfig == nil || fetched.CoreWeaveForgeKeyConfig.Project != "acme-team/prod" {
+		t.Fatalf("get response lost project: %+v", fetched.CoreWeaveForgeKeyConfig)
+	}
+
+	// 5. Partial update omitting coreweave_forge_key_config preserves project.
+	patchCtx := newTestRequestCtx(`{"name":"cw-proj","weight":5}`)
+	patchCtx.SetUserValue("provider", string(schemas.CoreWeaveForge))
+	patchCtx.SetUserValue("key_id", created.ID)
+	h.updateProviderKey(patchCtx)
+	if patchCtx.Response.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("partial update: status=%d body=%s", patchCtx.Response.StatusCode(), patchCtx.Response.Body())
+	}
+	var updated schemas.Key
+	if err := sonic.Unmarshal(patchCtx.Response.Body(), &updated); err != nil {
+		t.Fatalf("unmarshal update response: %v", err)
+	}
+	if updated.CoreWeaveForgeKeyConfig == nil || updated.CoreWeaveForgeKeyConfig.Project != "acme-team/prod" {
+		t.Fatalf("partial update response lost project: %+v", updated.CoreWeaveForgeKeyConfig)
+	}
+	storedAfter, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.CoreWeaveForge, created.ID)
+	if err != nil {
+		t.Fatalf("GetProviderKey after partial update: %v", err)
+	}
+	if storedAfter.CoreWeaveForgeKeyConfig == nil || storedAfter.CoreWeaveForgeKeyConfig.Project != "acme-team/prod" {
+		t.Fatalf("DB lost project after partial update: %+v", storedAfter.CoreWeaveForgeKeyConfig)
+	}
+	if rec, ok := cfg.LiveStore.Collections.ProviderKeys.Get(created.ID); !ok || rec.Key.CoreWeaveForgeKeyConfig == nil || rec.Key.CoreWeaveForgeKeyConfig.Project != "acme-team/prod" {
+		t.Fatalf("LiveStore lost project after partial update: %+v", rec)
+	}
+
+	// 6. An explicit null clears the project (the UI sends this when the field is emptied).
+	clearCtx := newTestRequestCtx(`{"name":"cw-proj","coreweave_forge_key_config":null}`)
+	clearCtx.SetUserValue("provider", string(schemas.CoreWeaveForge))
+	clearCtx.SetUserValue("key_id", created.ID)
+	h.updateProviderKey(clearCtx)
+	if clearCtx.Response.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("clear update: status=%d body=%s", clearCtx.Response.StatusCode(), clearCtx.Response.Body())
+	}
+	storedCleared, err := cfg.ConfigStore.GetProviderKey(ctx, schemas.CoreWeaveForge, created.ID)
+	if err != nil {
+		t.Fatalf("GetProviderKey after clear: %v", err)
+	}
+	if storedCleared.CoreWeaveForgeKeyConfig != nil {
+		t.Fatalf("explicit null did not clear project: %+v", storedCleared.CoreWeaveForgeKeyConfig)
+	}
+}
