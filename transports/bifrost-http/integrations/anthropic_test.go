@@ -13,6 +13,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -1190,4 +1191,114 @@ func TestAnthropicMessagesStreamDeclaresItsCleanup(t *testing.T) {
 			"route %s: a stream that closes without a terminal frame has no other release point", route.Path)
 	}
 	require.NotZero(t, streaming, "expected at least one streaming Anthropic messages route")
+}
+
+type customAnthropicPassthroughStore struct {
+	lib.HandlerStore
+	base schemas.ModelProvider
+}
+
+func (s customAnthropicPassthroughStore) GetCustomProviderPassthrough(provider schemas.ModelProvider) (schemas.ModelProvider, bool, bool) {
+	if provider == "my-anthropic-proxy" {
+		return s.base, false, true
+	}
+	return "", false, false
+}
+
+func TestIsClaudeModel_CustomBaseProviderType(t *testing.T) {
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.Anthropic)
+
+	if !isClaudeModel(ctx, "glm-5", "", "my-anthropic-proxy") {
+		t.Fatal("expected isClaudeModel=true for non-Claude model when base provider type is anthropic")
+	}
+}
+
+func TestResponsePassthroughActive_CustomAnthropicMCPToolsFalse(t *testing.T) {
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.Anthropic)
+	ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+	ctx.SetValue(schemas.BifrostContextKeyMCPAddedTools, []string{"mcp-tool"})
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+
+	if responsePassthroughActive(ctx, "my-anthropic-proxy", "glm-5", "glm-5") {
+		t.Fatal("expected responsePassthroughActive=false when UseRawRequestBody is explicitly false (MCP tools)")
+	}
+}
+
+func TestCheckAnthropicPassthroughWithStore_CustomAnthropicProvider(t *testing.T) {
+	schemas.RegisterKnownProvider("my-anthropic-proxy")
+	t.Cleanup(func() { schemas.UnregisterKnownProvider("my-anthropic-proxy") })
+
+	reqCtx := &fasthttp.RequestCtx{}
+	reqCtx.Request.Header.SetMethod(fasthttp.MethodPost)
+	reqCtx.Request.Header.Set("user-agent", "claude-code/1.0")
+	reqCtx.Request.Header.Set("x-api-key", "sk-ant-test")
+
+	bifrostCtx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+
+	req := &anthropic.AnthropicMessageRequest{
+		Model:     "my-anthropic-proxy/glm-5",
+		MaxTokens: 1024,
+	}
+
+	store := customAnthropicPassthroughStore{base: schemas.Anthropic}
+	require.NoError(t, checkAnthropicPassthroughWithStore(reqCtx, bifrostCtx, req, store))
+
+	useRaw, _ := bifrostCtx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool)
+	require.True(t, useRaw, "expected UseRawRequestBody=true for custom anthropic provider with non-Claude model")
+	sendRawResp, _ := bifrostCtx.Value(schemas.BifrostContextKeySendBackRawResponse).(bool)
+	require.True(t, sendRawResp, "expected SendBackRawResponse=true")
+	skipKey, _ := bifrostCtx.Value(schemas.BifrostContextKeySkipKeySelection).(bool)
+	require.False(t, skipKey, "custom provider must not skip key selection")
+}
+
+func TestShouldRetainAnthropicRawBody(t *testing.T) {
+	t.Run("retains when UseRawRequestBody is explicitly true", func(t *testing.T) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+
+		require.True(t, shouldRetainAnthropicRawBody(ctx, RouteConfigTypeOpenAI, nil))
+	})
+
+	t.Run("drops when UseRawRequestBody is explicitly false even for Claude Code", func(t *testing.T) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+
+		require.False(t, shouldRetainAnthropicRawBody(ctx, RouteConfigTypeAnthropic, nil))
+	})
+
+	t.Run("retains for unset UseRawRequestBody on Claude Code Anthropic route without prompt header", func(t *testing.T) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+
+		require.True(t, shouldRetainAnthropicRawBody(ctx, RouteConfigTypeAnthropic, nil))
+	})
+
+	t.Run("drops when x-bf-prompt-id header is present and UseRawRequestBody is unset", func(t *testing.T) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+
+		require.False(t, shouldRetainAnthropicRawBody(ctx, RouteConfigTypeAnthropic, []byte("prompt-123")))
+	})
+
+	t.Run("drops on non-anthropic route or non-claude-code user agent when unset", func(t *testing.T) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+		require.False(t, shouldRetainAnthropicRawBody(ctx, RouteConfigTypeOpenAI, nil))
+
+		ctxOther, cancelOther := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancelOther()
+		ctxOther.SetValue(schemas.BifrostContextKeyUserAgent, "curl/8.0")
+		require.False(t, shouldRetainAnthropicRawBody(ctxOther, RouteConfigTypeAnthropic, nil))
+	})
 }

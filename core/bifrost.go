@@ -6,6 +6,7 @@ package bifrost
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -6604,6 +6605,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 
 	// "pipeline-pre" overhead phase: the LLM pre-hook pipeline glue (loop + pool
 	// around the per-plugin spans that nest inside it), previously part of the residual.
+	preMutateSnap := snapshotTypedRequestForPassthroughCheck(ctx, req)
 	prePipeSpan := bifrost.startCoreSpan(ctx, "pipeline-pre")
 	pipeline := bifrost.getPluginPipeline()
 	defer bifrost.releasePluginPipeline(pipeline)
@@ -6613,6 +6615,9 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	// no-ops by design; proper request metadata is preserved and tampering is discouraged.
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
 	bifrost.endCoreSpan(prePipeSpan)
+	if preCount > 0 && preReq != nil && typedRequestChangedSinceSnapshot(preMutateSnap, preReq) {
+		ctx.SetValue(customAnthropicPreHookMutatedKey, true)
+	}
 	if shortCircuit != nil {
 		// Handle short-circuit with response (success case)
 		if shortCircuit.Response != nil {
@@ -6895,12 +6900,16 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 
 	// "pipeline-pre" overhead phase: the LLM pre-hook pipeline glue (loop + pool
 	// around the per-plugin spans that nest inside it), mirroring tryRequest.
+	preMutateSnap := snapshotTypedRequestForPassthroughCheck(ctx, req)
 	prePipeSpan := bifrost.startCoreSpan(ctx, "pipeline-pre")
 	// RequestType, Provider, OriginalModelRequested, and ResolvedModelUsed are always
 	// overwritten around RunPostLLMHooks — plugin modifications to these 4 fields are
 	// no-ops by design; proper request metadata is preserved and tampering is discouraged.
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
 	bifrost.endCoreSpan(prePipeSpan)
+	if preCount > 0 && preReq != nil && typedRequestChangedSinceSnapshot(preMutateSnap, preReq) {
+		ctx.SetValue(customAnthropicPreHookMutatedKey, true)
+	}
 	if shortCircuit != nil {
 		// A stream's headers are written from the routing info a provider worker records for each
 		// attempt, and a plugin's answer runs on no worker. On a fallback the previous attempt's
@@ -8314,6 +8323,93 @@ func clearAnthropicPassthroughForUnsupportedStructuredOutput(ctx *schemas.Bifros
 	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
 }
 
+const customAnthropicPreHookMutatedKey schemas.BifrostContextKey = "bifrost-custom-anthropic-prehook-mutated"
+
+func snapshotTypedRequestForPassthroughCheck(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) []byte {
+	if ctx == nil || req == nil {
+		return nil
+	}
+	if _, set := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); set {
+		return nil
+	}
+	hasRaw := (req.ResponsesRequest != nil && len(req.ResponsesRequest.RawRequestBody) > 0) ||
+		(req.ChatRequest != nil && len(req.ChatRequest.RawRequestBody) > 0)
+	if !hasRaw {
+		return nil
+	}
+	ua, _ := ctx.Value(schemas.BifrostContextKeyUserAgent).(string)
+	if !schemas.ClaudeCLI.Matches(ua) {
+		return nil
+	}
+	if req.ResponsesRequest != nil {
+		b, _ := json.Marshal(req.ResponsesRequest)
+		return b
+	}
+	if req.ChatRequest != nil {
+		b, _ := json.Marshal(req.ChatRequest)
+		return b
+	}
+	return nil
+}
+
+func typedRequestChangedSinceSnapshot(before []byte, after *schemas.BifrostRequest) bool {
+	if len(before) == 0 || after == nil {
+		return false
+	}
+	var afterBytes []byte
+	if after.ResponsesRequest != nil {
+		afterBytes, _ = json.Marshal(after.ResponsesRequest)
+	} else if after.ChatRequest != nil {
+		afterBytes, _ = json.Marshal(after.ChatRequest)
+	}
+	return !bytes.Equal(before, afterBytes)
+}
+
+// enableAnthropicPassthroughForCustomBaseProvider enables raw Anthropic passthrough for
+// custom providers backed by Anthropic on Claude Code requests when no explicit override
+// was set, unless a prompt plugin, MCP injection, or pre-hook mutation modified the typed request.
+// When it bails out, it explicitly stamps UseRawRequestBody=false so response conversion stays typed.
+func enableAnthropicPassthroughForCustomBaseProvider(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, config *schemas.ProviderConfig, req *schemas.BifrostRequest) {
+	if baseProvider != schemas.Anthropic || config == nil || config.CustomProviderConfig == nil {
+		return
+	}
+	if _, set := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); set {
+		return
+	}
+	hasRawBody := (req.ResponsesRequest != nil && len(req.ResponsesRequest.RawRequestBody) > 0) ||
+		(req.ChatRequest != nil && len(req.ChatRequest.RawRequestBody) > 0)
+	if !hasRawBody {
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+		return
+	}
+	ua, ok := ctx.Value(schemas.BifrostContextKeyUserAgent).(string)
+	if !ok || !schemas.ClaudeCLI.Matches(ua) {
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+		return
+	}
+	if ctx.Value(schemas.BifrostContextKeySelectedPromptID) != nil || ctx.Value(schemas.BifrostContextKeySelectedPromptVersion) != nil {
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+		return
+	}
+	if mcpTools, _ := ctx.Value(schemas.BifrostContextKeyMCPAddedTools).([]string); len(mcpTools) > 0 {
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+		return
+	}
+	if mcpInstr, _ := ctx.Value(schemas.BifrostContextKeyMCPInstructionsInjected).(bool); mcpInstr {
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+		return
+	}
+	if mutated, _ := ctx.Value(customAnthropicPreHookMutatedKey).(bool); mutated {
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+		return
+	}
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	if _, sendBackSet := ctx.Value(schemas.BifrostContextKeySendBackRawResponse).(bool); !sendBackSet {
+		ctx.SetValue(schemas.BifrostContextKeySendBackRawResponse, true)
+	}
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughOverridesPresent, true)
+}
+
 // applyRawCaptureSignals writes this attempt's raw-payload capture signals, merging provider
 // config with any per-request context overrides. Call it after
 // clearAnthropicPassthroughForNonNativeProvider: that helper can drop the passthrough overrides
@@ -8456,6 +8552,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		req.Context.SetValue(schemas.BifrostContextKeyIsCustomProvider, !IsStandardProvider(baseProvider))
 		// Lets downstream converters resolve a custom provider key back to the built-in provider it wraps.
 		req.Context.SetValue(schemas.BifrostContextKeyBaseProviderType, baseProvider)
+		// Enable raw Anthropic passthrough for custom providers backed by anthropic
+		// on Claude Code requests before injected-tool / structured-output guards run,
+		// unless a prompt plugin or MCP injection mutated the typed request.
+		enableAnthropicPassthroughForCustomBaseProvider(req.Context, baseProvider, config, &req.BifrostRequest)
 		// Re-stamped per attempt so a fallback cannot inherit the previous provider's opt-in.
 		if config.CustomProviderConfig != nil && config.CustomProviderConfig.DoesNotSendDoneMarker {
 			req.Context.SetValue(schemas.BifrostContextKeyDoesNotSendDoneMarker, true)
