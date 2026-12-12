@@ -2286,6 +2286,7 @@ type largePayloadStoreFalseReader struct {
 	isStore    bool // the value being read belongs to a top-level store key
 	storeSet   bool // a top-level store literal was seen (and rewritten to false if needed)
 	members    bool
+	notObject  bool // the body is not a JSON object: copied as is, padded once at EOF
 }
 
 func newLargePayloadStoreFalseReader(src io.Reader) io.Reader {
@@ -2304,9 +2305,10 @@ func (r *largePayloadStoreFalseReader) Read(p []byte) (int, error) {
 		}
 		if r.pos == r.end {
 			if r.srcErr != nil {
-				if r.srcErr == io.EOF && r.state != storeScanDone {
-					// The body ended without closing a top-level object; pad to the declared length.
-					r.state = storeScanDone
+				if r.srcErr == io.EOF && (r.state != storeScanDone || r.notObject) {
+					// The body ended without closing a top-level object, or is not an object at all;
+					// pad to the declared length, once.
+					r.state, r.notObject = storeScanDone, false
 					r.pad(largePayloadStoreFalseGrowth - r.grown)
 					continue
 				}
@@ -2392,7 +2394,7 @@ func (r *largePayloadStoreFalseReader) scan(seg []byte) (int, error) {
 		switch r.state {
 		case storeScanBeforeObject:
 			if b != '{' {
-				r.state = storeScanDone // not an object: copied as is, padded at the end
+				r.state, r.notObject = storeScanDone, true // not an object: copied as is, padded at EOF
 				continue
 			}
 			r.depth = 1
