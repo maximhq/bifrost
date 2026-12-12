@@ -166,3 +166,36 @@ After `speech.session.created`, send text and flush it when the segment is ready
 ```
 
 Decode `audio` from each `speech.audio.delta`. Each `speech.segment.done` ends an independently encoded segment. A segment also ends when it reaches 2,048 Unicode characters. Use raw PCM for continuous playback. `speech.end` flushes the last segment and returns `speech.audio.done`. `speech.cancel` drops pending text and audio. After `speech.cancelled`, new text starts a fresh segment.
+
+## Batch transcription
+
+For long recordings, use [Prisma batch jobs](https://docs.gnani.ai/api/STTBatch/Introduction) through `/gnani_passthrough`. This preserves Gnani’s upload and start steps. A virtual key needs an explicit provider `passthrough.allowed_routes` policy. Job IDs belong to the upstream account. Dedicate a provider key to each trust boundary and use that key throughout a job. Grant list, read and cancel only to callers trusted with that account.
+
+```json
+{
+  "passthrough": {
+    "allowed_routes": [
+      {"methods":["POST","GET"],"path":"/stt/v3/batch/jobs"},
+      {"methods":["GET"],"path":"/stt/v3/batch/jobs/*"},
+      {"methods":["POST"],"path":"/stt/v3/batch/jobs/*/start"},
+      {"methods":["POST"],"path":"/stt/v3/batch/jobs/*/cancel"},
+      {"methods":["GET"],"path":"/stt/v3/batch/jobs/*/files"}
+    ]
+  }
+}
+```
+
+```bash
+jobs=http://localhost:8080/gnani_passthrough/stt/v3/batch/jobs
+auth="Authorization: Bearer $BIFROST_VIRTUAL_KEY"
+job=$(curl -fsS -H "$auth" "$jobs" \
+  -F 'config={"model":"prisma-v3.0","language_code":"en-IN","with_diarization":true,"with_denoise":true}' \
+  -F files=@meeting.wav | jq -er .job_id)
+curl -fsS -X POST -H "$auth" "$jobs/$job/start"
+curl -fsS -H "$auth" "$jobs/$job"
+curl -fsS -H "$auth" "$jobs/$job/files?status=COMPLETED"
+```
+
+Repeat `files` for multiple recordings. Add `callback_url` for an HTTPS webhook, or poll at least 10 seconds apart (30 seconds for 100 or more files). List jobs with `GET $jobs`. Use `limit` and `cursor` to paginate. To stop a job, post `{"reason":"cancelled"}` to `$jobs/$job/cancel`. Inspect each file on partial failure. Download each `data[].transcript_url` directly without the gateway or provider key. These signed URLs expire after one hour.
+
+For cloud sources, send JSON with `config` and `source`. For large files, separately allow `POST /stt/v3/batch/v2/jobs`, create a [direct upload](https://docs.gnani.ai/api/STTBatch/Create_Job) and PUT each file to its signed URL before starting the job.

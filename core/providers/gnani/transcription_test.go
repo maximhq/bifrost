@@ -5,11 +5,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/providers/gnani"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
 )
@@ -205,4 +207,79 @@ func TestPrismaMultipartFieldOrder(t *testing.T) {
 	req := &schemas.BifrostTranscriptionRequest{Model: "prisma-v3.0", Input: &schemas.TranscriptionInput{File: prismaWAV(10)}, Params: &schemas.TranscriptionParameters{ExtraParams: map[string]any{"keyterms": "test", "format": "verbatim"}}}
 	_, err := providerFor(t, server.URL).Transcription(ctx, schemas.Key{}, req)
 	require.Nil(t, err)
+}
+
+func TestPrismaBatchJobs(t *testing.T) {
+	const path = "/stt/v3/batch/jobs"
+	const config = `{"config":{"model":"prisma-v3.0","language_code":"indic-auto","with_diarization":true,"with_denoise":true},"callback_url":"https://example.org/results"}`
+	for _, tc := range []struct {
+		method, resource, body string
+		status                 int
+	}{
+		{"POST", "", config, 201}, {"POST", "/job/start", "", 202}, {"GET", "", "", 200}, {"GET", "/job", "", 200}, {"GET", "/job/files", "", 200}, {"POST", "/job/cancel", `{"reason":"stop"}`, 409},
+	} {
+		t.Run(tc.method+tc.resource, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil || r.Method != tc.method || r.URL.Path != path+tc.resource || string(body) != tc.body || r.Header.Get("X-API-Key-ID") != "selected" || r.Header.Get("Authorization") != "" {
+					t.Error("unexpected batch request")
+				}
+				if tc.method == "GET" && r.URL.RawQuery != "limit=1&cursor=a%2Bb" {
+					t.Error("lost pagination")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, `{"job_id":"job"}`)
+			}))
+			defer server.Close()
+			ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+			defer cancel()
+			req := &schemas.BifrostPassthroughRequest{Path: path + tc.resource, Method: tc.method, Body: []byte(tc.body), SafeHeaders: map[string]string{"Content-Type": "application/json", "X-API-Key-ID": "caller", "Authorization": "Bearer caller"}}
+			if tc.method == "GET" {
+				req.RawQuery = "limit=1&cursor=a%2Bb"
+			}
+			if tc.body == config {
+				req.Model = "prisma-v3.0"
+			}
+			res, bErr := providerFor(t, server.URL).Passthrough(ctx, schemas.Key{Value: *schemas.NewSecretVar("selected")}, req)
+			require.Nil(t, bErr)
+			require.Equal(t, tc.status, res.StatusCode)
+			require.JSONEq(t, `{"job_id":"job"}`, string(res.Body))
+		})
+	}
+}
+
+func TestPrismaBatchAdmission(t *testing.T) {
+	const path = "/stt/v3/batch/jobs"
+	for _, req := range []schemas.BifrostPassthroughRequest{
+		{Method: "POST", Path: path, Body: []byte(`{"config":{"model":"prisma-v2.5","model":"prisma-v3.0"}}`)},
+		{Method: "POST", Path: path, Body: []byte(`{"config":{"model":"evon-v3.5"}}`)},
+		{Method: "POST", Path: path, Form: &multipart.Form{Value: map[string][]string{"config": {`{}`, `{}`}}}},
+		{Method: "GET", Path: path + "/../other"},
+		{Method: "GET", Path: path + "/job/cancel"},
+		{Method: "POST", Path: "/v1/chat/completions"},
+	} {
+		_, err := gnani.PassthroughModel(&req)
+		require.Error(t, err)
+	}
+	for _, req := range []schemas.BifrostPassthroughRequest{
+		{Method: "POST", Path: path, Form: &multipart.Form{Value: map[string][]string{"config": {`{"model":"prisma-v2.5"}`}}}},
+		{Method: "POST", Path: "/stt/v3/batch/v2/jobs", Body: []byte(`{"config":{"model":"prisma-v2.5"},"source":{"type":"direct_upload_url"}}`)},
+	} {
+		model, err := gnani.PassthroughModel(&req)
+		require.NoError(t, err)
+		require.Equal(t, "prisma-v2.5", model)
+	}
+}
+
+func BenchmarkPrismaBatchAdmission(b *testing.B) {
+	req := &schemas.BifrostPassthroughRequest{
+		Method: "POST", Path: "/stt/v3/batch/jobs",
+		Form: &multipart.Form{Value: map[string][]string{"config": {`{"model":"prisma-v3.0","with_diarization":true}`}}},
+	}
+	for b.Loop() {
+		if _, err := gnani.PassthroughModel(req); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

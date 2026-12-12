@@ -392535,6 +392535,51 @@
               }
             }
           ]
+        },
+        {
+          "name": "[EXPECT-400] Prisma batch rejects an invalid model via Gnani passthrough",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/gnani_passthrough/stt/v3/batch/jobs",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "gnani_passthrough",
+                "stt",
+                "v3",
+                "batch",
+                "jobs"
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "files",
+                  "type": "file",
+                  "src": "tests/realtime/testdata/ask-weather.wav"
+                },
+                {
+                  "key": "config",
+                  "type": "text",
+                  "value": "{\"model\":\"unsupported\",\"language_code\":\"en-IN\"}"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Invalid job rejected before upload', () => pm.response.to.have.status(400));"
+                ]
+              }
+            }
+          ]
         }
       ],
       "item": [

@@ -7933,3 +7933,16 @@ func TestApplyLargePayloadPreviewsToEntry_ErrorsOnlyMode(t *testing.T) {
 		})
 	}
 }
+
+func TestGnaniPassthroughOmitsSensitiveBodies(t *testing.T) {
+	p := &LoggerPlugin{}
+	initial := &InitialLogData{}
+	p.captureRequestInput(nil, &schemas.BifrostRequest{RequestType: schemas.PassthroughRequest, PassthroughRequest: &schemas.BifrostPassthroughRequest{
+		Provider: schemas.Gnani, Method: "POST", Path: "/stt/v3/batch/jobs", Body: []byte(`{"source":{"paths":["signed"]}}`), SafeHeaders: map[string]string{"content-type": "application/json"},
+	}}, initial)
+	require.Empty(t, initial.PassthroughRequestBody)
+	entry := &logstore.Log{Provider: string(schemas.Gnani), ParamsParsed: initial.Params}
+	p.applyNonStreamingOutputToEntry(entry, &schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{StatusCode: 201, Body: []byte(`{"transcript_url":"private"}`)}}, true, true)
+	require.Empty(t, entry.PassthroughResponseBody)
+	require.Equal(t, 201, entry.ParamsParsed.(*schemas.PassthroughLogParams).StatusCode)
+}
