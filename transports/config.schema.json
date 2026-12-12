@@ -8715,7 +8715,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 3600,
-          "description": "Per-page timeout in seconds when polling this provider for models in ListAllModels. Default: 5."
+          "description": "Per-page timeout in seconds when polling this provider for models in ListAllModels. Default: 10."
         },
         "keep_alive_timeout_in_seconds": {
           "type": "integer",
@@ -8802,7 +8802,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 3600,
-          "description": "Per-page timeout in seconds when polling this provider for models in ListAllModels. Default: 5."
+          "description": "Per-page timeout in seconds when polling this provider for models in ListAllModels. Default: 10."
         },
         "keep_alive_timeout_in_seconds": {
           "type": "integer",

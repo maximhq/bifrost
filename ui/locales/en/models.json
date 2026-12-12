@@ -188,7 +188,7 @@
 			"baseUrlPlaceholder": "https://api.example.com",
 			"zeroSeconds": "0 seconds",
 			"listModelsTimeout": "List Models Timeout (seconds)",
-			"listModelsTimeoutHelp": "Timeout when polling this provider for models list in /v1/models (default: 5s)."
+			"listModelsTimeoutHelp": "Timeout when polling this provider for models list in /v1/models (default: 10s)."
 		},
 		"proxy": "Proxy",
 		"apiKeys": "API Keys",

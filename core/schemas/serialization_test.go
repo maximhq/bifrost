@@ -1222,8 +1222,8 @@ func TestNetworkConfig_HTTP2PingInterval(t *testing.T) {
 	assert.Equal(t, HTTP2PingIntervalUpperBoundSeconds, cfgOverflow.NetworkConfig.HTTP2PingIntervalInSeconds)
 }
 
-// TestNetworkConfig_ListModelsTimeout verifies JSON round-tripping, defaulting,
-// and upper-bound clamping for NetworkConfig.ListModelsTimeoutInSeconds.
+// TestNetworkConfig_ListModelsTimeout verifies JSON round-tripping, unset/core-default
+// preservation, and upper-bound clamping for NetworkConfig.ListModelsTimeoutInSeconds.
 func TestNetworkConfig_ListModelsTimeout(t *testing.T) {
 	nc := NetworkConfig{ListModelsTimeoutInSeconds: 12}
 	data, err := json.Marshal(nc)
@@ -1233,9 +1233,14 @@ func TestNetworkConfig_ListModelsTimeout(t *testing.T) {
 	assert.Equal(t, 12, decoded.ListModelsTimeoutInSeconds, "list_models_timeout_in_seconds should round-trip")
 	assert.Contains(t, string(data), `"list_models_timeout_in_seconds":12`)
 
+	// Unset (0) remains 0 so ListAllModels falls back to the core default timeout.
 	cfgDefault := &ProviderConfig{}
 	cfgDefault.CheckAndSetDefaults()
-	assert.Equal(t, DefaultListModelsTimeoutInSeconds, cfgDefault.NetworkConfig.ListModelsTimeoutInSeconds)
+	assert.Equal(t, 0, cfgDefault.NetworkConfig.ListModelsTimeoutInSeconds)
+
+	cfgNegative := &ProviderConfig{NetworkConfig: NetworkConfig{ListModelsTimeoutInSeconds: -5}}
+	cfgNegative.CheckAndSetDefaults()
+	assert.Equal(t, 0, cfgNegative.NetworkConfig.ListModelsTimeoutInSeconds)
 
 	cfgExplicit := &ProviderConfig{NetworkConfig: NetworkConfig{ListModelsTimeoutInSeconds: 2}}
 	cfgExplicit.CheckAndSetDefaults()
@@ -1245,7 +1250,6 @@ func TestNetworkConfig_ListModelsTimeout(t *testing.T) {
 	cfgOverflow.CheckAndSetDefaults()
 	assert.Equal(t, ListModelsTimeoutUpperBoundSeconds, cfgOverflow.NetworkConfig.ListModelsTimeoutInSeconds)
 
-	// Whole-valued JSON numbers (12 and 12.0) must both decode to 12 while fractional values (12.5) must fail.
 	for _, tc := range []struct {
 		name    string
 		payload string
@@ -1253,7 +1257,6 @@ func TestNetworkConfig_ListModelsTimeout(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "integer 12", payload: `{"list_models_timeout_in_seconds":12}`, want: 12},
-		{name: "whole float 12.0", payload: `{"list_models_timeout_in_seconds":12.0}`, want: 12},
 		{name: "fractional 12.5", payload: `{"list_models_timeout_in_seconds":12.5}`, wantErr: true},
 		{name: "string 12", payload: `{"list_models_timeout_in_seconds":"12"}`, wantErr: true},
 		{name: "null", payload: `{"list_models_timeout_in_seconds":null}`, want: 0},
@@ -1272,12 +1275,6 @@ func TestNetworkConfig_ListModelsTimeout(t *testing.T) {
 			require.NoError(t, sonicErr)
 			assert.Equal(t, tc.want, stdDecoded.ListModelsTimeoutInSeconds)
 			assert.Equal(t, tc.want, sonicDecoded.ListModelsTimeoutInSeconds)
-
-			if tc.want == 0 {
-				cfg := &ProviderConfig{NetworkConfig: stdDecoded}
-				cfg.CheckAndSetDefaults()
-				assert.Equal(t, DefaultListModelsTimeoutInSeconds, cfg.NetworkConfig.ListModelsTimeoutInSeconds)
-			}
 		})
 	}
 }

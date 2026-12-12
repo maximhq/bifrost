@@ -188,7 +188,7 @@
 			"baseUrlPlaceholder": "https://api.example.com",
 			"zeroSeconds": "0 seconde",
 			"listModelsTimeout": "Délai d’expiration de la liste des modèles (secondes)",
-			"listModelsTimeoutHelp": "Délai d’attente lors de la récupération de la liste des modèles de ce fournisseur via /v1/models (par défaut : 5 s)."
+			"listModelsTimeoutHelp": "Délai d’attente lors de la récupération de la liste des modèles de ce fournisseur via /v1/models (par défaut : 10 s)."
 		},
 		"proxy": "Proxy",
 		"apiKeys": "Clés API",

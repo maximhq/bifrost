@@ -188,7 +188,7 @@
 			"baseUrlPlaceholder": "https://api.example.com",
 			"zeroSeconds": "0 segundos",
 			"listModelsTimeout": "Tempo limite da lista de modelos (segundos)",
-			"listModelsTimeoutHelp": "Tempo limite ao consultar este provedor pela lista de modelos em /v1/models (padrão: 5s)."
+			"listModelsTimeoutHelp": "Tempo limite ao consultar este provedor pela lista de modelos em /v1/models (padrão: 10s)."
 		},
 		"proxy": "Proxy",
 		"apiKeys": "Chaves API",
