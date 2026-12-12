@@ -1,0 +1,241 @@
+---
+title: "Alchemy"
+description: "Alchemy Inference guide - OpenAI-compatible chat, Responses, text completions, audio transcriptions, System One decisions, reasoning, and error handling"
+icon: "a"
+---
+
+## Overview
+
+Alchemy Inference (`alchemy`) serves open-weight models and System One decision models at `https://api.inference.alchemy.com/v1` with Bearer token authentication (`alch_` keys). The API implements an OpenAI-compatible subset and returns HTTP 400 on unsupported parameters rather than ignoring them.
+
+### Supported Operations
+
+| Operation | Non-Streaming | Streaming | Endpoint |
+|-----------|---------------|-----------|----------|
+| Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
+| Responses API | ✅ | ✅ | `/v1/responses` |
+| Text Completions | ✅ | ✅ | `/v1/completions` |
+| Transcriptions (STT) | ✅ | ❌ | `/v1/audio/transcriptions` |
+| Decisions | ✅ | - | `/v1/systemone` |
+| List / Retrieve Models | ✅ | - | `/v1/models`, `/v1/models/{model}` |
+| Embeddings | ❌ | - | - |
+| Speech (TTS) | ❌ | ❌ | - |
+| Image Generation | ❌ | ❌ | - |
+| Video Generation | ❌ | - | - |
+| Rerank | ❌ | - | - |
+| Files | ❌ | - | - |
+| Batch | ❌ | - | - |
+
+<Note>
+**Unsupported Operations** (❌): Embeddings, Speech, Image Generation, Video Generation, Rerank, Files, Batch, and streaming Transcriptions are not supported by Alchemy Inference and return `UnsupportedOperationError`.
+</Note>
+
+### Public Models
+
+Model IDs use the case-sensitive `org/name` format:
+
+| Model ID | Context Window | Max Output | Input Modalities |
+|----------|----------------|------------|------------------|
+| `zai-org/GLM-5.3` | 1M tokens | 131k tokens | Text |
+| `moonshotai/Kimi-K3.1-Pro` | 1M tokens | 65k tokens | Text, images |
+| `deepseek-ai/DeepSeek-V4.1-Flash-1017` | 1M tokens | 131k tokens | Text, images |
+
+For audio transcriptions, Alchemy serves `openai/whisper-large-v3-turbo`. System One decision model IDs are private and granted per organization by Alchemy.
+
+## Setup & Configuration
+
+Bifrost calls `https://api.inference.alchemy.com` by default and sends the Alchemy API key (prefixed `alch_`) as a bearer token. Bifrost appends the `/v1/...` paths itself, so a `network_config.base_url` override must not end in `/v1`.
+
+<Tabs>
+<Tab title="Web UI">
+
+1. Navigate to **Models** > **Model Providers**. Look for **Alchemy** under **Configured Providers**. If it is missing, click **Add New Provider** and select **Alchemy**.
+2. Click **Add Key** or edit an existing key.
+3. Set a name for your key.
+4. Paste your API key directly or use an environment variable (for example, `env.ALCHEMY_API_KEY`).
+5. Set **Allowed Models** to **All Models** (default) or the specific model allowlist you want this key to serve.
+6. Save the provider configuration.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "alchemy": {
+      "keys": [
+        {
+          "name": "alchemy-key-1",
+          "value": "env.ALCHEMY_API_KEY",
+          "models": [
+            "*"
+          ],
+          "weight": 1.0
+        }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+<Tab title="API">
+Refer to the API documentation for [Provider Keys Management](https://docs.getbifrost.ai/api-reference/providers/create-a-key-for-a-provider).
+</Tab>
+<Tab title="Go SDK">
+
+```go
+case schemas.Alchemy:
+    return []schemas.Key{{
+        Name:   "alchemy-key-1",
+        Value:  *schemas.NewSecretVar("env.ALCHEMY_API_KEY"),
+        Models: []string{"*"},
+        Weight: 1.0,
+    }}, nil
+```
+
+</Tab>
+</Tabs>
+
+---
+
+# 1. Chat Completions
+
+## Request Parameters
+
+Alchemy accepts the OpenAI chat completion subset, both non-streaming and streaming. Because Alchemy rejects unknown parameters with HTTP 400 instead of ignoring them, Bifrost strips OpenAI-only fields before sending requests. For the full parameter reference, see [OpenAI Chat Completions](/providers/supported-providers/openai#1-chat-completions).
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "alchemy/zai-org/GLM-5.3",
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "max_tokens": 512
+  }'
+```
+
+- **Tools**: Function tools only, up to 150 tool definitions per request.
+- **Structured outputs**: `response_format` with `json_object` works on all chat models; `json_schema` is supported on models that advertise `structured_outputs`.
+- **Vision**: Image inputs are supported on `moonshotai/Kimi-K3.1-Pro` and `deepseek-ai/DeepSeek-V4.1-Flash-1017`.
+
+### Reasoning
+
+`reasoning_effort` supports values from `none` through `max`. Reasoning tokens are counted toward output token limits and usage totals.
+
+---
+
+# 2. Responses API
+
+Requests to `/v1/responses` (streaming and non-streaming) go to Alchemy's native `/v1/responses` endpoint.
+
+Alchemy's Responses API is stateless:
+- Bifrost always sends `store: false`.
+- `previous_response_id` and `conversation` are rejected; pass the full conversation history in `input`.
+- Hosted tools (such as web search or file search) are rejected; use function tools only.
+
+```bash
+curl -X POST http://localhost:8080/v1/responses \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "alchemy/zai-org/GLM-5.3",
+    "input": "Name one primary color."
+  }'
+```
+
+---
+
+# 3. Text Completions
+
+`/v1/completions` supports a single string `prompt`. Tool definitions are not supported on text completions.
+
+```bash
+curl -X POST http://localhost:8080/v1/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "alchemy/zai-org/GLM-5.3",
+    "prompt": "The capital of France is",
+    "max_tokens": 32
+  }'
+```
+
+---
+
+# 4. Audio Transcriptions
+
+`/v1/audio/transcriptions` supports non-streaming transcription with `openai/whisper-large-v3-turbo`. Streaming transcription is not supported.
+
+```bash
+curl -X POST http://localhost:8080/v1/audio/transcriptions \
+  -F "model=alchemy/openai/whisper-large-v3-turbo" \
+  -F "file=@audio.mp3"
+```
+
+---
+
+# 5. Decisions
+
+Alchemy's System One decision models answer [`/v1/decisions`](/quickstart/gateway/decisions) through `/v1/systemone`. They classify, route, and score an input with typed answers instead of generated text. Decision model IDs are private and granted per organization by Alchemy.
+
+```bash
+curl -X POST http://localhost:8080/v1/decisions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "alchemy/<decision-model-id>",
+    "input": "I was charged twice. Refund me today or I cancel.",
+    "questions": [
+      {"type": "predicate", "name": "wants_refund", "instructions": "Is the customer asking for a refund?"},
+      {"type": "choice", "name": "route", "choices": [
+        {"value": "billing", "description": "Payments and refunds"},
+        {"value": "technical_support", "description": "Software defects"}
+      ]}
+    ]
+  }'
+```
+
+How Bifrost maps the request:
+- `predicate`, `choice`, and `score` questions map to System One's `noul`, `choice`, and `score` question types.
+- Text, structured JSON, and message inputs are sent as the JSON `state`.
+- Up to 120 images can be included per request.
+
+---
+
+# 6. List and Retrieve Models
+
+`/v1/models` lists the models available to your API key from Alchemy's `/v1/models`, prefixed with `alchemy/`. Single-model lookup goes to `/v1/models/{model}`.
+
+---
+
+## Errors, Rate Limits, and Timeouts
+
+- Errors follow the OpenAI error envelope.
+- Rate limits are concurrency-based per organization. HTTP `429` and `503` responses include a `retry-after` header.
+- Alchemy enforces a 290-second server timeout. Bifrost's default `default_request_timeout_in_seconds` is 300.
+- Bifrost does not retry by default (`max_retries` is `0`). Set `max_retries` in `network_config` if you want automatic retries on `429` and `503`:
+
+```json
+{
+  "providers": {
+    "alchemy": {
+      "network_config": {
+        "max_retries": 2
+      }
+    }
+  }
+}
+```
+
+---
+
+## Unsupported Features
+
+| Feature | Reason |
+|---------|--------|
+| Embeddings | Not offered by Alchemy Inference |
+| Speech (TTS) | Not offered by Alchemy Inference |
+| Transcription Streaming | Not supported by Alchemy Inference |
+| Image Generation | Not offered by Alchemy Inference |
+| Video Generation | Not offered by Alchemy Inference |
+| Rerank | Not offered by Alchemy Inference |
+| Batch Operations | Not supported by Alchemy Inference |
+| File Management | Not supported by Alchemy Inference |
