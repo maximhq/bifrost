@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -333,6 +334,18 @@ type GovernanceHandler struct {
 	sidekiq           *sidekiq.Runner
 	notify            schemas.NotificationPublisher
 	expiryCleanupStop context.CancelFunc
+	// upstreamHealth reports the gateway's per provider/model upstream health for the quota
+	// endpoint. Set by SetUpstreamHealthSource; nil reports none.
+	upstreamHealth UpstreamHealthSource
+	// modelConfigMatcher matches the key's per-model limits to an upstream_health pair. Set by
+	// SetModelConfigMatcher; nil matches canonical spellings only.
+	modelConfigMatcher ModelConfigMatcher
+	// modelAccessCheck decides which pairs a provider config's model lists reach for
+	// upstream_health. Set by SetModelAccessCheck; nil matches names as written.
+	modelAccessCheck ModelAccessCheck
+	// keylessProvider tells keyless providers apart for upstream_health. Set by
+	// SetKeylessProviderCheck; nil treats every provider as requiring keys.
+	keylessProvider KeylessProviderCheck
 	// now is the clock, overridden in tests.
 	now func() time.Time
 }
@@ -6106,16 +6119,18 @@ type quotaModelUsage struct {
 // collectVKModelUsage loads the VK-scoped model configs for vk in a single query, then
 // (1) reverse-maps the wildcard ("*") configs onto the VK and its provider configs — the
 // same hydration hydrateVKGovernance performs — and (2) returns a per-model usage list
-// built from the specific-model configs. Surfacing only VK-scoped governance keeps this
+// built from the specific-model configs, plus the provider-scoped wildcard configs (the limits
+// the key has on a whole provider), which upstream_health folds in for providers the key reaches
+// without a provider config. Surfacing only VK-scoped governance keeps this
 // self-service endpoint reporting the key's own usage (global/shared per-model limits are
 // intentionally not exposed here). Returns an error on load failure so the endpoint fails
 // closed (500) rather than silently returning empty governance — an empty result here is
 // indistinguishable from a key that legitimately has no model configs.
-func (h *GovernanceHandler) collectVKModelUsage(ctx context.Context, vk *configstoreTables.TableVirtualKey) ([]quotaModelUsage, error) {
+func (h *GovernanceHandler) collectVKModelUsage(ctx context.Context, vk *configstoreTables.TableVirtualKey) ([]quotaModelUsage, []quotaModelUsage, error) {
 	mcs, err := h.configStore.GetModelConfigsByScopeAndScopeIDs(ctx, configstoreTables.ModelConfigScopeVirtualKey, []string{vk.ID})
 	if err != nil {
 		logger.Error("failed to load model configs for VK quota: %v", err)
-		return nil, err
+		return nil, nil, err
 	}
 
 	ptrs := make([]*configstoreTables.TableModelConfig, len(mcs))
@@ -6125,19 +6140,61 @@ func (h *GovernanceHandler) collectVKModelUsage(ctx context.Context, vk *configs
 	applyVKGovernanceFromModelConfigs(vk, buildVKModelConfigIndex(ptrs), buildVKModelBudgetsIndex(ptrs))
 
 	models := make([]quotaModelUsage, 0)
+	var providerWide []quotaModelUsage
 	for i := range mcs {
 		mc := &mcs[i]
-		if mc.ModelName == configstoreTables.ModelConfigAllModels {
-			continue // wildcard configs are the VK-/provider-level governance handled above
-		}
-		models = append(models, quotaModelUsage{
+		usage := quotaModelUsage{
 			ModelName: mc.ModelName,
 			Provider:  mc.Provider,
 			Budgets:   mc.Budgets,
 			RateLimit: mc.RateLimit,
-		})
+		}
+		if mc.ModelName == configstoreTables.ModelConfigAllModels {
+			// wildcard configs are the VK-/provider-level governance handled above
+			if mc.Provider != nil {
+				providerWide = append(providerWide, usage)
+			}
+			continue
+		}
+		models = append(models, usage)
 	}
-	return models, nil
+	return models, providerWide, nil
+}
+
+// liveQuotaLimits returns copies of the provider configs' and the model configs' budgets and rate
+// limits carrying the usage the governance store counts in memory. The rows passed in are left as
+// they are.
+func (h *GovernanceHandler) liveQuotaLimits(ctx context.Context, providerConfigs []configstoreTables.TableVirtualKeyProviderConfig, models, providerWide []quotaModelUsage) ([]configstoreTables.TableVirtualKeyProviderConfig, []quotaModelUsage, []quotaModelUsage) {
+	var budgets [][]configstoreTables.TableBudget
+	var rateLimits []*configstoreTables.TableRateLimit
+	track := func(b []configstoreTables.TableBudget, rl *configstoreTables.TableRateLimit) ([]configstoreTables.TableBudget, *configstoreTables.TableRateLimit) {
+		b = slices.Clone(b)
+		if rl != nil {
+			copied := *rl
+			rl = &copied
+		}
+		budgets = append(budgets, b)
+		rateLimits = append(rateLimits, rl)
+		return b, rl
+	}
+	configs := slices.Clone(providerConfigs)
+	for i := range configs {
+		pc := &configs[i]
+		pc.Budgets, pc.RateLimit = track(pc.Budgets, pc.RateLimit)
+		pc.ModelBudgets = slices.Clone(pc.ModelBudgets)
+		for j := range pc.ModelBudgets {
+			mb := &pc.ModelBudgets[j]
+			mb.Budgets, mb.RateLimit = track(mb.Budgets, mb.RateLimit)
+		}
+	}
+	groups := [2][]quotaModelUsage{slices.Clone(models), slices.Clone(providerWide)}
+	for _, group := range groups {
+		for i := range group {
+			group[i].Budgets, group[i].RateLimit = track(group[i].Budgets, group[i].RateLimit)
+		}
+	}
+	h.manager.OverlayLiveUsage(ctx, budgets, rateLimits)
+	return configs, groups[0], groups[1]
 }
 
 // quotaModelSpend is one model's actual usage drawn from request logs (independent of
@@ -6254,7 +6311,7 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 	// returns the configured per-model limits — both from a single VK-scoped model-config load.
 	// Fail closed: a load error must not degrade to empty governance (it would leave vk.Budgets
 	// un-hydrated and report "budgets": [], silently hiding configured limits).
-	models, err := h.collectVKModelUsage(ctx, vk)
+	models, providerWide, err := h.collectVKModelUsage(ctx, vk)
 	if err != nil {
 		SendError(ctx, 500, "Failed to load model configurations")
 		return
@@ -6297,6 +6354,30 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	upstreamHealth := []schemas.UpstreamHealth{}
+	if source := h.upstreamHealth; source != nil {
+		match := h.modelConfigMatcher
+		if match == nil {
+			match = canonicalModelConfigMatch
+		}
+		access := h.modelAccessCheck
+		if access == nil {
+			access = literalModelAccess
+		}
+		// The limit rows come from the database, but inference checks the usage the governance
+		// store counts in memory, which reaches the rows only on the next flush: fold the live
+		// usage, as inference reads it. The fold reads copies, so the existing fields keep
+		// reporting the stored rows.
+		healthConfigs, healthModels, healthWide := h.liveQuotaLimits(ctx, vk.ProviderConfigs, models, providerWide)
+		now := time.Now()
+		upstreamHealth = vkUpstreamHealth(now, source(now, vkReachableProviders(vk.ProviderConfigs, vk.AllowAllProviders)), healthConfigs, vk.AllowAllProviders, healthModels, healthWide, match, access, h.keylessProvider)
+	}
+	// The provider configs' keys are loaded only to resolve key aliases above; the response has
+	// never carried them, and a self-service caller has no use for provider key IDs.
+	for i := range vk.ProviderConfigs {
+		vk.ProviderConfigs[i].Keys = nil
+	}
+
 	SendJSON(ctx, map[string]interface{}{
 		"virtual_key_name": vk.Name,
 		"is_active":        vk.IsActiveValue(),
@@ -6305,5 +6386,12 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 		"rate_limits":      rateLimits,
 		"provider_configs": vk.ProviderConfigs,
 		"model_configs":    models,
+		// What the gateway itself has recently seen from each upstream provider/model pair
+		// this key can reach: a pair whose whole key pool was refused (rate limit, quota,
+		// credential, model access) is cooling_down with available=false until cooldown_until
+		// or until a request to it succeeds.
+		// Pairs that have only succeeded are absent and available.
+		"upstream_health":                upstreamHealth,
+		"upstream_health_window_seconds": int64(schemas.UpstreamHealthWindow / time.Second),
 	})
 }
