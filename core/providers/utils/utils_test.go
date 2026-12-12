@@ -4228,6 +4228,172 @@ func TestApplyToolSchemaPolicy_AllowedFormatsAreNotCopied(t *testing.T) {
 	}
 }
 
+// Go SDK callers can pass raw parameters, which have no typed fields to walk. The
+// policy still applies to them, and a rewritten schema stays raw in the client's key
+// order, so root members without a typed field are kept.
+func TestApplyToolSchemaPolicy_RawSchemas(t *testing.T) {
+	raw := func(t *testing.T, schema string) *schemas.ToolFunctionParameters {
+		t.Helper()
+		params, err := schemas.NewRawToolFunctionParameters([]byte(schema))
+		if err != nil {
+			t.Fatalf("raw parameters: %v", err)
+		}
+		return params
+	}
+	rewritten := func(t *testing.T, params *schemas.ToolFunctionParameters, p ToolSchemaPolicy) string {
+		t.Helper()
+		before, _ := json.Marshal(params)
+		updated, changed := ApplyToolSchemaPolicy(params, p)
+		if !changed || updated == params {
+			t.Fatal("expected the schema to be rewritten")
+		}
+		if !updated.HasRawJSON() || updated.Type != "" {
+			t.Fatal("a rewritten raw schema must stay raw")
+		}
+		if after, _ := json.Marshal(params); string(after) != string(before) {
+			t.Fatalf("caller's schema was mutated in place: %s", after)
+		}
+		out, err := json.Marshal(updated)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return string(out)
+	}
+
+	t.Run("a format outside the allowlist is dropped", func(t *testing.T) {
+		params := raw(t, `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object",`+
+			`"properties":{"blob":{"type":"string","format":"byte"},"when":{"type":"string","format":"date-time"}},"x-vendor":{"enabled":true}}`)
+		got := rewritten(t, params, ToolSchemaPolicy{StringFormats: kimiSchemaFormats})
+		want := `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object",` +
+			`"properties":{"blob":{"type":"string"},"when":{"type":"string","format":"date-time"}},"x-vendor":{"enabled":true}}`
+		if got != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+	})
+
+	t.Run("root members without a typed field are walked too", func(t *testing.T) {
+		const pattern = `^(?!tmp)[a-z]+$`
+		params := raw(t, `{"type":"object","patternProperties":{"^x-":{"type":"string","pattern":"`+pattern+`"}},"additionalProperties":false}`)
+		got := rewritten(t, params, ToolSchemaPolicy{StripLookaround: true})
+		if v := gjson.Get(got, `patternProperties.^x-.pattern`).String(); v != StripRegexLookaround(pattern) {
+			t.Fatalf("pattern = %q, want %q: %s", v, StripRegexLookaround(pattern), got)
+		}
+	})
+
+	// A float64 decode would turn 9007199254740993 into ...992 and 1.50 into 1.5, so the
+	// rewrite keeps every number as the caller wrote it.
+	t.Run("numbers keep their text", func(t *testing.T) {
+		params := raw(t, `{"type":"object","properties":{"id":{"type":"integer","const":9007199254740993},`+
+			`"ratio":{"type":"number","minimum":1.50,"maximum":1e3},"blob":{"type":"string","format":"byte"}}}`)
+		got := rewritten(t, params, ToolSchemaPolicy{StringFormats: kimiSchemaFormats})
+		want := `{"type":"object","properties":{"id":{"type":"integer","const":9007199254740993},` +
+			`"ratio":{"type":"number","minimum":1.50,"maximum":1e3},"blob":{"type":"string"}}}`
+		if got != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+	})
+
+	t.Run("a keyword spelled with an escape is found", func(t *testing.T) {
+		params := raw(t, `{"type":"object","properties":{"blob":{"type":"string","format":"byte"}}}`)
+		if got := rewritten(t, params, ToolSchemaPolicy{StringFormats: kimiSchemaFormats}); got != `{"type":"object","properties":{"blob":{"type":"string"}}}` {
+			t.Fatalf("escaped format survived: %s", got)
+		}
+	})
+
+	// Legacy dependencies is keyed by property names, so a dependency named "default" is a
+	// schema to walk, not instance data; an array of property names is kept as is.
+	t.Run("legacy dependencies are keyed by property names", func(t *testing.T) {
+		params := raw(t, `{"type":"object","dependencies":{"default":{"properties":{"blob":{"type":"string","format":"byte"}}},"other":["default"]}}`)
+		got := rewritten(t, params, ToolSchemaPolicy{StringFormats: kimiSchemaFormats})
+		want := `{"type":"object","dependencies":{"default":{"properties":{"blob":{"type":"string"}}},"other":["default"]}}`
+		if got != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+	})
+
+	// Materialize keeps patternProperties as written, beside the typed fields, so the policy
+	// must reach those kept members too: the same schema loses the format either way.
+	t.Run("kept members of a materialized schema are rewritten too", func(t *testing.T) {
+		const schema = `{"type":"object","patternProperties":{"^x-":{"type":"string","format":"byte"}}}`
+		policy := ToolSchemaPolicy{StringFormats: kimiSchemaFormats}
+		if got := rewritten(t, raw(t, schema), policy); strings.Contains(got, "byte") {
+			t.Fatalf("raw: format survived: %s", got)
+		}
+
+		materialized, err := raw(t, schema).Materialize()
+		if err != nil {
+			t.Fatalf("materialize: %v", err)
+		}
+		before, _ := json.Marshal(materialized)
+		updated, changed := ApplyToolSchemaPolicy(materialized, policy)
+		if !changed || updated == materialized {
+			t.Fatal("expected the materialized schema to be rewritten")
+		}
+		out, err := json.Marshal(updated)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if strings.Contains(string(out), "byte") || gjson.GetBytes(out, `patternProperties.^x-.type`).String() != "string" {
+			t.Fatalf("materialized: format survived or the member was lost: %s", out)
+		}
+		if after, _ := json.Marshal(materialized); string(after) != string(before) {
+			t.Fatalf("caller's schema was mutated in place: %s", after)
+		}
+		if again, changed := ApplyToolSchemaPolicy(updated, policy); changed || again != updated {
+			t.Fatal("a rewritten schema must have nothing left to change")
+		}
+	})
+
+	t.Run("a schema with nothing to change is returned as is", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			schema string
+			policy ToolSchemaPolicy
+		}{
+			"allowed format and a property named format": {`{"type":"object","properties":{"format":{"type":"string","format":"date-time"}}}`, ToolSchemaPolicy{StringFormats: kimiSchemaFormats}},
+			"format under a policy without an allowlist": {`{"type":"object","properties":{"blob":{"type":"string","format":"byte"}}}`, ToolSchemaPolicy{NormalizeNULEscape: true}},
+			"no keyword the policy rewrites":             {`{"type":"object","properties":{"query":{"type":"string"}}}`, ToolSchemaPolicy{StringFormats: kimiSchemaFormats, StripLookaround: true}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				params := raw(t, tc.schema)
+				if out, changed := ApplyToolSchemaPolicy(params, tc.policy); changed || out != params {
+					t.Fatal("an unchanged raw schema must be returned as is")
+				}
+			})
+		}
+	})
+
+	t.Run("a schema without a keyword the policy rewrites does not allocate", func(t *testing.T) {
+		params := raw(t, `{"type":"object","properties":{"blob":{"type":"string","format":"byte"}}}`)
+		policy := ToolSchemaPolicy{NormalizeNULEscape: true, StripLookaround: true}
+		if allocs := testing.AllocsPerRun(100, func() { ApplyToolSchemaPolicy(params, policy) }); allocs != 0 {
+			t.Fatalf("allocs = %v, want 0", allocs)
+		}
+	})
+}
+
+// Raw parameters pay for a decode only when their bytes hold a keyword the policy
+// rewrites: "no_keyword" is the byte search alone, "unchanged" decodes and finds
+// nothing to change, "rewritten" decodes and marshals the new schema.
+func BenchmarkApplyToolSchemaPolicy_RawSchema(b *testing.B) {
+	policy := ToolSchemaPolicy{NormalizeNULEscape: true, StripLookaround: true, StringFormats: kimiSchemaFormats}
+	for name, schema := range map[string]string{
+		"no_keyword": `{"type":"object","properties":{"collection":{"type":"string","minLength":1},"doc_id":{"type":"string"}}}`,
+		"unchanged":  `{"type":"object","properties":{"collection":{"type":"string","pattern":"^[a-z]+$"},"sent_at":{"type":"string","format":"date-time"}}}`,
+		"rewritten":  `{"type":"object","properties":{"collection":{"type":"string","pattern":"^(?!tmp)[a-z]+$"},"blob":{"type":"string","format":"byte"}}}`,
+	} {
+		params, err := schemas.NewRawToolFunctionParameters([]byte(schema))
+		if err != nil {
+			b.Fatalf("raw parameters: %v", err)
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ApplyToolSchemaPolicy(params, policy)
+			}
+		})
+	}
+}
+
 func TestApplyChatToolSchemaPolicy_CopiesOnlyTheChangedTool(t *testing.T) {
 	var clean, dirty schemas.ToolFunctionParameters
 	if err := json.Unmarshal([]byte(`{"type":"object","properties":{"when":{"type":"string","format":"date-time"}}}`), &clean); err != nil {

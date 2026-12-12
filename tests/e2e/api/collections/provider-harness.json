@@ -258026,6 +258026,64 @@
               ]
             }
           }
+        },
+        {
+          "name": "187.7 bedrock/global.moonshotai.kimi-k3 /v1/chat/completions: format:byte under a legacy dependency named default is dropped (was 400) - tool-schema-format",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// Legacy dependencies is keyed by property names, so the dependency named \"default\" is a",
+                  "// schema the format allowlist must walk, not instance data it skips.",
+                  "pm.test('request is accepted', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  pm.expect(rr, 'raw_request missing or unparseable: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "});",
+                  "pm.test('format:byte under the dependency is dropped, the dependency itself kept', function () {",
+                  "  pm.expect(wire, 'byte reached kimi-k3: ' + wire.slice(0, 600)).to.not.include('\"byte\"');",
+                  "  pm.expect(wire, 'the dependency was lost: ' + wire.slice(0, 600)).to.include('\"blob\"');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.moonshotai.kimi-k3\",\n  \"max_tokens\": 256,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hi\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"save_contact\",\n        \"description\": \"Save a contact\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"contact\": {\n              \"type\": \"object\",\n              \"properties\": {\n                \"default\": {\n                  \"type\": \"boolean\"\n                },\n                \"name\": {\n                  \"type\": \"string\"\n                }\n              },\n              \"dependencies\": {\n                \"default\": {\n                  \"properties\": {\n                    \"blob\": {\n                      \"type\": \"string\",\n                      \"format\": \"byte\"\n                    }\n                  }\n                }\n              }\n            }\n          }\n        }\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
         }
       ]
     },
@@ -358108,6 +358166,50 @@
               ]
             }
           }
+        },
+        {
+          "name": "[EXPECT-400] anthropic/claude-haiku-4-5 /v1/chat/completions root allOf with a false member is rejected, not flattened into an open schema - tool-schema-union",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// {\"not\":{}} accepts no value, so an allOf holding it can never be satisfied. Anthropic needs",
+                  "// a flattened object schema and none keeps that meaning, so Bifrost rejects the tool with a",
+                  "// 400 before any provider call instead of sending an object that accepts anything.",
+                  "pm.test('the tool schema is rejected as never matching', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('never matches');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Look up q=hello.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"lookup\",\n        \"description\": \"Look a value up\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"allOf\": [\n            {\n              \"not\": {}\n            },\n            {\n              \"properties\": {\n                \"q\": {\n                  \"type\": \"string\"\n                }\n              },\n              \"required\": [\n                \"q\"\n              ]\n            }\n          ]\n        }\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
         }
       ]
     },
@@ -392356,6 +392458,246 @@
               }
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "478. Tools declared with empty parameters (empty-tool-parameters)",
+      "description": "A tool declared with \"parameters\": {} takes no arguments. Anthropic and Bedrock both need an input schema whose top-level type is object (AWS: \"The top level schema type must be object\"). Bedrock Converse sent inputSchema.json {} on both routes before the fix; Anthropic has sent an object root since PR #8174, and its two cases pin that on chat and Responses. Each case forces a call to the parameterless tool and checks, through x-bf-send-back-raw-request, that the schema sent upstream is {\"type\":\"object\",\"properties\":{}}.",
+      "item": [
+        {
+          "name": "anthropic/claude-haiku-4-5 /v1/chat/completions tool with parameters {} - empty-tool-parameters",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('The provider accepts a tool declared with parameters {}', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "pm.test('The model calls the parameterless tool', function () {",
+                  "  var calls = pm.response.json().choices[0].message.tool_calls;",
+                  "  pm.expect(calls, text).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(calls[0].function.name).to.equal('get_server_time');",
+                  "});",
+                  "pm.test('The upstream tool schema is an object schema', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var schema = null;",
+                  "  (raw.tools || []).forEach(function (tool) { if (tool.name === 'get_server_time') { schema = tool.input_schema; } });",
+                  "  ((raw.toolConfig && raw.toolConfig.tools) || []).forEach(function (tool) { if (tool.toolSpec && tool.toolSpec.name === 'get_server_time') { schema = tool.toolSpec.inputSchema && tool.toolSpec.inputSchema.json; } });",
+                  "  pm.expect(schema, JSON.stringify(raw)).to.be.an('object');",
+                  "  pm.expect(schema.type, JSON.stringify(schema)).to.equal('object');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_server_time.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_server_time\",\n        \"description\": \"Returns the current server time. Takes no arguments.\",\n        \"parameters\": {}\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"get_server_time\"\n    }\n  },\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-haiku-4-5 /v1/responses tool with parameters {} - empty-tool-parameters",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('The provider accepts a tool declared with parameters {}', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "pm.test('The model calls the parameterless tool', function () {",
+                  "  var call = (pm.response.json().output || []).find(function (item) { return item.type === 'function_call'; });",
+                  "  pm.expect(call, text).to.be.an('object');",
+                  "  pm.expect(call.name).to.equal('get_server_time');",
+                  "});",
+                  "pm.test('The upstream tool schema is an object schema', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var schema = null;",
+                  "  (raw.tools || []).forEach(function (tool) { if (tool.name === 'get_server_time') { schema = tool.input_schema; } });",
+                  "  ((raw.toolConfig && raw.toolConfig.tools) || []).forEach(function (tool) { if (tool.toolSpec && tool.toolSpec.name === 'get_server_time') { schema = tool.toolSpec.inputSchema && tool.toolSpec.inputSchema.json; } });",
+                  "  pm.expect(schema, JSON.stringify(raw)).to.be.an('object');",
+                  "  pm.expect(schema.type, JSON.stringify(schema)).to.equal('object');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_output_tokens\": 64,\n  \"input\": \"Call get_server_time.\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_server_time\",\n      \"description\": \"Returns the current server time. Takes no arguments.\",\n      \"parameters\": {}\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"get_server_time\"\n  },\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /v1/chat/completions tool with parameters {} - empty-tool-parameters",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('The provider accepts a tool declared with parameters {}', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "pm.test('The model calls the parameterless tool', function () {",
+                  "  var calls = pm.response.json().choices[0].message.tool_calls;",
+                  "  pm.expect(calls, text).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(calls[0].function.name).to.equal('get_server_time');",
+                  "});",
+                  "pm.test('The upstream tool schema is an object schema', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var schema = null;",
+                  "  (raw.tools || []).forEach(function (tool) { if (tool.name === 'get_server_time') { schema = tool.input_schema; } });",
+                  "  ((raw.toolConfig && raw.toolConfig.tools) || []).forEach(function (tool) { if (tool.toolSpec && tool.toolSpec.name === 'get_server_time') { schema = tool.toolSpec.inputSchema && tool.toolSpec.inputSchema.json; } });",
+                  "  pm.expect(schema, JSON.stringify(raw)).to.be.an('object');",
+                  "  pm.expect(schema.type, JSON.stringify(schema)).to.equal('object');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_server_time.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_server_time\",\n        \"description\": \"Returns the current server time. Takes no arguments.\",\n        \"parameters\": {}\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"get_server_time\"\n    }\n  },\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /v1/responses tool with parameters {} - empty-tool-parameters",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('The provider accepts a tool declared with parameters {}', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "pm.test('The model calls the parameterless tool', function () {",
+                  "  var call = (pm.response.json().output || []).find(function (item) { return item.type === 'function_call'; });",
+                  "  pm.expect(call, text).to.be.an('object');",
+                  "  pm.expect(call.name).to.equal('get_server_time');",
+                  "});",
+                  "pm.test('The upstream tool schema is an object schema', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var schema = null;",
+                  "  (raw.tools || []).forEach(function (tool) { if (tool.name === 'get_server_time') { schema = tool.input_schema; } });",
+                  "  ((raw.toolConfig && raw.toolConfig.tools) || []).forEach(function (tool) { if (tool.toolSpec && tool.toolSpec.name === 'get_server_time') { schema = tool.toolSpec.inputSchema && tool.toolSpec.inputSchema.json; } });",
+                  "  pm.expect(schema, JSON.stringify(raw)).to.be.an('object');",
+                  "  pm.expect(schema.type, JSON.stringify(schema)).to.equal('object');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_output_tokens\": 64,\n  \"input\": \"Call get_server_time.\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_server_time\",\n      \"description\": \"Returns the current server time. Takes no arguments.\",\n      \"parameters\": {}\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"get_server_time\"\n  },\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
         }
       ]
     }

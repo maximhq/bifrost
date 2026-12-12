@@ -5667,7 +5667,9 @@ func normalizeSchemaEntry(key string, value, typ any, p ToolSchemaPolicy, names 
 		case "enum", "const", "default", "examples":
 			// Instance data, not schema: a "format" key inside is the caller's value.
 			return value, false, false
-		case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas":
+		case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies":
+			// Maps keyed by property or definition names. Legacy dependencies also maps a
+			// name to an array of names, which has no schema to rewrite and stays as is.
 			normalized, changed = normalizeSchemaValue(value, p, true)
 			return normalized, changed, false
 		}
@@ -5772,17 +5774,85 @@ func normalizeSchemaMap(schema *schemas.OrderedMap, p ToolSchemaPolicy, names bo
 	return updated, true
 }
 
+// Keywords a tool schema policy rewrites, searched for in raw schemas before any decode.
+var (
+	rawSchemaPatternKey = []byte(`"pattern"`)
+	rawSchemaFormatKey  = []byte(`"format"`)
+	rawJSONEscape       = []byte(`\u`)
+)
+
+// rawSchemaMayNeedPolicy reports whether a raw schema can hold a keyword p rewrites.
+// It is a byte search, so a property named "format" also matches, and so does any
+// \u escape, because a key may be spelled with one. Either only costs a decode that
+// finds nothing to change.
+func rawSchemaMayNeedPolicy(raw []byte, p ToolSchemaPolicy) bool {
+	if p.IsZero() {
+		return false
+	}
+	if (p.NormalizeNULEscape || p.StripLookaround || p.DropPattern) && bytes.Contains(raw, rawSchemaPatternKey) {
+		return true
+	}
+	if p.StringFormats != nil && bytes.Contains(raw, rawSchemaFormatKey) {
+		return true
+	}
+	return bytes.Contains(raw, rawJSONEscape)
+}
+
+// rewriteRawSchema applies p to a JSON schema object held as bytes and returns the
+// rewritten object, or reports false when nothing changed. The object is decoded only
+// when the bytes can hold a keyword p rewrites, with numbers kept exactly as written.
+// The whole object is walked, so members without a typed field (patternProperties,
+// vendor keys) are handled like nested ones, and the result keeps the client's key order.
+func rewriteRawSchema(raw []byte, p ToolSchemaPolicy) ([]byte, bool) {
+	if !rawSchemaMayNeedPolicy(raw, p) {
+		return nil, false
+	}
+	// The callers pass validated JSON objects, so the decode and the marshal below do
+	// not fail in practice; if one did, the schema is sent as the caller built it.
+	root, ok := schemas.DecodeOrderedMapExact(raw)
+	if !ok {
+		return nil, false
+	}
+	normalized, changed := normalizeSchemaMap(root, p, false)
+	if !changed {
+		return nil, false
+	}
+	data, err := normalized.MarshalJSON()
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
+// applyRawToolSchemaPolicy applies p to parameters that MarshalJSON forwards as raw
+// bytes; a rewritten schema stays raw. A schema with nothing to change is returned as is.
+func applyRawToolSchemaPolicy(params *schemas.ToolFunctionParameters, raw []byte, p ToolSchemaPolicy) (*schemas.ToolFunctionParameters, bool) {
+	data, changed := rewriteRawSchema(raw, p)
+	if !changed {
+		return params, false
+	}
+	rewritten, err := schemas.NewRawToolFunctionParameters(data)
+	if err != nil {
+		return params, false
+	}
+	return rewritten, true
+}
+
 // ApplyToolSchemaPolicy applies p to a tool parameter schema, copy-on-write: a schema
-// with nothing to change is returned as-is and allocates nothing.
+// with nothing to change is returned as-is and allocates nothing. Raw parameters are
+// rewritten as raw JSON by applyRawToolSchemaPolicy.
 func ApplyToolSchemaPolicy(params *schemas.ToolFunctionParameters, p ToolSchemaPolicy) (*schemas.ToolFunctionParameters, bool) {
 	if params == nil {
 		return params, false
 	}
+	if raw := params.RawJSON(); raw != nil {
+		return applyRawToolSchemaPolicy(params, raw, p)
+	}
 
 	// The struct is copied on the first change only, so an unchanged schema does not
-	// allocate. Struct assignment carries the unexported keyOrder and
-	// explicitEmptyObject fields across, so a rewritten schema still serializes in
-	// the client's key order and an explicit `{}` stays `{}`.
+	// allocate. Struct assignment carries the unexported keyOrder and extra
+	// fields across, so a rewritten schema still serializes in the client's key
+	// order and an explicit `{}` stays `{}`.
 	var updated *schemas.ToolFunctionParameters
 	edit := func() *schemas.ToolFunctionParameters {
 		if updated == nil {
@@ -5854,10 +5924,18 @@ func ApplyToolSchemaPolicy(params *schemas.ToolFunctionParameters, p ToolSchemaP
 		}
 	}
 
-	if updated == nil {
-		return params, false
+	// Root members Materialize kept as written (patternProperties, dependencies, vendor
+	// keys) have no typed field, so they are rewritten as raw JSON, copy-on-write.
+	result := params
+	if updated != nil {
+		result = updated
 	}
-	return updated, true
+	if kept, changed := result.RewriteKeptMembers(func(object []byte) ([]byte, bool) {
+		return rewriteRawSchema(object, p)
+	}); changed {
+		return kept, true
+	}
+	return result, updated != nil
 }
 
 // ApplyResponsesToolSchemaPolicy applies p to every Responses tool's parameter

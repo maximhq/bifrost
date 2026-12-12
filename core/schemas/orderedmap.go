@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"unicode/utf8"
+
+	"github.com/tidwall/gjson"
 )
 
 // OrderedMap is a map that preserves insertion order of keys.
@@ -744,4 +746,46 @@ func decodeOrderedValue(dec *json.Decoder) (interface{}, error) {
 	default:
 		return v, nil
 	}
+}
+
+// DecodeOrderedMapExact decodes a JSON object into the OrderedMap UnmarshalJSON would build,
+// except that every number stays a json.Number: a float64 would round integers past 2^53 and
+// rewrite 1.50 as 1.5, while the marshal writes a json.Number exactly as it was written. A
+// rewrite that sends a schema on as bytes uses it. data must be valid JSON, as raw tool
+// parameters are; a caller that cannot be sure checks it with gjson.ValidBytes first. It
+// reports false when data is not a JSON object.
+func DecodeOrderedMapExact(data []byte) (*OrderedMap, bool) {
+	root, ok := exactJSONValue(gjson.ParseBytes(data)).(*OrderedMap)
+	return root, ok
+}
+
+// exactJSONValue builds the value for one JSON value, with numbers kept as json.Number.
+func exactJSONValue(value gjson.Result) any {
+	switch {
+	case value.IsObject():
+		object := NewOrderedMap()
+		value.ForEach(func(key, member gjson.Result) bool {
+			object.Set(key.Str, exactJSONValue(member))
+			return true
+		})
+		return object
+	case value.IsArray():
+		array := []any{}
+		value.ForEach(func(_, element gjson.Result) bool {
+			array = append(array, exactJSONValue(element))
+			return true
+		})
+		return array
+	}
+	switch value.Type {
+	case gjson.Number:
+		return json.Number(value.Raw)
+	case gjson.String:
+		return value.Str
+	case gjson.True:
+		return true
+	case gjson.False:
+		return false
+	}
+	return nil
 }

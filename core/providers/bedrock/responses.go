@@ -2890,9 +2890,9 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 			if tool.ResponsesToolFunction != nil {
 				// Create the complete schema object that Bedrock expects
 				var schemaObject interface{}
-				if parameters := tool.ResponsesToolFunction.Parameters; parameters != nil {
+				if parameters := tool.ResponsesToolFunction.Parameters; parameters != nil && !parameters.IsExplicitEmptyObject() {
 					// Claude rejects oneOf/anyOf/allOf at the input_schema root.
-					if (len(parameters.OneOf) > 0 || len(parameters.AnyOf) > 0 || len(parameters.AllOf) > 0) && schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
+					if schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) && parameters.HasRootComposition() {
 						var err error
 						if parameters, err = anthropic.NormalizeAnthropicToolInputSchema(parameters); err != nil {
 							return nil, err
@@ -2900,12 +2900,14 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 					} else {
 						// Nova answers 424 and Kimi K2.5 invents arguments for a root union that carries
 						// every parameter; a schema with root properties is sent as declared.
-						parameters = schemas.FlattenRootCompositionIf(parameters, parameters.Properties.Len() == 0 &&
+						parameters = schemas.FlattenRootCompositionIf(parameters, !parameters.HasRootProperties() &&
 							!caps.SupportsRootSchemaComposition(schemas.ModelSupportsRootSchemaComposition(capModel)))
 					}
 					schemaObject = parameters
 				} else {
-					// Fallback to empty object schema if no parameters
+					// Fallback to an empty object schema if parameters are missing or were
+					// explicitly supplied as an empty object: Bedrock requires a top-level
+					// schema type of object.
 					schemaObject = map[string]interface{}{
 						"type":       "object",
 						"properties": map[string]interface{}{},

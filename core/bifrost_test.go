@@ -5505,17 +5505,29 @@ func TestToolSchemaPatternRewriteAppliesOnlyToMoonshotAndDeepSeek(t *testing.T) 
 // formats it accepts.
 func kimiRejectedToolParams(t *testing.T) *schemas.ToolFunctionParameters {
 	t.Helper()
-	raw := `{"type":"object","properties":{` +
-		`"attachments":{"type":"array","items":{"$ref":"#/$defs/Attachment"}},` +
-		`"send_at":{"type":"string","format":"date-time"},` +
-		`"size":{"type":"integer","format":"int64"},` +
-		`"path":{"type":"string","pattern":"^(?!\\.\\.?$)[^\\0]{1,200}$"}},` +
-		`"$defs":{"Attachment":{"type":"object","properties":{"content":{"type":"string","format":"byte"}},"required":["content"]}}}`
 	var params schemas.ToolFunctionParameters
-	if err := json.Unmarshal([]byte(raw), &params); err != nil {
+	if err := json.Unmarshal([]byte(kimiRejectedToolSchema), &params); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	return &params
+}
+
+const kimiRejectedToolSchema = `{"type":"object","properties":{` +
+	`"attachments":{"type":"array","items":{"$ref":"#/$defs/Attachment"}},` +
+	`"send_at":{"type":"string","format":"date-time"},` +
+	`"size":{"type":"integer","format":"int64"},` +
+	`"path":{"type":"string","pattern":"^(?!\\.\\.?$)[^\\0]{1,200}$"}},` +
+	`"$defs":{"Attachment":{"type":"object","properties":{"content":{"type":"string","format":"byte"}},"required":["content"]}}}`
+
+// kimiRejectedToolParamsByForm holds the same schema as typed parameters and as the raw
+// parameters a Go SDK caller builds with NewRawToolFunctionParameters.
+func kimiRejectedToolParamsByForm(t *testing.T) map[string]*schemas.ToolFunctionParameters {
+	t.Helper()
+	raw, err := schemas.NewRawToolFunctionParameters([]byte(kimiRejectedToolSchema))
+	if err != nil {
+		t.Fatalf("raw parameters: %v", err)
+	}
+	return map[string]*schemas.ToolFunctionParameters{"typed": kimiRejectedToolParams(t), "raw": raw}
 }
 
 // assertKimiToolParamsNormalized checks the rejected constructs are gone, the accepted
@@ -5545,22 +5557,25 @@ func assertKimiToolParamsNormalized(t *testing.T, caller, sent *schemas.ToolFunc
 // kimi-k3 on Bedrock answers a nested non-standard `format` with HTTP 200 and an empty
 // stream, so the Responses path drops it alongside the regex rewrites.
 func TestPrepareResponsesRequest_NormalizesToolSchemasForKimi(t *testing.T) {
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	params := kimiRejectedToolParams(t)
-	req := &schemas.BifrostResponsesRequest{
-		Provider: schemas.Bedrock,
-		Model:    "us.moonshotai.kimi-k3",
-		Params: &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{
-			Type:                  schemas.ResponsesToolTypeFunction,
-			Name:                  new("send_message"),
-			ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: params},
-		}}},
+	for form, params := range kimiRejectedToolParamsByForm(t) {
+		t.Run(form, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Bedrock,
+				Model:    "us.moonshotai.kimi-k3",
+				Params: &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{
+					Type:                  schemas.ResponsesToolTypeFunction,
+					Name:                  new("send_message"),
+					ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: params},
+				}}},
+			}
+			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Bedrock}, schemas.Key{}, req)
+			if bifrostErr != nil {
+				t.Fatalf("prepare failed: %v", bifrostErr.Error)
+			}
+			assertKimiToolParamsNormalized(t, params, prepared.Params.Tools[0].ResponsesToolFunction.Parameters)
+		})
 	}
-	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Bedrock}, schemas.Key{}, req)
-	if bifrostErr != nil {
-		t.Fatalf("prepare failed: %v", bifrostErr.Error)
-	}
-	assertKimiToolParamsNormalized(t, params, prepared.Params.Tools[0].ResponsesToolFunction.Parameters)
 }
 
 // Codex also declares tools inside namespaces and additional_tools input items. Converse
@@ -5668,30 +5683,33 @@ func TestPrepareResponsesRequest_AdditionalToolsRedeclaration(t *testing.T) {
 
 // The Chat Completions path reaches kimi-k3 too and must normalize the same way.
 func TestHandleProviderRequest_ChatNormalizesToolSchemasForKimi(t *testing.T) {
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	params := kimiRejectedToolParams(t)
-	provider := &chatCapturingProvider{stubProvider: stubProvider{key: schemas.Bedrock}}
-	msg := &ChannelMessage{
-		Context: ctx,
-		BifrostRequest: schemas.BifrostRequest{
-			RequestType: schemas.ChatCompletionRequest,
-			ChatRequest: &schemas.BifrostChatRequest{
-				Provider: schemas.Bedrock,
-				Model:    "us.moonshotai.kimi-k3",
-				Params: &schemas.ChatParameters{Tools: []schemas.ChatTool{{
-					Type:     schemas.ChatToolTypeFunction,
-					Function: &schemas.ChatToolFunction{Name: "send_message", Parameters: params},
-				}}},
-			},
-		},
+	for form, params := range kimiRejectedToolParamsByForm(t) {
+		t.Run(form, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			provider := &chatCapturingProvider{stubProvider: stubProvider{key: schemas.Bedrock}}
+			msg := &ChannelMessage{
+				Context: ctx,
+				BifrostRequest: schemas.BifrostRequest{
+					RequestType: schemas.ChatCompletionRequest,
+					ChatRequest: &schemas.BifrostChatRequest{
+						Provider: schemas.Bedrock,
+						Model:    "us.moonshotai.kimi-k3",
+						Params: &schemas.ChatParameters{Tools: []schemas.ChatTool{{
+							Type:     schemas.ChatToolTypeFunction,
+							Function: &schemas.ChatToolFunction{Name: "send_message", Parameters: params},
+						}}},
+					},
+				},
+			}
+			if _, bifrostErr := (&Bifrost{}).handleProviderRequest(provider, &schemas.ProviderConfig{}, msg, schemas.Key{}, nil); bifrostErr != nil {
+				t.Fatalf("dispatch failed: %v", bifrostErr.Error)
+			}
+			if provider.got == nil {
+				t.Fatal("the provider never received the request")
+			}
+			assertKimiToolParamsNormalized(t, params, provider.got.Params.Tools[0].Function.Parameters)
+		})
 	}
-	if _, bifrostErr := (&Bifrost{}).handleProviderRequest(provider, &schemas.ProviderConfig{}, msg, schemas.Key{}, nil); bifrostErr != nil {
-		t.Fatalf("dispatch failed: %v", bifrostErr.Error)
-	}
-	if provider.got == nil {
-		t.Fatal("the provider never received the request")
-	}
-	assertKimiToolParamsNormalized(t, params, provider.got.Params.Tools[0].Function.Parameters)
 }
 
 // A datasheet row decides in either direction: it restricts a model the fallback leaves
