@@ -105,4 +105,18 @@ test("Baseten rows stay with baseten and Hugging Face Baseten rows with huggingf
   assert.strictEqual(providerOfFolder("61. Hugging Face Baseten model discovery (#6631)", withBaseten), "huggingface");
 });
 
+test("UncensoredLabs rows stay with uncensoredlabs even when model ids contain deepseek", () => {
+  const withUncensoredLabs = makeMatchProvider((p) => ["openai", "deepseek", "uncensoredlabs"].includes(p));
+  const folder = "451. UncensoredLabs provider (uncensoredlabs provider)";
+  const chatRow = {
+    name: "/v1/chat/completions - answer through the UncensoredLabs chat API - uncensoredlabs/deepseek-v4.1-flash-fast",
+    request: { url: { raw: "{{baseUrl}}/v1/chat/completions" } },
+  };
+  assert.strictEqual(providerOfItem(chatRow, [folder], withUncensoredLabs), "uncensoredlabs");
+  assert.strictEqual(providerOfLogLine("post http://localhost:8080/v1/chat/completions [200 ok]", folder, withUncensoredLabs), "uncensoredlabs");
+  assert.strictEqual(withUncensoredLabs("/v1/chat/completions - uncensoredlabs/deepseek-v4.1-flash-fast"), "uncensoredlabs");
+  assert.strictEqual(withUncensoredLabs("/v1/chat/completions - deepseek/deepseek-chat"), "deepseek");
+  assert.strictEqual(withUncensoredLabs("/v1/chat/completions - openai/gpt-4o-mini mentioning uncensoredlabs"), "openai");
+});
+
 console.log(`\n${passed} passed`);
