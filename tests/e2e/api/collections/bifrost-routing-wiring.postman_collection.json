@@ -45,7 +45,7 @@
         "exec": [
           "if (!pm.collectionVariables.get('run_id')) {",
           "  var seed = pm.variables.get('e2e_seed_prefix') || pm.environment.get('e2e_seed_prefix') || 'local';",
-          "  seed = String(seed).replace(/[^a-zA-Z0-9._~-]/g, function (c) { return '_' + c.charCodeAt(0).toString(16) + '_'; });",
+          "  seed = String(seed).slice(0, 12).split('').map(function (c) { return c.charCodeAt(0).toString(16).padStart(4, '0'); }).join('');",
           "  var nonce = Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000000).toString(36);",
           "  pm.collectionVariables.set('run_id', seed + '-' + nonce);",
           "  console.log('run_id = ' + pm.collectionVariables.get('run_id'));",
@@ -4858,7 +4858,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-gnani-pattern-alias-route-k1-{{run_id}}\",\"models\":[\"catwiring-{{run_id}}-evon\"],\"enabled\":true,\"value\":\"env.GNANI_API_KEY\",\"aliases\":{\"regex:^catwiring-{{gnani_run_id_pattern}}-(.+)$\":\"$1-v3.5\"}}"
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-gnani-pattern-alias-route-k1-{{run_id}}\",\"models\":[\"catwiring-{{run_id}}-evon\"],\"enabled\":true,\"value\":\"env.GNANI_API_KEY\",\"aliases\":{\"regex:^catwiring-{{run_id}}-(.+)$\":\"$1-v3.5\"}}"
             }
           }
         },
@@ -5092,7 +5092,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-gnani-pattern-alias-route-k1-{{run_id}}\",\"models\":[\"catwiring-{{run_id}}-evon\",\"evon-v3.5\"],\"enabled\":true,\"value\":\"env.GNANI_API_KEY\",\"blacklisted_models\":[\"catwiring-{{run_id}}-evon\"],\"aliases\":{\"regex:^catwiring-{{gnani_run_id_pattern}}-(.+)$\":\"$1-v3.5\"}}"
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-gnani-pattern-alias-route-k1-{{run_id}}\",\"models\":[\"catwiring-{{run_id}}-evon\",\"evon-v3.5\"],\"enabled\":true,\"value\":\"env.GNANI_API_KEY\",\"blacklisted_models\":[\"catwiring-{{run_id}}-evon\"],\"aliases\":{\"regex:^catwiring-{{run_id}}-(.+)$\":\"$1-v3.5\"}}"
             }
           }
         },
@@ -5266,9 +5266,7 @@
               "    pm.execution.skipRequest();",
               "    return;",
               "  }",
-              "}",
-              "var literal = pm.variables.get('run_id').replace(/[.*+?^$(){}|[\\]\\\\]/g, '\\\\$&');",
-              "pm.variables.set('gnani_run_id_pattern', JSON.stringify(literal).slice(1, -1));"
+              "}"
             ]
           }
         }

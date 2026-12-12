@@ -20,7 +20,8 @@ export function collectionPrerequest() {
   return [
     "if (!pm.collectionVariables.get('run_id')) {",
     "  var seed = pm.variables.get('e2e_seed_prefix') || pm.environment.get('e2e_seed_prefix') || 'local';",
-    "  seed = String(seed).replace(/[^a-zA-Z0-9._~-]/g, function (c) { return '_' + c.charCodeAt(0).toString(16) + '_'; });",
+    // The seed enters regex aliases, JSON and error messages. Keep it bounded and literal.
+    "  seed = String(seed).slice(0, 12).split('').map(function (c) { return c.charCodeAt(0).toString(16).padStart(4, '0'); }).join('');",
     "  var nonce = Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000000).toString(36);",
     "  pm.collectionVariables.set('run_id', seed + '-' + nonce);",
     "  console.log('run_id = ' + pm.collectionVariables.get('run_id'));",

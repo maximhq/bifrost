@@ -864,15 +864,17 @@ test("Gnani detection follows Newman raw JSON comments", () => {
         `"model":"${model}", // request budget\n "max_tokens":{{budget}}}`,
     },
   } });
+  const splitNumber = request("Split number", "gnani/evon-v3.5", "json");
+  splitNumber.request.body.raw = splitNumber.request.body.raw.replace("{{budget}}", "6/*budget*/4");
   const headerOnly = request("Header JSON", "gnani/evon-v3.5");
   headerOnly.request.header = [{ key: "Content-Type", value: "application/vnd.test+json" }];
   writeFileSync(source, JSON.stringify({ info: { name: "providers" }, item: [
     { ...headerOnly, name: "Uppercase JSON", request: { ...headerOnly.request, header: [{ key: "Content-Type", value: "Application/JSON" }] } },
-    headerOnly, request("Commented Evon", "gnani/evon-v3.5", "json"),
+    splitNumber, headerOnly, request("Commented Evon", "gnani/evon-v3.5", "json"),
     request("Comment mentions Gnani", "openai/gpt-4o", "json"),
     request("Plain text", "gnani/evon-v3.5", "text"),
   ] }));
-  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Commented Evon", "Header JSON"]);
+  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Commented Evon", "Header JSON", "Split number"]);
 });
 
 test("independent Gnani requests run serially within the selected feature", () => {

@@ -841,7 +841,7 @@ function expandScenario(sc) {
     name: sc.title,
     description: sc.description,
     item: [...items, { name: "Cleanup", item: cleanupItems }],
-    event: events([...folderPrerequest(sc.requiredVars || []), ...(sc.prerequest || [])], null),
+    event: events(folderPrerequest(sc.requiredVars || []), null),
   };
 }
 
@@ -850,7 +850,7 @@ function expandScenario(sc) {
 // --------------------------------------------------------------------------- //
 
 const GNANI_ROUTE_ALIAS = "catwiring-{{run_id}}-evon";
-const GNANI_ROUTE_ALIASES = { "regex:^catwiring-{{gnani_run_id_pattern}}-(.+)$": "$1-v3.5" };
+const GNANI_ROUTE_ALIASES = { "regex:^catwiring-{{run_id}}-(.+)$": "$1-v3.5" };
 
 function refusedGnaniRoute(model, label) {
   return {
@@ -948,11 +948,6 @@ const SCENARIOS = [
     title: "Gnani routes a concrete regex alias to Evon",
     description: "A key initially serves Evon only through its regex alias. After a key update blacklists the alias, the next routes refuse the alias and serve Evon directly.",
     requiredVars: ["gnaniConfigured"],
-    prerequest: [
-      // The run ID enters an RE2 pattern inside a JSON string in the key request.
-      String.raw`var literal = pm.variables.get('run_id').replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');`,
-      "pm.variables.set('gnani_run_id_pattern', JSON.stringify(literal).slice(1, -1));",
-    ],
     steps: [
       { type: "addProvider", providerType: "gnani", keys: [
         key({ id: "k1", models: [GNANI_ROUTE_ALIAS], aliases: GNANI_ROUTE_ALIASES }),

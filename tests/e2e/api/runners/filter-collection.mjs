@@ -341,8 +341,8 @@ function hasGnaniModel(request) {
         ? request.header.find((h) => !h.disabled && h.key?.toLowerCase() === "content-type")?.value
         : undefined;
       if (language ? language === "json" : /^application\/(\S+\+)?json/.test(contentType || "")) {
-        // Preserve quoted URLs and comment markers, and keep comments from joining adjacent tokens.
-        json = json.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, (token) => token[0] === '"' ? token : " ");
+        // Match Newman's whitespace: false while preserving comment markers in strings.
+        json = json.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, (token) => token[0] === '"' ? token : "");
       }
     }
     if (json.includes("{{")) {

@@ -99,13 +99,14 @@ function listModelsAssertLines(providerName, { subset = [], superset = [], absen
     `var expectNonEmpty = ${nonEmpty ? "true" : "false"};`,
     "if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
     "var body = pm.response.json();",
-    "var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
+    "if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+    "var names = body.models.filter(function (m) { return m.provider === providerName; })",
     "  .map(function (m) { return m.name; });",
     ...(exact ? ["if (names.length !== expectSubset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }"] : []),
     "if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
     "if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
     "expectSubset.concat(expectSuperset).forEach(function (m) {",
-    ...(subset.some((m) => m.includes("{{")) ? ["  m = pm.variables.replaceIn(m);"] : []),
+    ...(subset.concat(superset).some((m) => m.includes("{{")) ? ["  m = pm.variables.replaceIn(m);"] : []),
     "  if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
     "});",
     "expectAbsentVars.forEach(function (v) {",
@@ -114,6 +115,7 @@ function listModelsAssertLines(providerName, { subset = [], superset = [], absen
     "  expectAbsent = expectAbsent.concat([captured]);",
     "});",
     "expectAbsent.forEach(function (m) {",
+    ...(absent.some((m) => m.includes("{{")) ? ["  m = pm.variables.replaceIn(m);"] : []),
     "  if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
     "});",
   ];
@@ -246,7 +248,8 @@ function expandScenario(sc) {
         const lines = [
           "pm.response.to.have.status(200);",
           "var models = pm.response.json().data.map(function (m) { return [m.id, m.alias || null]; });",
-          `pm.expect(models).to.have.deep.members(${JSON.stringify(step.expected)});`,
+          `var expected = ${JSON.stringify(step.expected)}.map(function (pair) { return [pm.variables.replaceIn(pair[0]), pair[1]]; });`,
+          "pm.expect(models).to.have.deep.members(expected);",
         ];
         items.push(item(nextId("assert-provider-models"), name,
           request("GET", url(["v1", "models"], [{ key: "provider", value: seg }]), null),
@@ -323,7 +326,7 @@ function scenariosFor(provider) {
   const p = provider.type;
   const MODEL_A = provider.modelA;
   // A second key can expose the same upstream model through its own alias when only one model is advertised.
-  const MODEL_B = provider.modelB || `catwiring-${p}-sibling`;
+  const MODEL_B = provider.modelB || `catwiring-${p}-sibling-{{run_id}}`;
   const secondModelKey = (id) => key({ id, models: [MODEL_B], aliases: provider.modelB ? {} : { [MODEL_B]: MODEL_A } });
   const INFERENCE_MODEL = provider.inferenceModel;
   const ALIAS = `catwiring-alias-${p}-{{run_id}}`;
@@ -414,11 +417,11 @@ function scenariosFor(provider) {
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: ["*"] })] },
         provider.catalogSiblings
-          ? { type: "assertModels", subset: [MODEL_A, ...provider.catalogSiblings], waitSeconds: 2, label: "wildcard catalog serves live models" }
+          ? { type: "assertModels", subset: [MODEL_A, ...provider.catalogSiblings], exact: true, waitSeconds: 2, label: "wildcard catalog serves live models" }
           : { type: "captureModel", varName: BL_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" },
         { type: "updateKey", key: key({ id: "k1", models: ["*"], blacklisted: [provider.catalogSiblings ? MODEL_A : `{{${BL_VAR}}}`] }) },
         { type: "assertModels", ...(provider.catalogSiblings
-          ? { subset: provider.catalogSiblings, absent: [MODEL_A] }
+          ? { subset: provider.catalogSiblings, exact: true, absent: [MODEL_A] }
           : { absentVars: [BL_VAR], nonEmpty: true }), waitSeconds: 2, label: provider.catalogSiblings ? "blacklist removes only its target" : "blacklisted model gated out, catalog still populated" },
         { type: "cleanup" },
       ],
@@ -463,6 +466,9 @@ function scenariosFor(provider) {
 
 // Scenarios whose wiring is base-type independent run once instead of per
 // provider. Gnani exercises the model list supplied by its native adapter.
+const GNANI_ALIAS = "catalog-{{run_id}}-evon";
+const GNANI_UNKNOWN = "catalog-{{run_id}}-unknown";
+const GNANI_ALIASES = { "regex:^catalog-{{run_id}}-(.+)$": "$1-v3.5" };
 const GLOBAL_SCENARIOS = [
   {
     id: "gnani-pattern-alias",
@@ -470,13 +476,13 @@ const GLOBAL_SCENARIOS = [
     description: "Create the native provider with a restricted key. Only the alias targeting Evon appears in its model list. Updating the key replaces the alias with the model itself.",
     provider: GNANI,
     steps: [
-      { type: "addProvider", keys: [key({ id: "k1", models: ["catalog-evon", "catalog-unknown"], aliases: { "regex:^catalog-(.+)$": "$1-v3.5" } })] },
-      { type: "assertModels", subset: ["catalog-evon", "catalog-unknown"], label: "management catalog includes the configured alias" },
-      { type: "assertModelDetails", subset: ["catalog-evon", "catalog-unknown"], absent: ["evon-v3.5"], label: "model details expose the alias before the key update" },
-      { type: "assertProviderModels", expected: [["gnani/catalog-evon", "evon-v3.5"]], label: "provider expands only the alias with a supported target" },
-      { type: "updateKey", key: key({ id: "k1", models: ["catalog-evon", "evon-v3.5"], blacklisted: ["catalog-evon"], aliases: { "regex:^catalog-(.+)$": "$1-v3.5" } }) },
-      { type: "assertModels", subset: ["evon-v3.5"], absent: ["catalog-evon", "catalog-unknown"], label: "management catalog applies the changed key gate" },
-      { type: "assertModelDetails", subset: ["evon-v3.5"], absent: ["catalog-evon", "catalog-unknown"], label: "model details expose Evon and remove the blacklisted alias" },
+      { type: "addProvider", keys: [key({ id: "k1", models: [GNANI_ALIAS, GNANI_UNKNOWN], aliases: GNANI_ALIASES })] },
+      { type: "assertModels", subset: [GNANI_ALIAS, GNANI_UNKNOWN], label: "management catalog includes the configured alias" },
+      { type: "assertModelDetails", subset: [GNANI_ALIAS, GNANI_UNKNOWN], absent: ["evon-v3.5"], label: "model details expose the alias before the key update" },
+      { type: "assertProviderModels", expected: [[`gnani/${GNANI_ALIAS}`, "evon-v3.5"]], label: "provider expands only the alias with a supported target" },
+      { type: "updateKey", key: key({ id: "k1", models: [GNANI_ALIAS, "evon-v3.5"], blacklisted: [GNANI_ALIAS], aliases: GNANI_ALIASES }) },
+      { type: "assertModels", subset: ["evon-v3.5"], absent: [GNANI_ALIAS, GNANI_UNKNOWN], label: "management catalog applies the changed key gate" },
+      { type: "assertModelDetails", subset: ["evon-v3.5"], absent: [GNANI_ALIAS, GNANI_UNKNOWN], label: "model details expose Evon and remove the blacklisted alias" },
       { type: "assertProviderModels", expected: [["gnani/evon-v3.5", null]], label: "provider excludes the blacklisted alias" },
       { type: "deleteProvider" },
       { type: "assertModels", empty: true, label: "removing the provider clears its catalog entries" },
