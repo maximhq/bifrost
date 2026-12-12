@@ -177,12 +177,18 @@ export function mutationTest(testname, acceptable, cleanupName) {
 export function nativeProviderCreateEvents(name, cleanup, owner) {
   const key = JSON.stringify(owner);
   return events(
-    [`pm.collectionVariables.unset(${key});`],
+    [
+      // Newman can skip the response script on a transport failure. Only the
+      // runner's own disposable gateway permits cleanup without confirmation.
+      `pm.collectionVariables.unset(${key});`,
+      `if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(${key}, '1'); }`,
+    ],
     [
       "var saved = pm.response.code === 200 || pm.response.code === 201;",
       "if (pm.response.code === 500) {",
       "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
       "}",
+      `if (pm.response.code === 409) { pm.collectionVariables.unset(${key}); }`,
       `if (saved) { pm.collectionVariables.set(${key}, '1'); }`,
       ...mutationTest(name, [200, 201], cleanup),
     ],

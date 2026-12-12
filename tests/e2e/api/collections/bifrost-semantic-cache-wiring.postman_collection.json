@@ -56,7 +56,7 @@
           "  console.log('run_id = ' + pm.collectionVariables.get('run_id'));",
           "}",
           "if (!pm.collectionVariables.get('ns')) {",
-          "  pm.collectionVariables.set('ns', (function scwNamespaceSuffix(runId) {\n  return String(runId || \"\").replace(/[^A-Za-z0-9]/g, \"\");\n})(pm.collectionVariables.get('run_id')));",
+          "  pm.collectionVariables.set('ns', (function scwNamespaceSuffix(runId) {\n  return String(runId || \"\").replace(/[^A-Za-z0-9]/g, \"\");\n})((pm.variables.get('e2e_seed_prefix') || '') + pm.collectionVariables.get('run_id')));",
           "}",
           "var setupToken = pm.variables.get('setup_token');",
           "if (setupToken && pm.request.url.getPath().indexOf('/api/') === 0) {",
