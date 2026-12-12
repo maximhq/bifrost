@@ -392358,6 +392358,161 @@
           ]
         }
       ]
+    },
+    {
+      "name": "451. Azure x-ms-service-tier header validation and forwarding (azure-service-tier-header)",
+      "description": "Azure OpenAI accepts the processing tier via the x-ms-service-tier request header (governed by header_filter_config allowlist or the x-bf-eh- prefix). Valid values (flex, priority, default, auto) are forwarded to Azure via SetExtraHeaders; invalid values are rejected client-side with HTTP 400 before reaching Azure.\n\n451.1 chat completion with x-bf-eh-x-ms-service-tier: flex checks the served tier.\n451.2 responses request with x-bf-eh-x-ms-service-tier: flex checks the served tier.\n451.3 invalid x-bf-eh-x-ms-service-tier value expects HTTP 400.",
+      "item": [
+        {
+          "name": "451.1 /v1/chat/completions - x-ms-service-tier flex serves flex - azure/gpt-5.4-mini (azure-service-tier-header)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('451.1 status is 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "pm.test('451.1 Azure serves the chat request on flex tier', function () {",
+                  "  pm.expect(body.service_tier, 'served service_tier: ' + txt.slice(0, 400)).to.eql('flex');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-eh-x-ms-service-tier",
+                "value": "flex"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/gpt-5.4-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"max_tokens\": 64\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "451.2 /v1/responses - x-ms-service-tier flex serves flex - azure/gpt-5.4-mini (azure-service-tier-header)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('451.2 status is 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "pm.test('451.2 Azure serves the responses request on flex tier', function () {",
+                  "  pm.expect(body.service_tier, 'served service_tier: ' + txt.slice(0, 400)).to.eql('flex');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-eh-x-ms-service-tier",
+                "value": "flex"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/gpt-5.4-mini\",\n  \"input\": \"Reply with the single word: ok\",\n  \"max_output_tokens\": 64\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "451.3 /v1/chat/completions - invalid x-ms-service-tier returns 400 [EXPECT-400] - azure/gpt-5.4-mini (azure-service-tier-header)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('451.3 invalid x-ms-service-tier rejected with 400', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + txt.slice(0, 400)).to.equal(400);",
+                  "});",
+                  "pm.test('451.3 error names x-ms-service-tier', function () {",
+                  "  pm.expect(txt, 'error body: ' + txt.slice(0, 400)).to.include('x-ms-service-tier');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-eh-x-ms-service-tier",
+                "value": "turbo"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/gpt-5.4-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"max_tokens\": 16\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

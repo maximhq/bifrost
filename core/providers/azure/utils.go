@@ -1,11 +1,61 @@
 package azure
 
 import (
+	"fmt"
 	"net/url"
 	"strings"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 )
+
+// AzureServiceTierHeader is the request header Azure OpenAI uses to select the
+// processing tier without inspecting or modifying the request body. A gateway,
+// proxy, or centralized routing layer can set it per request (governed via
+// header_filter_config allowlist or the x-bf-eh- prefix); when present and
+// valid it takes precedence over the service_tier field in the request body.
+//
+// See https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/flex-processing
+const AzureServiceTierHeader = "x-ms-service-tier"
+
+// azureServiceTierHeaderValues are the values Azure accepts on the header:
+// "flex" (Flex processing), "priority" (Priority processing), "default"
+// (Standard processing) and "auto" (Priority, per Azure's header semantics).
+var azureServiceTierHeaderValues = map[string]bool{
+	"flex":     true,
+	"priority": true,
+	"default":  true,
+	"auto":     true,
+}
+
+// validateAzureServiceTierHeader validates the x-ms-service-tier header in
+// BifrostContextKeyExtraHeaders (populated by the transport when permitted by
+// header_filter_config or sent with the x-bf-eh- prefix). SetExtraHeaders
+// forwards the header upstream, so this helper only enforces Azure's accepted
+// values. An invalid value is rejected with HTTP 400 before the request reaches
+// Azure, matching Azure's own behaviour of not falling back to the request
+// body's service_tier.
+func validateAzureServiceTierHeader(ctx *schemas.BifrostContext) *schemas.BifrostError {
+	if ctx == nil {
+		return nil
+	}
+	extraHeaders, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	values := extraHeaders[AzureServiceTierHeader]
+	if len(values) == 0 {
+		return nil
+	}
+	for _, raw := range values {
+		value := strings.TrimSpace(raw)
+		if value == "" {
+			continue
+		}
+		if !azureServiceTierHeaderValues[value] {
+			return providerUtils.NewBifrostBadRequestError(
+				fmt.Sprintf("invalid %s header value %q: expected one of flex, priority, default, auto", AzureServiceTierHeader, value))
+		}
+	}
+	return nil
+}
 
 // getAzureScopes returns the configured scopes or the default scope if none are valid.
 // It filters out empty/whitespace-only strings.

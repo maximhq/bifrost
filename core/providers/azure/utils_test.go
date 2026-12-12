@@ -2,6 +2,7 @@ package azure
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -95,5 +96,37 @@ func BenchmarkAzureChatCompletionURL(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		_ = azureChatCompletionURL(nil, endpoint, request)
+	}
+}
+
+// BenchmarkValidateAzureServiceTierHeader measures the validation helper across
+// empty extra headers, 20 unrelated headers, and a valid flex header.
+func BenchmarkValidateAzureServiceTierHeader(b *testing.B) {
+	twentyHeaders := make(map[string][]string, 20)
+	for i := range 20 {
+		twentyHeaders["x-custom-header-"+strconv.Itoa(i)] = []string{"value-" + strconv.Itoa(i)}
+	}
+	cases := []struct {
+		name         string
+		extraHeaders map[string][]string
+	}{
+		{name: "NoHeadersMap", extraHeaders: nil},
+		{name: "TwentyHeadersNoTier", extraHeaders: twentyHeaders},
+		{name: "FlexHeader", extraHeaders: map[string][]string{AzureServiceTierHeader: {"flex"}}},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if tc.extraHeaders != nil {
+				ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, tc.extraHeaders)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if err := validateAzureServiceTierHeader(ctx); err != nil {
+					b.Fatalf("validateAzureServiceTierHeader: %+v", err)
+				}
+			}
+		})
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1004,4 +1005,415 @@ func TestAzureOnYourDataKeepsCitationContext(t *testing.T) {
 			t.Errorf("delta.context seen %d times, want Azure's citation context once; chunks:\n%s", len(contexts), strings.Join(chunks, "\n"))
 		}
 	})
+}
+
+// serviceTierUpstream is a fake Azure resource that records the headers each
+// request arrives with and answers the OpenAI-compatible chat and responses
+// shapes (plain and SSE).
+type serviceTierUpstream struct {
+	*httptest.Server
+	mu      sync.Mutex
+	calls   int
+	headers []map[string]string
+}
+
+func newServiceTierUpstream(t *testing.T) *serviceTierUpstream {
+	t.Helper()
+	u := &serviceTierUpstream{}
+	u.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u.mu.Lock()
+		u.calls++
+		h := map[string]string{}
+		for k, v := range r.Header {
+			if len(v) > 0 {
+				h[strings.ToLower(k)] = v[0]
+			}
+		}
+		u.headers = append(u.headers, h)
+		u.mu.Unlock()
+
+		switch {
+		case strings.Contains(r.URL.Path, "chat/completions"):
+			body := readBodyForTierTest(r)
+			if strings.Contains(body, `"stream":true`) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(
+					`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"my-deployment","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}` + "\n\n" +
+						`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"my-deployment","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}` + "\n\n" +
+						"data: [DONE]\n\n"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"my-deployment","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`))
+		case strings.Contains(r.URL.Path, "responses"):
+			body := readBodyForTierTest(r)
+			if strings.Contains(body, `"stream":true`) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(
+					`data: {"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"my-deployment","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}` + "\n\n" +
+						"data: [DONE]\n\n"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"my-deployment","output":[{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"hi","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(u.Server.Close)
+	return u
+}
+
+func readBodyForTierTest(r *http.Request) string {
+	if r.Body == nil {
+		return ""
+	}
+	b, _ := io.ReadAll(r.Body)
+	return string(b)
+}
+
+func (u *serviceTierUpstream) callCount() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.calls
+}
+
+func (u *serviceTierUpstream) firstHeaders() map[string]string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.headers) == 0 {
+		return nil
+	}
+	return u.headers[0]
+}
+
+func newTierTestProvider(tb testing.TB) *azure.AzureProvider {
+	tb.Helper()
+	provider, err := azure.NewAzureProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 10},
+	}, routingTestLogger{})
+	if err != nil {
+		tb.Fatalf("NewAzureProvider: %v", err)
+	}
+	return provider
+}
+
+func newTierTestKey(endpoint string) schemas.Key {
+	return schemas.Key{
+		Value:          *schemas.NewSecretVar("test-key"),
+		Models:         []string{"*"},
+		AzureKeyConfig: &schemas.AzureKeyConfig{Endpoint: *schemas.NewSecretVar(endpoint)},
+	}
+}
+
+func tierTestChatRequest(tier *schemas.BifrostServiceTier) *schemas.BifrostChatRequest {
+	return &schemas.BifrostChatRequest{
+		Provider: schemas.Azure,
+		Model:    "my-deployment",
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		Params:   &schemas.ChatParameters{ServiceTier: tier},
+	}
+}
+
+func tierTestResponsesRequest(tier *schemas.BifrostServiceTier) *schemas.BifrostResponsesRequest {
+	return &schemas.BifrostResponsesRequest{
+		Provider: schemas.Azure,
+		Model:    "my-deployment",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+		}},
+		Params: &schemas.ResponsesParameters{ServiceTier: tier},
+	}
+}
+
+// tierTestCtx builds a context carrying governed extra headers (as populated by
+// the HTTP transport via x-bf-eh- or header_filter_config allowlist).
+func tierTestCtx(t *testing.T, extraHeaders map[string][]string) *schemas.BifrostContext {
+	t.Helper()
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	if extraHeaders != nil {
+		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, extraHeaders)
+	}
+	return ctx
+}
+
+func passthroughTierPostHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+	return resp, err
+}
+
+func drainTierStream(t *testing.T, stream chan *schemas.BifrostStreamChunk) {
+	t.Helper()
+	timeout := time.NewTimer(20 * time.Second)
+	defer timeout.Stop()
+	for {
+		select {
+		case _, ok := <-stream:
+			if !ok {
+				return
+			}
+		case <-timeout.C:
+			t.Fatal("timed out waiting for the provider stream to close")
+		}
+	}
+}
+
+// TestAzureServiceTierHeader covers x-ms-service-tier header validation and
+// forwarding via BifrostContextKeyExtraHeaders (governed by header_filter_config
+// allowlist or the x-bf-eh- prefix). Valid values pass through SetExtraHeaders
+// to Azure (which applies the header in preference to the body's service_tier);
+// invalid values are rejected with 400 before the request reaches Azure.
+func TestAzureServiceTierHeader(t *testing.T) {
+	flex := schemas.BifrostServiceTierFlex
+	priority := schemas.BifrostServiceTierPriority
+	defaultTier := schemas.BifrostServiceTierDefault
+
+	t.Run("ChatForwardsFlexHeader", func(t *testing.T) {
+		upstream := newServiceTierUpstream(t)
+		ctx := tierTestCtx(t, map[string][]string{"x-ms-service-tier": {"flex"}})
+
+		if _, bifrostErr := newTierTestProvider(t).ChatCompletion(ctx, newTierTestKey(upstream.URL), tierTestChatRequest(nil)); bifrostErr != nil {
+			t.Fatalf("ChatCompletion: %+v", bifrostErr)
+		}
+		if got := upstream.firstHeaders()["x-ms-service-tier"]; got != "flex" {
+			t.Fatalf("upstream x-ms-service-tier = %q, want flex (headers: %v)", got, upstream.firstHeaders())
+		}
+	})
+
+	t.Run("ChatForwardsPriorityHeader", func(t *testing.T) {
+		upstream := newServiceTierUpstream(t)
+		ctx := tierTestCtx(t, map[string][]string{"x-ms-service-tier": {"priority"}})
+
+		if _, bifrostErr := newTierTestProvider(t).ChatCompletion(ctx, newTierTestKey(upstream.URL), tierTestChatRequest(nil)); bifrostErr != nil {
+			t.Fatalf("ChatCompletion: %+v", bifrostErr)
+		}
+		if got := upstream.firstHeaders()["x-ms-service-tier"]; got != "priority" {
+			t.Fatalf("upstream x-ms-service-tier = %q, want priority", got)
+		}
+	})
+
+	t.Run("ChatForwardsDefaultAndAutoHeaders", func(t *testing.T) {
+		for _, want := range []string{"default", "auto"} {
+			upstream := newServiceTierUpstream(t)
+			ctx := tierTestCtx(t, map[string][]string{"x-ms-service-tier": {want}})
+
+			if _, bifrostErr := newTierTestProvider(t).ChatCompletion(ctx, newTierTestKey(upstream.URL), tierTestChatRequest(nil)); bifrostErr != nil {
+				t.Fatalf("ChatCompletion (%s): %+v", want, bifrostErr)
+			}
+			if got := upstream.firstHeaders()["x-ms-service-tier"]; got != want {
+				t.Fatalf("upstream x-ms-service-tier = %q, want %s", got, want)
+			}
+		}
+	})
+
+	t.Run("ChatStreamForwardsFlexHeader", func(t *testing.T) {
+		upstream := newServiceTierUpstream(t)
+		ctx := tierTestCtx(t, map[string][]string{"x-ms-service-tier": {"flex"}})
+
+		stream, bifrostErr := newTierTestProvider(t).ChatCompletionStream(ctx, passthroughTierPostHook, nil, newTierTestKey(upstream.URL), tierTestChatRequest(nil))
+		if bifrostErr != nil {
+			t.Fatalf("ChatCompletionStream: %+v", bifrostErr)
+		}
+		drainTierStream(t, stream)
+		if got := upstream.firstHeaders()["x-ms-service-tier"]; got != "flex" {
+			t.Fatalf("upstream x-ms-service-tier = %q, want flex", got)
+		}
+	})
+
+	t.Run("ResponsesForwardsFlexHeader", func(t *testing.T) {
+		upstream := newServiceTierUpstream(t)
+		ctx := tierTestCtx(t, map[string][]string{"x-ms-service-tier": {"flex"}})
+
+		if _, bifrostErr := newTierTestProvider(t).Responses(ctx, newTierTestKey(upstream.URL), tierTestResponsesRequest(nil)); bifrostErr != nil {
+			t.Fatalf("Responses: %+v", bifrostErr)
+		}
+		if got := upstream.firstHeaders()["x-ms-service-tier"]; got != "flex" {
+			t.Fatalf("upstream x-ms-service-tier = %q, want flex", got)
+		}
+	})
+
+	t.Run("ResponsesStreamForwardsFlexHeader", func(t *testing.T) {
+		upstream := newServiceTierUpstream(t)
+		ctx := tierTestCtx(t, map[string][]string{"x-ms-service-tier": {"flex"}})
+
+		stream, bifrostErr := newTierTestProvider(t).ResponsesStream(ctx, passthroughTierPostHook, nil, newTierTestKey(upstream.URL), tierTestResponsesRequest(nil))
+		if bifrostErr != nil {
+			t.Fatalf("ResponsesStream: %+v", bifrostErr)
+		}
+		drainTierStream(t, stream)
+		if got := upstream.firstHeaders()["x-ms-service-tier"]; got != "flex" {
+			t.Fatalf("upstream x-ms-service-tier = %q, want flex", got)
+		}
+	})
+
+	t.Run("HeaderTakesPrecedenceOverBodyTier", func(t *testing.T) {
+		upstream := newServiceTierUpstream(t)
+		ctx := tierTestCtx(t, map[string][]string{"x-ms-service-tier": {"flex"}})
+
+		// Body asks for Standard; the header asks for Flex. Azure applies the
+		// header, so Bifrost forwards it unchanged and leaves the body tier for
+		// Azure to ignore.
+		if _, bifrostErr := newTierTestProvider(t).ChatCompletion(ctx, newTierTestKey(upstream.URL), tierTestChatRequest(&defaultTier)); bifrostErr != nil {
+			t.Fatalf("ChatCompletion: %+v", bifrostErr)
+		}
+		if got := upstream.firstHeaders()["x-ms-service-tier"]; got != "flex" {
+			t.Fatalf("upstream x-ms-service-tier = %q, want flex", got)
+		}
+	})
+
+	t.Run("BodyTierStillWorksWithoutHeader", func(t *testing.T) {
+		upstream := newServiceTierUpstream(t)
+		ctx := tierTestCtx(t, nil)
+
+		if _, bifrostErr := newTierTestProvider(t).ChatCompletion(ctx, newTierTestKey(upstream.URL), tierTestChatRequest(&flex)); bifrostErr != nil {
+			t.Fatalf("ChatCompletion: %+v", bifrostErr)
+		}
+		if got := upstream.firstHeaders()["x-ms-service-tier"]; got != "" {
+			t.Fatalf("upstream x-ms-service-tier = %q, want absent", got)
+		}
+	})
+
+	t.Run("RawHeaderWithoutExtraHeadersIsNotForwarded", func(t *testing.T) {
+		upstream := newServiceTierUpstream(t)
+		ctx := tierTestCtx(t, nil)
+		// Simulate a client header that was NOT permitted by header_filter_config
+		// (so it is present in raw request headers, but absent from ExtraHeaders).
+		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"x-ms-service-tier": "priority"})
+
+		if _, bifrostErr := newTierTestProvider(t).ChatCompletion(ctx, newTierTestKey(upstream.URL), tierTestChatRequest(nil)); bifrostErr != nil {
+			t.Fatalf("ChatCompletion: %+v", bifrostErr)
+		}
+		if got := upstream.firstHeaders()["x-ms-service-tier"]; got != "" {
+			t.Fatalf("upstream x-ms-service-tier = %q, want absent when not in BifrostContextKeyExtraHeaders", got)
+		}
+	})
+
+	t.Run("InvalidHeaderValueIsRejected", func(t *testing.T) {
+		upstream := newServiceTierUpstream(t)
+		ctx := tierTestCtx(t, map[string][]string{"x-ms-service-tier": {"turbo"}})
+
+		_, bifrostErr := newTierTestProvider(t).ChatCompletion(ctx, newTierTestKey(upstream.URL), tierTestChatRequest(&priority))
+		if bifrostErr == nil {
+			t.Fatal("ChatCompletion: want error for invalid x-ms-service-tier value, got nil")
+		}
+		if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != 400 {
+			t.Fatalf("error status = %v, want 400 (message: %s)", bifrostErr.StatusCode, bifrostErr.Error.Message)
+		}
+		if upstream.callCount() != 0 {
+			t.Fatalf("upstream calls = %d, want 0 (invalid tier must not reach Azure)", upstream.callCount())
+		}
+	})
+
+	t.Run("InvalidHeaderValueRejectedOnStream", func(t *testing.T) {
+		upstream := newServiceTierUpstream(t)
+		ctx := tierTestCtx(t, map[string][]string{"x-ms-service-tier": {"ultrafast"}})
+
+		stream, bifrostErr := newTierTestProvider(t).ChatCompletionStream(ctx, passthroughTierPostHook, nil, newTierTestKey(upstream.URL), tierTestChatRequest(nil))
+		if bifrostErr == nil {
+			t.Fatal("ChatCompletionStream: want error for invalid x-ms-service-tier value, got nil")
+		}
+		if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != 400 {
+			t.Fatalf("error status = %v, want 400", bifrostErr.StatusCode)
+		}
+		if stream != nil {
+			drainTierStream(t, stream)
+		}
+		if upstream.callCount() != 0 {
+			t.Fatalf("upstream calls = %d, want 0", upstream.callCount())
+		}
+	})
+
+	t.Run("InvalidHeaderValueRejectedOnResponses", func(t *testing.T) {
+		upstream := newServiceTierUpstream(t)
+		ctx := tierTestCtx(t, map[string][]string{"x-ms-service-tier": {"turbo"}})
+
+		_, bifrostErr := newTierTestProvider(t).Responses(ctx, newTierTestKey(upstream.URL), tierTestResponsesRequest(nil))
+		if bifrostErr == nil {
+			t.Fatal("Responses: want error for invalid x-ms-service-tier value, got nil")
+		}
+		if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != 400 {
+			t.Fatalf("error status = %v, want 400", bifrostErr.StatusCode)
+		}
+		if upstream.callCount() != 0 {
+			t.Fatalf("upstream calls = %d, want 0", upstream.callCount())
+		}
+	})
+
+	t.Run("InvalidHeaderValueRejectedOnResponsesStream", func(t *testing.T) {
+		upstream := newServiceTierUpstream(t)
+		ctx := tierTestCtx(t, map[string][]string{"x-ms-service-tier": {"turbo"}})
+
+		stream, bifrostErr := newTierTestProvider(t).ResponsesStream(ctx, passthroughTierPostHook, nil, newTierTestKey(upstream.URL), tierTestResponsesRequest(nil))
+		if bifrostErr == nil {
+			t.Fatal("ResponsesStream: want error for invalid x-ms-service-tier value, got nil")
+		}
+		if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != 400 {
+			t.Fatalf("error status = %v, want 400", bifrostErr.StatusCode)
+		}
+		if stream != nil {
+			drainTierStream(t, stream)
+		}
+		if upstream.callCount() != 0 {
+			t.Fatalf("upstream calls = %d, want 0", upstream.callCount())
+		}
+	})
+}
+
+// BenchmarkAzureServiceTierHeader measures end-to-end AzureProvider.ChatCompletion
+// overhead against a local httptest upstream with and without x-ms-service-tier
+// in BifrostContextKeyExtraHeaders.
+func BenchmarkAzureServiceTierHeader(b *testing.B) {
+	chatResp := []byte(`{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"my-deployment","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(chatResp)
+	}))
+	defer server.Close()
+
+	provider := newTierTestProvider(b)
+	key := newTierTestKey(server.URL)
+	req := tierTestChatRequest(nil)
+
+	twentyHeaders := make(map[string][]string, 20)
+	for i := range 20 {
+		twentyHeaders["x-custom-header-"+strconv.Itoa(i)] = []string{"value-" + strconv.Itoa(i)}
+	}
+	twentyWithFlex := make(map[string][]string, 21)
+	for k, v := range twentyHeaders {
+		twentyWithFlex[k] = v
+	}
+	twentyWithFlex["x-ms-service-tier"] = []string{"flex"}
+
+	cases := []struct {
+		name         string
+		extraHeaders map[string][]string
+	}{
+		{name: "NoExtraHeaders", extraHeaders: nil},
+		{name: "TwentyHeadersNoTier", extraHeaders: twentyHeaders},
+		{name: "FlexHeader", extraHeaders: map[string][]string{"x-ms-service-tier": {"flex"}}},
+		{name: "TwentyHeadersWithFlex", extraHeaders: twentyWithFlex},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if tc.extraHeaders != nil {
+				ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, tc.extraHeaders)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, bifrostErr := provider.ChatCompletion(ctx, key, req); bifrostErr != nil {
+					b.Fatalf("ChatCompletion: %+v", bifrostErr)
+				}
+			}
+		})
+	}
 }
