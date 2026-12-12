@@ -32,12 +32,17 @@ func (response *OpenAIListModelsResponse) ToBifrostListModelsResponse(providerKe
 	included := make(map[string]bool)
 
 	for _, model := range response.Data {
+		contextLength := model.ContextWindow
+		if contextLength == nil {
+			contextLength = model.MaxContext
+		}
 		for _, result := range pipeline.FilterModel(model.ID) {
 			entry := schemas.Model{
-				ID:            string(providerKey) + "/" + result.ResolvedID,
-				Created:       model.Created,
-				OwnedBy:       schemas.Ptr(model.OwnedBy),
-				ContextLength: model.ContextWindow,
+				ID:              string(providerKey) + "/" + result.ResolvedID,
+				Created:         model.Created,
+				OwnedBy:         schemas.Ptr(model.OwnedBy),
+				ContextLength:   contextLength,
+				MaxOutputTokens: model.MaxOutput,
 			}
 			if result.AliasValue != "" {
 				entry.Alias = schemas.Ptr(result.AliasValue)
@@ -58,14 +63,19 @@ func (model *OpenAIModel) ToBifrostModelRetrieveResponse(providerKey schemas.Mod
 	if model == nil {
 		return nil
 	}
+	contextLength := model.ContextWindow
+	if contextLength == nil {
+		contextLength = model.MaxContext
+	}
 
 	return &schemas.BifrostModelRetrieveResponse{
 		Model: schemas.Model{
-			ID:            string(providerKey) + "/" + model.ID,
-			Created:       model.Created,
-			OwnedBy:       schemas.Ptr(model.OwnedBy),
-			ContextLength: model.ContextWindow,
-			ShutdownDate:  model.ShutdownDate,
+			ID:              string(providerKey) + "/" + model.ID,
+			Created:         model.Created,
+			OwnedBy:         schemas.Ptr(model.OwnedBy),
+			ContextLength:   contextLength,
+			MaxOutputTokens: model.MaxOutput,
+			ShutdownDate:    model.ShutdownDate,
 		},
 	}
 }
