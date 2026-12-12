@@ -1280,6 +1280,22 @@ func BenchmarkResolveAccess(b *testing.B) {
 	}
 }
 
+// BenchmarkResolveAccessWithCatalog is BenchmarkResolveAccess on a plugin that has a model catalog,
+// which is when an access is given its model matchers.
+func BenchmarkResolveAccessWithCatalog(b *testing.B) {
+	vk := benchVK()
+	plugin := benchPlugin(b, benchStore(b, vk))
+	plugin.modelCatalog = catalogForTest(b, nil)
+	plugin.admitsWithoutKeys = keylessAdmission(plugin.modelCatalog, plugin.live)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if access, err := plugin.ResolveAccess(benchCtx(vk)); err != nil || access == nil {
+			b.Fatal("no access resolved")
+		}
+	}
+}
+
 // BenchmarkAccessChecks is the same questions answered off already-resolved access, which is what
 // every call site pays per attempt once they read it instead of the key.
 func BenchmarkAccessChecks(b *testing.B) {

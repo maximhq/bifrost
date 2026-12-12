@@ -143,6 +143,10 @@ type GovernancePlugin struct {
 	mcpCatalog   *mcpcatalog.MCPCatalog
 	logger       schemas.Logger
 
+	// admitsWithoutKeys is the admission matcher every access is given, built once from the model
+	// catalog and the live store (see keylessAdmission). Nil without a model catalog.
+	admitsWithoutKeys grant.AdmissionMatcher
+
 	// live holds the configuration records the plugin reads: providers, MCP clients, agent
 	// registrations, keys and the teams and customers they sit under.
 	live *livestore.Store
@@ -228,17 +232,18 @@ func Init(
 
 	ctx, cancelFunc := context.WithCancel(ctx)
 	plugin := &GovernancePlugin{
-		ctx:          ctx,
-		cancelFunc:   cancelFunc,
-		store:        governanceStore,
-		resolver:     resolver,
-		tracker:      tracker,
-		configStore:  configStore,
-		modelCatalog: modelCatalog,
-		mcpCatalog:   mcpCatalog,
-		logger:       logger,
-		isEnterprise: config != nil && config.IsEnterprise,
-		live:         live,
+		ctx:               ctx,
+		cancelFunc:        cancelFunc,
+		store:             governanceStore,
+		resolver:          resolver,
+		tracker:           tracker,
+		configStore:       configStore,
+		modelCatalog:      modelCatalog,
+		admitsWithoutKeys: keylessAdmission(modelCatalog, live),
+		mcpCatalog:        mcpCatalog,
+		logger:            logger,
+		isEnterprise:      config != nil && config.IsEnterprise,
+		live:              live,
 	}
 	return plugin, nil
 }
@@ -306,17 +311,18 @@ func InitFromStore(
 	tracker := NewUsageTracker(ctx, governanceStore, resolver, configStore, logger)
 	ctx, cancelFunc := context.WithCancel(ctx)
 	plugin := &GovernancePlugin{
-		ctx:          ctx,
-		cancelFunc:   cancelFunc,
-		store:        governanceStore,
-		resolver:     resolver,
-		tracker:      tracker,
-		configStore:  configStore,
-		modelCatalog: modelCatalog,
-		mcpCatalog:   mcpCatalog,
-		logger:       logger,
-		live:         live,
-		isEnterprise: config != nil && config.IsEnterprise,
+		ctx:               ctx,
+		cancelFunc:        cancelFunc,
+		store:             governanceStore,
+		resolver:          resolver,
+		tracker:           tracker,
+		configStore:       configStore,
+		modelCatalog:      modelCatalog,
+		admitsWithoutKeys: keylessAdmission(modelCatalog, live),
+		mcpCatalog:        mcpCatalog,
+		logger:            logger,
+		live:              live,
+		isEnterprise:      config != nil && config.IsEnterprise,
 	}
 	return plugin, nil
 }

@@ -222,6 +222,13 @@ func (s *Store) AllowedFor(provider schemas.ModelProvider) schemas.WhiteList {
 	return slices.Clone(st.allowed)
 }
 
+// HasProvider reports whether the store holds state for the provider: it has a
+// key that can be routed to, or it is a keyless custom provider. A provider
+// whose keys are absent, or each disabled or block-all, has none.
+func (s *Store) HasProvider(provider schemas.ModelProvider) bool {
+	return s.load(provider) != nil
+}
+
 // BlacklistedFor returns the intersection of enabled keys' BlacklistedModels.
 // A model is provider-wide blocked only when *every* enabled key blacklists
 // it — matching the LB semantics that a model is only fully unavailable when

@@ -721,3 +721,114 @@ func catalogWithDatasheetForTest(t testing.TB, ds *datasheet.Store) *modelcatalo
 
 // datasheetForTest returns a datasheet over a new live store closed when the test ends.
 var datasheetForTest = datasheettest.New
+
+// TestLoadBalanceProvider_WildcardOnProvidersWithoutKeys covers a gateway that forwards each
+// caller's own OAuth token: anthropic and openai are both configured with no keys, and one virtual
+// key holds both.
+//
+// ["*"] has to admit any model on the provider a request is bound for, and must not make either
+// provider a candidate for a bare model name: a provider without keys would claim every model, and
+// half of the requests for a Claude model would be sent to openai, which cannot serve them. With no
+// candidate the request leaves here without a provider and the catalog resolver pins it to its
+// route's own.
+func TestLoadBalanceProvider_WildcardOnProvidersWithoutKeys(t *testing.T) {
+	configured := &liveFixture{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.Anthropic: {},
+		schemas.OpenAI:    {},
+	}}
+	newPlugin := func(t *testing.T, fixture *liveFixture, anthropicModels, openaiModels []string) *GovernancePlugin {
+		t.Helper()
+		vk := buildVirtualKeyWithProviders("vk1", "sk-bf-lb", "LB VK", []configstoreTables.TableVirtualKeyProviderConfig{
+			buildProviderConfig("anthropic", anthropicModels),
+			buildProviderConfig("openai", openaiModels),
+		})
+		logger := NewMockLogger()
+		store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+			VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+		}, nil, fixture)
+		require.NoError(t, err)
+		mc := catalogForTest(t, nil)
+		mc.SetKeyConfigForProvider(schemas.Anthropic, nil)
+		mc.SetKeyConfigForProvider(schemas.OpenAI, nil)
+		return &GovernancePlugin{
+			logger:            logger,
+			store:             store,
+			live:              store.live,
+			resolver:          budgetResolverForTest(t, store, nil, logger),
+			modelCatalog:      mc,
+			admitsWithoutKeys: keylessAdmission(mc, store.live),
+		}
+	}
+	const picks = 200
+
+	t.Run("named lists route a bare model to the provider that names it", func(t *testing.T) {
+		p := newPlugin(t, configured, []string{"claude-sonnet-4-6"}, []string{"gpt-4o"})
+		for range picks {
+			got, err := loadBalance(t, p, presentCtx("sk-bf-lb"), "claude-sonnet-4-6")
+			require.NoError(t, err)
+			require.Equal(t, "anthropic/claude-sonnet-4-6", got)
+		}
+	})
+
+	t.Run("wildcards offer neither provider for a bare model", func(t *testing.T) {
+		p := newPlugin(t, configured, []string{"*"}, []string{"*"})
+		for _, model := range []string{"claude-sonnet-4-6", "gpt-4o", "a-model-nobody-listed"} {
+			for range picks {
+				got, err := loadBalance(t, p, presentCtx("sk-bf-lb"), model)
+				require.NoError(t, err)
+				require.Equal(t, model, got, "no provider may be selected")
+			}
+		}
+	})
+
+	t.Run("wildcards admit any model on the provider the request is bound for", func(t *testing.T) {
+		p := newPlugin(t, configured, []string{"*"}, []string{"*"})
+		access, err := p.ResolveAccess(presentCtx("sk-bf-lb"))
+		require.NoError(t, err)
+		require.NotNil(t, access)
+		assert.True(t, access.IsModelAllowed("anthropic", "claude-sonnet-4-6"))
+		assert.True(t, access.IsModelAllowed("anthropic", "a-model-nobody-listed"))
+		assert.True(t, access.IsModelAllowed("openai", "gpt-4o"))
+		assert.Empty(t, access.ProvidersForModel("claude-sonnet-4-6"))
+		// The resolver pins only to a provider this list holds.
+		assert.ElementsMatch(t, []string{"anthropic", "openai"}, access.GrantedProvidersForModel("claude-sonnet-4-6"))
+		// Admitted as written too, which is how a request that skips key selection is checked.
+		literal := literalAccessFor(access, p.modelCatalog, p.live)
+		assert.True(t, literal.IsModelAllowed("anthropic", "a-model-nobody-listed"))
+	})
+
+	t.Run("named lists still refuse what they do not name", func(t *testing.T) {
+		p := newPlugin(t, configured, []string{"claude-sonnet-4-6"}, []string{"gpt-4o"})
+		access, err := p.ResolveAccess(presentCtx("sk-bf-lb"))
+		require.NoError(t, err)
+		assert.True(t, access.IsModelAllowed("anthropic", "claude-sonnet-4-6"))
+		assert.False(t, access.IsModelAllowed("anthropic", "gpt-4o"))
+		assert.False(t, access.IsModelAllowed("openai", "claude-sonnet-4-6"))
+	})
+
+	t.Run("keys that are switched off count as none, a key that blocks every model does not", func(t *testing.T) {
+		off := false
+		keyed := &liveFixture{
+			configuredProviders: configured.configuredProviders,
+			providerKeys: map[schemas.ModelProvider][]schemas.Key{
+				schemas.Anthropic: {{ID: "ka", Name: "ka", Models: schemas.WhiteList{"*"}, Enabled: &off}},
+				schemas.OpenAI:    {{ID: "ko", Name: "ko", Models: schemas.WhiteList{"*"}, BlacklistedModels: schemas.BlackList{"*"}}},
+			},
+		}
+		p := newPlugin(t, keyed, []string{"*"}, []string{"*"})
+		access, err := p.ResolveAccess(presentCtx("sk-bf-lb"))
+		require.NoError(t, err)
+		assert.True(t, access.IsModelAllowed("anthropic", "claude-sonnet-4-6"))
+		assert.False(t, access.IsModelAllowed("openai", "gpt-4o"))
+		literal := literalAccessFor(access, p.modelCatalog, p.live)
+		assert.True(t, literal.IsModelAllowed("anthropic", "claude-sonnet-4-6"))
+		assert.False(t, literal.IsModelAllowed("openai", "gpt-4o"))
+	})
+
+	t.Run("a wildcard on a provider that is not configured admits nothing", func(t *testing.T) {
+		p := newPlugin(t, nil, []string{"*"}, []string{"*"})
+		access, err := p.ResolveAccess(presentCtx("sk-bf-lb"))
+		require.NoError(t, err)
+		assert.False(t, access.IsModelAllowed("anthropic", "claude-sonnet-4-6"))
+	})
+}

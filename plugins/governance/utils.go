@@ -631,6 +631,7 @@ func refusal(result *EvaluationResult, statusCode int, errorType schemas.ErrorTy
 func (p *GovernancePlugin) newAccess(ctx *schemas.BifrostContext, bases []schemas.Permit, levelMode grant.CompositionMode, scoping schemas.Permit, mode grant.CompositionMode) *grant.Access {
 	return grant.NewAccess(bases, levelMode, scoping, mode, nil).
 		WithKeyScopedMatcher(p.modelMatcher(ctx)).
+		WithAdmissionMatcher(p.admitsWithoutKeys).
 		WithAliasTargets(p.aliasTargets(ctx))
 }
 
@@ -654,6 +655,31 @@ func (p *GovernancePlugin) modelMatcher(ctx *schemas.BifrostContext) grant.KeySc
 			}
 		}
 		return allowedThroughKeys(contextOf(ctx), p.modelCatalog, schemas.ModelProvider(provider), model, providerConfig, keys, allowed, keyIDs)
+	}
+}
+
+// keylessAdmission is the access's admission matcher: ["*"] on a configured provider with no key
+// switched on admits any model, for a request already bound for that provider
+// (AdmitsAnyModelWithoutKeys). It answers whether a request may run there, never whether the
+// provider may be offered a bare model name: a provider without keys must not claim models. It
+// reads nothing of the request, so the plugin builds it once. Without a catalog there is none.
+func keylessAdmission(catalog *modelcatalog.ModelCatalog, live *livestore.Store) grant.AdmissionMatcher {
+	if catalog == nil {
+		return nil
+	}
+	return func(provider string, allowed []string) bool {
+		if !schemas.WhiteList(allowed).IsUnrestricted() {
+			return false
+		}
+		stored, ok := live.Collections.Providers.Get(provider)
+		if !ok {
+			return false
+		}
+		var keys []schemas.Key
+		if list, ok := live.Views.ProviderKeyLists.Get(provider); ok {
+			keys = *list
+		}
+		return catalog.AdmitsAnyModelWithoutKeys(schemas.ModelProvider(provider), &stored.Config, keys, schemas.WhiteList(allowed))
 	}
 }
 

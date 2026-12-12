@@ -1271,6 +1271,30 @@ const SCENARIOS = [
     ],
   },
   {
+    id: "vk-wildcard-keyless-provider",
+    title: "A VK wildcard admits any model on a provider without keys",
+    description: "A standard openai provider is configured with no keys, as a gateway that forwards each caller's own credential is. A VK with allowed_models=[\"*\"] admits a request already bound for that provider: governance lets it through and it fails at key selection with 400, since this request brings no credential. Red before fix: governance refused it with 403 model_blocked. Serial-only (global standard provider).",
+    steps: [
+      { type: "addProvider", providerKind: "standard", providerType: "openai", keys: [] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["*"] })] },
+      { type: "route", model: MODEL_A, expectStatus: 400, expectErrorSubstr: "no keys found for provider: openai", label: "wildcard VK admits a model on the keyless provider; key selection refuses (400)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "vk-wildcard-keyless-providers-bare-model",
+    title: "Providers without keys are not offered a bare model",
+    description: "Standard openai and anthropic are both configured with no keys, and a VK allows [\"*\"] on both. Admitting any model on such a provider must not make it a candidate for a model named without a provider: each would claim every model, and the weighted pick would send a request to one that cannot serve it. So neither is picked, and the request is refused for naming no provider rather than with \"no keys found\" for whichever provider the pick drew. Serial-only (global standard providers).",
+    steps: [
+      { type: "addProvider", providerKind: "standard", providerType: "openai", keys: [] },
+      { type: "addProvider", ref: "b", providerKind: "standard", providerType: "anthropic", keys: [] },
+      { type: "createVK", providerConfigs: [vkProvider({ providerRef: "self", allowedModels: ["*"] }), vkProvider({ providerRef: "b", allowedModels: ["*"] })] },
+      { type: "route", model: MODEL_A, bareModel: true, expectStatus: 400, expectErrorSubstr: "could not auto resolve a provider for the request", label: "bare model is offered to neither keyless provider" },
+      { type: "route", model: PROVIDERS.anthropic.model, bareModel: true, expectStatus: 400, expectErrorSubstr: "could not auto resolve a provider for the request", label: "bare claude model is offered to neither keyless provider" },
+      { type: "cleanup" },
+    ],
+  },
+  {
     id: "vk-allowed-models-exclude-provider",
     title: "A VK's allowed_models exclude a provider from the weighted pick",
     description: "Two equally weighted providers whose keys serve every model; the VK lets A serve only gpt-4o-mini and B only gpt-4o. A bare gpt-4o-mini goes to A every time, the trail names B as excluded because the model is not permitted, the pick runs over A alone, and no fallback is attached.",
