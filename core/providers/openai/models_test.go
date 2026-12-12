@@ -35,6 +35,13 @@ func TestListModelsByKeyResponseShapes(t *testing.T) {
 			wantOwnedBy: "Z.ai",
 			wantContext: 131072,
 		},
+		{
+			name:        "Alchemy max_context and max_output",
+			body:        `{"object":"list","data":[{"id":"zai-org/GLM-5.3","object":"model","created":0,"owned_by":"alchemy","max_context":262144,"max_output":32768}]}`,
+			wantID:      "test/zai-org/GLM-5.3",
+			wantOwnedBy: "alchemy",
+			wantContext: 262144,
+		},
 	}
 
 	for _, test := range tests {
