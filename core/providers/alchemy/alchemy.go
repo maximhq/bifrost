@@ -1,5 +1,5 @@
 // Package alchemy implements the Alchemy inference provider.
-// Alchemy exposes an OpenAI-compatible inference API,
+// Alchemy exposes an OpenAI-compatible inference API plus System One decisions on /v1/systemone,
 // so this provider delegates OpenAI-shaped routes to the shared OpenAI handlers.
 package alchemy
 
@@ -354,11 +354,6 @@ func (provider *AlchemyProvider) SpeechStream(_ *schemas.BifrostContext, _ schem
 // Rerank is not supported by the Alchemy provider.
 func (provider *AlchemyProvider) Rerank(_ *schemas.BifrostContext, _ schemas.Key, _ *schemas.BifrostRerankRequest) (*schemas.BifrostRerankResponse, *schemas.BifrostError) {
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.RerankRequest, provider.GetProviderKey())
-}
-
-// Decision is not supported by the Alchemy provider.
-func (provider *AlchemyProvider) Decision(_ *schemas.BifrostContext, _ schemas.Key, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
-	return nil, providerUtils.NewUnsupportedOperationError(schemas.DecisionRequest, provider.GetProviderKey())
 }
 
 // OCR is not supported by the Alchemy provider.
