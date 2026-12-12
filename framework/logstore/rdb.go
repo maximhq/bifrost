@@ -32,8 +32,10 @@ func isValidMetadataKey(key string) bool {
 	return key != "" && len(key) <= 256 && validMetadataKeyRegex.MatchString(key)
 }
 
-const bulkUpdateCostChunkSize = 500
-const sessionLogPageLimit = 50
+const (
+	bulkUpdateCostChunkSize = 500
+	sessionLogPageLimit     = 50
+)
 
 const (
 	// defaultMaxQueryLimit is a safety cap for unbounded queries (FindAll, FindAllDistinct).
@@ -201,6 +203,43 @@ func multiValueDimensionFilterSQL(scalarCol, arrayCol string, ids []string) (str
 	return sql, args
 }
 
+// splitUnassignedID removes UnassignedDimensionID from ids and reports whether
+// it was there. The rollup dimensions (team, customer, business unit, user,
+// virtual key, project) accept it as a filter value meaning "no owner on this
+// dimension", the rows the rankings put in the Unassigned bucket.
+func splitUnassignedID(ids []string) ([]string, bool) {
+	if !slices.Contains(ids, unassignedDimensionID) {
+		return ids, false
+	}
+	rest := make([]string, 0, len(ids)-1)
+	for _, id := range ids {
+		if id != unassignedDimensionID {
+			rest = append(rest, id)
+		}
+	}
+	return rest, true
+}
+
+// emptyColumnSQL matches a NULL or empty id column.
+func emptyColumnSQL(col string) string {
+	return fmt.Sprintf("(%[1]s IS NULL OR %[1]s = '')", col)
+}
+
+// scalarDimensionFilterSQL matches rows whose single-owner dimension column
+// (user, virtual key, project) is one of ids. UnassignedDimensionID in ids
+// also matches rows with the column NULL or empty, the rows bucketedIDExpr
+// ranks as Unassigned. col is an internal constant.
+func scalarDimensionFilterSQL(col string, ids []string) (string, []interface{}) {
+	rest, unassigned := splitUnassignedID(ids)
+	switch {
+	case !unassigned:
+		return col + " IN ?", []interface{}{ids}
+	case len(rest) == 0:
+		return emptyColumnSQL(col), nil
+	}
+	return fmt.Sprintf("(%s IN ? OR %s)", col, emptyColumnSQL(col)), []interface{}{rest}
+}
+
 // dimensionMembershipFilterSQL matches logs whose team, customer or business
 // unit is one of ids, on the scalar column or in the JSON-array column, in the
 // dialect's own terms. It mirrors dimensionFanoutFrom: every backend whose
@@ -210,7 +249,44 @@ func multiValueDimensionFilterSQL(scalarCol, arrayCol string, ids []string) (str
 // both is ranked under its array ids alone. Malformed or non-array JSON counts
 // as no array, as it does in the fan-out. A dialect with no fan-out filters on
 // the scalar column alone, matching its rankings.
+//
+// UnassignedDimensionID in ids also matches the rows the rankings put in the
+// Unassigned bucket: no valid array and a NULL or empty scalar column.
 func dimensionMembershipFilterSQL(dialect, scalarCol, arrayCol string, ids []string) (string, []interface{}) {
+	rest, unassigned := splitUnassignedID(ids)
+	if !unassigned {
+		return dimensionMembershipIDsFilterSQL(dialect, scalarCol, arrayCol, ids)
+	}
+	unassignedSQL := unassignedMembershipFilterSQL(dialect, scalarCol, arrayCol)
+	if len(rest) == 0 {
+		return unassignedSQL, nil
+	}
+	sql, args := dimensionMembershipIDsFilterSQL(dialect, scalarCol, arrayCol, rest)
+	return "(" + sql + " OR " + unassignedSQL + ")", args
+}
+
+// unassignedMembershipFilterSQL matches rows with no owner on a team, customer
+// or business unit dimension: the JSON-array column holds no valid array (the
+// same test dimensionMembershipIDsFilterSQL uses) and the scalar column is
+// NULL or empty. A dialect with no fan-out tests the scalar column alone.
+func unassignedMembershipFilterSQL(dialect, scalarCol, arrayCol string) string {
+	var isArray string
+	switch dialect {
+	case "postgres":
+		isArray = fmt.Sprintf("%[1]s IS NOT NULL AND %[1]s IS JSON ARRAY", arrayCol)
+	case "clickhouse":
+		isArray = fmt.Sprintf("isValidJSON(ifNull(%[1]s, '')) AND JSONType(ifNull(%[1]s, '')) = 'Array'", arrayCol)
+	case "sqlite":
+		isArray = fmt.Sprintf("%[1]s IS NOT NULL AND json_valid(%[1]s) AND json_type(%[1]s) = 'array'", arrayCol)
+	default:
+		return emptyColumnSQL(scalarCol)
+	}
+	return fmt.Sprintf("(%s AND NOT (%s))", emptyColumnSQL(scalarCol), isArray)
+}
+
+// dimensionMembershipIDsFilterSQL is dimensionMembershipFilterSQL for real
+// entity ids only.
+func dimensionMembershipIDsFilterSQL(dialect, scalarCol, arrayCol string, ids []string) (string, []interface{}) {
 	switch dialect {
 	case "postgres":
 		return multiValueDimensionFilterSQL(scalarCol, arrayCol, ids)
@@ -519,7 +595,8 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 		baseQuery = baseQuery.Where("selected_key_id IN ?", filters.SelectedKeyIDs)
 	}
 	if len(filters.VirtualKeyIDs) > 0 {
-		baseQuery = baseQuery.Where("virtual_key_id IN ?", filters.VirtualKeyIDs)
+		sql, args := scalarDimensionFilterSQL("virtual_key_id", filters.VirtualKeyIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.RoutingRuleIDs) > 0 {
 		baseQuery = baseQuery.Where("routing_rule_id IN ?", filters.RoutingRuleIDs)
@@ -533,12 +610,14 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.UserIDs) > 0 {
-		baseQuery = baseQuery.Where("user_id IN ?", filters.UserIDs)
+		sql, args := scalarDimensionFilterSQL("user_id", filters.UserIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	// Scalar, unlike the team, customer and business-unit dimensions: a request is scoped to at most
 	// one project, so there is no array column to OR against.
 	if len(filters.ProjectIDs) > 0 {
-		baseQuery = baseQuery.Where("project_id IN ?", filters.ProjectIDs)
+		sql, args := scalarDimensionFilterSQL("project_id", filters.ProjectIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.TopicIDs) > 0 {
 		baseQuery = applyTopicFilter(baseQuery, filters.TopicIDs)
@@ -599,6 +678,11 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 		baseQuery = baseQuery.Where(
 			"(cost IS NULL OR cost <= 0) AND status NOT IN ('error') AND COALESCE(batch_debug, '') NOT LIKE ?",
 			"%\"echo\":true%")
+	}
+	if filters.SafeguardClassifierOnly {
+		if expr, ok := jsonTopLevelNumberExpr(s.db.Dialector.Name(), "safeguards", "stage"); ok {
+			baseQuery = baseQuery.Where(expr+" IN ?", []string{"1", "2"})
+		}
 	}
 	if len(filters.CacheHitTypes) > 0 {
 		// Only keep allowed values to avoid passing arbitrary input into the JSON path expression.
@@ -739,17 +823,6 @@ func metadataValueCondition(dialect, key, value string) (string, []interface{}) 
 		}
 	}
 }
-
-// Guardrail outcome values accepted by SearchFilters.GuardrailOutcomes.
-const (
-	GuardrailOutcomeBlocked  = "blocked"
-	GuardrailOutcomeDetected = "detected"
-)
-
-// guardrailInterventionErrorType is the error type the guardrails plugin
-// returns when it blocks a request. Matching it keeps blocks logged before
-// interventions were recorded in guardrail_debug visible to the filter.
-const guardrailInterventionErrorType = "guardrail_intervention"
 
 // applyGuardrailOutcomeFilter keeps rows a guardrail blocked or flagged. Only
 // known outcomes reach the SQL; an unsupported dialect or an all-unknown list
@@ -1145,6 +1218,9 @@ func (s *RDBLogStore) BulkUpdateCost(ctx context.Context, updates map[string]Cos
 // inc_number values are observed, subsequent scans use inc_number so rows flushed
 // late by the async log writer are not skipped. Actual-reset windows filter each
 // resource and dimension before aggregation; excluded rows still advance the cursor.
+// A rate limit windows.ExcludeCachedReadTokens names takes each row's total minus
+// its cached read tokens, never below zero; the cached read column is selected only
+// when that set is non-empty.
 func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, windows NodeUsageWindows) (*NodeUsageAggregate, error) {
 	type logRow struct {
 		ID           string    `gorm:"column:id"`
@@ -1155,7 +1231,18 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		BudgetIDs    *string   `gorm:"column:budget_ids"`
 		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
 	}
-	var rows []logRow
+	// cachedReadLogRow is a logRow with its cached read tokens, scanned only when
+	// some rate limit leaves cached reads out.
+	type cachedReadLogRow struct {
+		ID           string    `gorm:"column:id"`
+		Timestamp    time.Time `gorm:"column:timestamp"`
+		IncNumber    *int64    `gorm:"column:inc_number"`
+		Cost         float64   `gorm:"column:cost"`
+		TotalTokens  int64     `gorm:"column:total_tokens"`
+		CachedReads  int64     `gorm:"column:cached_read_tokens"`
+		BudgetIDs    *string   `gorm:"column:budget_ids"`
+		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
+	}
 
 	query := s.db.WithContext(ctx).Model(&Log{}).
 		Where("cluster_node_id = ?", nodeID).
@@ -1184,21 +1271,15 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		query = query.Where("timestamp > ?", cursor.Timestamp)
 	}
 
-	err := query.
-		Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, budget_ids, rate_limit_ids").
-		Order(orderBy).
-		Find(&rows).Error
-	if err != nil {
-		return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
-	}
-
 	budgetCosts := make(map[string]float64)
 	rateLimitRequests := make(map[string]int64)
 	rateLimitTokens := make(map[string]int64)
-
 	maxCursor := cursor // preserve incoming cursor so zero rows don't rewind
-	for i := range rows {
-		row := &rows[i]
+
+	// addRow advances the cursor past row and adds it to the budgets and rate limits it
+	// names; cachedRead is the row's cached read count, read only for the rate limits
+	// that leave cached reads out.
+	addRow := func(row *logRow, cachedRead int64) {
 		if row.Timestamp.After(maxCursor.Timestamp) || (row.Timestamp.Equal(maxCursor.Timestamp) && row.ID > maxCursor.LogID) {
 			maxCursor.Timestamp = row.Timestamp
 			maxCursor.LogID = row.ID
@@ -1242,7 +1323,11 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 							rateLimitRequests[id]++
 						}
 						if cutoff := windows.Tokens[id]; cutoff == 0 || row.Timestamp.UnixNano() >= cutoff {
-							rateLimitTokens[id] += row.TotalTokens
+							if windows.ExcludeCachedReadTokens[id] {
+								rateLimitTokens[id] += max(row.TotalTokens-max(cachedRead, 0), 0)
+							} else {
+								rateLimitTokens[id] += row.TotalTokens
+							}
 						}
 					}
 				}
@@ -1250,11 +1335,43 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		}
 	}
 
+	// The cached read column is scanned only when some rate limit leaves cached
+	// reads out, so a scan with none reads and allocates what it did without it.
+	// Either way each scanned row is added once, with no second copy of the result.
+	rowCount := 0
+	if len(windows.ExcludeCachedReadTokens) > 0 {
+		var withReads []cachedReadLogRow
+		if err := query.
+			Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, COALESCE(cached_read_tokens, 0) as cached_read_tokens, budget_ids, rate_limit_ids").
+			Order(orderBy).
+			Find(&withReads).Error; err != nil {
+			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
+		}
+		for i := range withReads {
+			r := &withReads[i]
+			row := logRow{ID: r.ID, Timestamp: r.Timestamp, IncNumber: r.IncNumber, Cost: r.Cost, TotalTokens: r.TotalTokens, BudgetIDs: r.BudgetIDs, RateLimitIDs: r.RateLimitIDs}
+			addRow(&row, r.CachedReads)
+		}
+		rowCount = len(withReads)
+	} else {
+		var rows []logRow
+		if err := query.
+			Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, budget_ids, rate_limit_ids").
+			Order(orderBy).
+			Find(&rows).Error; err != nil {
+			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
+		}
+		for i := range rows {
+			addRow(&rows[i], 0)
+		}
+		rowCount = len(rows)
+	}
+
 	return &NodeUsageAggregate{
 		BudgetCosts:       budgetCosts,
 		RateLimitRequests: rateLimitRequests,
 		RateLimitTokens:   rateLimitTokens,
-		RowCount:          len(rows),
+		RowCount:          rowCount,
 		MaxTimestamp:      maxCursor.Timestamp,
 		MaxLogID:          maxCursor.LogID,
 		NextCursor:        maxCursor,
@@ -1611,6 +1728,8 @@ func (s *RDBLogStore) attachChildAggregatesWhere(ctx context.Context, logs []Log
 	childFilters.RootsOnly = false
 	childFilters.GroupSessions = false
 	childFilters.ParentRequestID = ""
+	// A session scopes the listed turns, not their children: internal calls carry no session id.
+	childFilters.SessionID = ""
 
 	query := s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), childFilters)
 	if narrow != nil {
@@ -1696,8 +1815,42 @@ func (s *RDBLogStore) attachSessionAggregates(ctx context.Context, logs []Log, f
 	}
 
 	bySession := make(map[string]int, len(aggs))
+	var rolled []string // Only sessions with more than one row show totals.
 	for i, agg := range aggs {
 		bySession[agg.SessionID] = i
+		if agg.RowCount > 1 {
+			rolled = append(rolled, agg.SessionID)
+		}
+	}
+	if len(rolled) == 0 {
+		return nil
+	}
+	var extras []struct {
+		SessionID   string  `gorm:"column:session_id"`
+		TotalCost   float64 `gorm:"column:total_cost"`
+		TotalTokens int64   `gorm:"column:total_tokens"`
+	}
+	// Filtered like the turns counted above, which also bounds the scan by the page's time range.
+	turns := func(columns string) *gorm.DB {
+		return s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), sessionFilters).Select(columns).Where("session_id IN ?", rolled)
+	}
+	byTurn := s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), sessionFilters).
+		Select("parent_request_id, COALESCE(SUM(cost), 0) AS total_cost, COALESCE(SUM(total_tokens), 0) AS total_tokens").
+		Where("(session_id IS NULL OR session_id = '') AND parent_request_id IN (?)", turns("id")).
+		Group("parent_request_id")
+	err = s.db.WithContext(ctx).Table("(?) AS c", byTurn).
+		Select("t.session_id, SUM(c.total_cost) AS total_cost, SUM(c.total_tokens) AS total_tokens").
+		Joins("JOIN (?) AS t ON t.id = c.parent_request_id", turns("id, session_id")).
+		Group("t.session_id").
+		Scan(&extras).Error
+	if err != nil {
+		return fmt.Errorf("failed to aggregate session child logs: %w", err)
+	}
+	for _, extra := range extras {
+		if i, ok := bySession[extra.SessionID]; ok {
+			aggs[i].TotalCost += extra.TotalCost
+			aggs[i].TotalTokens += extra.TotalTokens
+		}
 	}
 	for i := range logs {
 		if logs[i].SessionID == nil {
@@ -1909,7 +2062,7 @@ func (s *RDBLogStore) listSelectColumns() string {
 		// Only guardrail blocks, whose errors are bounded, are listed (see below).
 		"latency", "upstream_latency", "overhead_latency", "token_usage", "cost", "status", "stream", "stop_reason",
 		fmt.Sprintf("substr(content_summary, 1, %d) AS content_summary", MaxContentSummaryBytes),
-		"metadata",
+		"metadata", "safeguards",
 		"batch_debug",
 		// video_debug tells a settled video's aggregate cost row apart from the
 		// submission it settles; without it the list shows the same video twice.
@@ -1921,7 +2074,7 @@ func (s *RDBLogStore) listSelectColumns() string {
 		"cached_read_tokens",
 		// content_hidden also gates Warp: its backfill and log search skip a
 		// hidden row before fetching it in full.
-		"has_object", "content_hidden",
+		"has_object", "content_hidden", "object_store_id",
 		"service_tier", "speed", "inference_geo",
 		// created_at is not omitempty, so a missing column would serialize as
 		// the zero time instead of being left out.
@@ -2042,7 +2195,7 @@ var billingScalarColumns = []string{
 	// calculateBatchAggregateCost has nothing to reprice a mixed-model batch from.
 	"batch_debug",
 	// Whether the payload was offloaded, and whether it can ever be fetched back.
-	"has_object", "content_hidden",
+	"has_object", "content_hidden", "object_store_id",
 	// Served tier: scales every token rate.
 	"service_tier", "speed", "inference_geo",
 }
@@ -5761,7 +5914,8 @@ func (s *RDBLogStore) DeleteLogs(ctx context.Context, ids []string) error {
 // applyMCPFilters applies search filters to a GORM query for MCP tool logs
 func (s *RDBLogStore) applyMCPFilters(baseQuery *gorm.DB, filters MCPToolLogSearchFilters) *gorm.DB {
 	if len(filters.UserIDs) > 0 {
-		baseQuery = baseQuery.Where("user_id IN ?", filters.UserIDs)
+		sql, args := scalarDimensionFilterSQL("user_id", filters.UserIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	// A call settled under several teams, customers or business units carries them in the JSON-array
 	// columns, often with the scalar left empty, so it matches on any of them, as on logs (applyFilters).
@@ -5778,7 +5932,8 @@ func (s *RDBLogStore) applyMCPFilters(baseQuery *gorm.DB, filters MCPToolLogSear
 		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.ProjectIDs) > 0 {
-		baseQuery = baseQuery.Where("project_id IN ?", filters.ProjectIDs)
+		sql, args := scalarDimensionFilterSQL("project_id", filters.ProjectIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.DeviceIDs) > 0 {
 		baseQuery = baseQuery.Where("device_id IN ?", filters.DeviceIDs)
@@ -5794,7 +5949,8 @@ func (s *RDBLogStore) applyMCPFilters(baseQuery *gorm.DB, filters MCPToolLogSear
 		baseQuery = baseQuery.Where("status IN ?", filters.Status)
 	}
 	if len(filters.VirtualKeyIDs) > 0 {
-		baseQuery = baseQuery.Where("virtual_key_id IN ?", filters.VirtualKeyIDs)
+		sql, args := scalarDimensionFilterSQL("virtual_key_id", filters.VirtualKeyIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.LLMRequestIDs) > 0 {
 		baseQuery = baseQuery.Where("llm_request_id IN ?", filters.LLMRequestIDs)

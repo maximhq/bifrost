@@ -17,17 +17,14 @@ type LiveControlHandler struct {
 	gateway *liveGateway
 }
 
-// NewLiveControlHandler creates a new GPT Live session control handler. client and config, with
-// its client config, are required.
+// NewLiveControlHandler creates a new GPT Live session control handler. client and config are
+// required.
 func NewLiveControlHandler(client *bifrost.Bifrost, config *lib.Config) (*LiveControlHandler, error) {
 	if client == nil {
 		return nil, MissingDependency("live control", "client")
 	}
 	if config == nil {
 		return nil, MissingDependency("live control", "config")
-	}
-	if config.ClientConfig == nil {
-		return nil, MissingDependency("live control", "config.ClientConfig")
 	}
 	return &LiveControlHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}}, nil
 }

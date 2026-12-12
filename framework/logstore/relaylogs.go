@@ -52,7 +52,7 @@ type RelayLog struct {
 	OutputTokens   int      `json:"output_tokens,omitempty"`
 	TotalTokens    int      `json:"total_tokens,omitempty"`
 
-	JobID       *string `gorm:"type:varchar(255);index:idx_relay_logs_job_id" json:"job_id,omitempty"`
+	JobID       *string `gorm:"type:text;index:idx_relay_logs_job_id" json:"job_id,omitempty"`                       // an upstream job id, of any length
 	JobStatus   *string `gorm:"type:text" json:"job_status,omitempty"`                                               // an upstream's own status string, of any length
 	ParentLogID *string `gorm:"type:varchar(255);index:idx_relay_logs_parent_log_id" json:"parent_log_id,omitempty"` // a job row's start call
 	JobDebug    string  `gorm:"type:text" json:"-"`                                                                  // JSON serialized *RelayJobDebug, on job rows
@@ -95,6 +95,7 @@ type RelayLog struct {
 	ContentHidden           bool                  `gorm:"default:false" json:"content_hidden"`
 	PayloadReference        *string               `gorm:"type:varchar(1024)" json:"-"` // object key of the full bodies in hybrid mode
 	HasObject               bool                  `gorm:"default:false" json:"-"`
+	ObjectStoreID           *string               `gorm:"type:varchar(64)" json:"-"` // Which configured object store holds the payload; nil means the local one
 	PluginLogs              string                `gorm:"type:text" json:"plugin_logs,omitempty"`
 	BudgetIDsParsed         []string              `gorm:"-" json:"budget_ids,omitempty"`
 	RateLimitIDsParsed      []string              `gorm:"-" json:"rate_limit_ids,omitempty"`
@@ -408,11 +409,19 @@ var relayLogSortColumns = map[string]string{
 
 func (s *RDBLogStore) applyRelayLogFilters(query *gorm.DB, f RelayLogFilters) *gorm.DB {
 	for column, values := range map[string][]string{
-		"relay_name": f.EndpointNames, "method": f.Methods, "status": f.Statuses, "kind": f.Kinds,
-		"virtual_key_id": f.VirtualKeyIDs, "user_id": f.UserIDs, "project_id": f.ProjectIDs, "app": f.Apps,
+		"relay_name": f.EndpointNames, "method": f.Methods, "status": f.Statuses, "kind": f.Kinds, "app": f.Apps,
 	} {
 		if len(values) > 0 {
 			query = query.Where(column+" IN ?", values)
+		}
+	}
+	// Single-owner dimensions, where "unassigned" matches a call with no owner, as on logs.
+	for column, values := range map[string][]string{
+		"virtual_key_id": f.VirtualKeyIDs, "user_id": f.UserIDs, "project_id": f.ProjectIDs,
+	} {
+		if len(values) > 0 {
+			sql, args := scalarDimensionFilterSQL(column, values)
+			query = query.Where(sql, args...)
 		}
 	}
 	// A call settled under several teams, customers or business units matches on any of them, as

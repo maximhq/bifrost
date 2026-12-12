@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 
-import { bifrostUrlSchema, coreConfigSchema, mcpClientUpdateSchema, mcpOpenAPIConfigSchema, openAPIUrlSchema } from "./schemas";
+import {
+	bifrostUrlSchema,
+	coreConfigSchema,
+	mcpClientDescriptionIssue,
+	mcpClientUpdateSchema,
+	mcpOpenAPIConfigSchema,
+	normalizeMCPClientDescription,
+	openAPIUrlSchema,
+} from "./schemas";
 
 describe("openapi_config schemas", () => {
 	// An update merges onto the stored block, so it may carry only the fields
@@ -89,5 +97,49 @@ describe("Bifrost MCP URL settings", () => {
 		["specs/" + "é".repeat(1022), false],
 	])("openapi_url %j accepted: %s", (value, ok) => {
 		expect(openAPIUrlSchema.safeParse(value).success).toBe(ok);
+	});
+});
+
+describe("mcpClientUpdateSchema description", () => {
+	it.each([
+		["Dashboards, alerts, Prometheus and Loki queries", true],
+		["", true],
+		["a".repeat(200), true],
+		["a".repeat(201), false],
+		["é".repeat(200), true],
+		["é".repeat(201), false],
+		["Dashboards\nalerts", false],
+		["Dashboards\talerts", false],
+		["Dashboards\u2028alerts", false],
+	])("description %j accepted: %s", (description, ok) => {
+		expect(mcpClientUpdateSchema.safeParse({ name: "grafana", description }).success).toBe(ok);
+	});
+	it("trims surrounding whitespace", () => {
+		expect(mcpClientUpdateSchema.parse({ name: "grafana", description: "  Dashboards  " }).description).toBe("Dashboards");
+	});
+	// The server trims Go's whitespace set (U+0085 included) before checking, so the form does too.
+	it.each([
+		["\nDashboards\r\n", "Dashboards"],
+		["\u0085Dashboards\u0085", "Dashboards"],
+		["\u00a0" + "a".repeat(200) + "\u00a0", "a".repeat(200)],
+	])("description %j is stored as the server stores it", (description, stored) => {
+		expect(mcpClientUpdateSchema.parse({ name: "grafana", description }).description).toBe(stored);
+		expect(normalizeMCPClientDescription(description)).toBe(stored);
+		expect(mcpClientDescriptionIssue(description)).toBeNull();
+	});
+	// A long run of whitespace inside the text is scanned once, not retried from every position.
+	it("trims around a long internal run of whitespace in linear time", () => {
+		const description = "a" + " ".repeat(100_000) + "b";
+		const start = performance.now();
+		expect(normalizeMCPClientDescription(" " + description + " ")).toBe(description);
+		expect(performance.now() - start).toBeLessThan(200);
+	});
+	it("keeps an explicit clear", () => {
+		expect(mcpClientUpdateSchema.parse({ name: "grafana", description: "" }).description).toBe("");
+		expect(mcpClientDescriptionIssue("")).toBeNull();
+	});
+	it("names why a description is refused", () => {
+		expect(mcpClientDescriptionIssue(" " + "a".repeat(201) + " ")).toBe("tooLong");
+		expect(mcpClientDescriptionIssue("Dashboards\nalerts")).toBe("notOneLine");
 	});
 });

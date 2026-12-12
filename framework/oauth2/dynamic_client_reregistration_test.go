@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -242,6 +243,14 @@ func (s *dcrConfigStore) RecordOAuthFlowIssuer(ctx context.Context, id, state, i
 	return result.RowsAffected > 0, result.Error
 }
 
+// RecordOAuthFlowBrowserBinding mirrors RDBConfigStore's.
+func (s *dcrConfigStore) RecordOAuthFlowBrowserBinding(ctx context.Context, id, state, bindingHash string) (bool, error) {
+	result := s.db.WithContext(ctx).Model(&tables.TableMCPOauthFlow{}).
+		Where("id = ? AND state = ? AND status = ?", id, state, "pending").
+		Update("browser_binding_hash", bindingHash)
+	return result.RowsAffected > 0, result.Error
+}
+
 func (s *dcrConfigStore) GetOauthUserSessionByState(ctx context.Context, state string) (*tables.TableMCPOauthFlow, error) {
 	var flow tables.TableMCPOauthFlow
 	if err := s.db.WithContext(ctx).Where("state = ?", state).First(&flow).Error; err != nil {
@@ -279,7 +288,8 @@ func (s *dcrConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(ctx conte
 	return &flow, nil
 }
 
-func (s *dcrConfigStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
+// GetMCPClientByID reads the client's row.
+func (s *dcrConfigStore) GetMCPClientByID(ctx context.Context, id string) (*tables.TableMCPClient, error) {
 	var client tables.TableMCPClient
 	if err := s.db.WithContext(ctx).Where("client_id = ?", id).First(&client).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -287,7 +297,7 @@ func (s *dcrConfigStore) GetMCPClientConfigByID(ctx context.Context, id string) 
 		}
 		return nil, err
 	}
-	return &schemas.MCPClientConfig{ID: client.ClientID, Name: client.Name, OauthConfigID: client.OauthConfigID, RequirePublicTarget: client.RequirePublicTarget}, nil
+	return &client, nil
 }
 
 func (s *dcrConfigStore) GetMCPClientByOauthConfigID(ctx context.Context, oauthConfigID string) (*tables.TableMCPClient, error) {
@@ -1703,4 +1713,164 @@ func TestSignIn_ConfigDeletedDuringDiscovery(t *testing.T) {
 	as.onDiscover = func() { require.NoError(t, store.db.Delete(&tables.TableOauthConfig{}, "id = ?", "legacy").Error) }
 	_, err = provider.BuildAdminUpstreamAuthorizeURL(ctx, flowID)
 	require.ErrorIs(t, err, schemas.ErrOAuth2ConfigNotFound)
+}
+
+// The authorize URL is what the dashboard sends the browser to, so it has to be
+// an absolute http(s) URL whether it was typed in or discovered from the server.
+func TestInitiateOAuthFlow_RequiresHTTPAuthorizeURL(t *testing.T) {
+	for _, authorizeURL := range []string{
+		"javascript:alert(document.domain)",
+		"data:text/html,<script>alert(1)</script>",
+		"/relative/authorize",
+		"https:///authorize",
+	} {
+		t.Run(authorizeURL, func(t *testing.T) {
+			provider, _ := newDCRProvider(t)
+			_, err := provider.InitiateOAuthFlow(context.Background(), &schemas.OAuth2Config{
+				ClientID:     schemas.NewSecretVar("client-id"),
+				AuthorizeURL: authorizeURL,
+				TokenURL:     "https://as.example.com/token",
+				RedirectURI:  dcrRedirectURI,
+				ServerURL:    "https://mcp.example.com",
+			})
+			require.ErrorIs(t, err, ErrInvalidAuthorizeURL, "the HTTP layer answers 400 for this sentinel")
+			assert.Contains(t, err.Error(), "authorize_url")
+		})
+	}
+}
+
+// A supplied authorize URL overrides the discovered one, so discovery run only to
+// find the token endpoint must not refuse metadata whose authorization_endpoint is
+// not a web address.
+func TestInitiateOAuthFlow_SuppliedAuthorizeURLIgnoresDiscoveredAuthorizationEndpoint(t *testing.T) {
+	var server *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+server.URL+`/.well-known/oauth-protected-resource"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	mux.HandleFunc("/.well-known/oauth-protected-resource", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"resource": server.URL + "/mcp", "authorization_servers": []string{server.URL}})
+	})
+	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                           server.URL,
+			"authorization_endpoint":           "javascript:alert(1)",
+			"token_endpoint":                   server.URL + "/token",
+			"code_challenge_methods_supported": []string{"S256"},
+		})
+	})
+	server = httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	provider, store := newDCRProvider(t)
+	ctx := context.Background()
+	initiation, err := provider.InitiateOAuthFlow(ctx, &schemas.OAuth2Config{
+		ClientID:     schemas.NewSecretVar("client-id"),
+		AuthorizeURL: "https://as.example.com/authorize",
+		RedirectURI:  dcrRedirectURI,
+		ServerURL:    server.URL + "/mcp",
+	})
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(initiation.AuthorizeURL, "https://as.example.com/authorize?"), initiation.AuthorizeURL)
+
+	stored, err := store.GetOauthConfigByID(ctx, initiation.OauthConfigID)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	assert.Equal(t, server.URL+"/token", stored.TokenURL, "the token endpoint is still discovered")
+	assert.Equal(t, "https://as.example.com/authorize", stored.AuthorizeURL)
+}
+
+func TestHasAuthorizationEndpoint_RequiresHTTPURL(t *testing.T) {
+	assert.True(t, hasAuthorizationEndpoint(&OAuthMetadata{AuthorizationURL: "https://as.example.com/authorize"}))
+	assert.True(t, hasAuthorizationEndpoint(&OAuthMetadata{AuthorizationURL: "http://localhost:9000/authorize?tenant=a"}))
+	assert.False(t, hasAuthorizationEndpoint(&OAuthMetadata{}))
+	assert.False(t, hasAuthorizationEndpoint(&OAuthMetadata{AuthorizationURL: "javascript:alert(1)"}))
+	assert.False(t, hasAuthorizationEndpoint(&OAuthMetadata{AuthorizationURL: "JaVaScRiPt:alert(1)"}))
+	assert.False(t, hasAuthorizationEndpoint(&OAuthMetadata{AuthorizationURL: "data:text/html,x"}))
+}
+
+// A config that reached the store with an authorize URL that is not a web address
+// (written before the check existed, or by another writer) cannot start a sign-in:
+// the upstream URL is not built for it.
+func TestBuildUpstreamAuthorizeURL_RequiresHTTPStoredAuthorizeURL(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		authorizeURL string
+		wantErr      bool
+	}{
+		{name: "script scheme", authorizeURL: "javascript:alert(1)", wantErr: true},
+		{name: "relative reference", authorizeURL: "/authorize", wantErr: true},
+		{name: "https", authorizeURL: "https://as.example.com/authorize?tenant=a", wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider, store := newDCRProvider(t)
+			ctx := context.Background()
+			require.NoError(t, store.db.Create(&tables.TableOauthConfig{
+				ID: "stored-config", ClientID: schemas.NewSecretVar("client-id"), AuthorizeURL: tc.authorizeURL,
+				TokenURL: "https://as.example.com/token", RedirectURI: dcrRedirectURI, Status: "authorized",
+			}).Error)
+			require.NoError(t, store.db.Create(&tables.TableMCPClient{ClientID: dcrMCPClientID, Name: "grafana", OauthConfigID: bifrost.Ptr("stored-config")}).Error)
+			_, flowID, err := provider.InitiateUserOAuthFlow(ctx, "stored-config", dcrMCPClientID, dcrRedirectURI, schemas.MCPAuthModeAdmin, "")
+			require.NoError(t, err)
+
+			authorizeURL, err := provider.BuildAdminUpstreamAuthorizeURL(ctx, flowID)
+			if tc.wantErr {
+				require.ErrorIs(t, err, ErrInvalidAuthorizeURL)
+				assert.Empty(t, authorizeURL)
+				assert.Contains(t, err.Error(), "authorize_url")
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, strings.HasPrefix(authorizeURL, "https://as.example.com/authorize?"), authorizeURL)
+		})
+	}
+}
+
+// A stored config is checked again when the sign-in URL is built for a pending flow, so an
+// authorize URL that is not a web address is never handed to a browser, whatever wrote it.
+func TestBuildUpstreamAuthorizeURL_RefusesStoredNonWebAuthorizeURL(t *testing.T) {
+	ctx := context.Background()
+	start := func(t *testing.T, storedAuthorizeURL string) (*OAuth2Provider, string) {
+		t.Helper()
+		provider, store := newDCRProvider(t)
+		// Every endpoint is supplied, so starting the flow needs no network: record any dial.
+		var dialed []string
+		prev := testDialContextOverride
+		testDialContextOverride = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			return nil, errors.New("test: no network")
+		}
+		t.Cleanup(func() { testDialContextOverride = prev })
+		initiation, err := provider.InitiateOAuthFlow(ctx, &schemas.OAuth2Config{
+			ClientID:     schemas.NewSecretVar("client-id"),
+			AuthorizeURL: "https://as.example.com/authorize",
+			TokenURL:     "https://as.example.com/token",
+			RedirectURI:  dcrRedirectURI,
+		})
+		require.NoError(t, err)
+		require.Empty(t, dialed, "starting a flow with every endpoint supplied must not reach the network")
+		require.NoError(t, store.db.Create(&tables.TableMCPClient{ClientID: dcrMCPClientID, Name: "notes", OauthConfigID: bifrost.Ptr(initiation.OauthConfigID)}).Error)
+		require.NoError(t, store.db.Model(&tables.TableOauthConfig{}).Where("id = ?", initiation.OauthConfigID).Update("authorize_url", storedAuthorizeURL).Error)
+		_, flowID, err := provider.InitiateUserOAuthFlow(ctx, initiation.OauthConfigID, dcrMCPClientID, dcrRedirectURI, schemas.MCPAuthModeAdmin, "")
+		require.NoError(t, err)
+		return provider, flowID
+	}
+
+	for _, stored := range []string{"javascript:alert(1)", "data:text/html,x", "/relative/authorize"} {
+		t.Run(stored, func(t *testing.T) {
+			provider, flowID := start(t, stored)
+			authorizeURL, err := provider.BuildAdminUpstreamAuthorizeURL(ctx, flowID)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "authorize_url")
+			assert.Empty(t, authorizeURL)
+		})
+	}
+
+	t.Run("a web address is built as before", func(t *testing.T) {
+		provider, flowID := start(t, "https://as.example.com/authorize?tenant=a")
+		authorizeURL, err := provider.BuildAdminUpstreamAuthorizeURL(ctx, flowID)
+		require.NoError(t, err)
+		assert.True(t, strings.HasPrefix(authorizeURL, "https://as.example.com/authorize?"), authorizeURL)
+	})
 }
