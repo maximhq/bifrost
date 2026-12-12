@@ -1794,6 +1794,9 @@ func filterModelsByKeysWithAccessMap(keys []schemas.Key, provider schemas.ModelP
 	for _, model := range models {
 		grantedBy := make([]string, 0, len(matchedKeys))
 		for _, matched := range matchedKeys {
+			if provider == schemas.VLLM && !matched.key.SupportsVLLMModel(model) {
+				continue
+			}
 			if keyAllowsModelForList(matched.key, model, modelCatalog) {
 				grantedBy = append(grantedBy, matched.id)
 			}

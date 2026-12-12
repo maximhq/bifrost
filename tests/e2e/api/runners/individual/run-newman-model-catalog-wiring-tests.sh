@@ -6,7 +6,7 @@
 # real upstream, mutates its providers/keys, and asserts the catalog read
 # endpoints reflect every mutation. With --binary the runner boots a clean server
 # for the run (CI does this); without it, it runs against BIFROST_BASE_URL, else
-# the environment file's base_url.
+# the environment file's base_url, and skips the vLLM fixture scenario.
 #
 # Usage: run-newman-model-catalog-wiring-tests.sh [--binary <bifrost-http> [--port <port>]]
 
@@ -111,6 +111,23 @@ fi
 
 mkdir -p "$REPORT_DIR"
 
+VLLM_FIXTURE_LOG=""
+VLLM_FIXTURE_PID=""
+source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
+# shellcheck disable=SC2317 # Invoked by the EXIT trap.
+cleanup() {
+    stop_clean_bifrost "$API_DIR/$REPORT_DIR" || true
+    if [ -n "$VLLM_FIXTURE_PID" ]; then
+        kill "$VLLM_FIXTURE_PID" 2>/dev/null || true
+        wait "$VLLM_FIXTURE_PID" 2>/dev/null || true
+    fi
+    if [ -n "$VLLM_FIXTURE_LOG" ]; then
+        rm -f "$VLLM_FIXTURE_LOG"
+    fi
+}
+trap 'cleanup' EXIT
+
+# shellcheck disable=SC2054 # Newman expects one comma-separated reporter argument.
 cmd=(newman run "$COLLECTION" "${ENV_FLAG[@]}" -r cli,htmlextra)
 
 # Forward a seed-env value if present, falling back to the process environment
@@ -130,6 +147,7 @@ add_env_var_if_set() {
 # the collection's keys use Bifrost's `env.<NAME>` resolution, so each key reads
 # its credential from the Bifrost process env at request time (the Bifrost server
 # must have the provider env vars, e.g. OPENAI_API_KEY/ANTHROPIC_API_KEY/...).
+# shellcheck disable=SC2043 # The seed variable allowlist currently has one entry.
 for v in e2e_seed_prefix; do
     add_env_var_if_set "$v"
 done
@@ -145,12 +163,26 @@ if [ "$ci_normalized" = "1" ] || [ "$ci_normalized" = "true" ]; then
     cmd+=(--reporter-cli-no-failures false)
 fi
 
+VLLM_FIXTURE_URL=""
 if [ -n "$BIFROST_BINARY" ]; then
-    source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
-    trap 'stop_clean_bifrost "$API_DIR/$REPORT_DIR"' EXIT
+    # The singleton vLLM provider can be managed safely in this clean gateway.
+    VLLM_FIXTURE_LOG="$(mktemp)"
+    node "$SCRIPT_DIR/../vllm-model-names-fixture.mjs" > "$VLLM_FIXTURE_LOG" &
+    VLLM_FIXTURE_PID=$!
+    for ((attempt = 0; attempt < 50; attempt++)); do
+        [ -s "$VLLM_FIXTURE_LOG" ] && break
+        kill -0 "$VLLM_FIXTURE_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    VLLM_FIXTURE_URL="$(cat "$VLLM_FIXTURE_LOG")"
+    if [ -z "$VLLM_FIXTURE_URL" ]; then
+        echo "Error: vLLM model-list fixture did not start" >&2
+        exit 1
+    fi
     boot_clean_bifrost "$BIFROST_BINARY" "$PORT" || exit 1
     BIFROST_BASE_URL="http://localhost:$PORT"
 fi
+cmd+=(--env-var "vllm_fixture_url=$VLLM_FIXTURE_URL")
 if [ -n "${BIFROST_BASE_URL:-}" ]; then
     cmd+=(--env-var "base_url=$BIFROST_BASE_URL")
 fi
