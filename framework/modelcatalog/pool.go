@@ -127,7 +127,7 @@ func (mc *ModelCatalog) ConfiguredProviders() []schemas.ModelProvider {
 
 // extractLiveEntry flattens a list-models response into bare model
 // identifiers, filtering entries whose ID prefix doesn't match the
-// requested provider. It retains provider-reported creation times and canonical alias targets.
+// requested provider. It retains creation times and the pricing sources advertised by this key.
 func extractLiveEntry(resp *schemas.BifrostListModelsResponse, provider schemas.ModelProvider) live.Entry {
 	if resp == nil {
 		return live.Entry{}
@@ -145,31 +145,26 @@ func extractLiveEntry(resp *schemas.BifrostListModelsResponse, provider schemas.
 			}
 			entry.Created[parsedModel] = *m.Created
 		}
-		target := ""
-		if m.CanonicalSlug != nil && *m.CanonicalSlug != parsedModel {
-			target = *m.CanonicalSlug
+		pricing := m.ListingPricing()
+		if _, duplicate := seen[parsedModel]; duplicate {
+			pricing = entry.Pricing[parsedModel].Common(pricing)
+		} else {
+			seen[parsedModel] = struct{}{}
+			entry.Models = append(entry.Models, parsedModel)
 		}
-		if _, ok := seen[parsedModel]; ok {
-			// A collision cannot identify one serving model. Once removed,
-			// later rows must not restore the first (or last) target.
-			if entry.CanonicalSlugs[parsedModel] != target {
-				delete(entry.CanonicalSlugs, parsedModel)
+		if pricing != (schemas.ListingPricing{}) {
+			if entry.Pricing == nil {
+				entry.Pricing = make(map[string]schemas.ListingPricing)
 			}
-			continue
-		}
-		seen[parsedModel] = struct{}{}
-		entry.Models = append(entry.Models, parsedModel)
-		if target != "" {
-			if entry.CanonicalSlugs == nil {
-				entry.CanonicalSlugs = make(map[string]string)
-			}
-			entry.CanonicalSlugs[parsedModel] = target
+			entry.Pricing[parsedModel] = pricing
+		} else {
+			delete(entry.Pricing, parsedModel)
 		}
 	}
 	return entry
 }
 
-// LiveCanonicalSlugs returns the native targets advertised in the selected key listings.
-func (mc *ModelCatalog) LiveCanonicalSlugs(provider schemas.ModelProvider, unfiltered bool, keys []string) map[string]string {
-	return mc.live.CanonicalSlugs(provider, unfiltered, keys)
+// LiveListingPricing returns the pricing identities shared by the selected listings.
+func (mc *ModelCatalog) LiveListingPricing(provider schemas.ModelProvider, unfiltered bool, keys []string) map[string]schemas.ListingPricing {
+	return mc.live.ListingPricing(provider, unfiltered, keys)
 }

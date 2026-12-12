@@ -5102,3 +5102,34 @@ func BenchmarkHeldStreamRawStreamEnd(b *testing.B) {
 		}
 	}
 }
+
+func TestAggregateNacePricingIndependentOfKeyCompletionOrder(t *testing.T) {
+	row := func(wire, canonical, override string) *schemas.BifrostListModelsResponse {
+		model := schemas.Model{ID: "nace/latest", Alias: schemas.Ptr(wire), ConfiguredPricingName: override}
+		if canonical != "" {
+			model.CanonicalSlug = schemas.Ptr(canonical)
+		}
+		return &schemas.BifrostListModelsResponse{Data: []schemas.Model{model}}
+	}
+	native := row("v2", "v2", "")
+	shadow := row("other", "", "contract")
+	for _, test := range []struct {
+		name          string
+		first, second *schemas.BifrostListModelsResponse
+		want          schemas.ListingPricing
+	}{
+		{"different serving models", native, shadow, schemas.ListingPricing{Conflicting: true}},
+		{"same wire with conflicting native targets", row("latest", "v1", ""), row("latest", "v2", ""), schemas.ListingPricing{Conflicting: true}},
+		{"same target with different contracts", row("v2", "v2", "a"), row("v2", "v2", "b"), schemas.ListingPricing{Conflicting: true, CanonicalSlug: "v2", WireAlias: "v2"}},
+		{"matching shadows", shadow, shadow, schemas.ListingPricing{ConfiguredName: "contract", WireAlias: "other"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, order := range [][]*schemas.BifrostListModelsResponse{{test.first, test.second, test.first}, {test.second, test.first, test.second}} {
+				result := aggregateListModelsResponses(order)
+				if len(result.Data) != 1 || result.Data[0].ListingPricing() != test.want {
+					t.Fatalf("aggregate = %+v, want %+v", result.Data, test.want)
+				}
+			}
+		})
+	}
+}

@@ -792,7 +792,13 @@ func TestLiveCanonicalSlugsFollowKeyListings(t *testing.T) {
 	}
 	expect := func(keys []string, unfiltered bool, want map[string]string) {
 		t.Helper()
-		if got := mc.LiveCanonicalSlugs(schemas.Nace, unfiltered, keys); !maps.Equal(got, want) {
+		got := make(map[string]string)
+		for id, p := range mc.LiveListingPricing(schemas.Nace, unfiltered, keys) {
+			if p.CanonicalSlug != "" {
+				got[id] = p.CanonicalSlug
+			}
+		}
+		if !maps.Equal(got, want) {
 			t.Fatalf("keys %v unfiltered %v: canonical slugs %v, want %v", keys, unfiltered, got, want)
 		}
 	}
@@ -829,7 +835,7 @@ func TestDuplicateCanonicalTargets(t *testing.T) {
 		if slices.Equal(targets, []string{"a", "a"}) {
 			want = "a"
 		}
-		if len(entry.Models) != 1 || entry.CanonicalSlugs["my-drex"] != want {
+		if len(entry.Models) != 1 || entry.Pricing["my-drex"].CanonicalSlug != want {
 			t.Errorf("targets %v: got %v, want %q", targets, entry, want)
 		}
 	}

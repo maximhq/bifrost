@@ -160,6 +160,41 @@ type BifrostModelRetrieveResponse struct {
 	ExtraFields BifrostResponseExtraFields `json:"extra_fields"`
 }
 
+// ListingPricing identifies datasheet rows for a model as advertised by one
+// provider key. Keep only agreed sources when several listings share an ID.
+type ListingPricing struct {
+	ConfiguredName string
+	CanonicalSlug  string
+	WireAlias      string
+	Conflicting    bool // no single serving or configured price shared by all contributors
+}
+
+func (p ListingPricing) Common(other ListingPricing) ListingPricing {
+	p.Conflicting = p.Conflicting || other.Conflicting || p.ConfiguredName != other.ConfiguredName ||
+		p.CanonicalSlug != other.CanonicalSlug || (p.CanonicalSlug == "" && p.WireAlias != other.WireAlias)
+	if p.ConfiguredName != other.ConfiguredName {
+		p.ConfiguredName = ""
+	}
+	if p.CanonicalSlug != other.CanonicalSlug {
+		p.CanonicalSlug = ""
+		p.WireAlias = ""
+	} else if p.WireAlias != other.WireAlias {
+		p.WireAlias = ""
+	}
+	return p
+}
+
+func (m Model) ListingPricing() ListingPricing {
+	p := ListingPricing{ConfiguredName: m.ConfiguredPricingName, Conflicting: m.ListingPriceConflict}
+	if m.CanonicalSlug != nil {
+		p.CanonicalSlug = *m.CanonicalSlug
+	}
+	if m.Alias != nil {
+		p.WireAlias = *m.Alias
+	}
+	return p
+}
+
 type Model struct {
 	ID                  string             `json:"id"`
 	CanonicalSlug       *string            `json:"canonical_slug,omitempty"`
@@ -193,6 +228,10 @@ type Model struct {
 	// ProviderExtra carries opaque provider-specific data (e.g. Anthropic capabilities)
 	// through the Bifrost pipeline for integration reverse-conversion. Never serialized.
 	ProviderExtra json.RawMessage `json:"-"`
+
+	// Internal inputs to catalog enrichment, collected before provider keys are aggregated.
+	ConfiguredPricingName string `json:"-"`
+	ListingPriceConflict  bool   `json:"-"`
 }
 
 type Architecture struct {

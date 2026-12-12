@@ -64,7 +64,7 @@ export function naceWiring(kind) {
         [{ key: "provider", value: "nace" }, { key: "limit", value: "100" }], pollPrerequest(0));
     }
   }
-  function checkDecision(name, alias, served, onFailure) {
+  function checkDecision(name, alias, served, onFailure, refusal) {
     const assertions = served ? [
       "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
       "var result = pm.response.json();",
@@ -73,7 +73,13 @@ export function naceWiring(kind) {
       "pm.expect(result.answers[0].probability).to.equal(0.9);",
     ] : [
       "pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
-      "pm.expect(pm.response.json().error.message).to.match(/key|provider|not configured/i);",
+      "var body = pm.response.json();",
+      `pm.expect(body.error.message).to.equal(pm.variables.replaceIn(${JSON.stringify(refusal?.message)}));`,
+      `pm.expect(body.error.type).to.equal(${JSON.stringify(refusal?.type)});`,
+      `pm.expect(body.type).to.equal(${JSON.stringify(refusal?.type)});`,
+      `pm.expect(body.extra_fields.error_type).to.equal(${JSON.stringify(refusal?.category)});`,
+      "pm.expect(body.extra_fields.provider).to.equal('nace');",
+      "pm.expect(body.extra_fields.routing_info).not.to.have.property('key_id');",
     ];
     add(name, "POST", ["v1", "decisions"], { model: "nace/" + alias, input: "hello",
       questions: [{ name: "greeting", type: "predicate", instructions: "Is this a greeting?" }] },
@@ -96,6 +102,11 @@ export function naceWiring(kind) {
         `if (pm.response.code === 200) pm.collectionVariables.set('nace_${label}_row', pm.response.json().override.id);`,
       ]);
     }
+    const secondaryID = "nace-secondary-{{run_id}}";
+    const secondaryPath = [...provider, "keys", secondaryID];
+    const secondary = { ...keyBody, id: secondaryID, name: secondaryID, models: [alternateWire],
+      aliases: { [nativeAlias]: { model_id: alternateWire, model_name: alternateCanonical } } };
+    create("Add a key with a pricing alias outside its allowlist", [...provider, "keys"], secondary);
     const ids = `var [canonical, nativeAlias, keyAlias] = ${JSON.stringify([canonical, nativeAlias, keyAlias])}.map(m => pm.variables.replaceIn(m));`;
     const published = "List Nace aliases with their advertised names and canonical pricing";
     add(published, "GET", ["v1", "models"], null, singleTest(published, [
@@ -128,6 +139,38 @@ export function naceWiring(kind) {
       "pm.expect(priced.max_input_tokens).to.equal(4096);",
     ], cleanup), [...managementQuery, { key: "keys", value: "missing-{{run_id}}" }]);
     checkDecision("Send a decision through the configured alias", keyAlias, canonical, cleanup);
+    const allow = "Allow the secondary key to serve its own priced alias";
+    add(allow, "PUT", secondaryPath, { ...secondary, models: [nativeAlias] }, mutationTest(allow, [200], cleanup));
+    for (const [id, price, limit] of [[keyID, 0.000004, 64000], [secondaryID, 0.000007, 32000]]) {
+      const name = "Read the native alias pricing for " + id;
+      add(name, "GET", ["api", "models", "details"], null, pollTest(name, [
+        "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+        `var row = pm.response.json().models.find(r => r.name === pm.variables.replaceIn('${nativeAlias}'));`,
+        "pm.expect(row).to.exist;",
+        `pm.expect(row.input_cost_per_token).to.equal(${price});`,
+        `pm.expect(row.max_input_tokens).to.equal(${limit});`,
+      ], cleanup), [...managementQuery, { key: "keys", value: id }], pollPrerequest(0));
+    }
+    const aggregate = "Conflicting public aliases do not pick either key's target";
+    add(aggregate, "GET", ["v1", "models"], null, singleTest(aggregate, [
+      "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+      `var row = pm.response.json().data.find(r => r.id === pm.variables.replaceIn('nace/${nativeAlias}'));`,
+      "pm.expect(row).to.exist;",
+      "pm.expect(row.alias).to.be.undefined;",
+      "pm.expect(row.canonical_slug).to.be.undefined;",
+      "pm.expect(row.pricing).to.be.undefined;",
+      "pm.expect(row.max_input_tokens).to.be.undefined;",
+    ], cleanup), query);
+    const combined = "Combined model details omit a price when the listing keys disagree";
+    add(combined, "GET", ["api", "models", "details"], null, singleTest(combined, [
+      "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+      `var row = pm.response.json().models.find(r => r.name === pm.variables.replaceIn('${nativeAlias}'));`,
+      "pm.expect(row).to.exist;",
+      "pm.expect(row.input_cost_per_token).to.be.undefined;",
+      "pm.expect(row.max_input_tokens).to.be.undefined;",
+    ], cleanup), managementQuery);
+    const dropSecondary = "Remove the secondary Nace key";
+    add(dropSecondary, "DELETE", secondaryPath, null, mutationTest(dropSecondary, [200], cleanup));
     const updatedKey = { ...keyBody, aliases: {
       [keyAlias]: { model_id: alternateWire }, [updatedNames[1]]: { model_id: alternateWire },
       "regex:^pattern-(.+)$": { model_id: "alternate-$1" },
@@ -142,7 +185,10 @@ export function naceWiring(kind) {
     const disable = "Disable the Nace discovery key";
     add(disable, "PUT", keyPath, { ...updatedKey, enabled: false }, mutationTest(disable, [200], cleanup));
     checkCatalog("Disabled Nace aliases disappear", false, cleanup);
-    checkDecision("A disabled Nace key cannot serve decisions", keyAlias, null, cleanup);
+    checkDecision("A disabled Nace key cannot serve decisions", keyAlias, null, cleanup, {
+      message: "no keys found that support model: " + keyAlias,
+      type: "no_key_supports_model", category: "caller_model_not_available",
+    });
     const enable = "Re-enable the Nace key before provider removal";
     add(enable, "PUT", keyPath, updatedKey, mutationTest(enable, [200], cleanup));
     checkCatalog("Re-enabled Nace aliases return", true, cleanup);
@@ -208,7 +254,9 @@ export function naceWiring(kind) {
   if (catalog) {
     const removeRows = "Remove canonical Nace datasheet row";
     checkCatalog("Deleted provider aliases disappear", false, removeRows);
-    checkDecision("A deleted Nace provider cannot serve decisions", keyAlias, null, removeRows);
+    checkDecision("A deleted Nace provider cannot serve decisions", keyAlias, null, removeRows, {
+      message: "failed to get config for provider nace: not found",
+    });
     for (const { name: label } of pricingRows) {
       const remove = "Remove " + label + " Nace datasheet row";
       const variable = "nace_" + label + "_row";

@@ -69,18 +69,18 @@ func (mc *ModelCatalog) enrichModel(model *schemas.Model) {
 	// A native alias can move while its old datasheet row still exists. A key
 	// alias may add another name in front of it; retain both names for routing.
 	var entry *PricingEntry
-	if model.CanonicalSlug != nil {
-		entry = mc.GetLiveAliasPricing(modelName, provider, *model.CanonicalSlug)
-	} else if provider == schemas.Nace && model.Alias != nil {
-		// The key can shadow a native name. With no agreed native target,
-		// price the configured wire ID before the stale row for that name.
-		entry = mc.GetLiveAliasPricing(modelName, provider, *model.Alias)
-	}
-	if entry == nil {
-		entry = mc.GetPricingEntryForModel(modelName, provider)
-	}
-	if entry == nil && model.Alias != nil {
-		entry = mc.GetPricingEntryForModel(*model.Alias, provider)
+	if provider == schemas.Nace {
+		entry = mc.GetListedModelPricing(modelName, provider, model.ListingPricing())
+	} else {
+		if model.CanonicalSlug != nil {
+			entry = mc.GetPricingEntryForModel(*model.CanonicalSlug, provider)
+		}
+		if entry == nil {
+			entry = mc.GetPricingEntryForModel(modelName, provider)
+		}
+		if entry == nil && model.Alias != nil {
+			entry = mc.GetPricingEntryForModel(*model.Alias, provider)
+		}
 	}
 	ApplyModelInfo(model, entry)
 }
