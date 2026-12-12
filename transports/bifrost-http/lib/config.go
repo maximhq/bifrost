@@ -11734,16 +11734,25 @@ func grantableAgentNames(ctx context.Context, store configstore.ConfigStore, gra
 // request path checks it; on Azure the alias is the model name and its target a
 // deployment name of the user's choosing, so the alias name is checked too.
 func (c *Config) SupportsDecisions(provider schemas.ModelProvider, model string) bool {
+	return c.SupportsDecisionsFor(provider, model, c.decisionAliasTarget(provider, model))
+}
+
+// SupportsDecisionsFor is SupportsDecisions with the key alias already
+// resolved: listed is the name a caller sends and target the model a request
+// for it sends (a key alias's target, or listed itself), so a caller that knows
+// which key serves the request checks that key's alias rather than the one the
+// catalog's alias index keeps.
+func (c *Config) SupportsDecisionsFor(provider schemas.ModelProvider, listed, target string) bool {
 	if custom := c.customDecisionProviderConfig(provider); custom != nil {
 		return custom.IsOperationAllowed(schemas.DecisionRequest) &&
 			(custom.BaseProviderType == schemas.Typesafe || custom.BaseProviderType == schemas.OpenAI ||
 				custom.BaseProviderType == schemas.VLLM || custom.BaseProviderType == schemas.SGL ||
-				(custom.BaseProviderType == schemas.Gemini && schemas.IsGeminiDecisionModel(c.decisionAliasTarget(provider, model))))
+				(custom.BaseProviderType == schemas.Gemini && schemas.IsGeminiDecisionModel(target)))
 	}
 	if provider == schemas.Typesafe || provider == schemas.VLLM || provider == schemas.SGL {
 		return true
 	}
-	return nativeDecisionModel(provider, model, c.decisionAliasTarget(provider, model))
+	return nativeDecisionModel(provider, listed, target)
 }
 
 // UsesDecisionClassifier checks the model capability. A custom provider or a
@@ -11806,9 +11815,7 @@ func (c *Config) customDecisionProviderConfig(provider schemas.ModelProvider) *s
 	return p.Config.CustomProviderConfig
 }
 
-// decisionAliasTarget returns the model a key alias points at, in the order the
-// request path resolves it (schemas.ResolveCanonicalModel): the alias's
-// ModelName, then its ModelID. A name that is not an alias is returned as is.
+// decisionAliasTarget returns the model a key alias points at (see AliasTarget).
 // The listing names key aliases as models, and a capability lookup on the
 // alias itself finds nothing, so it is resolved through the catalog's alias
 // index first, as GetModelCapabilityEntryForModel does for the details listing.
@@ -11821,11 +11828,21 @@ func (c *Config) decisionAliasTarget(provider schemas.ModelProvider, model strin
 	if !ok {
 		return model
 	}
-	if name := owner.Config.ModelName; name != nil && *name != "" {
+	return AliasTarget(&owner.Config, model)
+}
+
+// AliasTarget returns the model an alias points at, in the order the request
+// path resolves it (schemas.ResolveCanonicalModel): the alias's ModelName, then
+// its ModelID, or model itself when there is no alias or it names neither.
+func AliasTarget(alias *schemas.AliasConfig, model string) string {
+	if alias == nil {
+		return model
+	}
+	if name := alias.ModelName; name != nil && *name != "" {
 		return *name
 	}
-	if owner.Config.ModelID != "" {
-		return owner.Config.ModelID
+	if alias.ModelID != "" {
+		return alias.ModelID
 	}
 	return model
 }
