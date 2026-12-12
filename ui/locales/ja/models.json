@@ -446,6 +446,8 @@
 			"tokenPlaceholder": "dapi... または env.DATABRICKS_TOKEN"
 		},
 		"custom": {
+			"supportsStructuredToolOutputs": "構造化されたツールの画像",
+			"supportsStructuredToolOutputsHelp": "OpenAI 互換のカスタムプロバイダーで、ツールの結果に含まれる URL 付き画像を保持します",
 			"waitForUsage": "後続使用チャンクを待ちますか？",
 			"waitForUsageHelp": "trailing usage チャンクが収集されるように、finish_reason の後も読み続けてください。これを行わないと、リクエストはトークンもコストもゼロとして記録されます"
 		},
