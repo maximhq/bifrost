@@ -463,6 +463,8 @@ servers/
     write_file.pyi
 ```
 
+A file name is the tool's callable name in `executeToolCode`. When two tool names on one server normalize to the same identifier (`get-user` and `get_user` both become `get_user`), the tool whose name already is that identifier keeps it and the other gets the smallest free `_2`, `_3`, ... suffix (`get_user_2`). Its file, its `def` name and its `getToolDocs` name all use that callable name.
+
 ### 2. readToolFile
 
 Reads a virtual `.pyi` file to get compact Python function signatures for tools.
