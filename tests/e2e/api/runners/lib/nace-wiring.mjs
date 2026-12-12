@@ -31,12 +31,18 @@ export function naceWiring(kind) {
     add(name, "POST", path, body, mutationTest(name, [200, 201], cleanup));
   }
   const configure = "Configure native Nace";
-  const owned = id + "-owns-provider";
+  const remove = catalog ? cleanup : "Remove Nace classifier provider";
+  const setupState = id + "-provider-state";
   add(configure, "POST", ["api", "providers"], { provider: "nace", network_config: {
     base_url: "{{wiring_fixture_url}}", allow_private_network: true, max_retries: 0,
-  } }, [...mutationTest(configure, [200, 201], cleanup),
-    `if ([200, 201].includes(pm.response.code)) pm.collectionVariables.set('${owned}', 'yes');`],
-    null, [`pm.collectionVariables.unset('${owned}');`]);
+  } }, [...mutationTest(configure, [200, 201], remove),
+    "if ([200, 201].includes(pm.response.code)) {",
+    `  pm.collectionVariables.set('${setupState}', 'ready');`,
+    "} else if (pm.response.code === 500) {",
+    "  var code;",
+    "  try { code = pm.response.json()?.error?.code; } catch {}",
+    `  if (code === 'saved_not_applied') pm.collectionVariables.set('${setupState}', 'cleanup');`,
+    "}"], null, [`pm.collectionVariables.unset('${setupState}');`]);
   const keyBody = {
     name: "nace-wiring-{{run_id}}", value: catalog ? "nace-catalog-{{run_id}}" : "nace-fixture",
     ...(catalog ? { id: keyID, aliases: {
@@ -100,7 +106,7 @@ export function naceWiring(kind) {
     // without touching the operator's pricing for actual Drex models.
     for (const { name: label, model, price, limit } of pricingRows) {
       const save = "Seed " + label + " Nace datasheet row";
-      add(save, "PUT", overrides, { provider: "nace", model, mode: "decisions", is_custom: true,
+      add(save, "PUT", overrides, { provider: "nace", model, mode: label === "alternate" ? "chat" : "decisions", is_custom: true,
         pricing_patch: { input_cost_per_token: price, max_input_tokens: limit,
           ...(label === "canonical" ? { input_cost_per_token: 0.000001, input_cost_per_token_decisions: price } : {}) } }, [
         ...mutationTest(save, [200], cleanup),
@@ -162,10 +168,35 @@ export function naceWiring(kind) {
         add(name, "GET", path, null, pollTest(name, assertions, cleanup), filters, pollPrerequest(0));
       }
     }
+    const keyPath = [...provider, "keys", keyID];
     for (const [label, explicit] of [["direct canonical alias", {}], ["unlisted contract", { model_name: "missing-contract-{{run_id}}" }]]) {
       const name = "Configure a second wildcard key with a " + label;
       add(name, "PUT", secondaryPath, { ...secondary, models: ["*"],
         aliases: { [nativeAlias]: { model_id: canonical, ...explicit } } }, mutationTest(name, [200], cleanup));
+      // Keep the serving target the same, but give the primary key a real
+      // contract. The aggregate would now show that contract if it lost the
+      // secondary key's contribution.
+      const mark = "Price only the primary key while testing the " + label;
+      add(mark, "PUT", keyPath, { ...keyBody, aliases: { ...keyBody.aliases,
+        [nativeAlias]: { model_id: canonical, model_name: alternateCanonical },
+      } }, mutationTest(mark, [200], cleanup));
+      const scoped = "Read the " + label + " through the secondary key alone";
+      add(scoped, "GET", ["api", "models", "details"], null, pollTest(scoped, [
+        "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+        `var row = pm.response.json().models.find(r => r.name === pm.variables.replaceIn('${nativeAlias}'));`,
+        `pm.expect(row.accessible_by_keys).to.deep.equal([pm.variables.replaceIn('${secondaryID}')]);`,
+        "pm.expect(row.input_cost_per_token).to.equal(0.000004);",
+        "pm.expect(row.max_input_tokens).to.equal(64000);",
+      ], cleanup), [...managementQuery, {key: "keys", value: secondaryID}], pollPrerequest(0));
+      const both = "Both keys contribute a price for the " + label;
+      add(both, "GET", ["v1", "models"], null, singleTest(both, [
+        "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+        `var row = pm.response.json().data.find(r => r.id === pm.variables.replaceIn('nace/${nativeAlias}'));`,
+        `pm.expect(row.canonical_slug).to.equal(pm.variables.replaceIn('${canonical}'));`,
+        "pm.expect(row.pricing).to.be.undefined;",
+      ], cleanup), query);
+      const reset = "Restore the primary price after testing the " + label;
+      add(reset, "PUT", keyPath, keyBody, mutationTest(reset, [200], cleanup));
       checkSharedNativeAlias("Both keys resolve the " + label + " to the canonical price");
     }
     const allow = "Allow the secondary key to serve its own priced alias";
@@ -206,7 +237,6 @@ export function naceWiring(kind) {
       [keyAlias]: { model_id: alternateWire }, [updatedNames[1]]: { model_id: alternateWire },
       "regex:^pattern-(.+)$": { model_id: "alternate-$1" },
     } };
-    const keyPath = [...provider, "keys", keyID];
     const update = "Point the Nace key aliases at the alternate model";
     add(update, "PUT", keyPath, updatedKey, mutationTest(update, [200], cleanup));
     checkCatalog("Updated Nace aliases appear", true, cleanup);
@@ -280,7 +310,6 @@ export function naceWiring(kind) {
     const removeTarget = "Remove fixture chat provider";
     add(removeTarget, "DELETE", ["api", "providers", targetProvider], null, cleanupTest(removeTarget));
   }
-  const remove = catalog ? cleanup : "Remove Nace classifier provider";
   add(remove, "DELETE", provider, null, cleanupTest(remove));
   if (catalog) {
     const removeRows = "Remove canonical Nace datasheet row";
@@ -297,5 +326,7 @@ export function naceWiring(kind) {
   }
   return { name: id, description: "Native Nace discovery and decisions against the local scripted upstream.",
     event: events([...folderPrerequest(["wiring_fixture_url"]),
-      `if (pm.info.requestName !== '${configure}' && pm.collectionVariables.get('${owned}') !== 'yes') pm.execution.skipRequest();`], null), item: rows };
+      `var state = pm.collectionVariables.get('${setupState}');`,
+      `var savedCleanup = state === 'cleanup' && pm.info.requestName === '${remove}';`,
+      `if (pm.info.requestName !== '${configure}' && state !== 'ready' && !savedCleanup) pm.execution.skipRequest();`], null), item: rows };
 }

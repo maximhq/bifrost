@@ -2705,7 +2705,7 @@ func TestListModelDetails_IncludesPricing(t *testing.T) {
 	}
 }
 
-func BenchmarkListModelDetailsNaceOneRow(b *testing.B) {
+func BenchmarkListModelDetailsNace(b *testing.B) {
 	SetLogger(&mockLogger{})
 	keys := make([]schemas.Key, 4)
 	models := make([]string, 256)
@@ -2724,17 +2724,27 @@ func BenchmarkListModelDetailsNaceOneRow(b *testing.B) {
 	for _, key := range keys {
 		catalog.UpsertLiveFromResponse(schemas.Nace, key.ID, false, &listing)
 	}
-	ctx := newBareRequestCtx()
-	ctx.Request.SetRequestURI("/api/models/details?provider=nace&keys=key-0,key-1&query=alias-000&limit=1")
-	h.listModelDetails(ctx)
-	var page ListModelDetailsResponse
-	require.NoError(b, json.Unmarshal(ctx.Response.Body(), &page))
-	require.Len(b, page.Models, 1)
-	require.Equal(b, schemas.Ptr(0.000004), page.Models[0].InputCostPerToken)
-	b.ReportAllocs()
-	for b.Loop() {
-		ctx.Response.Reset()
-		h.listModelDetails(ctx)
+	for _, page := range []struct {
+		name, query string
+		rows        int
+	}{
+		{"keyed-one", "keys=key-0,key-1&query=alias-000&limit=1", 1},
+		{"provider-all", "limit=0", len(models)},
+	} {
+		b.Run(page.name, func(b *testing.B) {
+			ctx := newBareRequestCtx()
+			ctx.Request.SetRequestURI("/api/models/details?provider=nace&" + page.query)
+			h.listModelDetails(ctx)
+			var response ListModelDetailsResponse
+			require.NoError(b, json.Unmarshal(ctx.Response.Body(), &response))
+			require.Len(b, response.Models, page.rows)
+			require.Equal(b, schemas.Ptr(0.000004), response.Models[0].InputCostPerToken)
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.Response.Reset()
+				h.listModelDetails(ctx)
+			}
+		})
 	}
 }
 
@@ -2787,11 +2797,85 @@ func TestListModelDetails_NaceFallbackScopesConfiguredAliases(t *testing.T) {
 	for _, filter := range []string{"a", "b", ""} {
 		resp, _ := listModelDetailsForTest(t, h, "/api/models/details?provider=nace&keys="+filter)
 		require.Len(t, resp.Models, 1)
-		if filter == "a" {
+		if filter != "b" {
 			require.Nil(t, resp.Models[0].InputCostPerToken)
 		} else {
 			require.Equal(t, schemas.Ptr(3.0), resp.Models[0].InputCostPerToken)
 		}
+	}
+}
+
+func TestListModelDetails_NaceConsensusAcrossDiscovery(t *testing.T) {
+	SetLogger(&mockLogger{})
+	const model = "my-drex"
+	keys := []schemas.Key{
+		{ID: "a", Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{model: {ModelID: "a-wire", ModelName: schemas.Ptr("a-contract")}}},
+		{ID: "b", Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{model: {ModelID: "b-wire", ModelName: schemas.Ptr("b-contract")}}},
+	}
+	h := providerHandlerForTest(t, schemas.Nace, keys, []string{model}, nil)
+	catalog := modelCatalogForPricingJSON(t, []byte(`{
+		"a-contract":{"provider":"nace","mode":"decisions","input_cost_per_token":1},
+		"b-contract":{"provider":"nace","mode":"decisions","input_cost_per_token":2},
+		"drex-max-v2":{"provider":"nace","mode":"decisions","input_cost_per_token":3}
+	}`))
+	h.config.ModelCatalog = catalog
+	catalog.SetKeyConfigForProvider(schemas.Nace, keys)
+	check := func(filter string, want *float64) {
+		t.Helper()
+		resp, _ := listModelDetailsForTest(t, h, "/api/models/details?provider=nace&keys="+filter)
+		require.Len(t, resp.Models, 1)
+		require.Equal(t, want, resp.Models[0].InputCostPerToken, "keys=%s", filter)
+	}
+	// No live key yet. The key-independent answer must not depend on which
+	// key was last indexed.
+	check("a", schemas.Ptr(1.0))
+	check("b", schemas.Ptr(2.0))
+	check("", nil)
+	check("a,b", nil)
+	list := func(target string) *schemas.BifrostListModelsResponse {
+		return &schemas.BifrostListModelsResponse{Data: []schemas.Model{{ID: "nace/" + model, CanonicalSlug: schemas.Ptr(target)}}}
+	}
+	catalog.UpsertLiveFromResponse(schemas.Nace, "a", false, list("drex-max-v2"))
+	check("a", schemas.Ptr(3.0))
+	check("a,b", nil)
+	check("", nil)
+	// A completed empty listing is different from a key awaiting discovery.
+	catalog.UpsertLiveFromResponse(schemas.Nace, "b", false, &schemas.BifrostListModelsResponse{})
+	check("a,b", schemas.Ptr(3.0))
+	catalog.UpsertLiveFromResponse(schemas.Nace, "b", false, list("DREX-MAX-V2"))
+	check("", schemas.Ptr(3.0))
+	check("a,b", schemas.Ptr(3.0))
+}
+
+func TestListModelDetails_NaceEffectiveOverrides(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, tt := range []struct {
+		mode, extra, patch string
+		want               *float64
+	}{
+		{"evaluation", "", `{"input_cost_per_token":2}`, schemas.Ptr(2.0)},
+		{"decisions", `,"input_cost_per_token_decisions":4`, `{"input_cost_per_token":2}`, nil},
+		{"decisions", `,"input_cost_per_token_decisions":4`, `{"input_cost_per_token_decisions":0}`, schemas.Ptr(0.0)},
+	} {
+		t.Run(tt.mode+tt.patch, func(t *testing.T) {
+			h := providerHandlerForTest(t, schemas.Nace, nil, []string{"drex-max-v2"}, nil)
+			catalog := modelCatalogForPricingJSON(t, []byte(fmt.Sprintf(`{"drex-max-v2":{"provider":"nace","mode":"%s","input_cost_per_token":1%s}}`, tt.mode, tt.extra)))
+			h.config.ModelCatalog = catalog
+			require.NoError(t, catalog.SetPricingOverrides([]configstoreTables.TablePricingOverride{{
+				ID: "contract", Name: "decision contract", ScopeKind: string(modelcatalog.ScopeKindProvider), ProviderID: schemas.Ptr("nace"),
+				MatchType: string(modelcatalog.MatchTypeExact), Pattern: "drex-max-v2",
+				RequestTypes: []schemas.RequestType{schemas.DecisionRequest}, PricingPatchJSON: tt.patch,
+			}}))
+			resp, _ := listModelDetailsForTest(t, h, "/api/models/details?provider=nace")
+			require.Len(t, resp.Models, 1)
+			got := resp.Models[0].OverriddenPricing
+			if tt.want == nil {
+				require.Nil(t, got)
+			} else {
+				require.NotNil(t, got)
+				require.Equal(t, tt.want, got.InputCostPerToken)
+			}
+		})
 	}
 }
 

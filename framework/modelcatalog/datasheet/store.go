@@ -277,11 +277,16 @@ func (s *Store) GetPricingEntryForModel(model string, provider schemas.ModelProv
 
 // pricingForMode reads the exact row first. The hosted datasheet files Drex
 // decision models under "evaluation". Use that rate for both listing and
-// billing unless a decisions row has been provided. Caller holds s.mu.
+// billing unless a decisions row has been provided. Older configurations may
+// only have the decision request type's chat fallback. Caller holds s.mu.
 func (s *Store) pricingForMode(model, provider, mode string) (configstoreTables.TableModelPricing, bool) {
 	row, ok := s.pricingData.Get(makeKeyNormalized(model, provider, mode))
 	if !ok && provider == string(schemas.Nace) && mode == "decisions" {
-		return s.pricingData.Get(makeKeyNormalized(model, provider, "evaluation"))
+		if evaluation, found := s.pricingData.Get(makeKeyNormalized(model, provider, "evaluation")); found {
+			return evaluation, true
+		}
+		fallback, _ := chatResponsesFallbackMode(schemas.DecisionRequest)
+		return s.pricingData.Get(makeKeyNormalized(model, provider, fallback))
 	}
 	return row, ok
 }

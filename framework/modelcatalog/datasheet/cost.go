@@ -2833,6 +2833,11 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 		return &pricing, true
 	}
 
+	if provider == string(schemas.Nace) && requestType == schemas.DecisionRequest {
+		// pricingForMode already checked the evaluation and chat fallbacks.
+		return nil, false
+	}
+
 	// Lookup in vertex if gemini not found
 	if provider == string(schemas.Gemini) {
 		s.logger.Debug("primary lookup failed, trying vertex provider for the same model")

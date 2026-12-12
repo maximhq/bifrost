@@ -270,26 +270,28 @@ func (s *Store) Providers() []schemas.ModelProvider {
 	return out
 }
 
-// ListingPricing reads only the requested name from each selected key's index.
-func (s *Store) ListingPricing(provider schemas.ModelProvider, unfiltered bool, keys []string, model string) schemas.ListingSources {
+// PricingByKey snapshots one provider's per-key model indexes for a details
+// page. Upsert replaces whole entries. The returned indexes and sources are
+// read-only and remain valid until the caller finishes reading its snapshot.
+func (s *Store) PricingByKey(provider schemas.ModelProvider, unfiltered bool, keys []string) map[string]map[string]schemas.ListingSources {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var sources schemas.ListingSources
+	listings := make(map[string]map[string]schemas.ListingSources)
 	if len(keys) > 0 {
 		for _, id := range keys {
 			if entry, ok := s.entries.Get(Key{Provider: provider, KeyID: id, Unfiltered: unfiltered}); ok {
-				sources = sources.With(entry.Pricing[model])
+				listings[id] = entry.Pricing
 			}
 		}
-		return sources
+		return listings
 	}
 	s.entries.Range(func(k Key, entry Entry) bool {
 		if k.Provider == provider && k.Unfiltered == unfiltered {
-			sources = sources.With(entry.Pricing[model])
+			listings[k.KeyID] = entry.Pricing
 		}
 		return true
 	})
-	return sources
+	return listings
 }
 
 // CreatedForProvider returns the provider creation time of each model across

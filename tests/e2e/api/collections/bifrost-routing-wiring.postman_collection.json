@@ -29564,7 +29564,9 @@
               "    return;",
               "  }",
               "}",
-              "if (pm.info.requestName !== 'Configure native Nace' && pm.collectionVariables.get('nace-decision-classifier-owns-provider') !== 'yes') pm.execution.skipRequest();"
+              "var state = pm.collectionVariables.get('nace-decision-classifier-provider-state');",
+              "var savedCleanup = state === 'cleanup' && pm.info.requestName === 'Remove Nace classifier provider';",
+              "if (pm.info.requestName !== 'Configure native Nace' && state !== 'ready' && !savedCleanup) pm.execution.skipRequest();"
             ]
           }
         }
@@ -29579,7 +29581,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.collectionVariables.unset('nace-decision-classifier-owns-provider');"
+                  "pm.collectionVariables.unset('nace-decision-classifier-provider-state');"
                 ]
               }
             },
@@ -29589,12 +29591,18 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200,201];",
-                  "var cleanupReq = \"Remove Nace classifier router\";",
+                  "var cleanupReq = \"Remove Nace classifier provider\";",
                   "pm.test(\"Configure native Nace\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
-                  "if ([200, 201].includes(pm.response.code)) pm.collectionVariables.set('nace-decision-classifier-owns-provider', 'yes');"
+                  "if ([200, 201].includes(pm.response.code)) {",
+                  "  pm.collectionVariables.set('nace-decision-classifier-provider-state', 'ready');",
+                  "} else if (pm.response.code === 500) {",
+                  "  var code;",
+                  "  try { code = pm.response.json()?.error?.code; } catch {}",
+                  "  if (code === 'saved_not_applied') pm.collectionVariables.set('nace-decision-classifier-provider-state', 'cleanup');",
+                  "}"
                 ]
               }
             }

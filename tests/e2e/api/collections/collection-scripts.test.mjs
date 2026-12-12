@@ -125,8 +125,7 @@ function test(name, fn) {
 
 const SPA_FALLBACK = "<!doctype html><html><body>bifrost</body></html>";
 
-// A failed attempt to create the fixed-name provider must skip every subsequent
-// request, including fixture setup, inference, and provider teardown.
+// After a failed create, only a confirmed saved row belongs to this run.
 for (const [suite, folderName] of [["model-catalog", "nace-decision-catalog"], ["routing", "nace-decision-classifier"]]) {
   test(folderName + " only runs against a provider created by this attempt", () => {
     const source = suite === "routing" ? routingWiring : JSON.parse(
@@ -136,18 +135,26 @@ for (const [suite, folderName] of [["model-catalog", "nace-decision-catalog"], [
     const execute = (item, event, pm) => new Function("pm",
       item.event.find(e => e.listen === event).script.exec.join("\n"))(pm);
     const { pm, state } = sandbox({ variables: { wiring_fixture_url: "http://fixture.invalid" } });
-    pm.execution.setNextRequest = () => {};
-    // A successful run followed by a collision also exercises stale ownership.
-    for (const status of [201, 409]) {
+    const remove = dependent.find(item => item.request.method === "DELETE" &&
+      item.request.url.path.join("/") === "api/providers/nace");
+    let next;
+    pm.execution.setNextRequest = name => { next = name; };
+    // Repeat attempts in the same sandbox to catch stale ownership flags.
+    for (const [status, body, saved] of [[201, "{}", true], [409, "{}", false],
+      [500, '{"error":{"code":"saved_not_applied"}}', true], [500, "{}", false],
+      [500, "bad gateway", false]]) {
       pm.info = { requestName: create.name };
       pm.response.code = status;
+      pm.response.json = () => JSON.parse(body);
       execute(create, "prerequest", pm);
       execute(create, "test", pm);
+      if (status >= 400) assert.equal(next, remove.name);
       for (const item of dependent) {
         pm.info.requestName = item.name;
         state.skipped = false;
         execute(folder, "prerequest", pm);
-        assert.equal(state.skipped, status === 409, item.name);
+        const shouldRun = status === 201 || (saved && item === remove);
+        assert.equal(state.skipped, !shouldRun, item.name);
       }
     }
   });

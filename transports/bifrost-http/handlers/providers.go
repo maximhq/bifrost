@@ -4,6 +4,7 @@ package handlers
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1283,6 +1284,7 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 
 	responseModels := make([]ModelDetailsResponse, 0, len(allModels))
 	overrideIndex := map[string]ModelPricingOverrideSummary{}
+	var nacePrice func(string) *modelcatalog.PricingEntry
 	for _, model := range allModels {
 		details := ModelDetailsResponse{
 			Name:     model.Name,
@@ -1293,7 +1295,10 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		}
 		var capabilities *modelcatalog.PricingEntry
 		if model.Provider == schemas.Nace {
-			capabilities = modelCatalog.NaceModelDetailsPricing(model.Name, query.Unfiltered, model.listingKeyIDs)
+			if nacePrice == nil {
+				nacePrice = modelCatalog.NaceModelDetailsPricing(query.Unfiltered, model.listingKeyIDs)
+			}
+			capabilities = nacePrice(model.Name)
 		} else {
 			capabilities = modelCatalog.GetModelCapabilityEntryForModel(model.Name, model.Provider)
 		}
@@ -1314,7 +1319,9 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		// (usually chat, but embedding/responses for those models) so an
 		// override scoped to a different mode never strikes this row's price.
 		mode := defaultCatalogPricingMode
-		if capabilities != nil && capabilities.Mode != "" {
+		if model.Provider == schemas.Nace {
+			mode = "decisions"
+		} else if capabilities != nil && capabilities.Mode != "" {
 			mode = capabilities.Mode
 		}
 		overrides := modelCatalog.GetCatalogPricingOverrides(model.Name, model.Provider, mode)
@@ -1328,7 +1335,7 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 			}
 		}
 		if overrides.AppliedPatch != nil {
-			if overridden := buildOverriddenPricing(capabilities, overrides.AppliedPatch); overridden != nil {
+			if overridden := buildOverriddenPricing(model.Provider, capabilities, overrides.AppliedPatch); overridden != nil {
 				details.OverriddenPricing = overridden
 				details.AppliedOverrideID = overrides.AppliedID
 			}
@@ -1366,7 +1373,7 @@ func changedCost(base, patched *float64) *float64 {
 // buildOverriddenPricing projects the four displayed costs through the applied
 // patch. base may be nil (an override priced a model absent from the catalog).
 // Returns nil when the patch changes none of the displayed fields.
-func buildOverriddenPricing(base *modelcatalog.PricingEntry, patch *modelcatalog.PricingOptions) *ModelOverriddenPricing {
+func buildOverriddenPricing(provider schemas.ModelProvider, base *modelcatalog.PricingEntry, patch *modelcatalog.PricingOptions) *ModelOverriddenPricing {
 	if patch == nil {
 		return nil
 	}
@@ -1379,6 +1386,12 @@ func buildOverriddenPricing(base *modelcatalog.PricingEntry, patch *modelcatalog
 		OutputCostPerToken: changedCost(baseOptions.OutputCostPerToken, patch.OutputCostPerToken),
 		CacheWriteCost:     changedCost(baseOptions.CacheCreationInputTokenCost, patch.CacheCreationInputTokenCost),
 		CacheReadCost:      changedCost(baseOptions.CacheReadInputTokenCost, patch.CacheReadInputTokenCost),
+	}
+	if provider == schemas.Nace {
+		// An existing decision-specific rate also takes precedence over a
+		// patch to the generic rate. An explicit zero is a real rate.
+		overridden.InputCostPerToken = changedCost(baseOptions.InputCostPerToken, cmp.Or(patch.InputCostPerTokenDecisions, baseOptions.InputCostPerTokenDecisions, patch.InputCostPerToken))
+		overridden.OutputCostPerToken = changedCost(baseOptions.OutputCostPerToken, cmp.Or(patch.OutputCostPerTokenDecisions, baseOptions.OutputCostPerTokenDecisions, patch.OutputCostPerToken))
 	}
 	if overridden.InputCostPerToken == nil && overridden.OutputCostPerToken == nil &&
 		overridden.CacheWriteCost == nil && overridden.CacheReadCost == nil {
