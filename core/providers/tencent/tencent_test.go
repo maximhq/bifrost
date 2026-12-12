@@ -286,6 +286,9 @@ func TestUnsupportedOperations(t *testing.T) {
 	if _, bifrostErr := provider.ModelRetrieve(ctx, key, &schemas.BifrostModelRetrieveRequest{}); bifrostErr == nil {
 		t.Fatal("ModelRetrieve: got nil error, want unsupported-operation error")
 	}
+	if _, bifrostErr := provider.CountTokens(ctx, key, &schemas.BifrostResponsesRequest{}); bifrostErr == nil {
+		t.Fatal("CountTokens: got nil error, want unsupported-operation error")
+	}
 }
 
 // TestCustomProviderConfig_OperationGating verifies a non-nil AllowedRequests

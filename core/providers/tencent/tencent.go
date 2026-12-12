@@ -25,9 +25,6 @@ const (
 	// messagesPath is Tencent TokenHub's Anthropic-compatible Messages endpoint.
 	messagesPath = "/v1/messages"
 
-	// messagesCountTokensPath is the Anthropic-compatible token counting endpoint.
-	messagesCountTokensPath = "/v1/messages/count_tokens"
-
 	// listModelsPath is the OpenAI-compatible model listing endpoint.
 	listModelsPath = "/v1/models"
 )
@@ -328,27 +325,11 @@ func (provider *TencentProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 	)
 }
 
-// CountTokens counts tokens for a request against Tencent TokenHub's
-// Anthropic-compatible Messages endpoint.
-func (provider *TencentProvider) CountTokens(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
-	if err := providerUtils.CheckOperationAllowed(provider.GetProviderKey(), provider.customProviderConfig, schemas.CountTokensRequest); err != nil {
-		return nil, err
-	}
-	return anthropic.HandleAnthropicCountTokensRequest(
-		ctx,
-		provider.client,
-		provider.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, messagesCountTokensPath),
-		request,
-		anthropic.AnthropicRequestBuildConfig{
-			Provider:                  provider.GetProviderKey(),
-			ShouldSendBackRawRequest:  providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
-			ShouldSendBackRawResponse: providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
-		},
-		provider.anthropicHeaders(key),
-		provider.networkConfig.ExtraHeaders,
-		nil,
-		provider.logger,
-	)
+// CountTokens is not supported by Tencent TokenHub: its Anthropic-compatible
+// /v1/messages/count_tokens endpoint returns 404, so callers get the standard
+// unsupported-operation error instead of an upstream 404.
+func (provider *TencentProvider) CountTokens(_ *schemas.BifrostContext, _ schemas.Key, _ *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
+	return nil, providerUtils.NewUnsupportedOperationError(schemas.CountTokensRequest, provider.GetProviderKey())
 }
 
 // TextCompletion is not supported by Tencent TokenHub.
