@@ -13227,6 +13227,9 @@
         "minSessionDuration": {
           "$ref": "#/$defs/scim_min_session_duration"
         },
+        "disableClaimMerge": {
+          "$ref": "#/$defs/scim_disable_claim_merge"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -13338,6 +13341,9 @@
         "minSessionDuration": {
           "$ref": "#/$defs/scim_min_session_duration"
         },
+        "disableClaimMerge": {
+          "$ref": "#/$defs/scim_disable_claim_merge"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -13432,6 +13438,9 @@
         },
         "minSessionDuration": {
           "$ref": "#/$defs/scim_min_session_duration"
+        },
+        "disableClaimMerge": {
+          "$ref": "#/$defs/scim_disable_claim_merge"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -13540,6 +13549,9 @@
         "minSessionDuration": {
           "$ref": "#/$defs/scim_min_session_duration"
         },
+        "disableClaimMerge": {
+          "$ref": "#/$defs/scim_disable_claim_merge"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -13633,6 +13645,9 @@
         },
         "minSessionDuration": {
           "$ref": "#/$defs/scim_min_session_duration"
+        },
+        "disableClaimMerge": {
+          "$ref": "#/$defs/scim_disable_claim_merge"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -13744,6 +13759,9 @@
         },
         "minSessionDuration": {
           "$ref": "#/$defs/scim_min_session_duration"
+        },
+        "disableClaimMerge": {
+          "$ref": "#/$defs/scim_disable_claim_merge"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -13894,6 +13912,9 @@
         },
         "minSessionDuration": {
           "$ref": "#/$defs/scim_min_session_duration"
+        },
+        "disableClaimMerge": {
+          "$ref": "#/$defs/scim_disable_claim_merge"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -17446,6 +17467,11 @@
       "pattern": "^([0-9]+d|([0-9]+(\\.[0-9]+)?(h|m|s))+)$",
       "default": "30m",
       "description": "Shortest lifetime of a Bifrost SSO session before it is re-checked with the IdP, as whole days or h/m/s pairs (e.g. '30m', '8h', '1d'). A session lasts the longer of this and the IdP token's expiry. Must be between 5m and 7d. Defaults to 30m. Longer values mean fewer IdP calls, but role changes and IdP-side disables take longer to reach signed-in users. Applies whether or not SCIM provisioning is enabled."
+    },
+    "scim_disable_claim_merge": {
+      "type": "boolean",
+      "default": false,
+      "description": "Treat the IdP's tokens as complete. When true, an attribute a token leaves out is removed instead of keeping its last known value. A missing role attribute removes the user's role, whether a token or a directory sync record leaves it out (a sign-in is also refused). Attributes a failed provider lookup could not read are still kept. The login-only auth proxy is unaffected. Defaults to false (missing attributes keep their last known value). Inert in SCIM-only claims mode."
     },
     "scim_attribute_business_unit_mappings": {
       "type": "array",
