@@ -70,6 +70,8 @@ func (response *AnthropicListModelsResponse) ToBifrostListModelsResponse(provide
 	return bifrostResponse
 }
 
+// ToAnthropicListModelsResponse converts a Bifrost list-models response to the Anthropic Models API shape.
+// A positive context_length fills an unset max_input_tokens limit.
 func ToAnthropicListModelsResponse(response *schemas.BifrostListModelsResponse) *AnthropicListModelsResponse {
 	if response == nil {
 		return nil
@@ -116,6 +118,9 @@ func ToAnthropicListModelsResponse(response *schemas.BifrostListModelsResponse) 
 			MaxInputTokens: model.MaxInputTokens,
 			MaxTokens:      model.MaxOutputTokens,
 			Capabilities:   model.ProviderExtra,
+		}
+		if anthropicModel.MaxInputTokens == nil && model.ContextLength != nil && *model.ContextLength > 0 {
+			anthropicModel.MaxInputTokens = model.ContextLength
 		}
 		if model.Created != nil {
 			anthropicModel.CreatedAt = time.Unix(*model.Created, 0)

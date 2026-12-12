@@ -9,6 +9,32 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
+// TestToAnthropicListModelsResponseContextLengthFallback checks that a positive context
+// length fills an unset input limit.
+func TestToAnthropicListModelsResponseContextLengthFallback(t *testing.T) {
+	ctxLen, maxIn, zero := 131072, 200000, 0
+	resp := ToAnthropicListModelsResponse(&schemas.BifrostListModelsResponse{
+		Data: []schemas.Model{
+			{ID: "anthropic/only-context", ContextLength: &ctxLen},
+			{ID: "anthropic/both", ContextLength: &ctxLen, MaxInputTokens: &maxIn},
+			{ID: "anthropic/neither"},
+			{ID: "anthropic/zero-context", ContextLength: &zero},
+		},
+	})
+	if got := resp.Data[0].MaxInputTokens; got == nil || *got != ctxLen {
+		t.Fatalf("context_length only: want %d, got %v", ctxLen, got)
+	}
+	if got := resp.Data[1].MaxInputTokens; got == nil || *got != maxIn {
+		t.Fatalf("max_input_tokens must win over context_length: want %d, got %v", maxIn, got)
+	}
+	if resp.Data[2].MaxInputTokens != nil {
+		t.Fatalf("no figure must stay unset, got %v", *resp.Data[2].MaxInputTokens)
+	}
+	if got := resp.Data[3].MaxInputTokens; got != nil {
+		t.Fatalf("zero context length must stay unset, got %d", *got)
+	}
+}
+
 func TestToAnthropicListModelsResponse_NamesAndDescriptions(t *testing.T) {
 	resp := &schemas.BifrostListModelsResponse{Data: []schemas.Model{
 		// Backfilled alias with a generated name; the catalog name wins.
