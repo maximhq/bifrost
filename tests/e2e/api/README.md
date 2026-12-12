@@ -1126,8 +1126,9 @@ It calls real providers through `env.<NAME>` keys, so the server's environment
 needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `AZURE_API_KEY` and
 `AZURE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`,
 and `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`.
-The `--binary` routing runner also exercises Prisma transcription with a loopback WebSocket fixture and two synthetic keys.
-Run `npm ci --ignore-scripts` in `tests/e2e/api` first. This case verifies the selected key and revokes model access before the second connection. It does not call Gnani.
+The `--binary` routing runner checks Prisma transcription, query-model WebSockets and WebRTC admission with a loopback fixture and two synthetic keys.
+For WebRTC the fixture returns a deliberate refusal after receiving the SDP offer, so the test checks the credential before media is exchanged.
+Run `npm ci --ignore-scripts` in `tests/e2e/api` first. The probes check the selected key and verify that revoking access prevents the next upstream connection. They use no live provider credentials.
 
 The Gnani alias cases run when the runner has `GNANI_API_KEY` or `GNANI_CONFIGURED=1` and read `env.GNANI_API_KEY` on the server. The bare alias case also needs the OpenAI key for its second provider. Both wiring collections send the
 setup token on `/api` calls (`BIFROST_SETUP_TOKEN`, default

@@ -1309,6 +1309,41 @@ test("native provider teardown distinguishes a saved create from a rejected crea
   }
 });
 
+test("realtime probes check the admission result and upstream calls before cleanup", () => {
+  function verify(folder, label, result, valid, status = 200) {
+    const row = folder.item.find((item) => item.name.includes(label));
+    const { pm, state } = sandbox({ responseCode: status, responseBody: JSON.stringify(result) });
+    pm.expect = (value) => ({ to: { equal: (expected) => assert.strictEqual(value, expected) } });
+    pm.execution.setNextRequest = (name) => { state.next = name; };
+    new Function("pm", listenScript(row, "test"))(pm);
+    assert.deepStrictEqual(state.tests.map((t) => t.passed), [valid], label);
+    assert.strictEqual(state.next, valid ? undefined : folder.item.at(-1).item[0].name);
+  }
+  const prisma = routingWiring.item.find((f) => f.name.startsWith("Prisma transcription checks"));
+  const allowed = (model) => ({ dials: 1, selected: true, event: { type: "session.created", session: { audio: { input: { transcription: { model } } } } } });
+  const ok = allowed("prisma-v3.0");
+  const blocked = { dials: 0, selected: false, event: { type: "error", error: { type: "server_error", message: "Model 'prisma-v3.0' is not allowed" } } };
+  verify(prisma, "Prisma opens", ok, true);
+  verify(prisma, "Prisma opens", allowed("prisma-v2.5"), false);
+  verify(prisma, "Prisma opens", { ...ok, selected: false }, false);
+  verify(prisma, "Prisma opens", ok, false, 502);
+  verify(prisma, "before dialing Prisma", blocked, true);
+  verify(prisma, "before dialing Prisma", { ...blocked, dials: 1 }, false);
+  verify(prisma, "before dialing Prisma", blocked, false, 504);
+
+  const realtime = routingWiring.item.find((f) => f.name.startsWith("Realtime query and WebRTC"));
+  const error = { type: "invalid_request_error", message: "no keys found for provider: openai and model: gpt-realtime" };
+  for (const [name, opened, denied] of [
+    ["query", { type: "session.created", session: { model: "gpt-realtime" } }, { type: "error", error }],
+    ["SDP", { status: 403, error: { ...error, message: "fixture received SDP" } }, { status: 400, error }],
+  ]) {
+    verify(realtime, name + " opens", { ...ok, event: opened }, true);
+    verify(realtime, name + " opens", { ...ok, event: opened, selected: false }, false);
+    verify(realtime, name + " refused", { ...blocked, event: denied }, true);
+    verify(realtime, name + " refused", { ...blocked, event: denied, dials: 1 }, false);
+  }
+});
+
 test("Prisma wiring sends its virtual key only to a local fixture on a disposable gateway", () => {
   const folder = routingWiring.item.find((item) => item.name.startsWith("Prisma transcription checks"));
   const local = "http://127.0.0.1:18432";
@@ -1316,7 +1351,7 @@ test("Prisma wiring sends its virtual key only to a local fixture on a disposabl
     ["1", local, local, false], ["0", local, local, true], [undefined, local, local, true],
     ["1", "https://example.com", local, true], ["1", local, "https://example.com", true],
   ]) {
-    const { pm, state } = sandbox({ variables: { prismaFixture: fixture, base_url: gateway } });
+    const { pm, state } = sandbox({ variables: { realtimeFixture: fixture, base_url: gateway } });
     pm.environment = { get: () => marker };
     new Function("pm", listenScript(folder, "prerequest"))(pm);
     assert.equal(state.skipped, skip);
