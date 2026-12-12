@@ -735,7 +735,7 @@ func (p *LoggerPlugin) applyNonStreamingOutputToEntry(entry *logstore.Log, resul
 			}
 		}
 		applyContentOutputToEntry(entry, result)
-		if result.PassthroughResponse != nil && len(result.PassthroughResponse.Body) > 0 {
+		if result.PassthroughResponse != nil && entry.Provider != string(schemas.Gnani) && len(result.PassthroughResponse.Body) > 0 {
 			entry.PassthroughResponseBody = string(result.PassthroughResponse.Body)
 		}
 	}

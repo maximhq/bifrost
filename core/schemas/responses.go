@@ -5056,6 +5056,8 @@ func (resp *BifrostResponsesStreamResponse) WithDefaults() *BifrostResponsesStre
 	result.Param = resp.Param
 	result.LogProbs = resp.LogProbs
 	result.ExtraFields = resp.ExtraFields
+	result.SearchResults = resp.SearchResults
+	result.Citations = resp.Citations
 
 	// Apply event-specific defaults
 	switch resp.Type {

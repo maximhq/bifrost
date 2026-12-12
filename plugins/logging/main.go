@@ -4284,6 +4284,10 @@ func (p *LoggerPlugin) captureRequestInput(ctx *schemas.BifrostContext, req *sch
 			Model:    req.PassthroughRequest.Model,
 		}
 		initialData.Params = passthroughParams
+		// Gnani audio jobs can contain signed source URLs and private recordings.
+		if req.PassthroughRequest.Provider == schemas.Gnani {
+			return
+		}
 		if len(req.PassthroughRequest.Body) == 0 && req.PassthroughRequest.Form != nil {
 			// A streamed multipart upload: summarize its parsed form, never the file contents.
 			if summary, ok := passthroughparse.SummarizeMultipartForm(req.PassthroughRequest.Form, req.PassthroughRequest.FormTypes); ok {

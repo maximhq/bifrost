@@ -618,6 +618,8 @@ func toolObjectRefs(req *schemas.BifrostRequest, provider schemas.ModelProvider)
 	return refs
 }
 
+const gnaniBatchJobs = "/stt/v3/batch/jobs"
+
 // passthroughCollections maps a passthrough path segment that names a collection to its object kind.
 var passthroughCollections = map[string]string{
 	"files":          configstoreTables.ProviderObjectKindFile,
@@ -650,6 +652,13 @@ func passthroughObjectRefs(r *schemas.BifrostPassthroughRequest) []providerObjec
 	sent := r.Path
 	if strings.Contains(sent, "/.") || strings.Contains(sent, "//") || strings.HasPrefix(sent, ".") {
 		sent = path.Clean("/" + sent)
+	}
+	// Prisma lists results inside a job. The parent batch owns every transcript,
+	// including the signed download URLs in its files page.
+	if r.Provider == schemas.Gnani && strings.HasPrefix(sent, gnaniBatchJobs+"/") {
+		id, _, _ := strings.Cut(sent[len(gnaniBatchJobs)+1:], "/")
+		add(configstoreTables.ProviderObjectKindBatch, id)
+		return refs
 	}
 	segments := strings.Split(strings.Trim(sent, "/"), "/")
 	// A GET that ends on a collection lists it.
@@ -1457,6 +1466,38 @@ func (p *GovernancePlugin) filterProviderObjectList(ctx *schemas.BifrostContext,
 		return fmt.Errorf("failed to verify access to the %s list", label)
 	}
 	switch {
+	case provider == string(schemas.Gnani) && result.PassthroughResponse != nil && result.PassthroughResponse.Path == gnaniBatchJobs && result.PassthroughResponse.StatusCode == 200:
+		page := result.PassthroughResponse
+		data := gjson.GetBytes(page.Body, "data")
+		if !data.IsArray() {
+			return fmt.Errorf("invalid Prisma job list")
+		}
+		jobs := data.Array()
+		ids := make([]string, len(jobs))
+		for i, job := range jobs {
+			ids[i] = job.Get("job_id").Str
+			if ids[i] == "" {
+				return fmt.Errorf("missing Prisma job ID")
+			}
+		}
+		hidden, err := p.hiddenProviderObjects(ctx, configstoreTables.ProviderObjectKindBatch, provider, vkID, ids)
+		if err != nil {
+			return fail(configstoreTables.ProviderObjectKindBatch, err)
+		}
+		if hidden == nil {
+			return nil
+		}
+		kept := make([]json.RawMessage, 0, len(jobs))
+		for i, job := range jobs {
+			if !hidden(ids[i]) {
+				kept = append(kept, json.RawMessage(job.Raw))
+			}
+		}
+		page.Body, err = providerUtils.SetJSONField(page.Body, "data", kept)
+		if err != nil {
+			return err
+		}
+		page.ExtraFields.RawResponse = nil
 	case result.BatchListResponse != nil && len(result.BatchListResponse.Data) > 0:
 		list := result.BatchListResponse
 		ids := make([]string, 0, len(list.Data))
@@ -1628,6 +1669,11 @@ func (p *GovernancePlugin) recordProviderObjectLifecycle(ctx *schemas.BifrostCon
 		createdKind, createdID = configstoreTables.ProviderObjectKindContainerFile, result.ContainerFileCreateResponse.ID
 	case result.CachedContentCreateResponse != nil:
 		createdKind, createdID = configstoreTables.ProviderObjectKindCachedContent, result.CachedContentCreateResponse.Name
+	case provider == string(schemas.Gnani) && result.PassthroughResponse != nil && result.PassthroughResponse.StatusCode == 201:
+		page := result.PassthroughResponse
+		if page.Path == gnaniBatchJobs || page.Path == "/stt/v3/batch/v2/jobs" {
+			createdKind, createdID = configstoreTables.ProviderObjectKindBatch, gjson.GetBytes(page.Body, "job_id").Str
+		}
 	case result.BatchCreateResponse != nil:
 		createdKind, createdID = configstoreTables.ProviderObjectKindBatch, result.BatchCreateResponse.ID
 	case result.BatchRetrieveResponse != nil && requestType == schemas.BatchRetrieveRequest:

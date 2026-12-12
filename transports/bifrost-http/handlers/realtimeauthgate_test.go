@@ -306,6 +306,7 @@ func TestRefuseUnresolvedRealtimeCredential_NotEnforcedAllowsEverything(t *testi
 // given.
 type modelLimitedTestPermit struct {
 	usableTestPermit
+	keyIDs   schemas.WhiteList
 	provider schemas.ModelProvider
 	model    string
 }
@@ -316,10 +317,13 @@ func (p modelLimitedTestPermit) ProviderPermits() []schemas.ProviderPermit {
 	if provider == "" {
 		provider, model = schemas.OpenAI, "gpt-realtime"
 	}
+	if p.keyIDs == nil {
+		p.keyIDs = schemas.WhiteList{"*"}
+	}
 	return []schemas.ProviderPermit{{
 		Provider:      string(provider),
 		AllowedModels: schemas.WhiteList{model},
-		KeyIDs:        schemas.WhiteList{"*"},
+		KeyIDs:        p.keyIDs,
 	}}
 }
 
@@ -332,6 +336,24 @@ func newModelLimitedVirtualKeyContext(t *testing.T) (*schemas.BifrostContext, co
 	lib.RecordCredential(ctx, grant.NewCredential(grant.CredentialVirtualKey, "sk-bf-limited"))
 	ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{modelLimitedTestPermit{}}, "", nil, "", nil))
 	return ctx, cancel
+}
+
+func TestRealtimeAdmissionCarriesProviderKeyRestriction(t *testing.T) {
+	ctx, cancel := newModelLimitedVirtualKeyContext(t)
+	defer cancel()
+	permit := modelLimitedTestPermit{provider: schemas.Gnani, model: "prisma-v3.0", keyIDs: schemas.WhiteList{"selected"}}
+	ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil))
+	if err := refuseUngrantedRealtimeModel(ctx, permit.provider, permit.model); err != nil {
+		t.Fatal(err)
+	}
+	values := snapshotRealtimeMiddlewareValuesWithContext(&fasthttp.RequestCtx{}, ctx)
+	session, closeSession := newRealtimeGateContext(t)
+	defer closeSession()
+	applyRealtimeMiddlewareValues(session, values)
+	ids, ok := session.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys).([]string)
+	if !ok || len(ids) != 1 || ids[0] != "selected" {
+		t.Fatalf("session key restriction = %v, want [selected]", ids)
+	}
 }
 
 // TestRefuseUngrantedRealtimeModel checks the third admission question: a key may open a realtime
