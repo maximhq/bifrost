@@ -1251,6 +1251,7 @@
 		"filters": "フィルター",
 		"hideFilters": "フィルターを隠す",
 		"noResults": "結果なし",
+		"unassigned": "未割り当て",
 		"searchOrAddAStopReason": "停止理由を検索または追加",
 		"toolCalls": "ツール呼び出し",
 		"searchOrAddAFunctionName": "関数名を検索または追加",

@@ -1,0 +1,111 @@
+---
+title: "v2.9.1"
+description: "v2.9.1 changelog - 2026-12-11"
+---
+<Tabs>
+  <Tab title="NPX">
+    ```bash
+    npx -y @maximhq/bifrost --transport-version v2.9.1
+    ```
+  </Tab>
+  <Tab title="Docker">
+    ```bash
+    docker pull maximhq/bifrost:v2.9.1
+    docker run -p 8080:8080 maximhq/bifrost:v2.9.1
+    ```
+  </Tab>
+</Tabs>
+
+<Update label="Bifrost(HTTP)" description="2.9.1">
+## ✨ Features
+
+- **Code Mode Server Catalogue** - With code mode on, the model is told which code mode servers it can reach and how to call them. listToolFiles lists each server with its description, or its tool count and first tool names. Calling a code mode server as a direct tool returns guidance instead of ending the request. MCP clients get a new optional one-line `description` (up to 200 characters) in the UI, API and config.json.
+- **Relays Follow the Global Header Filter** - The relay gateway now applies `client.header_filter_config` to caller headers. Allowlists and denylists work as on inference routes. Request-describing headers (content-type, accept, user-agent, range and similar) always pass, and credentials and `x-bf-*` headers are always dropped. With no filter set, relays forward headers as before.
+
+## 🐞 Fixed
+
+- **Vertex Passthrough Usage** - Passthrough calls to Vertex meta and openai publisher Responses paths (Muse, GPT-6) logged zero tokens and zero cost. They now record tokens, cache reads and writes, reasoning tokens and cost.
+- **Thinking Block Binding** - `reasoning.block_binding` is now honored on `/v1/responses`, `/v1/chat/completions`, the Go SDK and Bedrock Converse. Bifrost no longer retries with drop_block when the thinking type takes no binding.
+- **Anthropic Raw Stream Capture** - Raw response capture kept dropping the `message_delta` frame on non-Anthropic routes.
+- **/bedrock Safeguards and Guardrails** - InvokeModel routes now forward Claude Code auto-mode safeguards and return `stop_details` and `safeguard_results` in unary and streamed responses. Guardrail blocks report `end_turn` as AWS does, instead of `refusal`.
+- **Bedrock Private Endpoint Warning** - A Bedrock endpoint that resolves to a private IP, such as a VPC interface endpoint with private DNS, is blocked unless `network_config.allow_private_network` is on. Bifrost now logs a clear warning instead of only returning 502s. (thanks [@Zeming-Yuan](https://github.com/Zeming-Yuan)!)
+- **Converse Stream Latency Metric** - The `converse-stream` metadata event now carries the required `metrics.latencyMs`.
+- **MCP Extra Headers Under a Global Allowlist** - Headers that an MCP client lists in `allowed_extra_headers` are now forwarded when a global header allowlist matches them. One client allowing `*` no longer hides other clients' named headers.
+- **Required Headers Preserved on Config Save** - `PUT /api/config` without `required_headers` no longer clears the list and turns off the inference header check. An explicit `null` or `[]` still clears it.
+- **Logging Write Queue Memory** - Large requests could exhaust memory with a Postgres logs store. Rows are now serialized when queued, the queue is capped by `max_batch_bytes`, and inserts are split by size.
+
+## 🗄️ Database Migrations
+
+- **add_mcp_client_description_column** - Adds a nullable `description` column to `config_mcp_clients`. Existing rows get an empty default (no description). Reversible: rollback drops the column. Safe for rolling deploys.
+
+## 🐙 Closed GitHub Issues
+
+- [#10649](https://github.com/maximhq/bifrost/issues/10649) - v2.6.0 blocks Bedrock through a VPC endpoint (private DNS) by default, and the release notes don't list it as a breaking change
+
+</Update>
+<Update label="Core" description="1.20.0">
+- feat: code mode tells the model which code mode servers it can reach, with a one-line hint in the system message or instructions and a server catalogue in the listToolFiles description built from each MCP client's description; a code mode server called as a direct tool now gets guidance instead of ending the request
+- fix: Vertex passthrough on the meta and openai publisher Responses paths (Muse, GPT-6) now parses usage with the OpenAI parsers, so logs record tokens, cache reads/writes and cost
+- fix: added a neutral reasoning.block_binding field so /v1/responses, /v1/chat/completions, the Go SDK and Bedrock Converse callers can set Anthropic's prefix_mismatch_behavior; the drop_block retry is skipped when the thinking type takes no binding (disabled, between_tools)
+- fix: raw response capture on the Anthropic stream keeps the message_delta frame
+- fix: /bedrock InvokeModel routes forward Claude Code auto-mode safeguards and return stop_details and safeguard_results; guardrail blocks report end_turn instead of refusal, and unary stop reasons translate max_output_tokens and content_filter like the stream does
+- fix: Bedrock logs a one-time warning when a request is blocked because the endpoint resolves to a private IP and network_config.allow_private_network is off (thanks [@Zeming-Yuan](https://github.com/Zeming-Yuan)!)
+- fix: the Bedrock Converse stream metadata event now includes metrics.latencyMs
+
+</Update>
+<Update label="Framework" description="1.17.0">
+- feat: MCP clients accept a description, stored in a new config_mcp_clients.description column (migration add_mcp_client_description_column)
+- fix: log rows are serialized when queued and drop their parsed payloads, so the logging write queue holds only serialized bytes
+- fix: passthrough log parsing reads Vertex meta and openai publisher Responses bodies as OpenAI Responses
+- chore: upgraded core to v1.20.0
+
+</Update>
+<Update label="compat" description="0.5.11">
+- chore: upgraded core to v1.20.0 and framework to v1.17.0
+
+</Update>
+<Update label="governance" description="1.12.7">
+- chore: upgraded core to v1.20.0 and framework to v1.17.0
+
+</Update>
+<Update label="jsonparser" description="1.6.22">
+- chore: upgraded core to v1.20.0 and framework to v1.17.0
+
+</Update>
+<Update label="logging" description="1.13.3">
+- fix: the async writer serializes rows when queued, caps the write queue by max_batch_bytes and splits Postgres inserts by size, fixing out-of-memory crashes on large requests
+- chore: upgraded core to v1.20.0 and framework to v1.17.0
+
+</Update>
+<Update label="maxim" description="1.7.22">
+- chore: upgraded core to v1.20.0 and framework to v1.17.0
+
+</Update>
+<Update label="mocker" description="1.6.22">
+- chore: upgraded core to v1.20.0 and framework to v1.17.0
+
+</Update>
+<Update label="modelcatalogresolver" description="1.1.22">
+- chore: upgraded core to v1.20.0 and framework to v1.17.0
+
+</Update>
+<Update label="otel" description="1.7.1">
+- chore: upgraded core to v1.20.0 and framework to v1.17.0
+
+</Update>
+<Update label="prompts" description="1.1.22">
+- chore: upgraded core to v1.20.0 and framework to v1.17.0
+
+</Update>
+<Update label="routing" description="1.4.4">
+- chore: upgraded core to v1.20.0 and framework to v1.17.0
+
+</Update>
+<Update label="semanticcache" description="1.7.12">
+- chore: upgraded core to v1.20.0 and framework to v1.17.0
+
+</Update>
+<Update label="telemetry" description="1.9.12">
+- chore: upgraded core to v1.20.0 and framework to v1.17.0
+
+</Update>
