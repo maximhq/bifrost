@@ -24,6 +24,9 @@ import (
 
 type mockRoutingManager struct {
 	RoutingManager
+	// store, when set, is what a reload re-reads the complexity settings from, as the server's
+	// reload re-reads the record.
+	store          configstore.ConfigStore
 	reloadedConfig *complexity.AnalyzerConfig
 	reloadCalls    int
 	reloadErr      error
@@ -49,10 +52,21 @@ func (m *mockRoutingManager) GetComplexityLLMStatus(_ context.Context) (complexi
 	return complexity.LLMStatusInfo{State: complexity.LLMStatusDisabled}, nil
 }
 
-func (m *mockRoutingManager) ReloadComplexityAnalyzerConfig(_ context.Context, config *complexity.AnalyzerConfig) error {
+// ReloadComplexityAnalyzerConfig counts the reload and records the stored settings it re-reads,
+// failing with reloadErr when set.
+func (m *mockRoutingManager) ReloadComplexityAnalyzerConfig(ctx context.Context, _ ...livestore.RefreshOption) error {
 	m.reloadCalls++
-	m.reloadedConfig = config
-	return m.reloadErr
+	if m.reloadErr != nil {
+		return m.reloadErr
+	}
+	if m.store != nil {
+		stored, err := m.store.GetComplexityAnalyzerConfig(ctx)
+		if err != nil {
+			return err
+		}
+		m.reloadedConfig = stored
+	}
+	return nil
 }
 
 func (m *mockRoutingManager) ReloadRoutingRule(_ context.Context, _ string, opts ...livestore.RefreshOption) error {
@@ -225,7 +239,7 @@ func TestComplexityAnalyzerConfigSuggestionsAreRoutersOnly(t *testing.T) {
 func TestComplexityAnalyzerConfigPutPersistsAndReloads(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	manager := &mockRoutingManager{}
+	manager := &mockRoutingManager{store: store}
 	handler := &RoutingHandler{
 		configStore: store,
 		manager:     manager,
@@ -353,7 +367,7 @@ func TestComplexityAnalyzerConfigPutRejectsInvalidPayloads(t *testing.T) {
 func TestComplexityAnalyzerConfigResetPersistsDefaultsAndReloads(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	manager := &mockRoutingManager{}
+	manager := &mockRoutingManager{store: store}
 	handler := &RoutingHandler{
 		configStore: store,
 		manager:     manager,
@@ -455,9 +469,9 @@ func TestComplexityAnalyzerConfigResetPersistsDefaultsAndReloads(t *testing.T) {
 
 // TestComplexityAnalyzerConfigResetReportsReloadFailure pins what a failed in-memory reload
 // leaves behind. The reset is already committed at that point and is deliberately not rolled
-// back — matching the update handler, and because a compensating write can fail the same way
-// the first one did. What the operator gets instead is the persisted state plus a message
-// naming the one action that reconciles the two, so the contract is worth holding still.
+// back, matching the update handler, because a compensating write can fail the same way the
+// first one did. The operator gets the persisted state and the shared saved-but-not-loaded
+// answer instead.
 func TestComplexityAnalyzerConfigResetReportsReloadFailure(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
@@ -483,9 +497,7 @@ func TestComplexityAnalyzerConfigResetReportsReloadFailure(t *testing.T) {
 	if ctx.Response.StatusCode() != fasthttp.StatusInternalServerError {
 		t.Fatalf("expected status 500, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
 	}
-	if !strings.Contains(string(ctx.Response.Body()), "restart bifrost") {
-		t.Fatalf("expected the response to name the reconciling action, got %s", string(ctx.Response.Body()))
-	}
+	requireSavedNotLoaded(t, ctx, "Complexity analyzer config reset")
 
 	// The write landed before the reload was attempted, so the stored record is the reset one
 	// and the embedding block it preserves is still intact.

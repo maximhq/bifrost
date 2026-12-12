@@ -36,6 +36,11 @@ type ModelCapabilities struct {
 	SupportsComputerToolset         *bool `json:"supports_computer_toolset,omitempty"` // accepts the computer_toolset_20260801 client toolset; absent ⇒ name detection
 	SupportsMemoryTool              *bool `json:"supports_memory_tool,omitempty"`
 	SupportsToolSearch              *bool `json:"supports_tool_search,omitempty"`
+	SupportsComputerUse             *bool `json:"supports_computer_use,omitempty"`              // accepts OpenAI's hosted computer / computer_use_preview tool
+	SupportsFileSearch              *bool `json:"supports_file_search,omitempty"`               // accepts OpenAI's hosted file_search tool
+	SupportsImageGenTool            *bool `json:"supports_image_gen_tool,omitempty"`            // accepts OpenAI's hosted image_generation tool
+	SupportsApplyPatch              *bool `json:"supports_apply_patch,omitempty"`               // accepts OpenAI's apply_patch tool
+	SupportsProgrammaticToolCalling *bool `json:"supports_programmatic_tool_calling,omitempty"` // accepts OpenAI's programmatic_tool_calling tool
 	ToolNameMaxLength               *int  `json:"tool_name_max_length,omitempty"`     // longest tool name the wire accepts; absent falls back to the per-provider default in core/providers/utils (64 for OpenAI-compatible wires and Bedrock, 128 for Anthropic and Gemini)
 	SupportsNamespaceTools          *bool `json:"supports_namespace_tools,omitempty"` // accepts the OpenAI Responses `namespace` tool container on the wire; absent falls back to the per-provider default in core/providers/utils
 	SupportsFilesAPI                *bool `json:"supports_files_api,omitempty"`
@@ -52,11 +57,12 @@ type ModelCapabilities struct {
 	SupportsTaskBudgets             *bool `json:"supports_task_budgets,omitempty"`
 	SupportsReasoningBudget         *bool `json:"supports_reasoning_budget,omitempty"` // false ⇒ token thinking budget rejected, effort level only (Gemini 4)
 	SupportsEagerInputStreaming     *bool `json:"supports_eager_input_streaming,omitempty"`
+	SupportsStreamFunctionCallArgs  *bool `json:"supports_stream_function_call_arguments,omitempty"`
 	SupportsAdvancedToolUse         *bool `json:"supports_advanced_tool_use,omitempty"`
 	SupportsInputExamples           *bool `json:"supports_input_examples,omitempty"`
 	SupportsAdvisorTool             *bool `json:"supports_advisor_tool,omitempty"`
 	SupportsInferenceGeo            *bool `json:"supports_inference_geo,omitempty"`
-	SupportsSafeguards              *bool `json:"supports_safeguards,omitempty"` // Claude Code auto-mode classifier (safeguards/safeguard_results), model-gated on Anthropic and cloud surfaces (Sonnet 5, Opus 4.7+, Fable).
+	SupportsSafeguards              *bool `json:"supports_safeguards,omitempty"` // Claude Code auto-mode classifier (safeguards/safeguard_results), model-gated on Anthropic and cloud surfaces (Sonnet 5, Opus 4.7+, Haiku 5.5, Fable).
 	SupportsPromptCachingScope      *bool `json:"supports_prompt_caching_scope,omitempty"`
 	SupportsExtendedCacheTTL        *bool `json:"supports_extended_cache_ttl,omitempty"`
 	SupportsPromptCacheBreakpoint   *bool `json:"supports_prompt_cache_breakpoint,omitempty"` // accepts OpenAI prompt_cache_breakpoint + prompt_cache_options

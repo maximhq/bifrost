@@ -476,6 +476,15 @@ Azure Voice Live turns use these rates in place of the matching rates above. Eac
 | `input_cost_per_custom_speech_audio_token_voice_live` | Cost per audio input token transcribed by a custom speech model |
 | `output_cost_per_custom_speech_audio_token_voice_live` | Cost per audio output token from a custom or personal voice |
 
+### Realtime avatar costs
+
+| Field | Description |
+|-------|-------------|
+| `output_cost_per_avatar_second` | Cost per billable second a realtime avatar runs |
+| `output_cost_per_custom_avatar_second` | Cost per billable second a custom avatar runs; falls back to `output_cost_per_avatar_second` |
+
+Bifrost bills Azure Voice Live avatars. An avatar's time runs from its start (`session.updated` for WebSocket output, `session.avatar.connecting` for WebRTC) until the avatar is removed, the session ends, or five minutes after the avatar goes idle, whichever comes first. Speaking and idle time both bill. Each avatar is billed on a log row of its own when it is removed, changes tier, or the session ends, rounded up to the second, under `usage.avatar` (`seconds` and `tier`).
+
 ### Other costs
 
 <Info>`input_cost_per_query` and `cost_per_request` are available in **Bifrost v2.0.0 and above**.</Info>

@@ -13,9 +13,9 @@ const DEFAULT_ICON_DARK = withBasePath("/bifrost-icon-dark.webp");
 
 /**
  * Resolves a branding asset URL returned by the API against the current API
- * base. The server returns paths rooted at /api; in development the app is
- * served from a different origin than the API, so those need the resolved base
- * prepended or the browser would request them from the Vite dev server.
+ * base. The server returns paths rooted at /api; behind a server.base_path the
+ * browser must request them under that prefix, so the resolved base replaces the
+ * leading /api. In development the Vite dev server proxies /api to the gateway.
  */
 export function resolveBrandingAssetUrl(url: string | undefined): string {
 	if (!url) return "";

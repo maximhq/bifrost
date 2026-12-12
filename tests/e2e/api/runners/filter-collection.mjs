@@ -468,6 +468,8 @@ const itemMatchesSmoke = (item, ancestorNames) => {
     const manifest = JSON.parse(readFileSync(SMOKE, "utf8"));
     smokeKeys = new Set();
     for (const pillar of manifest.pillars || []) {
+      // A pillar with its own harness (the relay pillar) names rows of that harness's collection.
+      if (pillar.harness) continue;
       for (const req of pillar.requests || []) smokeKeys.add(smokeKey(req.folder, req.name));
     }
     console.error(`[filter-collection] smoke: ${smokeKeys.size} folder+name key(s) from ${SMOKE}`);
@@ -621,12 +623,14 @@ const expandWithProducers = (selected, entries) => {
       pulled.push(`${item.name} <- ${variable} <- ${producer}`);
     }
   }
-  // An "interactions cleanup" step whose every producer already runs is kept too, although it comes
-  // later: producers are pulled in for any consumer, so a filtered run creates the stored run and
-  // would otherwise never delete it. It is added alone, never expanded, so it brings in no other
-  // request. Scoped to the Interactions folders; other suites keep their own cleanup arrangements.
+  // A cleanup step whose every producer already runs is kept too, although it comes later:
+  // producers are pulled in for any consumer, so a filtered run creates the run-scoped keys and
+  // stored objects it reads and would otherwise never delete them. A cleanup step is a row named
+  // "cleanup: ..." or an Interactions "... interactions cleanup: ..." row. It is added alone, never
+  // expanded, so it brings in no other request, and a cleanup of a producer that did not run stays out.
+  const isCleanupStep = (name) => /^cleanup:/i.test(name) || /interactions cleanup:/i.test(name);
   for (const { item, ancestors } of entries) {
-    if (keep.has(item) || !/interactions cleanup:/i.test(item.name || "")) continue;
+    if (keep.has(item) || !isCleanupStep(item.name || "")) continue;
     // An explicit exclusion still wins: the cleanup is added for its producers, not re-selected.
     if (itemIsExcluded(item, ancestors)) continue;
     const deps = depsOf(item);

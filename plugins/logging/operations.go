@@ -1409,7 +1409,7 @@ func validateUserAgentMapping(mapping *logstore.UserAgentMapping) error {
 		schemas.UserAgentMappingMatchTypeStartsWith,
 		schemas.UserAgentMappingMatchTypeExact:
 	case schemas.UserAgentMappingMatchTypeRegex:
-		if _, err := regexp.Compile(mapping.Pattern); err != nil {
+		if _, err := regexp.Compile("(?i)" + mapping.Pattern); err != nil {
 			return fmt.Errorf("%w: invalid regex pattern: %v", ErrInvalidUserAgentMapping, err)
 		}
 	default:
@@ -1423,7 +1423,7 @@ func (p *LoggerPlugin) ListUserAgentMappings(ctx context.Context) ([]logstore.Us
 	return p.store.ListUserAgentMappings(ctx, false)
 }
 
-// CreateUserAgentMapping validates, stores, and activates a custom User-Agent mapping.
+// CreateUserAgentMapping validates and stores a custom User-Agent mapping; callers reload the matcher cache.
 func (p *LoggerPlugin) CreateUserAgentMapping(ctx context.Context, mapping *logstore.UserAgentMapping) (*logstore.UserAgentMapping, error) {
 	if err := validateUserAgentMapping(mapping); err != nil {
 		return nil, err
@@ -1432,20 +1432,13 @@ func (p *LoggerPlugin) CreateUserAgentMapping(ctx context.Context, mapping *logs
 	mapping.ID = uuid.NewString()
 	mapping.CreatedAt = now
 	mapping.UpdatedAt = now
-	p.userAgentMappingMu.Lock()
-	defer p.userAgentMappingMu.Unlock()
 	if err := p.store.CreateUserAgentMapping(ctx, mapping); err != nil {
 		return nil, err
-	}
-	// The write is committed; reload with a cancel-immune context and never fail the
-	// operation on reload error, otherwise the client may retry and create a duplicate.
-	if err := p.ReloadUserAgentMappings(context.WithoutCancel(ctx)); err != nil {
-		p.logger.Warn("user-agent mapping created but cache reload failed: %v", err)
 	}
 	return mapping, nil
 }
 
-// UpdateUserAgentMapping validates, stores, and activates changes to a custom User-Agent mapping.
+// UpdateUserAgentMapping validates and stores changes to a custom User-Agent mapping; callers reload the matcher cache.
 func (p *LoggerPlugin) UpdateUserAgentMapping(ctx context.Context, id string, mapping *logstore.UserAgentMapping) (*logstore.UserAgentMapping, error) {
 	if strings.TrimSpace(id) == "" {
 		return nil, fmt.Errorf("%w: id cannot be empty", ErrInvalidUserAgentMapping)
@@ -1454,32 +1447,19 @@ func (p *LoggerPlugin) UpdateUserAgentMapping(ctx context.Context, id string, ma
 		return nil, err
 	}
 	mapping.UpdatedAt = time.Now().UTC()
-	p.userAgentMappingMu.Lock()
-	defer p.userAgentMappingMu.Unlock()
 	if err := p.store.UpdateUserAgentMapping(ctx, id, mapping); err != nil {
 		return nil, err
-	}
-	if err := p.ReloadUserAgentMappings(context.WithoutCancel(ctx)); err != nil {
-		p.logger.Warn("user-agent mapping updated but cache reload failed: %v", err)
 	}
 	mapping.ID = id
 	return mapping, nil
 }
 
-// DeleteUserAgentMapping removes a custom User-Agent mapping and refreshes the matcher cache.
+// DeleteUserAgentMapping removes a custom User-Agent mapping; callers reload the matcher cache.
 func (p *LoggerPlugin) DeleteUserAgentMapping(ctx context.Context, id string) error {
 	if strings.TrimSpace(id) == "" {
 		return fmt.Errorf("%w: id cannot be empty", ErrInvalidUserAgentMapping)
 	}
-	p.userAgentMappingMu.Lock()
-	defer p.userAgentMappingMu.Unlock()
-	if err := p.store.DeleteUserAgentMapping(ctx, id); err != nil {
-		return err
-	}
-	if err := p.ReloadUserAgentMappings(context.WithoutCancel(ctx)); err != nil {
-		p.logger.Warn("user-agent mapping deleted but cache reload failed: %v", err)
-	}
-	return nil
+	return p.store.DeleteUserAgentMapping(ctx, id)
 }
 
 // keyPairResultsToKeyPairs converts logstore.KeyPairResult slice to KeyPair slice

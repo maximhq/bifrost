@@ -480,7 +480,10 @@ OpenCode renders its own conversation UI. Both `bifrost launch` and the direct
 `bifrost opencode` alias give the harness native terminal passthrough. When
 `~/.config/opencode/tui.json` has no theme, the launcher supplies OpenCode's
 `system` theme; set an explicit theme in that file if the ANSI palette has low
-contrast.
+contrast. OpenCode 2.x does not accept `--model` on its TUI command, and its
+shared background server ignores `OPENCODE_CONFIG`. Thus, for OpenCode 2.x, the
+launcher starts OpenCode with `--standalone` and sets the model in the
+generated config.
 
 `bifrost launch` uses native terminal passthrough by default. The previous
 multiplexer remains available with `bifrost launch --tabs`; its virtual

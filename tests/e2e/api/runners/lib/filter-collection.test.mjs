@@ -239,4 +239,27 @@ test("Gemini-first refusals with an openai fallback stay in the gemini partition
   }
 });
 
+// A filtered run of any folder pulls in the setup and creates its selection reads from, so it must
+// also keep the later "cleanup:" rows whose every producer runs, or the run-scoped keys and stored
+// objects it made are never deleted. Cleanup of a producer that did not run stays out.
+const cleanupScratch = mkdtempSync(join(tmpdir(), "filter-collection-cleanup-"));
+let storedResponseOwner;
+try {
+  const augmented = join(cleanupScratch, "augmented.json");
+  execFileSync("node", [AUGMENT, "--source", SOURCE, "--out", augmented], { stdio: "pipe" });
+  const out = join(cleanupScratch, "stored-response-owner.json");
+  execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--feature", "stored-response-owner,retrieve with key a"], { stdio: "pipe" });
+  storedResponseOwner = rowNames(JSON.parse(readFileSync(out, "utf8"))).map((n) => n.split(" / ")[1]);
+} finally {
+  rmSync(cleanupScratch, { recursive: true, force: true });
+}
+
+test("a filtered run keeps every cleanup whose producers it runs", () => {
+  assert.ok(storedResponseOwner.includes("openai responses retrieve with key A reads its own response - stored-response-owner"), "the selected case is kept");
+  assert.ok(storedResponseOwner.includes("cleanup: openai responses delete with key A - stored-response-owner"), "the cleanup that deletes the created response is kept");
+  assert.ok(storedResponseOwner.includes("cleanup: delete run-scoped openai virtual key A - stored-response-owner"), "the cleanup that deletes key A is kept");
+  assert.ok(!storedResponseOwner.includes("cleanup: delete run-scoped openai virtual key B - stored-response-owner"), "key B was never created, so its cleanup stays out");
+  assert.ok(!storedResponseOwner.includes("cleanup: openai responses delete of the streamed response with key A - stored-response-owner"), "the streamed create did not run, so its cleanup stays out");
+});
+
 console.log(`${passed} passed`);
