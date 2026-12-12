@@ -404,6 +404,14 @@ curl --location 'http://localhost:8080/api/providers' \
 <Note>
   For self-hosted providers like Ollama and SGL, `base_url` is required. For
   standard providers, it's optional and overrides the default endpoint.
+
+  In `config.json`, `base_url` also accepts an `env.VARIABLE_NAME` reference
+  (for example, `"base_url": "env.VLLM_BASE_URL"`), resolved from the
+  environment when the file is loaded. This keeps `config.json` committed while
+  the endpoint varies per environment. If the variable is not set, startup
+  fails rather than falling back to the default endpoint. The management API
+  and the Web UI accept a literal URL only and reject `env.` references. A
+  provider created from `config.json` is stored with the resolved URL.
 </Note>
 
 ### Private Network Access

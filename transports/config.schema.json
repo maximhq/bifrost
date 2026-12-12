@@ -8657,8 +8657,15 @@
       "properties": {
         "base_url": {
           "type": "string",
-          "format": "uri",
-          "description": "Base URL for the provider (optional, required for Ollama). For Bedrock, only the host is used: it replaces the bedrock-runtime host for all inference, a key's bedrock_key_config.endpoints.runtime still wins over it, and the other Bedrock services keep their per-key endpoints or public hosts. Management API updates accept an origin and optional path, without credentials, query parameters, or fragments."
+          "anyOf": [
+            {
+              "format": "uri"
+            },
+            {
+              "pattern": "^env\\.[A-Za-z_][A-Za-z0-9_]*$"
+            }
+          ],
+          "description": "Base URL for the provider (optional, required for Ollama). In config.json it may also be an \"env.VAR_NAME\" reference, resolved from the environment when the file is loaded; the management API accepts a literal URL only. For Bedrock, only the host is used: it replaces the bedrock-runtime host for all inference, a key's bedrock_key_config.endpoints.runtime still wins over it, and the other Bedrock services keep their per-key endpoints or public hosts. Management API updates accept an origin and optional path, without credentials, query parameters, or fragments."
         },
         "extra_headers": {
           "type": "object",

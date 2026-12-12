@@ -428,6 +428,96 @@ func TestUpdateProvider_RejectsBaseURLComponents(t *testing.T) {
 	}
 }
 
+// An "env.VAR_NAME" base_url is a config.json feature, resolved when the file is loaded.
+// The provider API must reject it and must not resolve it: resolving would let anyone who
+// can write a provider read any server environment variable that holds a URL, since the
+// saved value comes back from GET /api/providers and the provider's keys are sent to it.
+func TestAddProvider_RejectsBaseURLEnvReference(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	const secretURL = "https://billing.internal.example/v1"
+	t.Setenv("TEST_BIFROST_INTERNAL_SVC_URL", secretURL)
+
+	h := &ProviderHandler{
+		config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil),
+		manager: &mockProviderManager{},
+	}
+	body, err := schemas.MarshalSorted(providerCreatePayload{
+		Provider:             "mock-openai",
+		CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true},
+		NetworkConfig:        &schemas.NetworkConfig{BaseURL: "env.TEST_BIFROST_INTERNAL_SVC_URL"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := newBareRequestCtx()
+	ctx.Request.SetBody(body)
+	h.addProvider(ctx)
+
+	if ctx.Response.StatusCode() != fasthttp.StatusBadRequest || !strings.Contains(string(ctx.Response.Body()), "env.VAR_NAME") {
+		t.Fatalf("expected env reference rejection, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	if strings.Contains(string(ctx.Response.Body()), secretURL) {
+		t.Fatalf("response leaked the resolved environment value: %s", ctx.Response.Body())
+	}
+	if len(libtest.Providers(h.config)) != 0 {
+		t.Fatal("provider with an env reference base_url was persisted")
+	}
+}
+
+// The update path rejects an env reference the same way and leaves the stored provider as it was.
+func TestUpdateProvider_RejectsBaseURLEnvReference(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	const storedURL = "https://1.1.1.1/v1"
+	const secretURL = "https://billing.internal.example/v1"
+	t.Setenv("TEST_BIFROST_INTERNAL_SVC_URL", secretURL)
+
+	customConfig := &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true}
+	providerManager := &mockProviderManager{}
+	h := &ProviderHandler{
+		config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
+			"mock-openai": {
+				NetworkConfig:            &schemas.NetworkConfig{BaseURL: storedURL},
+				ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
+				CustomProviderConfig:     customConfig,
+			},
+		}, nil),
+		manager: providerManager,
+	}
+	attachBifrostClient(t, h.config)
+
+	body, err := schemas.MarshalSorted(providerUpdatePayload{
+		NetworkConfig:            schemas.NetworkConfig{BaseURL: "env.TEST_BIFROST_INTERNAL_SVC_URL"},
+		ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 2, BufferSize: 4},
+		CustomProviderConfig:     customConfig,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := newBareRequestCtx()
+	ctx.Request.Header.SetMethod(fasthttp.MethodPut)
+	ctx.Request.SetRequestURI("/api/providers/mock-openai")
+	ctx.Request.SetBody(body)
+	ctx.SetUserValue("provider", "mock-openai")
+
+	h.updateProvider(ctx)
+
+	if ctx.Response.StatusCode() != fasthttp.StatusBadRequest || !strings.Contains(string(ctx.Response.Body()), "env.VAR_NAME") {
+		t.Fatalf("expected env reference rejection, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	if strings.Contains(string(ctx.Response.Body()), secretURL) {
+		t.Fatalf("response leaked the resolved environment value: %s", ctx.Response.Body())
+	}
+	stored := libtest.Providers(h.config)["mock-openai"]
+	if stored.NetworkConfig.BaseURL != storedURL || stored.ConcurrencyAndBufferSize.Concurrency != 1 {
+		t.Fatalf("rejected update changed the stored provider: base_url=%q concurrency=%d", stored.NetworkConfig.BaseURL, stored.ConcurrencyAndBufferSize.Concurrency)
+	}
+	if len(providerManager.reloadCalls) != 0 {
+		t.Fatalf("rejected update reloaded the provider: %v", providerManager.reloadCalls)
+	}
+}
+
 // raw_request_response_mode is validated on update: an unknown value is rejected and leaves
 // the stored provider alone, a known one is saved.
 func TestUpdateProvider_RawRequestResponseMode(t *testing.T) {

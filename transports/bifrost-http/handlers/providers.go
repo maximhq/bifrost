@@ -38,6 +38,12 @@ func validateProviderBaseURLShape(raw string) error {
 	if raw == "" {
 		return nil
 	}
+	// "env.VAR_NAME" is resolved only when config.json is loaded. Accepting it here
+	// would let anyone who can write a provider choose which server environment
+	// variable becomes the endpoint, so the API takes a literal URL only.
+	if strings.HasPrefix(raw, "env.") {
+		return errors.New("base URL must be a literal URL; env.VAR_NAME references are supported only in config.json")
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return fmt.Errorf("invalid base URL: %w", err)
