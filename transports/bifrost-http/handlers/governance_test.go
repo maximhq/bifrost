@@ -9,6 +9,7 @@ import (
 	"net"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -2760,6 +2761,306 @@ func TestGetVirtualKeyQuota_ExternalResolverErrorFailsClosed(t *testing.T) {
 
 	if ctx.Response.StatusCode() != 500 {
 		t.Fatalf("expected status 500 on resolver error, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+}
+
+// TestGetVirtualKeyQuota_ReportsEffectiveMaxLimit checks that each quota budget carries the
+// limit the gateway enforces. The response already exposes max_limit and the override fields,
+// but a caller that reads max_limit alone under-reports the limit while an override is active.
+func TestGetVirtualKeyQuota_ReportsEffectiveMaxLimit(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	active := true
+	// A cycles grant is stored with its total and the window it was anchored at, as validateOverride requires.
+	lastReset := time.Date(2026, time.January, 10, 0, 0, 0, 0, time.UTC)
+	budgets := []configstoreTables.TableBudget{
+		{ID: "b-plain", MaxLimit: 5, ResetDuration: "1d"},
+		{ID: "b-forever", MaxLimit: 5, ResetDuration: "1d", OverrideAmount: 5, OverrideMode: configstoreTables.BudgetOverrideModeForever},
+		{ID: "b-cycles", MaxLimit: 5, ResetDuration: "1d", LastReset: lastReset, OverrideAmount: 3, OverrideMode: configstoreTables.BudgetOverrideModeCycles, OverrideCyclesRemaining: 2, OverrideCyclesTotal: 2, OverrideAnchorReset: &lastReset},
+		{ID: "b-spent", MaxLimit: 5, ResetDuration: "1d", OverrideAmount: 3, OverrideMode: configstoreTables.BudgetOverrideModeCycles, OverrideCyclesRemaining: 0},
+	}
+	want := map[string]float64{"b-plain": 5, "b-forever": 10, "b-cycles": 8, "b-spent": 5}
+	store := &mockQuotaConfigStore{
+		vk: &configstoreTables.TableVirtualKey{ID: "vk-eff", Name: "Effective", IsActive: &active},
+		modelConfigs: []configstoreTables.TableModelConfig{
+			{
+				ID:        "mc-vk-eff",
+				Scope:     configstoreTables.ModelConfigScopeVirtualKey,
+				ScopeID:   schemas.Ptr("vk-eff"),
+				ModelName: configstoreTables.ModelConfigAllModels,
+				Budgets:   budgets,
+			},
+		},
+	}
+	h := &GovernanceHandler{configStore: store}
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Set("x-bf-vk", "sk-bf-secret")
+
+	h.getVirtualKeyQuota(ctx)
+
+	if ctx.Response.StatusCode() != 200 {
+		t.Fatalf("expected status 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	var resp quotaResponse
+	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+		t.Fatalf("failed to parse response: %v", err)
+	}
+	if len(resp.Budgets) != len(budgets) {
+		t.Fatalf("expected %d budgets, got %#v", len(budgets), resp.Budgets)
+	}
+	for _, b := range resp.Budgets {
+		if b.EffectiveMaxLimit != want[b.ID] {
+			t.Errorf("budget %s: expected effective_max_limit %v, got %v (max_limit %v)", b.ID, want[b.ID], b.EffectiveMaxLimit, b.MaxLimit)
+		}
+	}
+	if !bytes.Contains(ctx.Response.Body(), []byte(`"effective_max_limit":10`)) {
+		t.Fatalf("expected raw response to carry \"effective_max_limit\":10, got %s", string(ctx.Response.Body()))
+	}
+}
+
+// TestGetVirtualKeyQuota_EffectiveMaxLimitRefreshesCycles checks that effective_max_limit
+// follows enforcement for a cycles override whose stored remaining count is stale. Enforcement
+// derives the remaining windows from the grant anchor and last_reset, so a row that still stores
+// a remaining count after every granted window has closed is enforced at max_limit alone. The
+// override fields themselves are reported as stored.
+func TestGetVirtualKeyQuota_EffectiveMaxLimitRefreshesCycles(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	active := true
+	lastReset := time.Date(2026, time.January, 10, 0, 0, 0, 0, time.UTC)
+	twoWindowsAgo := lastReset.Add(-48 * time.Hour)
+	oneWindowAgo := lastReset.Add(-24 * time.Hour)
+	budgets := []configstoreTables.TableBudget{
+		{
+			ID: "b-closed", MaxLimit: 5, ResetDuration: "1d", LastReset: lastReset,
+			OverrideAmount: 3, OverrideMode: configstoreTables.BudgetOverrideModeCycles,
+			OverrideCyclesRemaining: 2, OverrideCyclesTotal: 2, OverrideAnchorReset: &twoWindowsAgo,
+		},
+		{
+			ID: "b-open", MaxLimit: 5, ResetDuration: "1d", LastReset: lastReset,
+			OverrideAmount: 3, OverrideMode: configstoreTables.BudgetOverrideModeCycles,
+			OverrideCyclesRemaining: 3, OverrideCyclesTotal: 3, OverrideAnchorReset: &oneWindowAgo,
+		},
+	}
+	want := map[string]float64{"b-closed": 5, "b-open": 8}
+	wantStoredRemaining := map[string]int{"b-closed": 2, "b-open": 3}
+	store := &mockQuotaConfigStore{
+		vk: &configstoreTables.TableVirtualKey{ID: "vk-eff-cycles", Name: "EffectiveCycles", IsActive: &active},
+		modelConfigs: []configstoreTables.TableModelConfig{
+			{
+				ID:        "mc-vk-eff-cycles",
+				Scope:     configstoreTables.ModelConfigScopeVirtualKey,
+				ScopeID:   schemas.Ptr("vk-eff-cycles"),
+				ModelName: configstoreTables.ModelConfigAllModels,
+				Budgets:   budgets,
+			},
+		},
+	}
+	h := &GovernanceHandler{configStore: store}
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Set("x-bf-vk", "sk-bf-secret")
+
+	h.getVirtualKeyQuota(ctx)
+
+	if ctx.Response.StatusCode() != 200 {
+		t.Fatalf("expected status 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	var resp quotaResponse
+	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+		t.Fatalf("failed to parse response: %v", err)
+	}
+	if len(resp.Budgets) != len(budgets) {
+		t.Fatalf("expected %d budgets, got %#v", len(budgets), resp.Budgets)
+	}
+	for _, b := range resp.Budgets {
+		if b.EffectiveMaxLimit != want[b.ID] {
+			t.Errorf("budget %s: expected effective_max_limit %v, got %v (max_limit %v)", b.ID, want[b.ID], b.EffectiveMaxLimit, b.MaxLimit)
+		}
+		if b.OverrideMode != configstoreTables.BudgetOverrideModeCycles || b.OverrideCyclesRemaining != wantStoredRemaining[b.ID] {
+			t.Errorf("budget %s: expected stored override fields (cycles, %d remaining), got (%q, %d)", b.ID, wantStoredRemaining[b.ID], b.OverrideMode, b.OverrideCyclesRemaining)
+		}
+	}
+	if budgets[0].OverrideMode != configstoreTables.BudgetOverrideModeCycles {
+		t.Fatalf("quota must not modify the stored budget rows, got override_mode %q", budgets[0].OverrideMode)
+	}
+}
+
+// quotaNestedResponse decodes the nested budgets of a quota response with the enforced limit
+// each one reports, plus each provider config's raw encoding.
+type quotaNestedResponse struct {
+	ProviderConfigs []json.RawMessage `json:"provider_configs"`
+	ModelConfigs    []struct {
+		ModelName string                 `json:"model_name"`
+		Budgets   []quotaNestedBudgetOut `json:"budgets"`
+	} `json:"model_configs"`
+}
+
+type quotaNestedBudgetOut struct {
+	ID                string   `json:"id"`
+	MaxLimit          float64  `json:"max_limit"`
+	OverrideMode      string   `json:"override_mode"`
+	EffectiveMaxLimit *float64 `json:"effective_max_limit"`
+}
+
+type quotaNestedProviderOut struct {
+	Provider     string                 `json:"provider"`
+	Budgets      []quotaNestedBudgetOut `json:"budgets"`
+	ModelBudgets []struct {
+		ModelName string                 `json:"model_name"`
+		Budgets   []quotaNestedBudgetOut `json:"budgets"`
+	} `json:"model_budgets"`
+}
+
+// quotaNestedFixture is a VK whose budgets live under a provider config, under a provider's
+// per-model group and under a model config, each with an override the gateway enforces.
+func quotaNestedFixture() *mockQuotaConfigStore {
+	active := true
+	lastReset := time.Date(2026, time.January, 10, 0, 0, 0, 0, time.UTC)
+	twoWindowsAgo := lastReset.Add(-48 * time.Hour)
+	return &mockQuotaConfigStore{
+		vk: &configstoreTables.TableVirtualKey{
+			ID: "vk-nested", Name: "Nested", IsActive: &active,
+			ProviderConfigs: []configstoreTables.TableVirtualKeyProviderConfig{
+				{ID: 9, VirtualKeyID: "vk-nested", Provider: "openai", AllowedModels: schemas.WhiteList{"*"}},
+			},
+		},
+		modelConfigs: []configstoreTables.TableModelConfig{
+			{
+				ID: "mc-nested-openai", Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("vk-nested"),
+				ModelName: configstoreTables.ModelConfigAllModels, Provider: schemas.Ptr("openai"),
+				Budgets: []configstoreTables.TableBudget{
+					{ID: "b-pc-plain", MaxLimit: 50, ResetDuration: "1d"},
+					{ID: "b-pc-forever", MaxLimit: 50, ResetDuration: "1d", OverrideAmount: 20, OverrideMode: configstoreTables.BudgetOverrideModeForever},
+				},
+			},
+			{
+				ID: "mc-nested-gpt4o", Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("vk-nested"),
+				ModelName: "gpt-4o", Provider: schemas.Ptr("openai"),
+				Budgets: []configstoreTables.TableBudget{
+					{ID: "b-gpt4o-cycles", MaxLimit: 25, ResetDuration: "1d", LastReset: lastReset, OverrideAmount: 5, OverrideMode: configstoreTables.BudgetOverrideModeCycles, OverrideCyclesRemaining: 2, OverrideCyclesTotal: 2, OverrideAnchorReset: &lastReset},
+				},
+			},
+			{
+				ID: "mc-nested-claude", Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("vk-nested"),
+				ModelName: "claude-sonnet-4",
+				Budgets: []configstoreTables.TableBudget{
+					{ID: "b-claude-closed", MaxLimit: 40, ResetDuration: "1d", LastReset: lastReset, OverrideAmount: 10, OverrideMode: configstoreTables.BudgetOverrideModeCycles, OverrideCyclesRemaining: 2, OverrideCyclesTotal: 2, OverrideAnchorReset: &twoWindowsAgo},
+				},
+			},
+		},
+	}
+}
+
+func getQuotaBody(t *testing.T, store *mockQuotaConfigStore) []byte {
+	t.Helper()
+	h := &GovernanceHandler{configStore: store}
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Set("x-bf-vk", "sk-bf-secret")
+	h.getVirtualKeyQuota(ctx)
+	if ctx.Response.StatusCode() != 200 {
+		t.Fatalf("expected status 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	return append([]byte(nil), ctx.Response.Body()...)
+}
+
+// TestGetVirtualKeyQuota_NestedBudgetsReportEffectiveMaxLimit checks that budgets nested under
+// provider_configs[].budgets, provider_configs[].model_budgets[].budgets and model_configs[].budgets
+// carry effective_max_limit computed the way enforcement computes it: an active override raises
+// it above max_limit, and a cycles override whose granted windows have all closed does not.
+func TestGetVirtualKeyQuota_NestedBudgetsReportEffectiveMaxLimit(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	body := getQuotaBody(t, quotaNestedFixture())
+	var resp quotaNestedResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("failed to parse response: %v", err)
+	}
+	got := map[string]*float64{}
+	collect := func(where string, budgets []quotaNestedBudgetOut) {
+		for _, b := range budgets {
+			got[where+"/"+b.ID] = b.EffectiveMaxLimit
+		}
+	}
+	if len(resp.ProviderConfigs) != 1 {
+		t.Fatalf("expected one provider config, got %s", string(body))
+	}
+	var pc quotaNestedProviderOut
+	if err := json.Unmarshal(resp.ProviderConfigs[0], &pc); err != nil {
+		t.Fatalf("failed to parse provider config: %v", err)
+	}
+	collect("provider_configs", pc.Budgets)
+	for _, mb := range pc.ModelBudgets {
+		collect("model_budgets/"+mb.ModelName, mb.Budgets)
+	}
+	for _, mc := range resp.ModelConfigs {
+		collect("model_configs/"+mc.ModelName, mc.Budgets)
+	}
+
+	want := map[string]float64{
+		"provider_configs/b-pc-plain":                   50,
+		"provider_configs/b-pc-forever":                 70,
+		"model_budgets/gpt-4o/b-gpt4o-cycles":           30,
+		"model_configs/gpt-4o/b-gpt4o-cycles":           30,
+		"model_configs/claude-sonnet-4/b-claude-closed": 40,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("expected nested budgets %v, got %v in %s", want, got, string(body))
+	}
+	for where, limit := range want {
+		v, ok := got[where]
+		if !ok || v == nil {
+			t.Errorf("%s: expected effective_max_limit %v, field missing", where, limit)
+			continue
+		}
+		if *v != limit {
+			t.Errorf("%s: expected effective_max_limit %v, got %v", where, limit, *v)
+		}
+	}
+}
+
+// TestGetVirtualKeyQuota_ProviderConfigsKeepTheirEncoding checks that adding effective_max_limit
+// to nested budgets leaves the rest of each provider config exactly as the table type encodes it:
+// with the new field removed, the bytes equal the hydrated TableVirtualKeyProviderConfig's own JSON.
+func TestGetVirtualKeyQuota_ProviderConfigsKeepTheirEncoding(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	for name, store := range map[string]*mockQuotaConfigStore{
+		"nested budgets": quotaNestedFixture(),
+		"no budgets": {vk: &configstoreTables.TableVirtualKey{
+			ID: "vk-bare", Name: "Bare",
+			ProviderConfigs: []configstoreTables.TableVirtualKeyProviderConfig{{ID: 3, VirtualKeyID: "vk-bare", Provider: "anthropic"}},
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := getQuotaBody(t, store)
+			var resp quotaNestedResponse
+			if err := json.Unmarshal(body, &resp); err != nil {
+				t.Fatalf("failed to parse response: %v", err)
+			}
+
+			vk := cloneTestVirtualKey(store.vk)
+			ptrs := make([]*configstoreTables.TableModelConfig, len(store.modelConfigs))
+			for i := range store.modelConfigs {
+				ptrs[i] = &store.modelConfigs[i]
+			}
+			applyVKGovernanceFromModelConfigs(vk, buildVKModelConfigIndex(ptrs), buildVKModelBudgetsIndex(ptrs))
+			if len(resp.ProviderConfigs) != len(vk.ProviderConfigs) {
+				t.Fatalf("expected %d provider configs, got %s", len(vk.ProviderConfigs), string(body))
+			}
+			stripEffective := regexp.MustCompile(`,"effective_max_limit":[^,}]+`)
+			for i := range vk.ProviderConfigs {
+				wantJSON, err := json.Marshal(vk.ProviderConfigs[i])
+				if err != nil {
+					t.Fatalf("failed to encode provider config: %v", err)
+				}
+				gotJSON := stripEffective.ReplaceAll(resp.ProviderConfigs[i], nil)
+				if !bytes.Equal(gotJSON, wantJSON) {
+					t.Errorf("provider config %d encoding changed:\n got  %s\n want %s", i, gotJSON, wantJSON)
+				}
+			}
+		})
 	}
 }
 

@@ -3,6 +3,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -6099,7 +6100,7 @@ func normalizeOptionalString(value *string) *string {
 type quotaModelUsage struct {
 	ModelName string                            `json:"model_name"`
 	Provider  *string                           `json:"provider,omitempty"` // nil means all providers
-	Budgets   []configstoreTables.TableBudget   `json:"budgets,omitempty"`
+	Budgets   []quotaBudgetLimit                `json:"budgets,omitempty"`
 	RateLimit *configstoreTables.TableRateLimit `json:"rate_limit,omitempty"`
 }
 
@@ -6133,7 +6134,7 @@ func (h *GovernanceHandler) collectVKModelUsage(ctx context.Context, vk *configs
 		models = append(models, quotaModelUsage{
 			ModelName: mc.ModelName,
 			Provider:  mc.Provider,
-			Budgets:   mc.Budgets,
+			Budgets:   quotaBudgetLimits(mc.Budgets),
 			RateLimit: mc.RateLimit,
 		})
 	}
@@ -6165,7 +6166,139 @@ type quotaBudget struct {
 	// Identifies what governs this budget (e.g. an access profile), when the caller
 	// supplied one. Empty for a VK's own budget rows.
 	configstoreTables.SourceRef
-	Models []quotaModelSpend `json:"per_model_usage"`
+	// The limit the gateway enforces for this budget: max_limit plus an active override.
+	// A self-service caller would otherwise have to repeat the gateway's override rule
+	// (override_mode and override_cycles_remaining) to get this value.
+	EffectiveMaxLimit float64           `json:"effective_max_limit"`
+	Models            []quotaModelSpend `json:"per_model_usage"`
+}
+
+// enforcedMaxLimit returns the limit the gateway enforces for a stored budget row. Enforcement
+// refreshes a cycles override before reading the limit (it clears once every granted window has
+// closed), while the stored row may still carry the old remaining count. The refresh runs on the
+// copy b, so the override fields the response reports stay as stored.
+func enforcedMaxLimit(b configstoreTables.TableBudget) float64 {
+	b.RefreshOverrideCyclesRemaining()
+	return b.EffectiveMaxLimit()
+}
+
+// quotaBudgetLimit is a budget nested under a provider config or a model config in the quota
+// response: the stored row plus the limit the gateway enforces for it. Nested budgets take
+// overrides the same way the key's own budgets do, so they report the same field.
+type quotaBudgetLimit struct {
+	configstoreTables.TableBudget
+	EffectiveMaxLimit float64 `json:"effective_max_limit"`
+}
+
+// quotaBudgetLimits wraps each stored budget with its enforced limit. A nil input stays nil so
+// an omitempty budgets field is still omitted.
+func quotaBudgetLimits(budgets []configstoreTables.TableBudget) []quotaBudgetLimit {
+	if budgets == nil {
+		return nil
+	}
+	out := make([]quotaBudgetLimit, len(budgets))
+	for i := range budgets {
+		out[i] = quotaBudgetLimit{TableBudget: budgets[i], EffectiveMaxLimit: enforcedMaxLimit(budgets[i])}
+	}
+	return out
+}
+
+// quotaProviderConfig is a provider config as the quota endpoint reports it. It encodes exactly
+// like TableVirtualKeyProviderConfig (same keys, same order) except that every budget under
+// budgets and model_budgets[].budgets also carries effective_max_limit. The table type has its
+// own MarshalJSON, which a wrapper struct would inherit, so the nested budgets are replaced in
+// the encoded object instead.
+type quotaProviderConfig struct {
+	configstoreTables.TableVirtualKeyProviderConfig
+}
+
+func (pc quotaProviderConfig) MarshalJSON() ([]byte, error) {
+	base, err := json.Marshal(pc.TableVirtualKeyProviderConfig)
+	if err != nil {
+		return nil, err
+	}
+	replace := map[string]any{}
+	if len(pc.Budgets) > 0 {
+		replace["budgets"] = quotaBudgetLimits(pc.Budgets)
+	}
+	if len(pc.ModelBudgets) > 0 {
+		groups := make([]json.RawMessage, len(pc.ModelBudgets))
+		for i, mb := range pc.ModelBudgets {
+			encoded, err := json.Marshal(mb)
+			if err != nil {
+				return nil, err
+			}
+			if len(mb.Budgets) > 0 {
+				encoded, err = replaceJSONObjectFields(encoded, map[string]any{"budgets": quotaBudgetLimits(mb.Budgets)})
+				if err != nil {
+					return nil, err
+				}
+			}
+			groups[i] = encoded
+		}
+		replace["model_budgets"] = groups
+	}
+	if len(replace) == 0 {
+		return base, nil
+	}
+	return replaceJSONObjectFields(base, replace)
+}
+
+// quotaProviderConfigs wraps a VK's provider configs for the quota response.
+func quotaProviderConfigs(pcs []configstoreTables.TableVirtualKeyProviderConfig) []quotaProviderConfig {
+	if pcs == nil {
+		return nil
+	}
+	out := make([]quotaProviderConfig, len(pcs))
+	for i := range pcs {
+		out[i] = quotaProviderConfig{TableVirtualKeyProviderConfig: pcs[i]}
+	}
+	return out
+}
+
+// replaceJSONObjectFields re-encodes the JSON object obj with the values of the keys named in
+// replace swapped for their new encoding. Keys keep their order; keys absent from obj are not
+// added.
+func replaceJSONObjectFields(obj []byte, replace map[string]any) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(obj))
+	if tok, err := dec.Token(); err != nil {
+		return nil, err
+	} else if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, fmt.Errorf("expected a JSON object, got %v", tok)
+	}
+	var out bytes.Buffer
+	out.WriteByte('{')
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return nil, fmt.Errorf("expected an object key, got %v", tok)
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+		if v, found := replace[key]; found {
+			if value, err = json.Marshal(v); err != nil {
+				return nil, err
+			}
+		}
+		if out.Len() > 1 {
+			out.WriteByte(',')
+		}
+		encodedKey, err := json.Marshal(key)
+		if err != nil {
+			return nil, err
+		}
+		out.Write(encodedKey)
+		out.WriteByte(':')
+		out.Write(value)
+	}
+	out.WriteByte('}')
+	return out.Bytes(), nil
 }
 
 // buildBudgetsWithUsage wraps each budget with its per-model actual usage, queried from
@@ -6174,7 +6307,7 @@ func (h *GovernanceHandler) buildBudgetsWithUsage(ctx context.Context, vkID, usa
 	out := make([]quotaBudget, 0, len(budgets))
 	for i := range budgets {
 		b := &budgets[i].TableBudget
-		entry := quotaBudget{TableBudget: *b, SourceRef: budgets[i].SourceRef, Models: []quotaModelSpend{}}
+		entry := quotaBudget{TableBudget: *b, SourceRef: budgets[i].SourceRef, EffectiveMaxLimit: enforcedMaxLimit(*b), Models: []quotaModelSpend{}}
 		if h.logManager != nil {
 			start := b.LastReset
 			if b.CreatedAt.After(start) {
@@ -6303,7 +6436,7 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 		"budgets":          budgets,
 		"rate_limit":       rateLimit,
 		"rate_limits":      rateLimits,
-		"provider_configs": vk.ProviderConfigs,
+		"provider_configs": quotaProviderConfigs(vk.ProviderConfigs),
 		"model_configs":    models,
 	})
 }

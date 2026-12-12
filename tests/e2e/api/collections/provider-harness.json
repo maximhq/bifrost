@@ -392358,6 +392358,483 @@
           ]
         }
       ]
+    },
+    {
+      "name": "418. Virtual key quota reports the enforced budget limit (#10043 / PR #10044) (vk-quota-effective-limit)",
+      "description": "GET /api/governance/virtual-keys/quota returns each budget's max_limit with the override fields, but not the limit the gateway enforces. Issue #10043 / PR #10044 add effective_max_limit to every quota budget: max_limit plus an active override (TableBudget.EffectiveMaxLimit()), so a self-service client that reads max_limit alone no longer under-reports the limit while an override is active. The seed creates one key with a 100 budget and an openai provider config with a 40 budget; the quota rows read it with the key's own value in x-bf-vk and pin effective_max_limit with no override (100, and 40 on the provider-config budget), after a forever override of 50 (150) and after a cycles override of 30 with 2 cycles left (130); a forever override of 20 on the provider-config budget shows effective_max_limit on budgets nested under provider_configs (60); the cleanup row deletes the key. A cycles override with no cycles left (effective_max_limit back at max_limit once its window closes) is covered in bifrost-v1-vk-quota, which waits out a 10s budget window. Management API only: no provider is called.",
+      "item": [
+        {
+          "name": "openai vk-quota-effective-limit seed: create a virtual key with a 100 budget and a 40 openai provider-config budget",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A fresh run id per seed: collection variables outlive a run in Postman. Only the key this run creates is deleted.",
+                  "pm.collectionVariables.set('vkQuotaEffRun', 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));",
+                  "// Values from an earlier run must not survive a seed whose response cannot be read: the rows below use only what this seed sets.",
+                  "pm.collectionVariables.unset('vkQuotaEffVkValue');",
+                  "pm.collectionVariables.unset('vkQuotaEffBudgetId');",
+                  "pm.collectionVariables.unset('vkQuotaEffPcBudgetId');",
+                  "// A key an earlier run failed to delete is retained by its id; delete it before this run replaces the id.",
+                  "// Its id is the only reference to it, so it is cleared only once the delete is confirmed.",
+                  "var staleVkId = pm.collectionVariables.get('vkQuotaEffVkId');",
+                  "if (staleVkId) {",
+                  "  var headers = {};",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  if (managementToken) { headers.Authorization = 'Bearer ' + managementToken; }",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/governance/virtual-keys/' + staleVkId, method: 'DELETE', header: headers}, function (err, response) {",
+                  "    var deleted = !err && (response.code === 200 || response.code === 404);",
+                  "    pm.test('vk-quota-effective-limit seed: the key retained from an earlier run is deleted', function () {",
+                  "      pm.expect(err, 'stale key ' + staleVkId + ' delete errored: ' + err).to.equal(null);",
+                  "      pm.expect([200, 404], 'stale key ' + staleVkId + ' not deleted: ' + response.text()).to.include(response.code);",
+                  "    });",
+                  "    if (deleted) { pm.collectionVariables.unset('vkQuotaEffVkId'); return; }",
+                  "    // Keep the id so the cleanup row and the next run retry the delete.",
+                  "    pm.execution.skipRequest();",
+                  "  });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-quota-effective-limit seed: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "var budget = (vk.budgets || [])[0] || {};",
+                  "// The id goes first so the cleanup row deletes the key even when the other fields are missing.",
+                  "if (vk.id) { pm.collectionVariables.set('vkQuotaEffVkId', vk.id); } else { pm.collectionVariables.unset('vkQuotaEffVkId'); }",
+                  "if (vk.value) { pm.collectionVariables.set('vkQuotaEffVkValue', vk.value); } else { pm.collectionVariables.unset('vkQuotaEffVkValue'); }",
+                  "if (budget.id) { pm.collectionVariables.set('vkQuotaEffBudgetId', String(budget.id)); } else { pm.collectionVariables.unset('vkQuotaEffBudgetId'); }",
+                  "pm.test('vk-quota-effective-limit seed: the key has a value and one budget of 100', function () {",
+                  "  pm.expect(vk.value, 'virtual_key: ' + pm.response.text()).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(budget.id, 'virtual_key: ' + pm.response.text()).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(budget.max_limit, 'virtual_key: ' + pm.response.text()).to.equal(100);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-vk-quota-effective-limit-{{vkQuotaEffRun}}\",\"budgets\":[{\"max_limit\":100,\"reset_duration\":\"1d\"}],\"provider_configs\":[{\"provider\":\"openai\",\"weight\":1,\"allowed_models\":[\"*\"],\"budgets\":[{\"max_limit\":40,\"reset_duration\":\"1d\"}]}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-quota-effective-limit: quota with no override reports effective_max_limit equal to max_limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-quota-effective-limit no override: quota responds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var id = pm.collectionVariables.get('vkQuotaEffBudgetId');",
+                  "var b = ((pm.response.json() || {}).budgets || []).filter(function (x) { return String(x.id) === id; })[0];",
+                  "pm.test('vk-quota-effective-limit no override: the budget reports the enforced limit', function () {",
+                  "  pm.expect(b, 'budget ' + id + ' in: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(b.max_limit, 'budget: ' + JSON.stringify(b)).to.equal(100);",
+                  "  pm.expect(b.override_mode || '', 'budget: ' + JSON.stringify(b)).to.equal('');",
+                  "  pm.expect(b.effective_max_limit, 'budget: ' + JSON.stringify(b)).to.equal(100);",
+                  "});",
+                  "var pc = ((pm.response.json() || {}).provider_configs || []).filter(function (x) { return x.provider === 'openai'; })[0] || {};",
+                  "var pcBudget = (pc.budgets || [])[0] || {};",
+                  "if (pcBudget.id) { pm.collectionVariables.set('vkQuotaEffPcBudgetId', String(pcBudget.id)); } else { pm.collectionVariables.unset('vkQuotaEffPcBudgetId'); }",
+                  "pm.test('vk-quota-effective-limit no override: the openai provider-config budget reports the enforced limit', function () {",
+                  "  pm.expect(pcBudget.id, 'provider_configs: ' + JSON.stringify(pc)).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(pcBudget.max_limit, 'budget: ' + JSON.stringify(pcBudget)).to.equal(40);",
+                  "  pm.expect(pcBudget.effective_max_limit, 'budget: ' + JSON.stringify(pcBudget)).to.equal(40);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkQuotaEffVkValue}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/quota",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "quota"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-quota-effective-limit: forever override of 50 on the budget",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-quota-effective-limit forever override: override is saved', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var res = pm.response.json() || {};",
+                  "pm.test('vk-quota-effective-limit forever override: the override reply carries the raised limit', function () {",
+                  "  pm.expect((res.budget || {}).override_mode, 'reply: ' + pm.response.text()).to.equal('forever');",
+                  "  pm.expect(res.effective_max_limit, 'reply: ' + pm.response.text()).to.equal(150);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"amount\":50,\"mode\":\"forever\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/{{vkQuotaEffVkId}}/budgets/{{vkQuotaEffBudgetId}}/override",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "{{vkQuotaEffVkId}}",
+                "budgets",
+                "{{vkQuotaEffBudgetId}}",
+                "override"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-quota-effective-limit: quota adds the forever override to effective_max_limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-quota-effective-limit forever quota: quota responds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var id = pm.collectionVariables.get('vkQuotaEffBudgetId');",
+                  "var b = ((pm.response.json() || {}).budgets || []).filter(function (x) { return String(x.id) === id; })[0];",
+                  "pm.test('vk-quota-effective-limit forever quota: the budget reports the enforced limit', function () {",
+                  "  pm.expect(b, 'budget ' + id + ' in: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(b.max_limit, 'budget: ' + JSON.stringify(b)).to.equal(100);",
+                  "  pm.expect(b.override_mode, 'budget: ' + JSON.stringify(b)).to.equal('forever');",
+                  "  pm.expect(b.override_amount, 'budget: ' + JSON.stringify(b)).to.equal(50);",
+                  "  pm.expect(b.effective_max_limit, 'budget: ' + JSON.stringify(b)).to.equal(150);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkQuotaEffVkValue}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/quota",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "quota"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-quota-effective-limit: cycles override of 30 with 2 cycles on the budget",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-quota-effective-limit cycles override: override is saved', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var res = pm.response.json() || {};",
+                  "pm.test('vk-quota-effective-limit cycles override: the override reply carries the raised limit', function () {",
+                  "  pm.expect((res.budget || {}).override_mode, 'reply: ' + pm.response.text()).to.equal('cycles');",
+                  "  pm.expect((res.budget || {}).override_cycles_remaining, 'reply: ' + pm.response.text()).to.equal(2);",
+                  "  pm.expect(res.effective_max_limit, 'reply: ' + pm.response.text()).to.equal(130);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"amount\":30,\"mode\":\"cycles\",\"cycles\":2}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/{{vkQuotaEffVkId}}/budgets/{{vkQuotaEffBudgetId}}/override",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "{{vkQuotaEffVkId}}",
+                "budgets",
+                "{{vkQuotaEffBudgetId}}",
+                "override"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-quota-effective-limit: quota adds a cycles override with cycles left to effective_max_limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-quota-effective-limit cycles quota: quota responds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var id = pm.collectionVariables.get('vkQuotaEffBudgetId');",
+                  "var b = ((pm.response.json() || {}).budgets || []).filter(function (x) { return String(x.id) === id; })[0];",
+                  "pm.test('vk-quota-effective-limit cycles quota: the budget reports the enforced limit', function () {",
+                  "  pm.expect(b, 'budget ' + id + ' in: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(b.max_limit, 'budget: ' + JSON.stringify(b)).to.equal(100);",
+                  "  pm.expect(b.override_mode, 'budget: ' + JSON.stringify(b)).to.equal('cycles');",
+                  "  pm.expect(b.override_cycles_remaining, 'budget: ' + JSON.stringify(b)).to.equal(2);",
+                  "  pm.expect(b.effective_max_limit, 'budget: ' + JSON.stringify(b)).to.equal(130);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkQuotaEffVkValue}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/quota",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "quota"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-quota-effective-limit: forever override of 20 on the openai provider-config budget",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-quota-effective-limit provider-config override: override is saved', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var res = pm.response.json() || {};",
+                  "pm.test('vk-quota-effective-limit provider-config override: the override reply carries the raised limit', function () {",
+                  "  pm.expect((res.budget || {}).override_mode, 'reply: ' + pm.response.text()).to.equal('forever');",
+                  "  pm.expect(res.effective_max_limit, 'reply: ' + pm.response.text()).to.equal(60);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"amount\":20,\"mode\":\"forever\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/{{vkQuotaEffVkId}}/budgets/{{vkQuotaEffPcBudgetId}}/override",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "{{vkQuotaEffVkId}}",
+                "budgets",
+                "{{vkQuotaEffPcBudgetId}}",
+                "override"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-quota-effective-limit: quota adds the provider-config override to the nested budget's effective_max_limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-quota-effective-limit provider-config quota: quota responds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var id = pm.collectionVariables.get('vkQuotaEffPcBudgetId');",
+                  "var pc = ((pm.response.json() || {}).provider_configs || []).filter(function (x) { return x.provider === 'openai'; })[0] || {};",
+                  "var b = (pc.budgets || []).filter(function (x) { return String(x.id) === id; })[0];",
+                  "pm.test('vk-quota-effective-limit provider-config quota: the nested budget reports the enforced limit', function () {",
+                  "  pm.expect(b, 'budget ' + id + ' in: ' + JSON.stringify(pc)).to.be.an('object');",
+                  "  pm.expect(b.max_limit, 'budget: ' + JSON.stringify(b)).to.equal(40);",
+                  "  pm.expect(b.override_mode, 'budget: ' + JSON.stringify(b)).to.equal('forever');",
+                  "  pm.expect(b.effective_max_limit, 'budget: ' + JSON.stringify(b)).to.equal(60);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkQuotaEffVkValue}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/quota",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "quota"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-quota-effective-limit cleanup: delete the seeded virtual key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-quota-effective-limit cleanup: delete succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "// Keep the id when the key is still there, so the next seed retries the delete.",
+                  "if (pm.response.code === 200 || pm.response.code === 404) {",
+                  "  pm.collectionVariables.unset('vkQuotaEffVkId');",
+                  "  pm.collectionVariables.unset('vkQuotaEffVkValue');",
+                  "  pm.collectionVariables.unset('vkQuotaEffBudgetId');",
+                  "  pm.collectionVariables.unset('vkQuotaEffPcBudgetId');",
+                  "}",
+                  "pm.collectionVariables.unset('vkQuotaEffRun');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/{{vkQuotaEffVkId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "{{vkQuotaEffVkId}}"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }
