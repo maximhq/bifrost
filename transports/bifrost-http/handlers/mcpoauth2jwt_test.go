@@ -17,6 +17,7 @@ import (
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -26,6 +27,27 @@ import (
 // request Host header. Configuring it on OAuth2ServerConfig makes oauth2IssuerURL
 // deterministic across mint and verify.
 const testIssuer = "https://bifrost.test"
+
+// testBrowserBase is a browser_base_url on a different host from testIssuer.
+const testBrowserBase = "https://bifrost.corp.test"
+
+// testTunnelIssuer is an additional issuer on its own hostname, as for a private tunnel.
+const testTunnelIssuer = "https://bifrost-tunnel.test"
+
+// withTunnelIssuer adds testTunnelIssuer to cfg's additional issuers.
+func withTunnelIssuer(t testing.TB, cfg *lib.Config) *lib.Config {
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) {
+		s.OAuth2ServerConfig.AdditionalIssuerURLs = []*schemas.SecretVar{schemas.NewSecretVar(testTunnelIssuer)}
+	})
+	return cfg
+}
+
+// hostCtx is a request that arrived with the given Host header.
+func hostCtx(host string) *fasthttp.RequestCtx {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetHost(host)
+	return ctx
+}
 
 // testMCPResource is the canonical /mcp resource audience derived from the issuer.
 const testMCPResource = testIssuer + "/mcp"
@@ -103,6 +125,15 @@ func (m *mockOAuth2Store) ConsentOAuth2AuthorizeRequest(_ context.Context, req *
 	return nil
 }
 
+func (m *mockOAuth2Store) DenyOAuth2AuthorizeRequest(_ context.Context, id string) error {
+	existing, ok := m.authReqs[id]
+	if !ok || existing.Status != configtables.OAuth2AuthorizeRequestStatusPending {
+		return configstore.ErrNotFound
+	}
+	existing.Status = configtables.OAuth2AuthorizeRequestStatusRevoked
+	return nil
+}
+
 func (m *mockOAuth2Store) GetOAuth2SigningKey(_ context.Context) (*configtables.OAuth2SigningKey, error) {
 	if m.signingErr != nil {
 		return nil, m.signingErr
@@ -140,26 +171,43 @@ func newTestSigningKey(t *testing.T) (*configtables.OAuth2SigningKey, *rsa.Priva
 }
 
 // newTestOAuth2Config builds a lib.Config wired to the given store with a stable
-// issuer, for the requested /mcp auth mode and auth-enforcement setting.
-func newTestOAuth2Config(store configstore.ConfigStore, authMode configtables.MCPServerAuthMode, enforceAuth bool) *lib.Config {
-	return &lib.Config{
-		ConfigStore: store,
-		ClientConfig: &configstore.ClientConfig{
-			MCPServerAuthMode:      authMode,
-			EnforceAuthOnInference: enforceAuth,
-			OAuth2ServerConfig: &configtables.OAuth2ServerConfig{
-				IssuerURL:      schemas.NewSecretVar(testIssuer),
-				AuthCodeTTL:    configtables.DefaultAuthCodeTTL,
-				AccessTokenTTL: configtables.DefaultAccessTokenTTL,
-			},
+// issuer, for the requested /mcp auth mode and auth-enforcement setting. A real
+// store gets the client settings as its client config row, and the config's live
+// store is loaded from it, so a save through the handler reaches the record once
+// the config manager reloads it; a mock store, or none, gets a live store holding
+// the settings alone.
+func newTestOAuth2Config(t testing.TB, store configstore.ConfigStore, authMode configtables.MCPServerAuthMode, enforceAuth bool) *lib.Config {
+	t.Helper()
+	settings := libtest.Settings{Client: &configstore.ClientConfig{
+		MCPServerAuthMode:      authMode,
+		EnforceAuthOnInference: enforceAuth,
+		OAuth2ServerConfig: &configtables.OAuth2ServerConfig{
+			IssuerURL:      schemas.NewSecretVar(testIssuer),
+			AuthCodeTTL:    configtables.DefaultAuthCodeTTL,
+			AccessTokenTTL: configtables.DefaultAccessTokenTTL,
 		},
+	}}
+	return configWithClientSettings(t, store, settings.Client)
+}
+
+// configWithClientSettings builds a lib.Config over store whose live store holds cc as the client
+// settings. A real store gets cc as its client config row and the live store is loaded from it; a
+// mock store, or none, gets a live store holding cc alone.
+func configWithClientSettings(t testing.TB, store configstore.ConfigStore, cc *configstore.ClientConfig) *lib.Config {
+	t.Helper()
+	settings := libtest.Settings{Client: cc}
+	if _, mock := store.(*mockOAuth2Store); mock || store == nil {
+		config := libtest.WithSettings(t, &lib.Config{}, settings)
+		config.ConfigStore = store
+		return config
 	}
+	return libtest.WithSettings(t, &lib.Config{ConfigStore: store}, settings)
 }
 
 // mintTestToken signs a token with valid defaults (vk mode), applying mutate to
 // override claims/header for negative cases. signMethod and signKey let callers
 // force a non-RS256 algorithm or a wrong signing key.
-func mintTestToken(t *testing.T, priv *rsa.PrivateKey, kid string, mutate func(jwt.MapClaims)) string {
+func mintTestToken(t testing.TB, priv *rsa.PrivateKey, kid string, mutate func(jwt.MapClaims)) string {
 	t.Helper()
 	now := time.Now()
 	claims := jwt.MapClaims{
@@ -209,7 +257,7 @@ func TestExtractBearerJWT(t *testing.T) {
 func TestVerifyMCPJWT_ValidEachMode(t *testing.T) {
 	key, priv := newTestSigningKey(t)
 	store := &mockOAuth2Store{signingKey: key}
-	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, false)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false)
 
 	modes := []struct {
 		mode schemas.MCPAuthMode
@@ -235,11 +283,75 @@ func TestVerifyMCPJWT_ValidEachMode(t *testing.T) {
 	}
 }
 
+// TestVerifyMCPJWT_AdditionalIssuers pins that a token from any configured issuer
+// is honoured on every hostname, that its aud must sit under its own iss, and that
+// an issuer outside the list is refused.
+func TestVerifyMCPJWT_AdditionalIssuers(t *testing.T) {
+	key, priv := newTestSigningKey(t)
+	cfg := withTunnelIssuer(t, newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeOAuth, false))
+	token := func(iss, aud string) string {
+		return mintTestToken(t, priv, key.KID, func(c jwt.MapClaims) {
+			c["iss"] = iss
+			c["aud"] = jwt.ClaimStrings{aud}
+		})
+	}
+	tunnelToken := token(testTunnelIssuer, testTunnelIssuer+"/mcp")
+	primaryToken := token(testIssuer, testMCPResource)
+
+	for _, host := range []string{"bifrost.test", "bifrost-tunnel.test", "unknown.test"} {
+		for name, raw := range map[string]string{"tunnel": tunnelToken, "primary": primaryToken} {
+			_, err := verifyMCPJWT(hostCtx(host), raw, cfg, key)
+			assert.NoError(t, err, "%s token on %s", name, host)
+		}
+	}
+
+	_, err := verifyMCPJWT(hostCtx("bifrost.test"), token(testTunnelIssuer, testMCPResource), cfg, key)
+	assert.ErrorIs(t, err, errOAuth2TokenRejected, "one hostname's iss with another's aud")
+	_, err = verifyMCPJWT(hostCtx("evil.test"), token("https://evil.test", "https://evil.test/mcp"), cfg, key)
+	assert.ErrorIs(t, err, errOAuth2TokenRejected, "an issuer outside the list")
+
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.AdditionalIssuerURLs = nil })
+	_, err = verifyMCPJWT(hostCtx("bifrost-tunnel.test"), tunnelToken, cfg, key)
+	assert.ErrorIs(t, err, errOAuth2TokenRejected, "control: without the additional issuer its tokens are refused")
+}
+
+// BenchmarkVerifyMCPJWT measures the token check every authenticated /mcp request
+// runs: with one issuer, and with an additional issuer for each kind of token.
+func BenchmarkVerifyMCPJWT(b *testing.B) {
+	key, priv := newTestSigningKey(&testing.T{})
+	tunnelToken := mintTestToken(b, priv, key.KID, func(c jwt.MapClaims) {
+		c["iss"] = testTunnelIssuer
+		c["aud"] = jwt.ClaimStrings{testTunnelIssuer + "/mcp"}
+	})
+	primaryToken := mintTestToken(b, priv, key.KID, nil)
+	single := newTestOAuth2Config(b, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeOAuth, false)
+	split := withTunnelIssuer(b, newTestOAuth2Config(b, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeOAuth, false))
+	for _, bc := range []struct {
+		name  string
+		cfg   *lib.Config
+		token string
+	}{
+		{"single issuer", single, primaryToken},
+		{"additional issuer, primary token", split, primaryToken},
+		{"additional issuer, tunnel token on the primary host", split, tunnelToken},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			ctx := hostCtx("bifrost.test")
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := verifyMCPJWT(ctx, bc.token, bc.cfg, key); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestVerifyMCPJWT_Rejections(t *testing.T) {
 	key, priv := newTestSigningKey(t)
 	_, otherPriv := newTestSigningKey(t)
 	store := &mockOAuth2Store{signingKey: key}
-	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, false)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false)
 
 	cases := []struct {
 		name string
@@ -356,6 +468,7 @@ func TestVerifyMCPJWT_Rejections(t *testing.T) {
 			claims, err := verifyMCPJWT(ctx, tc.raw(), cfg, key)
 			require.Error(t, err)
 			assert.Nil(t, claims)
+			assert.ErrorIs(t, err, errOAuth2TokenRejected, "a bad token must be reported as a rejected token")
 		})
 	}
 }
@@ -367,13 +480,14 @@ func TestVerifyMCPJWT_Rejections(t *testing.T) {
 func TestVerifyMCPJWT_NilSigningKeyNotLabeledInvalidToken(t *testing.T) {
 	key, priv := newTestSigningKey(t)
 	raw := mintTestToken(t, priv, key.KID, nil)
-	cfg := newTestOAuth2Config(&mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeBoth, false)
+	cfg := newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeBoth, false)
 
 	ctx := &fasthttp.RequestCtx{}
 	_, err := verifyMCPJWT(ctx, raw, cfg, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "signing key unavailable")
 	assert.NotContains(t, err.Error(), "invalid token")
+	assert.NotErrorIs(t, err, errOAuth2TokenRejected)
 }
 
 // TestCachedSigningKey_ConfigFaults pins that the handler's key loader — which
@@ -381,7 +495,7 @@ func TestVerifyMCPJWT_NilSigningKeyNotLabeledInvalidToken(t *testing.T) {
 // infrastructure faults distinctly, never as the caller's token being invalid.
 func TestCachedSigningKey_ConfigFaults(t *testing.T) {
 	t.Run("nil config store", func(t *testing.T) {
-		cfg := newTestOAuth2Config(nil, configtables.MCPServerAuthModeBoth, false)
+		cfg := newTestOAuth2Config(t, nil, configtables.MCPServerAuthModeBoth, false)
 		cfg.ConfigStore = nil
 		h := &MCPServerHandler{config: cfg}
 		_, err := h.config.GetOAuth2SigningKey(bgCtx())
@@ -392,7 +506,7 @@ func TestCachedSigningKey_ConfigFaults(t *testing.T) {
 
 	t.Run("signing key load error", func(t *testing.T) {
 		store := &mockOAuth2Store{signingErr: configstore.ErrNotFound}
-		cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, false)
+		cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false)
 		h := &MCPServerHandler{config: cfg}
 		_, err := h.config.GetOAuth2SigningKey(bgCtx())
 		require.Error(t, err)
@@ -400,14 +514,16 @@ func TestCachedSigningKey_ConfigFaults(t *testing.T) {
 	})
 }
 
+// TestInjectJWTContext checks what each bf_mode of a verified token puts on the request: the user,
+// the value of the key a vk-mode token names, or the session, and the errors for a vk-mode token
+// without a key, a token without a subject and an unknown mode.
 func TestInjectJWTContext(t *testing.T) {
-	activeVK := &configtables.TableVirtualKey{ID: "vk-row-1", Value: *schemas.NewSecretVar("sk-bf-active")}
 
 	t.Run("user mode sets user id", func(t *testing.T) {
 		bc := schemas.NewBifrostContext(context.Background(), time.Time{})
 		err := injectJWTContext(bc, &jwtMCPClaims{
 			RegisteredClaims: jwt.RegisteredClaims{Subject: "user-1"}, BfMode: "user",
-		}, nil)
+		}, "")
 		require.NoError(t, err)
 		assert.Equal(t, "user-1", bc.Value(schemas.BifrostContextKeyUserID))
 		identity := bc.Grant().Identity()
@@ -421,7 +537,7 @@ func TestInjectJWTContext(t *testing.T) {
 		bc := schemas.NewBifrostContext(context.Background(), time.Time{})
 		err := injectJWTContext(bc, &jwtMCPClaims{
 			RegisteredClaims: jwt.RegisteredClaims{Subject: "vk-row-1"}, BfMode: "vk",
-		}, activeVK)
+		}, "sk-bf-active")
 		require.NoError(t, err)
 		assert.Equal(t, "sk-bf-active", bc.Value(schemas.BifrostContextKeyVirtualKey))
 		// The VK row ID is resolved later by governance's PreMCPConnectionHook from
@@ -438,7 +554,7 @@ func TestInjectJWTContext(t *testing.T) {
 		bc := schemas.NewBifrostContext(context.Background(), time.Time{})
 		err := injectJWTContext(bc, &jwtMCPClaims{
 			RegisteredClaims: jwt.RegisteredClaims{Subject: "vk-row-1"}, BfMode: "vk",
-		}, nil)
+		}, "")
 		require.Error(t, err)
 	})
 
@@ -446,7 +562,7 @@ func TestInjectJWTContext(t *testing.T) {
 		bc := schemas.NewBifrostContext(context.Background(), time.Time{})
 		err := injectJWTContext(bc, &jwtMCPClaims{
 			RegisteredClaims: jwt.RegisteredClaims{Subject: "session-abc"}, BfMode: "session",
-		}, nil)
+		}, "")
 		require.NoError(t, err)
 		assert.Equal(t, "session-abc", bc.Value(schemas.BifrostContextKeyMCPSessionID))
 		// Nothing verified, nothing recorded: the request is admitted as anonymous.
@@ -455,7 +571,7 @@ func TestInjectJWTContext(t *testing.T) {
 
 	t.Run("missing sub errors", func(t *testing.T) {
 		bc := schemas.NewBifrostContext(context.Background(), time.Time{})
-		err := injectJWTContext(bc, &jwtMCPClaims{BfMode: "user"}, nil)
+		err := injectJWTContext(bc, &jwtMCPClaims{BfMode: "user"}, "")
 		require.Error(t, err)
 	})
 
@@ -463,7 +579,7 @@ func TestInjectJWTContext(t *testing.T) {
 		bc := schemas.NewBifrostContext(context.Background(), time.Time{})
 		err := injectJWTContext(bc, &jwtMCPClaims{
 			RegisteredClaims: jwt.RegisteredClaims{Subject: "x"}, BfMode: "bogus",
-		}, nil)
+		}, "")
 		require.Error(t, err)
 		assert.True(t, strings.Contains(err.Error(), "bf_mode"))
 	})

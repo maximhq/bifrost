@@ -5,7 +5,9 @@ import (
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/tracing"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -105,7 +107,7 @@ func TestRecordMCPMetricsFromTraceRecordsBothKinds(t *testing.T) {
 		},
 	}
 
-	(&OtelPlugin{}).recordMCPMetricsFromTrace(context.Background(), m, trace)
+	(&OtelPlugin{}).recordMCPMetricsFromTrace(context.Background(), m, trace, nil)
 
 	var rm metricdata.ResourceMetrics
 	if err := reader.Collect(context.Background(), &rm); err != nil {
@@ -238,7 +240,7 @@ func TestRecordErrorRequestCarriesStatusAndErrorType(t *testing.T) {
 		},
 	}
 
-	(&OtelPlugin{}).recordMetricsFromTrace(context.Background(), m, trace, false)
+	(&OtelPlugin{}).recordMetricsFromTrace(context.Background(), m, trace, false, nil)
 
 	var rm metricdata.ResourceMetrics
 	if err := reader.Collect(context.Background(), &rm); err != nil {
@@ -286,7 +288,7 @@ func TestRecordErrorRequestCarriesStatusAndErrorType(t *testing.T) {
 // service_instance_id, and a datapoint label of that name would duplicate it and make
 // the Prometheus exporter drop the whole metric.
 func TestReplicaIDLabelCannotCollideWithTheConvertedResourceAttribute(t *testing.T) {
-	attrs := BuildBifrostAttributes("openai", "gpt-4o", "chat", "", "", "", "", 0, "", "", "", "", "", "", "", "")
+	attrs := BuildBifrostAttributes(BifrostMetricLabels{Provider: "openai", Model: "gpt-4o", Method: "chat"})
 
 	var replicaLabel string
 	for _, kv := range attrs {
@@ -322,5 +324,145 @@ func TestReplicaIDLabelCannotCollideWithTheConvertedResourceAttribute(t *testing
 	}
 	if !sawServiceName {
 		t.Error("service.name missing from the resource")
+	}
+}
+
+// custom_labels reach the metric datapoints from both sources: an x-bf-dim-* dimension
+// already on the trace, and a context key a plugin set, which PostLLMHook carries onto
+// the trace. A label with no value is still emitted, empty.
+func TestCustomLabelsReachMetricDatapoints(t *testing.T) {
+	log := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	logger = log
+	tracer := tracing.NewTracer(tracing.NewTraceStore(time.Minute, log), nil, log)
+	t.Cleanup(tracer.Stop)
+
+	labels := filterCustomLabels(0, []string{"app_id", " environment ", "app_id", "", "model", "status-code", "service_name", "service-instance-id", "unset"})
+	if want := []string{"app_id", "environment", "unset"}; len(labels) != len(want) || labels[0] != want[0] || labels[1] != want[1] || labels[2] != want[2] {
+		t.Fatalf("filterCustomLabels = %v, want %v", labels, want)
+	}
+	p := &OtelPlugin{customLabelKeys: labels}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	t.Cleanup(ctx.Cancel)
+	id := tracer.CreateTrace("")
+	ctx.SetValue(schemas.BifrostContextKeyTraceID, id)
+	ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
+	tracer.MergeTraceDimensions(id, map[string]string{"environment": "prod"})
+	ctx.SetValue(schemas.BifrostContextKey("app_id"), "billing")
+
+	if _, _, err := p.PostLLMHook(ctx, nil, nil); err != nil {
+		t.Fatalf("PostLLMHook: %v", err)
+	}
+
+	trace := tracer.EndTrace(id)
+	if trace == nil {
+		t.Fatal("no trace")
+	}
+	t.Cleanup(func() { tracer.ReleaseTrace(trace) })
+	now := time.Now()
+	trace.Spans = append(trace.Spans, &schemas.Span{
+		Kind:      schemas.SpanKindLLMCall,
+		StartTime: now, EndTime: now.Add(time.Second),
+		Status:     schemas.SpanStatusOk,
+		Attributes: map[string]any{schemas.AttrProviderName: "openai", schemas.AttrRequestModel: "gpt-4o"},
+	})
+
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	m := &MetricsExporter{provider: provider, meter: provider.Meter("test")}
+	m.initMetrics()
+	p.recordMetricsFromTrace(context.Background(), m, trace, false, customLabelAttrs(trace, labels))
+	// The cache-hit counter is recorded from the request context instead.
+	m.RecordCacheHit(ctx, customLabelAttrsFromContext(ctx, labels)...)
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	want := map[string]map[string]string{
+		"bifrost_upstream_requests_total": {"app_id": "billing", "environment": "prod", "unset": ""},
+		// The context carries no x-bf-dim-* map here, so only the plugin-set key resolves.
+		"bifrost_cache_hits_total": {"app_id": "billing", "environment": "", "unset": ""},
+	}
+	seen := 0
+	for _, sm := range rm.ScopeMetrics {
+		for _, mtr := range sm.Metrics {
+			wantLabels, ok := want[mtr.Name]
+			if !ok {
+				continue
+			}
+			sum, ok := mtr.Data.(metricdata.Sum[int64])
+			if !ok || len(sum.DataPoints) != 1 {
+				t.Fatalf("metric %q = %T with unexpected datapoints", mtr.Name, mtr.Data)
+			}
+			seen++
+			for label, wantValue := range wantLabels {
+				got, present := sum.DataPoints[0].Attributes.Value(attribute.Key(label))
+				if !present || got.AsString() != wantValue {
+					t.Errorf("%s: label %s = %q (present %v), want %q", mtr.Name, label, got.AsString(), present, wantValue)
+				}
+			}
+		}
+	}
+	if seen != len(want) {
+		t.Fatalf("saw %d of %d metrics", seen, len(want))
+	}
+
+	// With no custom labels configured nothing is appended.
+	if got := customLabelAttrs(trace, nil); got != nil {
+		t.Fatalf("customLabelAttrs with no labels = %v, want nil", got)
+	}
+}
+
+// mergeCountingTracer counts the dimension merges a request makes.
+type mergeCountingTracer struct {
+	schemas.NoOpTracer
+	merges int
+}
+
+func (t *mergeCountingTracer) MergeTraceDimensions(_ string, _ map[string]string) { t.merges++ }
+
+// Plugin-set custom labels are carried onto the trace once per request: intermediate
+// stream chunks skip the copy, and the final chunk, an error, or a unary call make it.
+func TestCustomLabelsBridgeOncePerStream(t *testing.T) {
+	p := &OtelPlugin{customLabelKeys: []string{"app_id"}}
+	chunk := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}
+	chunk.ChatResponse.ExtraFields.RequestType = schemas.ChatCompletionStreamRequest
+	streamErr := &schemas.BifrostError{}
+	streamErr.ExtraFields.RequestType = schemas.ChatCompletionStreamRequest
+
+	newCtx := func() (*schemas.BifrostContext, *mergeCountingTracer) {
+		tracer := &mergeCountingTracer{}
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		t.Cleanup(ctx.Cancel)
+		ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
+		ctx.SetValue(schemas.BifrostContextKeyTracer, schemas.Tracer(tracer))
+		ctx.SetValue(schemas.BifrostContextKey("app_id"), "billing")
+		return ctx, tracer
+	}
+
+	ctx, tracer := newCtx()
+	for range 5 {
+		_, _, _ = p.PostLLMHook(ctx, chunk, nil)
+	}
+	if tracer.merges != 0 {
+		t.Fatalf("intermediate chunks merged %d times, want 0", tracer.merges)
+	}
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	_, _, _ = p.PostLLMHook(ctx, chunk, nil)
+	if tracer.merges != 1 {
+		t.Fatalf("final chunk merged %d times, want 1", tracer.merges)
+	}
+
+	ctx, tracer = newCtx()
+	_, _, _ = p.PostLLMHook(ctx, nil, streamErr)
+	if tracer.merges != 1 {
+		t.Fatalf("a stream error merged %d times, want 1", tracer.merges)
+	}
+
+	ctx, tracer = newCtx()
+	_, _, _ = p.PostLLMHook(ctx, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}, nil)
+	if tracer.merges != 1 {
+		t.Fatalf("a unary response merged %d times, want 1", tracer.merges)
 	}
 }

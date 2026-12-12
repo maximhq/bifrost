@@ -17,6 +17,7 @@ import (
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -129,20 +130,22 @@ func (r *capturingLiveIO) sent() (upstream, client []string) {
 // newLiveOwnerTestGateway returns a gateway over a real client with one OpenAI key, so admission
 // selects a key and opens billing the way the handlers do, and the given store for ownership.
 // Each extra name is configured as a custom provider on OpenAI's API with its own key.
-func newLiveOwnerTestGateway(t *testing.T, store configstore.ConfigStore, extra ...schemas.ModelProvider) *liveGateway {
+func newLiveOwnerTestGateway(t testing.TB, store configstore.ConfigStore, extra ...schemas.ModelProvider) *liveGateway {
 	t.Helper()
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{EnforceVKObjectOwnership: true}, // the default; ClientConfig{} literals are off
-		Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
-			schemas.OpenAI: {Keys: []schemas.Key{{ID: "key-1", Name: "openai", Value: *schemas.NewSecretVar("sk-test"), Weight: 1, Models: []string{"gpt-live-1"}}}},
-		},
+	providers := map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {},
+	}
+	keys := map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {{ID: "key-1", Name: "openai", Value: *schemas.NewSecretVar("sk-test"), Weight: 1, Models: []string{"gpt-live-1"}}},
 	}
 	for _, name := range extra {
-		config.Providers[name] = configstore.ProviderConfig{
-			Keys:                 []schemas.Key{{ID: "key-" + string(name), Name: string(name), Value: *schemas.NewSecretVar("sk-test"), Weight: 1, Models: []string{"gpt-live-1"}}},
+		providers[name] = configstore.ProviderConfig{
 			CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI},
 		}
+		keys[name] = []schemas.Key{{ID: "key-" + string(name), Name: string(name), Value: *schemas.NewSecretVar("sk-test"), Weight: 1, Models: []string{"gpt-live-1"}}}
 	}
+	// EnforceVKObjectOwnership is the default; a zero ClientConfig would turn it off.
+	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceVKObjectOwnership: true}}), providers, keys)
 	if store != nil {
 		config.ConfigStore = store
 	}
@@ -158,7 +161,7 @@ func newLiveOwnerTestGateway(t *testing.T, store configstore.ConfigStore, extra 
 
 // liveCallerCtx is the pre-request context of a caller, as the pre-request pipeline leaves it:
 // with a Grant whose identity carries the resolved virtual key when the caller presented one.
-func liveCallerCtx(t *testing.T, vkID string) *schemas.BifrostContext {
+func liveCallerCtx(t testing.TB, vkID string) *schemas.BifrostContext {
 	t.Helper()
 	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -184,7 +187,7 @@ func TestLiveSessionsBindToTheVirtualKeyThatOpenedThem(t *testing.T) {
 	open := func(t *testing.T, vkID string) *liveAdmission {
 		t.Helper()
 		target := liveTarget{provider: &fakeLiveWebRTCProvider{}, providerKey: schemas.OpenAI, voiceModel: "gpt-live-1"}
-		admission, bifrostErr := g.admit(&authHeaders{}, liveCallerCtx(t, vkID), map[any]any{}, path, target, "bf-"+vkID)
+		admission, bifrostErr := g.admit(&sessionHeaders{}, liveCallerCtx(t, vkID), map[any]any{}, path, target, "bf-"+vkID)
 		if bifrostErr != nil {
 			t.Fatalf("admission refused: %d %s", *bifrostErr.StatusCode, bifrostErr.Error.Message)
 		}
@@ -211,7 +214,7 @@ func TestLiveSessionsBindToTheVirtualKeyThatOpenedThem(t *testing.T) {
 	resolve := func(t *testing.T, g *liveGateway, route, vkID, sessionID string) (*fasthttp.RequestCtx, bool) {
 		t.Helper()
 		preReqCtx := liveCallerCtx(t, vkID)
-		req := &liveRequest{path: path + "/" + sessionID + "/" + route, auth: &authHeaders{}, preReqCtx: preReqCtx, cancel: func() {}, middlewareValues: map[any]any{}}
+		req := &liveRequest{path: path + "/" + sessionID + "/" + route, setupHeaders: &sessionHeaders{}, preReqCtx: preReqCtx, cancel: func() {}, middlewareValues: map[any]any{}}
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.SetRequestURI(req.path)
 		ctx.SetUserValue("session_id", sessionID)
@@ -262,12 +265,12 @@ func TestLiveSessionOwnershipFollowsTheClientSetting(t *testing.T) {
 	offer := []byte(`{"session":{"model":"gpt-live-1"},"transport":{"type":"webrtc","sdp":"offer"}}`)
 	gatewayOff := func(t *testing.T, store configstore.ConfigStore) *liveGateway {
 		g := newLiveOwnerTestGateway(t, store)
-		g.config.ClientConfig.EnforceVKObjectOwnership = false
+		libtest.SaveClientSettings(t, g.config, func(s *configstore.ClientConfig) { s.EnforceVKObjectOwnership = false })
 		return g
 	}
 	resolve := func(t *testing.T, g *liveGateway, vkID, sessionID string) (*fasthttp.RequestCtx, bool) {
 		t.Helper()
-		req := &liveRequest{path: path + "/" + sessionID + "/content", auth: &authHeaders{}, preReqCtx: liveCallerCtx(t, vkID), cancel: func() {}, middlewareValues: map[any]any{}}
+		req := &liveRequest{path: path + "/" + sessionID + "/content", setupHeaders: &sessionHeaders{}, preReqCtx: liveCallerCtx(t, vkID), cancel: func() {}, middlewareValues: map[any]any{}}
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.SetRequestURI(req.path)
 		ctx.SetUserValue("session_id", sessionID)
@@ -276,7 +279,7 @@ func TestLiveSessionOwnershipFollowsTheClientSetting(t *testing.T) {
 
 	store := &liveOwnerStore{}
 	g := gatewayOff(t, store)
-	admission, bifrostErr := g.admit(&authHeaders{}, liveCallerCtx(t, "vk-a"), map[any]any{}, path, target, "bf-off")
+	admission, bifrostErr := g.admit(&sessionHeaders{}, liveCallerCtx(t, "vk-a"), map[any]any{}, path, target, "bf-off")
 	require.Nil(t, bifrostErr)
 	t.Cleanup(admission.cancel)
 	created, _, bifrostErr := createLiveWebRTCSession(admission, offer, "bifrost offer")
@@ -285,14 +288,14 @@ func TestLiveSessionOwnershipFollowsTheClientSetting(t *testing.T) {
 	ctx, ok := resolve(t, g, "vk-b", created.Session.ID)
 	assert.True(t, ok, "another key reaches the session while the setting is off; body=%s", ctx.Response.Body())
 
-	g.config.ClientConfig.EnforceVKObjectOwnership = true
+	libtest.SaveClientSettings(t, g.config, func(s *configstore.ClientConfig) { s.EnforceVKObjectOwnership = true })
 	ctx, ok = resolve(t, g, "vk-b", created.Session.ID)
 	assert.False(t, ok, "another key is refused once the setting is on")
 	assert.Equal(t, fasthttp.StatusNotFound, ctx.Response.StatusCode(), "body=%s", ctx.Response.Body())
 
 	// No config store: a virtual-key session is refused at admission while the setting is off.
 	noStore := gatewayOff(t, nil)
-	admission, bifrostErr = noStore.admit(&authHeaders{}, liveCallerCtx(t, "vk-a"), map[any]any{}, path, target, "bf-off-nostore")
+	admission, bifrostErr = noStore.admit(&sessionHeaders{}, liveCallerCtx(t, "vk-a"), map[any]any{}, path, target, "bf-off-nostore")
 	if admission != nil {
 		t.Cleanup(admission.cancel)
 	}
@@ -301,33 +304,37 @@ func TestLiveSessionOwnershipFollowsTheClientSetting(t *testing.T) {
 
 	// A failed owner write ends the session while the setting is off.
 	failing := gatewayOff(t, &liveOwnerStore{upsertErr: errors.New("db down")})
-	admission, bifrostErr = failing.admit(&authHeaders{}, liveCallerCtx(t, "vk-a"), map[any]any{}, path, target, "bf-off-failing")
+	admission, bifrostErr = failing.admit(&sessionHeaders{}, liveCallerCtx(t, "vk-a"), map[any]any{}, path, target, "bf-off-failing")
 	require.Nil(t, bifrostErr)
 	t.Cleanup(admission.cancel)
 	_, _, bifrostErr = createLiveWebRTCSession(admission, offer, "bifrost offer")
 	require.NotNil(t, bifrostErr, "a session whose owner cannot be recorded is refused while the setting is off")
 }
 
-// A config save copies the whole client config in under Config.Mu while live routes read the
-// ownership setting. The read must take the same lock, or the race detector reports the two.
-func TestLiveSessionOwnershipReadIsOrderedWithConfigSaves(t *testing.T) {
+// TestLiveSessionOwnershipFollowsClientSettingsSaves checks that live routes read the ownership
+// setting while client settings are being saved, and follow the last save.
+func TestLiveSessionOwnershipFollowsClientSettingsSaves(t *testing.T) {
 	t.Parallel()
 
-	g := newLiveOwnerTestGateway(t, &liveOwnerStore{})
-	done := make(chan struct{})
+	g := &liveGateway{config: libtest.Config(t, nil, nil)}
+	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		for i := 0; i < 200; i++ {
-			updated := *g.config.ClientConfig
-			updated.EnforceVKObjectOwnership = i%2 == 0
-			g.config.Mu.Lock()
-			*g.config.ClientConfig = updated
-			g.config.Mu.Unlock()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = g.ownershipEnforced()
+			}
 		}
 	}()
-	for i := 0; i < 200; i++ {
-		_ = g.ownershipEnforced()
+	for i := range 6 {
+		on := i%2 == 0
+		libtest.SaveClientSettings(t, g.config, func(c *configstore.ClientConfig) { c.EnforceVKObjectOwnership = on })
+		assert.Equal(t, on, g.ownershipEnforced())
 	}
+	close(stop)
 	<-done
 }
 
@@ -349,7 +356,7 @@ func TestLiveSessionOwnerIsFoundUnderEveryLiveProvider(t *testing.T) {
 	}))
 	resolve := func(t *testing.T, vkID string) (*fasthttp.RequestCtx, bool) {
 		t.Helper()
-		req := &liveRequest{path: "/v1/live/sessions/live_custom/content", auth: &authHeaders{}, preReqCtx: liveCallerCtx(t, vkID), cancel: func() {}, middlewareValues: map[any]any{}}
+		req := &liveRequest{path: "/v1/live/sessions/live_custom/content", setupHeaders: &sessionHeaders{}, preReqCtx: liveCallerCtx(t, vkID), cancel: func() {}, middlewareValues: map[any]any{}}
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.SetRequestURI(req.path)
 		ctx.SetUserValue("session_id", "live_custom")
@@ -386,7 +393,7 @@ func TestLiveSessionOwnerSurvivesRemovalOfTheOpeningProvider(t *testing.T) {
 	}))
 	resolve := func(t *testing.T, vkID string) (*fasthttp.RequestCtx, bool) {
 		t.Helper()
-		req := &liveRequest{path: "/v1/live/sessions/live_orphaned/content", auth: &authHeaders{}, preReqCtx: liveCallerCtx(t, vkID), cancel: func() {}, middlewareValues: map[any]any{}}
+		req := &liveRequest{path: "/v1/live/sessions/live_orphaned/content", setupHeaders: &sessionHeaders{}, preReqCtx: liveCallerCtx(t, vkID), cancel: func() {}, middlewareValues: map[any]any{}}
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.SetRequestURI(req.path)
 		ctx.SetUserValue("session_id", "live_orphaned")
@@ -413,7 +420,7 @@ func TestLiveSessionIsRefusedWhenItsOwnerCannotBeRecorded(t *testing.T) {
 	open := func(t *testing.T) *liveAdmission {
 		t.Helper()
 		target := liveTarget{provider: &fakeLiveWebRTCProvider{}, providerKey: schemas.OpenAI, voiceModel: "gpt-live-1"}
-		admission, bifrostErr := g.admit(&authHeaders{}, liveCallerCtx(t, "vk-a"), map[any]any{}, path, target, "bf-refused")
+		admission, bifrostErr := g.admit(&sessionHeaders{}, liveCallerCtx(t, "vk-a"), map[any]any{}, path, target, "bf-refused")
 		if bifrostErr != nil {
 			t.Fatalf("admission refused: %d %s", *bifrostErr.StatusCode, bifrostErr.Error.Message)
 		}
@@ -451,7 +458,7 @@ func TestLiveSessionWithAVirtualKeyIsRefusedWithoutAConfigStore(t *testing.T) {
 	provider := &fakeLiveWebRTCProvider{}
 	target := liveTarget{provider: provider, providerKey: schemas.OpenAI, voiceModel: "gpt-live-1"}
 
-	admission, bifrostErr := g.admit(&authHeaders{}, liveCallerCtx(t, "vk-a"), map[any]any{}, path, target, "bf-nostore-vk-a")
+	admission, bifrostErr := g.admit(&sessionHeaders{}, liveCallerCtx(t, "vk-a"), map[any]any{}, path, target, "bf-nostore-vk-a")
 	if admission != nil {
 		t.Cleanup(admission.cancel)
 	}
@@ -461,7 +468,7 @@ func TestLiveSessionWithAVirtualKeyIsRefusedWithoutAConfigStore(t *testing.T) {
 	assert.Contains(t, bifrostErr.Error.Message, "config store")
 	assert.Nil(t, provider.body, "the provider was never asked to open the session")
 
-	admission, bifrostErr = g.admit(&authHeaders{}, liveCallerCtx(t, ""), map[any]any{}, path, target, "bf-nostore-none")
+	admission, bifrostErr = g.admit(&sessionHeaders{}, liveCallerCtx(t, ""), map[any]any{}, path, target, "bf-nostore-none")
 	require.Nil(t, bifrostErr, "a session opened with no virtual key is admitted without a config store")
 	t.Cleanup(admission.cancel)
 	created, _, bifrostErr := createLiveWebRTCSession(admission, []byte(`{"session":{"model":"gpt-live-1"},"transport":{"type":"webrtc","sdp":"offer"}}`), "bifrost offer")
@@ -539,6 +546,21 @@ func (splitKeysAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.
 		NetworkConfig:            schemas.DefaultNetworkConfig,
 		ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
 	}, nil
+}
+
+// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+func (splitKeysAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClient finds no MCP client: this account configures none.
+func (splitKeysAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (splitKeysAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
 }
 
 // allowedKeysPlugin narrows a request to the keys its virtual key may use, as governance does,
@@ -877,6 +899,21 @@ func (a twoLiveProvidersAccount) GetConfigForProvider(p schemas.ModelProvider) (
 	return a.splitKeysAccount.GetConfigForProvider(p)
 }
 
+// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+func (a twoLiveProvidersAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClient finds no MCP client: this account configures none.
+func (a twoLiveProvidersAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (a twoLiveProvidersAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
 // TestLiveControlProviderHonoursTheNamedProvider: a route that only carries a session id cannot
 // tell which provider opened the session, so the caller may name it as on other id-only routes.
 func TestLiveControlProviderHonoursTheNamedProvider(t *testing.T) {
@@ -887,7 +924,9 @@ func TestLiveControlProviderHonoursTheNamedProvider(t *testing.T) {
 	for _, tc := range []struct{ name, path, named, want, wantErr string }{
 		{"bare route defaults to openai", "/v1/live/sessions/live_1/attach", "", "openai", ""},
 		{"named custom provider on the bare route", "/v1/live/sessions/live_1/attach", "openai-custom", "openai-custom", ""},
-		{"integration prefix wins over the name", "/openai/v1/live/sessions/live_1/content", "openai-custom", "openai", ""},
+		{"named provider on the integration route", "/openai/v1/live/sessions/live_1/attach", "openai-custom", "openai-custom", ""},
+		{"integration route defaults to openai", "/openai/v1/live/sessions/live_1/content", "", "openai", ""},
+		{"unknown provider on the integration route", "/openai/v1/live/sessions/live_1/attach", "nope", "", "not configured"},
 		{"named provider without live support", "/v1/live/sessions/live_1/content", "anthropic", "", "does not support live sessions: anthropic"},
 		{"unknown provider", "/v1/live/sessions/live_1/content", "nope", "", "not configured"},
 	} {
@@ -915,6 +954,15 @@ func TestLiveControlProviderNameReadsQueryThenHeader(t *testing.T) {
 	assert.Equal(t, "openai", liveControlProviderName(ctx), "the query parameter wins over the header")
 }
 
+func TestLiveControlProviderNameFallsBackToTheAzureSDK(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetRequestURI("/openai/v1/live/sessions/live_1/attach")
+	ctx.Request.Header.SetUserAgent("AzureOpenAI/Python 1.109.1")
+	assert.Equal(t, "azure", liveControlProviderName(ctx))
+	ctx.Request.Header.Set("x-model-provider", "openai")
+	assert.Equal(t, "openai", liveControlProviderName(ctx), "a named provider wins over the user agent")
+}
+
 // BenchmarkLiveSessionControlRoute measures resolving a control route on an existing live session
 // (GET /v1/live/sessions/{id}/content) for a caller with a virtual key, against a real SQLite
 // config store: the route's provider resolution and the session ownership check.
@@ -929,13 +977,12 @@ func BenchmarkLiveSessionControlRoute(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer store.Close(context.Background())
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{},
-		Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
-			schemas.OpenAI: {Keys: []schemas.Key{{ID: "key-1", Name: "openai", Value: *schemas.NewSecretVar("sk-test"), Weight: 1, Models: []string{"gpt-live-1"}}}},
-		},
-		ConfigStore: store,
-	}
+	config := libtest.FileOnly(b, libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {{ID: "key-1", Name: "openai", Value: *schemas.NewSecretVar("sk-test"), Weight: 1, Models: []string{"gpt-live-1"}}},
+	})
+	config.ConfigStore = store
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: lib.NewBaseAccount(config), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
 	if err != nil {
 		b.Fatal(err)
@@ -947,7 +994,7 @@ func BenchmarkLiveSessionControlRoute(b *testing.B) {
 	// "on" is the default and runs the ownership lookup; "off" is client.enforce_vk_object_ownership: false.
 	for _, mode := range []string{"off", "on"} {
 		b.Run(mode, func(b *testing.B) {
-			config.ClientConfig.EnforceVKObjectOwnership = mode == "on"
+			libtest.SaveClientSettings(b, config, func(s *configstore.ClientConfig) { s.EnforceVKObjectOwnership = mode == "on" })
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -955,7 +1002,7 @@ func BenchmarkLiveSessionControlRoute(b *testing.B) {
 				preReqCtx.SetGrant(grant.New())
 				preReqCtx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-vk-a")
 				preReqCtx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, "sk-bf-vk-a"), nil, &schemas.EntityRef{ID: "vk-a", Name: "vk-a"}, nil, nil, nil, nil))
-				req := &liveRequest{path: path, auth: &authHeaders{}, preReqCtx: preReqCtx, cancel: func() {}, middlewareValues: map[any]any{}}
+				req := &liveRequest{path: path, setupHeaders: &sessionHeaders{}, preReqCtx: preReqCtx, cancel: func() {}, middlewareValues: map[any]any{}}
 				ctx := &fasthttp.RequestCtx{}
 				ctx.Request.SetRequestURI(path)
 				ctx.SetUserValue("session_id", "live_bench")

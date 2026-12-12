@@ -3,7 +3,10 @@ package objectstore
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"strings"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -11,8 +14,9 @@ import (
 type StoreType string
 
 const (
-	StoreTypeS3  StoreType = "s3"
-	StoreTypeGCS StoreType = "gcs"
+	StoreTypeS3    StoreType = "s3"
+	StoreTypeGCS   StoreType = "gcs"
+	StoreTypeAzure StoreType = "azure"
 )
 
 // Object formats accepted by Config.Format.
@@ -37,8 +41,9 @@ const (
 
 // Config holds the configuration for an object store.
 type Config struct {
-	Type   StoreType         `json:"type"` // "s3" or "gcs"
-	Bucket schemas.SecretVar `json:"bucket"`
+	ID     string            `json:"id,omitempty"` // Names this store on the log rows it holds; required once peers are configured.
+	Type   StoreType         `json:"type"`         // "s3", "gcs", or "azure"
+	Bucket schemas.SecretVar `json:"bucket"`       // Bucket name, or Azure container name.
 
 	// Common fields (apply to all store types)
 	Prefix   string `json:"prefix,omitempty"`   // Key prefix for all stored objects. Default: "bifrost".
@@ -47,9 +52,15 @@ type Config struct {
 	Format      string `json:"format,omitempty"`      // "json" (default) or "parquet".
 	Compression string `json:"compression,omitempty"` // "none", "gzip", "snappy" or "zstd".
 
+	// Endpoint is an S3-compatible endpoint or the Azure Blob service URL.
+	Endpoint *schemas.SecretVar `json:"endpoint,omitempty"`
+
+	// Azure fields (used when Type == "azure"). Omit ConnectionString to use
+	// DefaultAzureCredential with Endpoint instead.
+	ConnectionString *schemas.SecretVar `json:"connection_string,omitempty"`
+
 	// S3 fields (used when Type == "s3")
 	Region          *schemas.SecretVar `json:"region,omitempty"`
-	Endpoint        *schemas.SecretVar `json:"endpoint,omitempty"`
 	AccessKeyID     *schemas.SecretVar `json:"access_key_id,omitempty"`
 	SecretAccessKey *schemas.SecretVar `json:"secret_access_key,omitempty"`
 	SessionToken    *schemas.SecretVar `json:"session_token,omitempty"`
@@ -106,9 +117,15 @@ func (c *Config) gzipObjects() bool {
 	return c.Compress
 }
 
-// Validate rejects unknown formats and codecs, and combinations the backend
-// cannot serve.
+// Validate rejects unknown formats and codecs, combinations the backend cannot
+// serve, and an Azure config whose authentication cannot be resolved. It needs
+// no network, so callers run it before anything that does.
 func (c *Config) Validate() error {
+	if c.Type == StoreTypeAzure {
+		if err := c.validateAzureAuth(); err != nil {
+			return err
+		}
+	}
 	format := c.ResolvedFormat()
 	compression := c.ResolvedCompression()
 	switch format {
@@ -131,6 +148,35 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+// validateAzureAuth is the static part of the Azure constructor's checks: exactly one of connection_string
+// and endpoint selects the authentication mode, a connection string parses (the SDK parses it without
+// any network call), and an endpoint is an absolute http(s) URL. Reachability is left to the probe.
+func (c *Config) validateAzureAuth() error {
+	switch {
+	case c.ConnectionString != nil && c.Endpoint != nil:
+		return fmt.Errorf("objectstore: azure connection_string and endpoint are mutually exclusive")
+	case c.ConnectionString != nil:
+		connectionString := strings.TrimSpace(c.ConnectionString.GetValue())
+		if connectionString == "" {
+			return fmt.Errorf("objectstore: azure connection_string must resolve to a non-empty value")
+		}
+		if _, err := azblob.NewClientFromConnectionString(connectionString, nil); err != nil {
+			return fmt.Errorf("objectstore: azure connection_string is invalid: %w", err)
+		}
+	case c.Endpoint != nil:
+		endpoint := strings.TrimSpace(c.Endpoint.GetValue())
+		if endpoint == "" {
+			return fmt.Errorf("objectstore: azure endpoint must resolve to a non-empty Blob service URL when using DefaultAzureCredential")
+		}
+		if u, err := url.Parse(endpoint); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return fmt.Errorf("objectstore: azure endpoint %q must be an absolute Blob service URL such as https://account.blob.core.windows.net", endpoint)
+		}
+	default:
+		return fmt.Errorf("objectstore: azure needs connection_string, or endpoint for DefaultAzureCredential")
+	}
+	return nil
+}
+
 // NewObjectStore creates the appropriate ObjectStore implementation based on config type.
 func NewObjectStore(ctx context.Context, cfg *Config, logger schemas.Logger) (ObjectStore, error) {
 	if cfg == nil {
@@ -145,6 +191,8 @@ func NewObjectStore(ctx context.Context, cfg *Config, logger schemas.Logger) (Ob
 		return NewS3ObjectStore(ctx, cfg, logger)
 	case StoreTypeGCS:
 		return NewGCSObjectStore(ctx, cfg, logger)
+	case StoreTypeAzure:
+		return NewAzureObjectStore(ctx, cfg, logger)
 	default:
 		return nil, fmt.Errorf("objectstore: unsupported type %q", cfg.Type)
 	}

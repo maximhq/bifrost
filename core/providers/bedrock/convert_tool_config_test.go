@@ -688,50 +688,115 @@ func TestConvertChatParameters_ResponseFormatWithPinnedServerTool_NoConflictingC
 	}
 }
 
-// TestConvertInferenceConfig_GLMSkipsStopSequences locks in the fix for the
-// user-reported 400 ("This model doesn't support the stopSequences field"):
-// GLM models on Bedrock reject inferenceConfig.stopSequences, so we omit it
-// for them while keeping it for every other model family.
-func TestConvertInferenceConfig_GLMSkipsStopSequences(t *testing.T) {
+// converseStopSequenceCases lists models probed live against bedrock-runtime
+// Converse in us-east-1 with inferenceConfig.stopSequences set. Most newer
+// families 400 with "This model doesn't support the stopSequences field".
+var converseStopSequenceCases = []struct {
+	model   string
+	accepts bool
+}{
+	{"anthropic.claude-sonnet-4", true},
+	{"us.anthropic.claude-opus-4-8", true},
+	{"us.amazon.nova-pro-v1:0", true},
+	{"us.amazon.nova-2-lite-v1:0", true},
+	{"meta.llama3-70b-instruct-v1:0", true},
+	{"us.meta.llama4-maverick-17b-instruct-v1:0", true},
+	{"us.deepseek.r1-v1:0", true},
+	{"mistral.mistral-7b-instruct-v0:2", true},
+	{"mistral.mixtral-8x7b-instruct-v0:1", true},
+	{"mistral.mistral-large-2402-v1:0", true},
+	{"mistral.mistral-small-2402-v1:0", true},
+	{"us.mistral.pixtral-large-2502-v1:0", true},
+	{"us.writer.palmyra-x5-v1:0", true},
+	{"deepseek.v3.2", false},
+	{"us.deepseek.v3.2", false},
+	{"zai.glm-5", false},
+	{"qwen.qwen3-32b-v1:0", false},
+	{"google.gemma-3-12b-it", false},
+	{"minimax.minimax-m2.5", false},
+	{"moonshotai.kimi-k2.5", false},
+	{"nvidia.nemotron-super-3-120b", false},
+	{"openai.gpt-oss-120b-1:0", false},
+	{"us.openai.gpt-6-luna", false},
+	{"us.xai.grok-4.6", false},
+	{"mistral.mistral-large-3-675b-instruct", false},
+	{"mistral.devstral-2-123b", false},
+	{"mistral.voxtral-small-24b-2507", false},
+	{"writer.palmyra-vision-7b", false},
+}
+
+// TestConvertInferenceConfig_StopSequencesByFamily pins which Converse models
+// keep stopSequences on the chat path; the rest would 400 if it were sent.
+func TestConvertInferenceConfig_StopSequencesByFamily(t *testing.T) {
 	params := &schemas.ChatParameters{
 		MaxCompletionTokens: schemas.Ptr(12000),
 		Stop:                []string{"hi"},
 	}
-
-	glm := convertInferenceConfig(params, schemas.ResolveModelCaps(schemas.Bedrock, "zai.glm-5"))
-	if glm.StopSequences != nil {
-		t.Fatalf("expected StopSequences to be omitted for GLM, got %v", glm.StopSequences)
-	}
-	// Other inference params must still pass through.
-	if glm.MaxTokens == nil || *glm.MaxTokens != 12000 {
-		t.Fatalf("expected MaxTokens to be preserved, got %v", glm.MaxTokens)
-	}
-
-	other := convertInferenceConfig(params, schemas.ResolveModelCaps(schemas.Bedrock, "anthropic.claude-sonnet-4"))
-	if len(other.StopSequences) != 1 || other.StopSequences[0] != "hi" {
-		t.Fatalf("expected StopSequences to be preserved for non-GLM, got %v", other.StopSequences)
+	for _, tc := range converseStopSequenceCases {
+		t.Run(tc.model, func(t *testing.T) {
+			cfg := convertInferenceConfig(params, schemas.ResolveModelCaps(schemas.Bedrock, tc.model))
+			if got := len(cfg.StopSequences) == 1 && cfg.StopSequences[0] == "hi"; got != tc.accepts {
+				t.Fatalf("stopSequences sent = %v, want %v (got %v)", got, tc.accepts, cfg.StopSequences)
+			}
+			// Other inference params must still pass through.
+			if cfg.MaxTokens == nil || *cfg.MaxTokens != 12000 {
+				t.Fatalf("expected MaxTokens to be preserved, got %v", cfg.MaxTokens)
+			}
+		})
 	}
 }
 
-// TestToBedrockResponsesRequest_GLMSkipsStopSequences verifies the Responses
-// path (where `stop` arrives via ExtraParams) also drops stopSequences for GLM.
-func TestToBedrockResponsesRequest_GLMSkipsStopSequences(t *testing.T) {
+// TestToBedrockResponsesRequest_StopSequencesByFamily covers the Responses path
+// (the one /anthropic/v1/messages takes), where `stop` arrives via ExtraParams.
+func TestToBedrockResponsesRequest_StopSequencesByFamily(t *testing.T) {
+	for _, tc := range converseStopSequenceCases {
+		t.Run(tc.model, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Bedrock,
+				Model:    tc.model,
+				Input:    []schemas.ResponsesMessage{glmUserMessage("hello")},
+				Params: &schemas.ResponsesParameters{
+					MaxOutputTokens: schemas.Ptr(32000),
+					ExtraParams:     map[string]interface{}{"stop": []string{"hi"}},
+				},
+			}
+			bedrockReq, err := ToBedrockResponsesRequest(ctx, req)
+			if err != nil {
+				t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+			}
+			got := bedrockReq.InferenceConfig != nil && len(bedrockReq.InferenceConfig.StopSequences) == 1
+			if got != tc.accepts {
+				t.Fatalf("stopSequences sent = %v, want %v", got, tc.accepts)
+			}
+		})
+	}
+}
+
+// TestToBedrockResponsesRequest_StopSequencesFollowAliasModelName checks that an
+// alias with an opaque wire id is gated on its canonical model_name. The opaque
+// id alone would omit stopSequences, so keeping them proves model_name decided.
+func TestToBedrockResponsesRequest_StopSequencesFollowAliasModelName(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+		Key:    "team-claude",
+		Config: &schemas.AliasConfig{ModelID: "abc12xyz", ModelName: schemas.Ptr("anthropic.claude-sonnet-4")},
+	})
 	req := &schemas.BifrostResponsesRequest{
-		Model: "zai.glm-5",
-		Input: []schemas.ResponsesMessage{glmUserMessage("hello")},
+		Provider: schemas.Bedrock,
+		Model:    "abc12xyz",
+		Input:    []schemas.ResponsesMessage{glmUserMessage("hello")},
 		Params: &schemas.ResponsesParameters{
 			MaxOutputTokens: schemas.Ptr(32000),
 			ExtraParams:     map[string]interface{}{"stop": []string{"hi"}},
 		},
 	}
-
 	bedrockReq, err := ToBedrockResponsesRequest(ctx, req)
 	if err != nil {
 		t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
 	}
-	if bedrockReq.InferenceConfig != nil && bedrockReq.InferenceConfig.StopSequences != nil {
-		t.Fatalf("expected StopSequences to be omitted for GLM, got %v", bedrockReq.InferenceConfig.StopSequences)
+	if bedrockReq.InferenceConfig == nil || len(bedrockReq.InferenceConfig.StopSequences) != 1 || bedrockReq.InferenceConfig.StopSequences[0] != "hi" {
+		t.Fatalf("expected exactly one StopSequence for an alias of anthropic.claude-sonnet-4, got %+v", bedrockReq.InferenceConfig)
 	}
 }
 
@@ -1060,7 +1125,9 @@ func convertBedrockToolSchema(t *testing.T, path string, ctx *schemas.BifrostCon
 // Bedrock forwards toolSpec.inputSchema to Claude, which rejects oneOf/anyOf/allOf
 // at the root ("input_schema does not support oneOf, allOf, or anyOf at the top
 // level"), so the Chat and Responses builders flatten it the way the Anthropic
-// provider does. Non-Claude Converse models accept root compositions and keep them.
+// provider does. Other Converse models keep a root composition only when they accept one
+// (supports_root_schema_composition, falling back to gpt-5 and later); Nova answers 424 to
+// one and Kimi K2.5 invents arguments, so the rest get it flattened.
 func TestConverseToolSchemaRootCompositionClaude(t *testing.T) {
 	for _, path := range []string{"chat", "responses"} {
 		t.Run(path+"/claude_root_oneOf_flattened", func(t *testing.T) {
@@ -1120,18 +1187,74 @@ func TestConverseToolSchemaRootCompositionClaude(t *testing.T) {
 			}
 		})
 
-		for _, model := range []string{"us.amazon.nova-pro-v1:0", "us.meta.llama4-maverick-17b-instruct-v1:0", "qwen.qwen3-32b-v1:0"} {
-			t.Run(path+"/non_claude_keeps_root_oneOf/"+model, func(t *testing.T) {
+		for _, model := range []string{"us.openai.gpt-5.6-luna", "us.openai.gpt-6-luna"} {
+			t.Run(path+"/accepting_model_keeps_root_oneOf/"+model, func(t *testing.T) {
 				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 				schema, err := convertBedrockToolSchema(t, path, ctx, model, mustToolSchema(t, codexRootOneOfSchema))
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
 				if branches, _ := schema["oneOf"].([]any); len(branches) != 2 {
-					t.Fatalf("non-Claude model must receive the root oneOf unchanged, got %v", schema)
+					t.Fatalf("a model that accepts a root union must receive it unchanged, got %v", schema)
+				}
+				if _, ok := schema["properties"]; ok {
+					t.Fatalf("no empty properties may sit beside the root union, got %v", schema)
 				}
 			})
 		}
+
+		for _, model := range []string{"us.amazon.nova-pro-v1:0", "us.amazon.nova-lite-v1:0", "moonshotai.kimi-k2.5", "us.meta.llama4-maverick-17b-instruct-v1:0", "qwen.qwen3-32b-v1:0"} {
+			t.Run(path+"/non_claude_root_oneOf_flattened/"+model, func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				params := mustToolSchema(t, codexRootOneOfSchema)
+				schema, err := convertBedrockToolSchema(t, path, ctx, model, params)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if _, ok := schema["oneOf"]; ok {
+					t.Fatalf("root oneOf must be flattened for %s, got %v", model, schema)
+				}
+				properties, _ := schema["properties"].(map[string]any)
+				for _, name := range []string{"mode", "name", "id"} {
+					if _, ok := properties[name]; !ok {
+						t.Fatalf("expected merged property %q, got %v", name, properties)
+					}
+				}
+				if len(params.OneOf) != 2 {
+					t.Fatalf("caller-owned schema was mutated: oneOf has %d branches", len(params.OneOf))
+				}
+			})
+		}
+
+		t.Run(path+"/union_beside_root_properties_is_sent_as_declared", func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			schema, err := convertBedrockToolSchema(t, path, ctx, "us.amazon.nova-pro-v1:0",
+				mustToolSchema(t, `{"type":"object","properties":{"query":{"type":"string"}},"anyOf":[{"type":"object","minProperties":1}],"required":["query"]}`))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if branches, _ := schema["anyOf"].([]any); len(branches) != 1 {
+				t.Fatalf("a union beside root properties must be kept, got %v", schema)
+			}
+		})
+
+		t.Run(path+"/datasheet_row_keeps_root_oneOf", func(t *testing.T) {
+			schemas.SetCapabilityResolver(func(_ schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+				if model == "us.amazon.nova-pro-v1:0" {
+					return &schemas.ModelCapabilities{SupportsRootSchemaComposition: new(true)}
+				}
+				return nil
+			})
+			t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			schema, err := convertBedrockToolSchema(t, path, ctx, "us.amazon.nova-pro-v1:0", mustToolSchema(t, codexRootOneOfSchema))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if branches, _ := schema["oneOf"].([]any); len(branches) != 2 {
+				t.Fatalf("a true datasheet row must keep the root union, got %v", schema)
+			}
+		})
 
 		t.Run(path+"/claude_too_complex_is_bad_request", func(t *testing.T) {
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -1470,4 +1593,275 @@ func BenchmarkConverseParallelToolCalls(b *testing.B) {
 			}
 		})
 	}
+}
+
+// converseToolStrict returns toolConfig.tools[i].toolSpec.strict as it goes on
+// the Converse wire, so a field the struct cannot carry fails the assertion.
+func converseToolStrict(t *testing.T, out *BedrockConverseRequest, i int) (value, present bool) {
+	t.Helper()
+	if out == nil || out.ToolConfig == nil {
+		t.Fatalf("expected a toolConfig, got %+v", out)
+	}
+	raw, err := json.Marshal(out.ToolConfig)
+	if err != nil {
+		t.Fatalf("marshal toolConfig: %v", err)
+	}
+	res := providerUtils.GetJSONField(raw, fmt.Sprintf("tools.%d.toolSpec.strict", i))
+	return res.Bool(), res.Exists()
+}
+
+// strictWeatherSchema is a schema Bedrock accepts under strict tool use:
+// every property required and additionalProperties false.
+func strictWeatherSchema() *schemas.ToolFunctionParameters {
+	return &schemas.ToolFunctionParameters{
+		Type: "object",
+		Properties: schemas.NewOrderedMapFromPairs(
+			schemas.KV("city", schemas.NewOrderedMapFromPairs(schemas.KV("type", "string"))),
+		),
+		Required:             []string{"city"},
+		AdditionalProperties: &schemas.AdditionalPropertiesStruct{AdditionalPropertiesBool: schemas.Ptr(false)},
+	}
+}
+
+// TestToBedrockChatCompletionRequest_ForwardsToolStrict covers /v1/chat/completions
+// to Claude on Bedrock: Converse ToolSpecification has a strict member ("Flag to
+// enable structured output enforcement on a tool usage response",
+// https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolSpecification.html),
+// so function.strict must reach toolSpec.strict instead of being dropped.
+// strict:false is the default and stays off the wire, so a client that never
+// asked for enforcement (Codex flags every tool false) sends the pre-strict
+// bytes even to a profile without structured outputs, such as in.anthropic
+// Claude Haiku 4.5; an explicit true is forwarded for Bedrock to accept or 400.
+func TestToBedrockChatCompletionRequest_ForwardsToolStrict(t *testing.T) {
+	tests := []struct {
+		name        string
+		model       string
+		strict      *bool
+		wantPresent bool
+		wantValue   bool
+	}{
+		{"claude strict true", "global.anthropic.claude-sonnet-4-6", schemas.Ptr(true), true, true},
+		{"claude strict false omitted", "global.anthropic.claude-sonnet-4-6", schemas.Ptr(false), false, false},
+		{"claude strict unset", "global.anthropic.claude-sonnet-4-6", nil, false, false},
+		{"in.anthropic haiku 4.5 strict false omitted", "in.anthropic.claude-haiku-4-5-20251001-v1:0", schemas.Ptr(false), false, false},
+		{"in.anthropic haiku 4.5 strict true forwarded", "in.anthropic.claude-haiku-4-5-20251001-v1:0", schemas.Ptr(true), true, true},
+		{"non-Anthropic model drops strict", "meta.llama3-3-70b-instruct-v1:0", schemas.Ptr(true), false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := &schemas.BifrostChatRequest{
+				Provider: schemas.Bedrock,
+				Model:    tt.model,
+				Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Weather in Paris?")}}},
+				Params: &schemas.ChatParameters{Tools: []schemas.ChatTool{{
+					Type: schemas.ChatToolTypeFunction,
+					Function: &schemas.ChatToolFunction{
+						Name:       "get_weather",
+						Parameters: strictWeatherSchema(),
+						Strict:     tt.strict,
+					},
+				}}},
+			}
+			out, err := ToBedrockChatCompletionRequest(ctx, req)
+			if err != nil {
+				t.Fatalf("ToBedrockChatCompletionRequest failed: %v", err)
+			}
+			got, present := converseToolStrict(t, out, 0)
+			if present != tt.wantPresent || got != tt.wantValue {
+				t.Errorf("toolSpec.strict = (present=%v, value=%v), want (present=%v, value=%v)", present, got, tt.wantPresent, tt.wantValue)
+			}
+		})
+	}
+}
+
+// TestToBedrockResponsesRequest_ForwardsToolStrict is the /v1/responses (and Go
+// SDK) twin of TestToBedrockChatCompletionRequest_ForwardsToolStrict.
+func TestToBedrockResponsesRequest_ForwardsToolStrict(t *testing.T) {
+	tests := []struct {
+		name        string
+		model       string
+		strict      *bool
+		wantPresent bool
+		wantValue   bool
+	}{
+		{"claude strict true", "global.anthropic.claude-sonnet-4-6", schemas.Ptr(true), true, true},
+		{"claude strict false omitted", "global.anthropic.claude-sonnet-4-6", schemas.Ptr(false), false, false},
+		{"claude strict unset", "global.anthropic.claude-sonnet-4-6", nil, false, false},
+		{"in.anthropic haiku 4.5 strict false omitted", "in.anthropic.claude-haiku-4-5-20251001-v1:0", schemas.Ptr(false), false, false},
+		{"in.anthropic haiku 4.5 strict true forwarded", "in.anthropic.claude-haiku-4-5-20251001-v1:0", schemas.Ptr(true), true, true},
+		{"non-Anthropic model drops strict", "meta.llama3-3-70b-instruct-v1:0", schemas.Ptr(true), false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Bedrock,
+				Model:    tt.model,
+				Input: []schemas.ResponsesMessage{{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Weather in Paris?")},
+				}},
+				Params: &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{
+					Type: schemas.ResponsesToolTypeFunction,
+					Name: schemas.Ptr("get_weather"),
+					ResponsesToolFunction: &schemas.ResponsesToolFunction{
+						Parameters: strictWeatherSchema(),
+						Strict:     tt.strict,
+					},
+				}}},
+			}
+			out, err := ToBedrockResponsesRequest(ctx, req)
+			if err != nil {
+				t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+			}
+			got, present := converseToolStrict(t, out, 0)
+			if present != tt.wantPresent || got != tt.wantValue {
+				t.Errorf("toolSpec.strict = (present=%v, value=%v), want (present=%v, value=%v)", present, got, tt.wantPresent, tt.wantValue)
+			}
+		})
+	}
+}
+
+// TestBedrockConverseIngress_ToolStrictRoundTrip covers the native
+// /bedrock/model/{modelId}/converse route: AWS's own strict tool example must
+// keep toolSpec.strict through ingress decode, the neutral request, and egress.
+func TestBedrockConverseIngress_ToolStrictRoundTrip(t *testing.T) {
+	body := `{
+		"messages": [{"role": "user", "content": [{"text": "What's the weather like in New York?"}]}],
+		"toolConfig": {
+			"tools": [{"toolSpec": {
+				"name": "get_weather",
+				"description": "Get the current weather for a specified location",
+				"strict": true,
+				"inputSchema": {"json": {"type": "object", "properties": {"location": {"type": "string"}}, "required": ["location"], "additionalProperties": false}}
+			}}]
+		}
+	}`
+	var converseReq BedrockConverseRequest
+	if err := json.Unmarshal([]byte(body), &converseReq); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	converseReq.ModelID = "bedrock/global.anthropic.claude-sonnet-4-6"
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+	if err != nil {
+		t.Fatalf("ingress: %v", err)
+	}
+	if len(bifrostReq.Params.Tools) != 1 || bifrostReq.Params.Tools[0].ResponsesToolFunction == nil {
+		t.Fatalf("expected one function tool, got %+v", bifrostReq.Params.Tools)
+	}
+	if s := bifrostReq.Params.Tools[0].ResponsesToolFunction.Strict; s == nil || !*s {
+		t.Errorf("ingress ResponsesToolFunction.Strict = %v, want true", s)
+	}
+
+	bifrostReq.Provider = schemas.Bedrock
+	out, err := ToBedrockResponsesRequest(ctx, bifrostReq)
+	if err != nil {
+		t.Fatalf("egress: %v", err)
+	}
+	if got, present := converseToolStrict(t, out, 0); !present || !got {
+		t.Errorf("egress toolSpec.strict = (present=%v, value=%v), want (present=true, value=true)", present, got)
+	}
+}
+
+// BenchmarkConverseToolStrict measures the chat egress with and without tool
+// strict flags. Forwarding reuses the inbound pointer and resolves the model
+// family once per request, so a flagged request costs at most one extra
+// allocation however many tools carry the flag.
+func BenchmarkConverseToolStrict(b *testing.B) {
+	for _, bc := range []struct {
+		name   string
+		strict *bool
+		tools  int
+	}{
+		{"strict_unset", nil, 1},
+		{"strict_true", schemas.Ptr(true), 1},
+		{"strict_unset_30_tools", nil, 30},
+		{"strict_false_30_tools", schemas.Ptr(false), 30},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			params := &schemas.ChatParameters{}
+			for i := range bc.tools {
+				params.Tools = append(params.Tools, schemas.ChatTool{
+					Type:     schemas.ChatToolTypeFunction,
+					Function: &schemas.ChatToolFunction{Name: fmt.Sprintf("tool_%d", i), Parameters: strictWeatherSchema(), Strict: bc.strict},
+				})
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				req := &schemas.BifrostChatRequest{
+					Provider: schemas.Bedrock,
+					Model:    "global.anthropic.claude-sonnet-4-6",
+					Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Weather in Paris?")}}},
+					Params:   params,
+				}
+				if _, err := ToBedrockChatCompletionRequest(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// TestBedrockToolSpecPreservesExplicitEmptyRequired checks that an explicit required: []
+// reaches toolSpec.inputSchema.json on both Converse routes, which serialize the tool
+// schema verbatim.
+func TestBedrockToolSpecPreservesExplicitEmptyRequired(t *testing.T) {
+	newParams := func(t *testing.T) *schemas.ToolFunctionParameters {
+		var params schemas.ToolFunctionParameters
+		if err := schemas.Unmarshal([]byte(`{"type":"object","properties":{},"required":[],"additionalProperties":false}`), &params); err != nil {
+			t.Fatal(err)
+		}
+		return &params
+	}
+	assertRequired := func(t *testing.T, req *BedrockConverseRequest) {
+		if req.ToolConfig == nil || len(req.ToolConfig.Tools) != 1 || req.ToolConfig.Tools[0].ToolSpec == nil {
+			t.Fatalf("expected one toolSpec, got %+v", req.ToolConfig)
+		}
+		if got := string(req.ToolConfig.Tools[0].ToolSpec.InputSchema.JSON); !strings.Contains(got, `"required":[]`) {
+			t.Fatalf("inputSchema.json lost required: []: %s", got)
+		}
+	}
+
+	t.Run("chat", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req, err := ToBedrockChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+			Provider: schemas.Bedrock,
+			Model:    "global.anthropic.claude-sonnet-4-6",
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Take a screenshot.")}}},
+			Params: &schemas.ChatParameters{
+				Tools: []schemas.ChatTool{{
+					Type:     schemas.ChatToolTypeFunction,
+					Function: &schemas.ChatToolFunction{Name: "take_screenshot", Parameters: newParams(t)},
+				}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertRequired(t, req)
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req, err := ToBedrockResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock,
+			Model:    "global.anthropic.claude-sonnet-4-6",
+			Input:    []schemas.ResponsesMessage{glmUserMessage("Take a screenshot.")},
+			Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{{
+					Type:                  schemas.ResponsesToolTypeFunction,
+					Name:                  schemas.Ptr("take_screenshot"),
+					ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: newParams(t)},
+				}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertRequired(t, req)
+	})
 }

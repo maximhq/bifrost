@@ -1,4 +1,4 @@
-// Unit tests for the inline scripts in bifrost-api-management.postman_collection.json.
+// Unit tests for the inline scripts in the API management and provider collections.
 // Run directly: `node collection-scripts.test.mjs`.
 // No test framework needed (the tests/e2e/api dir has no test runner configured).
 //
@@ -300,18 +300,41 @@ test("proxy teardown is skipped in the unauthenticated pass, which stored nothin
   assert.strictEqual(ctx.state.skipped, true, "expected skipRequest()");
 });
 
+test("proxy teardown is skipped when no snapshot was taken, since the folder made no writes", () => {
+  const ctx = run(disableProxyPrerequest, { variables: { admin_auth_header: "Bearer x" } });
+  assert.strictEqual(ctx.state.skipped, true, "expected skipRequest() without proxy_original_config");
+});
+
 test("proxy teardown runs in the authenticated pass and disables the proxy for every surface", () => {
-  for (const variables of [{ admin_auth_header: "Bearer x" }, { setup_token: "t" }]) {
+  const proxy_original_config = JSON.stringify({ enabled: false });
+  for (const variables of [{ admin_auth_header: "Bearer x", proxy_original_config }, { setup_token: "t", proxy_original_config }]) {
     const ctx = run(disableProxyPrerequest, { variables });
     assert.strictEqual(ctx.state.skipped, false, `unexpected skipRequest() for ${JSON.stringify(variables)}`);
   }
   const proxyFolder = collection.item.find((f) => f.name === "Proxy");
   const teardown = proxyFolder.item.find((i) => i.name === "Teardown - Disable Proxy Config");
-  assert.strictEqual(proxyFolder.item.at(-1), teardown, "teardown must be the folder's last request");
+  const writes = proxyFolder.item.filter((i) => i.request.method === "PUT");
+  assert.strictEqual(writes.at(-1).name, "Update Proxy Config (restore original)", "the restore must be the folder's last write");
   const body = JSON.parse(teardown.request.body.raw);
   assert.strictEqual(body.enabled, false);
   assert.strictEqual(body.enable_for_inference, false);
   assert.strictEqual(body.enable_for_api, false);
+});
+
+// GET answers "<redacted>" for a stored password, and PUT takes that marker as "keep the
+// stored password" while an absent one stores an empty password. The restore can only put
+// back the password if no earlier write in the folder replaced it.
+test("every proxy write in the authenticated pass keeps the stored password", () => {
+  const proxyFolder = collection.item.find((f) => f.name === "Proxy");
+  const snapshot = JSON.stringify({ enabled: true, type: "http", url: "http://corp:3128", username: "u", password: "<redacted>", timeout: 30, enable_for_scim: false, enable_for_inference: true, enable_for_api: true });
+  for (const item of proxyFolder.item.filter((i) => i.request.method === "PUT")) {
+    const ctx = sandbox({ variables: { admin_auth_header: "Bearer x", proxy_original_config: snapshot } });
+    ctx.pm.request.body.raw = item.request.body.raw;
+    const prerequest = (item.event || []).find((e) => e.listen === "prerequest");
+    if (prerequest) new Function("pm", prerequest.script.exec.join("\n"))(ctx.pm);
+    const body = JSON.parse(ctx.pm.request.body.raw.replace(/\{\{[^}]+\}\}/g, "x"));
+    assert.strictEqual(body.password, "<redacted>", `${item.name} does not keep the stored password: ${ctx.pm.request.body.raw}`);
+  }
 });
 
 // ── Governance - VK Allow All Providers / per-provider catalog counts ─────────
@@ -824,13 +847,14 @@ test("redaction matrix covers every provider-specific SecretVar field", () => {
       const ref = redactionUrlFields.has(`${type}.${field}`) ? redactionUrlRef : redactionRef;
       assert.strictEqual(fixture.key[property][field], ref, `${type}.${field}`);
     }
-    if (structBody(type).includes("*BedrockEndpoints")) {
-      for (const field of secretFields("BedrockEndpoints")) {
-        assert.strictEqual(fixture.key[property].endpoints[field], redactionRef, `${type}.endpoints.${field}`);
+    const endpoints = structBody(type).match(/\*(\w+Endpoints)\s+`json:"endpoints[,"]/);
+    if (endpoints) {
+      for (const field of secretFields(endpoints[1])) {
+        assert.strictEqual(fixture.key[property].endpoints?.[field], redactionRef, `${type}.endpoints.${field}`);
       }
     }
   }
-  for (const [provider, type] of [["azure", "AzureAliasCfg"], ["vertex", "VertexAliasCfg"], ["bedrock", "BedrockAliasCfg"]]) {
+  for (const [provider, type] of [["azure", "AzureAliasCfg"], ["vertex", "VertexAliasCfg"], ["bedrock", "BedrockAliasCfg"], ["baseten", "BasetenAliasCfg"]]) {
     const fixture = redactionFixtures.find((f) => f.provider === provider);
     for (const field of secretFields(type)) assert.strictEqual(fixture.key.aliases.probe[field], redactionRef, `${type}.${field}`);
   }
@@ -1133,6 +1157,305 @@ test("routing-wiring: a trail check resolves run variables in the lines it expec
   };
   assert.throws(() => new Function("pm", probe)(pm), /should not contain/, "an absent line naming {{run_id}} was not resolved before the check");
 });
+
+// Exercise provider-harness assertions with valid and misleading wire responses.
+// A no-op expect chain would hide these regressions, so this sandbox evaluates
+// the small Chai subset used by the scripts and records real assertion failures.
+function streamExpect(actual, message) {
+  let negate = false;
+  const chain = new Proxy({}, {
+    get(_, key) {
+      if (["to", "be", "at"].includes(key)) return chain;
+      if (key === "not") { negate = !negate; return chain; }
+      const checks = {
+        equal: (expected) => actual === expected,
+        include: (expected) => actual.includes(expected),
+        above: (expected) => actual > expected,
+        below: (expected) => actual < expected,
+        least: (expected) => actual >= expected,
+      };
+      assert.ok(key in checks, `unsupported assertion: ${String(key)}`);
+      return (expected) => assert.ok(negate ? !checks[key](expected) : checks[key](expected), message);
+    },
+  });
+  return chain;
+}
+
+const providerHarness = JSON.parse(readFileSync(join(here, "provider-harness.json"), "utf8"));
+const idleFolder = providerHarness.item.find((f) => f.name.includes("Stream idle timeout excludes consumer processing"));
+assert.ok(idleFolder, "stream idle regression folder missing");
+function runStreamAssertion(index, responseBody, responseCode = 200, responseTime = 3000, contentType = "text/event-stream") {
+  const ctx = sandbox({ responseBody, responseCode });
+  ctx.pm.expect = streamExpect;
+  ctx.pm.response.headers = { get: (name) => name.toLowerCase() === "content-type" ? contentType : null };
+  ctx.pm.response.responseTime = responseTime;
+  new Function("pm", listenScript(idleFolder.item[index], "test"))(ctx.pm);
+  assert.ok(ctx.state.tests.length > 0, "script registered no assertions");
+  return ctx.state.tests.every((t) => t.passed);
+}
+
+const idleChunk = (content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`;
+const idleReceipt = {
+  version: 1,
+  paused_in_provider_post_hook: true,
+  idle_timeout_ms: 1000,
+  pause_ms: 3000,
+  second_chunk_ready_before_resume: true,
+};
+const beforePause = `data: ${JSON.stringify({
+  choices: [{ delta: { content: "before-pause" } }],
+  extra_fields: { raw_response: { stream_idle_pause_fixture: idleReceipt } },
+})}\n\n`;
+const afterPause = idleChunk("after-pause");
+const doneMarker = "data: [DONE]\n\n";
+const completePauseStream = beforePause + afterPause + doneMarker;
+
+test("idle harness accepts both chunks followed by completion", () => {
+  for (const separator of ["\n", "\r\n", "\r"]) {
+    assert.strictEqual(runStreamAssertion(0, completePauseStream.replaceAll("\n", separator)), true);
+  }
+});
+test("idle harness accepts multiline data in a complete content frame", () => {
+  const multiline = completePauseStream.replace('"choices":[', '"choices":\ndata: [');
+  assert.strictEqual(runStreamAssertion(0, multiline), true);
+});
+test("idle harness rejects an unterminated completion frame", () => {
+  for (const tail of ["data: [DONE]", "data: [DONE]\n"]) {
+    assert.strictEqual(runStreamAssertion(0, beforePause + afterPause + tail), false);
+  }
+});
+test("idle harness rejects a shortened fixture idle window", () => {
+  for (const [idle, pause] of [[1, 3], [999, 3000]]) {
+    const shortened = completePauseStream.replace('"idle_timeout_ms":1000', '"idle_timeout_ms":' + idle).replace('"pause_ms":3000', '"pause_ms":' + pause);
+    assert.strictEqual(runStreamAssertion(0, shortened), false);
+  }
+});
+for (const [name, body] of [
+  ["completion before the second chunk", beforePause + doneMarker + afterPause],
+  ["data after completion", completePauseStream + idleChunk("")],
+  ["duplicate completion", completePauseStream + doneMarker],
+  ["missing completion", beforePause + afterPause],
+]) {
+  test(`idle harness rejects ${name}`, () => assert.strictEqual(runStreamAssertion(0, body), false));
+}
+
+const terminalError = 'event: error\ndata: {"type":"error","error":{"message":"terminal failure","code":"bifrost_terminal_error_fixture"}}\n\n';
+const fakeErrorComment = ': terminal failure bifrost_terminal_error_fixture\n\n';
+const completedEvent = 'event: response.completed\ndata: {"type":"response.completed"}\n\n';
+test("terminal error harness accepts a structured gateway error", () => {
+  assert.strictEqual(runStreamAssertion(1, terminalError), true);
+  assert.strictEqual(runStreamAssertion(1, terminalError.replaceAll("\n", "\r\n")), true);
+});
+test("terminal error harness joins multiline SSE data", () => {
+  assert.strictEqual(runStreamAssertion(1, terminalError.replace(',"error"', ',\ndata: "error"')), true);
+});
+for (const [name, body] of [
+  ["markers only in a comment", fakeErrorComment + completedEvent],
+  ["markers in a successful event", 'event: response.completed\ndata: {"type":"response.completed","message":"terminal failure","code":"bifrost_terminal_error_fixture"}\n\n'],
+  ["wrong error code", fakeErrorComment + terminalError.replace('"code":"bifrost_terminal_error_fixture"', '"code":"different_error"')],
+  ["wrong error event type", terminalError.replace("event: error", "event: response.completed")],
+  ["completion after the error", terminalError + completedEvent],
+  ["an unterminated error frame", terminalError.trimEnd()],
+]) {
+  test(`terminal error harness rejects ${name}`, () => assert.strictEqual(runStreamAssertion(1, body), false));
+}
+test("terminal error harness retains status and timing checks", () => {
+  assert.strictEqual(runStreamAssertion(1, terminalError, 500), false);
+  assert.strictEqual(runStreamAssertion(1, terminalError, 200, 10000), false);
+});
+
+// Execute the collection's own folder scripts, not a copied implementation.
+const registrationFolder = providerHarness.item.find(
+  (item) => item.name === "378. Management-created provider prefixes route immediately (provider-prefix-registration)",
+);
+assert.ok(registrationFolder, "provider-prefix-registration folder is missing");
+function registrationSandbox({ failStep = -1, setupFailure = "http", fixtureEnabled = true, caseIndex = 0, failCleanupStep = -1, lingeringProvider = false } = {}) {
+  const values = new Map([
+    ["baseUrl", "http://gateway-fixture"], ["providerErrorFixture", fixtureEnabled ? "1" : "0"],
+    ["providerErrorFixtureUrl", "http://upstream-fixture"], ["setupToken", "fixture-token"],
+    ["admin_auth_header", "Bearer fixture-admin"],
+  ]);
+  const state = { calls: [], failures: [], headers: new Map(), skipped: false };
+  let step = 0;
+  let cleanupStep = 0;
+  const pm = {
+    info: { requestName: registrationFolder.item[caseIndex].name },
+    variables: { get: (key) => values.get(key), set: (key, value) => values.set(key, value), unset: (key) => values.delete(key) },
+    execution: { skipRequest: () => { state.skipped = true; } },
+    request: { headers: { upsert: (header) => state.headers.set(header.key, header.value) } },
+    expect: (actual, message) => ({ to: { eql: (expected) => assert.strictEqual(actual, expected, message) } }),
+    test: (name, fn) => { try { fn(); } catch (error) { state.failures.push({ name, error }); } },
+    sendRequest: (request, callback) => {
+      state.calls.push(request);
+      if (request.method === "GET") {
+        // A provider lookup after cleanup: 404 once removed, 200 if DELETE silently left it in place.
+        callback(null, { code: lingeringProvider ? 200 : 404, text: () => "{}", json: () => ({}) });
+        return;
+      }
+      const fail = request.method !== "DELETE" && step++ === failStep;
+      const networkError = fail && setupFailure === "network";
+      const badJSON = fail && setupFailure === "json";
+      const badCredential = fail && setupFailure === "credential";
+      const cleanupFailure = request.method === "DELETE" && cleanupStep++ === failCleanupStep;
+      const body = badJSON ? SPA_FALLBACK : JSON.stringify({ virtual_key: { id: "fixture-vk", value: badCredential ? undefined : "fixture-key" } });
+      callback(networkError ? new Error("connection refused") : null, networkError ? null : {
+        code: (fail && !badJSON && !badCredential) || cleanupFailure ? 500 : 200, text: () => body, json: () => JSON.parse(body),
+      });
+    },
+    response: {
+      code: registrationFolder.item[caseIndex].name.includes("[EXPECT-400]") ? 400 : 503,
+      text: () => JSON.stringify(pm.response.json()),
+      json: () => ({ error: { message: "service unavailable", type: "no_key_supports_model" }, extra_fields: { provider: values.get("registrationTarget") } }),
+      headers: { get: () => null },
+    },
+  };
+  const run = (listen) => new Function("pm", listenScript(registrationFolder, listen))(pm);
+  return { pm, state, values, run };
+}
+
+test("provider-prefix-registration: only fixture-enabled runs create providers", () => {
+  const ctx = registrationSandbox({ fixtureEnabled: false });
+  ctx.run("prerequest");
+  assert.strictEqual(ctx.state.skipped, true);
+  assert.deepStrictEqual(ctx.state.calls, []);
+});
+
+test("provider-prefix-registration: every case creates a fresh target without discovery or inference warm-up", () => {
+  for (let caseIndex = 0; caseIndex < registrationFolder.item.length; caseIndex++) {
+    const ctx = registrationSandbox({ caseIndex });
+    ctx.run("prerequest");
+    assert.deepStrictEqual(ctx.state.failures, []);
+    assert.deepStrictEqual(ctx.state.calls.map((call) => call.method), ["POST", "POST", "POST"]);
+    const competitor = JSON.parse(ctx.state.calls[0].body.raw);
+    const target = JSON.parse(ctx.state.calls[1].body.raw);
+    assert.notStrictEqual(competitor.provider, target.provider);
+    for (const body of [competitor, target]) {
+      assert.strictEqual(body.network_config.base_url, "http://upstream-fixture");
+      assert.ok(!body.custom_provider_config.allowed_requests.list_models, "discovery must not warm the target");
+    }
+    const keyed = registrationFolder.item[caseIndex].name.includes("[EXPECT-400]");
+    assert.strictEqual(target.custom_provider_config.is_key_less, !keyed);
+    const vk = JSON.parse(ctx.state.calls[2].body.raw);
+    assert.strictEqual(vk.provider_configs[0].provider, target.provider);
+    assert.strictEqual(vk.provider_configs[1].provider, competitor.provider);
+    assert.strictEqual(vk.provider_configs[1].weight, 1);
+    assert.strictEqual(ctx.state.headers.get("x-bf-vk"), "fixture-key");
+    ctx.run("test");
+    assert.deepStrictEqual(ctx.state.failures, []);
+    const deletes = ctx.state.calls.filter((call) => call.method === "DELETE");
+    assert.strictEqual(deletes.length, 3);
+    assert.ok(deletes[0].url.includes("/virtual-keys/"), "remove references before providers");
+    for (const call of ctx.state.calls) {
+      assert.strictEqual(call.header["X-Bifrost-Setup-Token"], "fixture-token");
+      assert.strictEqual(call.header.Authorization, "Bearer fixture-admin");
+    }
+  }
+});
+
+test("provider-prefix-registration: failed setup stops and cleans only successfully created resources", () => {
+  for (const setupFailure of ["http", "network"]) {
+    for (let failStep = 0; failStep < 3; failStep++) {
+      const ctx = registrationSandbox({ failStep, setupFailure });
+      ctx.run("prerequest");
+      assert.strictEqual(ctx.state.failures.length, 1);
+      assert.strictEqual(ctx.state.calls.length, failStep + 1);
+      assert.ok(!ctx.state.headers.has("x-bf-vk"));
+      ctx.run("test");
+      const owned = JSON.parse(ctx.values.get("registrationProviders"));
+      const deletes = ctx.state.calls.filter((call) => call.method === "DELETE");
+      assert.strictEqual(deletes.length, owned.length);
+      for (const call of deletes) assert.ok(owned.some((name) => call.url.endsWith(encodeURIComponent(name))));
+    }
+  }
+  const ctx = registrationSandbox({ failStep: 2, setupFailure: "json" });
+  ctx.run("prerequest");
+  assert.strictEqual(ctx.state.failures.length, 1, "non-JSON VK responses must fail a named assertion, not throw");
+  ctx.run("test");
+  assert.strictEqual(ctx.state.calls.filter((call) => call.method === "DELETE").length, 2);
+  const invalidCredential = registrationSandbox({ failStep: 2, setupFailure: "credential" });
+  invalidCredential.run("prerequest");
+  assert.strictEqual(invalidCredential.state.failures.length, 1);
+  assert.ok(!invalidCredential.state.headers.has("x-bf-vk"));
+  invalidCredential.run("test");
+  assert.strictEqual(invalidCredential.state.calls.filter((call) => call.method === "DELETE").length, 3, "a returned VK id still belongs to this case");
+});
+
+test("provider-prefix-registration: failed cleanup is reported and remaining resources are still removed", () => {
+  const ctx = registrationSandbox({ failCleanupStep: 0 });
+  ctx.run("prerequest");
+  ctx.run("test");
+  assert.strictEqual(ctx.state.failures.length, 1);
+  assert.ok(ctx.state.failures[0].name.includes("cleanup"));
+  assert.strictEqual(ctx.state.calls.filter((call) => call.method === "DELETE").length, 3);
+});
+
+test("provider-prefix-registration: cleanup confirms each provider is gone, not only that DELETE answered 200", () => {
+  const ctx = registrationSandbox();
+  ctx.run("prerequest");
+  ctx.run("test");
+  assert.deepStrictEqual(ctx.state.failures, []);
+  const lookups = ctx.state.calls.filter((call) => call.method === "GET");
+  assert.strictEqual(lookups.length, 2, "each created provider is looked up after its DELETE");
+  for (const call of lookups) assert.ok(call.url.includes("/api/providers/"));
+  const lingering = registrationSandbox({ lingeringProvider: true });
+  lingering.run("prerequest");
+  lingering.run("test");
+  assert.strictEqual(lingering.state.failures.length, 2, "a provider still present after a 200 DELETE must fail cleanup");
+  for (const failure of lingering.state.failures) assert.ok(failure.name.includes("cleanup removed"));
+});
+
+test("provider-prefix-registration: wrong provider, unexpected status, and non-JSON replies fail and still clean up", () => {
+  for (const failure of ["provider", "status", "json"]) {
+    const ctx = registrationSandbox();
+    ctx.run("prerequest");
+    if (failure === "provider") ctx.pm.response.json = () => ({ error: { message: "service unavailable" }, extra_fields: { provider: "wrong-provider" } });
+    if (failure === "status") ctx.pm.response.code = 200;
+    if (failure === "json") {
+      ctx.pm.response.text = () => SPA_FALLBACK;
+      ctx.pm.response.json = () => { throw new Error("not JSON"); };
+    }
+    ctx.run("test");
+    assert.ok(ctx.state.failures.length > 0, `${failure} silently passed`);
+    assert.strictEqual(ctx.state.calls.filter((call) => call.method === "DELETE").length, 3);
+  }
+});
+
+// The opt-in Go fixture supplies this URL after starting the gateway and mock
+// provider. Exercise the exact test scripts with the resulting HTTP responses.
+const streamIdleFixtureURL = process.env.BIFROST_STREAM_IDLE_FIXTURE_URL;
+if (streamIdleFixtureURL) {
+  const fixture = new URL(streamIdleFixtureURL);
+  assert.equal(fixture.protocol, "http:");
+  assert.equal(fixture.hostname, "127.0.0.1");
+  for (const [index, row] of idleFolder.item.entries()) {
+    const request = row.request;
+    const url = new URL(request.url.replace("{{baseUrl}}", fixture.origin));
+    assert.equal(url.origin, fixture.origin);
+    const send = () => fetch(url, {
+      method: request.method,
+      headers: request.header.map(({ key, value }) => [key, value]),
+      body: request.body?.raw,
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
+    const start = performance.now();
+    try {
+      const response = await send();
+      const body = await response.text();
+      const elapsed = performance.now() - start;
+      test(`loopback HTTP fixture runs ${row.name}`, () => {
+        assert.ok(runStreamAssertion(index, body, response.status, elapsed, response.headers.get("content-type")), body);
+      });
+      const repeated = await send();
+      const repeatedBody = await repeated.text();
+      test(`loopback HTTP fixture rejects a second request for ${row.name}`, () => {
+        assert.strictEqual(repeated.status, 409, repeatedBody);
+      });
+    } catch (error) {
+      test(`loopback HTTP fixture runs ${row.name}`, () => { throw error; });
+    }
+  }
+}
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

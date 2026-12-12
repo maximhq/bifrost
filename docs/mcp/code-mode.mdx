@@ -175,7 +175,7 @@ This is why the savings grow with scale: classic MCP cost grows with every conne
 
 ## Enabling Code Mode
 
-Code Mode must be enabled **per MCP client**. Once enabled, that client's tools are accessed through the four meta-tools rather than exposed directly.
+Code Mode must be enabled **per MCP client**. Once enabled, that client's tools are accessed through the four meta-tools rather than exposed directly. Its [MCP Apps](./apps) tools are then not listed on the gateway.
 
 **Best practice:** Enable Code Mode for 3+ servers or any "heavy" server (web search, documents, databases).
 
@@ -191,7 +191,7 @@ Code Mode must be enabled **per MCP client**. Once enabled, that client's tools 
   <img src="/media/ui-mcp-edit-server.png" alt="MCP Client Configuration" />
 </Frame>
 
-3. In the **Basic Information** section, toggle **Code Mode Server** to enabled
+3. In the **Server Behavior** section, toggle **Code Mode Server** to enabled
 4. Click **Save Changes**
 
 Once enabled:
@@ -260,29 +260,123 @@ curl -X PUT http://localhost:8080/api/mcp/client/{id} \
 
 ### Go SDK Setup
 
+Mark the clients your Account serves as code mode clients (see [Go SDK Setup](./connecting-to-servers#go-sdk-setup)):
+
 ```go
-mcpConfig := &schemas.MCPConfig{
-    ClientConfigs: []schemas.MCPClientConfig{
-        {
-            Name:             "youtube",
-            ConnectionType:   schemas.MCPConnectionTypeHTTP,
-            ConnectionString: bifrost.Ptr("http://localhost:3001/mcp"),
-            ToolsToExecute:   []string{"*"},
-            IsCodeModeClient: true, // Enable code mode
-        },
-        {
-            Name:           "filesystem",
-            ConnectionType: schemas.MCPConnectionTypeSTDIO,
-            StdioConfig: &schemas.MCPStdioConfig{
-                Command: "npx",
-                Args:    []string{"-y", "@anthropic/mcp-filesystem"},
-            },
-            ToolsToExecute:   []string{"*"},
-            IsCodeModeClient: true, // Enable code mode
-        },
+youtube := &schemas.MCPClientConfig{
+    ID:               "youtube",
+    Name:             "youtube",
+    ConnectionType:   schemas.MCPConnectionTypeHTTP,
+    ConnectionString: schemas.NewSecretVar("http://localhost:3001/mcp"),
+    ToolsToExecute:   []string{"*"},
+    IsCodeModeClient: true, // Enable code mode
+}
+filesystem := &schemas.MCPClientConfig{
+    ID:             "filesystem",
+    Name:           "filesystem",
+    ConnectionType: schemas.MCPConnectionTypeSTDIO,
+    StdioConfig: &schemas.MCPStdioConfig{
+        Command: "npx",
+        Args:    []string{"-y", "@anthropic/mcp-filesystem"},
     },
+    ToolsToExecute:   []string{"*"},
+    IsCodeModeClient: true, // Enable code mode
 }
 ```
+
+### Code Mode on a server's own endpoint
+
+Each MCP server is also served on its own endpoint, `/mcp/<slug>` (see [Direct MCP client endpoints](./virtual-mcps#direct-mcp-client-endpoints)). By default that endpoint follows **Code Mode Server**. You can set it separately, for example to keep Code Mode on the shared `/mcp` endpoint while a client that connects only to this server calls its tools directly.
+
+The setting applies only to the server's own endpoint. `/mcp`, Virtual MCP endpoints and LLM requests always follow **Code Mode Server**.
+
+| Option | `server_type_on_slug` | On `/mcp/<slug>` |
+|--------|------------------|------------------|
+| **Inherit** (default) | `inherit` | Same as **Code Mode Server** |
+| **Code Mode** | `enabled` | The four Code Mode tools |
+| **Direct tools** | `disabled` | The server's own tools, called directly |
+
+<Tabs>
+<Tab title="Web UI">
+
+1. Navigate to **MCP Gateway** in the sidebar
+2. Click on a client row to open the configuration sheet
+3. In the **Server Behavior** section, pick an option in **Code Mode behaviour on /mcp/&lt;slug&gt;**. **Inherit** shows whether it currently resolves to Enabled or Disabled.
+4. Click **Save Changes**
+
+<Frame>
+  <img src="/media/ui-mcp-slug-code-mode.png" alt="Code Mode behaviour on a server's own endpoint" />
+</Frame>
+
+When an override is set, the server's details show it as a badge.
+
+</Tab>
+<Tab title="API">
+
+```bash
+# Code Mode on /mcp, direct tools on the server's own endpoint
+curl -X POST http://localhost:8080/api/mcp/client \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "youtube",
+    "connection_type": "http",
+    "connection_string": "http://localhost:3001/mcp",
+    "tools_to_execute": ["*"],
+    "is_code_mode_client": true,
+    "server_type_on_slug": "disabled"
+  }'
+
+# Change it later; "inherit" goes back to following is_code_mode_client
+curl -X PUT http://localhost:8080/api/mcp/client/{id} \
+  -H "Content-Type: application/json" \
+  -d '{
+    "server_type_on_slug": "inherit"
+  }'
+```
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "mcp": {
+    "client_configs": [
+      {
+        "name": "youtube",
+        "connection_type": "http",
+        "connection_string": "http://localhost:3001/mcp",
+        "tools_to_execute": ["*"],
+        "is_code_mode_client": true,
+        "server_type_on_slug": "disabled"
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+<Tab title="Helm">
+
+```yaml
+bifrost:
+  mcp:
+    enabled: true
+    clientConfigs:
+      - name: "youtube"
+        connectionType: "http"
+        httpConfig:
+          url: "http://localhost:3001/mcp"
+        toolsToExecute: ["*"]
+        isCodeModeClient: true
+        serverTypeOnSlug: "disabled"
+```
+
+</Tab>
+</Tabs>
+
+<Note>
+This setting only matters when Bifrost serves the server through the MCP gateway. The Go SDK has no per-server endpoint, so it always follows `IsCodeModeClient`.
+</Note>
 
 ---
 
@@ -294,9 +388,62 @@ When Code Mode clients are connected, Bifrost automatically adds four meta-tools
 When the request carries a virtual key, `listToolFiles`, `readToolFile`, and `getToolDocs` only show the tools that key is allowed to execute (its MCP `tools_to_execute` grant), on every route including `POST /v1/mcp/tool/execute`. A tool the key does not grant does not appear in discovery; grant it on the key to make it visible. Requests without a virtual key see every code mode tool, as before.
 </Note>
 
+### What the model knows up front
+
+Code mode keeps every server's tools out of the request, so a model would otherwise learn that a
+server exists only by calling `listToolFiles`, and it has no reason to do that until a user tells it
+to look. Bifrost tells it up front which code mode servers the caller can reach, without sending
+any of their tools:
+
+- The `listToolFiles` description ends with a catalogue, one line per server. A server with a
+  description shows it; one without shows its tool count and first few tool names.
+
+  ```
+  Servers available through code mode:
+  - grafana: Dashboards, alerts, Prometheus and Loki queries
+  - zoom (8 tools: create_meeting, delete_meeting, get_meeting, get_recording, list_meetings, ...)
+  ```
+
+- The server instructions end with one line naming the same servers: as a system message on chat
+  requests, in `instructions` on Responses requests, and in the `/mcp` `initialize` response.
+
+  ```
+  MCP servers available through code mode: grafana, zoom. Each one is a server: find its tools with listToolFiles and readToolFile, then call them from executeToolCode as <server>.<tool>(...).
+  ```
+
+If a model still calls a code mode server as if it were a tool (`grafana`, `grafana.search`, or one
+of the server's tools by the name it has in code, such as `search`), or calls a code mode tool in the
+wrong case (`ListToolFiles`), the agent loop answers the call with how to reach it, for example
+"grafana is an MCP server available through code mode, so it is not called as a tool. Find its tools
+with listToolFiles and readToolFile, then call one from executeToolCode", and the model carries on.
+This applies only to a name that is not an MCP tool Bifrost can run and that your request does not
+define. A call to a server's tool by its full tool name follows the usual
+[auto-execution](./agent-mode) rules, so it is returned to you when that tool is not set to run
+automatically. A tool your request defines under that name is left alone and returned to you as
+before.
+
+Both are built per caller, from the same visibility rules as the tools: a server a virtual key,
+`x-bf-mcp-include-clients` or a Virtual MCP does not grant is never named, and `server_type_on_slug`
+is followed on `/mcp/<slug>`. They list up to 30 servers and count the rest. The text stays the
+same while the reachable servers, their descriptions and, for a server without a description, its
+listed tool names stay the same. A request that reaches no code mode server is unchanged.
+
+Set a server's description on the client: the **Description** field in the MCP client sheet, or
+`description` in `config.json` and the API. Keep it to one line saying what the server is for; it is
+at most 200 characters, and is sent to the model on every request that reaches the server.
+
+```json
+{
+  "name": "grafana",
+  "description": "Dashboards, alerts, Prometheus and Loki queries",
+  "is_code_mode_client": true
+}
+```
+
 ### 1. listToolFiles
 
-Lists all available virtual `.pyi` stub files for connected code mode servers.
+Lists all available virtual `.pyi` stub files for connected code mode servers. Its description
+carries the catalogue above.
 
 **Example output (Server-level binding):**
 ```
@@ -348,8 +495,9 @@ nothing contribute no block. `listToolFiles` names which servers have guidance, 
 repeats it alongside the full tool documentation. Long guidance is trimmed to the server's
 instruction limit.
 
-This is the only place a code mode server's guidance appears. It is deliberately left out of the
-aggregate that non-code-mode servers contribute to (see
+This is the only place a code mode server's guidance appears; the server instructions only name
+the server. Its guidance is deliberately left out of the aggregate that non-code-mode servers
+contribute to (see
 [Server Instructions](/mcp/overview#server-instructions)), which every request carries: in code
 mode that would describe tools the model was not given, and would put back a per-server prompt
 cost that code mode exists to remove.
@@ -527,9 +675,7 @@ mcpConfig := &schemas.MCPConfig{
     ToolManagerConfig: &schemas.MCPToolManagerConfig{
         CodeModeBindingLevel: schemas.CodeModeBindingLevelTool, // or CodeModeBindingLevelServer
     },
-    ClientConfigs: []schemas.MCPClientConfig{
-        // ... clients
-    },
+    // MCP clients come from the Account.
 }
 ```
 
@@ -790,7 +936,8 @@ Error: key "email" not in dict
 
 - Default: 30 seconds per tool call
 - Configure via `tool_execution_timeout` in `tool_manager_config`
-- Long-running operations are interrupted with timeout error
+- A client's own `tool_execution_timeout` applies to that client's tools, as it does for a direct call, but it cannot outlast the script: the whole `executeToolCode` run ends at the global timeout, so a longer client timeout does not extend a nested call
+- A call that runs out of time returns a timeout error. Bifrost stops waiting, but the server (or an in-process tool) may still finish the work, so the outcome of a timed-out call is unknown
 
 ---
 

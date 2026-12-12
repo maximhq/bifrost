@@ -21,51 +21,85 @@ type complexityProposal struct {
 	// Model is the provider/model that classified, for decision-model and LLM
 	// proposals. The mechanism stays generic ("decision", "llm") because it is a
 	// metric label; logs name the model so operators can see which one answered.
-	Model      string
-	LogLevel   schemas.LogLevel
-	LogMessage string
+	Model string
+	// SemanticMiss is the nearest exemplar a semantic match rejected for
+	// falling below min_similarity, kept when a fallback answered instead.
+	SemanticMiss *complexity.SemanticResult
+	LogLevel     schemas.LogLevel
+	LogMessage   string
 }
 
-// computeComplexity reuses continuation or session state before classifying the request.
+// computeComplexity classifies the request for a routing rule's complexity_tier, with the
+// Complexity Router page's config.
 func (p *RoutingPlugin) computeComplexity(
 	ctx *schemas.BifrostContext,
 	req *schemas.BifrostRequest,
 ) *complexity.ComplexityResult {
+	return p.computeRouterComplexity(ctx, req, p.complexityRuntime())
+}
+
+// computeRouterComplexity classifies the request with one classifier, at most once per
+// request (see modelRouterTiersKey).
+func (p *RoutingPlugin) computeRouterComplexity(
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostRequest,
+	rt *modelRouterRuntime,
+) *complexity.ComplexityResult {
+	if cached, ok := cachedRouterTier(ctx, rt.id); ok {
+		publishComplexityDecision(ctx, cached.result, cached.mechanism, cached.score)
+		return cached.result
+	}
+	result := p.classifyRouterRequest(ctx, req, rt)
+	cacheRouterTier(ctx, rt.id, result)
+	return result
+}
+
+// classifyRouterRequest reuses continuation or session state before classifying the request.
+func (p *RoutingPlugin) classifyRouterRequest(
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostRequest,
+	rt *modelRouterRuntime,
+) *complexity.ComplexityResult {
 	input, disposition := complexity.BuildInputWithDisposition(ctx, req)
 	sessionID, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string)
-	sessionActive := p.sessionEnabled.Load() && sessionID != "" && p.sessionStore != nil
+	sessionActive := rt.sessionEnabled.Load() && sessionID != "" && p.sessions != nil
+	if sessionID != "" {
+		if role := complexityRequestRoleOf(ctx, req); role != complexityTurnRequest {
+			return p.classifySideRequest(ctx, input, disposition, rt, role, sessionActive)
+		}
+	}
 
 	if disposition == complexity.InputContinuation {
-		if sessionID != "" && p.turnTierStore != nil {
-			tier, found, err := p.turnTierStore.load(complexityTurnTierKey(ctx))
+		if sessionID != "" && p.sessions != nil {
+			tier, found, err := p.loadTurnTier(complexityTurnTierKeyFor(ctx, rt.id))
 			if err != nil {
-				p.logComplexitySessionStoreError("load continuation tier", err)
+				p.logComplexitySessionError("load continuation tier", err)
 			} else if found {
 				if sessionActive {
-					resolution, resolveErr := p.sessionStore.resolve(complexitySessionKey(ctx), tier)
+					resolution, resolveErr := p.resolveSessionTier(complexitySessionKeyFor(ctx, rt.id), tier)
 					if resolveErr != nil {
-						p.logComplexitySessionStoreError("refresh continuation", resolveErr)
+						p.logComplexitySessionError("refresh continuation", resolveErr)
 					} else if resolution.EffectiveTier != "" {
 						tier = resolution.EffectiveTier
 					}
 				}
 				result := &complexity.ComplexityResult{Tier: tier}
 				publishComplexityDecision(ctx, result, complexity.MechanismSession, nil)
-				ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelInfo,
-					fmt.Sprintf("Session complexity reused: effective=%s reason=tool-continuation", tier))
+				ctx.AppendRoutingEngineLog(rt.logEngine(), schemas.LogLevelInfo,
+					fmt.Sprintf("Complexity reused this turn's tier: tier=%s reason=tool-continuation", tier))
 				return result
 			}
 		}
 		if sessionActive {
-			key := complexitySessionKey(ctx)
-			tier, found, err := p.sessionStore.load(key, true)
+			key := complexitySessionKeyFor(ctx, rt.id)
+			tier, found, err := p.loadSessionTier(key, true)
 			if err != nil {
-				p.logComplexitySessionStoreError("refresh continuation", err)
+				p.logComplexitySessionError("refresh continuation", err)
 			} else if found {
 				result := &complexity.ComplexityResult{Tier: tier}
 				publishComplexityDecision(ctx, result, complexity.MechanismSession, nil)
 				ctx.AppendRoutingEngineLog(
-					schemas.RoutingEngineRoutingRule,
+					rt.logEngine(),
 					schemas.LogLevelInfo,
 					fmt.Sprintf("Session complexity reused: effective=%s reason=continuation", tier),
 				)
@@ -75,7 +109,7 @@ func (p *RoutingPlugin) computeComplexity(
 		if input.LastUserText == "" {
 			publishComplexityDecision(ctx, nil, complexity.MechanismSkipped, nil)
 			ctx.AppendRoutingEngineLog(
-				schemas.RoutingEngineRoutingRule,
+				rt.logEngine(),
 				schemas.LogLevelInfo,
 				noClassifiableComplexityInputLog,
 			)
@@ -85,7 +119,7 @@ func (p *RoutingPlugin) computeComplexity(
 
 		publishComplexityDecision(ctx, nil, complexity.MechanismSkipped, nil)
 		ctx.AppendRoutingEngineLog(
-			schemas.RoutingEngineRoutingRule,
+			rt.logEngine(),
 			schemas.LogLevelInfo,
 			noClassifiableComplexityInputLog,
 		)
@@ -93,52 +127,52 @@ func (p *RoutingPlugin) computeComplexity(
 	}
 
 	if !sessionActive {
-		proposal := p.classifyComplexityInput(ctx, input)
-		publishComplexityProposal(ctx, proposal)
+		proposal := p.classifyRouterInput(ctx, input, rt)
+		rt.publishProposal(ctx, proposal)
 		return proposal.Result
 	}
 
-	key := complexitySessionKey(ctx)
-	priorTier, priorFound, loadErr := p.sessionStore.load(key, false)
+	key := complexitySessionKeyFor(ctx, rt.id)
+	priorTier, priorFound, loadErr := p.loadSessionTier(key, false)
 	if loadErr != nil {
-		p.logComplexitySessionStoreError("inspect", loadErr)
-		proposal := p.classifyComplexityInput(ctx, input)
-		publishComplexityProposal(ctx, proposal)
+		p.logComplexitySessionError("inspect", loadErr)
+		proposal := p.classifyRouterInput(ctx, input, rt)
+		rt.publishProposal(ctx, proposal)
 		return proposal.Result
 	}
 
 	if priorFound && priorTier == complexity.TierComplex {
-		resolution, err := p.sessionStore.resolve(key, "")
+		resolution, err := p.resolveSessionTier(key, "")
 		if err == nil && resolution.EffectiveTier != "" {
 			result := &complexity.ComplexityResult{Tier: resolution.EffectiveTier}
 			publishComplexityDecision(ctx, result, complexity.MechanismSession, nil)
 			ctx.AppendRoutingEngineLog(
-				schemas.RoutingEngineRoutingRule,
+				rt.logEngine(),
 				schemas.LogLevelInfo,
 				"Session complexity reused: effective=COMPLEX reason=complex-ceiling",
 			)
 			return result
 		}
 		if err != nil {
-			p.logComplexitySessionStoreError("refresh complex ceiling", err)
+			p.logComplexitySessionError("refresh complex ceiling", err)
 		}
 		// The state could have expired between inspection and refresh. Classify the
 		// current human turn instead of routing from a stale read.
 	}
 
-	proposal := p.classifyComplexityInput(ctx, input)
+	proposal := p.classifyRouterInput(ctx, input, rt)
 	proposedTier := ""
 	if proposal.Result != nil {
 		proposedTier = proposal.Result.Tier
 	}
-	resolution, err := p.sessionStore.resolve(key, proposedTier)
+	resolution, err := p.resolveSessionTier(key, proposedTier)
 	if err != nil {
-		p.logComplexitySessionStoreError("resolve", err)
-		return p.publishLocalSessionFallback(ctx, priorTier, priorFound, proposal)
+		p.logComplexitySessionError("resolve", err)
+		return p.publishLocalSessionFallback(ctx, rt, priorTier, priorFound, proposal)
 	}
 
 	if resolution.EffectiveTier == "" {
-		publishComplexityProposal(ctx, proposal)
+		rt.publishProposal(ctx, proposal)
 		return proposal.Result
 	}
 
@@ -154,7 +188,7 @@ func (p *RoutingPlugin) computeComplexity(
 			previousTier = resolution.PreviousTier
 		}
 		ctx.AppendRoutingEngineLog(
-			schemas.RoutingEngineRoutingRule,
+			rt.logEngine(),
 			schemas.LogLevelInfo,
 			formatSessionProposalLog(event, resolution.EffectiveTier, previousTier, proposal),
 		)
@@ -165,13 +199,13 @@ func (p *RoutingPlugin) computeComplexity(
 	publishComplexityDecision(ctx, result, complexity.MechanismSession, nil)
 	if proposal.Result != nil {
 		ctx.AppendRoutingEngineLog(
-			schemas.RoutingEngineRoutingRule,
+			rt.logEngine(),
 			schemas.LogLevelInfo,
 			formatSessionProposalLog("held", resolution.EffectiveTier, "", proposal),
 		)
 	} else {
 		ctx.AppendRoutingEngineLog(
-			schemas.RoutingEngineRoutingRule,
+			rt.logEngine(),
 			proposal.LogLevel,
 			fmt.Sprintf(
 				"Session complexity reused: effective=%s; current classifier produced no tier (%s)",
@@ -183,25 +217,93 @@ func (p *RoutingPlugin) computeComplexity(
 	return result
 }
 
-// classifyComplexityInput selects the configured primary classifier and fallback chain.
-func (p *RoutingPlugin) classifyComplexityInput(ctx *schemas.BifrostContext, input complexity.ComplexityInput) complexityProposal {
-	config := p.complexityConfig.Load()
-	if config != nil && config.Classifier == complexity.ClassifierDecision {
-		return p.classifyDecisionComplexity(ctx, input)
+// classifySideRequest routes a side request without changing the tier state of the agent that sent
+// it. A forked side request follows the agent's tier when one is kept; otherwise, and for a
+// standalone side request, the request's own text is classified as it would be outside a session.
+func (p *RoutingPlugin) classifySideRequest(
+	ctx *schemas.BifrostContext,
+	input complexity.ComplexityInput,
+	disposition complexity.InputDisposition,
+	rt *modelRouterRuntime,
+	role complexityRequestRole,
+	sessionActive bool,
+) *complexity.ComplexityResult {
+	requestClass := claudeCodeRequestClass(ctx)
+	if role == complexityForkedSideRequest {
+		if tier := p.agentComplexityTier(ctx, rt, sessionActive); tier != "" {
+			result := &complexity.ComplexityResult{Tier: tier}
+			publishComplexityDecision(ctx, result, complexity.MechanismSession, nil)
+			ctx.AppendRoutingEngineLog(rt.logEngine(), schemas.LogLevelInfo,
+				"Complexity followed the conversation's tier for a side request that shares its prompt: tier="+tier+" request_class="+requestClass)
+			return result
+		}
 	}
-	return p.classifySemanticComplexity(ctx, input, config)
+	if disposition == complexity.InputBypass || (disposition == complexity.InputContinuation && input.LastUserText == "") {
+		publishComplexityDecision(ctx, nil, complexity.MechanismSkipped, nil)
+		ctx.AppendRoutingEngineLog(rt.logEngine(), schemas.LogLevelInfo, noClassifiableComplexityInputLog)
+		return nil
+	}
+	ctx.AppendRoutingEngineLog(rt.logEngine(), schemas.LogLevelInfo,
+		"Complexity classified a side request on its own, outside the conversation's tier state: request_class="+requestClass)
+	proposal := p.classifyRouterInput(ctx, input, rt)
+	rt.publishProposal(ctx, proposal)
+	return proposal.Result
 }
 
-// classifySemanticComplexity runs semantic routing and its configured fallback.
-func (p *RoutingPlugin) classifySemanticComplexity(ctx *schemas.BifrostContext, input complexity.ComplexityInput, config *complexity.AnalyzerConfig) complexityProposal {
-	if p.semanticClassifier == nil || !p.semanticClassifier.IsConfigured() {
+// agentComplexityTier returns the tier the request's agent holds in this router, without writing
+// or refreshing it: the higher of its turn tier and, with session-aware routing on, its session
+// tier. It returns "" when neither is kept.
+func (p *RoutingPlugin) agentComplexityTier(ctx *schemas.BifrostContext, rt *modelRouterRuntime, sessionActive bool) string {
+	tier := ""
+	if p.sessions != nil {
+		turnTier, found, err := p.loadTurnTier(complexityTurnTierKeyFor(ctx, rt.id))
+		if err != nil {
+			p.logComplexitySessionError("load continuation tier", err)
+		} else if found {
+			tier = turnTier
+		}
+	}
+	if sessionActive {
+		sessionTier, found, err := p.loadSessionTier(complexitySessionKeyFor(ctx, rt.id), false)
+		if err != nil {
+			p.logComplexitySessionError("inspect", err)
+		} else if found && !complexityTierAtLeast(tier, sessionTier) {
+			tier = sessionTier
+		}
+	}
+	return tier
+}
+
+// classifyComplexityInput classifies with the Complexity Router page's classifiers.
+func (p *RoutingPlugin) classifyComplexityInput(ctx *schemas.BifrostContext, input complexity.ComplexityInput) complexityProposal {
+	return p.classifyRouterInput(ctx, input, p.complexityRuntime())
+}
+
+// classifyRouterInput selects the router's configured primary classifier and fallback chain.
+func (p *RoutingPlugin) classifyRouterInput(ctx *schemas.BifrostContext, input complexity.ComplexityInput, rt *modelRouterRuntime) complexityProposal {
+	config := rt.config.Load()
+	if config != nil {
+		switch config.Classifier {
+		case complexity.ClassifierDecision:
+			return p.classifyRouterDecision(ctx, input, rt)
+		case complexity.ClassifierLLM:
+			return p.classifyLLMComplexity(ctx, input, rt)
+		}
+	}
+	return p.classifySemanticComplexity(ctx, input, rt)
+}
+
+// classifySemanticComplexity runs the router's semantic classifier and its configured fallback.
+func (p *RoutingPlugin) classifySemanticComplexity(ctx *schemas.BifrostContext, input complexity.ComplexityInput, rt *modelRouterRuntime) complexityProposal {
+	config := rt.config.Load()
+	if rt.semantic == nil || !rt.semantic.IsConfigured() {
 		if config != nil && config.Semantic != nil && config.Semantic.Fallback == configstore.ComplexitySemanticFallbackDecision {
 			ctx.AppendRoutingEngineLog(
-				schemas.RoutingEngineRoutingRule,
+				rt.logEngine(),
 				schemas.LogLevelInfo,
 				noSemanticClassifierLog+"; falling back to the decision model",
 			)
-			return p.classifyDecisionComplexity(ctx, input)
+			return p.classifyRouterDecision(ctx, input, rt)
 		}
 		if p.logger != nil {
 			p.logger.Debug("[Routing] %s", noSemanticClassifierLog)
@@ -213,7 +315,7 @@ func (p *RoutingPlugin) classifySemanticComplexity(ctx *schemas.BifrostContext, 
 		}
 	}
 
-	semanticResult, err := p.semanticClassifier.Classify(ctx, input)
+	semanticResult, err := rt.semantic.Classify(ctx, input)
 	var rejectedResult *complexity.SemanticResult
 	var timedOut bool
 	if err != nil {
@@ -266,46 +368,53 @@ func (p *RoutingPlugin) classifySemanticComplexity(ctx *schemas.BifrostContext, 
 	case timedOut:
 		unavailableCause = fmt.Sprintf(
 			"Semantic complexity classification timed out after %s",
-			p.semanticClassifier.Timeout(),
+			rt.semantic.Timeout(),
 		)
 	}
 
 	if config != nil && config.Semantic != nil && config.Semantic.Fallback == configstore.ComplexitySemanticFallbackDecision {
 		ctx.AppendRoutingEngineLog(
-			schemas.RoutingEngineRoutingRule,
+			rt.logEngine(),
 			schemas.LogLevelInfo,
 			unavailableCause+"; falling back to the decision model",
 		)
-		return p.classifyDecisionComplexity(ctx, input)
+		proposal := p.classifyRouterDecision(ctx, input, rt)
+		proposal.SemanticMiss = rejectedResult
+		return proposal
 	}
-	if p.llmClassifier != nil && p.llmClassifier.FallbackEnabled() {
+	if rt.llm != nil && rt.llm.FallbackEnabled() {
 		ctx.AppendRoutingEngineLog(
-			schemas.RoutingEngineRoutingRule,
+			rt.logEngine(),
 			schemas.LogLevelInfo,
 			unavailableCause+"; falling back to the LLM classifier",
 		)
-		return p.classifyLLMComplexity(ctx, input)
+		proposal := p.classifyLLMComplexity(ctx, input, rt)
+		proposal.SemanticMiss = rejectedResult
+		return proposal
 	}
 	return complexityProposal{
-		Mechanism:  complexity.MechanismSkipped,
-		LogLevel:   unavailableLevel,
-		LogMessage: unavailableCause + ", so no complexity tier is published",
+		Mechanism:    complexity.MechanismSkipped,
+		SemanticMiss: rejectedResult,
+		LogLevel:     unavailableLevel,
+		LogMessage:   unavailableCause + ", so no complexity tier is published",
 	}
 }
 
-// publishLocalSessionFallback keeps the prior tier when session storage cannot be updated.
+// publishLocalSessionFallback keeps the prior tier when session storage cannot be updated. It
+// logs under rt's engine, as every other step of rt's classification does.
 func (p *RoutingPlugin) publishLocalSessionFallback(
 	ctx *schemas.BifrostContext,
+	rt *modelRouterRuntime,
 	priorTier string,
 	priorFound bool,
 	proposal complexityProposal,
 ) *complexity.ComplexityResult {
 	if !priorFound {
-		publishComplexityProposal(ctx, proposal)
+		rt.publishProposal(ctx, proposal)
 		return proposal.Result
 	}
 	if proposal.Result != nil && !complexityTierAtLeast(priorTier, proposal.Result.Tier) {
-		publishComplexityProposal(ctx, proposal)
+		rt.publishProposal(ctx, proposal)
 		return proposal.Result
 	}
 
@@ -322,15 +431,15 @@ func (p *RoutingPlugin) publishLocalSessionFallback(
 		)
 	}
 	ctx.AppendRoutingEngineLog(
-		schemas.RoutingEngineRoutingRule,
+		rt.logEngine(),
 		schemas.LogLevelWarn,
 		message,
 	)
 	return result
 }
 
-// logComplexitySessionStoreError logs a failed session-state operation.
-func (p *RoutingPlugin) logComplexitySessionStoreError(operation string, err error) {
+// logComplexitySessionError logs a failed session-state operation.
+func (p *RoutingPlugin) logComplexitySessionError(operation string, err error) {
 	if p.logger != nil {
 		p.logger.Warn("[Routing] complexity session store %s failed: %v", operation, err)
 	}

@@ -1,0 +1,22 @@
+# Crossings allowed between handlers and managers, checked by TestRepositoryKeepsHandlersAndManagersApart.
+# One entry per line, tab-separated: kind, package, name, "group: reason". A manager write's name is
+# Type.Method followed by "via" and the write it reaches.
+# Groups: peer (applying another node's change: no handler runs), boot (config.json loaders, which run
+# before handlers exist), collectionless (a kind with no live-store collection, re-read by its manager),
+# state (node-owned state or a background job, not configuration), cacheaside (a store that owns its
+# table and its cache), telemetry (request-path telemetry), queued (a crossing to move: the database
+# work goes to the handler and the memory work to the manager).
+
+handlerrefresh	handlers	AgentGatewayHandler.ReloadRegistration	queued: applies a registration written elsewhere; moves to the agent manager
+handlerrefresh	handlers	AgentGatewayHandler.ResyncFromStore	queued: has no caller; to be removed
+handlerrefresh	handlers	AgentGatewayHandler.refreshAgent	queued: the registration refresh moves to the agent manager
+handlerrefresh	handlers	MCPHandler.refreshMCPClientRow	queued: the client row refresh moves to the MCP manager
+managerwrite	server	BifrostHTTPServer.DisableMCPClient via Config.DisableMCPClient	queued: has no caller; to be removed
+managerwrite	server	BifrostHTTPServer.EnableMCPClient via Config.EnableMCPClient	queued: has no caller; to be removed
+managerwrite	server	BifrostHTTPServer.OnKeyAdded via ConfigStore.UpdateStatus	state: the key status a model listing records
+managerwrite	server	BifrostHTTPServer.OnKeyUpdated via ConfigStore.UpdateStatus	state: the key status a model listing records
+managerwrite	server	BifrostHTTPServer.RefreshLiveModelsForAllKeys via ConfigStore.UpdateStatus	state: the key status a model listing records
+managerwrite	server	BifrostHTTPServer.RefreshLiveModelsForKey via ConfigStore.UpdateStatus	state: the key status a model listing records
+managerwrite	server	BifrostHTTPServer.ReloadProvider via ConfigStore.UpdateStatus	state: the key status a model listing records
+managerwrite	server	BifrostHTTPServer.UpdateSyncConfig via ConfigStore.UpdateStatus	state: the key status a model listing records
+managerwrite	server	BifrostHTTPServer.UpsertModelPricingAttributes via ConfigStore.UpsertModelPricingAttributes	queued: the handler runs the transaction; the manager reloads pricing

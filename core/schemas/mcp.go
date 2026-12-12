@@ -5,6 +5,7 @@ package schemas
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,12 +14,15 @@ import (
 	"math"
 	"math/big"
 	"net/http"
+	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/mark3labs/mcp-go/client"
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
 
@@ -40,6 +44,11 @@ var (
 	// ErrExchangeSubjectTokenMissing means the request carried no caller
 	// identity-provider token to use as the exchange subject.
 	ErrExchangeSubjectTokenMissing = errors.New("no caller identity-provider token available to exchange")
+	// ErrStoredSignInExpired means a request that qualified for the
+	// stored-session fallback found no usable stored sign-in: the user has
+	// none left, or it can no longer be renewed. Only signing in to Bifrost
+	// again produces a new one.
+	ErrStoredSignInExpired = errors.New("stored identity-provider sign-in has expired")
 	// ErrMCPReconnectNotApplicable signals that the reconnect operation is not
 	// meaningful for this client type — e.g. per-user OAuth clients, where
 	// each user manages their own auth and there is no shared upstream
@@ -77,6 +86,18 @@ const (
 	MCPAuthRequiredKindOAuth    = "oauth"
 	MCPAuthRequiredKindHeaders  = "headers"
 	MCPAuthRequiredKindExchange = "exchange"
+)
+
+// MCPToolCallKind says why core vouches for an MCP tool call it runs, when it
+// does. A plugin that gates MCP tools reads it (bifrost.MCPToolCallKindOf) to
+// authorize such a call differently from a tool the caller picked out of their
+// own grants. Only core can record it, so no plugin or caller can claim it.
+type MCPToolCallKind uint8
+
+const (
+	MCPToolCallKindNone     MCPToolCallKind = iota // a call core does not vouch for
+	MCPToolCallKindInjected                        // a provider-injected tool the operator configured: no tool permit names it, and none applies
+	MCPToolCallKindConnect                         // the connect tool of a client with per_user_discovery on: allowed by access to the client
 )
 
 // MCPAuthRequiredError is returned when a per-user MCP credential is missing
@@ -119,7 +140,9 @@ type MCPAuthRequiredError struct {
 	// SubjectTokenMissing is true when the request carried no caller token to
 	// exchange; false means a token was present but the identity provider
 	// rejected the exchange, with ExchangeError carrying the provider's
-	// error/error_description for display.
+	// error/error_description for display. A request that fell back to the
+	// user's stored sign-in reports the same way: true when that sign-in has
+	// expired, false when the provider rejected the stored token.
 	SubjectTokenMissing bool   `json:"subject_token_missing,omitempty"`
 	ExchangeError       string `json:"exchange_error,omitempty"`
 }
@@ -227,10 +250,15 @@ type MCPCredentialStore interface {
 
 // MCPConfig represents the configuration for MCP integration in Bifrost.
 // It enables tool auto-discovery and execution from local and external MCP servers.
+// The MCP clients themselves come from the Account (GetConfiguredMCPClients and
+// GetConfigForMCPClient), not from this struct.
 type MCPConfig struct {
-	ClientConfigs     []*MCPClientConfig    `json:"client_configs,omitempty"`      // Per-client execution configurations
 	ToolManagerConfig *MCPToolManagerConfig `json:"tool_manager_config,omitempty"` // MCP tool manager configuration
 	ToolSyncInterval  time.Duration         `json:"tool_sync_interval,omitempty"`  // Global default interval for syncing tools from MCP servers (0 = use default 10 min)
+	// MaxProtocolVersion caps the MCP protocol version offered to upstreams ("" or "auto" = newest supported).
+	MaxProtocolVersion string `json:"max_protocol_version,omitempty"`
+	// ServerMaxProtocolVersion caps the MCP protocol version Bifrost's own /mcp serves to clients ("" or "auto" = newest supported).
+	ServerMaxProtocolVersion string `json:"server_max_protocol_version,omitempty"`
 
 	// VirtualMCPs are Virtual MCP definitions declared in config.json: named bundles of tools from one
 	// or more MCP clients, served at /mcp/<endpoint_slug> and assignable to virtual keys. Reconciled
@@ -259,6 +287,116 @@ type MCPConfig struct {
 	// The transport registers framework/openapimcp.Factory here; Go SDK users opt in
 	// the same way. Nil means openapi clients fail to connect with a clear error.
 	InProcessServerFactory InProcessServerFactory `json:"-"`
+
+	// SharedDiscoveryStore is where the manager keeps the discoveries of
+	// clients without per_user_discovery, one per client served to every
+	// caller. It is used only together with PerUserDiscoveryStore: when either
+	// is nil, these discoveries are kept in memory.
+	// BifrostConfig.MCPSharedDiscoveryStore fills it when it is unset,
+	// including for a manager created on first use.
+	SharedDiscoveryStore MCPDiscoveryStore `json:"-"`
+
+	// PerUserDiscoveryStore is where the manager keeps the discoveries of
+	// clients with per_user_discovery on, one per caller. Nil leaves such a
+	// client with no tools for anyone, and keeps shared discoveries in memory
+	// even when SharedDiscoveryStore is set. BifrostConfig.MCPPerUserDiscoveryStore
+	// fills it when it is unset, including for a manager created on first use.
+	PerUserDiscoveryStore MCPDiscoveryStore `json:"-"`
+}
+
+// MCPDiscovery is what discovering one MCP client produced, as one caller sees
+// it: the tools keyed by "<client>-<tool>", where <tool> is the upstream's own
+// name (execution strips only the client prefix), the upstream's initialize
+// `instructions`, its resources, resource templates and prompts (prompt names
+// prefixed like tools; resource URIs and templates are the server's own), and
+// when the upstream last answered tools/list for it.
+//
+// Everything here comes from one handshake under one credential, so it is
+// stored, replaced and served as a unit: a store that gives a caller its own
+// tools gives that caller the instructions that came with them. Anything else
+// a server advertises per caller belongs here for the same reason.
+//
+// Values handed out by a store are shared snapshots — callers must not
+// mutate the maps or slices.
+type MCPDiscovery struct {
+	Tools             map[string]ChatTool
+	Instructions      string                 // Upstream initialize `instructions`, "" when it advertises none; replaced, never appended to
+	Resources         []mcp.Resource         // As the server lists them
+	ResourceTemplates []mcp.ResourceTemplate // As the server lists them
+	Prompts           []mcp.Prompt           // Names prefixed with the client name, like tools
+	// DiscoveredAt is when this discovery's tools were produced by an
+	// upstream tools/list. The manager compares it against a client's tool
+	// sync interval to decide when a refresh is due. Zero means unknown (e.g.
+	// restored from a store), which reads as "not due".
+	DiscoveredAt time.Time
+}
+
+// GetTools returns the discovery's tools; nil-safe, so a store's "nothing
+// recorded for this client" reads as an empty tool list without branching at
+// call sites.
+func (d *MCPDiscovery) GetTools() map[string]ChatTool {
+	if d == nil {
+		return nil
+	}
+	return d.Tools
+}
+
+// GetInstructions returns the discovery's upstream instructions; nil-safe like
+// GetTools.
+func (d *MCPDiscovery) GetInstructions() string {
+	if d == nil {
+		return ""
+	}
+	return d.Instructions
+}
+
+// IsEmpty reports whether the discovery holds no tools, instructions,
+// resources, resource templates or prompts; nil-safe like GetTools. An empty
+// tool map counts as no tools, so a discovery that found nothing at all is
+// empty.
+func (d *MCPDiscovery) IsEmpty() bool {
+	return d == nil || (len(d.Tools) == 0 && d.Instructions == "" && len(d.Resources) == 0 &&
+		len(d.ResourceTemplates) == 0 && len(d.Prompts) == 0)
+}
+
+// MCPDiscoveryStore holds the discovery results of MCP clients. It is a plain
+// mapping: discovery, refresh, and every upstream interaction stay with the
+// caller (the MCP manager); the store only records results and answers
+// lookups. An implementation may keep them in memory or persist them; the
+// manager depends on neither.
+//
+// Every method takes the client and the caller's ctx. The manager keeps two:
+// a shared store, holding the one discovery every caller of a shared client
+// sees (MCPConfig.SharedDiscoveryStore, in memory by default), and a per-user
+// store for clients with per_user_discovery on, holding one discovery per
+// caller (MCPConfig.PerUserDiscoveryStore). A per-user store resolves the
+// caller off ctx the way the per-user credential lookup does (user or
+// virtual key), so a discovery lands under the same identity as the
+// credential it was made with when it is written with that credential's ctx.
+//
+// The manager reads and writes the shared store while holding its own lock,
+// so no shared store method may block: a persistent one writes in the
+// background. It calls the per-user store under that lock only with its own
+// ctx, which names no caller, and serves requests from both outside it.
+//
+// Implementations must be safe for concurrent use.
+type MCPDiscoveryStore interface {
+	// GetDiscovery returns the discovery the caller on ctx sees for client,
+	// or nil when there is none.
+	GetDiscovery(ctx context.Context, client *MCPClientConfig) *MCPDiscovery
+	// SetDiscovery replaces the caller's discovery for client wholesale.
+	// Every write carries a complete discovery result; merging would keep
+	// tools the upstream has since withdrawn.
+	//
+	// The manager writes shared discoveries under its own lock so a result
+	// and the connection state it belongs to land atomically, so the built-in
+	// store never blocks on I/O for a shared client. A per-caller store may
+	// read through to a database; the manager calls it outside its lock, and
+	// a write on the manager's own ctx (no caller) is refused before any I/O.
+	SetDiscovery(ctx context.Context, client *MCPClientConfig, discovery *MCPDiscovery) error
+	// DeleteDiscovery removes the caller's discovery for client. Deleting one
+	// that does not exist is not an error.
+	DeleteDiscovery(ctx context.Context, client *MCPClientConfig) error
 }
 
 // ErrMCPOpenAPIConfigInvalid marks a permanent failure to synthesize an openapi
@@ -273,9 +411,10 @@ var ErrMCPOpenAPIConfigInvalid = errors.New("openapi client configuration cannot
 // synthesized server's tool handlers reach the upstream the same way core's own
 // transports would.
 type InProcessServerDeps struct {
-	HTTPClient *http.Client                                   // TLS, proxy and public-target rules of the client already applied
-	Headers    func(ctx context.Context) (http.Header, error) // Static config headers + resolved credentials + allow-listed per-request extras
-	Logger     Logger
+	HTTPClient     *http.Client                                   // TLS, proxy and public-target rules of the client already applied
+	SpecHTTPClient *http.Client                                   // fetches spec_url: HTTPClient without request signing; nil means HTTPClient
+	Headers        func(ctx context.Context) (http.Header, error) // Static config headers + resolved credentials + allow-listed per-request extras
+	Logger         Logger
 }
 
 // InProcessServerFactory synthesizes an in-process MCP server for config. ctx is
@@ -475,6 +614,10 @@ const (
 	DefaultMaxInstructionsPerClient = 4096
 	DefaultMaxInstructionsTotal     = 16384
 
+	// MaxMCPClientDescriptionLength bounds an MCP client's description in characters (runes), as JSON Schema's maxLength counts. It is sent to the
+	// model in the code mode catalogue on every request that reaches the client, so it stays one line.
+	MaxMCPClientDescriptionLength = 200
+
 	DefaultCodeModeMaxSourceBytes  = 64 << 10
 	DefaultCodeModeMaxSteps        = 1_000_000
 	DefaultCodeModeMaxMemoryBytes  = 64 << 20
@@ -503,17 +646,78 @@ type MCPServerInstructions struct {
 	MaxLength int `json:"max_length,omitempty"`
 }
 
+// MCP protocol versions an upstream connection can be capped at.
+const (
+	MCPMaxProtocolVersionAuto  = "auto" // newest version Bifrost supports
+	MCPProtocolVersion20260728 = mcp.ProtocolVersion20260728
+	MCPProtocolVersion20251125 = mcp.ProtocolVersion20251125
+	MCPProtocolVersion20250618 = mcp.ProtocolVersion20250618
+)
+
+// MCPMaxProtocolVersions lists the values a max protocol version can be set to, newest first.
+var MCPMaxProtocolVersions = []string{MCPMaxProtocolVersionAuto, MCPProtocolVersion20260728, MCPProtocolVersion20251125, MCPProtocolVersion20250618}
+
+// IsValidMCPMaxProtocolVersion reports whether v is "" (use the default) or one of MCPMaxProtocolVersions.
+func IsValidMCPMaxProtocolVersion(v string) bool {
+	return v == "" || slices.Contains(MCPMaxProtocolVersions, v)
+}
+
+// ValidateMCPMaxProtocolVersion rejects a value IsValidMCPMaxProtocolVersion does not accept, naming field.
+func ValidateMCPMaxProtocolVersion(field, v string) error {
+	if IsValidMCPMaxProtocolVersion(v) {
+		return nil
+	}
+	return fmt.Errorf("%s must be one of %s, got %q", field, strings.Join(MCPMaxProtocolVersions, ", "), v)
+}
+
+// MCPProtocolVersionsUpTo returns the protocol versions the SDK implements at or below maxVersion,
+// newest first, or nil when maxVersion is "", "auto" or invalid (uncapped).
+func MCPProtocolVersionsUpTo(maxVersion string) []string {
+	if maxVersion == "" || maxVersion == MCPMaxProtocolVersionAuto || !IsValidMCPMaxProtocolVersion(maxVersion) {
+		return nil
+	}
+	versions := make([]string, 0, len(mcp.ValidProtocolVersions))
+	for _, v := range mcp.ValidProtocolVersions {
+		if v <= maxVersion {
+			versions = append(versions, v)
+		}
+	}
+	return versions
+}
+
+// MCPAllowsClientMetadataDocuments reports whether a server capped at maxVersion offers Client ID
+// Metadata Documents, which arrived in 2025-11-25.
+func MCPAllowsClientMetadataDocuments(maxVersion string) bool {
+	versions := MCPProtocolVersionsUpTo(maxVersion)
+	return versions == nil || versions[0] >= MCPProtocolVersion20251125
+}
+
 // MCPAuthType defines the authentication type for MCP connections
 type MCPAuthType string
 
 const (
-	MCPAuthTypeNone           MCPAuthType = "none"             // No authentication
-	MCPAuthTypeHeaders        MCPAuthType = "headers"          // Header-based authentication (API keys, etc.)
-	MCPAuthTypeOauth          MCPAuthType = "oauth"            // OAuth 2.0 authentication (server-level, admin authenticates once)
-	MCPAuthTypePerUserOauth   MCPAuthType = "per_user_oauth"   // Per-user OAuth 2.0 authentication (each user authenticates individually)
-	MCPAuthTypePerUserHeaders MCPAuthType = "per_user_headers" // Per-user header authentication (each user submits API keys / signed tokens; admin declares the required key names via PerUserHeaderKeys)
-	MCPAuthTypeTokenExchange  MCPAuthType = "token_exchange"   // Delegated token exchange: the caller's identity-provider token is exchanged for a short-lived upstream token scoped to this server's audience; requires user-identity authentication to be available
+	MCPAuthTypeNone              MCPAuthType = "none"               // No authentication
+	MCPAuthTypeHeaders           MCPAuthType = "headers"            // Header-based authentication (API keys, etc.)
+	MCPAuthTypeOauth             MCPAuthType = "oauth"              // OAuth 2.0 authentication (server-level, admin authenticates once)
+	MCPAuthTypePerUserOauth      MCPAuthType = "per_user_oauth"     // Per-user OAuth 2.0 authentication (each user authenticates individually)
+	MCPAuthTypePerUserHeaders    MCPAuthType = "per_user_headers"   // Per-user header authentication (each user submits API keys / signed tokens; admin declares the required key names via PerUserHeaderKeys)
+	MCPAuthTypeClientCredentials MCPAuthType = "client_credentials" // Shared OAuth client_credentials grant with pre-registered credentials (MCP OAuth Client Credentials extension)
+	MCPAuthTypeAWSSigV4          MCPAuthType = "aws_sigv4"          // Every request signed with AWS SigV4 using Bifrost's own AWS identity (default chain, optionally an assumed role)
+	MCPAuthTypeTokenExchange     MCPAuthType = "token_exchange"     // Delegated token exchange: the caller's identity-provider token is exchanged for a short-lived upstream token scoped to this server's audience; requires user-identity authentication to be available
 )
+
+// IsPerUser reports whether callers of a client with this auth type
+// authenticate individually, each with a credential of their own, as opposed
+// to every caller riding one shared credential the admin set up. These are
+// the auth types that can carry per-user discoveries (PerUserDiscovery), since
+// only they have a per-caller credential to discover with.
+func (t MCPAuthType) IsPerUser() bool {
+	switch t {
+	case MCPAuthTypePerUserOauth, MCPAuthTypePerUserHeaders, MCPAuthTypeTokenExchange:
+		return true
+	}
+	return false
+}
 
 // MCPTokenExchangeConfig configures delegated token exchange for one MCP
 // client (AuthType == token_exchange): which resource the exchanged token
@@ -537,10 +741,10 @@ type MCPTokenExchangeConfig struct {
 	// clients. Ignored when UseIdPCredentials is true. Supports env./vault.
 	// references.
 	ClientSecret *SecretVar `json:"client_secret,omitempty"`
-	// UseIdPCredentials, when true, performs the exchange using the SSO
-	// login application's own client ID/secret (from the deployment's
-	// configured identity-provider integration) instead of ClientID /
-	// ClientSecret above, which are then ignored. Some providers require
+	// UseIdPCredentials, when true (implied by the id_jag profile), performs
+	// the exchange using the SSO login application's own client ID/secret
+	// (from the deployment's configured identity-provider integration)
+	// instead of ClientID / ClientSecret above, which are then ignored. Some providers require
 	// this: Microsoft Entra ID's on-behalf-of grant only accepts an
 	// assertion whose audience matches the exchanging application, and
 	// Bifrost's own SSO login flow always requests a token self-audienced
@@ -565,6 +769,453 @@ type MCPTokenExchangeConfig struct {
 	// correct for providers with a single tenant-wide token endpoint (Entra,
 	// Auth0).
 	AuthorizationServerURL *string `json:"authorization_server_url,omitempty"`
+
+	// Profile selects how the upstream token is obtained: "" (direct) has the
+	// identity provider issue it; any other value is performed by a
+	// TokenExchangeProfile registered for that name. See IsIDJAG.
+	Profile string `json:"profile,omitempty"`
+	// The fields below configure the id_jag profile.
+	Resource              string     `json:"resource,omitempty"`                // resource indicator sent to the IdP; omitted when empty
+	ResourceTokenEndpoint *string    `json:"resource_token_endpoint,omitempty"` // upstream AS token endpoint; default discovered
+	ResourceClientID      *SecretVar `json:"resource_client_id,omitempty"`      // Bifrost's client at the upstream AS
+	ResourceClientSecret  *SecretVar `json:"resource_client_secret,omitempty"`  // omit for a public client
+	// private_key_jwt at the upstream AS instead of a secret
+	ResourcePrivateKey       *SecretVar `json:"resource_private_key,omitempty"`       // PEM RSA or EC key signing the client assertion
+	ResourceKeyID            string     `json:"resource_key_id,omitempty"`            // kid header of the client assertion
+	ResourceSigningAlgorithm string     `json:"resource_signing_algorithm,omitempty"` // default RS256; see OAuthSigningAlgorithms
+	// Assertion aud; default the upstream token endpoint (Okta, Entra). Set the issuer for servers that require it.
+	ResourceAssertionAudience string `json:"resource_assertion_audience,omitempty"`
+	// How resource_client_secret is sent: client_secret_basic or client_secret_post; empty follows discovery, else Basic.
+	ResourceClientAuthMethod string `json:"resource_client_auth_method,omitempty"`
+}
+
+// How a client secret is sent to a token endpoint (UpstreamClientAuth.Method).
+const (
+	ClientSecretBasic = "client_secret_basic"
+	ClientSecretPost  = "client_secret_post"
+)
+
+// Token-exchange profiles (MCPTokenExchangeConfig.Profile).
+const (
+	TokenExchangeProfileDirect = ""
+	TokenExchangeProfileIDJAG  = "id_jag"
+)
+
+// IsIDJAG reports whether the config uses the Cross App Access (ID-JAG)
+// profile: the identity provider issues an identity assertion for Audience,
+// which the upstream's own authorization server exchanges for its token with
+// the jwt-bearer grant.
+func (c *MCPTokenExchangeConfig) IsIDJAG() bool {
+	return c != nil && c.Profile == TokenExchangeProfileIDJAG
+}
+
+// ExchangesAsSSOApplication reports whether leg one authenticates as the SSO
+// login application. Always true for id_jag: the identity provider accepts the
+// user's sign-in token only from the app it was issued to, so a dedicated
+// exchange application cannot work there.
+func (c *MCPTokenExchangeConfig) ExchangesAsSSOApplication() bool {
+	return c != nil && (c.UseIdPCredentials || c.IsIDJAG())
+}
+
+// ResourceTokenEndpointURL returns the trimmed resource_token_endpoint, or ""
+// when unset.
+func (c *MCPTokenExchangeConfig) ResourceTokenEndpointURL() string {
+	if c == nil || c.ResourceTokenEndpoint == nil {
+		return ""
+	}
+	return strings.TrimSpace(*c.ResourceTokenEndpoint)
+}
+
+// ValidateProfile checks the profile name and the fields the id_jag profile
+// needs. The direct profile's own requirements are validated by callers.
+func (c *MCPTokenExchangeConfig) ValidateProfile() error {
+	if c == nil {
+		return nil
+	}
+	switch c.Profile {
+	case TokenExchangeProfileDirect:
+		return nil
+	case TokenExchangeProfileIDJAG:
+		if strings.TrimSpace(c.ResourceClientID.GetValue()) == "" && !c.ResourceClientID.IsFromSecret() {
+			return fmt.Errorf("token_exchange.resource_client_id is required for the id_jag profile")
+		}
+		if endpoint := c.ResourceTokenEndpointURL(); endpoint != "" && !IsHTTPSOrLoopbackURL(endpoint) {
+			return fmt.Errorf("token_exchange.resource_token_endpoint must be an https URL")
+		}
+		return c.validateResourceClientAuth()
+	}
+	return fmt.Errorf("token_exchange.profile must be empty or %q", TokenExchangeProfileIDJAG)
+}
+
+// UsesResourcePrivateKey reports whether Bifrost authenticates to the upstream
+// authorization server with private_key_jwt rather than a client secret.
+func (c *MCPTokenExchangeConfig) UsesResourcePrivateKey() bool {
+	return c != nil && c.ResourceClientAuth().UsesPrivateKey()
+}
+
+// ResourceClientAuth returns how Bifrost authenticates at the upstream
+// authorization server for the id_jag profile.
+func (c *MCPTokenExchangeConfig) ResourceClientAuth() UpstreamClientAuth {
+	return UpstreamClientAuth{
+		ClientID:          c.ResourceClientID,
+		ClientSecret:      c.ResourceClientSecret,
+		Method:            c.ResourceClientAuthMethod,
+		PrivateKey:        c.ResourcePrivateKey,
+		KeyID:             c.ResourceKeyID,
+		SigningAlgorithm:  c.ResourceSigningAlgorithm,
+		AssertionAudience: c.ResourceAssertionAudience,
+	}
+}
+
+// validateResourceClientAuth checks the upstream client authentication: a
+// secret or a private key, never both, and key settings only with a key.
+func (c *MCPTokenExchangeConfig) validateResourceClientAuth() error {
+	return c.ResourceClientAuth().validate(upstreamClientAuthFields{
+		block: "token_exchange", secret: "resource_client_secret", key: "resource_private_key", method: "resource_client_auth_method",
+		keyID: "resource_key_id", alg: "resource_signing_algorithm", audience: "resource_assertion_audience",
+	})
+}
+
+// UpstreamClientAuth is how Bifrost authenticates as an OAuth client at an
+// upstream token endpoint: a client secret, or a private key signing an RFC 7523
+// §2.2 client assertion (private_key_jwt).
+type UpstreamClientAuth struct {
+	ClientID          *SecretVar
+	ClientSecret      *SecretVar
+	Method            string // ClientSecretBasic or ClientSecretPost; empty follows the server's metadata, else Basic
+	PrivateKey        *SecretVar
+	KeyID             string
+	SigningAlgorithm  string
+	AssertionAudience string // empty: the token endpoint
+}
+
+// UsesPrivateKey reports whether a private key, not a secret, authenticates the client.
+func (a UpstreamClientAuth) UsesPrivateKey() bool {
+	return strings.TrimSpace(a.PrivateKey.GetValue()) != "" || a.PrivateKey.IsFromSecret()
+}
+
+// HasSecret reports whether a client secret is set. A whitespace-only value is not.
+func (a UpstreamClientAuth) HasSecret() bool {
+	return strings.TrimSpace(a.ClientSecret.GetValue()) != "" || a.ClientSecret.IsFromSecret()
+}
+
+// upstreamClientAuthFields names a config block's client authentication fields for error messages.
+type upstreamClientAuthFields struct {
+	block, secret, key, method, keyID, alg, audience string
+}
+
+// validate checks a secret or a private key, never both, and key settings only with a key.
+func (a UpstreamClientAuth) validate(f upstreamClientAuthFields) error {
+	hasSecret := a.HasSecret()
+	if a.UsesPrivateKey() {
+		if hasSecret {
+			return fmt.Errorf("%s: set either %s or %s, not both", f.block, f.secret, f.key)
+		}
+		if a.Method != "" {
+			return fmt.Errorf("%s.%s applies to %s, not %s", f.block, f.method, f.secret, f.key)
+		}
+	} else if a.KeyID != "" || a.SigningAlgorithm != "" || a.AssertionAudience != "" {
+		return fmt.Errorf("%s.%s, %s and %s require %s", f.block, f.keyID, f.alg, f.audience, f.key)
+	}
+	switch a.Method {
+	case "", ClientSecretBasic, ClientSecretPost:
+	default:
+		return fmt.Errorf("%s.%s must be empty, %q or %q", f.block, f.method, ClientSecretBasic, ClientSecretPost)
+	}
+	if a.Method != "" && !hasSecret {
+		return fmt.Errorf("%s.%s requires %s", f.block, f.method, f.secret)
+	}
+	if aud := strings.TrimSpace(a.AssertionAudience); aud != "" && !IsHTTPSOrLoopbackURL(aud) {
+		return fmt.Errorf("%s.%s must be an https URL", f.block, f.audience)
+	}
+	if alg := a.SigningAlgorithm; alg != "" && !slices.Contains(OAuthSigningAlgorithms, alg) {
+		return fmt.Errorf("%s.%s must be one of %s", f.block, f.alg, strings.Join(OAuthSigningAlgorithms, ", "))
+	}
+	return nil
+}
+
+// MCPClientCredentialsConfig configures auth_type client_credentials: Bifrost
+// obtains a shared access token with the OAuth client_credentials grant, using
+// credentials registered with the upstream's authorization server out of band
+// (MCP OAuth Client Credentials extension). TokenURL, AuthMethod and
+// SigningAlgorithm are filled in on save from discovery when left empty, so later
+// token requests never depend on what the upstream advertises.
+type MCPClientCredentialsConfig struct {
+	TokenURL          string     `json:"token_url,omitempty"`          // discovered on save when empty
+	ClientID          *SecretVar `json:"client_id,omitempty"`          // required
+	ClientSecret      *SecretVar `json:"client_secret,omitempty"`      // or PrivateKey, never both
+	AuthMethod        string     `json:"auth_method,omitempty"`        // client_secret_basic or client_secret_post; empty follows the server
+	PrivateKey        *SecretVar `json:"private_key,omitempty"`        // PEM RSA or EC key signing the client assertion
+	KeyID             string     `json:"key_id,omitempty"`             // kid header of the client assertion
+	SigningAlgorithm  string     `json:"signing_algorithm,omitempty"`  // empty: chosen from the key on save
+	AssertionAudience string     `json:"assertion_audience,omitempty"` // aud of the client assertion; empty: token_url
+	Scopes            []string   `json:"scopes,omitempty"`
+	Resource          *string    `json:"resource,omitempty"` // RFC 8707 resource indicator; nil: the server URL, "": omitted
+	Audience          string     `json:"audience,omitempty"` // non-standard audience parameter (Auth0); empty: not sent
+}
+
+// ClientAuth returns how Bifrost authenticates at the token endpoint.
+func (c *MCPClientCredentialsConfig) ClientAuth() UpstreamClientAuth {
+	return UpstreamClientAuth{
+		ClientID:          c.ClientID,
+		ClientSecret:      c.ClientSecret,
+		Method:            c.AuthMethod,
+		PrivateKey:        c.PrivateKey,
+		KeyID:             c.KeyID,
+		SigningAlgorithm:  c.SigningAlgorithm,
+		AssertionAudience: c.AssertionAudience,
+	}
+}
+
+// Validate checks the block without network access: a client ID, exactly one of a
+// secret or a key, key settings only with a key, and an https token_url when set.
+func (c *MCPClientCredentialsConfig) Validate() error {
+	if c == nil {
+		return fmt.Errorf("client_credentials is required for client_credentials auth type")
+	}
+	auth := c.ClientAuth()
+	if !c.ClientID.IsSet() {
+		return fmt.Errorf("client_credentials.client_id is required")
+	}
+	if !auth.HasSecret() && !auth.UsesPrivateKey() {
+		return fmt.Errorf("client_credentials: set client_secret or private_key")
+	}
+	if err := auth.validate(upstreamClientAuthFields{
+		block: "client_credentials", secret: "client_secret", key: "private_key", method: "auth_method",
+		keyID: "key_id", alg: "signing_algorithm", audience: "assertion_audience",
+	}); err != nil {
+		return err
+	}
+	if u := strings.TrimSpace(c.TokenURL); u != "" && !IsHTTPSOrLoopbackURL(u) {
+		return fmt.Errorf("client_credentials.token_url must be an https URL")
+	}
+	for i, scope := range c.Scopes {
+		if strings.TrimSpace(scope) == "" || strings.ContainsAny(scope, " \t\n") {
+			return fmt.Errorf("client_credentials.scopes[%d] must be a single non-empty scope", i)
+		}
+	}
+	return nil
+}
+
+// ResourceFor returns the resource indicator to send for an MCP server at
+// serverURL: the configured one, or serverURL when unset. "" means none.
+func (c *MCPClientCredentialsConfig) ResourceFor(serverURL string) string {
+	if c.Resource != nil {
+		return strings.TrimSpace(*c.Resource)
+	}
+	return serverURL
+}
+
+// Redacted returns a copy with the client ID, secret and key masked.
+func (c *MCPClientCredentialsConfig) Redacted() *MCPClientCredentialsConfig {
+	if c == nil {
+		return nil
+	}
+	cfg := *c
+	cfg.ClientID = c.ClientID.Redacted()
+	cfg.ClientSecret = c.ClientSecret.Redacted()
+	cfg.PrivateKey = c.PrivateKey.Redacted()
+	cfg.Scopes = slices.Clone(c.Scopes)
+	return &cfg
+}
+
+// KeepMaskedFrom replaces each masked credential in c with existing's stored one,
+// so an update that sends back what a read returned keeps the stored values.
+func (c *MCPClientCredentialsConfig) KeepMaskedFrom(existing *MCPClientCredentialsConfig) {
+	if c == nil || existing == nil {
+		return
+	}
+	if c.ClientID.IsMaskedPlaceholder() {
+		c.ClientID = existing.ClientID
+	}
+	if c.ClientSecret.IsMaskedPlaceholder() {
+		c.ClientSecret = existing.ClientSecret
+	}
+	if c.PrivateKey.IsMaskedPlaceholder() {
+		c.PrivateKey = existing.PrivateKey
+	}
+}
+
+// Equal reports whether c and o hold the same settings.
+func (c *MCPClientCredentialsConfig) Equal(o *MCPClientCredentialsConfig) bool {
+	if c == nil || o == nil {
+		return c == o
+	}
+	resource := func(r *string) string {
+		if r == nil {
+			return "\x00"
+		}
+		return *r
+	}
+	return c.TokenURL == o.TokenURL && c.ClientID.Equals(o.ClientID) && c.ClientSecret.Equals(o.ClientSecret) &&
+		c.AuthMethod == o.AuthMethod && c.PrivateKey.Equals(o.PrivateKey) && c.KeyID == o.KeyID &&
+		c.SigningAlgorithm == o.SigningAlgorithm && c.AssertionAudience == o.AssertionAudience &&
+		slices.Equal(c.Scopes, o.Scopes) && resource(c.Resource) == resource(o.Resource) && c.Audience == o.Audience
+}
+
+// TargetChangedFrom reports whether c sends the credential somewhere other than
+// existing does: another token endpoint, or another assertion audience. An empty
+// token_url counts as a change, since it is discovered again.
+func (c *MCPClientCredentialsConfig) TargetChangedFrom(existing *MCPClientCredentialsConfig) bool {
+	if c == nil || existing == nil {
+		return false
+	}
+	return strings.TrimSpace(c.TokenURL) != strings.TrimSpace(existing.TokenURL) ||
+		strings.TrimSpace(c.AssertionAudience) != strings.TrimSpace(existing.AssertionAudience)
+}
+
+// DefaultAWSSigV4Service is the SigV4 signing name of Amazon Bedrock AgentCore, used
+// when an aws_sigv4 block names no service.
+const DefaultAWSSigV4Service = "bedrock-agentcore"
+
+// AllowedAWSSigV4Services are the signing names an aws_sigv4 MCP client may sign for:
+// the AWS services that host MCP servers or HTTP APIs. Any other service would let
+// whoever registers an MCP client call that AWS API as Bifrost's own identity.
+var AllowedAWSSigV4Services = []string{DefaultAWSSigV4Service, "aws-mcp", "lambda", "execute-api"}
+
+var (
+	awsRegionPattern      = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
+	awsRoleARNPattern     = regexp.MustCompile(`^arn:aws[a-z-]*:iam::[0-9]{12}:role/[\w+=,.@/-]+$`)
+	awsSessionNamePattern = regexp.MustCompile(`^[\w+=,.@-]{2,64}$`)
+)
+
+// MCPAWSSigV4Config configures auth_type aws_sigv4: Bifrost signs every request to
+// the MCP server with SigV4, using the AWS identity it runs as (environment, Pod
+// Identity, IRSA, instance profile), optionally assuming RoleARN first.
+type MCPAWSSigV4Config struct {
+	Region      *SecretVar `json:"region"`                 // signing region, required
+	Service     string     `json:"service,omitempty"`      // signing name; empty: bedrock-agentcore
+	RoleARN     *SecretVar `json:"role_arn,omitempty"`     // role to assume before signing
+	ExternalID  *SecretVar `json:"external_id,omitempty"`  // sts:ExternalId of the AssumeRole call
+	SessionName *SecretVar `json:"session_name,omitempty"` // role session name; empty: bifrost-session
+}
+
+// SigningService returns the service requests are signed for.
+func (c *MCPAWSSigV4Config) SigningService() string {
+	if service := strings.TrimSpace(c.Service); service != "" {
+		return service
+	}
+	return DefaultAWSSigV4Service
+}
+
+// Validate checks the block without network access. A value held in a secret reference
+// is checked as it resolves.
+func (c *MCPAWSSigV4Config) Validate() error {
+	if c == nil {
+		return fmt.Errorf("aws_sigv4 is required for aws_sigv4 auth type")
+	}
+	if !awsRegionPattern.MatchString(strings.TrimSpace(c.Region.GetValue())) {
+		if c.Region.IsFromSecret() {
+			return fmt.Errorf("aws_sigv4.region references %s, which does not resolve to an AWS region", c.Region.GetRawRef())
+		}
+		return fmt.Errorf("aws_sigv4.region must be an AWS region such as us-east-1")
+	}
+	if !slices.Contains(AllowedAWSSigV4Services, c.SigningService()) {
+		return fmt.Errorf("aws_sigv4.service must be one of %s", strings.Join(AllowedAWSSigV4Services, ", "))
+	}
+	hasRole := c.RoleARN.IsSet()
+	if hasRole && !awsRoleARNPattern.MatchString(strings.TrimSpace(c.RoleARN.GetValue())) {
+		if c.RoleARN.IsFromSecret() {
+			return fmt.Errorf("aws_sigv4.role_arn references %s, which does not resolve to an IAM role ARN", c.RoleARN.GetRawRef())
+		}
+		return fmt.Errorf("aws_sigv4.role_arn must be an IAM role ARN such as arn:aws:iam::123456789012:role/name")
+	}
+	if c.ExternalID.IsSet() && !hasRole {
+		return fmt.Errorf("aws_sigv4.external_id requires role_arn")
+	}
+	if c.SessionName.IsSet() {
+		if !hasRole {
+			return fmt.Errorf("aws_sigv4.session_name requires role_arn")
+		}
+		if !awsSessionNamePattern.MatchString(strings.TrimSpace(c.SessionName.GetValue())) {
+			return fmt.Errorf("aws_sigv4.session_name must be 2 to 64 letters, digits or +=,.@_- characters")
+		}
+	}
+	return nil
+}
+
+// Equal reports whether c and o hold the same settings.
+func (c *MCPAWSSigV4Config) Equal(o *MCPAWSSigV4Config) bool {
+	if c == nil || o == nil {
+		return c == o
+	}
+	return c.Region.Equals(o.Region) && c.SigningService() == o.SigningService() && c.RoleARN.Equals(o.RoleARN) &&
+		c.ExternalID.Equals(o.ExternalID) && c.SessionName.Equals(o.SessionName)
+}
+
+// Redacted returns a copy for an API response. The external ID is always masked; the
+// other fields are identifiers and read back as set unless held in an env or vault
+// reference.
+func (c *MCPAWSSigV4Config) Redacted() *MCPAWSSigV4Config {
+	if c == nil {
+		return nil
+	}
+	cfg := *c
+	cfg.Region = c.Region.RedactedIfSecret()
+	cfg.RoleARN = c.RoleARN.RedactedIfSecret()
+	cfg.ExternalID = c.ExternalID.Redacted()
+	cfg.SessionName = c.SessionName.RedactedIfSecret()
+	return &cfg
+}
+
+// KeepMaskedFrom replaces each masked value in c with existing's stored one, so an
+// update that sends back what a read returned keeps the stored references.
+func (c *MCPAWSSigV4Config) KeepMaskedFrom(existing *MCPAWSSigV4Config) {
+	if c == nil || existing == nil {
+		return
+	}
+	if c.Region.IsMaskedPlaceholder() {
+		c.Region = existing.Region
+	}
+	if c.RoleARN.IsMaskedPlaceholder() {
+		c.RoleARN = existing.RoleARN
+	}
+	if c.ExternalID.IsMaskedPlaceholder() {
+		c.ExternalID = existing.ExternalID
+	}
+	if c.SessionName.IsMaskedPlaceholder() {
+		c.SessionName = existing.SessionName
+	}
+}
+
+// CheckAWSSigV4Headers refuses a configured header, or a header callers may
+// forward, that the SigV4 signer sets on an aws_sigv4 client.
+func CheckAWSSigV4Headers(headers map[string]SecretVar, allowedExtraHeaders WhiteList) error {
+	for name := range headers {
+		if IsAWSSigV4ReservedHeader(name) {
+			return fmt.Errorf("header %q is set by the SigV4 signer and cannot be configured", name)
+		}
+	}
+	for _, name := range allowedExtraHeaders {
+		if IsAWSSigV4ReservedHeader(name) {
+			return fmt.Errorf("allowed_extra_headers cannot include %q: it is set by the SigV4 signer", name)
+		}
+	}
+	return nil
+}
+
+// IsAWSSigV4ReservedHeader reports whether a header is set by the SigV4 signer, so an
+// aws_sigv4 client may neither configure it nor accept it from a caller.
+func IsAWSSigV4ReservedHeader(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return lower == "authorization" || strings.HasPrefix(lower, "x-amz-")
+}
+
+// IsHTTPSOrLoopbackURL reports whether raw is an https URL, or plain http on a
+// loopback host for local testing. It checks only the URL: whether the host may
+// be dialed is decided by the OAuth client's private-target guard.
+func IsHTTPSOrLoopbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return false
+	}
+	switch u.Scheme {
+	case "https":
+		return true
+	case "http":
+		return isLoopbackHost(u.Hostname())
+	}
+	return false
 }
 
 // DiffersFrom reports whether resolved's fields differ from c's, comparing
@@ -604,6 +1255,14 @@ func (c *MCPTokenExchangeConfig) DiffersFrom(resolved *MCPTokenExchangeConfig) b
 	if existingURL != resolvedURL {
 		return true
 	}
+	if c.Profile != resolved.Profile || c.Resource != resolved.Resource ||
+		!c.ResourceClientID.Equals(resolved.ResourceClientID) || !c.ResourceClientSecret.Equals(resolved.ResourceClientSecret) ||
+		!c.ResourcePrivateKey.Equals(resolved.ResourcePrivateKey) || c.ResourceKeyID != resolved.ResourceKeyID ||
+		c.ResourceSigningAlgorithm != resolved.ResourceSigningAlgorithm ||
+		c.ResourceAssertionAudience != resolved.ResourceAssertionAudience || c.ResourceClientAuthMethod != resolved.ResourceClientAuthMethod ||
+		c.ResourceTokenEndpointURL() != resolved.ResourceTokenEndpointURL() {
+		return true
+	}
 	existingScopes := slices.Clone(c.Scopes)
 	resolvedScopes := slices.Clone(resolved.Scopes)
 	slices.Sort(existingScopes)
@@ -615,6 +1274,7 @@ func (c *MCPTokenExchangeConfig) DiffersFrom(resolved *MCPTokenExchangeConfig) b
 type MCPClientConfig struct {
 	ID                string            `json:"client_id"`                     // Client ID
 	Name              string            `json:"name"`                          // Client name
+	Description       string            `json:"description,omitempty"`         // What the server is for, shown to models in the code mode catalogue
 	EndpointSlug      string            `json:"endpoint_slug"`                 // URL-safe, immutable; serves /mcp/<slug>
 	IsCodeModeClient  bool              `json:"is_code_mode_client"`           // Whether the client is a code mode client
 	ConnectionType    MCPConnectionType `json:"connection_type"`               // How to connect (HTTP, STDIO, SSE, or InProcess)
@@ -646,10 +1306,16 @@ type MCPClientConfig struct {
 	PerUserHeaderKeys []string `json:"per_user_header_keys,omitempty"`
 	// TokenExchange scopes delegated token exchange. Required (with a
 	// non-empty Audience) when AuthType == token_exchange; ignored otherwise.
-	TokenExchange       *MCPTokenExchangeConfig `json:"token_exchange,omitempty"`
-	AllowedExtraHeaders WhiteList               `json:"allowed_extra_headers,omitempty"` // Allowlist of request-level headers that callers may forward to this MCP server at execution time
-	InProcessServer     *server.MCPServer       `json:"-"`                               // MCP server instance for in-process connections (Go package only)
-	ToolsToExecute      WhiteList               `json:"tools_to_execute,omitempty"`      // Include-only list.
+	TokenExchange *MCPTokenExchangeConfig `json:"token_exchange,omitempty"`
+	// ClientCredentials configures the client_credentials grant. Required when
+	// AuthType == client_credentials; ignored otherwise.
+	ClientCredentials *MCPClientCredentialsConfig `json:"client_credentials,omitempty"`
+	// AWSSigV4 configures SigV4 request signing. Required when AuthType ==
+	// aws_sigv4; ignored otherwise.
+	AWSSigV4            *MCPAWSSigV4Config `json:"aws_sigv4,omitempty"`
+	AllowedExtraHeaders WhiteList          `json:"allowed_extra_headers,omitempty"` // Allowlist of request-level headers that callers may forward to this MCP server at execution time
+	InProcessServer     *server.MCPServer  `json:"-"`                               // MCP server instance for in-process connections (Go package only)
+	ToolsToExecute      WhiteList          `json:"tools_to_execute,omitempty"`      // Include-only list.
 	// ToolsToExecute semantics:
 	// - ["*"] => all tools are included
 	// - []    => no tools are included (deny-by-default)
@@ -662,7 +1328,9 @@ type MCPClientConfig struct {
 	// - nil/omitted => treated as [] (no tools)
 	// - ["tool1", "tool2"] => auto-execute only the specified tools
 	// Note: If a tool is in ToolsToAutoExecute but not in ToolsToExecute, it will be skipped.
-	IsPingAvailable *bool `json:"is_ping_available,omitempty"` // Whether the MCP server supports ping for health checks (nil/true = ping; false = listTools). Defaults to true.
+	PromptsToExpose   WhiteList `json:"prompts_to_expose"`           // Prompt names (unprefixed) served through the gateway; nil = all, [] = none
+	ResourcesToExpose WhiteList `json:"resources_to_expose"`         // Resource URIs and URI templates served through the gateway; nil = all, [] = none
+	IsPingAvailable   *bool     `json:"is_ping_available,omitempty"` // Whether the MCP server supports ping for health checks (nil/true = ping; false = listTools). Defaults to true.
 	// NeedsSessionStickiness controls whether this shared client (auth_type
 	// oauth/headers) maintains one persistent connection reused across every
 	// caller (true) or connects fresh per call, same model as the per-user
@@ -679,6 +1347,7 @@ type MCPClientConfig struct {
 	NeedsSessionStickiness *bool              `json:"needs_session_stickiness,omitempty"`
 	RequirePublicTarget    bool               `json:"require_public_target,omitempty"`   // Server-set: registered without admin auth, so every dial must resolve to a public address
 	ToolSyncInterval       time.Duration      `json:"tool_sync_interval,omitempty"`      // Per-client override for tool sync interval (0 = use global; negative values are rejected)
+	MaxProtocolVersion     string             `json:"max_protocol_version,omitempty"`    // Per-client cap on the MCP protocol version ("" = use global, "auto" = newest supported)
 	ToolExecutionTimeout   time.Duration      `json:"tool_execution_timeout,omitempty"`  // Per-client override for tool execution timeout (0 = use global from tool_manager_config)
 	MaxInstructionsLength  int                `json:"max_instructions_length,omitempty"` // Per-client override for the forwarded instruction byte cap (0 = use global from tool_manager_config)
 	ToolPricing            map[string]float64 `json:"tool_pricing,omitempty"`            // Tool pricing for each tool (cost per execution)
@@ -692,12 +1361,21 @@ type MCPClientConfig struct {
 	// still written (MarshalJSON), so configuration and clients written against it keep working.
 	AllowByDefault bool `json:"allow_by_default"`
 
-	// Discovered tools for per-user OAuth clients (persisted so they survive restart)
-	DiscoveredTools           map[string]ChatTool `json:"-"` // Discovered tool schemas keyed by prefixed name
-	DiscoveredToolNameMapping map[string]string   `json:"-"` // Mapping from sanitized tool names to original MCP names
-	// DiscoveredInstructions is the upstream's initialize `instructions`, persisted for the
-	// same reason DiscoveredTools is: per-call clients hold no connection to re-read it from.
-	DiscoveredInstructions string `json:"-"`
+	// PerUserDiscovery makes each caller's discovery (its tools and the
+	// server's instructions, see MCPDiscovery) its own for a client whose
+	// callers authenticate individually (per_user_oauth, per_user_headers,
+	// token_exchange). Off (the default), every caller is served the
+	// discovery made with the retained admin credential, so a tool the
+	// upstream only grants some accounts is either visible to everyone or to
+	// no one. On, discovery runs with each caller's own credential and is
+	// kept per (auth mode, identity, client); the client stores no admin
+	// credential and does no admin discovery at all. Rejected for every other
+	// auth type, where there is no per-caller credential to discover with.
+	// nil means not declared and reads as off; a pointer so an update or a
+	// config.json entry that omits it can keep the stored value.
+	PerUserDiscovery *bool `json:"per_user_discovery,omitempty"`
+
+	PendingVerification bool `json:"-"` // Server-set: the client still needs its one-time admin sign-in or verification
 
 	// PendingOAuthConfig holds the inline `oauth_config` block declared in
 	// config.json for shared-OAuth MCP clients (auth_type == "oauth").
@@ -715,6 +1393,9 @@ type MCPClientConfig struct {
 	// Stored values are plaintext; env-var-reference resolution is not
 	// applied to fields inside this block.
 	PendingOAuthConfig *OAuth2Config `json:"oauth_config,omitempty"`
+
+	// ServerTypeOnSlug is code mode on the client's own /mcp/<slug>; empty inherits IsCodeModeClient.
+	ServerTypeOnSlug MCPServerTypeOnSlug `json:"server_type_on_slug"`
 }
 
 // UnmarshalJSON supports Go duration strings (e.g. "10m") for tool_sync_interval and
@@ -786,6 +1467,83 @@ func (c *MCPClientConfig) UnmarshalJSON(data []byte) error {
 	}
 	c.AllowByDefault = ResolveAllowByDefault(auxStr.AllowByDefault, auxStr.AllowOnAllVirtualKeys)
 	return nil
+}
+
+// MCPServerTypeOnSlug is whether a client serves its own /mcp/<slug> in code mode. The empty value
+// inherits is_code_mode_client and is written as "inherit" on the wire.
+type MCPServerTypeOnSlug string
+
+const (
+	MCPServerTypeOnSlugInherit  MCPServerTypeOnSlug = ""
+	MCPServerTypeOnSlugEnabled  MCPServerTypeOnSlug = "enabled"
+	MCPServerTypeOnSlugDisabled MCPServerTypeOnSlug = "disabled"
+)
+
+// mcpServerTypeOnSlugInheritWire is the wire value of MCPServerTypeOnSlugInherit.
+const mcpServerTypeOnSlugInheritWire = "inherit"
+
+// ParseMCPServerTypeOnSlug converts a server_type_on_slug wire value, refusing an unknown one.
+func ParseMCPServerTypeOnSlug(value string) (MCPServerTypeOnSlug, error) {
+	switch mode := MCPServerTypeOnSlug(value); mode {
+	case mcpServerTypeOnSlugInheritWire:
+		return MCPServerTypeOnSlugInherit, nil
+	case MCPServerTypeOnSlugEnabled, MCPServerTypeOnSlugDisabled:
+		return mode, nil
+	}
+	return MCPServerTypeOnSlugInherit, fmt.Errorf("invalid server_type_on_slug %q: must be one of %q, %q, %q", value, mcpServerTypeOnSlugInheritWire, MCPServerTypeOnSlugEnabled, MCPServerTypeOnSlugDisabled)
+}
+
+// String returns the wire value.
+func (m MCPServerTypeOnSlug) String() string {
+	if m == MCPServerTypeOnSlugInherit {
+		return mcpServerTypeOnSlugInheritWire
+	}
+	return string(m)
+}
+
+// CodeModeOverride returns the code mode the setting forces on the client's slug, and false when it inherits.
+func (m MCPServerTypeOnSlug) CodeModeOverride() (codeMode, overrides bool) {
+	return m == MCPServerTypeOnSlugEnabled, m != MCPServerTypeOnSlugInherit
+}
+
+// MarshalJSON writes the wire value.
+func (m MCPServerTypeOnSlug) MarshalJSON() ([]byte, error) {
+	return json.Marshal(m.String())
+}
+
+// UnmarshalJSON reads a wire value, refusing an unknown one.
+func (m *MCPServerTypeOnSlug) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return fmt.Errorf("invalid server_type_on_slug: %w", err)
+	}
+	mode, err := ParseMCPServerTypeOnSlug(value)
+	if err != nil {
+		return err
+	}
+	*m = mode
+	return nil
+}
+
+// CodeModeFor reports whether the client runs in code mode on ctx's request: server_type_on_slug on its
+// own /mcp/<slug>, is_code_mode_client everywhere else.
+func (c *MCPClientConfig) CodeModeFor(ctx context.Context) bool {
+	if codeMode, overrides := c.ServerTypeOnSlug.CodeModeOverride(); overrides && ctx != nil {
+		if client, _ := ctx.Value(BifrostContextKeyMCPGatewayClient).(string); client == c.Name {
+			return codeMode
+		}
+	}
+	return c.IsCodeModeClient
+}
+
+// UsesCodeModeGlobalOrSlug reports whether the client runs in code mode on /mcp or on its own slug.
+func (c *MCPClientConfig) UsesCodeModeGlobalOrSlug() bool {
+	return c.IsCodeModeClient || c.ServerTypeOnSlug == MCPServerTypeOnSlugEnabled
+}
+
+// ServesOwnToolsGlobalOrSlug reports whether /mcp or the client's own slug lists its tools directly (not behind code mode).
+func (c *MCPClientConfig) ServesOwnToolsGlobalOrSlug() bool {
+	return !c.IsCodeModeClient || c.ServerTypeOnSlug == MCPServerTypeOnSlugDisabled
 }
 
 // ResolveAllowByDefault settles the flag from the two keys the wire accepts for it: allow_by_default,
@@ -1010,53 +1768,6 @@ func (c *MCPOpenAPIConfig) HasSpecSource() bool {
 	return c.SpecURL != nil && strings.TrimSpace(*c.SpecURL) != ""
 }
 
-// Clone returns a copy that shares no mutable state with c: the string
-// pointers, the credential map and its secrets are all copied.
-func (c *MCPOpenAPIConfig) Clone() *MCPOpenAPIConfig {
-	if c == nil {
-		return nil
-	}
-	out := *c
-	out.SpecURL = cloneStringPtr(c.SpecURL)
-	out.SpecFile = cloneStringPtr(c.SpecFile)
-	out.BaseURL = cloneStringPtr(c.BaseURL)
-	if c.SecurityCredentials != nil {
-		out.SecurityCredentials = make(map[string]MCPOpenAPICredential, len(c.SecurityCredentials))
-		for name, cred := range c.SecurityCredentials {
-			out.SecurityCredentials[name] = MCPOpenAPICredential{
-				Value:    cloneSecretVarPtr(cred.Value),
-				Username: cloneSecretVarPtr(cred.Username),
-				Password: cloneSecretVarPtr(cred.Password),
-			}
-		}
-	}
-	return &out
-}
-
-func cloneStringPtr(s *string) *string {
-	if s == nil {
-		return nil
-	}
-	v := *s
-	return &v
-}
-
-func cloneSecretVarPtr(s *SecretVar) *SecretVar {
-	if s == nil {
-		return nil
-	}
-	v := *s
-	return &v
-}
-
-// Clone returns a copy of t that shares no mutable state with it.
-func (t *MCPTLSConfig) Clone() *MCPTLSConfig {
-	if t == nil {
-		return nil
-	}
-	return &MCPTLSConfig{InsecureSkipVerify: t.InsecureSkipVerify, CACertPEM: cloneSecretVarPtr(t.CACertPEM)}
-}
-
 // MarshalForStorage serializes MCPTLSConfig for DB persistence.
 // ca_cert_pem is stored as a plain string ("env.VAR_NAME" or literal PEM).
 // For HTTP API responses use json.Marshal so clients receive the full SecretVar object.
@@ -1195,23 +1906,21 @@ type MCPInstanceState struct {
 	LastFailure *MCPConnectionFailure `json:"last_failure,omitempty"`
 }
 
-// MCPClientState represents a connected MCP client with its configuration and tools.
-// It is used internally by the MCP manager to track the state of a connected MCP client.
+// MCPClientState represents a connected MCP client: its configuration and
+// connection state. It is used internally by the MCP manager to track the
+// state of a connected MCP client. It carries no discovery data — a client's
+// discovered tools, instructions, resources and prompts live in the manager's
+// MCPDiscoveryStore, fetched separately by whoever needs them.
 type MCPClientState struct {
-	Name            string                   // Unique name for this client
-	Conn            *client.Client           // Active MCP client connection
-	ExecutionConfig *MCPClientConfig         // Tool filtering settings
-	ToolMap         map[string]ChatTool      // Available tools mapped by name
-	ToolNameMapping map[string]string        // Maps sanitized_name -> original_mcp_name (e.g., "notion_search" -> "notion-search")
-	ConnectionInfo  *MCPClientConnectionInfo `json:"connection_info"` // Connection metadata for management
-	// ServerInstructions is the upstream's initialize `instructions`, as of the last handshake.
-	// Overwritten (never appended to) on reconnect, so dropping it upstream drops it here.
-	ServerInstructions string                `json:"server_instructions,omitempty"`
-	CancelFunc         context.CancelFunc    `json:"-"` // Cancel function for SSE connections (not serialized)
-	State              MCPConnectionState    // Connection state (healthy, unstable, needs_reauth, ...)
-	LastFailure        *MCPConnectionFailure `json:"last_failure,omitempty"` // Why State is not Healthy; nil while Healthy (see MCPConnectionFailure)
-	ConnGeneration     uint64                `json:"-"`                      // Counts connection swaps; late writers bound to an older Conn compare against it to detect staleness (not serialized)
-	LastToolsHash      string                `json:"-"`                      // Content hash of the last ToolMap/ToolNameMapping the tools-change callback fired for; gates the funnel to genuine changes only (not serialized)
+	Name              string                   // Unique name for this client
+	Conn              *client.Client           // Active MCP client connection
+	ExecutionConfig   *MCPClientConfig         // Tool filtering settings
+	ConnectionInfo    *MCPClientConnectionInfo `json:"connection_info"` // Connection metadata for management
+	CancelFunc        context.CancelFunc       `json:"-"`               // Cancel function for SSE connections (not serialized)
+	State             MCPConnectionState       // Connection state (healthy, unstable, needs_reauth, ...)
+	LastFailure       *MCPConnectionFailure    `json:"last_failure,omitempty"` // Why State is not Healthy; nil while Healthy (see MCPConnectionFailure)
+	ConnGeneration    uint64                   `json:"-"`                      // Counts connection and per-call credential swaps; late writers compare against it to detect staleness (not serialized)
+	LastDiscoveryHash string                   `json:"-"`                      // Content hash of the last discovery (tools, instructions, resources, prompts) the change callback fired for; gates it to genuine changes (not serialized)
 }
 
 // MCPClientConnectionInfo stores metadata about how a client is connected.
@@ -1226,7 +1935,366 @@ type MCPClientConnectionInfo struct {
 // It is returned by GetMCPClients() method in bifrost.
 type MCPClient struct {
 	Config      *MCPClientConfig      `json:"config"`                 // Tool filtering settings
-	Tools       []ChatToolFunction    `json:"tools"`                  // Available tools
+	Tools       []MCPClientTool       `json:"tools"`                  // Available tools
 	State       MCPConnectionState    `json:"state"`                  // Connection state
 	LastFailure *MCPConnectionFailure `json:"last_failure,omitempty"` // Why State is not Healthy; nil while Healthy
+
+	Resources         []mcp.Resource         `json:"resources,omitempty"`
+	ResourceTemplates []mcp.ResourceTemplate `json:"resource_templates,omitempty"`
+	Prompts           []mcp.Prompt           `json:"prompts,omitempty"`
+}
+
+// SetMCPResult keeps the MCP server's own result beside content, the message content Bifrost made from
+// it, so the /mcp gateway can pass the result through unchanged.
+func (m *ChatToolMessage) SetMCPResult(result *mcp.CallToolResult, content *ChatMessageContent) {
+	m.mcpResult = result
+	if content != nil && len(content.ContentBlocks) == 0 && content.ContentStr != nil {
+		m.mcpResultText, m.mcpResultIsText = *content.ContentStr, true
+		return
+	}
+	m.mcpResultContent = toolContentFields(content)
+}
+
+// MCPResult returns the MCP server's own result while content still matches what Bifrost made from it,
+// so a plugin's rewrite (a redaction, say) never leaks the original.
+func (m *ChatToolMessage) MCPResult(content *ChatMessageContent) *mcp.CallToolResult {
+	if m == nil || m.mcpResult == nil {
+		return nil
+	}
+	if m.mcpResultIsText {
+		if content == nil || len(content.ContentBlocks) != 0 || content.ContentStr == nil || *content.ContentStr != m.mcpResultText {
+			return nil
+		}
+		return m.mcpResult
+	}
+	if !slices.Equal(toolContentFields(content), m.mcpResultContent) {
+		return nil
+	}
+	return m.mcpResult
+}
+
+// toolContentFields lists the strings content carries. Copying and comparing unchanged strings copies
+// no data, so this stays cheap for media.
+func toolContentFields(content *ChatMessageContent) []string {
+	if content == nil {
+		return nil
+	}
+	// Presence is recorded apart from the value, so an unset field and a set one never compare equal.
+	value := func(s *string) string {
+		if s == nil {
+			return "0"
+		}
+		return "1" + *s
+	}
+	fields := make([]string, 0, 1+5*len(content.ContentBlocks))
+	fields = append(fields, value(content.ContentStr))
+	for _, block := range content.ContentBlocks {
+		fields = append(fields, string(block.Type), value(block.Text))
+		switch {
+		case block.ImageURLStruct != nil:
+			fields = append(fields, block.ImageURLStruct.URL)
+		case block.InputAudio != nil:
+			fields = append(fields, block.InputAudio.Data, value(block.InputAudio.Format))
+		case block.File != nil:
+			fields = append(fields, value(block.File.FileData), value(block.File.FileURL), value(block.File.Filename), value(block.File.FileType))
+		}
+	}
+	return fields
+}
+
+// MCPClientTool is a tool as an MCP client lists it: its function definition plus what the MCP
+// server declared about it.
+type MCPClientTool struct {
+	ChatToolFunction
+	Title        string              `json:"title,omitempty"`
+	Icons        []mcp.Icon          `json:"icons,omitempty"`
+	OutputSchema json.RawMessage     `json:"output_schema,omitempty"`
+	Annotations  *MCPToolAnnotations `json:"annotations,omitempty"`
+}
+
+// MCPToolMetadata is what an MCP tool declares besides its function definition and annotations.
+// Bifrost-internal: never sent to providers.
+type MCPToolMetadata struct {
+	Title               string                   `json:"title,omitempty"`
+	Icons               []mcp.Icon               `json:"icons,omitempty"`
+	OutputSchema        json.RawMessage          `json:"output_schema,omitempty"`
+	Meta                json.RawMessage          `json:"meta,omitempty"`                  // the tool's _meta, as sent
+	UIResourceURI       string                   `json:"ui_resource_uri,omitempty"`       // MCP Apps: ui:// resource rendering the tool
+	Visibility          []string                 `json:"visibility,omitempty"`            // MCP Apps: empty means model and app
+	HasParamHeaders     *bool                    `json:"has_param_headers,omitempty"`     // true when validated x-mcp-header bindings exist; false when discovery checked and found none; nil when unchecked (legacy record)
+	ParamHeaderBindings []mcp.ParamHeaderBinding `json:"param_header_bindings,omitempty"` // Validated x-mcp-header bindings extracted once at discovery
+}
+
+// MCP Apps (SEP-1865) extension id, resource mime type and _meta.ui.visibility values.
+const (
+	MCPAppsExtension = "io.modelcontextprotocol/ui"
+	// MCPOAuthClientCredentialsExtension is the MCP OAuth Client Credentials
+	// extension, declared by clients that authenticate with that grant.
+	MCPOAuthClientCredentialsExtension = "io.modelcontextprotocol/oauth-client-credentials"
+	MCPAppsMimeType                    = "text/html;profile=mcp-app"
+	MCPToolVisibilityModel             = "model"
+	MCPToolVisibilityApp               = "app"
+)
+
+// ModelVisible reports whether a model may see and call the tool; no visibility means yes.
+func (m *MCPToolMetadata) ModelVisible() bool {
+	return m == nil || len(m.Visibility) == 0 || slices.Contains(m.Visibility, MCPToolVisibilityModel)
+}
+
+// AppVisible reports whether an MCP App may call the tool.
+func (m *MCPToolMetadata) AppVisible() bool {
+	return m == nil || len(m.Visibility) == 0 || slices.Contains(m.Visibility, MCPToolVisibilityApp)
+}
+
+// Clone returns an independent deep copy of m, or nil when m is nil.
+func (m *MCPToolMetadata) Clone() *MCPToolMetadata {
+	if m == nil {
+		return nil
+	}
+	var hasParamHeaders *bool
+	if m.HasParamHeaders != nil {
+		v := *m.HasParamHeaders
+		hasParamHeaders = &v
+	}
+	var bindings []mcp.ParamHeaderBinding
+	if len(m.ParamHeaderBindings) > 0 {
+		bindings = make([]mcp.ParamHeaderBinding, len(m.ParamHeaderBindings))
+		for i, b := range m.ParamHeaderBindings {
+			bindings[i] = mcp.ParamHeaderBinding{
+				Path:   slices.Clone(b.Path),
+				Header: b.Header,
+			}
+		}
+	}
+	return &MCPToolMetadata{
+		Title:               m.Title,
+		Icons:               slices.Clone(m.Icons),
+		OutputSchema:        slices.Clone(m.OutputSchema),
+		Meta:                slices.Clone(m.Meta),
+		UIResourceURI:       m.UIResourceURI,
+		Visibility:          slices.Clone(m.Visibility),
+		HasParamHeaders:     hasParamHeaders,
+		ParamHeaderBindings: bindings,
+	}
+}
+
+// MCPToolDetails is a discovered tool's annotations and metadata, persisted beside the tool because
+// ChatTool's JSON leaves both out.
+type MCPToolDetails struct {
+	Annotations *MCPToolAnnotations `json:"annotations,omitempty"`
+	Metadata    *MCPToolMetadata    `json:"metadata,omitempty"`
+}
+
+// ToolDetails returns, by name, the annotations and metadata of the tools that carry any.
+func ToolDetails(tools map[string]ChatTool) map[string]MCPToolDetails {
+	var details map[string]MCPToolDetails
+	for name, tool := range tools {
+		if tool.Annotations == nil && tool.MCP == nil {
+			continue
+		}
+		if details == nil {
+			details = make(map[string]MCPToolDetails)
+		}
+		details[name] = MCPToolDetails{Annotations: tool.Annotations, Metadata: tool.MCP}
+	}
+	return details
+}
+
+// ApplyToolDetails sets the annotations and metadata of each named tool in tools.
+func ApplyToolDetails(tools map[string]ChatTool, details map[string]MCPToolDetails) {
+	for name, detail := range details {
+		if tool, ok := tools[name]; ok {
+			meta := detail.Metadata
+			if meta != nil && (meta.HasParamHeaders == nil || (*meta.HasParamHeaders && len(meta.ParamHeaderBindings) == 0)) {
+				metaCopy := *meta
+				bindings := ExtractChatToolParamHeaderBindings(&tool)
+				metaCopy.HasParamHeaders = Ptr(len(bindings) > 0)
+				metaCopy.ParamHeaderBindings = bindings
+				meta = &metaCopy
+			}
+			tool.Annotations, tool.MCP = detail.Annotations, meta
+			tools[name] = tool
+		}
+	}
+}
+
+// ToolHasMCPHeader reports whether tool's input schema declares a non-empty
+// x-mcp-header annotation without copying maps or marshaling JSON.
+func ToolHasMCPHeader(tool *ChatTool) bool {
+	if tool == nil || tool.Function == nil || tool.Function.Parameters == nil {
+		return false
+	}
+	return OrderedMapHasMCPHeader(tool.Function.Parameters.Properties)
+}
+
+// MapHasMCPHeader reports whether props or any nested schema object inside it
+// declares a non-empty x-mcp-header binding without copying maps or marshaling JSON.
+func MapHasMCPHeader(props map[string]any) bool {
+	for _, prop := range props {
+		if valueHasMCPHeader(prop) {
+			return true
+		}
+	}
+	return false
+}
+
+// OrderedMapHasMCPHeader reports whether om or any nested schema object inside it
+// declares a non-empty x-mcp-header binding without copying maps or marshaling JSON.
+func OrderedMapHasMCPHeader(om *OrderedMap) bool {
+	if om == nil || om.Len() == 0 {
+		return false
+	}
+	found := false
+	om.Range(func(k string, v interface{}) bool {
+		if k == "x-mcp-header" {
+			if headerName, ok := v.(string); ok && strings.TrimSpace(headerName) != "" {
+				found = true
+				return false
+			}
+		}
+		if valueHasMCPHeader(v) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// ExtractMCPParamHeaderBindings extracts and validates SEP-2243 x-mcp-header bindings
+// from mcpTool's input schema. Returns nil when no valid bindings are declared.
+func ExtractMCPParamHeaderBindings(mcpTool *mcp.Tool) []mcp.ParamHeaderBinding {
+	if mcpTool == nil || !MapHasMCPHeader(mcpTool.InputSchema.Properties) {
+		return nil
+	}
+	return extractValidatedParamHeaderBindings(mcpTool.Name, mcpTool.InputSchema.Type, mcpTool.InputSchema.Properties)
+}
+
+// ExtractChatToolParamHeaderBindings extracts and validates SEP-2243 x-mcp-header bindings
+// from tool's input schema. Returns nil when no valid bindings are declared.
+func ExtractChatToolParamHeaderBindings(tool *ChatTool) []mcp.ParamHeaderBinding {
+	if !ToolHasMCPHeader(tool) {
+		return nil
+	}
+	name := ""
+	if tool.Function != nil {
+		name = tool.Function.Name
+	}
+	return extractValidatedParamHeaderBindings(name, tool.Function.Parameters.Type, tool.Function.Parameters.Properties.ToMap())
+}
+
+func extractValidatedParamHeaderBindings(toolName, schemaType string, rawProps map[string]any) []mcp.ParamHeaderBinding {
+	props := sanitizeParamHeaderProperties(rawProps)
+	if len(props) == 0 {
+		return nil
+	}
+	tmpTool := &mcp.Tool{
+		Name: toolName,
+		InputSchema: mcp.ToolInputSchema{
+			Type:       schemaType,
+			Properties: props,
+		},
+	}
+	if err := mcp.ValidateParamHeaderAnnotations(tmpTool); err != nil {
+		return nil
+	}
+	bindings := mcp.ExtractParamHeaderBindings(tmpTool)
+	if len(bindings) == 0 {
+		return nil
+	}
+	slices.SortFunc(bindings, func(a, b mcp.ParamHeaderBinding) int {
+		if c := cmp.Compare(strings.ToLower(a.Header), strings.ToLower(b.Header)); c != 0 {
+			return c
+		}
+		return slices.Compare(a.Path, b.Path)
+	})
+	return bindings
+}
+
+func sanitizeParamHeaderProperties(props map[string]any) map[string]any {
+	sanitized := make(map[string]any, len(props))
+	for key, val := range props {
+		if clean, keep := sanitizeParamHeaderSchema(val); keep {
+			sanitized[key] = clean
+		}
+	}
+	return sanitized
+}
+
+func sanitizeParamHeaderSchema(schema any) (any, bool) {
+	switch typed := schema.(type) {
+	case bool:
+		return nil, false
+	case *OrderedMap:
+		if typed == nil {
+			return nil, false
+		}
+		return sanitizeParamHeaderSchemaMap(typed.ToMap()), true
+	case OrderedMap:
+		return sanitizeParamHeaderSchemaMap(typed.ToMap()), true
+	case map[string]any:
+		return sanitizeParamHeaderSchemaMap(typed), true
+	default:
+		return schema, true
+	}
+}
+
+func sanitizeParamHeaderSchemaMap(schema map[string]any) map[string]any {
+	copyMap := make(map[string]any, len(schema))
+	for key, val := range schema {
+		if key == "properties" {
+			switch props := val.(type) {
+			case map[string]any:
+				copyMap[key] = sanitizeParamHeaderProperties(props)
+			case *OrderedMap:
+				if props != nil {
+					copyMap[key] = sanitizeParamHeaderProperties(props.ToMap())
+				}
+			case OrderedMap:
+				copyMap[key] = sanitizeParamHeaderProperties(props.ToMap())
+			default:
+				copyMap[key] = val
+			}
+			continue
+		}
+		copyMap[key] = val
+	}
+	return copyMap
+}
+
+func valueHasMCPHeader(v any) bool {
+	switch typed := v.(type) {
+	case map[string]any:
+		if headerName, ok := typed["x-mcp-header"].(string); ok && strings.TrimSpace(headerName) != "" {
+			return true
+		}
+		for _, nested := range typed {
+			if valueHasMCPHeader(nested) {
+				return true
+			}
+		}
+	case *OrderedMap:
+		return OrderedMapHasMCPHeader(typed)
+	case OrderedMap:
+		return OrderedMapHasMCPHeader(&typed)
+	case []any:
+		for _, item := range typed {
+			if valueHasMCPHeader(item) {
+				return true
+			}
+		}
+	case []OrderedMap:
+		for i := range typed {
+			if OrderedMapHasMCPHeader(&typed[i]) {
+				return true
+			}
+		}
+	case []map[string]any:
+		for _, item := range typed {
+			if valueHasMCPHeader(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
