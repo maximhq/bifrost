@@ -1784,11 +1784,9 @@ func (cm *ChatAssistantMessage) UnmarshalJSON(data []byte) error {
 		cm.Context = bytes.Clone(cm.Context)
 	}
 
-	// Map xAI's reasoning_content to Bifrost's Reasoning field
-	// This allows both OpenAI's "reasoning" and xAI's "reasoning_content" to work
-	if aux.ReasoningContent != nil && cm.Reasoning == nil {
-		cm.Reasoning = aux.ReasoningContent
-	}
+	// Fold every replayed spelling onto Reasoning, which is the field downstream
+	// provider logic gates on.
+	cm.Reasoning = FirstNonEmptyReplayedReasoning(aux.ReasoningContent, cm.Reasoning, cm.ReasoningDetails)
 
 	// DeepSeek-shaped upstreams (ModelScope) keep sending empty reasoning fields
 	// on every content-phase frame once thinking has ended. Folding "" into a
@@ -1813,6 +1811,39 @@ func (cm *ChatAssistantMessage) UnmarshalJSON(data []byte) error {
 		}
 	}
 
+	return nil
+}
+
+// FirstNonEmptyReplayedReasoning returns the first replayed assistant reasoning
+// spelling that carries text: reasoning_content, then reasoning, then the first
+// reasoning.text detail with non-empty Text. Both OpenAI-compatible ingress surfaces call
+// it, so one client body means one thing whichever path it arrived on.
+//
+// An empty string is absent, never a value: upstreams keep sending reasoning_content:""
+// on content-phase frames, and a bare non-nil check would let that overwrite a real
+// reasoning text.
+//
+// A detail qualifies on its Type, not merely on having a text field.
+// reasoning.encrypted, reasoning.summary and reasoning.content_blocks carry opaque bytes
+// or a derived digest, so plaintext in one must not be forwarded upstream as
+// reasoning_content; an untyped detail is not accepted either.
+//
+// The details slice is read, never consumed, pruned or reordered — Anthropic, Gemini and
+// Bedrock replay read ReasoningDetails directly. Returns nil when nothing carries text.
+func FirstNonEmptyReplayedReasoning(reasoningContent, reasoning *string, details []ChatReasoningDetails) *string {
+	for _, candidate := range []*string{reasoningContent, reasoning} {
+		if candidate != nil && *candidate != "" {
+			return candidate
+		}
+	}
+	for _, detail := range details {
+		if detail.Type != BifrostReasoningDetailsTypeText {
+			continue
+		}
+		if detail.Text != nil && *detail.Text != "" {
+			return detail.Text
+		}
+	}
 	return nil
 }
 
@@ -2087,11 +2118,9 @@ func (d *ChatStreamResponseChoiceDelta) UnmarshalJSON(data []byte) error {
 		d.Context = bytes.Clone(d.Context)
 	}
 
-	// Map xAI's reasoning_content to Bifrost's Reasoning field
-	// This allows both OpenAI's "reasoning" and xAI's "reasoning_content" to work
-	if aux.ReasoningContent != nil && d.Reasoning == nil {
-		d.Reasoning = aux.ReasoningContent
-	}
+	// Same fold as ChatAssistantMessage.UnmarshalJSON above, so a stream frame carries
+	// Reasoning whichever spelling the upstream used.
+	d.Reasoning = FirstNonEmptyReplayedReasoning(aux.ReasoningContent, d.Reasoning, d.ReasoningDetails)
 
 	// Same normalization as ChatAssistantMessage.UnmarshalJSON above: an empty
 	// reasoning string on a content-phase delta is upstream noise, and
