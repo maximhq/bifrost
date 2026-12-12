@@ -141,4 +141,14 @@ test("a [PROVIDER:x] tag on the row or the nearest tagged folder names the provi
   assert.strictEqual(taggedProviderOf({ name: "openai_config row" }, ["no tag here"]), undefined);
 });
 
+test("only lifecycle requests use the provider query on model-routed APIs", () => {
+  const provider = (method, path) => declaredProviderOf({ request: { method, url: "{{baseUrl}}" + path + "?provider=azure" } });
+  assert.strictEqual(provider("GET", "/genai/v1beta/interactions/{{id}}"), "azure");
+  assert.strictEqual(provider("POST", "/v1/responses/{{id}}/cancel"), "azure");
+  assert.strictEqual(provider("POST", "/v1/responses/compact"), undefined);
+  assert.strictEqual(provider("POST", "/v1/live/sessions"), undefined);
+  assert.strictEqual(provider("GET", "/v1/videos"), "azure");
+  assert.strictEqual(provider("POST", "/v1/videos"), undefined);
+});
+
 console.log(`\n${passed} passed`);
