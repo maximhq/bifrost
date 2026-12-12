@@ -6761,6 +6761,9 @@ func serveMidStreamFailure(w http.ResponseWriter, model string) {
 // request that is answered 200 gets an SSE stream.
 func (u *scenarioUpstream) serve(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if token == "" {
+		token = r.Header.Get("X-API-Key-ID")
+	}
 	var body struct {
 		Model  string `json:"model"`
 		Stream bool   `json:"stream"`
@@ -9094,6 +9097,57 @@ func TestBatchCreateRequest_RejectsFileAndInlineRequestsTogether(t *testing.T) {
 // callerFaultBody is an OpenAI-shaped refusal of the request itself, the way Google answers a
 // logprobs value outside its range: no key or provider is at fault, the request is.
 const callerFaultBody = `{"error":{"message":"logprobs must be in the range [0, 20]","type":"invalid_request_error","param":"logprobs","code":"invalid_value"}}`
+
+// The bare-alias wiring case checks the catalog's inferred chain. Exercise that
+// chain with controlled peer failures and count actual Gnani calls.
+func TestScenarioGnaniInferredFallback(t *testing.T) {
+	const alias = "CatWiring-Gnani"
+	for _, tc := range []struct {
+		name       string
+		peerStatus int
+	}{
+		{"no supporting peer key", 0},
+		{"retryable peer failure", http.StatusServiceUnavailable},
+		{"caller fault", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := newScenarioUpstream(t)
+			peer := scenarioKey("peer", 1)
+			peer.Aliases = schemas.KeyAliases{alias: {ModelID: "gpt-4o-mini"}}
+			switch tc.peerStatus {
+			case 0:
+				peer.Models = schemas.WhiteList{"other"}
+			case http.StatusBadRequest:
+				u.reply("sk-peer", scenarioReply{status: tc.peerStatus, body: callerFaultBody})
+			default:
+				u.reply("sk-peer", scenarioReply{status: tc.peerStatus, body: `{"error":{"message":"overloaded","type":"server_error"}}`})
+			}
+			evon := scenarioKey("gnani", 1)
+			evon.Models = schemas.WhiteList{alias}
+			evon.Aliases = schemas.KeyAliases{alias: {ModelID: "evon-v3.5"}}
+			account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{provA: {peer}, schemas.Gnani: {evon}})
+			account.SetCustomProviderConfig(schemas.Gnani, nil)
+			account.configs[provA].NetworkConfig.MaxRetries = 0
+			route := fixedRoute(schemas.Fallback{Provider: provA, Model: alias}, schemas.Fallback{Provider: schemas.Gnani, Model: alias, Inferred: true})
+			client := scenarioClient(t, account, &scenarioRouter{route: route}, nil)
+			ctx := schemas.NewBifrostContext(t.Context(), time.Now().Add(10*time.Second))
+			info, err := scenarioChatInfo(client, ctx, "", alias)
+			if tc.peerStatus == http.StatusBadRequest {
+				if err == nil || err.StatusCode == nil || *err.StatusCode != tc.peerStatus || info.Provider != provA || u.count("sk-gnani") != 0 {
+					t.Fatalf("expected only the peer's caller error, got %+v, %v, Gnani calls %d", info, err, u.count("sk-gnani"))
+				}
+				return
+			}
+			if err != nil || !info.IsFallback || info.Provider != schemas.Gnani || info.Key != evon.Name ||
+				info.ResolvedKeyAlias == nil || info.ResolvedKeyAlias.ModelID != "evon-v3.5" || u.count("sk-gnani|evon-v3.5") != 1 {
+				t.Fatalf("expected one inferred Evon request, got %+v, %v", info, err)
+			}
+			if (tc.peerStatus == 0 && u.count("sk-peer") != 0) || (tc.peerStatus != 0 && u.count("sk-peer|gpt-4o-mini") != 1) {
+				t.Fatalf("unexpected peer attempts: %d", u.count("sk-peer"))
+			}
+		})
+	}
+}
 
 // TestScenarioInferredFallbacksStopOnCallerFault pins which primary failures run a fallback chain
 // Bifrost inferred (the model-catalog resolver promoting every other provider that serves a bare

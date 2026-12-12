@@ -313,6 +313,7 @@ run_newman() {
     local cmd=(newman run "$COLLECTION"
         --env-var "base_url=http://localhost:$port"
         --env-var "setup_token=$SETUP_TOKEN"
+        --env-var "wiring_disposable_gateway=1"
         --env-var "e2e_seed_prefix=$RUN_SEED-$store"
         --timeout-script 120000 --timeout-request 600000
         -r "$REPORTERS")

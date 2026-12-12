@@ -1094,12 +1094,41 @@ test("routing-wiring: the alias-collision case checks each key's alias target on
 
 const catalogWiring = JSON.parse(readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"));
 
+const semanticWiring = JSON.parse(readFileSync(join(here, "bifrost-semantic-cache-wiring.postman_collection.json"), "utf8"));
+
+test("wiring: validate the whole provider list before scheduling a purge", () => {
+  for (const collection of [catalogWiring, routingWiring, semanticWiring]) {
+    const check = new Function("pm", listenScript(collection.item[0].item[0], "test"));
+    const verify = (providers, disposable) => {
+      const { pm, state, vars } = sandbox({ responseBody: JSON.stringify({ providers }) });
+      pm.environment = { get: () => disposable };
+      pm.execution.setNextRequest = (name) => { state.next = name; };
+      return { run: () => check(pm), state, vars };
+    };
+    for (const invalid of [null, {}, { name: " " }, { name: 12 }, { name: "a,b" }]) {
+      const result = verify([{ name: "gnani" }, invalid], "1");
+      assert.throws(result.run, /provider name/);
+      assert.equal(result.state.next, null);
+      assert.equal(result.vars.__purge_target, undefined);
+    }
+    const empty = verify([]);
+    empty.run();
+    assert.strictEqual(empty.state.next, undefined);
+    const external = verify([{ name: "gnani" }]);
+    external.run();
+    assert.strictEqual(external.state.next, null);
+    assert.equal(external.state.tests.at(-1).passed, false);
+    const owned = verify([{ name: "gnani" }], "1");
+    owned.run();
+    assert.equal(owned.vars.__purge_target, "gnani");
+  }
+});
+
 test("semantic cache: namespaces retain the runner's full cleanup seed independently of provider names", () => {
-  const collection = JSON.parse(readFileSync(join(here, "bifrost-semantic-cache-wiring.postman_collection.json"), "utf8"));
   const seed = "scw179700000012345";
   const { pm, vars } = sandbox({ variables: { e2e_seed_prefix: seed + "-weaviate" } });
   pm.variables.replaceIn = () => "12345678-1234-4567-8901-123456789abc";
-  new Function("pm", listenScript(collection, "prerequest"))(pm);
+  new Function("pm", listenScript(semanticWiring, "prerequest"))(pm);
   assert.ok(vars.run_id.length <= 12);
   assert.ok(vars.ns.startsWith(seed + "weaviate"));
   assert.match(vars.ns, /^[a-zA-Z0-9]+$/);
@@ -1131,12 +1160,13 @@ test("wiring: generated provider names fit the PostgreSQL column and stay distin
 test("catalog-wiring: the native model list includes exactly the supported alias and its target", () => {
   const folder = catalogWiring.item.find((item) => item.name.startsWith("Gnani lists concrete aliases"));
   const row = folder.item.find((item) => item.name.includes("provider expands only the alias"));
-  const target = { id: "gnani/catalog-run7-evon", alias: "evon-v3.5" };
+  const target = { id: "gnani/catalog-run7-evon", alias: "evon-V3.5" };
   for (const [data, valid] of [
     [[target], true],
     [[{ ...target, id: "gnani/catalog-other-evon" }], false],
     [[target, { id: "gnani/catalog-run7-unknown", alias: "unknown-v3.5" }], false],
-    [[{ ...target, alias: "unknown-v3.5" }], false],
+    [[{ ...target, alias: "unknown-V3.5" }], false],
+    [[{ ...target, alias: "evon-v3.5" }], false],
   ]) {
     const { pm, state } = sandbox({ responseBody: JSON.stringify({ data }), variables: { run_id: "run7" } });
     pm.variables.replaceIn = (s) => s.replace("{{run_id}}", pm.variables.get("run_id"));
@@ -1166,6 +1196,7 @@ test("catalog-wiring: Gnani mutations require the exact model list, including an
     const row = folder.item.find((r) => r.name.includes(label));
     const models = expected.map((name) => ({ provider: "gnani", name }));
     for (const [body, valid] of [[{ models }, true], [{}, false], [{ models: null }, false],
+      [{ models: [...models, { provider: "openai", name: "foreign" }] }, false],
       [{ models: [...models, { provider: "gnani", name: "unexpected" }] }, false]]) {
       const { pm, state } = sandbox({ responseBody: JSON.stringify(body) });
       pm.variables.replaceIn = (s) => s.replace("{{run_id}}", "run7");
@@ -1185,7 +1216,7 @@ test("native provider teardown distinguishes a saved create from a rejected crea
     const create = folder.item[0];
     const cleanup = folder.item.at(-1).item[0];
     for (const [responseCode, responseBody, saved, disposable] of [
-      [201, "{}", true], [409, "{}", false], [500, '{"error":{"code":"saved_not_applied"}}', true],
+      [200, "{}", true], [201, "{}", true], [409, "{}", false], [500, '{"error":{"code":"saved_not_applied"}}', true],
       [500, '{"error":{"code":"internal_error"}}', false], [500, "invalid JSON", false],
       [504, "", false], [504, "", true, "1"], [409, "{}", false, "1"],
       [null, "", false], [null, "", true, "1"],
@@ -1197,15 +1228,21 @@ test("native provider teardown distinguishes a saved create from a rejected crea
       pm.expect = (allowed) => ({ to: { include: (code) => assert.ok(allowed.includes(code)) } });
       pm.execution.setNextRequest = (name) => { state.next = name; };
       new Function("pm", listenScript(create, "prerequest"))(pm);
-      if (responseCode === null) {
-        new Function("pm", listenScript(cleanup, "prerequest"))(pm);
-        assert.equal(state.skipped, !saved);
-        continue;
+      const created = responseCode === 200 || responseCode === 201;
+      if (responseCode !== null) {
+        new Function("pm", listenScript(create, "test"))(pm);
+        assert.equal(state.tests[0].passed, created);
+        assert.equal(state.next, created ? undefined : cleanup.name);
       }
-      new Function("pm", listenScript(create, "test"))(pm);
-      assert.equal(state.tests[0].passed, responseCode === 201);
-      assert.equal(state.next, responseCode === 201 ? undefined : cleanup.name);
-      if (responseCode === 201) {
+      for (const mutation of folder.item.filter((row) => row !== create && row.request?.method !== "GET" && row.request?.url.raw.includes("/api/providers/"))) {
+        state.skipped = false;
+        state.next = undefined;
+        new Function("pm", listenScript(mutation, "prerequest"))(pm);
+        assert.equal(state.skipped, !created, mutation.name);
+        assert.equal(state.next, created ? undefined : cleanup.name);
+      }
+      state.skipped = false;
+      if (created) {
         pm.response.code = 400;
         new Function("pm", listenScript(folder.item[1], "test"))(pm);
         assert.equal(state.next, cleanup.name);

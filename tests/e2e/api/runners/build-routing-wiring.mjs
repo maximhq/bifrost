@@ -515,7 +515,7 @@ function expandScenario(sc) {
           const kname = uniq("add key " + k.id + plabel);
           items.push(item(nextId("add-key"), kname,
             request("POST", url(["api", "providers", pseg, "keys"]), keyBody(k, keyNameSeg(sid, k.id), prov)),
-            events(null, mutationTest(kname, [200, 201], cleanupTarget))));
+            events(prov.base === "gnani" ? skipUnownedProvider("owns_" + pseg, cleanupTarget) : null, mutationTest(kname, [200, 201], cleanupTarget))));
         }
         catalogPending.push({ ref: step.ref || "self", keys: step.keys || [] });
         break;
@@ -601,7 +601,7 @@ function expandScenario(sc) {
         const prov = PROVIDERS[providerByRef[ref].pt];
         items.push(item(nextId("update-key"), name,
           request("PUT", url(["api", "providers", nameOf(ref), "keys", keyId(step.key.id)]), keyBody(step.key, keyNameSeg(sid, step.key.id), prov)),
-          events(null, mutationTest(name, [200], cleanupTarget))));
+          events(prov.base === "gnani" ? skipUnownedProvider("owns_" + nameOf(ref), cleanupTarget) : null, mutationTest(name, [200], cleanupTarget))));
         break;
       }
       case "aliasPricing": {
@@ -668,8 +668,11 @@ function expandScenario(sc) {
       }
       case "deleteProvider": {
         const name = uniq(step.label);
+        const native = nameOf(step.ref) === "gnani";
+        const verify = mutationTest(name, [200, 204], cleanupTarget);
+        if (native) verify.push("if ([200, 204, 404].includes(pm.response.code)) { pm.collectionVariables.unset('owns_gnani'); }");
         items.push(item(nextId("delete-provider"), name, request("DELETE", url(["api", "providers", nameOf(step.ref)]), null),
-          events(null, mutationTest(name, [200, 204], cleanupTarget))));
+          events(native ? skipUnownedProvider("owns_gnani", cleanupTarget) : null, verify)));
         // A deleted provider has no models left to wait for.
         catalogPending = catalogPending.filter((p) => p.ref !== step.ref);
         break;
@@ -850,6 +853,10 @@ const GNANI_PEER = providerSeg("gnani-bare-alias", "peer");
 const GNANI_ROUTE_ALIAS = "catwiring-{{run_id}}-evon";
 const GNANI_ROUTE_ALIASES = { "regex:^catwiring-{{run_id}}-(.+)$": "$1-v3.5" };
 
+function evonKey(enabled) {
+  return key({ id: "k1", enabled, models: [GNANI_ROUTE_ALIAS, PROVIDERS.gnani.model], blacklisted: [GNANI_ROUTE_ALIAS], aliases: GNANI_ROUTE_ALIASES });
+}
+
 function refusedGnaniRoute(model, label) {
   return {
     type: "route", model, label, useVk: false, expectStatus: 400,
@@ -944,7 +951,7 @@ const SCENARIOS = [
   {
     id: "gnani-pattern-alias-route",
     title: "Gnani routes a concrete regex alias to Evon",
-    description: "A key initially serves Evon only through its regex alias. After a key update blacklists the alias, the next routes refuse the alias and serve Evon directly.",
+    description: "A key initially serves Evon only through its regex alias. Blacklisting the alias, disabling the key and re-enabling it each affect the next request.",
     requiredVars: ["gnaniConfigured"],
     steps: [
       { type: "addProvider", providerType: "gnani", keys: [
@@ -952,16 +959,20 @@ const SCENARIOS = [
       ] },
       { type: "route", model: GNANI_ROUTE_ALIAS, useVk: false, expectStatus: 200, expectKeyId: "k1", expectResolvedModelId: PROVIDERS.gnani.model, label: "key serves the expanded alias" },
       refusedGnaniRoute(PROVIDERS.gnani.model, "key rejects a direct request for the target"),
-      { type: "updateKey", key: key({ id: "k1", models: [GNANI_ROUTE_ALIAS, PROVIDERS.gnani.model], blacklisted: [GNANI_ROUTE_ALIAS], aliases: GNANI_ROUTE_ALIASES }), label: "blacklist the alias and allow direct Evon requests" },
+      { type: "updateKey", key: evonKey(true), label: "blacklist the alias and allow direct Evon requests" },
       refusedGnaniRoute(GNANI_ROUTE_ALIAS, "updated key rejects the blacklisted alias"),
       { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 200, expectKeyId: "k1", expectDirectModel: true, label: "updated key serves Evon directly" },
+      { type: "updateKey", key: evonKey(false), label: "disable the Evon key" },
+      refusedGnaniRoute(PROVIDERS.gnani.model, "the disabled key immediately refuses Evon"),
+      { type: "updateKey", key: evonKey(true), label: "re-enable the Evon key" },
+      { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 200, expectKeyId: "k1", expectDirectModel: true, label: "the same key immediately serves Evon again" },
       { type: "cleanup" },
     ],
   },
   {
     id: "gnani-bare-alias",
     title: "A bare alias includes Gnani in catalog routing",
-    description: "The native provider resolves a literal alias case-insensitively. Without a prefix the catalog picks the alphabetically first provider and infers Gnani as the fallback.",
+    description: "The native provider resolves a literal alias case-insensitively. The catalog infers Gnani as the peer’s fallback until the provider is deleted.",
     requiredVars: ["gnaniConfigured"],
     steps: [
       { type: "addProvider", providerType: "gnani", keys: [
@@ -977,6 +988,11 @@ const SCENARIOS = [
         "No provider specified for model " + GNANI_SHARED_ALIAS + ", found 2 options in model catalog: [" + GNANI_PEER + ", gnani], selected: " + GNANI_PEER,
         "Added 1 catalog fallback provider(s) for model " + GNANI_SHARED_ALIAS + ": [gnani]",
       ], label: "the catalog selects the peer and infers Gnani as its only fallback" },
+      { type: "deleteProvider", ref: "self", label: "remove Gnani from the catalog" },
+      { type: "route", model: GNANI_SHARED_ALIAS, bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["peer"], expectIsFallback: false, expectKeyId: "k2", expectResolvedModelId: MODEL_B, label: "the peer still serves the bare alias" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: [
+        "No provider specified for model " + GNANI_SHARED_ALIAS + ", found 1 options in model catalog: [" + GNANI_PEER + "], selected: " + GNANI_PEER,
+      ], expectAbsent: ["Added 1 catalog fallback provider(s) for model " + GNANI_SHARED_ALIAS], label: "the resolver no longer offers Gnani" },
       { type: "cleanup" },
     ],
   },

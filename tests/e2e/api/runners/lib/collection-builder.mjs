@@ -181,22 +181,25 @@ export function nativeProviderCreateEvents(name, cleanup, owner) {
       // Newman can skip the response script on a transport failure. Only the
       // runner's own disposable gateway permits cleanup without confirmation.
       `pm.collectionVariables.unset(${key});`,
-      `if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(${key}, '1'); }`,
+      `if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(${key}, 'cleanup'); }`,
     ],
     [
-      "var saved = pm.response.code === 200 || pm.response.code === 201;",
+      "var created = pm.response.code === 200 || pm.response.code === 201;",
       "if (pm.response.code === 500) {",
-      "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+      `  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(${key}, 'cleanup'); } } catch (_) {}`,
       "}",
       `if (pm.response.code === 409) { pm.collectionVariables.unset(${key}); }`,
-      `if (saved) { pm.collectionVariables.set(${key}, '1'); }`,
+      `if (created) { pm.collectionVariables.set(${key}, '1'); }`,
       ...mutationTest(name, [200, 201], cleanup),
     ],
   );
 }
 
-export function skipUnownedProvider(owner) {
-  return [`if (pm.collectionVariables.get(${JSON.stringify(owner)}) !== '1') { pm.execution.skipRequest(); }`];
+// A disposable gateway permits cleanup after a lost response, never key writes.
+export function skipUnownedProvider(owner, cleanup) {
+  const state = `pm.collectionVariables.get(${JSON.stringify(owner)})`;
+  if (!cleanup) return [`if (!['1', 'cleanup'].includes(${state})) { pm.execution.skipRequest(); }`];
+  return [`if (${state} !== '1') { pm.execution.setNextRequest(${JSON.stringify(cleanup)}); pm.execution.skipRequest(); }`];
 }
 
 // Cleanup steps accept already-deleted (404) so they pass whether the scenario
@@ -229,7 +232,10 @@ export function clearProvidersFolder(requireDisposableGateway) {
     "var providers;",
     "try { providers = pm.response.json().providers; } catch (e) { pm.execution.setNextRequest(null); throw e; }",
     "if (!Array.isArray(providers)) { pm.execution.setNextRequest(null); throw new Error('expected a providers list'); }",
-    "var provs = providers.map(function (p) { return p.name; }).filter(Boolean);",
+    "if (providers.some(function (p) { return !p || typeof p.name !== 'string' || !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(p.name); })) {",
+    "  pm.execution.setNextRequest(null); throw new Error('invalid provider name in provider list');",
+    "}",
+    "var provs = providers.map(function (p) { return p.name; });",
     ...(requireDisposableGateway ? [
       "if (provs.length && pm.environment.get('wiring_disposable_gateway') !== '1') {",
       "  pm.test('external gateway must be empty', function () { throw new Error('Use a disposable gateway with no providers, or start the runner with --binary'); });",

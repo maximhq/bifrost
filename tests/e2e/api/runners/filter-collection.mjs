@@ -15,7 +15,7 @@
 
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { readReport } from "./lib/read-report.mjs";
-import { buildHaystack, declaredProviderOf } from "./lib/haystack.mjs";
+import { buildHaystack, declaredProviderOf, requestModel } from "./lib/haystack.mjs";
 import { walkRequests, buildProducerIndex, chainedDependencies, scriptDependencies } from "./lib/chained-vars.mjs";
 import { retryableNames } from "./lib/rate-limit-retry.mjs";
 import {
@@ -323,50 +323,26 @@ const sdkRouteProviderOf = (item, ancestorNames) => {
   return route[2] ? undefined : route[1];
 };
 
-function hasGnaniModel(request) {
-  const body = request?.body;
-  if (body?.mode === "formdata") {
-    return body.formdata?.some((field) => !field.disabled && field.key === "model" &&
-      typeof field.value === "string" && field.value.startsWith("gnani/"));
-  }
-  const raw = body?.raw;
-  if ((body?.mode && body.mode !== "raw") || typeof raw !== "string") return false;
-  if (!raw.includes("gnani") && !raw.includes("\\u")) return false;
-  try {
-    // Newman can fill unquoted numeric or boolean variables after the collection has been filtered.
-    let json = raw;
-    if (body.mode === "raw" && (json.includes("//") || json.includes("/*"))) {
-      const language = body.options?.raw?.language;
-      const contentType = Array.isArray(request.header)
-        ? request.header.find((h) => !h.disabled && h.key?.toLowerCase() === "content-type")?.value
-        : undefined;
-      if (language ? language === "json" : /^application\/(\S+\+)?json/.test(contentType || "")) {
-        // Match Newman's whitespace: false while preserving comment markers in strings.
-        json = json.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, (token) => token[0] === '"' ? token : "");
-      }
-    }
-    if (json.includes("{{")) {
-      json = json.replace(/"(?:\\.|[^"\\])*"|\{\{[^{}"]+\}\}/g, (token) => token[0] === '"' ? token : "null");
-    }
-    const model = JSON.parse(json)?.model;
-    return typeof model === "string" && model.startsWith("gnani/");
-  } catch {
-    return false;
-  }
-}
-
 // The `provider` override exists for --plan, which sizes every (provider, class) cell in one pass
 // and so must evaluate this predicate once per provider in the roster. Defaulting to the global
 // keeps every normal call site unchanged, and routing the collision rules through the parameter
 // rather than the global is what keeps the planner's cells identical to the shards' own selection.
 const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   if (!provider) return true;
-  // A provider explicitly selected by a form or query takes precedence over route and folder names.
+  // Explicit provider selection takes precedence over route and folder names.
   const declared = declaredProviderOf(item);
   if (declared === "gnani" || (declared && Object.hasOwn(PROVIDER_KEYWORDS, declared))) return declared === provider;
-  // Prompts and metadata can name another provider. Only the actual model or a Gnani folder identifies this shard.
-  const isGnani = (ancestorNames || []).some((name) => /^\d+\. Gnani AI\b/.test(name)) || hasGnaniModel(item.request);
+  // Chat ignores the provider query. Prefer the actual model to provider names in the prompt.
+  const url = item.request?.url;
+  const raw = typeof url === "string" ? url : url?.raw || "";
+  const chatQuery = /\/chat\/completions\/?(?:\?|$)/.test(raw) && (Array.isArray(url?.query)
+    ? url.query.some((field) => !field.disabled && field.key === "provider")
+    : /[?&]provider=/.test(raw));
+  const model = requestModel(item.request, chatQuery);
+  const prefix = model?.includes("/") ? model.split("/", 1)[0] : undefined;
+  const isGnani = (ancestorNames || []).some((name) => /^\d+\. Gnani AI\b/.test(name)) || prefix === "gnani";
   if (isGnani || provider === "gnani") return isGnani && provider === "gnani";
+  if (chatQuery && prefix && Object.hasOwn(PROVIDER_KEYWORDS, prefix)) return prefix === provider;
   // A request on a provider SDK route (/genai, /openai) whose body names its model or agent with
   // another provider's prefix runs on that provider: the route only picks the wire shape. The
   // route keyword must not pull it into the route's own partition, and the prefix decides.

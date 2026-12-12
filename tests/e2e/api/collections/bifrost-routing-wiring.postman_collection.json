@@ -77,7 +77,10 @@
                   "var providers;",
                   "try { providers = pm.response.json().providers; } catch (e) { pm.execution.setNextRequest(null); throw e; }",
                   "if (!Array.isArray(providers)) { pm.execution.setNextRequest(null); throw new Error('expected a providers list'); }",
-                  "var provs = providers.map(function (p) { return p.name; }).filter(Boolean);",
+                  "if (providers.some(function (p) { return !p || typeof p.name !== 'string' || !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(p.name); })) {",
+                  "  pm.execution.setNextRequest(null); throw new Error('invalid provider name in provider list');",
+                  "}",
+                  "var provs = providers.map(function (p) { return p.name; });",
                   "if (provs.length && pm.environment.get('wiring_disposable_gateway') !== '1') {",
                   "  pm.test('external gateway must be empty', function () { throw new Error('Use a disposable gateway with no providers, or start the runner with --binary'); });",
                   "  pm.execution.setNextRequest(null); return;",
@@ -4758,7 +4761,7 @@
     },
     {
       "name": "Gnani routes a concrete regex alias to Evon",
-      "description": "A key initially serves Evon only through its regex alias. After a key update blacklists the alias, the next routes refuse the alias and serve Evon directly.",
+      "description": "A key initially serves Evon only through its regex alias. Blacklisting the alias, disabling the key and re-enabling it each affect the next request.",
       "item": [
         {
           "id": "rt-gnani-pattern-alias-route-01-add-provider",
@@ -4770,7 +4773,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.collectionVariables.unset(\"owns_gnani\");",
-                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_gnani\", '1'); }"
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_gnani\", 'cleanup'); }"
                 ]
               }
             },
@@ -4779,12 +4782,12 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var saved = pm.response.code === 200 || pm.response.code === 201;",
+                  "var created = pm.response.code === 200 || pm.response.code === 201;",
                   "if (pm.response.code === 500) {",
-                  "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+                  "  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(\"owns_gnani\", 'cleanup'); } } catch (_) {}",
                   "}",
                   "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_gnani\"); }",
-                  "if (saved) { pm.collectionVariables.set(\"owns_gnani\", '1'); }",
+                  "if (created) { pm.collectionVariables.set(\"owns_gnani\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias-route]\";",
                   "pm.test(\"01. add provider [gnani-pattern-alias-route]\", function () {",
@@ -4823,6 +4826,15 @@
           "id": "rt-gnani-pattern-alias-route-02-add-key",
           "name": "02. add key k1 [gnani-pattern-alias-route]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_gnani\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-pattern-alias-route]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -5057,6 +5069,15 @@
           "name": "06. blacklist the alias and allow direct Evon requests [gnani-pattern-alias-route]",
           "event": [
             {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_gnani\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-pattern-alias-route]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
@@ -5208,6 +5229,225 @@
           }
         },
         {
+          "id": "rt-gnani-pattern-alias-route-09-update-key",
+          "name": "09. disable the Evon key [gnani-pattern-alias-route]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_gnani\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-pattern-alias-route]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias-route]\";",
+                  "pm.test(\"09. disable the Evon key [gnani-pattern-alias-route]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/gnani/keys/k1-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "gnani",
+                "keys",
+                "k1-{{run_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-gnani-pattern-alias-route-k1-{{run_id}}\",\"models\":[\"catwiring-{{run_id}}-evon\",\"evon-v3.5\"],\"enabled\":false,\"value\":\"env.GNANI_API_KEY\",\"blacklisted_models\":[\"catwiring-{{run_id}}-evon\"],\"aliases\":{\"regex:^catwiring-{{run_id}}-(.+)$\":\"$1-v3.5\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-pattern-alias-route-10-route",
+          "name": "10. the disabled key immediately refuses Evon [gnani-pattern-alias-route]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias-route]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedMessage = pm.variables.replaceIn(\"no keys found that support model: evon-v3.5\");",
+                  "  if (msg !== expectedMessage) { throw new Error('error message=' + msg + ' expected ' + expectedMessage); }",
+                  "  if ((body.extra_fields || {}).provider !== \"gnani\") { throw new Error('error provider=' + (body.extra_fields || {}).provider); }",
+                  "  var ri = (body.extra_fields || {}).routing_info || {};",
+                  "  if (ri.key || pm.response.headers.get('x-bifrost-routing-info-key')) { throw new Error('unexpected selected key: ' + JSON.stringify(ri)); }",
+                  "  if (body.type !== \"no_key_supports_model\") { throw new Error('error type=' + body.type + ' expected no_key_supports_model'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"10. the disabled key immediately refuses Evon [gnani-pattern-alias-route]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gnani/evon-v3.5\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-pattern-alias-route-11-update-key",
+          "name": "11. re-enable the Evon key [gnani-pattern-alias-route]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_gnani\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-pattern-alias-route]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias-route]\";",
+                  "pm.test(\"11. re-enable the Evon key [gnani-pattern-alias-route]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/gnani/keys/k1-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "gnani",
+                "keys",
+                "k1-{{run_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-gnani-pattern-alias-route-k1-{{run_id}}\",\"models\":[\"catwiring-{{run_id}}-evon\",\"evon-v3.5\"],\"enabled\":true,\"value\":\"env.GNANI_API_KEY\",\"blacklisted_models\":[\"catwiring-{{run_id}}-evon\"],\"aliases\":{\"regex:^catwiring-{{run_id}}-(.+)$\":\"$1-v3.5\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-pattern-alias-route-12-route",
+          "name": "12. the same key immediately serves Evon again [gnani-pattern-alias-route]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias-route]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  var ri = (body.extra_fields || {}).routing_info || {};",
+                  "  var providerName = \"gnani\";",
+                  "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
+                  "  var expectedKey = 'catwiring-rt-gnani-pattern-alias-route-k1-' + pm.variables.get('run_id');",
+                  "  if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }",
+                  "  var directModel = pm.variables.replaceIn(\"evon-v3.5\");",
+                  "  if (ri.model !== directModel || ri.resolved_key_alias) { throw new Error('expected direct route for ' + directModel + ': ' + JSON.stringify(ri)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"12. the same key immediately serves Evon again [gnani-pattern-alias-route]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gnani/evon-v3.5\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
           "name": "Cleanup",
           "item": [
             {
@@ -5219,7 +5459,7 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "if (pm.collectionVariables.get(\"owns_gnani\") !== '1') { pm.execution.skipRequest(); }"
+                      "if (!['1', 'cleanup'].includes(pm.collectionVariables.get(\"owns_gnani\"))) { pm.execution.skipRequest(); }"
                     ]
                   }
                 },
@@ -5276,7 +5516,7 @@
     },
     {
       "name": "A bare alias includes Gnani in catalog routing",
-      "description": "The native provider resolves a literal alias case-insensitively. Without a prefix the catalog picks the alphabetically first provider and infers Gnani as the fallback.",
+      "description": "The native provider resolves a literal alias case-insensitively. The catalog infers Gnani as the peer’s fallback until the provider is deleted.",
       "item": [
         {
           "id": "rt-gnani-bare-alias-01-add-provider",
@@ -5288,7 +5528,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.collectionVariables.unset(\"owns_gnani\");",
-                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_gnani\", '1'); }"
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_gnani\", 'cleanup'); }"
                 ]
               }
             },
@@ -5297,12 +5537,12 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var saved = pm.response.code === 200 || pm.response.code === 201;",
+                  "var created = pm.response.code === 200 || pm.response.code === 201;",
                   "if (pm.response.code === 500) {",
-                  "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+                  "  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(\"owns_gnani\", 'cleanup'); } } catch (_) {}",
                   "}",
                   "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_gnani\"); }",
-                  "if (saved) { pm.collectionVariables.set(\"owns_gnani\", '1'); }",
+                  "if (created) { pm.collectionVariables.set(\"owns_gnani\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-bare-alias]\";",
                   "pm.test(\"01. add provider [gnani-bare-alias]\", function () {",
@@ -5341,6 +5581,15 @@
           "id": "rt-gnani-bare-alias-02-add-key",
           "name": "02. add key k1 [gnani-bare-alias]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_gnani\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-bare-alias]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -5823,6 +6072,190 @@
           }
         },
         {
+          "id": "rt-gnani-bare-alias-10-delete-provider",
+          "name": "10. remove Gnani from the catalog [gnani-bare-alias]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_gnani\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-bare-alias]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,204];",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-bare-alias]\";",
+                  "pm.test(\"10. remove Gnani from the catalog [gnani-bare-alias]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "if ([200, 204, 404].includes(pm.response.code)) { pm.collectionVariables.unset('owns_gnani'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers/gnani",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "gnani"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-bare-alias-11-route",
+          "name": "11. the peer still serves the bare alias [gnani-bare-alias]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-gnani-bare-alias-11-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_gnani-bare-alias', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [gnani-bare-alias]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  var ri = (body.extra_fields || {}).routing_info || {};",
+                  "  var allowedProviders = ['catwiring-rt-gnani-bare-alias-peer-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-gnani-bare-alias-k2-' + pm.variables.get('run_id');",
+                  "  if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }",
+                  "  if (!ri.resolved_key_alias || ri.resolved_key_alias.model_id !== \"gpt-4o-mini\") { throw new Error('resolved_key_alias=' + JSON.stringify(ri.resolved_key_alias)); }",
+                  "  if (Boolean(ri.is_fallback) !== false) { throw new Error('is_fallback=' + ri.is_fallback); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"11. the peer still serves the bare alias [gnani-bare-alias]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"CatWiring-Gnani-{{run_id}}\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-bare-alias-12-assert-trail",
+          "name": "12. the resolver no longer offers Gnani [gnani-bare-alias]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-bare-alias]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var trail = row.routing_engine_logs || '';",
+                  "  var expected = [\"No provider specified for model CatWiring-Gnani-{{run_id}}, found 1 options in model catalog: [catwiring-rt-gnani-bare-alias-peer-{{run_id}}], selected: catwiring-rt-gnani-bare-alias-peer-{{run_id}}\"].map(function (s) { return pm.variables.replaceIn(s); });",
+                  "  expected.forEach(function (s) {",
+                  "    if (String(trail).indexOf(s) < 0) { throw new Error('routing_engine_logs missing ' + JSON.stringify(s) + '; got ' + JSON.stringify(trail)); }",
+                  "  });",
+                  "  var absent = [\"Added 1 catalog fallback provider(s) for model CatWiring-Gnani-{{run_id}}\"].map(function (s) { return pm.variables.replaceIn(s); });",
+                  "  absent.forEach(function (s) {",
+                  "    if (String(trail).indexOf(s) >= 0) { throw new Error('routing_engine_logs should not contain ' + JSON.stringify(s) + '; got ' + JSON.stringify(trail)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"12. the resolver no longer offers Gnani [gnani-bare-alias]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"12. the resolver no longer offers Gnani [gnani-bare-alias]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_gnani-bare-alias}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_gnani-bare-alias}}"
+              ]
+            }
+          }
+        },
+        {
           "name": "Cleanup",
           "item": [
             {
@@ -5834,7 +6267,7 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "if (pm.collectionVariables.get(\"owns_gnani\") !== '1') { pm.execution.skipRequest(); }"
+                      "if (!['1', 'cleanup'].includes(pm.collectionVariables.get(\"owns_gnani\"))) { pm.execution.skipRequest(); }"
                     ]
                   }
                 },

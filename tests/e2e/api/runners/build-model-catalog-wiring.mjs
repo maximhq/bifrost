@@ -99,6 +99,7 @@ function listModelsAssertLines(providerName, { subset = [], superset = [], absen
     "if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
     "var body = pm.response.json();",
     "if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+    ...(exact ? ["if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }"] : []),
     "var names = body.models.filter(function (m) { return m.provider === providerName; })",
     "  .map(function (m) { return m.name; });",
     ...(exact ? ["if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }"] : []),
@@ -186,13 +187,14 @@ function expandScenario(sc) {
   const nextId = (tag) => `catwiring-${sid}-${String(++counter).padStart(2, "0")}-${tag}`;
   const uniq = (label) => `${String(++ordinal).padStart(2, "0")}. ${label} [${sid}]`;
 
+  const guard = provider.standardOnly ? skipUnownedProvider(owner, cleanupName) : null;
   const addKey = (k) => {
     const name = uniq("add key " + k.id);
     return item(
       nextId("add-key"),
       name,
       request("POST", url(["api", "providers", seg, "keys"]), keyBody(k, sid, keyName(sid, k.id), provider.keyEnv)),
-      events(null, mutationTest(name, [200, 201], cleanupName))
+      events(guard, mutationTest(name, [200, 201], cleanupName))
     );
   };
 
@@ -218,21 +220,21 @@ function expandScenario(sc) {
         const name = uniq("update key " + step.key.id);
         items.push(item(nextId("update-key"), name,
           request("PUT", url(["api", "providers", seg, "keys", keyId(sid, step.key.id)]), keyBody(step.key, sid, keyName(sid, step.key.id), provider.keyEnv)),
-          events(null, mutationTest(name, [200], cleanupName))));
+          events(guard, mutationTest(name, [200], cleanupName))));
         break;
       }
       case "deleteKey": {
         const name = uniq("delete key " + step.id);
         items.push(item(nextId("delete-key"), name,
           request("DELETE", url(["api", "providers", seg, "keys", keyId(sid, step.id)]), null),
-          events(null, mutationTest(name, [200, 204], cleanupName))));
+          events(guard, mutationTest(name, [200, 204], cleanupName))));
         break;
       }
       case "deleteProvider": {
         const name = uniq("delete provider");
         items.push(item(nextId("delete-provider"), name,
           request("DELETE", url(["api", "providers", seg]), null),
-          events(null, [
+          events(guard, [
             ...mutationTest(name, [200, 204], cleanupName),
             ...(provider.standardOnly ? [`if ([200, 204, 404].indexOf(pm.response.code) >= 0) { pm.collectionVariables.unset(${JSON.stringify(owner)}); }`] : []),
           ])));
@@ -369,7 +371,7 @@ function scenariosFor(provider) {
         { type: "assertModels", subset: [MODEL_A], waitSeconds: 2, label: "model present while enabled" },
         { type: "updateKey", key: key({ id: "k1", models: [MODEL_A], enabled: false }) },
         { type: "assertModels", absent: [MODEL_A], waitSeconds: 2, label: "model gone while disabled" },
-        { type: "assertModelDetails", absent: [MODEL_A], waitSeconds: 2, label: "details omit the disabled key" },
+        { type: "assertModelDetails", empty: true, waitSeconds: 2, label: "details omit the disabled key" },
         { type: "updateKey", key: key({ id: "k1", models: [MODEL_A], enabled: true }) },
         { type: "assertModels", subset: [MODEL_A], waitSeconds: 2, label: "model returns when re-enabled" },
         { type: "assertModelDetails", subset: [MODEL_A], waitSeconds: 2, label: "details restore the re-enabled key" },
@@ -472,7 +474,7 @@ function scenariosFor(provider) {
 // provider. Gnani exercises the model list supplied by its native adapter.
 const GNANI_ALIAS = "catalog-{{run_id}}-evon";
 const GNANI_UNKNOWN = "catalog-{{run_id}}-unknown";
-const GNANI_ALIASES = { "regex:^catalog-{{run_id}}-(.+)$": "$1-v3.5" };
+const GNANI_ALIASES = { "regex:^catalog-{{run_id}}-(.+)$": "$1-V3.5" };
 const GLOBAL_SCENARIOS = [
   {
     id: "gnani-pattern-alias",
@@ -483,7 +485,7 @@ const GLOBAL_SCENARIOS = [
       { type: "addProvider", keys: [key({ id: "k1", models: [GNANI_ALIAS, GNANI_UNKNOWN], aliases: GNANI_ALIASES })] },
       { type: "assertModels", subset: [GNANI_ALIAS, GNANI_UNKNOWN], label: "management catalog includes the configured alias" },
       { type: "assertModelDetails", subset: [GNANI_ALIAS, GNANI_UNKNOWN], absent: ["evon-v3.5"], label: "model details expose the alias before the key update" },
-      { type: "assertProviderModels", expected: [[`gnani/${GNANI_ALIAS}`, "evon-v3.5"]], label: "provider expands only the alias with a supported target" },
+      { type: "assertProviderModels", expected: [[`gnani/${GNANI_ALIAS}`, "evon-V3.5"]], label: "provider expands only the alias with a supported target" },
       { type: "updateKey", key: key({ id: "k1", models: [GNANI_ALIAS, "evon-v3.5"], blacklisted: [GNANI_ALIAS], aliases: GNANI_ALIASES }) },
       { type: "assertModels", subset: ["evon-v3.5"], absent: [GNANI_ALIAS, GNANI_UNKNOWN], label: "management catalog applies the changed key gate" },
       { type: "assertModelDetails", subset: ["evon-v3.5"], absent: [GNANI_ALIAS, GNANI_UNKNOWN], label: "model details expose Evon and remove the blacklisted alias" },

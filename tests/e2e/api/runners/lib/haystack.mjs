@@ -48,6 +48,39 @@ export function buildHaystack(item, ancestorNames) {
   ).toLowerCase();
 }
 
+// The shard planner inspects the same request for every provider. Skip parsing
+// non-Gnani bodies when only checking for a Gnani model prefix.
+export function requestModel(request, parseAll = true) {
+  const body = request?.body;
+  if (body?.mode === "formdata") {
+    return body.formdata?.find((field) => !field.disabled && field.key === "model" && typeof field.value === "string")?.value;
+  }
+  const raw = body?.raw;
+  if ((body?.mode && body.mode !== "raw") || typeof raw !== "string") return undefined;
+  if (!parseAll && !raw.includes("gnani") && !raw.includes("\\u")) return undefined;
+  try {
+    // Newman can fill unquoted numeric or boolean variables after the collection has been filtered.
+    let json = raw;
+    if (body.mode === "raw" && (json.includes("//") || json.includes("/*"))) {
+      const language = body.options?.raw?.language;
+      const contentType = Array.isArray(request.header)
+        ? request.header.find((h) => !h.disabled && h.key?.toLowerCase() === "content-type")?.value
+        : typeof request.header === "string" ? /^content-type:[ \t]*([^\r\n]+)/im.exec(request.header)?.[1] : undefined;
+      if (language ? language === "json" : /^application\/(\S+\+)?json/.test(contentType || "")) {
+        // Match Newman's whitespace: false while preserving comment markers in strings.
+        json = json.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, (token) => token[0] === '"' ? token : "");
+      }
+    }
+    if (json.includes("{{")) {
+      json = json.replace(/"(?:\\.|[^"\\])*"|\{\{[^{}"]+\}\}/g, (token) => token[0] === '"' ? token : "null");
+    }
+    const model = JSON.parse(json)?.model;
+    return typeof model === "string" ? model : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // Inference requests select their provider from the model. A provider query
 // overrides the route only for resources whose handlers actually read it.
 function usesProviderQuery(method, path) {
@@ -59,8 +92,8 @@ function usesProviderQuery(method, path) {
   return method === "GET" ? /\/videos\/?$/.test(path) : method === "POST" && /\/videos\/edits\/?$/.test(path);
 }
 
-// declaredProviderOf returns the provider a request names in a "provider" form field (multipart or
-// urlencoded) or "provider" query parameter, lowercased, or undefined. Files API calls on
+// declaredProviderOf reads the model prefix on batch creates, or the provider form field
+// or query parameter on requests that route by provider. Files API calls on
 // /openai/v1/files carry their real provider there ("azure", "gemini"), while their URL matches the
 // openai route keyword, so provider partitioning has to read it before it matches keywords.
 export function declaredProviderOf(item) {
@@ -74,6 +107,11 @@ export function declaredProviderOf(item) {
     const raw = typeof url === "string" ? url : url?.raw;
     const path = typeof raw === "string" ? raw.split(/[?#]/, 1)[0] :
       "/" + (Array.isArray(url?.path) ? url.path.join("/") : url?.path || "");
+    // Native batch creation uses the query only when the body omits the model.
+    if (request?.method === "POST" && /\/v1\/batches\/?$/.test(path)) {
+      const model = requestModel(request);
+      if (model) return model.includes("/") ? model.split("/", 1)[0] : undefined;
+    }
     if (!usesProviderQuery(request?.method ?? "GET", path)) return undefined;
     if (Array.isArray(url?.query)) {
       value = named(url.query);
