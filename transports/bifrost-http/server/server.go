@@ -1613,7 +1613,7 @@ func (s *BifrostHTTPServer) resyncMCPGatewayPerCallerEntries() {
 // through lib.RefreshLiveStore (RefreshRetry unless opts are given), and
 // applies the record to everything that holds a copy: the logs cleaner, the compat plugin, the Bifrost
 // MCP and /mcp, the OAuth allowlist, the auth and CORS middleware, the core client (drop_excess_requests and the
-// usage tokenizers) and its MCP tool manager. The compiled header matcher follows the record by
+// usage estimation settings) and its MCP tool manager. The compiled header matcher follows the record by
 // itself. A read that still fails keeps the previous record, applies nothing and returns a
 // *lib.SavedNotAppliedError.
 func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
@@ -1675,6 +1675,7 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 			Logger:             logger,
 
 			UsageEstimationTokenizers: config.UsageEstimationTokenizers,
+			DisableUsageEstimation:    config.DisableUsageEstimation,
 		})
 		if err := s.Client.UpdateToolManagerConfig(
 			config.MCPAgentDepth,
@@ -3772,6 +3773,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		MCPPerUserDiscoveryStore: perUserDiscoveryStore,
 
 		UsageEstimationTokenizers: clientSettings.UsageEstimationTokenizers,
+		DisableUsageEstimation:    clientSettings.DisableUsageEstimation,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to initialize bifrost: %v", err)

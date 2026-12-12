@@ -440,6 +440,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	}
+	// A JSON null would decode as false and silently re-enable estimation. Omit the field to keep its value.
+	if raw, present := clientConfigFields["disable_usage_estimation"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		SendError(ctx, fasthttp.StatusBadRequest, "disable_usage_estimation must be true or false")
+		return
+	}
 	// A JSON null would decode as 0 and silently reset the limit; an explicit 0 is the reset.
 	if raw, present := clientConfigFields["mcp_openapi_max_spec_mb"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_openapi_max_spec_mb must be an integer between 0 (the default, 32) and %d", maxMCPOpenAPISpecMB))
@@ -860,6 +865,12 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// leaves the runtime on the families it had.
 	if tokenizersSent && !slices.Equal(tokenizers, currentConfig.UsageEstimationTokenizers) {
 		updatedConfig.UsageEstimationTokenizers = tokenizers
+	}
+
+	// No restart needed: the reload after a successful save hands the stored value to the
+	// client. Omitted keeps the stored value, like the tokenizer list above.
+	if _, sent := clientConfigFields["disable_usage_estimation"]; sent {
+		updatedConfig.DisableUsageEstimation = payload.ClientConfig.DisableUsageEstimation
 	}
 
 	if payload.ClientConfig.MCPCodeModeBindingLevel != "" {
