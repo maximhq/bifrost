@@ -6097,11 +6097,9 @@ const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_
   listQuery("INF-89", "an empty query returns the complete listing", { query: "  " }, [contentHas("servers/\n  dsa/\n    create_issue.pyi\n    search_messages.pyi\n    send_message.pyi")], [inc("clients", "dsa")]),
   execBody("INF-89", "limit 0 is refused", toolCall("listToolFiles", { query: "message", limit: 0 }), [A.status(400), A.msgContains("limit must be an integer from 1 to 20")]),
   putConfig("INF-89", "setup: set mcp_code_mode_binding_level \"server\"", ["cc.mcp_code_mode_binding_level = 'server';"], [A.status(200)]),
-  listQuery("INF-89", "at server binding each server file is listed once with its matching tools", { query: "search past chat messages" }, [A.custom("servers/dsa.pyi first, naming search_messages first", [
-    SHORTLIST,
-    "pm.expect(files[0], 'body: ' + pm.response.text()).to.equal('servers/dsa.pyi');",
-    "pm.expect(text.split('\\n').filter(function (l) { return l.indexOf('servers/dsa.pyi') === 0; })[0]).to.match(/^servers\\/dsa\\.pyi  # tools: search_messages/);",
-    "pm.expect(files.filter(function (f) { return f === 'servers/dsa.pyi'; }).length).to.equal(1);",
+  listQuery("INF-89", "at server binding each server file is listed once with its matching tools", { query: "search past chat messages" }, [A.custom("exactly servers/dsa.pyi, naming search_messages then send_message", [
+    "var lines = pm.response.json().content.split('\\n').filter(function (l) { return l.indexOf('servers/') === 0; });",
+    "pm.expect(lines, 'body: ' + pm.response.text()).to.eql(['servers/dsa.pyi  # tools: search_messages, send_message']);",
   ])]),
   restoreConfig("INF-89"),
   deleteClient("INF-89", "inf-89-dsa"),

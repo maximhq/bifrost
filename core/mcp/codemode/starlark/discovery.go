@@ -224,10 +224,17 @@ func (s *StarlarkCodeMode) handleRankedToolFiles(ctx context.Context, toolCall s
 
 	// A query that is exactly a tool reference needs no ranking. A reference
 	// that matches one tool exactly wins over one matching another tool only
-	// when case is ignored.
-	for _, equal := range []func(a, b string) bool{func(a, b string) bool { return a == b }, strings.EqualFold} {
+	// when case is ignored. Case is ignored by lowercasing, as file lookup
+	// does (findToolReference): EqualFold would also fold ſ (U+017F) to s.
+	lowerQuery := strings.ToLower(query)
+	for _, equal := range []func(item discoveryTool) bool{
+		func(item discoveryTool) bool { return query == item.path || query == item.ref },
+		func(item discoveryTool) bool {
+			return lowerQuery == strings.ToLower(item.path) || lowerQuery == strings.ToLower(item.ref)
+		},
+	} {
 		for _, item := range catalogue {
-			if equal(query, item.path) || equal(query, item.ref) {
+			if equal(item) {
 				return createToolResponseMessage(toolCall, s.discoveryShortlist(ctx, bindingLevel, []discoveryTool{item}, false, limit,
 					fmt.Sprintf("# Exact match for this query: 1 of %d tools visible to this caller.", visible)), false), nil
 			}
