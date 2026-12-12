@@ -1698,9 +1698,13 @@ type OpenAIModel struct {
 	// Retirement date announced by the provider, returned by model retrieve
 	ShutdownDate *string `json:"shutdown_date,omitempty"`
 
-	// GROQ specific fields
+	// GROQ / Kimchi specific fields
 	Active        *bool `json:"active,omitempty"`
 	ContextWindow *int  `json:"context_window,omitempty"`
+
+	// Alchemy specific fields
+	MaxContext *int `json:"max_context,omitempty"`
+	MaxOutput  *int `json:"max_output,omitempty"`
 }
 
 // OpenAIListModelsResponse represents an OpenAI list models response
