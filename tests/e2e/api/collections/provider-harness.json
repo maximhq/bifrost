@@ -392358,6 +392358,67 @@
           ]
         }
       ]
+    },
+    {
+      "name": "451. Bedrock Converse response with no output (bedrock missing output mock) (#6450 / PR #6451)",
+      "description": "Real Bifrost -> local Bedrock TLS mock. Start bedrock-endpoint-fixture.mjs with a fresh app directory, start Bifrost on that directory and set bedrockEndpointFixture=1 (setup in tests/e2e/api/README.md); the case is skipped otherwise, so normal sweeps never send it to AWS. The mock answers Converse with a 200 whose body has no \"output\". Bifrost must return an error. Before PR #6451 the converter dereferenced the nil output and the panic ended the gateway process.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('bedrockEndpointFixture') !== '1') { pm.execution.skipRequest(); }"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "451.1 [EXPECT-500] bedrock/fixture.converse-no-output /v1/chat/completions 200 with no output returns an error - #6450",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('a Converse response with no output is an error', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + txt).to.equal(500);",
+                  "  var err = pm.response.json().error || {};",
+                  "  pm.expect(err.message, 'unexpected error: ' + txt).to.equal('failed to convert bedrock response');",
+                  "  pm.expect(err.error, 'unexpected error: ' + txt).to.equal('bedrock response has no output');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/fixture.converse-no-output\",\"messages\":[{\"role\":\"user\",\"content\":\"Say OK.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
