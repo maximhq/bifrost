@@ -105,6 +105,37 @@ func NewOpenAIPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.Handle
 	})
 }
 
+// OpenAISearchPath is the standalone web search route Codex calls on an OpenAI-compatible
+// provider ({base_url}/alpha/search) when the provider entry enables web search.
+const OpenAISearchPath = "/v1/alpha/search"
+
+// openAIActorAuthorizationHeader carries a ChatGPT-issued actor credential on Codex web searches.
+const openAIActorAuthorizationHeader = "x-openai-actor-authorization"
+
+// NewOpenAISearchPassthroughRouter serves POST /v1/alpha/search, and the same route under
+// /openai, as an OpenAI passthrough. The OpenAI API has no typed equivalent, so the body is
+// forwarded unchanged, under the same rules as /openai_passthrough: x-model-provider may name
+// a custom provider based on OpenAI, that provider must allow the route in its passthrough
+// policy, and the request runs through key selection, governance and logging like any other
+// passthrough. Nothing else under /v1/alpha becomes reachable.
+func NewOpenAISearchPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.HandlerStore, accessResolver AccessResolver, logger schemas.Logger) *PassthroughRouter {
+	return NewPassthroughRouter(client, handlerStore, accessResolver, logger, &PassthroughConfig{
+		Provider: schemas.OpenAI,
+		// The root route keeps its whole path, the /openai one drops the prefix: both forward
+		// /v1/alpha/search.
+		StripPrefix: []string{"/openai", ""},
+		// A search answers with one JSON body; nothing in it asks for a stream.
+		StreamingPath: func(string, string) bool { return false },
+		// Codex may send a ChatGPT-issued actor credential with the search. A custom provider
+		// authenticates with its own key, so the credential stays at the gateway.
+		DropHeaders: []string{openAIActorAuthorizationHeader},
+		AllowedRoutes: []PassthroughRoute{
+			{Method: fasthttp.MethodPost, Path: OpenAISearchPath},
+			{Method: fasthttp.MethodPost, Path: "/openai" + OpenAISearchPath},
+		},
+	})
+}
+
 // chatGPTUpstreamURL is the ChatGPT backend, the only OpenAI upstream that accepts a caller's ChatGPT sign-in token.
 const chatGPTUpstreamURL = schemas.ChatGPTUpstreamURL
 
