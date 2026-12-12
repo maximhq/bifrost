@@ -5,6 +5,7 @@
 // routing generators rely on. Everything here produces plain Postman v2.1 JSON;
 // the generators add their scenario-specific request bodies and assertions.
 
+import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 
 export const MAX_POLL_ATTEMPTS = 8;
@@ -13,15 +14,30 @@ export const MAX_POLL_ATTEMPTS = 8;
 // Collection / folder / request-level event scripts (arrays of JS source lines)
 // --------------------------------------------------------------------------- //
 
+// TableProvider.Name is varchar(50). Leave room for the hyphen and 12-character run ID.
+// Hash the full scenario and ref so names sharing a long prefix remain distinct.
+export function providerStem(name) {
+  if (name.length <= 37) return name;
+  const suffix = createHash("sha256").update(name).digest("hex").slice(0, 8);
+  return `${name.slice(0, 28)}-${suffix}`;
+}
+
 // Build a single run id for the whole run so every created resource is
 // namespaced and parallel runs never collide. Runs before every request, so it
 // only sets the id once.
 export function collectionPrerequest() {
   return [
+    // A transport failure may skip the response script. Never start a scenario
+    // until the last setup request has confirmed success.
+    "if (pm.collectionVariables.get('__purge_pending')) {",
+    "  pm.execution.setNextRequest(null); pm.execution.skipRequest(); return;",
+    "}",
     "if (!pm.collectionVariables.get('run_id')) {",
     "  var seed = pm.variables.get('e2e_seed_prefix') || pm.environment.get('e2e_seed_prefix') || 'local';",
-    "  var nonce = Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000000).toString(36);",
-    "  pm.collectionVariables.set('run_id', seed + '-' + nonce);",
+    // Keep the run token safe for JSON and regex aliases and at most 12 characters.
+    "  var tag = String(seed).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 3) || 'run';",
+    "  var nonce = pm.variables.replaceIn('{{$guid}}').slice(0, 8);",
+    "  pm.collectionVariables.set('run_id', tag + '-' + nonce);",
     "  console.log('run_id = ' + pm.collectionVariables.get('run_id'));",
     "}",
   ];
@@ -162,6 +178,35 @@ export function mutationTest(testname, acceptable, cleanupName) {
   ];
 }
 
+// A failed create can still own the stored provider when only its runtime reload failed.
+export function nativeProviderCreateEvents(name, cleanup, owner) {
+  const key = JSON.stringify(owner);
+  return events(
+    [
+      // Newman can skip the response script on a transport failure. Only the
+      // runner's own disposable gateway permits cleanup without confirmation.
+      `pm.collectionVariables.unset(${key});`,
+      `if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(${key}, 'cleanup'); }`,
+    ],
+    [
+      "var created = pm.response.code === 200 || pm.response.code === 201;",
+      "if (pm.response.code === 500) {",
+      `  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(${key}, 'cleanup'); } } catch (_) {}`,
+      "}",
+      `if (pm.response.code === 409) { pm.collectionVariables.unset(${key}); }`,
+      `if (created) { pm.collectionVariables.set(${key}, '1'); }`,
+      ...mutationTest(name, [200, 201], cleanup),
+    ],
+  );
+}
+
+// A disposable gateway permits cleanup after a lost response, never key writes.
+export function skipUnownedProvider(owner, cleanup) {
+  const state = `pm.collectionVariables.get(${JSON.stringify(owner)})`;
+  if (!cleanup) return [`if (!['1', 'cleanup'].includes(${state})) { pm.execution.skipRequest(); }`];
+  return [`if (${state} !== '1') { pm.execution.setNextRequest(${JSON.stringify(cleanup)}); pm.execution.skipRequest(); }`];
+}
+
 // Cleanup steps accept already-deleted (404) so they pass whether the scenario
 // reached its own delete or jumped here mid-flight.
 export function cleanupTest(testname) {
@@ -183,13 +228,31 @@ export function cleanupTest(testname) {
 // Implemented as a two-request loop: "list" reads all provider names into a
 // queue and seeds the first target; "delete" removes the current target, then
 // re-points the queue's next entry at itself until the queue drains.
-export function clearProvidersFolder() {
+export function clearProvidersFolder(requireDisposableGateway) {
   const LIST = "setup: list providers to clear";
   const DEL = "setup: delete provider";
+  const listPre = [
+    "pm.collectionVariables.unset('__purge_target');",
+    "pm.collectionVariables.unset('__purge_queue');",
+    "pm.collectionVariables.set('__purge_pending', '1');",
+  ];
   const listTest = [
     "pm.test('setup: list providers', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
-    "if (pm.response.code !== 200) { return; }",
-    "var provs = ((pm.response.json() || {}).providers || []).map(function (p) { return p.name; }).filter(Boolean);",
+    "if (pm.response.code !== 200) { pm.execution.setNextRequest(null); return; }",
+    "var providers;",
+    "try { providers = pm.response.json().providers; } catch (e) { pm.execution.setNextRequest(null); throw e; }",
+    "if (!Array.isArray(providers)) { pm.execution.setNextRequest(null); throw new Error('expected a providers list'); }",
+    "if (providers.some(function (p) { return !p || typeof p.name !== 'string' || !p.name.trim() || p.name === '.' || p.name === '..'; })) {",
+    "  pm.execution.setNextRequest(null); throw new Error('invalid provider name in provider list');",
+    "}",
+    "var provs = providers.map(function (p) { return encodeURIComponent(p.name); });",
+    ...(requireDisposableGateway ? [
+      "if (provs.length && pm.environment.get('wiring_disposable_gateway') !== '1') {",
+      "  pm.test('external gateway must be empty', function () { throw new Error('Use a disposable gateway with no providers, or start the runner with --binary'); });",
+      "  pm.execution.setNextRequest(null); return;",
+      "}",
+    ] : []),
+    "pm.collectionVariables.unset('__purge_pending');",
     "if (provs.length === 0) { pm.collectionVariables.set('__purge_target', ''); pm.collectionVariables.set('__purge_queue', ''); return; }",
     "pm.collectionVariables.set('__purge_target', provs[0]);",
     "pm.collectionVariables.set('__purge_queue', provs.slice(1).join(','));",
@@ -198,10 +261,13 @@ export function clearProvidersFolder() {
   const delPre = [
     // No target → nothing to clear (empty instance, or the queue just drained):
     // skip this request and fall through to the first scenario.
-    "if (!pm.collectionVariables.get('__purge_target')) { pm.execution.skipRequest(); }",
+    "if (!pm.collectionVariables.get('__purge_target')) { pm.execution.skipRequest(); return; }",
+    "pm.collectionVariables.set('__purge_pending', '1');",
   ];
   const delTest = [
     "pm.test('setup: delete provider', function () { pm.expect([200, 204, 404], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code); });",
+    "if (![200, 204, 404].includes(pm.response.code)) { pm.execution.setNextRequest(null); return; }",
+    "pm.collectionVariables.unset('__purge_pending');",
     "var queue = (pm.collectionVariables.get('__purge_queue') || '').split(',').filter(Boolean);",
     "if (queue.length) {",
     "  pm.collectionVariables.set('__purge_target', queue[0]);",
@@ -215,7 +281,7 @@ export function clearProvidersFolder() {
     id: "setup-clear-providers",
     name: "Setup: clear providers",
     item: [
-      item("setup-list-providers", LIST, request("GET", url(["api", "providers"]), null), events(null, listTest)),
+      item("setup-list-providers", LIST, request("GET", url(["api", "providers"]), null), events(listPre, listTest)),
       item("setup-delete-provider", DEL, request("DELETE", url(["api", "providers", "{{__purge_target}}"]), null), events(delPre, delTest)),
     ],
   };
@@ -262,7 +328,7 @@ export function item(id, name, req, evts) {
 // setupToken opts a collection into sending the setup token on its /api calls: true uses the e2e
 // profile's token (tests/integrations/python/config.json), a string uses that token. Collections
 // that leave it unset are generated exactly as before.
-export function buildCollection({ id, name, description, expandedScenarios, extraVariables, setupToken }) {
+export function buildCollection({ id, name, description, expandedScenarios, extraVariables, setupToken, requireDisposableGateway = false }) {
   const tokenValue = setupToken === true ? "bifrost-e2e-setup-token" : setupToken;
   return {
     info: {
@@ -282,7 +348,7 @@ export function buildCollection({ id, name, description, expandedScenarios, extr
     event: events(tokenValue ? [...collectionPrerequest(), ...setupTokenPrerequest()] : collectionPrerequest(), null),
     // The clear-providers setup folder always runs first so every run starts
     // from a clean provider slate.
-    item: [clearProvidersFolder(), ...expandedScenarios],
+    item: [clearProvidersFolder(requireDisposableGateway), ...expandedScenarios],
   };
 }
 

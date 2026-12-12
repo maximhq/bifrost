@@ -1,0 +1,82 @@
+---
+title: "Gnani AI"
+description: "Use Evon for multilingual chat through Bifrost."
+icon: "g"
+---
+
+Use `gnani/evon-v3.5` for multilingual chat. Set `GNANI_API_KEY` in the gateway environment.
+
+The URLs below assume Bifrost is served at the root. If you set `server.base_path`, include that prefix after the host in every gateway URL.
+
+## Configure a key
+
+<Tabs>
+<Tab title="Web UI">
+
+Open **Models → Model Providers**, select **Gnani AI** under **Add New Provider** if needed, then choose **Add Key**. Give the key a name, enter `env.GNANI_API_KEY`, select the allowed models and save.
+
+</Tab>
+<Tab title="API">
+
+If Gnani is missing from the gateway’s provider list, register it first.
+
+```bash
+curl -X POST http://localhost:8080/api/providers \
+  -H 'Content-Type: application/json' \
+  -d '{"provider":"gnani"}'
+```
+
+Then add the key through the management API. [Create a key for a provider](/api-reference/providers/create-a-key-for-a-provider)
+
+```bash
+curl -X POST http://localhost:8080/api/providers/gnani/keys \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Gnani","value":"env.GNANI_API_KEY","models":["*"],"weight":1}'
+```
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "gnani": {
+      "keys": [
+        { "name": "Gnani", "value": "env.GNANI_API_KEY", "models": ["*"], "weight": 1 }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+Bifrost sends the selected key in `X-API-Key-ID`. Set `use_openai_endpoints` to `true` on a key to use Bearer authentication for Evon.
+
+## Send a chat request
+
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gnani/evon-v3.5","messages":[{"role":"user","content":"Explain photosynthesis in Hindi."}]}'
+```
+
+Evon supports streaming, function calls, structured output and the built-in `{"type":"web_search"}` tool. A completed search exposes its URLs in `citations` and its titles and snippets in `search_results`. Numbered citations in the completed chat text carry character offsets. Bifrost lists Evon locally and applies the key’s model restrictions. Gnani validates model IDs at inference time. [Evon chat API](https://docs.gnani.ai/api/LLM/chat-completions)
+
+## Reasoning and stateless Responses
+
+To disable thinking, send `"reasoning_effort":"none"` to `/v1/chat/completions` or `"reasoning":{"effort":"none"}` to `/v1/responses`. With `x-bf-passthrough-extra-params: true`, send native fields such as `enable_thinking` and `reasoning_budget` at the top level on `/v1/...` routes. Under `/openai/v1/...`, put those fields inside `extra_params`. For example, the Python SDK on that base URL accepts `extra_body={"extra_params":{"reasoning_budget":64}}`. [Evon thinking controls](https://docs.gnani.ai/api/LLM/thinking)
+
+The Responses bridge takes the full conversation history in `input`. It returns HTTP 400 for `previous_response_id`, `conversation`, `store: true`, `background: true` or `background_options`. The built-in search tool accepts only its type and supports `tool_choice` values `auto` and `none`.
+
+## File transcription
+
+Post up to 30 seconds of WAV, MP3, OGG, FLAC, AAC or M4A audio to `/v1/audio/transcriptions`. Use `gnani/prisma-v3.0` for automatic language detection or up to four comma-separated language hints. With `gnani/prisma-v2.5`, provide one language. For example, `hi` and `hi-IN` both select Hindi.
+
+```bash
+curl http://localhost:8080/v1/audio/transcriptions \
+  -F model=gnani/prisma-v3.0 -F file=@question.wav -F language=hi,en
+```
+
+Prisma v3.0 accepts `keyterms`, `topic`, `previous_text`, `speaker_names` and the styles `codemix` and `transliterate`. Use `bias_list` and `bias_score` for v2.5 word boosting. Both models support `format=transcribe`, `enable_substitution` and `substitution_map`. If Prisma reaches its output limit, JSON includes the partial transcript and `"truncated": true`. Plain-text requests return an error so consumers can retry with shorter audio. [Prisma file transcription](https://docs.gnani.ai/api/STT/speech-to-text)
