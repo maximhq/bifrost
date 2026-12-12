@@ -10172,7 +10172,8 @@ func (c *Config) RemoveProvider(ctx context.Context, provider schemas.ModelProvi
 	}
 	if err := c.removeProvider(ctx, provider); err != nil {
 		if notFound != nil {
-			return err
+			// Preserve the confirmed absence even if refreshing memory failed.
+			return errors.Join(notFound, err)
 		}
 		return &SavedNotAppliedError{Err: err}
 	}

@@ -401,6 +401,11 @@ type CatalogPricingOverrides struct {
 	Matching []Override
 }
 
+// HasPricingOverrides reports whether a catalog page needs to resolve billing overrides.
+func (s *Store) HasPricingOverrides() bool {
+	return len(s.rawOverrides.load()) != 0
+}
+
 // CatalogPricingOverrides returns the overrides relevant to one management
 // catalog row. mode is the pricing mode of the base row being displayed
 // ("chat", "embedding", …).

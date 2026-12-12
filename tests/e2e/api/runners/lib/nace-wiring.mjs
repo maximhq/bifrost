@@ -7,15 +7,15 @@ export function naceWiring(kind) {
   const id = catalog ? "nace-decision-catalog" : "nace-decision-classifier";
   const cleanup = catalog ? "Remove Nace catalog provider" : "Remove Nace classifier router";
   const rows = [];
-  const router = "nace-{{run_id}}";
-  const canonical = "drex-max-v2-{{run_id}}";
-  const nativeAlias = "drex-latest-{{run_id}}";
-  const keyAlias = "my-drex-{{run_id}}";
-  const alternateWire = "alternate-{{run_id}}";
-  const alternateCanonical = "alternate-version-{{run_id}}";
-  const pricedAlias = "priced-drex-{{run_id}}";
-  const keyID = "nace-catalog-key-{{run_id}}";
-  const updatedNames = [keyAlias, "updated-{{run_id}}"];
+  const router = "nace-{{nace_run_id}}";
+  const canonical = "drex-max-v2-{{nace_run_id}}";
+  const nativeAlias = "drex-latest-{{nace_run_id}}";
+  const keyAlias = "my-drex-{{nace_run_id}}";
+  const alternateWire = "alternate-{{nace_run_id}}";
+  const alternateCanonical = "alternate-version-{{nace_run_id}}";
+  const pricedAlias = "priced-drex-{{nace_run_id}}";
+  const keyID = "nace-catalog-key-{{nace_run_id}}";
+  const updatedNames = [keyAlias, "updated-{{nace_run_id}}"];
   const overrides = ["api", "models", "datasheet", "overrides"];
   const pricingRows = [
     { name: "canonical", model: canonical, price: 0.000004, limit: 64000 },
@@ -42,9 +42,10 @@ export function naceWiring(kind) {
     "  var code;",
     "  try { code = pm.response.json()?.error?.code; } catch {}",
     `  if (code === 'saved_not_applied') pm.collectionVariables.set('${setupState}', 'cleanup');`,
-    "}"], null, [`pm.collectionVariables.unset('${setupState}');`]);
+    "}"], null, [`pm.collectionVariables.unset('${setupState}');`,
+      "pm.collectionVariables.set('nace_run_id', pm.collectionVariables.get('run_id').replace(/[^A-Za-z0-9._-]/g, '-'));"]);
   const keyBody = {
-    name: "nace-wiring-{{run_id}}", value: catalog ? "nace-catalog-{{run_id}}" : "nace-fixture",
+    name: "nace-wiring-{{nace_run_id}}", value: catalog ? "nace-catalog-{{nace_run_id}}" : "nace-fixture",
     ...(catalog ? { id: keyID, aliases: {
       [keyAlias]: { model_id: nativeAlias },
       [pricedAlias]: { model_id: nativeAlias, model_name: nativeAlias },
@@ -113,7 +114,7 @@ export function naceWiring(kind) {
         `if (pm.response.code === 200) pm.collectionVariables.set('nace_${label}_row', pm.response.json().override.id);`,
       ]);
     }
-    const secondaryID = "nace-secondary-{{run_id}}";
+    const secondaryID = "nace-secondary-{{nace_run_id}}";
     const secondaryPath = [...provider, "keys", secondaryID];
     const secondary = { ...keyBody, id: secondaryID, name: secondaryID, models: [alternateWire],
       aliases: { [nativeAlias]: { model_id: alternateWire, model_name: alternateCanonical } } };
@@ -148,8 +149,34 @@ export function naceWiring(kind) {
       `var priced = rows.find(r => r.name === pm.variables.replaceIn('${pricedAlias}'));`,
       "pm.expect(priced.input_cost_per_token).to.equal(0.000009);",
       "pm.expect(priced.max_input_tokens).to.equal(4096);",
-    ], cleanup), [...managementQuery, { key: "keys", value: "missing-{{run_id}}" }]);
+    ], cleanup), [...managementQuery, { key: "keys", value: "missing-{{nace_run_id}}" }]);
+    const runtime = ["api", "governance", "pricing-overrides"];
+    for (const [label, pattern, price] of [["advertised", keyAlias, 0.000011], ["wire", nativeAlias, 0.000013]]) {
+      const name = "Override the " + label + " Nace name";
+      add(name, "POST", runtime, {name: pattern, scope_kind: "provider", provider_id: "nace",
+        match_type: "exact", pattern, request_types: ["decisions"], patch: {input_cost_per_token_decisions: price}},
+        [...mutationTest(name, [201], cleanup),
+          `if (pm.response.code === 201) pm.collectionVariables.set('nace_${label}_override', pm.response.json().pricing_override.id);`]);
+    }
+    const billing = "Match decision overrides on the model ID sent to Nace";
+    add(billing, "GET", ["api", "models", "details"], null, singleTest(billing, [
+      "pm.expect(pm.response.code, pm.response.text()).to.equal(200);", ids,
+      "var rows = pm.response.json().models;",
+      "for (const id of [keyAlias, nativeAlias]) {",
+      "  var row = rows.find(r => r.name === id);",
+      "  pm.expect(row.input_cost_per_token).to.equal(0.000004);",
+      "  pm.expect(row.overridden_pricing.input_cost_per_token).to.equal(0.000013);",
+      "  pm.expect(row.pricing_override_ids).to.deep.equal([pm.collectionVariables.get('nace_wire_override')]);",
+      "}",
+      "pm.expect(rows.find(r => r.name === canonical).overridden_pricing).to.be.undefined;",
+    ], cleanup), managementQuery);
     checkDecision("Send a decision through the configured alias", keyAlias, canonical, cleanup);
+    for (const label of ["advertised", "wire"]) {
+      const name = "Clear the " + label + " override before changing keys";
+      const variable = "nace_" + label + "_override";
+      add(name, "DELETE", [...runtime, "{{" + variable + "}}"], null, [...mutationTest(name, [200], cleanup),
+        `if (pm.response.code === 200) pm.collectionVariables.unset('${variable}');`]);
+    }
     function checkSharedNativeAlias(label) {
       for (const [path, data, field, price, filters] of [
         [["v1", "models"], "data", "id", "Number(row.pricing.prompt)", query],
@@ -169,7 +196,7 @@ export function naceWiring(kind) {
       }
     }
     const keyPath = [...provider, "keys", keyID];
-    for (const [label, explicit] of [["direct canonical alias", {}], ["unlisted contract", { model_name: "missing-contract-{{run_id}}" }]]) {
+    for (const [label, explicit] of [["direct canonical alias", {}], ["unlisted contract", { model_name: "missing-contract-{{nace_run_id}}" }]]) {
       const name = "Configure a second wildcard key with a " + label;
       add(name, "PUT", secondaryPath, { ...secondary, models: ["*"],
         aliases: { [nativeAlias]: { model_id: canonical, ...explicit } } }, mutationTest(name, [200], cleanup));
@@ -194,7 +221,16 @@ export function naceWiring(kind) {
         `var row = pm.response.json().data.find(r => r.id === pm.variables.replaceIn('nace/${nativeAlias}'));`,
         `pm.expect(row.canonical_slug).to.equal(pm.variables.replaceIn('${canonical}'));`,
         "pm.expect(row.pricing).to.be.undefined;",
+        "pm.expect(row.max_input_tokens).to.be.undefined;",
       ], cleanup), query);
+      const combined = "Combined details omit the disputed contract for the " + label;
+      add(combined, "GET", ["api", "models", "details"], null, pollTest(combined, [
+        "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+        `var row = pm.response.json().models.find(r => r.name === pm.variables.replaceIn('${nativeAlias}'));`,
+        "pm.expect(row).to.exist;",
+        "pm.expect(row.input_cost_per_token).to.be.undefined;",
+        "pm.expect(row.max_input_tokens).to.be.undefined;",
+      ], cleanup), managementQuery, pollPrerequest(0));
       const reset = "Restore the primary price after testing the " + label;
       add(reset, "PUT", keyPath, keyBody, mutationTest(reset, [200], cleanup));
       checkSharedNativeAlias("Both keys resolve the " + label + " to the canonical price");
@@ -241,8 +277,8 @@ export function naceWiring(kind) {
     add(update, "PUT", keyPath, updatedKey, mutationTest(update, [200], cleanup));
     checkCatalog("Updated Nace aliases appear", true, cleanup);
     checkDecision("An updated exact alias serves the new target", keyAlias, alternateCanonical, cleanup);
-    checkDecision("A mixed-case alias serves the new target", "My-DreX-{{run_id}}", alternateCanonical, cleanup);
-    checkDecision("A regex alias expands to the native wire ID", "pattern-{{run_id}}", alternateCanonical, cleanup);
+    checkDecision("A mixed-case alias serves the new target", "My-DreX-{{nace_run_id}}", alternateCanonical, cleanup);
+    checkDecision("A regex alias expands to the native wire ID", "pattern-{{nace_run_id}}", alternateCanonical, cleanup);
     const disable = "Disable the Nace discovery key";
     add(disable, "PUT", keyPath, { ...updatedKey, enabled: false }, mutationTest(disable, [200], cleanup));
     checkCatalog("Disabled Nace aliases disappear", false, cleanup);
@@ -255,7 +291,7 @@ export function naceWiring(kind) {
     checkCatalog("Re-enabled Nace aliases return", true, cleanup);
     checkDecision("A re-enabled Nace key serves decisions again", keyAlias, alternateCanonical, cleanup);
   } else {
-    const targetProvider = "nace-chat-{{run_id}}";
+    const targetProvider = "nace-chat-{{nace_run_id}}";
     const originalModel = "upstream-ok";
     const simpleModel = "upstream-zero-cost";
     create("Configure fixture chat targets", ["api", "providers"], {
@@ -263,7 +299,7 @@ export function naceWiring(kind) {
       network_config: { base_url: "{{wiring_fixture_url}}", allow_private_network: true },
     });
     create("Add fixture chat key", ["api", "providers", targetProvider, "keys"], {
-      name: "chat-{{run_id}}", value: "test-key", models: [originalModel, simpleModel], weight: 1,
+      name: "chat-{{nace_run_id}}", value: "test-key", models: [originalModel, simpleModel], weight: 1,
     });
     create("Configure Drex Max v2 as the classifier", routers, {
       id: router, name: "Nace fixture", classifier: "decision", decision: { provider: "nace", model: "drex-max-v2" },
@@ -317,6 +353,12 @@ export function naceWiring(kind) {
     checkDecision("A deleted Nace provider cannot serve decisions", keyAlias, null, removeRows, {
       message: "failed to get config for provider nace: not found",
     });
+    for (const label of ["advertised", "wire"]) {
+      const variable = "nace_" + label + "_override";
+      const name = "Clean up the " + label + " Nace billing override";
+      add(name, "DELETE", ["api", "governance", "pricing-overrides", "{{" + variable + "}}"], null, cleanupTest(name), null,
+        [`if (!pm.collectionVariables.get('${variable}')) pm.execution.skipRequest();`]);
+    }
     for (const { name: label } of pricingRows) {
       const remove = "Remove " + label + " Nace datasheet row";
       const variable = "nace_" + label + "_row";

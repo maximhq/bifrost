@@ -1538,6 +1538,14 @@ func TestCommitPoint_ProviderCreateRollback(t *testing.T) {
 			h.addProvider(ctx)
 
 			requireStatus(t, ctx, fasthttp.StatusInternalServerError)
+			var response schemas.BifrostError
+			require.NoError(t, json.Unmarshal(ctx.Response.Body(), &response))
+			require.NotNil(t, response.Error)
+			if tc.failDelete {
+				require.Equal(t, schemas.Ptr(SavedNotAppliedCode), response.Error.Code)
+			} else {
+				require.NotEqual(t, schemas.Ptr(SavedNotAppliedCode), response.Error.Code)
+			}
 			stored, err := store.ConfigStore.GetProvidersConfig(context.Background())
 			if err != nil {
 				t.Fatalf("read providers: %v", err)
