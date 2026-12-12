@@ -28,6 +28,8 @@ type SessionHandler struct {
 	// when the gate is not installed (enterprise, or no config store), in which case
 	// is-auth-enabled never reports setup_required.
 	setupLock *AuthMiddleware
+	// sockets closes a session's open dashboard sockets when logout ends it. Nil leaves them open.
+	sockets DashboardSockets
 }
 
 // NewSessionHandler creates a new session handler instance. configStore and wsTicketStore are nil
@@ -52,6 +54,11 @@ func NewSessionHandler(configStore configstore.ConfigStore, wsTicketStore *WSTic
 // reports setup_required / setup_token_configured and ws-ticket issues setup-token tickets.
 func (h *SessionHandler) SetSetupLock(m *AuthMiddleware) {
 	h.setupLock = m
+}
+
+// SetDashboardSockets gives the handler the dashboard sockets logout closes with the session.
+func (h *SessionHandler) SetDashboardSockets(sockets DashboardSockets) {
+	h.sockets = sockets
 }
 
 // setSessionTokenCookie writes (or, with an empty value in the past, expires) the HttpOnly
@@ -302,6 +309,10 @@ func (h *SessionHandler) logout(ctx *fasthttp.RequestCtx) {
 			logger.Error("failed to delete session during logout: %v", err)
 			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to invalidate session. Please try again.")
 			return
+		}
+		// Sockets authenticate only at the upgrade, so the session's sockets end here with its row.
+		if h.sockets != nil {
+			h.sockets.CloseSessionClients(token)
 		}
 	}
 

@@ -18,6 +18,7 @@ import (
 	openaiProvider "github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/tidwall/gjson"
@@ -1385,11 +1386,14 @@ func (f *fakeGeminiLive) received() []string {
 
 // newGeminiLiveGateway serves the gateway's Live route over a fake Gemini, and returns the URL a Google
 // GenAI client dials.
-func newGeminiLiveGateway(t *testing.T, upstream *fakeGeminiLive, enforceAuth bool, recorder *liveTurnRecorder) string {
+func newGeminiLiveGateway(t *testing.T, upstream *fakeGeminiLive, enforceAuth bool, recorder *liveTurnRecorder, plugins ...schemas.LLMPlugin) string {
 	t.Helper()
+	if recorder != nil {
+		plugins = append([]schemas.LLMPlugin{recorder}, plugins...)
+	}
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
 		Account:    geminiLiveAccount{baseURL: upstream.url},
-		LLMPlugins: []schemas.LLMPlugin{recorder},
+		LLMPlugins: plugins,
 		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
 	})
 	require.NoError(t, err)
@@ -1732,4 +1736,52 @@ func TestOpenRealtimeUpstreamDialsFromTheBootstrapFrames(t *testing.T) {
 	require.Nil(t, bifrostErr)
 	defer releasePlain()
 	require.Equal(t, "/speech/realtime?plain=1", <-requests)
+}
+
+// modelLimitingRecorder records turns like liveTurnRecorder and, in the per-request pipeline,
+// records an access granting only provider/model on the request's grant, as governance's
+// PreRequestHook does for a virtual key limited to that model.
+type modelLimitingRecorder struct {
+	*liveTurnRecorder
+	provider schemas.ModelProvider
+	model    string
+}
+
+func (r modelLimitingRecorder) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	if ctx.Grant() == nil {
+		ctx.SetGrant(grant.New())
+	}
+	ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{modelLimitedTestPermit{provider: r.provider, model: r.model}}, "", nil, "", nil))
+	return r.liveTurnRecorder.PreRequestHook(ctx, req)
+}
+
+// TestRealtimeSessionRefusesAModelTheKeyWasNotGranted checks a realtime session whose model arrives
+// in-band (the Gemini Live route) is refused before anything reaches the provider when the caller's
+// access does not grant that model, and that a granted model still connects.
+func TestRealtimeSessionRefusesAModelTheKeyWasNotGranted(t *testing.T) {
+	upstream := newFakeGeminiLive(t, func(frame []byte, _ int) []string {
+		if gjson.GetBytes(frame, "setup").Exists() {
+			return []string{`{"setupComplete":{}}`}
+		}
+		return nil
+	})
+	url := newGeminiLiveGateway(t, upstream, false, nil, modelLimitingRecorder{liveTurnRecorder: &liveTurnRecorder{}, provider: schemas.Gemini, model: "alias-live"})
+
+	denied := dialGeminiLive(t, url)
+	require.NoError(t, denied.WriteMessage(ws.TextMessage, []byte(`{"setup":{"model":"models/other-live"}}`)))
+	require.NoError(t, denied.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, frame, err := denied.ReadMessage()
+	if err == nil {
+		require.Contains(t, string(frame), "is not allowed", "the denial names the model")
+	} else {
+		var closed *ws.CloseError
+		require.ErrorAs(t, err, &closed)
+		require.Contains(t, closed.Text, "is not allowed", "the denial names the model")
+	}
+	require.Empty(t, upstream.received(), "a model the key was not granted never reaches the provider")
+
+	granted := dialGeminiLive(t, url)
+	require.NoError(t, granted.WriteMessage(ws.TextMessage, []byte(`{"setup":{"model":"models/alias-live"}}`)))
+	frame2, _ := readGeminiLiveFrame(t, granted)
+	require.Equal(t, `{"setupComplete":{}}`, frame2, "a granted model still connects")
 }

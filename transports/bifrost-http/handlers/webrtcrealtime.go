@@ -326,6 +326,12 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 		SendBifrostError(ctx, authErr)
 		return
 	}
+	// Third admission question: a key not granted this provider or model is refused before a
+	// provider key is selected and before the SDP exchange reaches the provider.
+	if modelErr := refuseUngrantedRealtimeModel(bifrostCtx, providerKey, model); modelErr != nil {
+		SendBifrostError(ctx, modelErr)
+		return
+	}
 
 	authKey, selectedKey, err := h.resolveRealtimeWebRTCKeys(bifrostCtx, providerKey, model, inboundToken, mapping, mapped)
 	if err != nil {

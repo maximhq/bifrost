@@ -34,14 +34,15 @@ shared = json.loads((root / "deploy/config.postgres.json").read_text())
 
 def heroku_dockerfile_check(text):
     """Returns (tag, problems) for deploy/heroku/Dockerfile: without comments
-    and blank lines it must be exactly one pinned FROM maximhq/bifrost:vX, so
-    the image Heroku runs is the published one and keeps its user."""
+    and blank lines it must be exactly one FROM maximhq/bifrost:vX@sha256:<index>,
+    pinned by tag and digest, so the image Heroku runs is the published one and
+    keeps its user."""
     instructions = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
     if len(instructions) != 1:
-        return None, [f"deploy/heroku/Dockerfile must hold exactly one instruction, a pinned FROM maximhq/bifrost:vX; it holds {len(instructions)}: {instructions}"]
-    m = re.fullmatch(r"FROM maximhq/bifrost:(v[0-9][0-9A-Za-z.+-]*)", instructions[0])
+        return None, [f"deploy/heroku/Dockerfile must hold exactly one instruction, a pinned FROM maximhq/bifrost:vX@sha256:<digest>; it holds {len(instructions)}: {instructions}"]
+    m = re.fullmatch(r"FROM maximhq/bifrost:(v[0-9][0-9A-Za-z.+-]*)@sha256:[0-9a-f]{64}", instructions[0])
     if not m:
-        return None, [f"deploy/heroku/Dockerfile must be a single pinned FROM maximhq/bifrost:vX line, not {instructions[0]!r}"]
+        return None, [f"deploy/heroku/Dockerfile must be a single FROM maximhq/bifrost:vX@sha256:<digest> line, pinned by tag and digest, not {instructions[0]!r}"]
     return m.group(1), []
 
 def final_stage_user_problems(text, where):
@@ -89,15 +90,18 @@ def release_dockerfile(root, ref, fetch=True):
 
 # The two checks above must refuse what they exist to refuse.
 for name, text in {
-    "a second stage": "FROM maximhq/bifrost:v1.2.3\nFROM alpine:3.23\n",
-    "a USER line": "FROM maximhq/bifrost:v1.2.3\nUSER 0:0\n",
+    "a second stage": f"FROM maximhq/bifrost:v1.2.3@sha256:{'a' * 64}\nFROM alpine:3.23\n",
+    "a USER line": f"FROM maximhq/bifrost:v1.2.3@sha256:{'a' * 64}\nUSER 0:0\n",
     "an unpinned image": "FROM maximhq/bifrost:latest\n",
+    "a tag without a digest": "FROM maximhq/bifrost:v1.2.3\n",
+    "a short digest": "FROM maximhq/bifrost:v1.2.3@sha256:abc\n",
+    "a digest without a tag": f"FROM maximhq/bifrost@sha256:{'a' * 64}\n",
     "another image": "FROM alpine:3.23\n",
     "an empty file": "# only a comment\n",
 }.items():
     if not heroku_dockerfile_check(text)[1]:
         fail(f"the Heroku Dockerfile check accepts {name}")
-if heroku_dockerfile_check("# comment\n\nFROM maximhq/bifrost:v1.2.3\n") != ("v1.2.3", []):
+if heroku_dockerfile_check(f"# comment\n\nFROM maximhq/bifrost:v1.2.3@sha256:{'a' * 64}\n") != ("v1.2.3", []):
     fail("the Heroku Dockerfile check refuses a single pinned FROM under a comment")
 for name, text in {
     "no USER": "FROM alpine\nUSER 1000:0\nFROM alpine\nRUN true\n",
