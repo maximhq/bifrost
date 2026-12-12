@@ -163,6 +163,7 @@ const PROVIDER_KEYWORDS = {
   runware: ["runware", "runware/"],
   machgen: ["machgen", "machgen/"],
   typesafe: ["typesafe", "/typesafe", "jev-"],
+  tencent: ["tencent", "tencent/"],
   // Not a provider: MCP management rows (OAuth discovery, client registration) name no model, so no
   // provider fork selects them. PROVIDER=mcp runs them, together with FEATURE to narrow the set.
   mcp: ["mcp"],
