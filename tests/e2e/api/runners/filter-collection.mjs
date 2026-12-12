@@ -389,6 +389,12 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   const isMachGen = haystack.includes("machgen");
   if (provider === "machgen") return isMachGen;
   if (isMachGen) return false;
+  // CoreWeave Forge model ids carry the upstream vendor ("coreweave_forge/openai/gpt-oss-120b",
+  // "coreweave_forge/meta-llama/..."), so the openai partition would claim them too. Route them
+  // exclusively to coreweave_forge, which is opt-in via PROVIDER=coreweave_forge.
+  const isCoreWeaveForge = haystack.includes("coreweave_forge");
+  if (provider === "coreweave_forge") return isCoreWeaveForge;
+  if (isCoreWeaveForge) return false;
 
   // Soniox rows on the OpenAI drop-in routes carry the openai keywords in their URL, so route them exclusively to soniox.
   // A Soniox row is known by its model prefix, name, URL or folder; prose in a request body is not identity.
