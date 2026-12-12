@@ -45,6 +45,11 @@ behaviours["upstream-usage-truncated"] = () => ({ ...behaviours["upstream-ok"]()
 // upstream-cut starts answering as upstream-ok does and drops the connection partway: a stream gets its first
 // content chunk and then a closed socket, a non-streamed request a closed socket.
 behaviours["upstream-cut"] = () => ({ ...behaviours["upstream-ok"](), cut: true });
+// upstream-stall starts answering as upstream-ok does and then goes silent with the connection open: a
+// stream gets its first content chunk and nothing after it, a non-streamed request no answer at all.
+// The connection closes when the caller gives up, or after STALL_MS so a lost caller leaks nothing.
+behaviours["upstream-stall"] = () => ({ ...behaviours["upstream-ok"](), stall: true });
+const STALL_MS = 30000;
 
 // A streamed chat request (stream: true) that a behaviour answers with a completion gets the same
 // answer as server-sent chunks: the role, the content, the finish reason, the usage when
@@ -286,14 +291,14 @@ const server = http.createServer((req, res) => {
 		}
 		const r = behaviour();
 		const answer = () => {
-			if (r.cut) {
+			if (r.cut || r.stall) {
 				if (parsed.stream !== true) {
-					return req.socket.destroy();
+					return r.cut ? req.socket.destroy() : setTimeout(() => req.socket.destroy(), STALL_MS);
 				}
 				const first = streamChunks(JSON.parse(r.body), false).split("\n\n").slice(0, 2).join("\n\n") + "\n\n";
 				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
 				res.write(first);
-				return setTimeout(() => req.socket.destroy(), 100);
+				return setTimeout(() => req.socket.destroy(), r.cut ? 100 : STALL_MS);
 			}
 			if (r.truncateAfterUsage && parsed.stream === true) {
 				const completion = JSON.parse(r.body);

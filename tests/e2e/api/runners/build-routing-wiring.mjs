@@ -108,6 +108,12 @@ const PROVIDERS = {
       bedrock_key_config: { access_key: "env.AWS_ACCESS_KEY_ID", secret_key: "env.AWS_SECRET_ACCESS_KEY", region: "env.AWS_REGION" },
     },
   },
+  // fixture: an OpenAI-shaped provider whose base_url is the runner's provider-error-fixture
+  // (runners/provider-error-fixture.mjs), which answers by model name: "upstream-503~<tag>" fails,
+  // "upstream-slow~<tag>" answers after 2s, "upstream-ok~<tag>" answers at once, and GET /__hits counts
+  // the requests per model. A key aliases a run-scoped model to one of those names. It accepts only
+  // the key test-key and calls nothing outside the machine.
+  fixture: { base: "openai", keyValue: "test-key", baseUrl: "{{fixture_url}}" },
 };
 const DEFAULT_PROVIDER = "openai";
 
@@ -137,6 +143,7 @@ function keyBody(k, name, prov) {
     // and capable of the model — only the credential is broken.
     out.value = "sk-deadbeef-invalid-000";
   } else if (prov.keyConfig) Object.assign(out, prov.keyConfig);
+  else if (prov.keyValue) out.value = prov.keyValue;
   else out.value = `env.${prov.env}`;
   if (k.batchS3Config) {
     if (!out.bedrock_key_config) throw new Error(`key ${k.id}: batchS3Config needs a bedrock provider`);
@@ -189,7 +196,54 @@ function routeHeaderLines(step, jsNameOf) {
   return lines;
 }
 
+// StreamDeadlineMessage in transports/bifrost-http/lib/streamreader.go.
+const STREAM_DEADLINE_MESSAGE = "request timed out while the response was streaming";
+
+// A streamed route whose deadline passes after the stream started: the response keeps its 200 as an
+// event stream, carries at least one content frame, and ends with a request_timed_out error frame
+// after that content and no [DONE], so the partial output does not read as a complete answer.
+// Events are read whole: only blank-line-terminated events count, since an SSE client drops an
+// unterminated event at EOF, and the timeout frame must carry the transport's exact message.
+function streamCutAssertLines(step) {
+  const lines = [
+    "if (pm.response.code !== 200) { throw new Error('stream status ' + pm.response.code + ' body ' + pm.response.text()); }",
+    "var ct = pm.response.headers.get('content-type') || '';",
+    "if (ct.split(';')[0].trim().toLowerCase() !== 'text/event-stream') { throw new Error('content-type=' + ct + ' body ' + pm.response.text()); }",
+    "var txt = (pm.response.text() || '').replace(/\\r\\n?/g, '\\n');",
+    "var chunks = txt.split('\\n\\n');",
+    "var tail = chunks.pop();",
+    "if (tail !== '') { throw new Error('the stream ends with an unterminated event: ' + JSON.stringify(tail.slice(-600))); }",
+    // An event with a data field is a frame even when its data is empty; a comment-only event is not.
+    "var frames = chunks.map(function (ev) { return ev.split('\\n').filter(function (l) { return l.indexOf('data:') === 0; }); }).filter(function (data) { return data.length > 0; }).map(function (data) { return data.map(function (l) { return l.slice(5).replace(/^ /, ''); }).join('\\n'); });",
+    "var firstContent = -1, timeoutAt = -1, done = 0;",
+    `var deadlineMessage = ${JSON.stringify(STREAM_DEADLINE_MESSAGE)};`,
+    "frames.forEach(function (p, i) {",
+    "  if (p === '[DONE]') { done++; return; }",
+    "  var c = null; try { c = JSON.parse(p); } catch (e) { return; }",
+    "  if (c && c.error && c.error.type === 'request_timed_out') {",
+    "    if (c.error.message !== deadlineMessage) { throw new Error('request_timed_out frame message ' + JSON.stringify(c.error.message) + ', want ' + JSON.stringify(deadlineMessage)); }",
+    "    if (timeoutAt < 0) { timeoutAt = i; }",
+    "    return;",
+    "  }",
+    "  var d = c && c.choices && c.choices[0] && c.choices[0].delta;",
+    "  if (firstContent < 0 && d && typeof d.content === 'string' && d.content.length > 0) { firstContent = i; }",
+    "});",
+    "if (firstContent < 0) { throw new Error('no content frame before the deadline: ' + txt.slice(0, 600)); }",
+    "if (timeoutAt < 0) { throw new Error('no request_timed_out frame: ' + txt.slice(-600)); }",
+    "if (firstContent > timeoutAt) { throw new Error('content after the request_timed_out frame: ' + txt.slice(-600)); }",
+    "if (timeoutAt !== frames.length - 1) { throw new Error('frames after the request_timed_out frame: ' + txt.slice(-600)); }",
+    "if (done !== 0) { throw new Error('[DONE] marks the cut stream as complete: ' + txt.slice(-600)); }",
+  ];
+  if (step.expectMaxMs) {
+    lines.push(`if (pm.response.responseTime >= ${step.expectMaxMs}) { throw new Error('the stream took ' + pm.response.responseTime + 'ms, expected under ${step.expectMaxMs}ms'); }`);
+  }
+  return lines;
+}
+
 function routeAssertLines(sid, step, jsNameOf) {
+  if (step.expectStreamCut) {
+    return streamCutAssertLines(step);
+  }
   if (step.expectServedBy != null) {
     // The request succeeded on this key. Error answers carry routing headers too, so the status
     // is checked first: any other status (a storage refusal, auth, a missing object, 5xx) fails.
@@ -260,8 +314,20 @@ function routeAssertLines(sid, step, jsNameOf) {
     lines.push(`var expectedSubstr = pm.variables.replaceIn(${JSON.stringify(step.expectErrorSubstr)});`);
     lines.push("if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }");
   }
+  if (step.expectErrorSubstrOneOf) {
+    // The message must contain one of these, for an error whose stage depends on timing.
+    lines.push(`var expectedSubstrs = ${JSON.stringify(step.expectErrorSubstrOneOf)}.map(function (s) { return pm.variables.replaceIn(s); });`);
+    lines.push("if (!expectedSubstrs.some(function (s) { return String(msg).indexOf(s) >= 0; })) { throw new Error('error message=' + msg + ' expected to contain one of ' + JSON.stringify(expectedSubstrs)); }");
+  }
   if (step.expectErrorType) {
     lines.push(`if (body.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + body.type + ' expected ${step.expectErrorType}'); }`);
+  }
+  if (step.expectErrorFieldType) {
+    // The type inside the error object (error.type), such as request_timed_out.
+    lines.push(`if (!body.error || body.error.type !== ${JSON.stringify(step.expectErrorFieldType)}) { throw new Error('error.type=' + (body.error && body.error.type) + ' expected ${step.expectErrorFieldType}'); }`);
+  }
+  if (step.expectMaxMs) {
+    lines.push(`if (pm.response.responseTime >= ${step.expectMaxMs}) { throw new Error('the request took ' + pm.response.responseTime + 'ms, expected under ${step.expectMaxMs}ms'); }`);
   }
   return [...lines, ...routeHeaderLines(step, jsNameOf)];
 }
@@ -494,6 +560,10 @@ function expandScenario(sc) {
         if (!isStandard) {
           body.custom_provider_config = { base_provider_type: prov.base, is_key_less: false };
         }
+        // networkConfig sets the provider's retries and backoff; a provider with a baseUrl points at it.
+        if (prov.baseUrl || step.networkConfig) {
+          body.network_config = { ...(prov.baseUrl ? { base_url: prov.baseUrl } : {}), ...(step.networkConfig || {}) };
+        }
         const name = uniq("add provider" + plabel);
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
           events(null, mutationTest(name, [200, 201], cleanupTarget))));
@@ -536,6 +606,10 @@ function expandScenario(sc) {
         if (step.pinKey) {
           headers.push({ key: "x-bf-api-key-id", value: keyId(step.pinKey) });
         }
+        // requestTimeout caps the whole request, retries, backoff and fallbacks included (x-bf-request-timeout).
+        if (step.requestTimeout) {
+          headers.push({ key: "x-bf-request-timeout", value: step.requestTimeout });
+        }
         const body = {
           // bareModel routes without a provider prefix so an upstream routing
           // layer (governance LB) resolves the provider. routeRef targets a
@@ -545,6 +619,10 @@ function expandScenario(sc) {
           messages: [{ role: "user", content: step.content || "Reply with the single word: ok." }],
           max_tokens: 5,
         };
+        // stream sends the request as a stream (stream: true); expectStreamCut checks its framing.
+        if (step.stream) {
+          body.stream = true;
+        }
         // Request-level fallbacks. The /v1 OpenAI-compatible endpoint takes the
         // string "provider/model" form (not the {provider,model} object form).
         if (step.fallbacks) {
@@ -789,6 +867,24 @@ function expandScenario(sc) {
         items.push(item(nextId("assert-trail"), trailName,
           request("GET", url(["api", "logs", `{{${logIdVar}}}`]), null),
           events(step.fromRequest ? pollPrerequest(step.waitSeconds) : null, pollTest(trailName, trailAssert, cleanupTarget))));
+        break;
+      }
+      case "fixtureHits": {
+        // The provider-error-fixture's request counts per upstream model: each entry of step.hits is
+        // { model, min, max } (max defaults to min), the model with its run-scoped "~tag".
+        const name = uniq(step.label);
+        const lines = [
+          "if (pm.response.code !== 200) { throw new Error('fixture hits status ' + pm.response.code + ' body ' + pm.response.text()); }",
+          "var hits = (((pm.response.json() || {}).data || [])[0] || {}).hits || {};",
+          `${JSON.stringify(step.hits)}.forEach(function (h) {`,
+          "  var model = pm.variables.replaceIn(h.model);",
+          "  var n = hits[model] || 0;",
+          "  var max = h.max === undefined ? h.min : h.max;",
+          "  if (n < h.min || n > max) { throw new Error('the fixture saw ' + n + ' requests for ' + model + ', expected ' + h.min + (max === h.min ? '' : ' to ' + max)); }",
+          "});",
+        ];
+        items.push(item(nextId("fixture-hits"), name, request("GET", { raw: "{{fixture_url}}/__hits", host: ["{{fixture_url}}"], path: ["__hits"] }, null),
+          events(null, singleTest(name, lines, cleanupTarget))));
         break;
       }
       case "cleanup":
@@ -1404,6 +1500,45 @@ const SCENARIOS = [
     ],
   },
   {
+    id: "request-timeout-caps-retries",
+    title: "x-bf-request-timeout ends a request whose primary keeps failing before its retries and fallback run out",
+    description: "A answers 503 to every attempt and may retry 20 times (100 to 200ms backoff); B, the caller's fallback, would answer at once. Under a 1500ms x-bf-request-timeout the request ends with a 504 request_timed_out within the cap plus a 1000ms allowance: A was tried more than once, so retries ran under the deadline, and B was never called, so the deadline also stops the fallback chain. Without the cap the same request runs out A's retries and B serves (#10267).",
+    steps: [
+      { type: "addProvider", ref: "self", providerType: "fixture", networkConfig: { max_retries: 20, retry_backoff_initial: 100, retry_backoff_max: 200 }, keys: [key({ id: "ka", models: ["catwiring-rto1-{{run_id}}"], aliases: { "catwiring-rto1-{{run_id}}": "upstream-503~rto1-a-{{run_id}}" } })] },
+      { type: "addProvider", ref: "b", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "kb", models: ["catwiring-rto1-{{run_id}}"], aliases: { "catwiring-rto1-{{run_id}}": "upstream-ok~rto1-b-{{run_id}}" } })] },
+      // The deadline can pass during A's retry backoff or while an attempt is in flight; both end the request.
+      { type: "route", model: "catwiring-rto1-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto1-{{run_id}}" }], requestTimeout: "1500ms", expectStatus: 504, expectErrorFieldType: "request_timed_out", expectErrorSubstrOneOf: ["request timed out waiting for provider response: context deadline exceeded", "request timed out during retry backoff: context deadline exceeded"], expectMaxMs: 2500, label: "a 1500ms cap ends the retries with a 504 request_timed_out" },
+      { type: "fixtureHits", hits: [{ model: "upstream-503~rto1-a-{{run_id}}", min: 2, max: 20 }, { model: "upstream-ok~rto1-b-{{run_id}}", min: 0 }], label: "A was retried under the deadline and B was never called" },
+      { type: "route", model: "catwiring-rto1-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto1-{{run_id}}" }], requestTimeout: "60s", expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: true, label: "under a 60s cap A's retries run out and B serves" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "request-timeout-caps-fallback-chain",
+    title: "x-bf-request-timeout cancels the fallback in flight and starts no later fallback",
+    description: "A answers 503 with no retries, its first fallback B answers only after 2s, and its second fallback C would answer at once. Under a 1000ms x-bf-request-timeout the deadline passes while B is in flight: the request ends with a 504 request_timed_out within the cap plus a 1000ms allowance and C is never called. With a 60s cap the same chain is served by B (#10267).",
+    steps: [
+      { type: "addProvider", ref: "self", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "ka", models: ["catwiring-rto2-{{run_id}}"], aliases: { "catwiring-rto2-{{run_id}}": "upstream-503~rto2-a-{{run_id}}" } })] },
+      { type: "addProvider", ref: "b", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "kb", models: ["catwiring-rto2-{{run_id}}"], aliases: { "catwiring-rto2-{{run_id}}": "upstream-slow~rto2-b-{{run_id}}" } })] },
+      { type: "addProvider", ref: "c", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "kc", models: ["catwiring-rto2-{{run_id}}"], aliases: { "catwiring-rto2-{{run_id}}": "upstream-ok~rto2-c-{{run_id}}" } })] },
+      { type: "route", model: "catwiring-rto2-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto2-{{run_id}}" }, { providerRef: "c", model: "catwiring-rto2-{{run_id}}" }], requestTimeout: "1000ms", expectStatus: 504, expectErrorFieldType: "request_timed_out", expectErrorSubstr: "request timed out waiting for provider response: context deadline exceeded", expectMaxMs: 2000, label: "a 1000ms cap ends the chain while B is in flight with a 504 request_timed_out" },
+      { type: "fixtureHits", hits: [{ model: "upstream-503~rto2-a-{{run_id}}", min: 1 }, { model: "upstream-slow~rto2-b-{{run_id}}", min: 1 }, { model: "upstream-ok~rto2-c-{{run_id}}", min: 0 }], label: "A and B were each called once and C never" },
+      { type: "route", model: "catwiring-rto2-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto2-{{run_id}}" }, { providerRef: "c", model: "catwiring-rto2-{{run_id}}" }], requestTimeout: "60s", expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: true, label: "under a 60s cap the slow B serves" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "request-timeout-cuts-a-started-stream",
+    title: "x-bf-request-timeout cuts a stream that already sent content with a request_timed_out frame, not [DONE]",
+    description: "A sends its first content chunk and then stays silent with the connection open. Under a 1000ms x-bf-request-timeout the streamed request keeps its 200 event stream: the content frame arrives, then the deadline ends the stream with a request_timed_out error frame as its last frame and no [DONE], within the cap plus a 1000ms allowance, so the partial output does not read as a complete answer (#10267).",
+    steps: [
+      { type: "addProvider", ref: "self", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "ka", models: ["catwiring-rto3-{{run_id}}"], aliases: { "catwiring-rto3-{{run_id}}": "upstream-stall~rto3-a-{{run_id}}" } })] },
+      { type: "route", model: "catwiring-rto3-{{run_id}}", routeRef: "self", useVk: false, stream: true, requestTimeout: "1000ms", expectStatus: 200, expectStreamCut: true, expectMaxMs: 2000, label: "a 1000ms cap ends the started stream with a request_timed_out frame after its content" },
+      { type: "fixtureHits", hits: [{ model: "upstream-stall~rto3-a-{{run_id}}", min: 1, max: 1 }], label: "A was called once" },
+      { type: "cleanup" },
+    ],
+  },
+  {
     id: "key-service-tier-auto",
     title: "Key service_tier enforced on request",
     description: "A key with service_tier 'auto' is accepted at creation and requests route through it successfully. The tier is enforced: even a caller that sends no tier gets auto applied. Red before fix: key creation accepts the field and routing returns 200; this case was untested.",
@@ -1459,7 +1594,11 @@ const collection = buildCollection({
     "and asserts the route via extra_fields.routing_info (success), the error message (rejection), and " +
     "the stored log. Machine-generated by runners/build-routing-wiring.mjs — do not hand-edit.",
   expandedScenarios: SCENARIOS.map(expandScenario),
-  extraVariables: [{ key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
+  extraVariables: [
+    { key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" },
+    // The runner starts runners/provider-error-fixture.mjs and passes its URL as fixture_url.
+    { key: "fixture_url", value: "http://127.0.0.1:8795", type: "string" },
+  ],
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
 });

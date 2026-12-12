@@ -53,10 +53,11 @@
           "      .to.be.within(400, 499);",
           "  });",
           "} else {",
-          "  var __expectedStatus = __rn.match(/\\[EXPECT-([1-5][0-9]{2})\\]/);",
-          "  var __status = __expectedStatus ? Number(__expectedStatus[1]) : 200;",
-          "  pm.test('Status code is ' + __status, function () {",
-          "      pm.expect(pm.response.code, 'expected HTTP ' + __status + ', got ' + pm.response.code).to.equal(__status);",
+          "  // [EXPECT-200|504] lists alternatives: a row whose x-bf-request-timeout can pass before the first chunk.",
+          "  var __expectedStatus = __rn.match(/\\[EXPECT-([1-5][0-9]{2}(?:\\|[1-5][0-9]{2})*)\\]/);",
+          "  var __statuses = __expectedStatus ? __expectedStatus[1].split('|').map(Number) : [200];",
+          "  pm.test('Status code is ' + __statuses.join(' or '), function () {",
+          "      pm.expect(__statuses.indexOf(pm.response.code) !== -1, 'expected HTTP ' + __statuses.join(' or ') + ', got ' + pm.response.code).to.equal(true);",
           "  });",
           "}",
           "",
@@ -392351,6 +392352,110 @@
                   "  pm.expect(completed, body.slice(-400)).to.be.an('object');",
                   "  pm.expect(Number(completed.usage && completed.usage.input_tokens), body.slice(-400)).to.be.above(0);",
                   "  pm.expect(Number(completed.usage && completed.usage.output_tokens), body.slice(-400)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "588. Total request timeout: x-bf-request-timeout caps retries and fallbacks (request timeout) (PR #10267)",
+      "description": "x-bf-request-timeout sets the deadline of the whole request. Its effect on retries and fallbacks is routing, covered by the routing harness (build-routing-wiring.mjs, request-timeout-caps-retries and request-timeout-caps-fallback-chain). This case pins the stream framing against a live upstream: a stream under the deadline ends with a request_timed_out error frame instead of [DONE], or with a plain 504 request_timed_out when the deadline passes before the first chunk. Whether content arrives before the deadline depends on the live upstream, so a stream that sent content and was then cut is pinned deterministically by the routing harness scenario request-timeout-cuts-a-started-stream, whose fixture upstream sends one content chunk and then stays open.",
+      "item": [
+        {
+          "name": "openai/gpt-4o-mini stream under a 3s x-bf-request-timeout ends with a request_timed_out error frame (or a 504 before the first chunk), never [DONE], via POST /v1/chat/completions - request timeout - #10267 [EXPECT-200|504]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-request-timeout",
+                "value": "3s"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"stream\": true,\n  \"max_tokens\": 4000,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Count from 1 to 2000, one number per line, with no other text.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The answer takes far longer than the 3s cap, so the deadline cuts the stream: the response keeps",
+                  "// its 200 and must end with a request_timed_out error frame instead of [DONE], so the partial output",
+                  "// does not read as a complete answer. A slow upstream can send its first token after the deadline,",
+                  "// which leaves only the timeout frame: that is still correct, so content frames are not required,",
+                  "// and any content that did arrive must precede the timeout frame, which the last-frame check covers.",
+                  "// The deadline can also pass before the first chunk: when the upstream is slower than the",
+                  "// cap, the request ends with a plain 504 request_timed_out before any event-stream header is",
+                  "// sent. That is the deadline working too, so it passes; any other non-200 does not.",
+                  "var earlyTimeout = false;",
+                  "if (pm.response.code === 504) {",
+                  "  var early = null;",
+                  "  try { early = pm.response.json(); } catch (e) { early = null; }",
+                  "  earlyTimeout = !!(early && early.error && early.error.type === 'request_timed_out');",
+                  "  pm.test('a timeout before the first chunk is a 504 request_timed_out', function () {",
+                  "    pm.expect(earlyTimeout, 'body: ' + pm.response.text().slice(0, 400)).to.equal(true);",
+                  "  });",
+                  "} else {",
+                  "  // Events are read whole: an SSE client dispatches only blank-line-terminated events and drops an",
+                  "  // unterminated one at EOF. A comment-only event has no data field and is skipped; an event whose",
+                  "  // data field is empty still counts as a frame.",
+                  "  var txt = (pm.response.text() || '').replace(/\\r\\n?/g, '\\n');",
+                  "  var events = txt.split('\\n\\n');",
+                  "  var tail = events.pop();",
+                  "  var frames = [];",
+                  "  events.forEach(function (ev) {",
+                  "    var data = ev.split('\\n').filter(function (l) { return l.indexOf('data:') === 0; });",
+                  "    if (data.length) { frames.push(data.map(function (l) { return l.slice(5).replace(/^ /, ''); }).join('\\n')); }",
+                  "  });",
+                  "  var timeoutAt = -1, doneCount = 0;",
+                  "  frames.forEach(function (p, i) {",
+                  "    if (p === '[DONE]') { doneCount++; return; }",
+                  "    var c = null;",
+                  "    try { c = JSON.parse(p); } catch (e) { return; }",
+                  "    if (c && c.error && c.error.type === 'request_timed_out' && timeoutAt === -1) { timeoutAt = i; }",
+                  "  });",
+                  "  pm.test('a stream that started keeps HTTP 200', function () {",
+                  "    pm.expect(pm.response.code, 'status ' + pm.response.code + ': ' + txt.slice(0, 400)).to.equal(200);",
+                  "  });",
+                  "  pm.test('the response is an event stream', function () {",
+                  "    var mediaType = (pm.response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();",
+                  "    pm.expect(mediaType, 'content-type: ' + pm.response.headers.get('content-type') + ' body: ' + txt.slice(0, 400)).to.equal('text/event-stream');",
+                  "  });",
+                  "  pm.test('the stream ends with a complete event', function () {",
+                  "    pm.expect(tail, 'unterminated final event: ' + JSON.stringify(tail.slice(-400))).to.equal('');",
+                  "  });",
+                  "  pm.test('the stream ends with a request_timed_out error frame', function () {",
+                  "    pm.expect(timeoutAt, 'no request_timed_out frame: ' + txt.slice(-400)).to.not.equal(-1);",
+                  "    pm.expect(timeoutAt, 'frames after the timeout frame: ' + txt.slice(-400)).to.equal(frames.length - 1);",
+                  "  });",
+                  "  pm.test('no [DONE] marks the cut stream as complete', function () {",
+                  "    pm.expect(doneCount, '[DONE] frames: ' + txt.slice(-400)).to.equal(0);",
+                  "  });",
+                  "}",
+                  "// Same allowance as the 504 case above: a deadline honored late lands well beyond it.",
+                  "pm.test('the stream ends within the cap plus a 1000ms allowance', function () {",
+                  "  pm.expect(pm.response.responseTime, 'finished in ' + pm.response.responseTime + 'ms').to.be.below(3000 + 1000);",
                   "});"
                 ]
               }

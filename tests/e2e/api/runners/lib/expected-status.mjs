@@ -6,12 +6,13 @@
 // The collection-level status gate already fails them on any other status,
 // which is the case that actually matters.
 //
-// Tags come in two shapes: a specific code ([EXPECT-400], [EXPECT-202]) and the
-// class wildcard [EXPECT-4XX]. 5xx never matches: that is infrastructure, not
-// the rejection the row asked for.
+// Tags come in three shapes: a specific code ([EXPECT-400], [EXPECT-202]), a list
+// of codes ([EXPECT-200|504], a row whose deadline can pass before the first
+// chunk) and the class wildcard [EXPECT-4XX]. 5xx never matches the wildcard:
+// that is infrastructure, not the rejection the row asked for.
 export const isExpectedStatus = (name, code) => {
-  const m = String(name || "").match(/\[EXPECT-(\d{3}|4XX)\]/);
+  const m = String(name || "").match(/\[EXPECT-(\d{3}(?:\|\d{3})*|4XX)\]/);
   if (!m) return false;
   if (m[1] === "4XX") return code >= 400 && code <= 499;
-  return code === Number(m[1]);
+  return m[1].split("|").map(Number).includes(code);
 };
