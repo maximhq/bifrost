@@ -538,3 +538,22 @@ func TestEvonStreamCancellationClosesUpstream(t *testing.T) {
 		})
 	}
 }
+
+func TestEvonStructuredOutput(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || gjson.GetBytes(body, "response_format.json_schema.schema.properties.city.type").String() != "string" {
+			t.Error("missing JSON schema")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"c","model":"evon-v3.5","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"{\"city\":\"Pune\"}"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+	ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+	defer cancel()
+	req := chatRequest()
+	req.Params = &schemas.ChatParameters{ResponseFormat: new(any(map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": "place", "schema": map[string]any{"type": "object", "properties": map[string]any{"city": map[string]string{"type": "string"}}}}}))}
+	result, bErr := providerFor(t, server.URL).ChatCompletion(ctx, schemas.Key{}, req)
+	require.Nil(t, bErr)
+	require.JSONEq(t, `{"city":"Pune"}`, *result.Choices[0].Message.Content.ContentStr)
+}

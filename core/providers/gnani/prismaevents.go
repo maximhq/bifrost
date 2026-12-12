@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -55,7 +56,7 @@ type prismaFrame struct {
 func (t *prismaTranslator) event(kind schemas.RealtimeEventType, fields map[string]any) json.RawMessage {
 	t.sequence++
 	fields["type"], fields["event_id"] = kind, fmt.Sprintf("event_%d", t.sequence)
-	data, _ := json.Marshal(fields)
+	data, _ := providerUtils.MarshalSorted(fields)
 	return data
 }
 
@@ -89,7 +90,11 @@ func (t *prismaTranslator) ToProvider(e *schemas.BifrostRealtimeEvent) (out sche
 		}
 		next := t.settings
 		next.language = t.requestedLanguage
-		if _, err := next.apply(e.RawData); err != nil {
+		var replay map[string]string
+		if bootstrap {
+			replay = make(map[string]string)
+		}
+		if _, err := next.apply(e.RawData, t.model, replay); err != nil {
 			return out, err
 		}
 		lang, err := prismaLanguage(t.model, next.language)
@@ -100,7 +105,7 @@ func (t *prismaTranslator) ToProvider(e *schemas.BifrostRealtimeEvent) (out sche
 		if !bootstrap && next.rate != t.settings.rate {
 			return out, errors.New("open a new Prisma connection to change the sample rate")
 		}
-		if t.pendingUpdates == 0 && next.language == t.settings.language {
+		if next.language == t.requestedLanguage && (bootstrap || len(next.options) == 0) && t.pendingUpdates == 0 {
 			if bootstrap && t.settings.bootstrapUpdates > 0 {
 				return out, nil
 			}
@@ -113,9 +118,37 @@ func (t *prismaTranslator) ToProvider(e *schemas.BifrostRealtimeEvent) (out sche
 			if t.pendingUpdates >= 64 {
 				return out, errors.New("too many unacknowledged Prisma settings updates")
 			}
+			fields := map[string]any{"type": "update_settings"}
+			if next.language != t.requestedLanguage {
+				fields["language_code"] = next.language
+			}
+			bias, sub := map[string]any{}, map[string]any{}
+			for k, v := range next.options {
+				switch k {
+				case "keyterms", "bias_list":
+					bias["list"] = v
+				case "bias_score":
+					bias["score"] = v
+				case "enable_substitution":
+					sub["enabled"] = v
+				case "substitution_map":
+					sub["map"] = v
+				default:
+					fields[k] = v
+				}
+			}
+			if len(bias) > 0 {
+				fields["bias"] = bias
+			}
+			if len(sub) > 0 {
+				fields["substitution"] = sub
+			}
+			update, err := providerUtils.MarshalSorted(fields)
+			if err != nil {
+				return out, err
+			}
 			t.requestedLanguage = next.language
 			t.pendingUpdates++
-			update, _ := json.Marshal(map[string]string{"type": "update_settings", "language_code": next.language})
 			out.Provider = []json.RawMessage{prismaCommit, update}
 		}
 	default:

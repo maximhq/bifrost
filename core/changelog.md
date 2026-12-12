@@ -1,3 +1,4 @@
+[feat]: support voice activity detection and transcription options in Prisma realtime sessions [@ANAMASGARD](https://github.com/ANAMASGARD)
 - [feat]: support Gnani Prisma realtime transcription with paced PCM frames and language updates [@ANAMASGARD](https://github.com/ANAMASGARD)
 - [feat]: transcribe short audio files with Gnani Prisma v2.5 and v3.0
 - [feat]: support incremental Gnani Timbre speech over WebSocket [@ANAMASGARD](https://github.com/ANAMASGARD)

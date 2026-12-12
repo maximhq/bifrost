@@ -122,9 +122,21 @@ func TestGnaniPrismaRealtime(t *testing.T) {
 				d.vk = createVirtualKey(t, keySpec{provider: "gnani", allowedModels: []string{model}})
 			}
 			c := connect(t, d)
-			c.send(sessionUpdate(map[string]any{"type": "transcription", "audio": map[string]any{"input": map[string]any{"format": map[string]any{"type": "audio/pcm", "rate": 48000}, "transcription": map[string]any{"model": "gnani/" + model, "language": "en"}}}}))
+			options := map[string]any{"model": "gnani/" + model, "language": "en", "format": "transcribe"}
+			if model == "prisma-v3.0" {
+				options["keyterms"] = []string{"Paris"}
+				options["prompt"] = "Weather in Europe"
+			}
+			input := map[string]any{
+				"format":         map[string]any{"type": "audio/pcm", "rate": 48000},
+				"transcription":  options,
+				"turn_detection": map[string]any{"type": "server_vad", "threshold": 0.6, "silence_duration_ms": 600},
+			}
+			c.send(sessionUpdate(map[string]any{"type": "transcription", "audio": map[string]any{"input": input}}))
 			opened := c.until("session.updated")
 			require.Equal(t, "session.created", opened[0].Get("type").String())
+			c.send(sessionUpdate(map[string]any{"audio": map[string]any{"input": map[string]any{"transcription": map[string]any{"enable_substitution": false, "format": "verbatim"}}}}))
+			c.until("session.updated")
 			for off := 0; off < len(audio); off += 4093 {
 				part := audio[off:min(off+4093, len(audio))]
 				c.send(inputAudioAppend(base64.StdEncoding.EncodeToString(part)))

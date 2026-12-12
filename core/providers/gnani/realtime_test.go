@@ -345,3 +345,54 @@ func TestPrismaBlockedAppendCancels(t *testing.T) {
 		require.NoError(t, w.Close())
 	})
 }
+
+func TestPrismaSessionOptions(t *testing.T) {
+	p := providerFor(t, "https://example.org")
+	ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+	defer cancel()
+	frame := []byte(`{"type":"session.update","session":{"audio":{"input":{"turn_detection":{"type":"server_vad","threshold":0,"silence_duration_ms":650},"transcription":{"model":"gnani/prisma-v3.0","format":"codemix","keyterms":["Pune"],"topic":"travel","prompt":"train","speaker_names":["Ann"]}}}}}`)
+	conn, bErr := p.ConnectRealtimeWithBootstrap(ctx, schemas.Key{}, "prisma-v3.0", "transcription", [][]byte{frame}, func(_ *schemas.BifrostContext, _ string, h map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+		require.Subset(t, h, map[string]string{"x-vad-threshold": "0", "x-min-silence-ms": "650", "format": "codemix", "keyterms": `["Pune"]`, "topic": "travel", "previous_text": "train", "speaker_names": `["Ann"]`})
+		return &prismaSocket{}, nil
+	})
+	require.Nil(t, bErr)
+	defer conn.Close()
+	tr, bErr := p.NewRealtimeTranslator(ctx, schemas.Key{}, "prisma-v3.0")
+	require.Nil(t, bErr)
+	tr.Open()
+	send := func(raw []byte) (schemas.RealtimeTranslation, error) {
+		e, err := schemas.ParseRealtimeEvent(raw)
+		require.NoError(t, err)
+		return tr.ToProvider(e)
+	}
+	replay, err := send(frame)
+	require.NoError(t, err)
+	require.Empty(t, replay.Provider)
+	updated, err := send([]byte(`{"type":"transcription_session.update","session":{"input_audio_transcription":{"keyterms":[],"format":"transcribe","enable_substitution":false}}}`))
+	require.NoError(t, err)
+	require.Len(t, updated.Provider, 2)
+	require.JSONEq(t, `{"type":"update_settings","bias":{"list":[]},"format":"transcribe","substitution":{"enabled":false}}`, string(updated.Provider[1]))
+	for _, raw := range []string{
+		`{"turn_detection":{"threshold":1.5}}`, `{"input_audio_transcription":{"topic":"new"}}`, `{"input_audio_transcription":{"bias_score":1.5}}`,
+	} {
+		_, err = send([]byte(`{"type":"session.update","session":` + raw + `}`))
+		require.Error(t, err)
+	}
+}
+
+func BenchmarkPrismaHandshake(b *testing.B) {
+	p := providerFor(b, "https://example.org")
+	ctx, cancel := schemas.NewBifrostContextWithCancel(b.Context())
+	defer cancel()
+	frames := [][]byte{[]byte(`{"type":"session.update","session":{"audio":{"input":{"transcription":{"model":"gnani/prisma-v3.0","language":"en"}}}}}`)}
+	dial := func(*schemas.BifrostContext, string, map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+		return &prismaSocket{}, nil
+	}
+	for b.Loop() {
+		conn, err := p.ConnectRealtimeWithBootstrap(ctx, schemas.Key{}, "prisma-v3.0", "transcription", frames, dial)
+		if err != nil {
+			b.Fatal(err)
+		}
+		conn.Close()
+	}
+}
