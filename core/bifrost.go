@@ -1766,6 +1766,9 @@ func (bifrost *Bifrost) codeModeDecisionRequest(ctx *schemas.BifrostContext, req
 	// The path is chosen per attempt in the dispatch; a conversion the caller's
 	// own request was marked with must not decide it.
 	ctx.ClearValue(schemas.BifrostContextKeyChangeRequestType)
+	// The tool call's session must not steer the ranker call onto the key the
+	// conversation is bound to, and a failed ranker call must not unbind it.
+	ctx.SetValue(schemas.BifrostContextKeySessionAffinity, false)
 	ctx.SetValue(codeModeRankerDecisionKey, true)
 	return bifrost.DecisionRequest(ctx, req)
 }

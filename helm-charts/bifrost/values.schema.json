@@ -1509,7 +1509,7 @@
               "properties": {
                 "decisionModel": {
                   "type": "string",
-                  "pattern": "^$|^[^/\\s]+/\\S.*$",
+                  "pattern": "^$|^[^/\\s]+/(?:\\S|\\S.*\\S)$",
                   "description": "The model that ranks the tools, as provider/model (e.g. openai/gpt-5-nano). Empty disables the ranker."
                 },
                 "fallbacks": {

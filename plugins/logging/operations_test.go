@@ -2243,6 +2243,45 @@ func TestPostMCPHookLogsDiscoveryRankerCalls(t *testing.T) {
 	}
 }
 
+// A ranker call a key alias served on an opaque deployment ID is priced by
+// the alias's canonical model name, as an ordinary row is: the wire ID alone
+// has no catalog rates.
+func TestPostMCPHookPricesAliasedDiscoveryRankerCalls(t *testing.T) {
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2), writerConfig: (&logstore.WriterConfig{}).WithDefaults(), pricingManager: newTestPricingManager(t)}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-list-tool-files")
+	schemas.AppendMCPDiscoveryRankerCallOnContext(ctx, schemas.MCPDiscoveryRankerCall{
+		Provider:  "openai",
+		Model:     "dep-01",
+		KeyAlias:  &schemas.ResolvedKeyAlias{ModelID: "dep-01", ModelName: schemas.Ptr("gpt-4o-mini")},
+		Usage:     &schemas.BifrostLLMUsage{PromptTokens: 412, CompletionTokens: 9, TotalTokens: 421},
+		StartedAt: time.Now(),
+		Latency:   time.Second,
+	})
+	result := "servers/github/create_issue.pyi"
+	resp := &schemas.BifrostMCPResponse{
+		ChatMessage: &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: &result}},
+		ExtraFields: schemas.BifrostMCPResponseExtraFields{MCPRequestType: schemas.MCPRequestTypeChatToolCall, ToolName: "listToolFiles"},
+	}
+	if _, _, err := plugin.PostMCPHook(ctx, resp, nil); err != nil {
+		t.Fatalf("PostMCPHook() error = %v", err)
+	}
+	if len(plugin.writeQueue) != 1 {
+		t.Fatalf("expected one decision row, got %d", len(plugin.writeQueue))
+	}
+	row := (<-plugin.writeQueue).log
+	if err := row.DeserializeFields(); err != nil {
+		t.Fatalf("DeserializeFields() error = %v", err)
+	}
+	if row.Model != "dep-01" {
+		t.Fatalf("the row names %q, want the wire model dep-01", row.Model)
+	}
+	wantCost := 412*1.5e-07 + 9*6e-07
+	if row.Cost == nil || math.Abs(*row.Cost-wantCost) > 1e-12 {
+		t.Fatalf("cost = %v, want %v from gpt-4o-mini's rates", row.Cost, wantCost)
+	}
+}
+
 // logMCPToolCall runs deploy-ask_environment through plugin's MCP hooks on ctx as logID, with upstream as
 // the tool's result.
 func logMCPToolCall(t *testing.T, plugin *LoggerPlugin, logID string, ctx *schemas.BifrostContext, upstream *mcpgo.CallToolResult, text string) {

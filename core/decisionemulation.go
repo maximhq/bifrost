@@ -41,9 +41,13 @@ const decisionSystemPrompt = "You are a judgment engine. Read the given state an
 // (schemas.ServesDecisionsNatively). A custom provider has no catalog rows, so
 // it is decided by its base instead: native on the bases whose Decision method
 // sends every model (Typesafe, OpenAI, vLLM, SGLang), and on the Gemini base
-// for Gemini Decision models.
+// for Gemini Decision models, unless its allowed_requests leave out decisions,
+// which its Decision method would refuse.
 func (bifrost *Bifrost) decisionServedNatively(provider schemas.ModelProvider, model string) bool {
 	if config, err := bifrost.account.GetConfigForProvider(provider); err == nil && config != nil && config.CustomProviderConfig != nil {
+		if !config.CustomProviderConfig.IsOperationAllowed(schemas.DecisionRequest) {
+			return false
+		}
 		switch config.CustomProviderConfig.BaseProviderType {
 		case schemas.Typesafe, schemas.OpenAI, schemas.VLLM, schemas.SGL:
 			return true

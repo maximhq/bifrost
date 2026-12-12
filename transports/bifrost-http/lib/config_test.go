@@ -29965,9 +29965,12 @@ func BenchmarkSafeguardNativeScoreEligibility(b *testing.B) {
 // refused at startup.
 func TestLoadConfig_CodeModeDiscoveryRanker(t *testing.T) {
 	initTestLogger()
+	// lastDir is the config directory of the latest load.
+	var lastDir string
 	load := func(t *testing.T, ranker *schemas.MCPCodeModeDiscoveryRanker) (*Config, error) {
 		t.Helper()
 		dir := createTempDir(t)
+		lastDir = dir
 		configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{}, dir)
 		configData.Server = &ServerConfig{ReadBufferSize: 1024 * 64, CodeModeDiscoveryRanker: ranker}
 		createConfigFile(t, dir, configData)
@@ -30023,6 +30026,12 @@ func TestLoadConfig_CodeModeDiscoveryRanker(t *testing.T) {
 		} {
 			if _, err := load(t, &ranker); err == nil || !strings.Contains(err.Error(), "code_mode_discovery_ranker") {
 				t.Fatalf("expected %+v to fail startup, got %v", ranker, err)
+			}
+			// A failed load returns no Config to close, so it must fail
+			// before it opens a store or starts a worker. The directory's
+			// config.db is seeded, but nothing else creates logs.db.
+			if _, err := os.Stat(filepath.Join(lastDir, "logs.db")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%+v: the logs store was opened before the ranker was refused (stat: %v)", ranker, err)
 			}
 		}
 	})

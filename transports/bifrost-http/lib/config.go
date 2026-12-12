@@ -1335,6 +1335,22 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		}
 	}
 
+	// Server config (step 16), resolved first: an invalid code mode discovery
+	// ranker stops startup before any store opens or worker starts, since a
+	// failed load returns no Config to close.
+	if configData.Server != nil {
+		config.ServerConfig = configData.Server
+	} else {
+		config.ServerConfig = &ServerConfig{
+			ReadBufferSize: 1024 * 64,
+		}
+	}
+	applyCodeModeDiscoveryRankerEnv(config.ServerConfig)
+	if ranker := config.ServerConfig.CodeModeDiscoveryRanker; ranker != nil {
+		if err := ranker.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid server.code_mode_discovery_ranker: %w", err)
+		}
+	}
 	// 1. Encryption (before stores so BeforeSave hooks work correctly)
 	if err := initEncryption(&configData); err != nil {
 		return nil, err
@@ -1462,20 +1478,7 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		wsConfig.CheckAndSetDefaults()
 		config.WebSocketConfig = wsConfig
 	}
-	// 16. Server config
-	if configData.Server != nil {
-		config.ServerConfig = configData.Server
-	} else {
-		config.ServerConfig = &ServerConfig{
-			ReadBufferSize: 1024 * 64,
-		}
-	}
-	applyCodeModeDiscoveryRankerEnv(config.ServerConfig)
-	if ranker := config.ServerConfig.CodeModeDiscoveryRanker; ranker != nil {
-		if err := ranker.Validate(); err != nil {
-			return nil, fmt.Errorf("invalid server.code_mode_discovery_ranker: %w", err)
-		}
-	}
+	// 16. Server config, resolved and checked before step 1 opens any store
 	// 17. Live store, last, so it reads everything the steps above wrote to the config store.
 	if err := loadLiveStore(ctx, config); err != nil {
 		return nil, err

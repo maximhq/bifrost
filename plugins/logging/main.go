@@ -4428,10 +4428,18 @@ func (p *LoggerPlugin) logDiscoveryRankerCalls(ctx *schemas.BifrostContext) {
 			if p.pricingManager != nil {
 				// Priced from the full usage, as a decision request's own row is:
 				// a provider-reported cost wins, otherwise the tokens (cached ones
-				// at their cache rates) plus any flat per-request fee. The scope
-				// is the serving provider only, since the call is not the caller's.
-				cost := p.pricingManager.CalculateCostForUsage(&usage, call.Provider, model, schemas.DecisionRequest,
-					&modelcatalog.PricingLookupScopes{Provider: provider, BilledAt: call.StartedAt})
+				// at their cache rates) plus any flat per-request fee. A key
+				// alias's canonical model name is looked up first and its wire
+				// model keys any override, as on an ordinary row. The scope is the
+				// serving provider only, since the call is not the caller's.
+				priced := &schemas.BifrostResponse{DecisionResponse: &schemas.BifrostDecisionResponse{
+					Usage: &usage,
+					ExtraFields: schemas.BifrostResponseExtraFields{
+						RequestType: schemas.DecisionRequest,
+						RoutingInfo: schemas.RoutingInfo{Provider: call.Provider, Model: model, ResolvedKeyAlias: call.KeyAlias},
+					},
+				}}
+				cost := p.pricingManager.CalculateCost(priced, &modelcatalog.PricingLookupScopes{Provider: provider, BilledAt: call.StartedAt})
 				entry.Cost = &cost
 			}
 		}

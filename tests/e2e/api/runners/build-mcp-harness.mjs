@@ -6158,12 +6158,13 @@ const rankerRowUnattributed = [
   "pm.expect(row).to.not.include(pm.collectionVariables.get('inf91_vk_id'));",
   "pm.expect(row).to.not.include('INF-91 narrowed key');",
 ];
-// rankerRows polls GET /api/logs for the decision rows of tool call R, then asserts on them (oldest first) as `rows`.
-const rankerRows = (id, title, R, n, asserts) => request(id, title, "GET", `/api/logs?objects=decisions&metadata_mcp_request_id=${R}`, {
+// rankerRows polls GET /api/logs for the decision rows of tool call R, then asserts on them as `rows`, oldest first as the
+// server orders them (order=asc): RFC 3339 timestamps with trimmed fractions do not sort as strings.
+const rankerRows = (id, title, R, n, asserts) => request(id, title, "GET", `/api/logs?objects=decisions&order=asc&metadata_mcp_request_id=${R}`, {
   pre: [
     "var left = 30;",
     "function poll() {",
-    `  pm.sendRequest({ url: pm.variables.get('base_url') + '/api/logs?objects=decisions&metadata_mcp_request_id=${R}', method: 'GET', header: { Authorization: pm.variables.get('admin_auth_header') } }, function (err, res) {`,
+    `  pm.sendRequest({ url: pm.variables.get('base_url') + '/api/logs?objects=decisions&order=asc&metadata_mcp_request_id=${R}', method: 'GET', header: { Authorization: pm.variables.get('admin_auth_header') } }, function (err, res) {`,
     `    if ((!err && res.code === 200 && (res.json().logs || []).length >= ${n}) || --left <= 0) { return; }`,
     "    setTimeout(poll, 500);",
     "  });",
@@ -6171,7 +6172,7 @@ const rankerRows = (id, title, R, n, asserts) => request(id, title, "GET", `/api
     "poll();",
   ],
   asserts: [A.status(200), A.custom(`${n} decision row${n === 1 ? "" : "s"}`, [
-    "var rows = (pm.response.json().logs || []).slice().sort(function (a, b) { return a.timestamp < b.timestamp ? -1 : 1; });",
+    "var rows = pm.response.json().logs || [];",
     `pm.expect(rows.length, 'body: ' + pm.response.text()).to.equal(${n});`,
     ...asserts,
   ])],

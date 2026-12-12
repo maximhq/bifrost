@@ -945,6 +945,8 @@ func TestDecisionRankerChoosesDecisionPath(t *testing.T) {
 		provider schemas.ModelProvider
 		// aliases are the key's model aliases.
 		aliases schemas.KeyAliases
+		// custom makes provider a custom provider with this config.
+		custom *schemas.CustomProviderConfig
 		// callerMarked marks the tool call's own request for conversion to Responses.
 		callerMarked bool
 		wantPath     string
@@ -959,6 +961,9 @@ func TestDecisionRankerChoosesDecisionPath(t *testing.T) {
 		{name: "alias of a general model is emulated", model: "luna", aliases: schemas.KeyAliases{"luna": {ModelID: "gpt-5-nano"}}, wantPath: "/v1/responses", wantRanked: true},
 		// Fireworks Rune is a native decisions model by name, as the compat plugin treats it.
 		{name: "fireworks rune stays native", provider: schemas.Fireworks, model: "rune-1", wantPath: "/v1/systemone"},
+		// A custom provider on the OpenAI base is native unless its allowed_requests leave out decisions.
+		{name: "custom openai base stays native", provider: "ranker-custom", model: "any-model", custom: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI}, wantPath: "/v1/decisions"},
+		{name: "custom openai base without decisions is emulated", provider: "ranker-custom", model: "any-model", custom: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, AllowedRequests: &schemas.AllowedRequests{Responses: true}}, wantPath: "/v1/responses", wantRanked: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mu.Lock()
@@ -972,6 +977,9 @@ func TestDecisionRankerChoosesDecisionPath(t *testing.T) {
 			account.AddProviderWithBaseURL(provider, 1, 10, upstream.URL)
 			account.configs[provider].NetworkConfig.AllowPrivateNetwork = true
 			account.configs[provider].NetworkConfig.MaxRetries = 0
+			if tc.custom != nil {
+				account.SetCustomProviderConfig(provider, tc.custom)
+			}
 			account.SetKeysForProvider(provider, []schemas.Key{{ID: "k1", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1, Aliases: tc.aliases}})
 			a := newAlphaServer(t)
 			logger := &warnRecorder{Logger: NewNoOpLogger()}
@@ -1007,5 +1015,60 @@ func TestDecisionRankerChoosesDecisionPath(t *testing.T) {
 				t.Fatalf("the ranker call changed the tool call's own request type mark to %q", changeType)
 			}
 		})
+	}
+}
+
+// The ranker call runs under the tool call's session, but it is not a turn of
+// that conversation: it must not take part in session affinity. A failed
+// ranker call on the conversation's provider/model would otherwise drop the
+// conversation's key binding.
+func TestDecisionRankerLeavesSessionBindingsAlone(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream unavailable","type":"server_error"}}`))
+	}))
+	t.Cleanup(upstream.Close)
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, upstream.URL)
+	account.configs[schemas.OpenAI].NetworkConfig.AllowPrivateNetwork = true
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	// Two keys, so the session's binding decides which one is used.
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
+		{ID: "key-a", Name: "Key A", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1},
+		{ID: "key-b", Name: "Key B", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 1},
+	})
+	kv := newMockKVStore()
+	a := newAlphaServer(t)
+	b := newSDKClient(t, schemas.BifrostConfig{Account: account, SessionAffinity: storeAffinity(kv), CodeModeDiscoveryRanker: &schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano"}})
+	client := alphaClient(a.url)
+	client.IsCodeModeClient = true
+	if err := addMCPClient(context.Background(), b, client); err != nil {
+		t.Fatalf("AddMCPClient: %v", err)
+	}
+
+	// The conversation is bound to key-a on the ranker's provider/model.
+	bind := sessionCtx("s")
+	bind.SetValue(schemas.BifrostContextKeySelectedKeyID, "key-a")
+	route := schemas.Route{Provider: schemas.OpenAI, Model: "gpt-5-nano"}
+	b.observeSessionOutcome(bind, route, &route, false, false, nil)
+	bindingKey := SessionStateKey(sessionCtx("s"), SessionStateKindKey, string(schemas.OpenAI), "gpt-5-nano")
+	if bound, _ := SessionStateString(kv, bindingKey); bound != "key-a" {
+		t.Fatalf("setup: binding = %q, want key-a", bound)
+	}
+
+	msg, bErr := b.ExecuteChatMCPTool(sessionCtx("s"), &schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("c1"),
+		Type:     schemas.Ptr("function"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("listToolFiles"), Arguments: `{"query":"echo this text back"}`},
+	})
+	if bErr != nil {
+		t.Fatalf("listToolFiles: %s", errorText(bErr))
+	}
+	if !strings.Contains(contentOf(msg), "discovery ranker was not used") {
+		t.Fatalf("expected the lexical fallback after the failing decision call:\n%s", contentOf(msg))
+	}
+	if bound, _ := SessionStateString(kv, bindingKey); bound != "key-a" {
+		t.Fatalf("the failed ranker call changed the conversation's key binding to %q", bound)
 	}
 }

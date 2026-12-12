@@ -3,6 +3,7 @@
 package starlark
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -394,6 +395,7 @@ func TestListToolFilesDecisionRankerRecordsCalls(t *testing.T) {
 	served := schemas.RoutingInfo{Provider: "openai", Model: "gpt-5-nano"}
 	usage := &schemas.BifrostLLMUsage{PromptTokens: 412, CompletionTokens: 9, TotalTokens: 421}
 	failure := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "boom"}, ExtraFields: schemas.BifrostErrorExtraFields{RoutingInfo: served, BilledUsage: usage}}
+	servedAlias := &schemas.ResolvedKeyAlias{ModelID: "dep-01", ModelName: schemas.Ptr("gpt-5-nano")}
 	for name, tc := range map[string]struct {
 		answer func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError)
 		want   schemas.MCPDiscoveryRankerCall
@@ -409,15 +411,16 @@ func TestListToolFilesDecisionRankerRecordsCalls(t *testing.T) {
 			},
 			want: schemas.MCPDiscoveryRankerCall{Provider: "openai", Model: "gpt-5-nano", Usage: usage},
 		},
-		// A key alias served it, so the row names the alias's wire model, not the alias.
+		// A key alias served it, so the row names the alias's wire model, not the
+		// alias, and keeps the alias, whose canonical model name prices the row.
 		"answered through a key alias": {
 			answer: func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 				resp := decisionAnswers(map[string]float64{"servers/github/create_issue.pyi": 1}, nil)
 				resp.Usage = usage
-				resp.ExtraFields.RoutingInfo = schemas.RoutingInfo{Provider: "openai", Model: "ranker", ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "gpt-5-nano"}}
+				resp.ExtraFields.RoutingInfo = schemas.RoutingInfo{Provider: "openai", Model: "ranker", ResolvedKeyAlias: servedAlias}
 				return resp, nil
 			},
-			want: schemas.MCPDiscoveryRankerCall{Provider: "openai", Model: "gpt-5-nano", Usage: usage},
+			want: schemas.MCPDiscoveryRankerCall{Provider: "openai", Model: "dep-01", KeyAlias: servedAlias, Usage: usage},
 		},
 		// A failed call is still recorded, with what the provider billed for it.
 		"failed after billing": {
@@ -489,7 +492,7 @@ func TestListToolFilesDecisionRankerRecordsCalls(t *testing.T) {
 				t.Fatalf("expected one recorded decision call, got %d", len(calls))
 			}
 			got := calls[0]
-			if got.Provider != tc.want.Provider || got.Model != tc.want.Model || got.Usage != tc.want.Usage {
+			if got.Provider != tc.want.Provider || got.Model != tc.want.Model || got.KeyAlias != tc.want.KeyAlias || got.Usage != tc.want.Usage {
 				t.Fatalf("recorded %+v, want %+v", got, tc.want)
 			}
 			if tc.wantError != "" {
@@ -660,4 +663,46 @@ func TestListToolFilesDecisionRankerCachesUsableAnswers(t *testing.T) {
 	if len(fake.calls()) != 5 {
 		t.Fatalf("a failed ranking must not be cached, got %d calls", len(fake.calls()))
 	}
+}
+
+// BenchmarkListToolFilesDecisionRanker measures a ranked listToolFiles call on
+// BenchmarkListToolFiles' catalogue (40 servers of 25 tools) with the decision
+// ranker enabled and an instant fake decision call: a cache hit, which still
+// builds the request and hashes it, and a cache miss, which also makes the
+// call and checks its answer. BenchmarkListToolFiles/ranked is the control
+// without a ranker.
+func BenchmarkListToolFilesDecisionRanker(b *testing.B) {
+	mode := newDiscoveryCodeMode(schemas.CodeModeBindingLevelTool)
+	manager := mode.clientManager.(*testClientManager)
+	for s := range 40 {
+		server := fmt.Sprintf("server%02d", s)
+		manager.clients[server] = &schemas.MCPClientState{Name: server, ExecutionConfig: &schemas.MCPClientConfig{ID: server + "-id", Name: server, IsCodeModeClient: true}}
+		for i := range 25 {
+			manager.tools[server] = append(manager.tools[server], discoveryTestTool(fmt.Sprintf("tool_%02d", i), fmt.Sprintf("Read and update record kind %d of %s", i, server), "id", "filter", "limit"))
+		}
+	}
+	answer := decisionAnswers(map[string]float64{"servers/server12/tool_07.pyi": 0.9}, nil)
+	mode.SetDiscoveryRanker(&schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano"}, func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+		return answer, nil
+	})
+	run := func(b *testing.B, query func(i int) string) {
+		b.ReportAllocs()
+		i := 0
+		for b.Loop() {
+			call := schemas.ChatAssistantMessageToolCall{
+				ID:       schemas.Ptr("call-bench"),
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(codemcp.ToolTypeListToolFiles), Arguments: fmt.Sprintf(`{"query":%q}`, query(i))},
+			}
+			i++
+			if _, err := mode.handleListToolFiles(context.Background(), call); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	b.Run("hit", func(b *testing.B) {
+		run(b, func(int) string { return "update record kind 7 of server12" })
+	})
+	b.Run("miss", func(b *testing.B) {
+		run(b, func(i int) string { return fmt.Sprintf("update record kind 7 of server12 %d", i) })
+	})
 }
