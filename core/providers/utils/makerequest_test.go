@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -994,11 +995,30 @@ func benchClient(ln *fasthttputil.InmemoryListener, transport fasthttp.RoundTrip
 	}
 }
 
-func benchmarkBuffered(b *testing.B, transport fasthttp.RoundTripper) {
+// discardExchangeObserver copies nothing, so an observed benchmark measures only
+// what Bifrost adds when an observer is installed.
+type discardExchangeObserver struct{}
+
+func (discardExchangeObserver) Request(string, string, []byte)       {}
+func (discardExchangeObserver) Response(int, string, string, []byte) {}
+func (discardExchangeObserver) Done(error)                           {}
+
+// benchContext is the cancellable context every transport benchmark runs under,
+// with a discarding HTTP exchange observer installed when observed is true.
+func benchContext(b *testing.B, observed bool) context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	b.Cleanup(cancel)
+	if observed {
+		ctx = context.WithValue(ctx, schemas.BifrostContextKeyHTTPExchangeObserver,
+			schemas.HTTPExchangeObserverFactory(func() schemas.HTTPExchangeObserver { return discardExchangeObserver{} }))
+	}
+	return ctx
+}
+
+func benchmarkBuffered(b *testing.B, transport fasthttp.RoundTripper, observed bool) {
 	ln := benchServer(b, false)
 	client := benchClient(ln, transport, false)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := benchContext(b, observed)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -1017,11 +1037,10 @@ func benchmarkBuffered(b *testing.B, transport fasthttp.RoundTripper) {
 	}
 }
 
-func benchmarkStreamed(b *testing.B, transport fasthttp.RoundTripper) {
+func benchmarkStreamed(b *testing.B, transport fasthttp.RoundTripper, observed bool) {
 	ln := benchServer(b, true)
 	client := benchClient(ln, transport, true)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := benchContext(b, observed)
 	buf := make([]byte, 4096)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -1050,13 +1069,53 @@ func benchmarkStreamed(b *testing.B, transport fasthttp.RoundTripper) {
 }
 
 func BenchmarkTransport_Buffered_Default(b *testing.B) {
-	benchmarkBuffered(b, fasthttp.DefaultTransport)
+	benchmarkBuffered(b, fasthttp.DefaultTransport, false)
 }
-func BenchmarkTransport_Buffered_Context(b *testing.B) { benchmarkBuffered(b, NewContextTransport()) }
+func BenchmarkTransport_Buffered_Context(b *testing.B) {
+	benchmarkBuffered(b, NewContextTransport(), false)
+}
+func BenchmarkTransport_Buffered_Observed(b *testing.B) {
+	benchmarkBuffered(b, NewContextTransport(), true)
+}
 func BenchmarkTransport_Streamed_Default(b *testing.B) {
-	benchmarkStreamed(b, fasthttp.DefaultTransport)
+	benchmarkStreamed(b, fasthttp.DefaultTransport, false)
 }
-func BenchmarkTransport_Streamed_Context(b *testing.B) { benchmarkStreamed(b, NewContextTransport()) }
+func BenchmarkTransport_Streamed_Context(b *testing.B) {
+	benchmarkStreamed(b, NewContextTransport(), false)
+}
+func BenchmarkTransport_Streamed_Observed(b *testing.B) {
+	benchmarkStreamed(b, NewContextTransport(), true)
+}
+
+// benchmarkDoHTTPRequest measures the net/http path (Bedrock) against a local
+// server returning the same JSON body as benchServer's buffered case.
+func benchmarkDoHTTPRequest(b *testing.B, observed bool) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-1","choices":[{"message":{"content":"hello"}}]}`)
+	}))
+	b.Cleanup(srv.Close)
+	client := srv.Client()
+	ctx := benchContext(b, observed)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, strings.NewReader(`{"model":"m","messages":[]}`))
+		if err != nil {
+			b.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := DoHTTPRequest(client, req)
+		if err != nil {
+			b.Fatalf("DoHTTPRequest: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+}
+
+func BenchmarkDoHTTPRequest_Unobserved(b *testing.B) { benchmarkDoHTTPRequest(b, false) }
+func BenchmarkDoHTTPRequest_Observed(b *testing.B)   { benchmarkDoHTTPRequest(b, true) }
 
 // TestContextTransport_BufferedLateCancelDoesNotPoisonPool guards the ownership
 // rule on the buffered path: the cancel watcher must be stopped before the
