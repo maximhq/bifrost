@@ -3990,8 +3990,10 @@ func TestCustomProviderZeroCostReachesTheClient(t *testing.T) {
 const replaySentinel = "REPLAY_SENTINEL_4f9d"
 
 // capturedChatBody runs a real chat completion against a test transport and returns the
-// JSON body actually sent upstream — not Bifrost's internal object.
-func capturedChatBody(t *testing.T, request *schemas.BifrostChatRequest) map[string]any {
+// JSON body actually sent upstream — not Bifrost's internal object. Each configure func
+// adjusts the request context before the call, for the values a provider branch keys on the
+// context rather than on the request itself.
+func capturedChatBody(t *testing.T, request *schemas.BifrostChatRequest, configure ...func(*schemas.BifrostContext)) map[string]any {
 	t.Helper()
 
 	var captured map[string]any
@@ -4021,6 +4023,9 @@ func capturedChatBody(t *testing.T, request *schemas.BifrostChatRequest) map[str
 	}, testNoopLogger{})
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	for _, fn := range configure {
+		fn(ctx)
+	}
 	key := schemas.Key{Value: schemas.SecretVar{Val: "test-api-key"}}
 	if _, bifrostErr := provider.ChatCompletion(ctx, key, request); bifrostErr != nil {
 		t.Fatalf("ChatCompletion: %v", bifrostErr.Error.Message)
@@ -4043,9 +4048,9 @@ func messagesOf(t *testing.T, captured map[string]any) []map[string]any {
 	return out
 }
 
-// TestNativeIngressReasoningDetailsReachesUpstream is the primary acceptance test for the
-// reported bug: reasoning that arrives as reasoning_details[].text must leave Bifrost toward
-// an OpenAI-compatible upstream as assistant reasoning_content.
+// TestNativeIngressReasoningDetailsReachesUpstream pins the native ingress contract: reasoning
+// that arrives as reasoning_details[].text leaves Bifrost toward an OpenAI-compatible upstream
+// as assistant reasoning_content.
 //
 // The request body here is the client's literal JSON, so the test exercises the whole chain:
 // JSON parse -> schemas.ChatAssistantMessage.Reasoning -> provider conversion -> wire bytes.
@@ -4134,6 +4139,10 @@ func TestCustomProviderReasoningDetailsRoundTrip(t *testing.T) {
 		Model:    "custom",
 		Input:    parsed.Messages,
 		Params:   &schemas.ChatParameters{},
+	}, func(ctx *schemas.BifrostContext) {
+		// The skip branch keys on the context flag, not on request.Provider.
+		ctx.SetValue(schemas.BifrostContextKeyIsCustomProvider, true)
+		ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
 	})
 
 	assistant := messagesOf(t, captured)[0]
@@ -4185,13 +4194,8 @@ func TestInboundReasoningSpellingsNormalizeConsistently(t *testing.T) {
 
 // TestInboundReasoningSpellingsAgreeOnEmptyAndOpaque pins the two rules the shared schemas
 // helper enforces, on BOTH OpenAI-compatible entry surfaces: an empty value is absent rather
-// than a value, and only a reasoning.text detail is a plaintext carrier.
-//
-// Before the converter called the shared helper, the OpenAI-integration surface picked the
-// empty reasoning_content over a real reasoning text (which then fails the DeepSeek replay
-// gate with "" — the exact failure this change exists to prevent) and folded plaintext out of
-// reasoning.encrypted, reasoning.summary and untyped details, forwarding opaque bytes to the
-// upstream as reasoning_content.
+// than a value, and only a reasoning.text detail is a plaintext carrier. Both surfaces assert
+// the same cases, because a body that means one thing on each would mean neither.
 func TestInboundReasoningSpellingsAgreeOnEmptyAndOpaque(t *testing.T) {
 	p := func(s string) *string { return &s }
 
@@ -4403,10 +4407,10 @@ func hasAnthropicRedactedThinking(details []schemas.ChatReasoningDetails) bool {
 	return false
 }
 
-// TestAssistantReasoningSurvivesToolLoop covers the loop shape where the bug showed up:
-// assistant(reasoning+tool_call) -> tool -> assistant, replayed to an upstream that must see
-// the reasoning on the historical assistant turn. Uses the client's literal JSON so the parse
-// fold is included in what is proven.
+// TestAssistantReasoningSurvivesToolLoop covers the loop shape where an assistant turn carries
+// both reasoning and a tool call: assistant(reasoning+tool_call) -> tool -> assistant, replayed
+// to an upstream that must see the reasoning on the historical assistant turn. Uses the client's
+// literal JSON so the parse fold is included in what is proven.
 func TestAssistantReasoningSurvivesToolLoop(t *testing.T) {
 	payload := `{"model":"mlxserve/qwen","messages":[` +
 		`{"role":"user","content":"run the cases one at a time"},` +
