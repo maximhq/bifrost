@@ -43,6 +43,9 @@
       "script": {
         "type": "text/javascript",
         "exec": [
+          "if (pm.collectionVariables.get('__purge_pending')) {",
+          "  pm.execution.setNextRequest(null); pm.execution.skipRequest(); return;",
+          "}",
           "if (!pm.collectionVariables.get('run_id')) {",
           "  var seed = pm.variables.get('e2e_seed_prefix') || pm.environment.get('e2e_seed_prefix') || 'local';",
           "  var tag = String(seed).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 3) || 'run';",
@@ -188,8 +191,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -435,8 +438,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -578,8 +581,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -825,8 +828,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -968,8 +971,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -1065,8 +1068,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -1209,8 +1212,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -1306,8 +1309,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -1599,8 +1602,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -1733,8 +1736,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -1980,8 +1983,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -2112,8 +2115,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -2359,8 +2362,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -2782,8 +2785,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -3074,8 +3077,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -3321,8 +3324,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -3921,8 +3924,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -4168,8 +4171,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -4311,8 +4314,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -4558,8 +4561,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -4701,8 +4704,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -4798,8 +4801,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -4942,8 +4945,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -5039,8 +5042,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -5332,8 +5335,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -5466,8 +5469,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -5713,8 +5716,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -5845,8 +5848,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -6092,8 +6095,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -6515,8 +6518,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -6807,8 +6810,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -7054,8 +7057,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -7654,8 +7657,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -7901,8 +7904,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -8044,8 +8047,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -8291,8 +8294,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -8434,8 +8437,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -8531,8 +8534,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -8675,8 +8678,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -8772,8 +8775,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -9065,8 +9068,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -9199,8 +9202,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -9446,8 +9449,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -9578,8 +9581,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -9825,8 +9828,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -10248,8 +10251,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -10540,8 +10543,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -10787,8 +10790,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -11412,8 +11415,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -11459,6 +11461,104 @@
               "path": [
                 "api",
                 "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-add-provider-and-key-04-assert-model-details",
+          "name": "04. details: key model appears in catalog [gnani-add-provider-and-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-add-provider-and-key]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [\"evon-v3.5\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. details: key model appears in catalog [gnani-add-provider-and-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. details: key model appears in catalog [gnani-add-provider-and-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
               ],
               "query": [
                 {
@@ -11694,8 +11794,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -11756,8 +11855,106 @@
           }
         },
         {
-          "id": "catwiring-gnani-update-key-models-04-update-key",
-          "name": "04. update key k1 [gnani-update-key-models]",
+          "id": "catwiring-gnani-update-key-models-04-assert-model-details",
+          "name": "04. details: initial model gated in [gnani-update-key-models]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-update-key-models]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [\"evon-v3.5\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. details: initial model gated in [gnani-update-key-models]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. details: initial model gated in [gnani-update-key-models]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-update-key-models-05-update-key",
+          "name": "05. update key k1 [gnani-update-key-models]",
           "event": [
             {
               "listen": "prerequest",
@@ -11775,7 +11972,7 @@
                 "exec": [
                   "var acceptable = [200];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-update-key-models]\";",
-                  "pm.test(\"04. update key k1 [gnani-update-key-models]\", function () {",
+                  "pm.test(\"05. update key k1 [gnani-update-key-models]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
@@ -11811,8 +12008,8 @@
           }
         },
         {
-          "id": "catwiring-gnani-update-key-models-05-assert-models",
-          "name": "05. new model gated in, old gated out [gnani-update-key-models]",
+          "id": "catwiring-gnani-update-key-models-06-assert-models",
+          "name": "06. new model gated in, old gated out [gnani-update-key-models]",
           "event": [
             {
               "listen": "prerequest",
@@ -11847,8 +12044,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -11869,7 +12065,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"05. new model gated in, old gated out [gnani-update-key-models]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"06. new model gated in, old gated out [gnani-update-key-models]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -11877,7 +12073,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"05. new model gated in, old gated out [gnani-update-key-models]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"06. new model gated in, old gated out [gnani-update-key-models]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -11895,6 +12091,105 @@
               "path": [
                 "api",
                 "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-update-key-models-07-assert-model-details",
+          "name": "07. details: new model gated in, old gated out [gnani-update-key-models]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-update-key-models]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [\"catwiring-gnani-sibling-{{run_id}}\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [\"evon-v3.5\"];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    m = pm.variables.replaceIn(m);",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. details: new model gated in, old gated out [gnani-update-key-models]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. details: new model gated in, old gated out [gnani-update-key-models]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
               ],
               "query": [
                 {
@@ -12130,8 +12425,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -12283,8 +12577,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -12381,8 +12674,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -12535,8 +12827,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -12633,8 +12924,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -12970,8 +13260,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -13033,8 +13322,107 @@
           }
         },
         {
-          "id": "catwiring-gnani-delete-key-sibling-survives-05-delete-key",
-          "name": "05. delete key k1 [gnani-delete-key-sibling-survives]",
+          "id": "catwiring-gnani-delete-key-sibling-survives-05-assert-model-details",
+          "name": "05. details: both keys' models present [gnani-delete-key-sibling-survives]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-delete-key-sibling-survives]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [];",
+                  "  var expectSuperset = [\"evon-v3.5\",\"catwiring-gnani-sibling-{{run_id}}\"];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    m = pm.variables.replaceIn(m);",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. details: both keys' models present [gnani-delete-key-sibling-survives]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. details: both keys' models present [gnani-delete-key-sibling-survives]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-delete-key-sibling-survives-06-delete-key",
+          "name": "06. delete key k1 [gnani-delete-key-sibling-survives]",
           "event": [
             {
               "listen": "prerequest",
@@ -13052,7 +13440,7 @@
                 "exec": [
                   "var acceptable = [200,204];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-delete-key-sibling-survives]\";",
-                  "pm.test(\"05. delete key k1 [gnani-delete-key-sibling-survives]\", function () {",
+                  "pm.test(\"06. delete key k1 [gnani-delete-key-sibling-survives]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
@@ -13079,8 +13467,8 @@
           }
         },
         {
-          "id": "catwiring-gnani-delete-key-sibling-survives-06-assert-models",
-          "name": "06. sibling model survives delete [gnani-delete-key-sibling-survives]",
+          "id": "catwiring-gnani-delete-key-sibling-survives-07-assert-models",
+          "name": "07. sibling model survives delete [gnani-delete-key-sibling-survives]",
           "event": [
             {
               "listen": "prerequest",
@@ -13115,8 +13503,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -13137,7 +13524,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"06. sibling model survives delete [gnani-delete-key-sibling-survives]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"07. sibling model survives delete [gnani-delete-key-sibling-survives]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -13145,7 +13532,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"06. sibling model survives delete [gnani-delete-key-sibling-survives]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"07. sibling model survives delete [gnani-delete-key-sibling-survives]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -13163,6 +13550,105 @@
               "path": [
                 "api",
                 "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-delete-key-sibling-survives-08-assert-model-details",
+          "name": "08. details: sibling model survives delete [gnani-delete-key-sibling-survives]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-delete-key-sibling-survives]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [\"catwiring-gnani-sibling-{{run_id}}\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [\"evon-v3.5\"];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    m = pm.variables.replaceIn(m);",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"08. details: sibling model survives delete [gnani-delete-key-sibling-survives]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"08. details: sibling model survives delete [gnani-delete-key-sibling-survives]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
               ],
               "query": [
                 {
@@ -13398,8 +13884,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -13460,8 +13945,106 @@
           }
         },
         {
-          "id": "catwiring-gnani-delete-provider-04-delete-provider",
-          "name": "04. delete provider [gnani-delete-provider]",
+          "id": "catwiring-gnani-delete-provider-04-assert-model-details",
+          "name": "04. details: model present before delete [gnani-delete-provider]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-delete-provider]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [\"evon-v3.5\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. details: model present before delete [gnani-delete-provider]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. details: model present before delete [gnani-delete-provider]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-delete-provider-05-delete-provider",
+          "name": "05. delete provider [gnani-delete-provider]",
           "event": [
             {
               "listen": "prerequest",
@@ -13479,7 +14062,7 @@
                 "exec": [
                   "var acceptable = [200,204];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-delete-provider]\";",
-                  "pm.test(\"04. delete provider [gnani-delete-provider]\", function () {",
+                  "pm.test(\"05. delete provider [gnani-delete-provider]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
@@ -13505,8 +14088,8 @@
           }
         },
         {
-          "id": "catwiring-gnani-delete-provider-05-assert-models",
-          "name": "05. no models after provider delete [gnani-delete-provider]",
+          "id": "catwiring-gnani-delete-provider-06-assert-models",
+          "name": "06. no models after provider delete [gnani-delete-provider]",
           "event": [
             {
               "listen": "prerequest",
@@ -13541,8 +14124,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -13562,7 +14144,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"05. no models after provider delete [gnani-delete-provider]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"06. no models after provider delete [gnani-delete-provider]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -13570,7 +14152,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"05. no models after provider delete [gnani-delete-provider]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"06. no models after provider delete [gnani-delete-provider]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -13588,6 +14170,104 @@
               "path": [
                 "api",
                 "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-delete-provider-07-assert-model-details",
+          "name": "07. details: no models after provider delete [gnani-delete-provider]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-delete-provider]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = true;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. details: no models after provider delete [gnani-delete-provider]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. details: no models after provider delete [gnani-delete-provider]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
               ],
               "query": [
                 {
@@ -13823,8 +14503,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -14156,8 +14835,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -14218,8 +14896,106 @@
           }
         },
         {
-          "id": "catwiring-gnani-blacklist-regate-04-update-key",
-          "name": "04. update key k1 [gnani-blacklist-regate]",
+          "id": "catwiring-gnani-blacklist-regate-04-assert-model-details",
+          "name": "04. details: wildcard catalog serves live models [gnani-blacklist-regate]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-blacklist-regate]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [\"evon-v3.5\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. details: wildcard catalog serves live models [gnani-blacklist-regate]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. details: wildcard catalog serves live models [gnani-blacklist-regate]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-blacklist-regate-05-update-key",
+          "name": "05. update key k1 [gnani-blacklist-regate]",
           "event": [
             {
               "listen": "prerequest",
@@ -14237,7 +15013,7 @@
                 "exec": [
                   "var acceptable = [200];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-blacklist-regate]\";",
-                  "pm.test(\"04. update key k1 [gnani-blacklist-regate]\", function () {",
+                  "pm.test(\"05. update key k1 [gnani-blacklist-regate]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
@@ -14273,8 +15049,8 @@
           }
         },
         {
-          "id": "catwiring-gnani-blacklist-regate-05-assert-models",
-          "name": "05. blacklist removes only its target [gnani-blacklist-regate]",
+          "id": "catwiring-gnani-blacklist-regate-06-assert-models",
+          "name": "06. blacklist removes only its target [gnani-blacklist-regate]",
           "event": [
             {
               "listen": "prerequest",
@@ -14309,8 +15085,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -14330,7 +15105,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"05. blacklist removes only its target [gnani-blacklist-regate]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"06. blacklist removes only its target [gnani-blacklist-regate]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -14338,7 +15113,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"05. blacklist removes only its target [gnani-blacklist-regate]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"06. blacklist removes only its target [gnani-blacklist-regate]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -14356,6 +15131,104 @@
               "path": [
                 "api",
                 "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-blacklist-regate-07-assert-model-details",
+          "name": "07. details: blacklist removes only its target [gnani-blacklist-regate]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-blacklist-regate]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [\"evon-v3.5\"];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. details: blacklist removes only its target [gnani-blacklist-regate]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. details: blacklist removes only its target [gnani-blacklist-regate]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
               ],
               "query": [
                 {
@@ -14645,8 +15518,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -14693,6 +15565,105 @@
               "path": [
                 "api",
                 "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-multi-key-union-05-assert-model-details",
+          "name": "05. details: catalog lists union of both keys' models [gnani-multi-key-union]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-multi-key-union]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [];",
+                  "  var expectSuperset = [\"evon-v3.5\",\"catwiring-gnani-sibling-{{run_id}}\"];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    m = pm.variables.replaceIn(m);",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. details: catalog lists union of both keys' models [gnani-multi-key-union]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. details: catalog lists union of both keys' models [gnani-multi-key-union]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
               ],
               "query": [
                 {
@@ -14928,8 +15899,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -15212,8 +16182,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -15311,8 +16280,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -15386,7 +16354,7 @@
                   "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias]\";",
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('provider models status ' + pm.response.code + ' body ' + pm.response.text()); }",
-                  "  var models = pm.response.json().data.map(function (m) { return [m.id, m.alias || null]; });",
+                  "  var models = pm.response.json().data.map(function (m) { return [m.id, m.alias ?? null]; });",
                   "  var expected = [[\"gnani/catalog-{{run_id}}-evon\",\"evon-V3.5\"]].map(function (pair) { return [pm.variables.replaceIn(pair[0]), pair[1]]; });",
                   "  pm.expect(models).to.have.deep.members(expected);",
                   "}",
@@ -15511,8 +16479,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -15610,8 +16577,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -15685,7 +16651,7 @@
                   "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias]\";",
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('provider models status ' + pm.response.code + ' body ' + pm.response.text()); }",
-                  "  var models = pm.response.json().data.map(function (m) { return [m.id, m.alias || null]; });",
+                  "  var models = pm.response.json().data.map(function (m) { return [m.id, m.alias ?? null]; });",
                   "  var expected = [[\"gnani/evon-v3.5\",null]].map(function (pair) { return [pm.variables.replaceIn(pair[0]), pair[1]]; });",
                   "  pm.expect(models).to.have.deep.members(expected);",
                   "}",
@@ -15800,8 +16766,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -15898,8 +16863,7 @@
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -16178,8 +17142,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -16425,8 +17389,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -16973,8 +17937,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -17115,8 +18079,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+                  "  var names = body.models.map(function (m) { return m.name; });",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
