@@ -54,7 +54,7 @@ type SpeechSessionProvider interface {
 }
 
 // SpeechSessionDialer opens one upstream WebSocket connection for a speech session.
-type SpeechSessionDialer func(ctx *BifrostContext, url string, headers map[string]string) (RealtimeUpstream, *BifrostError)
+type SpeechSessionDialer = RealtimeDialer
 
 // SpeechSession is an open incremental synthesis connection. Its text methods are called from one
 // goroutine at a time and Events is read by another.

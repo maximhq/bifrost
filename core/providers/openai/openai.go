@@ -1956,7 +1956,8 @@ func HandleOpenAIChatCompletionStreaming(
 				// on its own, and an event may bundle several choices, so every choice is
 				// checked. Choice 0's reason rides the synthetic final chunk unless the event is
 				// forwarded; any other choice's finish is forwarded so it stays on its index.
-				forwardEvent := false
+				// Search sources can arrive before the first text delta.
+				forwardEvent := len(response.Citations) > 0 || len(response.SearchResults) > 0
 				eventFinished := false
 				choiceZeroFinishedInEvent := false
 				for i := range response.Choices {

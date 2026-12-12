@@ -33,6 +33,7 @@ const behaviours = {
 	"upstream-429": () => ({ status: 429, headers: { "Retry-After": "7" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
 	"upstream-429-ms": () => ({ status: 429, headers: { "retry-after-ms": "2500" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
 	"upstream-ok": () => completionResponse("upstream-ok"),
+	"upstream-finish-citations": () => completionResponse("upstream-finish-citations"),
 	"upstream-zero-cost": () => completionResponse("upstream-zero-cost", { cost: 0 }),
 };
 // upstream-slow answers as upstream-ok does, after SLOW_MS.
@@ -57,6 +58,7 @@ const streamChunks = (completion, includeUsage) => {
 		{ ...base, choices: [{ index: 0, delta: { content: choice.message.content }, finish_reason: null }] },
 		{ ...base, choices: [{ index: 0, delta: {}, finish_reason: choice.finish_reason }] },
 	];
+	if (completion.model === "upstream-finish-citations") chunks[2].citations = ["https://example.org/source"];
 	if (includeUsage) chunks.push({ ...base, choices: [], usage: completion.usage });
 	return chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n";
 };
@@ -146,7 +148,7 @@ const server = http.createServer((req, res) => {
 	// Audio with no speech makes OpenAI answer a text, srt or vtt transcription with 200 and an empty or
 	// newline-only body. upstream-transcribe-empty answers "" and upstream-transcribe-newline answers "\n"; a
 	// JSON format gets the same empty body, which the gateway must still reject as there is nothing to decode.
-	if (req.method === "POST" && path === "/v1/audio/transcriptions") {
+	if (req.method === "POST" && (path === "/v1/audio/transcriptions" || path === "/stt/v3")) {
 		const chunks = [];
 		req.on("data", (c) => chunks.push(c));
 		req.on("end", () => {
@@ -155,6 +157,13 @@ const server = http.createServer((req, res) => {
 				const m = form.match(new RegExp(`name="${name}"\\r\\n\\r\\n([^\\r]*)\\r\\n`));
 				return m ? m[1] : "";
 			};
+			if (path === "/stt/v3") {
+				if (req.headers["x-api-key-id"] !== "test-key") {
+					return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
+				}
+				const truncated = field("previous_text") === "fixture-partial";
+				return send(200, {}, JSON.stringify({ success: true, transcript: truncated ? "partial weather" : "Weather in Paris", truncated }));
+			}
 			const model = field("model");
 			hits[model] = (hits[model] || 0) + 1;
 			if (req.headers.authorization !== "Bearer test-key") {
