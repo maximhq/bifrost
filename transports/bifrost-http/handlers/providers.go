@@ -614,6 +614,8 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 			logger.Error("Failed to rollback provider %s after reload failure: %v", payload.Provider, rollbackErr)
 			if !lib.IsSavedNotApplied(rollbackErr) { // the delete failed, so the add is still stored
 				lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
+				SendReloadFailure(ctx, "Provider created")
+				return
 			}
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to initialize provider after add: %v (rollback failed: %v)", err, rollbackErr))
 			return
