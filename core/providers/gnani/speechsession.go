@@ -356,7 +356,7 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 				}
 			}()
 		}
-		if p.conn != nil && p.active == 0 && len(p.queue) > 0 {
+		if p.conn != nil && p.active == 0 && p.event == nil && len(p.queue) > 0 {
 			var err error
 			writing, err = p.start(&s.submitted)
 			if err != nil {

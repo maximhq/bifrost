@@ -399,6 +399,12 @@ func readSpeechSessionFrames(client *realtimeClientConn) (<-chan speechSessionFr
 	}
 }
 
+func speechSessionReadError(err error) *schemas.BifrostError {
+	failure := newRealtimeWireBifrostError(400, "invalid_request_error", "failed to read speech session input")
+	failure.Error.Error = err
+	return failure
+}
+
 // Buffer pipelined commands while the provider opens. A disconnect cancels the same context
 // used by the dial. The caller takes ownership of the buffered commands when the open returns.
 func bufferSpeechSessionSetup(frames <-chan speechSessionFrame, cancel context.CancelFunc) func() ([]speechSessionFrame, *schemas.BifrostError) {
@@ -415,8 +421,7 @@ func bufferSpeechSessionSetup(frames <-chan speechSessionFrame, cancel context.C
 			case frame, ok := <-frames:
 				if !ok || frame.err != nil {
 					if !isExpectedRealtimeRelayShutdown(frame.err) {
-						failure = newRealtimeWireBifrostError(400, "invalid_request_error", "failed to read speech session input")
-						failure.Error.Error = frame.err
+						failure = speechSessionReadError(frame.err)
 					}
 					cancel()
 					return
@@ -462,9 +467,11 @@ func (r *speechSessionRun) relayClient(pending []speechSessionFrame, frames <-ch
 		}
 		messageType, message, err := frame.messageType, frame.data, frame.err
 		if err != nil {
-			if isNormalWebSocketClosure(err) || r.clientConn.closing() {
+			if isExpectedRealtimeRelayShutdown(err) || r.clientConn.closing() {
 				return nil
 			}
+			// The socket is gone, but settlement still needs the read failure.
+			r.failure.CompareAndSwap(nil, speechSessionReadError(err))
 			return err
 		}
 		idle.Reset(r.idleTimeout)
