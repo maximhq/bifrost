@@ -343,3 +343,25 @@ func TestCodeModeCallHint_NamesCollidingToolByItsCallableName(t *testing.T) {
 		assert.Contains(t, codeModeCallHint("crm", servers), "result = crm."+map[string]string{"crm-get-user": "get_user_2", "crm-get_user": "get_user"}[tools[0].Function.Name]+"(...)")
 	}
 }
+
+// Get-User and GET-USER both normalize to get_user: GET-USER (first in raw-name order) keeps it and
+// Get-User is called as get_user_2, while the sandbox also binds each hyphen alias (GET_USER and
+// Get_User) to its own tool. A hint for a spelling the sandbox binds names that tool's callable name.
+func TestCodeModeCallHint_ResolvesBoundAliasesToTheirTool(t *testing.T) {
+	tool := func(name string) schemas.ChatTool {
+		return schemas.ChatTool{Function: &schemas.ChatToolFunction{Name: name}}
+	}
+	for _, tools := range [][]schemas.ChatTool{{tool("crm-Get-User"), tool("crm-GET-USER")}, {tool("crm-GET-USER"), tool("crm-Get-User")}} {
+		servers := []codeModeServer{{name: "crm", tools: tools}}
+		for call, want := range map[string]string{
+			"Get_User":     "result = crm.get_user_2(...)",
+			"crm.Get_User": "result = crm.get_user_2(...)",
+			"crm-Get-User": "result = crm.get_user_2(...)",
+			"GET_USER":     "result = crm.get_user(...)",
+			"get_user":     "result = crm.get_user(...)",
+			"get_user_2":   "result = crm.get_user_2(...)",
+		} {
+			assert.Contains(t, codeModeCallHint(call, servers), want, "call %s, tools %s, %s", call, tools[0].Function.Name, tools[1].Function.Name)
+		}
+	}
+}
