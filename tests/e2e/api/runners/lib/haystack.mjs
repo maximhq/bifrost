@@ -48,24 +48,31 @@ export function buildHaystack(item, ancestorNames) {
   ).toLowerCase();
 }
 
-// The shard planner inspects the same request for every provider. Skip parsing
-// non-Gnani bodies when only checking for a Gnani model prefix.
-export function requestModel(request, parseAll = true) {
-  const body = request?.body;
-  if (body?.mode === "formdata") {
-    return body.formdata?.find((field) => !field.disabled && field.key === "model" && typeof field.value === "string")?.value;
+export function requestPath(url) {
+  const raw = typeof url === "string" ? url : url?.raw;
+  if (typeof raw === "string" && raw) return raw.split(/[?#]/, 1)[0].replace(/^(?:https?:\/\/[^/]+|\{\{[^{}]+\}\})/i, "");
+  return "/" + (Array.isArray(url?.path) ? url.path.join("/") : url?.path || "").replace(/^\/+/, "");
+}
+
+function headerValue(request, key) {
+  if (Array.isArray(request.header)) {
+    return request.header.find((h) => !h.disabled && h.key?.toLowerCase() === key)?.value;
   }
+  if (typeof request.header === "string") {
+    return request.header.split(/\r?\n/).find((h) => h.toLowerCase().startsWith(key + ":"))?.slice(key.length + 1).trim();
+  }
+}
+
+function jsonBody(request) {
+  const body = request?.body;
   const raw = body?.raw;
   if ((body?.mode && body.mode !== "raw") || typeof raw !== "string") return undefined;
-  if (!parseAll && !raw.includes("gnani") && !raw.includes("\\u")) return undefined;
   try {
     // Newman can fill unquoted numeric or boolean variables after the collection has been filtered.
     let json = raw;
     if (body.mode === "raw" && (json.includes("//") || json.includes("/*"))) {
       const language = body.options?.raw?.language;
-      const contentType = Array.isArray(request.header)
-        ? request.header.find((h) => !h.disabled && h.key?.toLowerCase() === "content-type")?.value
-        : typeof request.header === "string" ? /^content-type:[ \t]*([^\r\n]+)/im.exec(request.header)?.[1] : undefined;
+      const contentType = headerValue(request, "content-type");
       if (language ? language === "json" : /^application\/(\S+\+)?json/.test(contentType || "")) {
         // Match Newman's whitespace: false while preserving comment markers in strings.
         json = json.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, (token) => token[0] === '"' ? token : "");
@@ -74,11 +81,21 @@ export function requestModel(request, parseAll = true) {
     if (json.includes("{{")) {
       json = json.replace(/"(?:\\.|[^"\\])*"|\{\{[^{}"]+\}\}/g, (token) => token[0] === '"' ? token : "null");
     }
-    const model = JSON.parse(json)?.model;
-    return typeof model === "string" ? model : undefined;
+    return JSON.parse(json);
   } catch {
     return undefined;
   }
+}
+
+export function requestModel(request, parseAll = true) {
+  const body = request?.body;
+  if (body?.mode === "formdata") {
+    return body.formdata?.find((f) => !f.disabled && f.key === "model" && typeof f.value === "string")?.value;
+  }
+  // Skip parsing unrelated bodies when only checking for a Gnani model prefix.
+  if (!parseAll && typeof body?.raw === "string" && !body.raw.includes("gnani") && !body.raw.includes("\\u")) return undefined;
+  const model = jsonBody(request)?.model;
+  return typeof model === "string" ? model : undefined;
 }
 
 // Inference requests select their provider from the model. A provider query
@@ -105,12 +122,19 @@ export function declaredProviderOf(item) {
   if (value === undefined) {
     const url = request?.url;
     const raw = typeof url === "string" ? url : url?.raw;
-    const path = typeof raw === "string" ? raw.split(/[?#]/, 1)[0] :
-      "/" + (Array.isArray(url?.path) ? url.path.join("/") : url?.path || "");
-    // Native batch creation uses the query only when the body omits the model.
-    if (request?.method === "POST" && /\/v1\/batches\/?$/.test(path)) {
-      const model = requestModel(request);
-      if (model) return model.includes("/") ? model.split("/", 1)[0] : undefined;
+    const path = requestPath(url);
+    if (request?.method === "POST") {
+      // The OpenAI integration takes the JSON provider, even for an unprefixed
+      // model. Native batch creation reads the query only for model-less jobs.
+      if (/^\/(?:azure\/)?openai\/(?:(?:v1|openai)\/)?batches\/?$/.test(path)) {
+        const provider = jsonBody(request)?.provider;
+        if (typeof provider === "string" && provider) return provider.trim().toLowerCase();
+        return path.startsWith("/azure/") || headerValue(request, "user-agent")?.includes("AzureOpenAI") ? "azure" : "openai";
+      }
+      if (/^\/v1\/batches\/?$/.test(path)) {
+        const model = requestModel(request);
+        if (model) return model.includes("/") ? model.split("/", 1)[0] : undefined;
+      }
     }
     if (!usesProviderQuery(request?.method ?? "GET", path)) return undefined;
     if (Array.isArray(url?.query)) {

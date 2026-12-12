@@ -1099,13 +1099,14 @@ const semanticWiring = JSON.parse(readFileSync(join(here, "bifrost-semantic-cach
 test("wiring: validate the whole provider list before scheduling a purge", () => {
   for (const collection of [catalogWiring, routingWiring, semanticWiring]) {
     const check = new Function("pm", listenScript(collection.item[0].item[0], "test"));
-    const verify = (providers, disposable) => {
-      const { pm, state, vars } = sandbox({ responseBody: JSON.stringify({ providers }) });
+    const verify = (providers, disposable, responseCode = 200) => {
+      const { pm, state, vars } = sandbox({ responseBody: JSON.stringify({ providers }), responseCode });
+      pm.expect = (actual) => ({ to: { equal: (expected) => assert.equal(actual, expected) } });
       pm.environment = { get: () => disposable };
       pm.execution.setNextRequest = (name) => { state.next = name; };
       return { run: () => check(pm), state, vars };
     };
-    for (const invalid of [null, {}, { name: " " }, { name: 12 }, { name: "a,b" }]) {
+    for (const invalid of [null, {}, { name: " " }, { name: 12 }, { name: ".." }]) {
       const result = verify([{ name: "gnani" }, invalid], "1");
       assert.throws(result.run, /provider name/);
       assert.equal(result.state.next, null);
@@ -1118,9 +1119,33 @@ test("wiring: validate the whole provider list before scheduling a purge", () =>
     external.run();
     assert.strictEqual(external.state.next, null);
     assert.equal(external.state.tests.at(-1).passed, false);
+    const failed = verify([{ name: "gnani" }], "1", 503);
+    failed.run();
+    assert.equal(failed.state.tests[0].passed, false);
+    assert.equal(failed.state.next, null);
+    assert.equal(failed.vars.__purge_target, undefined);
     const owned = verify([{ name: "gnani" }], "1");
     owned.run();
     assert.equal(owned.vars.__purge_target, "gnani");
+    const encoded = verify([{ name: "test~provider" }, { name: "a,b #1" }], "1");
+    encoded.run();
+    assert.equal(encoded.vars.__purge_target, "test~provider");
+    assert.equal(encoded.vars.__purge_queue, "a%2Cb%20%231");
+  }
+});
+
+test("wiring: a lost list or delete response blocks scenario requests", () => {
+  for (const collection of [catalogWiring, routingWiring, semanticWiring]) {
+    for (const step of collection.item[0].item) {
+      const { pm, state } = sandbox({ variables: { run_id: "run7", __purge_target: "gnani" } });
+      delete pm.response;
+      pm.execution.setNextRequest = (name) => { state.next = name; };
+      new Function("pm", listenScript(step, "prerequest"))(pm);
+      assert.equal(state.skipped, false);
+      new Function("pm", listenScript(collection, "prerequest"))(pm);
+      assert.equal(state.skipped, true);
+      assert.equal(state.next, null);
+    }
   }
 });
 
@@ -1176,6 +1201,17 @@ test("catalog-wiring: the native model list includes exactly the supported alias
     assert.deepEqual(state.tests.map((test) => test.passed), [valid]);
     assert.equal(state.next, valid ? undefined : folder.item.at(-1).item[0].name);
   }
+  const direct = folder.item.find((item) => item.name.includes("provider excludes the blacklisted alias"));
+  for (const alias of [undefined, null, "", "evon-v3.5"]) {
+    const data = [{ id: "gnani/evon-v3.5", alias }];
+    const { pm, state } = sandbox({ responseBody: JSON.stringify({ data }) });
+    pm.variables.replaceIn = (s) => s;
+    pm.expect = (actual) => ({ to: { have: { deep: { members: (expected) => assert.deepStrictEqual(actual, expected) } } } });
+    pm.execution.setNextRequest = (name) => { state.next = name; };
+    new Function("pm", listenScript(direct, "test"))(pm);
+    assert.strictEqual(state.tests[0].passed, alias == null, "alias " + JSON.stringify(alias));
+    assert.equal(state.next, alias == null ? undefined : folder.item.at(-1).item[0].name);
+  }
   const { pm, state } = sandbox({ responseCode: 502, responseBody: "gateway unavailable" });
   pm.execution.setNextRequest = (name) => { state.next = name; };
   new Function("pm", listenScript(row, "test"))(pm);
@@ -1206,6 +1242,26 @@ test("catalog-wiring: Gnani mutations require the exact model list, including an
       new Function("pm", listenScript(row, "test"))(pm);
       assert.deepEqual(state.tests.map((test) => test.passed), [valid], label);
       assert.equal(state.next, valid ? undefined : folder.item.at(-1).item[0].name);
+    }
+  }
+});
+
+test("catalog-wiring: custom provider details reject foreign rows even while disabled", () => {
+  const folder = catalogWiring.item.find((item) => item.name.startsWith("Disabled key drops models, re-enable restores (openai)"));
+  const details = folder.item.filter((item) => item.name.includes("details "));
+  assert.equal(details.length, 2);
+  for (const row of details) {
+    const provider = JSON.parse(folder.item[0].request.body.raw).provider.replace("{{run_id}}", "run7");
+    const expected = row.name.includes("restore") ? [{ provider, name: "gpt-4o" }] : [];
+    for (const models of [expected, [...expected, { provider: "gemini", name: "foreign" }]]) {
+      const { pm, state } = sandbox({ responseBody: JSON.stringify({ models }), variables: { run_id: "run7" } });
+      pm.variables.replaceIn = (s) => s.replace("{{run_id}}", "run7");
+      pm.info = { requestName: row.name };
+      pm.collectionVariables.set("__poll_" + row.name, "99");
+      pm.execution.setNextRequest = (name) => { state.next = name; };
+      new Function("pm", listenScript(row, "test"))(pm);
+      assert.deepEqual(state.tests.map((t) => t.passed), [models === expected], row.name);
+      assert.equal(state.next, models === expected ? undefined : folder.item.at(-1).item[0].name);
     }
   }
 });

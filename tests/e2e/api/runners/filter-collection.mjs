@@ -15,7 +15,7 @@
 
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { readReport } from "./lib/read-report.mjs";
-import { buildHaystack, declaredProviderOf, requestModel } from "./lib/haystack.mjs";
+import { buildHaystack, declaredProviderOf, requestModel, requestPath } from "./lib/haystack.mjs";
 import { walkRequests, buildProducerIndex, chainedDependencies, scriptDependencies } from "./lib/chained-vars.mjs";
 import { retryableNames } from "./lib/rate-limit-retry.mjs";
 import {
@@ -335,14 +335,14 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   // Chat ignores the provider query. Prefer the actual model to provider names in the prompt.
   const url = item.request?.url;
   const raw = typeof url === "string" ? url : url?.raw || "";
-  const chatQuery = /\/chat\/completions\/?(?:\?|$)/.test(raw) && (Array.isArray(url?.query)
+  const chatQuery = /\/chat\/completions\/?$/.test(requestPath(url)) && (Array.isArray(url?.query)
     ? url.query.some((field) => !field.disabled && field.key === "provider")
     : /[?&]provider=/.test(raw));
   const model = requestModel(item.request, chatQuery);
   const prefix = model?.includes("/") ? model.split("/", 1)[0] : undefined;
+  if (chatQuery && prefix && (prefix === "gnani" || Object.hasOwn(PROVIDER_KEYWORDS, prefix))) return prefix === provider;
   const isGnani = (ancestorNames || []).some((name) => /^\d+\. Gnani AI\b/.test(name)) || prefix === "gnani";
   if (isGnani || provider === "gnani") return isGnani && provider === "gnani";
-  if (chatQuery && prefix && Object.hasOwn(PROVIDER_KEYWORDS, prefix)) return prefix === provider;
   // A request on a provider SDK route (/genai, /openai) whose body names its model or agent with
   // another provider's prefix runs on that provider: the route only picks the wire shape. The
   // route keyword must not pull it into the route's own partition, and the prefix decides.

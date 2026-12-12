@@ -27,6 +27,11 @@ export function providerStem(name) {
 // only sets the id once.
 export function collectionPrerequest() {
   return [
+    // A transport failure may skip the response script. Never start a scenario
+    // until the last setup request has confirmed success.
+    "if (pm.collectionVariables.get('__purge_pending')) {",
+    "  pm.execution.setNextRequest(null); pm.execution.skipRequest(); return;",
+    "}",
     "if (!pm.collectionVariables.get('run_id')) {",
     "  var seed = pm.variables.get('e2e_seed_prefix') || pm.environment.get('e2e_seed_prefix') || 'local';",
     // Keep the run token safe for JSON and regex aliases and at most 12 characters.
@@ -226,22 +231,28 @@ export function cleanupTest(testname) {
 export function clearProvidersFolder(requireDisposableGateway) {
   const LIST = "setup: list providers to clear";
   const DEL = "setup: delete provider";
+  const listPre = [
+    "pm.collectionVariables.unset('__purge_target');",
+    "pm.collectionVariables.unset('__purge_queue');",
+    "pm.collectionVariables.set('__purge_pending', '1');",
+  ];
   const listTest = [
     "pm.test('setup: list providers', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
     "if (pm.response.code !== 200) { pm.execution.setNextRequest(null); return; }",
     "var providers;",
     "try { providers = pm.response.json().providers; } catch (e) { pm.execution.setNextRequest(null); throw e; }",
     "if (!Array.isArray(providers)) { pm.execution.setNextRequest(null); throw new Error('expected a providers list'); }",
-    "if (providers.some(function (p) { return !p || typeof p.name !== 'string' || !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(p.name); })) {",
+    "if (providers.some(function (p) { return !p || typeof p.name !== 'string' || !p.name.trim() || p.name === '.' || p.name === '..'; })) {",
     "  pm.execution.setNextRequest(null); throw new Error('invalid provider name in provider list');",
     "}",
-    "var provs = providers.map(function (p) { return p.name; });",
+    "var provs = providers.map(function (p) { return encodeURIComponent(p.name); });",
     ...(requireDisposableGateway ? [
       "if (provs.length && pm.environment.get('wiring_disposable_gateway') !== '1') {",
       "  pm.test('external gateway must be empty', function () { throw new Error('Use a disposable gateway with no providers, or start the runner with --binary'); });",
       "  pm.execution.setNextRequest(null); return;",
       "}",
     ] : []),
+    "pm.collectionVariables.unset('__purge_pending');",
     "if (provs.length === 0) { pm.collectionVariables.set('__purge_target', ''); pm.collectionVariables.set('__purge_queue', ''); return; }",
     "pm.collectionVariables.set('__purge_target', provs[0]);",
     "pm.collectionVariables.set('__purge_queue', provs.slice(1).join(','));",
@@ -250,10 +261,13 @@ export function clearProvidersFolder(requireDisposableGateway) {
   const delPre = [
     // No target → nothing to clear (empty instance, or the queue just drained):
     // skip this request and fall through to the first scenario.
-    "if (!pm.collectionVariables.get('__purge_target')) { pm.execution.skipRequest(); }",
+    "if (!pm.collectionVariables.get('__purge_target')) { pm.execution.skipRequest(); return; }",
+    "pm.collectionVariables.set('__purge_pending', '1');",
   ];
   const delTest = [
     "pm.test('setup: delete provider', function () { pm.expect([200, 204, 404], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code); });",
+    "if (![200, 204, 404].includes(pm.response.code)) { pm.execution.setNextRequest(null); return; }",
+    "pm.collectionVariables.unset('__purge_pending');",
     "var queue = (pm.collectionVariables.get('__purge_queue') || '').split(',').filter(Boolean);",
     "if (queue.length) {",
     "  pm.collectionVariables.set('__purge_target', queue[0]);",
@@ -267,7 +281,7 @@ export function clearProvidersFolder(requireDisposableGateway) {
     id: "setup-clear-providers",
     name: "Setup: clear providers",
     item: [
-      item("setup-list-providers", LIST, request("GET", url(["api", "providers"]), null), events(null, listTest)),
+      item("setup-list-providers", LIST, request("GET", url(["api", "providers"]), null), events(listPre, listTest)),
       item("setup-delete-provider", DEL, request("DELETE", url(["api", "providers", "{{__purge_target}}"]), null), events(delPre, delTest)),
     ],
   };

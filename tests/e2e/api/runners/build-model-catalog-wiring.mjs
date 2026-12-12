@@ -99,9 +99,8 @@ function listModelsAssertLines(providerName, { subset = [], superset = [], absen
     "if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
     "var body = pm.response.json();",
     "if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
-    ...(exact ? ["if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }"] : []),
-    "var names = body.models.filter(function (m) { return m.provider === providerName; })",
-    "  .map(function (m) { return m.name; });",
+    "if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+    "var names = body.models.map(function (m) { return m.name; });",
     ...(exact ? ["if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }"] : []),
     "if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
     "if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
@@ -251,7 +250,7 @@ function expandScenario(sc) {
         const name = uniq(step.label);
         const lines = [
           "if (pm.response.code !== 200) { throw new Error('provider models status ' + pm.response.code + ' body ' + pm.response.text()); }",
-          "var models = pm.response.json().data.map(function (m) { return [m.id, m.alias || null]; });",
+          "var models = pm.response.json().data.map(function (m) { return [m.id, m.alias ?? null]; });",
           `var expected = ${JSON.stringify(step.expected)}.map(function (pair) { return [pm.variables.replaceIn(pair[0]), pair[1]]; });`,
           "pm.expect(models).to.have.deep.members(expected);",
         ];
@@ -338,6 +337,13 @@ function scenariosFor(provider) {
   // re-gate scenario; unique per provider so suites never cross-read.
   const BL_VAR = `bl_target_${p}`;
 
+  // The native catalog supplies the same key-gated names on both endpoints.
+  const catalogReads = (step) => {
+    const reads = [{ type: "assertModels", ...step }];
+    if (provider === GNANI) reads.push({ type: "assertModelDetails", ...step, waitSeconds: 0, label: "details: " + step.label });
+    return reads;
+  };
+
   return [
     {
       id: `${p}-add-provider-and-key`,
@@ -346,7 +352,7 @@ function scenariosFor(provider) {
       steps: [
         { type: "addProvider" },
         { type: "addKey", key: key({ id: "k1", models: [MODEL_A] }) },
-        { type: "assertModels", subset: [MODEL_A], waitSeconds: 2, label: "key model appears in catalog" },
+        ...catalogReads({ subset: [MODEL_A], waitSeconds: 2, label: "key model appears in catalog" }),
         { type: "cleanup" },
       ],
     },
@@ -356,9 +362,9 @@ function scenariosFor(provider) {
       description: "Changing a key's allow-list invalidates the stale live entry and re-gates the surfaced models.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] })] },
-        { type: "assertModels", subset: [MODEL_A], waitSeconds: 2, label: "initial model gated in" },
+        ...catalogReads({ subset: [MODEL_A], waitSeconds: 2, label: "initial model gated in" }),
         { type: "updateKey", key: secondModelKey("k1") },
-        { type: "assertModels", subset: [MODEL_B], absent: [MODEL_A], waitSeconds: 2, label: "new model gated in, old gated out" },
+        ...catalogReads({ subset: [MODEL_B], absent: [MODEL_A], waitSeconds: 2, label: "new model gated in, old gated out" }),
         { type: "cleanup" },
       ],
     },
@@ -384,9 +390,9 @@ function scenariosFor(provider) {
       description: "With two keys gating distinct models, deleting one removes only its models; the sibling's survive.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] }), secondModelKey("k2")] },
-        { type: "assertModels", superset: [MODEL_A, MODEL_B], waitSeconds: 2, label: "both keys' models present" },
+        ...catalogReads({ superset: [MODEL_A, MODEL_B], waitSeconds: 2, label: "both keys' models present" }),
         { type: "deleteKey", id: "k1" },
-        { type: "assertModels", subset: [MODEL_B], absent: [MODEL_A], waitSeconds: 2, label: "sibling model survives delete" },
+        ...catalogReads({ subset: [MODEL_B], absent: [MODEL_A], waitSeconds: 2, label: "sibling model survives delete" }),
         { type: "cleanup" },
       ],
     },
@@ -396,9 +402,9 @@ function scenariosFor(provider) {
       description: "Removing the provider drops all of its models from the catalog read endpoints.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] })] },
-        { type: "assertModels", subset: [MODEL_A], waitSeconds: 2, label: "model present before delete" },
+        ...catalogReads({ subset: [MODEL_A], waitSeconds: 2, label: "model present before delete" }),
         { type: "deleteProvider" },
-        { type: "assertModels", empty: true, waitSeconds: 1, label: "no models after provider delete" },
+        ...catalogReads({ empty: true, waitSeconds: 1, label: "no models after provider delete" }),
         { type: "cleanup" },
       ],
     },
@@ -422,13 +428,13 @@ function scenariosFor(provider) {
         "from the live list at run time because some upstreams only report dated ids.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: ["*"] })] },
-        provider.catalogSiblings
-          ? { type: "assertModels", subset: [MODEL_A, ...provider.catalogSiblings], waitSeconds: 2, label: "wildcard catalog serves live models" }
-          : { type: "captureModel", varName: BL_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" },
+        ...(provider.catalogSiblings
+          ? catalogReads({ subset: [MODEL_A, ...provider.catalogSiblings], waitSeconds: 2, label: "wildcard catalog serves live models" })
+          : [{ type: "captureModel", varName: BL_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" }]),
         { type: "updateKey", key: key({ id: "k1", models: ["*"], blacklisted: [provider.catalogSiblings ? MODEL_A : `{{${BL_VAR}}}`] }) },
-        { type: "assertModels", ...(provider.catalogSiblings
+        ...catalogReads({ ...(provider.catalogSiblings
           ? { subset: provider.catalogSiblings, absent: [MODEL_A] }
-          : { absentVars: [BL_VAR], nonEmpty: true }), waitSeconds: 2, label: provider.catalogSiblings ? "blacklist removes only its target" : "blacklisted model gated out, catalog still populated" },
+          : { absentVars: [BL_VAR], nonEmpty: true }), waitSeconds: 2, label: provider.catalogSiblings ? "blacklist removes only its target" : "blacklisted model gated out, catalog still populated" }),
         { type: "cleanup" },
       ],
     },
@@ -438,7 +444,7 @@ function scenariosFor(provider) {
       description: "Two keys gating distinct models both contribute: the catalog lists the union of their allow-lists.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] }), secondModelKey("k2")] },
-        { type: "assertModels", superset: [MODEL_A, MODEL_B], waitSeconds: 2, label: "catalog lists union of both keys' models" },
+        ...catalogReads({ superset: [MODEL_A, MODEL_B], waitSeconds: 2, label: "catalog lists union of both keys' models" }),
         { type: "cleanup" },
       ],
     },

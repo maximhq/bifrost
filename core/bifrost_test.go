@@ -9132,18 +9132,31 @@ func TestScenarioGnaniInferredFallback(t *testing.T) {
 			client := scenarioClient(t, account, &scenarioRouter{route: route}, nil)
 			ctx := schemas.NewBifrostContext(t.Context(), time.Now().Add(10*time.Second))
 			info, err := scenarioChatInfo(client, ctx, "", alias)
+			wantPeer, wantGnani := 1, 1
+			if tc.peerStatus == 0 {
+				wantPeer = 0
+			}
 			if tc.peerStatus == http.StatusBadRequest {
-				if err == nil || err.StatusCode == nil || *err.StatusCode != tc.peerStatus || info.Provider != provA || u.count("sk-gnani") != 0 {
-					t.Fatalf("expected only the peer's caller error, got %+v, %v, Gnani calls %d", info, err, u.count("sk-gnani"))
+				wantGnani = 0
+			}
+			for match, want := range map[string]int{
+				"sk-peer": wantPeer, "sk-peer|gpt-4o-mini": wantPeer,
+				"sk-gnani": wantGnani, "sk-gnani|evon-v3.5": wantGnani,
+			} {
+				if got := u.count(match); got != want {
+					t.Errorf("upstream calls for %s = %d, want %d", match, got, want)
+				}
+			}
+			if tc.peerStatus == http.StatusBadRequest {
+				if err == nil || err.StatusCode == nil || *err.StatusCode != tc.peerStatus || info.Provider != provA ||
+					err.Error == nil || err.Error.Message != "logprobs must be in the range [0, 20]" {
+					t.Fatalf("expected the original caller error from the peer, got %+v, %v", info, err)
 				}
 				return
 			}
 			if err != nil || !info.IsFallback || info.Provider != schemas.Gnani || info.Key != evon.Name ||
-				info.ResolvedKeyAlias == nil || info.ResolvedKeyAlias.ModelID != "evon-v3.5" || u.count("sk-gnani|evon-v3.5") != 1 {
-				t.Fatalf("expected one inferred Evon request, got %+v, %v", info, err)
-			}
-			if (tc.peerStatus == 0 && u.count("sk-peer") != 0) || (tc.peerStatus != 0 && u.count("sk-peer|gpt-4o-mini") != 1) {
-				t.Fatalf("unexpected peer attempts: %d", u.count("sk-peer"))
+				info.ResolvedKeyAlias == nil || info.ResolvedKeyAlias.ModelID != "evon-v3.5" {
+				t.Fatalf("expected an inferred Evon request, got %+v, %v", info, err)
 			}
 		})
 	}

@@ -48,6 +48,9 @@
       "script": {
         "type": "text/javascript",
         "exec": [
+          "if (pm.collectionVariables.get('__purge_pending')) {",
+          "  pm.execution.setNextRequest(null); pm.execution.skipRequest(); return;",
+          "}",
           "if (!pm.collectionVariables.get('run_id')) {",
           "  var seed = pm.variables.get('e2e_seed_prefix') || pm.environment.get('e2e_seed_prefix') || 'local';",
           "  var tag = String(seed).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 3) || 'run';",
@@ -76,6 +79,17 @@
           "name": "setup: list providers to clear",
           "event": [
             {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('__purge_target');",
+                  "pm.collectionVariables.unset('__purge_queue');",
+                  "pm.collectionVariables.set('__purge_pending', '1');"
+                ]
+              }
+            },
+            {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
@@ -85,14 +99,15 @@
                   "var providers;",
                   "try { providers = pm.response.json().providers; } catch (e) { pm.execution.setNextRequest(null); throw e; }",
                   "if (!Array.isArray(providers)) { pm.execution.setNextRequest(null); throw new Error('expected a providers list'); }",
-                  "if (providers.some(function (p) { return !p || typeof p.name !== 'string' || !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(p.name); })) {",
+                  "if (providers.some(function (p) { return !p || typeof p.name !== 'string' || !p.name.trim() || p.name === '.' || p.name === '..'; })) {",
                   "  pm.execution.setNextRequest(null); throw new Error('invalid provider name in provider list');",
                   "}",
-                  "var provs = providers.map(function (p) { return p.name; });",
+                  "var provs = providers.map(function (p) { return encodeURIComponent(p.name); });",
                   "if (provs.length && pm.environment.get('wiring_disposable_gateway') !== '1') {",
                   "  pm.test('external gateway must be empty', function () { throw new Error('Use a disposable gateway with no providers, or start the runner with --binary'); });",
                   "  pm.execution.setNextRequest(null); return;",
                   "}",
+                  "pm.collectionVariables.unset('__purge_pending');",
                   "if (provs.length === 0) { pm.collectionVariables.set('__purge_target', ''); pm.collectionVariables.set('__purge_queue', ''); return; }",
                   "pm.collectionVariables.set('__purge_target', provs[0]);",
                   "pm.collectionVariables.set('__purge_queue', provs.slice(1).join(','));",
@@ -125,7 +140,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "if (!pm.collectionVariables.get('__purge_target')) { pm.execution.skipRequest(); }"
+                  "if (!pm.collectionVariables.get('__purge_target')) { pm.execution.skipRequest(); return; }",
+                  "pm.collectionVariables.set('__purge_pending', '1');"
                 ]
               }
             },
@@ -135,6 +151,8 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('setup: delete provider', function () { pm.expect([200, 204, 404], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code); });",
+                  "if (![200, 204, 404].includes(pm.response.code)) { pm.execution.setNextRequest(null); return; }",
+                  "pm.collectionVariables.unset('__purge_pending');",
                   "var queue = (pm.collectionVariables.get('__purge_queue') || '').split(',').filter(Boolean);",
                   "if (queue.length) {",
                   "  pm.collectionVariables.set('__purge_target', queue[0]);",

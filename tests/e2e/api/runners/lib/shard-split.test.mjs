@@ -850,6 +850,26 @@ test("native batch creates prefer the body model to the provider query", () => {
   assert.deepEqual(runFilter(["--provider", "openai"], { source }), ["no-model", "get"]);
 });
 
+test("raw and structured requests use the same provider as the handler", () => {
+  const source = join(WORK, "provider-precedence.json");
+  const rows = (path, body) => {
+    const query = [{ key: "provider", value: "anthropic" }];
+    const raw = "http://localhost/" + path + "?provider=anthropic";
+    return [{ raw }, { path: path.split("/"), query }].map((url, i) => ({
+      name: path + i, request: { method: "POST", url, body: { mode: "raw", raw: JSON.stringify(body) } },
+    }));
+  };
+  const chat = rows("v1/chat/completions", { model: "openai/gpt-4o-mini" });
+  const batch = rows("openai/v1/batches", { provider: "anthropic", model: "claude-haiku-4-5" });
+  const override = rows("openai/batches", { provider: "azure", model: "gpt-4o" });
+  const item = [{ name: "451. Gnani AI", item: chat }, ...batch, ...override];
+  writeFileSync(source, JSON.stringify({ info: { name: "providers" }, item }));
+  assert.deepEqual(runFilter(["--provider", "openai"], { source }), chat.map((r) => r.name));
+  assert.deepEqual(runFilter(["--provider", "anthropic"], { source }), batch.map((r) => r.name));
+  assert.deepEqual(runFilter(["--provider", "azure"], { source }), override.map((r) => r.name));
+  assert.deepEqual(runFilter(["--provider", "gnani"], { source }), []);
+});
+
 test("Gnani folder and model take precedence over provider names in prompts", () => {
   const source = join(WORK, "source-gnani.json");
   const item = { name: "Evon", request: { method: "POST", url: "http://localhost/openai/v1/chat/completions",
@@ -923,10 +943,12 @@ test("independent Gnani requests run serially within the selected feature", () =
 
 test("an explicit Gnani run requires a key or the configured-gateway override", () => {
   symlinkSync(join(dirname(MAKEFILE), "recipes"), join(WORK, "recipes"), "dir");
+  const env = { ...process.env };
+  for (const flag of ["MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"]) delete env[flag];
   const result = spawnSync("make", [
     "-f", MAKEFILE, "-o", "install-newman", "run-provider-harness-test", "PROVIDER=gnani",
     "HELP=", "COMPAT=off", "GNANI_API_KEY=", "GNANI_CONFIGURED=", "ENV_FILE=", "EXPOSE_ENV=:", "USE_NODE=:",
-  ], { cwd: WORK, encoding: "utf8", timeout: 10000 });
+  ], { cwd: WORK, env, encoding: "utf8", timeout: 10000 });
   assert.strictEqual(result.status, 2, result.stderr);
   assert.match(result.stderr, /Gnani harness requires GNANI_API_KEY or GNANI_CONFIGURED=1/);
 });
