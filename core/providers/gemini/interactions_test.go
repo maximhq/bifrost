@@ -1556,6 +1556,21 @@ func TestToGeminiInteractionsThinkingLevelClampedPerModel(t *testing.T) {
 	native, err = ToGeminiInteractionsRequest(req)
 	require.NoError(t, err)
 	assert.Equal(t, "minimal", *native.GenerationConfig.ThinkingLevel, "a model that accepts minimal keeps it")
+
+	// xhigh is on the ladder only for models that list it: gemini-4-argon has no xhigh rung, so
+	// it is clamped to high, while gemini-4-hydrogen keeps xhigh.
+	req.Params.Reasoning.Effort = schemas.Ptr("xhigh")
+	for model, want := range map[string]string{
+		"gemini-4-argon":    "high",
+		"gemini-4-hydrogen": "xhigh",
+	} {
+		req.Model = model
+		native, err = ToGeminiInteractionsRequest(req)
+		require.NoError(t, err, model)
+		require.NotNil(t, native.GenerationConfig, model)
+		require.NotNil(t, native.GenerationConfig.ThinkingLevel, model)
+		assert.Equal(t, want, *native.GenerationConfig.ThinkingLevel, model)
+	}
 }
 
 // TestToGeminiInteractionsAllowedToolsUnrepresentableRefused pins that an allowed_tools choice
