@@ -140,12 +140,28 @@ func (provider *InferenceNetProvider) ChatCompletionStream(ctx *schemas.BifrostC
 	)
 }
 
+// validateResponsesFallbackRequest rejects stateful Responses continuation fields
+// (previous_response_id and conversation) because Inference.net bridges Responses
+// requests over stateless Chat Completions.
 func (provider *InferenceNetProvider) validateResponsesFallbackRequest(request *schemas.BifrostResponsesRequest, requestType schemas.RequestType) *schemas.BifrostError {
-	if request != nil && request.Params != nil && request.Params.PreviousResponseID != nil && strings.TrimSpace(*request.Params.PreviousResponseID) != "" {
+	if request == nil || request.Params == nil {
+		return nil
+	}
+	if request.Params.PreviousResponseID != nil && strings.TrimSpace(*request.Params.PreviousResponseID) != "" {
 		bifrostErr := providerUtils.NewBifrostBadRequestError("previous_response_id is not supported by inferencenet because Responses requests fall back to chat completions")
 		bifrostErr.ExtraFields.Provider = provider.GetProviderKey()
 		bifrostErr.ExtraFields.RequestType = requestType
 		return bifrostErr
+	}
+	if conv := request.Params.Conversation; conv != nil {
+		hasStr := conv.ResponsesResponseConversationStr != nil && strings.TrimSpace(*conv.ResponsesResponseConversationStr) != ""
+		hasStruct := conv.ResponsesResponseConversationStruct != nil && strings.TrimSpace(conv.ResponsesResponseConversationStruct.ID) != ""
+		if hasStr || hasStruct {
+			bifrostErr := providerUtils.NewBifrostBadRequestError("conversation is not supported by inferencenet because Responses requests fall back to chat completions")
+			bifrostErr.ExtraFields.Provider = provider.GetProviderKey()
+			bifrostErr.ExtraFields.RequestType = requestType
+			return bifrostErr
+		}
 	}
 	return nil
 }

@@ -317,34 +317,95 @@ func TestInferenceNetUnsupportedOperations(t *testing.T) {
 	}
 }
 
-// TestInferenceNetResponsesRejectsPreviousResponseID checks that stateful continuation requests
-// fail fast with a 400 error instead of silently dropping previous_response_id on chat fallback.
-func TestInferenceNetResponsesRejectsPreviousResponseID(t *testing.T) {
-	provider, captured := newMockInferenceNet(t, nil)
-	req := &schemas.BifrostResponsesRequest{
+// TestInferenceNetResponsesRejectsStatefulContinuations checks that stateful continuation requests
+// fail fast with a 400 error instead of silently dropping previous_response_id or conversation on chat fallback.
+func TestInferenceNetResponsesRejectsStatefulContinuations(t *testing.T) {
+	tests := []struct {
+		name      string
+		params    *schemas.ResponsesParameters
+		wantField string
+	}{
+		{
+			name:      "previous_response_id",
+			params:    &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_prev_123")},
+			wantField: "previous_response_id",
+		},
+		{
+			name: "conversation_string",
+			params: &schemas.ResponsesParameters{
+				Conversation: &schemas.ResponsesResponseConversation{
+					ResponsesResponseConversationStr: schemas.Ptr("conv_123"),
+				},
+			},
+			wantField: "conversation",
+		},
+		{
+			name: "conversation_struct",
+			params: &schemas.ResponsesParameters{
+				Conversation: &schemas.ResponsesResponseConversation{
+					ResponsesResponseConversationStruct: &schemas.ResponsesResponseConversationStruct{ID: "conv_456"},
+				},
+			},
+			wantField: "conversation",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider, captured := newMockInferenceNet(t, nil)
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.InferenceNet,
+				Model:    "moonshotai/kimi-k3.1-pro",
+				Input:    []schemas.ResponsesMessage{llmtests.CreateBasicResponsesMessage("follow up")},
+				Params:   tt.params,
+			}
+
+			_, err := provider.Responses(testContext(t), testKey(), req)
+			if err == nil || err.StatusCode == nil || *err.StatusCode != 400 || err.Error == nil || !strings.Contains(err.Error.Message, tt.wantField) {
+				t.Errorf("Responses error = %+v, want 400 mentioning %s", err, tt.wantField)
+			}
+			if err != nil && err.ExtraFields.RequestType != schemas.ResponsesRequest {
+				t.Errorf("Responses RequestType = %q, want %q", err.ExtraFields.RequestType, schemas.ResponsesRequest)
+			}
+
+			_, err = provider.ResponsesStream(testContext(t), passThroughPostHook, nil, testKey(), req)
+			if err == nil || err.StatusCode == nil || *err.StatusCode != 400 || err.Error == nil || !strings.Contains(err.Error.Message, tt.wantField) {
+				t.Errorf("ResponsesStream error = %+v, want 400 mentioning %s", err, tt.wantField)
+			}
+			if err != nil && err.ExtraFields.RequestType != schemas.ResponsesStreamRequest {
+				t.Errorf("ResponsesStream RequestType = %q, want %q", err.ExtraFields.RequestType, schemas.ResponsesStreamRequest)
+			}
+
+			if reqs := captured(); len(reqs) != 0 {
+				t.Errorf("rejected %s must not call upstream, got %d requests", tt.wantField, len(reqs))
+			}
+		})
+	}
+}
+
+// TestInferenceNetResponsesStatelessAllowsFallback checks that a stateless Responses request
+// without previous_response_id or conversation converts cleanly through chat completions.
+func TestInferenceNetResponsesStatelessAllowsFallback(t *testing.T) {
+	provider, captured := newMockInferenceNet(t, map[string]http.HandlerFunc{
+		"POST /v1/chat/completions": jsonResponse(chatBody),
+	})
+
+	resp, err := provider.Responses(testContext(t), testKey(), &schemas.BifrostResponsesRequest{
 		Provider: schemas.InferenceNet,
 		Model:    "moonshotai/kimi-k3.1-pro",
-		Input:    []schemas.ResponsesMessage{llmtests.CreateBasicResponsesMessage("follow up")},
-		Params:   &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_prev_123")},
+		Input:    []schemas.ResponsesMessage{llmtests.CreateBasicResponsesMessage("hello")},
+		Params:   &schemas.ResponsesParameters{},
+	})
+	if err != nil {
+		t.Fatalf("Responses: %v", llmtests.GetErrorMessage(err))
 	}
-
-	_, err := provider.Responses(testContext(t), testKey(), req)
-	if err == nil || err.StatusCode == nil || *err.StatusCode != 400 || err.Error == nil || !strings.Contains(err.Error.Message, "previous_response_id") {
-		t.Errorf("Responses error = %+v, want 400 mentioning previous_response_id", err)
+	if resp == nil || len(resp.Output) == 0 {
+		t.Fatalf("expected responses output, got %#v", resp)
 	}
-	if err != nil && err.ExtraFields.RequestType != schemas.ResponsesRequest {
-		t.Errorf("Responses RequestType = %q, want %q", err.ExtraFields.RequestType, schemas.ResponsesRequest)
+	if resp.ExtraFields.ConvertedRequestType != schemas.ChatCompletionRequest {
+		t.Errorf("ConvertedRequestType = %q, want %q", resp.ExtraFields.ConvertedRequestType, schemas.ChatCompletionRequest)
 	}
-
-	_, err = provider.ResponsesStream(testContext(t), passThroughPostHook, nil, testKey(), req)
-	if err == nil || err.StatusCode == nil || *err.StatusCode != 400 || err.Error == nil || !strings.Contains(err.Error.Message, "previous_response_id") {
-		t.Errorf("ResponsesStream error = %+v, want 400 mentioning previous_response_id", err)
-	}
-	if err != nil && err.ExtraFields.RequestType != schemas.ResponsesStreamRequest {
-		t.Errorf("ResponsesStream RequestType = %q, want %q", err.ExtraFields.RequestType, schemas.ResponsesStreamRequest)
-	}
-
-	if reqs := captured(); len(reqs) != 0 {
-		t.Errorf("rejected previous_response_id must not call upstream, got %d requests", len(reqs))
+	if reqs := captured(); len(reqs) != 1 || reqs[0].path != "/v1/chat/completions" {
+		t.Errorf("expected 1 POST /v1/chat/completions request, got %+v", reqs)
 	}
 }
