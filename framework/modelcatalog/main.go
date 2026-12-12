@@ -439,8 +439,10 @@ func (mc *ModelCatalog) UpdateSyncConfig(ctx context.Context, config *Config) er
 }
 
 // ForceReloadPricing triggers an immediate URL→DB→memory sync for pricing
-// and model parameters in parallel, fires the gossip hook, and resets the
-// ticker so the next scheduled sync waits a full interval from now.
+// and model parameters in parallel, fires the gossip hook, and marks the node
+// synced when both ran, so the next scheduled sync waits a full interval from
+// now. The worker's ticker keeps its fixed period: the capability scores and
+// the MCP library are checked on it too, on their own intervals.
 //
 // Behavior change from pre-refactor: this no longer touches the live
 // list-models cache. List-models refresh is now driven by key/provider
@@ -489,9 +491,8 @@ func (mc *ModelCatalog) ForceReloadPricing(ctx context.Context) error {
 	if (pricingRan || paramsRan) && mc.afterSyncHook != nil {
 		mc.afterSyncHook(ctx)
 	}
-
-	if mc.syncTicker != nil {
-		mc.syncTicker.Reset(mc.datasheet.SyncInterval())
+	if pricingRan && paramsRan {
+		mc.datasheet.MarkSynced(time.Now())
 	}
 	return nil
 }

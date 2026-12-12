@@ -7683,6 +7683,10 @@ func ResolveFrameworkPricingConfig(
 				clamped := modelcatalog.MinimumCapabilityScoresSyncIntervalSec
 				logger.Warn("capability_scores_sync_interval in config.json is below minimum (%d seconds), clamping to %d seconds", val, clamped)
 				fileScoresSyncSeconds = &clamped
+			case val > modelcatalog.MaximumCapabilityScoresSyncIntervalSec:
+				clamped := modelcatalog.MaximumCapabilityScoresSyncIntervalSec
+				logger.Warn("capability_scores_sync_interval in config.json is above maximum (%d seconds), clamping to %d seconds", val, clamped)
+				fileScoresSyncSeconds = &clamped
 			default:
 				fileScoresSyncSeconds = &val
 			}

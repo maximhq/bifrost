@@ -531,6 +531,7 @@
 		"capabilityScoresKeyHelp": "Añade las puntuaciones de capacidad de Artificial Analysis (índices de inteligencia, programación y agéntico) a los modelos que lista /v1/models. Déjala vacía para desactivarlas; entonces no se envía nada a Artificial Analysis.",
 		"capabilityScoresInterval": "Intervalo de sincronización de puntuaciones (horas)",
 		"capabilityScoresIntervalHelp": "Con qué frecuencia se actualizan las puntuaciones de capacidad mientras haya una clave.",
+		"capabilityScoresIntervalRequired": "El intervalo de sincronización de puntuaciones es necesario",
 		"modelDiscoveryInterval": "Modelo Discovery Interval (minutos)",
 		"modelDiscoveryIntervalHelp": "Cuán a menudo la lista de modelos de cada proveedor es re-fetched en el fondo, por lo que los modelos que un proveedor comienza a servir se ponen a disposición sin reiniciar. Se establece a 0 para apagarlo y refrescarlo sólo desde la página de Proveedores.",
 		"modelDiscoveryOffHelp": "El descubrimiento de fondo está apagado. Las listas de modelos actualizan sólo al inicio, sobre cambios clave, y cuando se actualizan manualmente.",

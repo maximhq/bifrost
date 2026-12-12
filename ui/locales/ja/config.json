@@ -531,6 +531,7 @@
 		"capabilityScoresKeyHelp": "/v1/models が返すモデルに Artificial Analysis の能力スコア（知能・コーディング・エージェント指数）を追加します。空にするとオフになり、Artificial Analysis には何も送信されません。",
 		"capabilityScoresInterval": "能力スコアの同期間隔（時間）",
 		"capabilityScoresIntervalHelp": "キーが設定されている間に能力スコアを更新する頻度です。",
+		"capabilityScoresIntervalRequired": "能力スコアの同期間隔は必須です",
 		"modelDiscoveryInterval": "モデルディスカバリー間隔（分）",
 		"modelDiscoveryIntervalHelp": "各プロバイダーのモデル一覧をバックグラウンド再取得する頻度。新規提供モデルを再起動なしで使えます。0 でオフ、プロバイダーページからのみ更新。",
 		"modelDiscoveryOffHelp": "バックグラウンドディスカバリーはオフです。モデル一覧は起動時、キー変更時、手動更新時のみ更新されます。",

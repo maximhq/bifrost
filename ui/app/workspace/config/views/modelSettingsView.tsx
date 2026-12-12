@@ -39,9 +39,9 @@ const SECONDS_PER_MINUTE = 60;
 const SECONDS_PER_HOUR = 3600;
 const EMPTY_SECRET: SecretVar = { value: "", ref: "" };
 
-/** Server seconds to form hours for the capability scores interval. */
+/** Server seconds to form hours for the capability scores interval, unrounded so a save keeps the stored seconds. */
 function toScoresHours(intervalSeconds: number | undefined): number {
-	return Math.round((intervalSeconds ?? DEFAULT_CAPABILITY_SCORES_SYNC_INTERVAL) / SECONDS_PER_HOUR);
+	return (intervalSeconds ?? DEFAULT_CAPABILITY_SCORES_SYNC_INTERVAL) / SECONDS_PER_HOUR;
 }
 
 function sameSecret(a: SecretVar | undefined, b: SecretVar | undefined): boolean {
@@ -138,7 +138,7 @@ export default function ModelSettingsView() {
 					model_parameters_url: data.model_parameters_url,
 					live_models_sync_interval: data.live_models_sync_interval_minutes * SECONDS_PER_MINUTE,
 					artificial_analysis_api_key: data.artificial_analysis_api_key,
-					capability_scores_sync_interval: data.capability_scores_sync_interval_hours * SECONDS_PER_HOUR,
+					capability_scores_sync_interval: Math.round(data.capability_scores_sync_interval_hours * SECONDS_PER_HOUR),
 				},
 				client_config: {
 					...clientConfig!,
@@ -295,10 +295,11 @@ export default function ModelSettingsView() {
 						<Input
 							id="capability-scores-sync-interval"
 							type="number"
+							step="any"
 							data-testid="capability-scores-sync-interval-input"
 							className={errors.capability_scores_sync_interval_hours ? "border-destructive" : ""}
 							{...register("capability_scores_sync_interval_hours", {
-								required: t("modelSettings.pricingSyncRequired"),
+								required: t("modelSettings.capabilityScoresIntervalRequired"),
 								min: { value: MIN_CAPABILITY_SCORES_SYNC_INTERVAL / SECONDS_PER_HOUR, message: t("modelSettings.pricingSyncMin") },
 								max: { value: 8760, message: t("modelSettings.pricingSyncMax") },
 								valueAsNumber: true,

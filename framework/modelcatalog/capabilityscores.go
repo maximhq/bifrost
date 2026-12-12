@@ -44,6 +44,10 @@ const (
 	DefaultCapabilityScoresSyncInterval = 6 * time.Hour
 	// MinimumCapabilityScoresSyncIntervalSec is the floor for the interval.
 	MinimumCapabilityScoresSyncIntervalSec = int64(3600)
+	// MaximumCapabilityScoresSyncIntervalSec is the ceiling for the interval
+	// (one year), which keeps the interval and the row TTL derived from it
+	// representable as a time.Duration.
+	MaximumCapabilityScoresSyncIntervalSec = int64(365 * 24 * 3600)
 	// capabilityScoresRetryWait is how long a failed or partial refresh waits
 	// before the sync worker tries again.
 	capabilityScoresRetryWait = time.Hour
@@ -140,8 +144,8 @@ func sameHostRedirect(req *http.Request, via []*http.Request) error {
 }
 
 // resolveCapabilityScoresConfig reads the key and interval from config. A nil
-// or non-positive interval uses the default, and one below the floor is raised
-// to it.
+// or non-positive interval uses the default, and one outside the floor and
+// ceiling is clamped to them.
 func resolveCapabilityScoresConfig(config *Config) (apiKey string, interval time.Duration) {
 	interval = DefaultCapabilityScoresSyncInterval
 	if config == nil {
@@ -151,7 +155,7 @@ func resolveCapabilityScoresConfig(config *Config) (apiKey string, interval time
 		apiKey = strings.TrimSpace(config.ArtificialAnalysisAPIKey.GetValue())
 	}
 	if v := config.CapabilityScoresSyncInterval; v != nil && *v > 0 {
-		interval = time.Duration(max(*v, MinimumCapabilityScoresSyncIntervalSec)) * time.Second
+		interval = time.Duration(min(max(*v, MinimumCapabilityScoresSyncIntervalSec), MaximumCapabilityScoresSyncIntervalSec)) * time.Second
 	}
 	return apiKey, interval
 }
@@ -252,19 +256,30 @@ func (s *capabilityScores) lookup(model string, alias *string) *schemas.ModelBen
 		key = *alias + "\x00" + model
 	}
 	return s.resolved.GetOrCompute(key, func() (*schemas.ModelBenchmarks, time.Duration, bool) {
-		if b := s.resolve(model, alias); b != nil {
-			// A row can expire without a refresh; the memo does not outlive one interval.
-			return b, time.Duration(s.interval.Load()), true
+		b, rowKey := s.resolve(model, alias)
+		if b == nil {
+			return nil, catalogNegativeTTL, true
 		}
-		return nil, catalogNegativeTTL, true
+		// The memo lasts at most one interval and never outlives the row it read,
+		// so a row that expires without a refresh stops being reported.
+		ttl := time.Duration(s.interval.Load())
+		if expires, ok := s.rows.Expiry(rowKey); ok {
+			left := time.Until(expires)
+			if left <= 0 {
+				return nil, catalogNegativeTTL, true
+			}
+			ttl = min(ttl, left)
+		}
+		return b, ttl, true
 	})
 }
 
 // resolve finds the score row for a model through the candidate forms of its
-// name. The alias, the provider model the listed name stands for, is tried
-// first, so an alias never reports the scores of the model its public name
-// happens to match.
-func (s *capabilityScores) resolve(model string, alias *string) *schemas.ModelBenchmarks {
+// name and returns it with its row key. The alias, the provider model the
+// listed name stands for, is tried first, so when both have rows the alias
+// target's scores win. An alias with no row of its own (a deployment name)
+// falls back to the listed name, as the pricing lookup does.
+func (s *capabilityScores) resolve(model string, alias *string) (*schemas.ModelBenchmarks, string) {
 	var buf [2 * maxResolutionCandidates]string
 	names := buf[:0]
 	if alias != nil && *alias != "" {
@@ -274,11 +289,11 @@ func (s *capabilityScores) resolve(model string, alias *string) *schemas.ModelBe
 	for _, cand := range names {
 		if key := scoreKey(cand); key != "" {
 			if score, ok := s.rows.Get(key); ok {
-				return score
+				return score, key
 			}
 		}
 	}
-	return nil
+	return nil, ""
 }
 
 // scoreKey folds a model id to the form the publisher keys on: lowercase, with

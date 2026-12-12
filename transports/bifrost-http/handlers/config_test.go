@@ -2513,7 +2513,10 @@ func TestUpdateConfig_ArtificialAnalysisAPIKeyRoundTrip(t *testing.T) {
 	put(`{"artificial_analysis_api_key":""}`)
 	require.False(t, stored().ArtificialAnalysisAPIKey.IsSet(), "an empty value must remove the key")
 
-	bad := putConfigCtx(`{"client_config":{"log_retention_days":7},"framework_config":{"capability_scores_sync_interval":60}}`)
-	h.updateConfig(bad)
-	require.Equal(t, fasthttp.StatusBadRequest, bad.Response.StatusCode())
+	for _, interval := range []string{"60", "9223372036854775807"} {
+		bad := putConfigCtx(`{"client_config":{"log_retention_days":7},"framework_config":{"capability_scores_sync_interval":` + interval + `}}`)
+		h.updateConfig(bad)
+		require.Equal(t, fasthttp.StatusBadRequest, bad.Response.StatusCode(), "interval %s must be refused", interval)
+	}
+	require.EqualValues(t, 7200, *stored().CapabilityScoresSyncInterval)
 }

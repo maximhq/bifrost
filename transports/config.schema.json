@@ -8656,10 +8656,11 @@
         },
         "capability_scores_sync_interval": {
           "type": "integer",
-          "description": "How often the capability scores are refreshed while an Artificial Analysis API key is set, in seconds. Default is 6 hours; minimum is 3600 seconds (1 hour).",
+          "description": "How often the capability scores are refreshed while an Artificial Analysis API key is set, in seconds. Default is 6 hours; minimum is 3600 seconds (1 hour), maximum 31536000 (365 days).",
           "default": 21600,
           "optional": true,
-          "minimum": 3600
+          "minimum": 3600,
+          "maximum": 31536000
         }
       },
       "additionalProperties": false

@@ -531,6 +531,7 @@
 		"capabilityScoresKeyHelp": "Adds Artificial Analysis capability scores (intelligence, coding and agentic indices) to the models listed by /v1/models. Leave empty to turn them off; nothing is sent to Artificial Analysis then.",
 		"capabilityScoresInterval": "Capability Scores Sync Interval (hours)",
 		"capabilityScoresIntervalHelp": "How often the capability scores are refreshed while a key is set.",
+		"capabilityScoresIntervalRequired": "Capability scores sync interval is required",
 		"modelDiscoveryInterval": "Model Discovery Interval (minutes)",
 		"modelDiscoveryIntervalHelp": "How often each provider's model list is re-fetched in the background, so models a provider starts serving become available without a restart. Set to 0 to turn it off and refresh only from the Providers page.",
 		"modelDiscoveryOffHelp": "Background discovery is off. Model lists update only at startup, on key changes, and when refreshed manually.",

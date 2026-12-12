@@ -412,10 +412,10 @@ Controls model pricing catalog sync and background model discovery:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `pricing.pricing_url` | LiteLLM catalog | URL of a model pricing JSON file |
-| `pricing.pricing_sync_interval` | `86400` | Sync interval in seconds (minimum: `3600`) |
+| `pricing.pricing_sync_interval` | `86400` | Sync interval in seconds (minimum: `3600`, maximum: `31536000`) |
 | `pricing.live_models_sync_interval` | `3600` | How often each provider's model list is re-fetched, in seconds. `0` disables it (minimum when enabled: `60`) |
 | `pricing.openapi_url` | Unset | OpenAPI spec `/v1/mcp` builds its tools from: an http(s) URL, or a path relative to the app directory for air-gapped installs (absolute paths and paths leaving it are refused). Unset reads `https://getbifrost.ai/openapi-oss.json`. Saving a new value rebuilds `/v1/mcp` from it. If the new spec cannot be loaded, the previous tools stay in service and the new spec is tried again on a later settings save or on restart. A save that also turns off `client.bifrost_mcp_allow_writes` or clears `client.bifrost_url` never leaves the previous, broader tools in service: `/v1/mcp` either serves within the new settings or answers `503` and retries in the background |
-| `pricing.artificial_analysis_api_key` | Unset | Artificial Analysis API key. While it is set, `GET /v1/models` reports each model's Artificial Analysis intelligence, coding and agentic indices under `benchmarks`. Accepts `env.VAR` and vault references. Unset sends nothing to Artificial Analysis |
+| `pricing.artificial_analysis_api_key` | Unset | Artificial Analysis API key. While it is set, `GET /v1/models` reports a model's Artificial Analysis intelligence, coding and agentic indices under `benchmarks` once the scores are fetched and the model has a score row. Accepts `env.VAR` and vault references. Unset sends nothing to Artificial Analysis. A key already stored in the config store stays active when it is removed from `config.json`; clear it with an empty value through `PUT /api/config` |
 | `pricing.capability_scores_sync_interval` | `21600` | How often the capability scores are refreshed while a key is set, in seconds (minimum: `3600`) |
 
 ### Background model discovery

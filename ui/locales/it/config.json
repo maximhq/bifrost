@@ -531,6 +531,7 @@
 		"capabilityScoresKeyHelp": "Aggiunge i punteggi di capacità di Artificial Analysis (indici di intelligenza, coding e agentico) ai modelli elencati da /v1/models. Lascia vuoto per disattivarli; in quel caso non viene inviato nulla ad Artificial Analysis.",
 		"capabilityScoresInterval": "Intervallo di sincronizzazione dei punteggi (ore)",
 		"capabilityScoresIntervalHelp": "Ogni quanto vengono aggiornati i punteggi di capacità mentre è impostata una chiave.",
+		"capabilityScoresIntervalRequired": "L'intervallo di sincronizzazione dei punteggi è obbligatorio",
 		"modelDiscoveryInterval": "Intervallo di rilevamento dei modelli (minuti)",
 		"modelDiscoveryIntervalHelp": "Frequenza con cui l'elenco dei modelli di ciascun provider viene recuperato in background, in modo che i modelli che un provider inizia a servire diventino disponibili senza riavvio. Imposta su 0 per disattivarlo e aggiornare solo dalla pagina Providers.",
 		"modelDiscoveryOffHelp": "Il rilevamento in background è disattivato. Gli elenchi dei modelli si aggiornano solo all'avvio, alla modifica delle chiavi e quando aggiornati manualmente.",

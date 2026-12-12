@@ -51,9 +51,12 @@ type TableFrameworkConfig struct {
 func (TableFrameworkConfig) TableName() string { return "framework_configs" }
 
 // BeforeSave encrypts a literal Artificial Analysis API key when encryption is
-// on. A key read from an env var or a vault keeps only its reference.
+// on. A key read from an env var or a vault keeps only its reference. With
+// encryption off, or no key, the row is marked plain text, so a key saved then
+// is never read back as ciphertext.
 func (c *TableFrameworkConfig) BeforeSave(*gorm.DB) error {
 	if !encrypt.IsEnabled() || c.ArtificialAnalysisAPIKey == nil {
+		c.EncryptionStatus = EncryptionStatusPlainText
 		return nil
 	}
 	key := c.ArtificialAnalysisAPIKey.Clone()

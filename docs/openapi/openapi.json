@@ -154777,6 +154777,7 @@
                 "type": "integer",
                 "format": "int64",
                 "minimum": 3600,
+                "maximum": 31536000,
                 "description": "How often the capability scores are refreshed while a key is set, in seconds. Unset uses 21600 (6 hours)."
               }
             }
@@ -156381,6 +156382,7 @@
                 "type": "integer",
                 "format": "int64",
                 "minimum": 3600,
+                "maximum": 31536000,
                 "description": "How often the capability scores are refreshed while a key is set, in seconds. Unset uses 21600 (6 hours)."
               }
             }

@@ -537,8 +537,9 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	if v := payload.FrameworkConfig.CapabilityScoresSyncInterval; v != nil && *v < modelcatalog.MinimumCapabilityScoresSyncIntervalSec {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("capability scores sync interval must be at least %d seconds", modelcatalog.MinimumCapabilityScoresSyncIntervalSec))
+	if v := payload.FrameworkConfig.CapabilityScoresSyncInterval; v != nil &&
+		(*v < modelcatalog.MinimumCapabilityScoresSyncIntervalSec || *v > modelcatalog.MaximumCapabilityScoresSyncIntervalSec) {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("capability scores sync interval must be between %d and %d seconds", modelcatalog.MinimumCapabilityScoresSyncIntervalSec, modelcatalog.MaximumCapabilityScoresSyncIntervalSec))
 		return
 	}
 

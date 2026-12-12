@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -304,6 +305,9 @@ func TestResolveCapabilityScoresConfig(t *testing.T) {
 	key, interval = resolveCapabilityScoresConfig(&Config{ArtificialAnalysisAPIKey: schemas.NewSecretVar(" aa-key "), CapabilityScoresSyncInterval: &tooShort})
 	require.Equal(t, "aa-key", key)
 	require.Equal(t, time.Duration(MinimumCapabilityScoresSyncIntervalSec)*time.Second, interval)
+	tooLong := int64(math.MaxInt64)
+	_, interval = resolveCapabilityScoresConfig(&Config{CapabilityScoresSyncInterval: &tooLong})
+	require.Equal(t, time.Duration(MaximumCapabilityScoresSyncIntervalSec)*time.Second, interval)
 }
 
 func TestCapabilityScoresFetchPageBoundMarksWalkIncomplete(t *testing.T) {
@@ -384,6 +388,7 @@ func TestCatalogFetchesCapabilityScoresOnItsSyncWorker(t *testing.T) {
 		withKey.ArtificialAnalysisAPIKey = schemas.NewSecretVar("boot-key")
 		mc, err := Init(context.Background(), &withKey, nil, live, bifrost.NewNoOpLogger())
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = mc.Cleanup() })
 		require.Eventually(t, func() bool { return scored(mc) }, 5*time.Second, 10*time.Millisecond)
 		_, ok := keys.Load("boot-key")
 		require.True(t, ok)
@@ -407,6 +412,16 @@ func TestCatalogFetchesCapabilityScoresOnItsSyncWorker(t *testing.T) {
 		require.NoError(t, mc.UpdateSyncConfig(context.Background(), cfg))
 		require.False(t, scored(mc), "removing the key must drop the scores")
 	})
+}
+
+// A memoized score lasts no longer than the row it was read from: when the row
+// expires without a refresh, the listing stops reporting it.
+func TestCapabilityScoresMemoEndsWithItsRow(t *testing.T) {
+	s := newTestScores(t, nil)
+	s.rows.PutWithTTL("gpt-4o", testScore(41.2, 33.0, 28.4), 200*time.Millisecond)
+	require.NotNil(t, s.lookup("gpt-4o", nil))
+	require.Eventually(t, func() bool { return s.lookup("gpt-4o", nil) == nil }, 2*time.Second, 20*time.Millisecond,
+		"the memo must not report a score whose row has expired")
 }
 
 // BenchmarkEnrichCapabilityScores measures the scores' share of the list-models

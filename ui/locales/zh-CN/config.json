@@ -531,6 +531,7 @@
 		"capabilityScoresKeyHelp": "为 /v1/models 列出的模型添加 Artificial Analysis 能力评分（智能、编程和智能体指数）。留空即关闭，此时不会向 Artificial Analysis 发送任何内容。",
 		"capabilityScoresInterval": "能力评分同步间隔（小时）",
 		"capabilityScoresIntervalHelp": "设置密钥后能力评分的刷新频率。",
+		"capabilityScoresIntervalRequired": "请填写能力评分同步间隔",
 		"modelDiscoveryInterval": "模型发现间隔（分钟）",
 		"modelDiscoveryIntervalHelp": "后台重新拉取各供应商模型列表的频率，以便供应商新开放的模型无需重启即可使用。设为 0 可关闭后台刷新，仅在「模型提供商」页面手动刷新。",
 		"modelDiscoveryOffHelp": "后台发现已关闭。模型列表仅在启动、密钥变更以及手动刷新时更新。",
