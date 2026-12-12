@@ -102457,7 +102457,8 @@
           "machgen",
           "baseten",
           "kimchi",
-          "soniox"
+          "soniox",
+          "coreweave_forge"
         ]
       },
       "Fallback": {
@@ -123281,6 +123282,16 @@
             "required": [
               "account_id"
             ]
+          },
+          "coreweave_forge_key_config": {
+            "type": "object",
+            "description": "CoreWeave Forge-specific key configuration",
+            "properties": {
+              "project": {
+                "type": "string",
+                "description": "CoreWeave \"<team>/<project>\" to bill usage to, sent as the OpenAI-Project header. When omitted, Forge bills the default team and project \"inference\"."
+              }
+            }
           },
           "replicate_key_config": {
             "type": "object",
