@@ -1058,9 +1058,9 @@
                   "  var providerName = 'catwiring-openai-disable-reenable-key-' + pm.variables.get('run_id');",
                   "  var expectSubset = [];",
                   "  var expectSuperset = [];",
-                  "  var expectAbsent = [\"gpt-4o\"];",
+                  "  var expectAbsent = [];",
                   "  var expectAbsentVars = [];",
-                  "  var expectEmpty = false;",
+                  "  var expectEmpty = true;",
                   "  var expectNonEmpty = false;",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
@@ -4791,9 +4791,9 @@
                   "  var providerName = 'catwiring-anthropic-disable--06859200-' + pm.variables.get('run_id');",
                   "  var expectSubset = [];",
                   "  var expectSuperset = [];",
-                  "  var expectAbsent = [\"claude-sonnet-4-5\"];",
+                  "  var expectAbsent = [];",
                   "  var expectAbsentVars = [];",
-                  "  var expectEmpty = false;",
+                  "  var expectEmpty = true;",
                   "  var expectNonEmpty = false;",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
@@ -8524,9 +8524,9 @@
                   "  var providerName = 'catwiring-gemini-disable-reenable-key-' + pm.variables.get('run_id');",
                   "  var expectSubset = [];",
                   "  var expectSuperset = [];",
-                  "  var expectAbsent = [\"gemini-2.5-flash\"];",
+                  "  var expectAbsent = [];",
                   "  var expectAbsentVars = [];",
-                  "  var expectEmpty = false;",
+                  "  var expectEmpty = true;",
                   "  var expectNonEmpty = false;",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
@@ -11272,7 +11272,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.collectionVariables.unset(\"owns_provider_gnani-add-provider-and-key\");",
-                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-add-provider-and-key\", '1'); }"
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-add-provider-and-key\", 'cleanup'); }"
                 ]
               }
             },
@@ -11281,12 +11281,12 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var saved = pm.response.code === 200 || pm.response.code === 201;",
+                  "var created = pm.response.code === 200 || pm.response.code === 201;",
                   "if (pm.response.code === 500) {",
-                  "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+                  "  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(\"owns_provider_gnani-add-provider-and-key\", 'cleanup'); } } catch (_) {}",
                   "}",
                   "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-add-provider-and-key\"); }",
-                  "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-add-provider-and-key\", '1'); }",
+                  "if (created) { pm.collectionVariables.set(\"owns_provider_gnani-add-provider-and-key\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-add-provider-and-key]\";",
                   "pm.test(\"01. add provider [gnani-add-provider-and-key]\", function () {",
@@ -11325,6 +11325,15 @@
           "id": "catwiring-gnani-add-provider-and-key-02-add-key",
           "name": "02. add key k1 [gnani-add-provider-and-key]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-add-provider-and-key\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-add-provider-and-key]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -11402,6 +11411,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -11475,7 +11485,7 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "if (pm.collectionVariables.get(\"owns_provider_gnani-add-provider-and-key\") !== '1') { pm.execution.skipRequest(); }"
+                      "if (!['1', 'cleanup'].includes(pm.collectionVariables.get(\"owns_provider_gnani-add-provider-and-key\"))) { pm.execution.skipRequest(); }"
                     ]
                   }
                 },
@@ -11544,7 +11554,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.collectionVariables.unset(\"owns_provider_gnani-update-key-models\");",
-                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-update-key-models\", '1'); }"
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-update-key-models\", 'cleanup'); }"
                 ]
               }
             },
@@ -11553,12 +11563,12 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var saved = pm.response.code === 200 || pm.response.code === 201;",
+                  "var created = pm.response.code === 200 || pm.response.code === 201;",
                   "if (pm.response.code === 500) {",
-                  "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+                  "  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(\"owns_provider_gnani-update-key-models\", 'cleanup'); } } catch (_) {}",
                   "}",
                   "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-update-key-models\"); }",
-                  "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-update-key-models\", '1'); }",
+                  "if (created) { pm.collectionVariables.set(\"owns_provider_gnani-update-key-models\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-update-key-models]\";",
                   "pm.test(\"01. add provider [gnani-update-key-models]\", function () {",
@@ -11597,6 +11607,15 @@
           "id": "catwiring-gnani-update-key-models-02-add-key",
           "name": "02. add key k1 [gnani-update-key-models]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-update-key-models\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-update-key-models]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -11674,6 +11693,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -11739,6 +11759,15 @@
           "id": "catwiring-gnani-update-key-models-04-update-key",
           "name": "04. update key k1 [gnani-update-key-models]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-update-key-models\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-update-key-models]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -11817,6 +11846,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -11891,7 +11921,7 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "if (pm.collectionVariables.get(\"owns_provider_gnani-update-key-models\") !== '1') { pm.execution.skipRequest(); }"
+                      "if (!['1', 'cleanup'].includes(pm.collectionVariables.get(\"owns_provider_gnani-update-key-models\"))) { pm.execution.skipRequest(); }"
                     ]
                   }
                 },
@@ -11960,7 +11990,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.collectionVariables.unset(\"owns_provider_gnani-disable-reenable-key\");",
-                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-disable-reenable-key\", '1'); }"
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-disable-reenable-key\", 'cleanup'); }"
                 ]
               }
             },
@@ -11969,12 +11999,12 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var saved = pm.response.code === 200 || pm.response.code === 201;",
+                  "var created = pm.response.code === 200 || pm.response.code === 201;",
                   "if (pm.response.code === 500) {",
-                  "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+                  "  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(\"owns_provider_gnani-disable-reenable-key\", 'cleanup'); } } catch (_) {}",
                   "}",
                   "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-disable-reenable-key\"); }",
-                  "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-disable-reenable-key\", '1'); }",
+                  "if (created) { pm.collectionVariables.set(\"owns_provider_gnani-disable-reenable-key\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-disable-reenable-key]\";",
                   "pm.test(\"01. add provider [gnani-disable-reenable-key]\", function () {",
@@ -12013,6 +12043,15 @@
           "id": "catwiring-gnani-disable-reenable-key-02-add-key",
           "name": "02. add key k1 [gnani-disable-reenable-key]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-disable-reenable-key\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-disable-reenable-key]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -12090,6 +12129,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -12155,6 +12195,15 @@
           "id": "catwiring-gnani-disable-reenable-key-04-update-key",
           "name": "04. update key k1 [gnani-disable-reenable-key]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-disable-reenable-key\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-disable-reenable-key]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -12233,6 +12282,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -12323,13 +12373,14 @@
                   "  var providerName = \"gnani\";",
                   "  var expectSubset = [];",
                   "  var expectSuperset = [];",
-                  "  var expectAbsent = [\"evon-v3.5\"];",
+                  "  var expectAbsent = [];",
                   "  var expectAbsentVars = [];",
-                  "  var expectEmpty = false;",
+                  "  var expectEmpty = true;",
                   "  var expectNonEmpty = false;",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -12396,6 +12447,15 @@
           "id": "catwiring-gnani-disable-reenable-key-07-update-key",
           "name": "07. update key k1 [gnani-disable-reenable-key]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-disable-reenable-key\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-disable-reenable-key]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -12474,6 +12534,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -12571,6 +12632,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -12645,7 +12707,7 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "if (pm.collectionVariables.get(\"owns_provider_gnani-disable-reenable-key\") !== '1') { pm.execution.skipRequest(); }"
+                      "if (!['1', 'cleanup'].includes(pm.collectionVariables.get(\"owns_provider_gnani-disable-reenable-key\"))) { pm.execution.skipRequest(); }"
                     ]
                   }
                 },
@@ -12714,7 +12776,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.collectionVariables.unset(\"owns_provider_gnani-delete-key-sibling-survives\");",
-                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-delete-key-sibling-survives\", '1'); }"
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-delete-key-sibling-survives\", 'cleanup'); }"
                 ]
               }
             },
@@ -12723,12 +12785,12 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var saved = pm.response.code === 200 || pm.response.code === 201;",
+                  "var created = pm.response.code === 200 || pm.response.code === 201;",
                   "if (pm.response.code === 500) {",
-                  "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+                  "  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(\"owns_provider_gnani-delete-key-sibling-survives\", 'cleanup'); } } catch (_) {}",
                   "}",
                   "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-delete-key-sibling-survives\"); }",
-                  "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-delete-key-sibling-survives\", '1'); }",
+                  "if (created) { pm.collectionVariables.set(\"owns_provider_gnani-delete-key-sibling-survives\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-delete-key-sibling-survives]\";",
                   "pm.test(\"01. add provider [gnani-delete-key-sibling-survives]\", function () {",
@@ -12767,6 +12829,15 @@
           "id": "catwiring-gnani-delete-key-sibling-survives-02-add-key",
           "name": "02. add key k1 [gnani-delete-key-sibling-survives]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-delete-key-sibling-survives\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-delete-key-sibling-survives]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -12812,6 +12883,15 @@
           "id": "catwiring-gnani-delete-key-sibling-survives-03-add-key",
           "name": "03. add key k2 [gnani-delete-key-sibling-survives]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-delete-key-sibling-survives\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-delete-key-sibling-survives]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -12889,6 +12969,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -12955,6 +13036,15 @@
           "id": "catwiring-gnani-delete-key-sibling-survives-05-delete-key",
           "name": "05. delete key k1 [gnani-delete-key-sibling-survives]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-delete-key-sibling-survives\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-delete-key-sibling-survives]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -13024,6 +13114,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -13098,7 +13189,7 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "if (pm.collectionVariables.get(\"owns_provider_gnani-delete-key-sibling-survives\") !== '1') { pm.execution.skipRequest(); }"
+                      "if (!['1', 'cleanup'].includes(pm.collectionVariables.get(\"owns_provider_gnani-delete-key-sibling-survives\"))) { pm.execution.skipRequest(); }"
                     ]
                   }
                 },
@@ -13167,7 +13258,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.collectionVariables.unset(\"owns_provider_gnani-delete-provider\");",
-                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-delete-provider\", '1'); }"
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-delete-provider\", 'cleanup'); }"
                 ]
               }
             },
@@ -13176,12 +13267,12 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var saved = pm.response.code === 200 || pm.response.code === 201;",
+                  "var created = pm.response.code === 200 || pm.response.code === 201;",
                   "if (pm.response.code === 500) {",
-                  "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+                  "  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(\"owns_provider_gnani-delete-provider\", 'cleanup'); } } catch (_) {}",
                   "}",
                   "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-delete-provider\"); }",
-                  "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-delete-provider\", '1'); }",
+                  "if (created) { pm.collectionVariables.set(\"owns_provider_gnani-delete-provider\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-delete-provider]\";",
                   "pm.test(\"01. add provider [gnani-delete-provider]\", function () {",
@@ -13220,6 +13311,15 @@
           "id": "catwiring-gnani-delete-provider-02-add-key",
           "name": "02. add key k1 [gnani-delete-provider]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-delete-provider\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-delete-provider]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -13297,6 +13397,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -13362,6 +13463,15 @@
           "id": "catwiring-gnani-delete-provider-04-delete-provider",
           "name": "04. delete provider [gnani-delete-provider]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-delete-provider\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-delete-provider]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -13430,6 +13540,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -13503,7 +13614,7 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "if (pm.collectionVariables.get(\"owns_provider_gnani-delete-provider\") !== '1') { pm.execution.skipRequest(); }"
+                      "if (!['1', 'cleanup'].includes(pm.collectionVariables.get(\"owns_provider_gnani-delete-provider\"))) { pm.execution.skipRequest(); }"
                     ]
                   }
                 },
@@ -13572,7 +13683,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.collectionVariables.unset(\"owns_provider_gnani-alias-resolution\");",
-                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-alias-resolution\", '1'); }"
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-alias-resolution\", 'cleanup'); }"
                 ]
               }
             },
@@ -13581,12 +13692,12 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var saved = pm.response.code === 200 || pm.response.code === 201;",
+                  "var created = pm.response.code === 200 || pm.response.code === 201;",
                   "if (pm.response.code === 500) {",
-                  "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+                  "  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(\"owns_provider_gnani-alias-resolution\", 'cleanup'); } } catch (_) {}",
                   "}",
                   "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-alias-resolution\"); }",
-                  "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-alias-resolution\", '1'); }",
+                  "if (created) { pm.collectionVariables.set(\"owns_provider_gnani-alias-resolution\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-alias-resolution]\";",
                   "pm.test(\"01. add provider [gnani-alias-resolution]\", function () {",
@@ -13625,6 +13736,15 @@
           "id": "catwiring-gnani-alias-resolution-02-add-key",
           "name": "02. add key k1 [gnani-alias-resolution]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-alias-resolution\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-alias-resolution]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -13702,6 +13822,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -13826,7 +13947,7 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "if (pm.collectionVariables.get(\"owns_provider_gnani-alias-resolution\") !== '1') { pm.execution.skipRequest(); }"
+                      "if (!['1', 'cleanup'].includes(pm.collectionVariables.get(\"owns_provider_gnani-alias-resolution\"))) { pm.execution.skipRequest(); }"
                     ]
                   }
                 },
@@ -13895,7 +14016,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.collectionVariables.unset(\"owns_provider_gnani-blacklist-regate\");",
-                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-blacklist-regate\", '1'); }"
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-blacklist-regate\", 'cleanup'); }"
                 ]
               }
             },
@@ -13904,12 +14025,12 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var saved = pm.response.code === 200 || pm.response.code === 201;",
+                  "var created = pm.response.code === 200 || pm.response.code === 201;",
                   "if (pm.response.code === 500) {",
-                  "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+                  "  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(\"owns_provider_gnani-blacklist-regate\", 'cleanup'); } } catch (_) {}",
                   "}",
                   "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-blacklist-regate\"); }",
-                  "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-blacklist-regate\", '1'); }",
+                  "if (created) { pm.collectionVariables.set(\"owns_provider_gnani-blacklist-regate\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-blacklist-regate]\";",
                   "pm.test(\"01. add provider [gnani-blacklist-regate]\", function () {",
@@ -13948,6 +14069,15 @@
           "id": "catwiring-gnani-blacklist-regate-02-add-key",
           "name": "02. add key k1 [gnani-blacklist-regate]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-blacklist-regate\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-blacklist-regate]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -14025,6 +14155,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -14090,6 +14221,15 @@
           "id": "catwiring-gnani-blacklist-regate-04-update-key",
           "name": "04. update key k1 [gnani-blacklist-regate]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-blacklist-regate\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-blacklist-regate]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -14168,6 +14308,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -14241,7 +14382,7 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "if (pm.collectionVariables.get(\"owns_provider_gnani-blacklist-regate\") !== '1') { pm.execution.skipRequest(); }"
+                      "if (!['1', 'cleanup'].includes(pm.collectionVariables.get(\"owns_provider_gnani-blacklist-regate\"))) { pm.execution.skipRequest(); }"
                     ]
                   }
                 },
@@ -14310,7 +14451,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.collectionVariables.unset(\"owns_provider_gnani-multi-key-union\");",
-                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-multi-key-union\", '1'); }"
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-multi-key-union\", 'cleanup'); }"
                 ]
               }
             },
@@ -14319,12 +14460,12 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var saved = pm.response.code === 200 || pm.response.code === 201;",
+                  "var created = pm.response.code === 200 || pm.response.code === 201;",
                   "if (pm.response.code === 500) {",
-                  "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+                  "  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(\"owns_provider_gnani-multi-key-union\", 'cleanup'); } } catch (_) {}",
                   "}",
                   "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-multi-key-union\"); }",
-                  "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-multi-key-union\", '1'); }",
+                  "if (created) { pm.collectionVariables.set(\"owns_provider_gnani-multi-key-union\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-multi-key-union]\";",
                   "pm.test(\"01. add provider [gnani-multi-key-union]\", function () {",
@@ -14363,6 +14504,15 @@
           "id": "catwiring-gnani-multi-key-union-02-add-key",
           "name": "02. add key k1 [gnani-multi-key-union]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-multi-key-union\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-multi-key-union]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -14408,6 +14558,15 @@
           "id": "catwiring-gnani-multi-key-union-03-add-key",
           "name": "03. add key k2 [gnani-multi-key-union]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-multi-key-union\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-multi-key-union]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -14485,6 +14644,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -14559,7 +14719,7 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "if (pm.collectionVariables.get(\"owns_provider_gnani-multi-key-union\") !== '1') { pm.execution.skipRequest(); }"
+                      "if (!['1', 'cleanup'].includes(pm.collectionVariables.get(\"owns_provider_gnani-multi-key-union\"))) { pm.execution.skipRequest(); }"
                     ]
                   }
                 },
@@ -14628,7 +14788,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.collectionVariables.unset(\"owns_provider_gnani-model-details-gating\");",
-                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-model-details-gating\", '1'); }"
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-model-details-gating\", 'cleanup'); }"
                 ]
               }
             },
@@ -14637,12 +14797,12 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var saved = pm.response.code === 200 || pm.response.code === 201;",
+                  "var created = pm.response.code === 200 || pm.response.code === 201;",
                   "if (pm.response.code === 500) {",
-                  "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+                  "  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(\"owns_provider_gnani-model-details-gating\", 'cleanup'); } } catch (_) {}",
                   "}",
                   "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-model-details-gating\"); }",
-                  "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-model-details-gating\", '1'); }",
+                  "if (created) { pm.collectionVariables.set(\"owns_provider_gnani-model-details-gating\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-model-details-gating]\";",
                   "pm.test(\"01. add provider [gnani-model-details-gating]\", function () {",
@@ -14681,6 +14841,15 @@
           "id": "catwiring-gnani-model-details-gating-02-add-key",
           "name": "02. add key k1 [gnani-model-details-gating]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-model-details-gating\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-model-details-gating]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -14758,6 +14927,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -14833,7 +15003,7 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "if (pm.collectionVariables.get(\"owns_provider_gnani-model-details-gating\") !== '1') { pm.execution.skipRequest(); }"
+                      "if (!['1', 'cleanup'].includes(pm.collectionVariables.get(\"owns_provider_gnani-model-details-gating\"))) { pm.execution.skipRequest(); }"
                     ]
                   }
                 },
@@ -14902,7 +15072,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.collectionVariables.unset(\"owns_provider_gnani-pattern-alias\");",
-                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-pattern-alias\", '1'); }"
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-pattern-alias\", 'cleanup'); }"
                 ]
               }
             },
@@ -14911,12 +15081,12 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var saved = pm.response.code === 200 || pm.response.code === 201;",
+                  "var created = pm.response.code === 200 || pm.response.code === 201;",
                   "if (pm.response.code === 500) {",
-                  "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
+                  "  try { if (pm.response.json().error.code === 'saved_not_applied') { pm.collectionVariables.set(\"owns_provider_gnani-pattern-alias\", 'cleanup'); } } catch (_) {}",
                   "}",
                   "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-pattern-alias\"); }",
-                  "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-pattern-alias\", '1'); }",
+                  "if (created) { pm.collectionVariables.set(\"owns_provider_gnani-pattern-alias\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias]\";",
                   "pm.test(\"01. add provider [gnani-pattern-alias]\", function () {",
@@ -14956,6 +15126,15 @@
           "name": "02. add key k1 [gnani-pattern-alias]",
           "event": [
             {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-pattern-alias\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-pattern-alias]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
@@ -14992,7 +15171,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"id\":\"gnani-pattern-alias-k1-{{run_id}}\",\"name\":\"catwiring-mc-gnani-pattern-alias-k1-{{run_id}}\",\"value\":\"env.GNANI_API_KEY\",\"models\":[\"catalog-{{run_id}}-evon\",\"catalog-{{run_id}}-unknown\"],\"enabled\":true,\"aliases\":{\"regex:^catalog-{{run_id}}-(.+)$\":\"$1-v3.5\"}}"
+              "raw": "{\"id\":\"gnani-pattern-alias-k1-{{run_id}}\",\"name\":\"catwiring-mc-gnani-pattern-alias-k1-{{run_id}}\",\"value\":\"env.GNANI_API_KEY\",\"models\":[\"catalog-{{run_id}}-evon\",\"catalog-{{run_id}}-unknown\"],\"enabled\":true,\"aliases\":{\"regex:^catalog-{{run_id}}-(.+)$\":\"$1-V3.5\"}}"
             }
           }
         },
@@ -15032,6 +15211,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -15130,6 +15310,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -15206,7 +15387,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('provider models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var models = pm.response.json().data.map(function (m) { return [m.id, m.alias || null]; });",
-                  "  var expected = [[\"gnani/catalog-{{run_id}}-evon\",\"evon-v3.5\"]].map(function (pair) { return [pm.variables.replaceIn(pair[0]), pair[1]]; });",
+                  "  var expected = [[\"gnani/catalog-{{run_id}}-evon\",\"evon-V3.5\"]].map(function (pair) { return [pm.variables.replaceIn(pair[0]), pair[1]]; });",
                   "  pm.expect(models).to.have.deep.members(expected);",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -15242,6 +15423,15 @@
           "id": "catwiring-gnani-pattern-alias-06-update-key",
           "name": "06. update key k1 [gnani-pattern-alias]",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-pattern-alias\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-pattern-alias]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -15280,7 +15470,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"id\":\"gnani-pattern-alias-k1-{{run_id}}\",\"name\":\"catwiring-mc-gnani-pattern-alias-k1-{{run_id}}\",\"value\":\"env.GNANI_API_KEY\",\"models\":[\"catalog-{{run_id}}-evon\",\"evon-v3.5\"],\"enabled\":true,\"blacklisted_models\":[\"catalog-{{run_id}}-evon\"],\"aliases\":{\"regex:^catalog-{{run_id}}-(.+)$\":\"$1-v3.5\"}}"
+              "raw": "{\"id\":\"gnani-pattern-alias-k1-{{run_id}}\",\"name\":\"catwiring-mc-gnani-pattern-alias-k1-{{run_id}}\",\"value\":\"env.GNANI_API_KEY\",\"models\":[\"catalog-{{run_id}}-evon\",\"evon-v3.5\"],\"enabled\":true,\"blacklisted_models\":[\"catalog-{{run_id}}-evon\"],\"aliases\":{\"regex:^catalog-{{run_id}}-(.+)$\":\"$1-V3.5\"}}"
             }
           }
         },
@@ -15320,6 +15510,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -15418,6 +15609,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -15531,6 +15723,15 @@
           "name": "10. delete provider [gnani-pattern-alias]",
           "event": [
             {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"owns_provider_gnani-pattern-alias\") !== '1') { pm.execution.setNextRequest(\"cleanup: delete provider [gnani-pattern-alias]\"); pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
@@ -15598,6 +15799,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -15695,6 +15897,7 @@
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var body = pm.response.json();",
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
                   "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
@@ -15769,7 +15972,7 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "if (pm.collectionVariables.get(\"owns_provider_gnani-pattern-alias\") !== '1') { pm.execution.skipRequest(); }"
+                      "if (!['1', 'cleanup'].includes(pm.collectionVariables.get(\"owns_provider_gnani-pattern-alias\"))) { pm.execution.skipRequest(); }"
                     ]
                   }
                 },
