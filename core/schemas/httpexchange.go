@@ -12,7 +12,10 @@ const BifrostContextKeyHTTPExchangeObserver BifrostContextKey = "bifrost-http-ex
 type HTTPExchangeObserverFactory func() HTTPExchangeObserver
 
 // HTTPExchangeObserver receives body bytes, never credentials in headers or URLs.
-// Bodies retain Content-Encoding; HTTP transfer framing has been removed. A nil
+// Bodies retain Content-Encoding; HTTP transfer framing has been removed. One
+// exception: on DoHTTPRequest's net/http path, when the request sets no
+// Accept-Encoding, net/http negotiates gzip and decodes it itself, so that
+// response arrives decoded with an empty contentEncoding. A nil
 // request body means an unobserved streaming upload; an empty slice means empty.
 // Response may be called repeatedly as a stream is read, including once with nil
 // data when its headers arrive. Callbacks for one attempt are serialized; Done
