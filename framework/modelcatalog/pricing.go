@@ -50,7 +50,7 @@ func (mc *ModelCatalog) naceListingPrice(model string, sources schemas.ListingSo
 	allExplicit := true
 	differentTargets := false
 	for i, source := range sources {
-		target := cmp.Or(source.CanonicalSlug, source.WireAlias, model)
+		target := strings.ToLower(cmp.Or(source.CanonicalSlug, source.WireAlias, model))
 		if i == 0 {
 			firstTarget = target
 		}
@@ -65,10 +65,11 @@ func (mc *ModelCatalog) naceListingPrice(model string, sources schemas.ListingSo
 				break
 			}
 		}
-		if resolved == "" || (i > 0 && !strings.EqualFold(resolved, firstName)) {
+		rowName := strings.ToLower(resolved)
+		if rowName == "" || (i > 0 && rowName != firstName) {
 			return nil
 		}
-		firstName = resolved
+		firstName = rowName
 		allExplicit = allExplicit && resolved == source.ConfiguredName
 	}
 	if differentTargets && !allExplicit {
@@ -77,29 +78,45 @@ func (mc *ModelCatalog) naceListingPrice(model string, sources schemas.ListingSo
 	return price
 }
 
-// NaceModelDetailsPricing uses the selected keys' listings first, then their
-// configured aliases for management rows without live discovery metadata.
-func (mc *ModelCatalog) NaceModelDetailsPricing(model string, unfiltered bool, keys []string) *PricingEntry {
-	sources := mc.live.ListingPricing(schemas.Nace, unfiltered, keys, model)
-	if len(sources) > 0 {
-		return mc.naceListingPrice(model, sources)
-	}
-	if len(keys) == 0 {
-		if owner, ok := mc.ResolveAlias(schemas.Nace, model); ok {
-			sources = schemas.ListingSources{naceAliasPrice(&owner.Config)}
+// NaceModelDetailsPricing captures the keys and discovery state once for a
+// details page. A completed listing is authoritative about its own models.
+// A key still awaiting discovery contributes its configured pricing identity.
+func (mc *ModelCatalog) NaceModelDetailsPricing(unfiltered bool, keys []string) func(string) *PricingEntry {
+	listings := mc.live.PricingByKey(schemas.Nace, unfiltered, keys)
+	var configured, undiscovered []KeyConfigEntry
+	for _, key := range mc.KeyConfigEntries(schemas.Nace) {
+		if !key.Enabled || (len(keys) > 0 && !slices.Contains(keys, key.KeyID)) {
+			continue
 		}
-	} else {
-		for _, id := range keys {
-			key, ok := mc.keyconf.EntryFor(schemas.Nace, id)
-			if ok && key.Enabled && key.Allowed.IsAllowed(model) && !key.Blacklisted.IsBlocked(model) {
+		configured = append(configured, key)
+		if _, ok := listings[key.KeyID]; !ok {
+			undiscovered = append(undiscovered, key)
+		}
+	}
+	return func(model string) *PricingEntry {
+		var sources schemas.ListingSources
+		for _, listing := range listings {
+			if len(sources) == 0 {
+				sources = listing[model]
+			} else {
+				sources = sources.With(listing[model])
+			}
+		}
+		fallback := undiscovered
+		if len(sources) == 0 {
+			// Static and backfilled management rows may have no live publisher.
+			fallback = configured
+		}
+		for _, key := range fallback {
+			if key.Allowed.IsAllowed(model) && !key.Blacklisted.IsBlocked(model) {
 				sources = sources.With(schemas.ListingSources{naceAliasPrice(key.Aliases.ResolveConfig(model))})
 			}
 		}
+		if len(sources) == 0 {
+			return mc.GetPricingEntryForModel(model, schemas.Nace)
+		}
+		return mc.naceListingPrice(model, sources)
 	}
-	if len(sources) == 0 {
-		return mc.GetPricingEntryForModel(model, schemas.Nace)
-	}
-	return mc.naceListingPrice(model, sources)
 }
 
 func naceAliasPrice(alias *schemas.AliasConfig) schemas.ListingPricing {

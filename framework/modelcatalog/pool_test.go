@@ -793,8 +793,12 @@ func TestLiveCanonicalSlugsFollowKeyListings(t *testing.T) {
 	expect := func(keys []string, unfiltered bool, want map[string]string) {
 		t.Helper()
 		got := make(map[string]string)
+		listings := mc.live.PricingByKey(schemas.Nace, unfiltered, keys)
 		for _, id := range []string{"drex-latest", "my-drex", "foreign"} {
-			sources := mc.live.ListingPricing(schemas.Nace, unfiltered, keys, id)
+			var sources schemas.ListingSources
+			for _, index := range listings {
+				sources = sources.With(index[id])
+			}
 			if len(sources) == 1 && sources[0].CanonicalSlug != "" {
 				got[id] = sources[0].CanonicalSlug
 			}
