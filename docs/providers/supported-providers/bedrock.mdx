@@ -614,7 +614,7 @@ resp, err := client.ChatCompletionRequest(schemas.NewBifrostContext(ctx, schemas
 - `performanceConfig` - Performance optimization with `latency` ("optimized" or "standard")
 - `additionalModelRequestFieldPaths` - Pass-through for model-specific fields not in standard schema
 - `promptVariables` - Variables for prompt templates (if using prompt caching)
-- `requestMetadata` - Custom metadata for request tracking
+- `requestMetadata` - Custom metadata for request tracking. Bedrock Converse requests can also set it with `x-bf-bedrock-metadata-<key>: <value>` headers, which other providers never receive; keys are stored in lower case. AWS allows 16 entries of letters, digits, whitespace and `:_@$#=/+,-.`, up to 256 characters each. Header entries that break these limits are skipped, and a body value wins over a header with the same key. With `x-bf-passthrough-extra-params` enabled, a merged body map can take the total above 16.
 
 ### Selective Guardrail Evaluation
 

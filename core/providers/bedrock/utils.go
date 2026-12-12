@@ -1507,6 +1507,73 @@ func applyBedrockExtraParams(extraParams map[string]interface{}, bedrockReq *Bed
 	return nil
 }
 
+// requestMetadataHeaderPrefix marks request headers copied into Converse requestMetadata,
+// e.g. "x-bf-bedrock-metadata-tenant: acme" becomes {"tenant": "acme"}.
+const requestMetadataHeaderPrefix = "x-bf-bedrock-metadata-"
+
+// Bedrock rejects the whole request when requestMetadata breaks these limits.
+const maxRequestMetadataEntries = 16
+
+var requestMetadataPattern = regexp.MustCompile(`^[a-zA-Z0-9\s:_@$#=/+,\-.]{0,256}$`)
+
+// applyHeaderRequestMetadata adds x-bf-bedrock-metadata-* request headers to requestMetadata.
+// Unlike extra_params, the headers reach only Bedrock, so callers that route to other
+// providers first can tag invocation logs without the opt-in passthrough merge. Entries
+// set through extra_params win, and entries Bedrock would reject are skipped so a
+// caller's tag never fails the request.
+func applyHeaderRequestMetadata(ctx *schemas.BifrostContext, bedrockReq *BedrockConverseRequest) {
+	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
+	keys := make([]string, 0)
+	for header := range headers {
+		if key, ok := strings.CutPrefix(header, requestMetadataHeaderPrefix); ok && key != "" {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	slices.Sort(keys)
+	// The body map can belong to the caller, so header entries go into a copy.
+	metadata := maps.Clone(bedrockReq.RequestMetadata)
+	if metadata == nil {
+		metadata = make(map[string]string, len(keys))
+	}
+	// Passthrough ingress keeps requestMetadata as json.RawMessage. Only now, with headers
+	// present, is it merged here; otherwise it stays in ExtraParams for the passthrough merge.
+	// ExtraParams is a per-request copy, so deleting from it is safe.
+	if raw, ok := bedrockReq.ExtraParams["requestMetadata"].(json.RawMessage); ok {
+		var decoded map[string]interface{}
+		if sonic.Unmarshal(raw, &decoded) == nil {
+			// A JSON null decodes to a nil map; dropping it keeps it from erasing header entries.
+			if body, ok := schemas.SafeExtractStringMap(decoded); ok || decoded == nil {
+				maps.Copy(metadata, body)
+				delete(bedrockReq.ExtraParams, "requestMetadata")
+			}
+		}
+	}
+	for _, key := range keys {
+		if len(metadata) >= maxRequestMetadataEntries {
+			break
+		}
+		value := headers[requestMetadataHeaderPrefix+key]
+		if _, exists := metadata[key]; exists || !requestMetadataPattern.MatchString(key) || !requestMetadataPattern.MatchString(value) {
+			continue
+		}
+		metadata[key] = value
+	}
+	if len(metadata) > 0 {
+		bedrockReq.RequestMetadata = metadata
+	}
+}
+
+// withHeaderRequestMetadata applies x-bf-bedrock-metadata-* headers to a built Converse request.
+func withHeaderRequestMetadata(ctx *schemas.BifrostContext, bedrockReq *BedrockConverseRequest, err error) (*BedrockConverseRequest, error) {
+	if err == nil {
+		applyHeaderRequestMetadata(ctx, bedrockReq)
+	}
+	return bedrockReq, err
+}
+
 func setOutputConfigField(fields *schemas.OrderedMap, key string, value any) {
 	if fields == nil {
 		return
@@ -2131,25 +2198,21 @@ func bedrockTopLevelCacheControl(extraParams map[string]interface{}) *schemas.Ca
 	return cc
 }
 
-// converseLiftedParams are the extra params the Converse converters move into typed request
-// fields (stop, applyBedrockExtraParams) and then delete from the extra params they merge.
-var converseLiftedParams = [...]string{"stop", "guardrailConfig", "additionalModelRequestFieldPaths",
-	"additionalModelResponseFieldPaths", "performanceConfig", "promptVariables", "requestMetadata"}
+// converseConsumedParams are the extra params the Converse converters remove from their map:
+// the two withoutConverseOnlyParams drops, "stop" (Responses), and those applyBedrockExtraParams
+// and applyHeaderRequestMetadata lift into the typed request.
+var converseConsumedParams = []string{
+	"cache_control", "safeguards", "stop", "guardrailConfig", "additionalModelRequestFieldPaths",
+	"additionalModelResponseFieldPaths", "performanceConfig", "promptVariables", "requestMetadata",
+}
 
 // withoutConverseOnlyParams returns extraParams minus the keys Converse has no slot for:
 // "cache_control" (turned into a cachePoint by the caller) and "safeguards" (a request that
-// reaches Converse was gated off InvokeModel, and Bedrock rejects the field there). It clones
-// when one of them, or a key the converters lift and delete (converseLiftedParams), is present:
-// the map belongs to the Bifrost request, which retries, fallbacks and key selection convert
-// again, so it is never written.
+// reaches Converse was gated off InvokeModel, and Bedrock rejects the field there). The map
+// belongs to the Bifrost request, which retries and fallbacks reuse, so it is cloned when it
+// holds any key conversion removes and returned as is when there is nothing to remove.
 func withoutConverseOnlyParams(extraParams map[string]interface{}) map[string]interface{} {
-	_, hasCacheControl := extraParams["cache_control"]
-	_, hasSafeguards := extraParams["safeguards"]
-	lifted := false
-	for i := 0; !lifted && i < len(converseLiftedParams); i++ {
-		_, lifted = extraParams[converseLiftedParams[i]]
-	}
-	if !hasCacheControl && !hasSafeguards && !lifted {
+	if !slices.ContainsFunc(converseConsumedParams, func(key string) bool { _, ok := extraParams[key]; return ok }) {
 		return extraParams
 	}
 	out := maps.Clone(extraParams)

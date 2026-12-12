@@ -488,8 +488,9 @@ func BenchmarkToBedrockResponsesRequestTopLevelCacheControl(b *testing.B) {
 }
 
 // BenchmarkToBedrockChatCompletionRequestConverseOnlyParams measures the chat Converse builder's
-// extra-param copy. "absent" is the common case and must not allocate more than before; a request
-// carrying cache_control, safeguards or both pays one ExtraParams clone.
+// extra-param copy. "unconsumed" holds no key conversion removes and is passed through without a
+// copy; a request carrying cache_control, safeguards, requestMetadata or another removed key pays
+// one ExtraParams clone.
 func BenchmarkToBedrockChatCompletionRequestConverseOnlyParams(b *testing.B) {
 	safeguards := json.RawMessage(`[{"type":"dangerous_tool_use","classifier_context":{}}]`)
 	build := func(extra map[string]interface{}) *schemas.BifrostChatRequest {
@@ -507,7 +508,8 @@ func BenchmarkToBedrockChatCompletionRequestConverseOnlyParams(b *testing.B) {
 		name  string
 		extra func() map[string]interface{}
 	}{
-		{"absent", func() map[string]interface{} {
+		{"unconsumed", func() map[string]interface{} { return map[string]interface{}{"other": true} }},
+		{"requestMetadata", func() map[string]interface{} {
 			return map[string]interface{}{"requestMetadata": map[string]string{"k": "v"}}
 		}},
 		{"cache_control", func() map[string]interface{} {
