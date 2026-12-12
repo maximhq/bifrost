@@ -157,6 +157,8 @@ if [ -n "$BIFROST_BINARY" ]; then
     boot_clean_bifrost "$BIFROST_BINARY" "$PORT" || exit 1
     BIFROST_BASE_URL="http://127.0.0.1:$PORT"
     cmd+=(--env-var "wiring_disposable_gateway=1")
+    # The local WebSocket fixture and the disposable gateway share a loopback interface.
+    cmd=(node "$SCRIPT_DIR/../lib/prisma-routing.mjs" "$PORT" "${cmd[@]}")
 fi
 if [ -n "${BIFROST_BASE_URL:-}" ]; then
     cmd+=(--env-var "base_url=$BIFROST_BASE_URL")
