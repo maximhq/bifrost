@@ -396,6 +396,19 @@
         "default_request_timeout_in_seconds": 300
       }
     },
+    "saladcloud": {
+      "send_back_raw_request": true,
+      "keys": [
+        {
+          "name": "SaladCloud API Key",
+          "value": "env.SALAD_CLOUD_API_KEY",
+          "weight": 1,
+          "models": [
+            "qwen3.6-35b-a3b"
+          ]
+        }
+      ]
+    },
     "parasail": {
       "send_back_raw_request": true,
       "send_back_raw_response": true,

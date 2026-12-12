@@ -1,3 +1,5 @@
+- **Salad AI Gateway Configuration**: Added `saladcloud` to the generated transport configuration schema.
+
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security

@@ -758,6 +758,34 @@ test.describe("Providers", () => {
       expect(saved?.cloudflare_key_config?.account_id?.value).toBe(accountId);
     });
 
+    test("should add SaladCloud from the provider list and save a key", async ({
+      providersPage,
+      page,
+    }) => {
+      const provider = "saladcloud";
+      if (!(await providersPage.providerExists(provider))) {
+        await providersPage.addKnownProviderFromDropdown(provider);
+        createdProviders.push(provider);
+      }
+      await expect(providersPage.getProviderItem(provider)).toBeVisible();
+      await providersPage.selectProvider(provider);
+
+      const keyData = createProviderKeyData({
+        name: `SaladCloud-Key-${Date.now()}`,
+        value: "e2e-saladcloud-placeholder",
+      });
+      createdKeys.push({ provider, keyName: keyData.name });
+      await providersPage.addKey(keyData);
+      expect(await providersPage.keyExists(keyData.name)).toBe(true);
+
+      const response = await page.request.get("/api/providers/saladcloud/keys");
+      expect(response.ok()).toBe(true);
+      const body = (await response.json()) as {
+        keys: { name: string; models?: string[] }[];
+      };
+      expect(body.keys.find((key) => key.name === keyData.name)?.models).toEqual(["*"]);
+    });
+
     test("should add MachGen from the provider list and save a key", async ({
       providersPage,
       page,
