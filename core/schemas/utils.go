@@ -2333,6 +2333,11 @@ func IsNovaModel(model string) bool {
 	return strings.Contains(model, "nova")
 }
 
+// IsAmazonErgoModel checks if the model is Amazon Ergo, with or without a region prefix.
+func IsAmazonErgoModel(model string) bool {
+	return strings.Contains(strings.ToLower(model), "amazon.ergo")
+}
+
 func IsNova2Model(model string) bool {
 	return strings.Contains(model, "nova-2") && (strings.Contains(model, "lite") || strings.Contains(model, "sonic"))
 }
