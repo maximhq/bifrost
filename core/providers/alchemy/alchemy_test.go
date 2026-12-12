@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -194,6 +196,7 @@ const (
 	alchemyChatBody       = `{"id":"chatcmpl-3f2a9c1e7b4d4e0a9c8b6d5e4f3a2b1c","object":"chat.completion","created":1793393094,"model":"zai-org/GLM-5.3","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok","reasoning_content":"step 1","reasoning":"step 1"}}],"usage":{"prompt_tokens":9,"completion_tokens":10,"total_tokens":19,"prompt_tokens_details":{"cached_tokens":4},"completion_tokens_details":{"reasoning_tokens":5}}}`
 	alchemyCompletionBody = `{"id":"cmpl-4a5b6c7d8e9f40a1b2c3d4e5f6a7b8c9","object":"text_completion","created":1793393094,"model":"zai-org/GLM-5.3","choices":[{"index":0,"text":" there was a GPU.","finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":5,"total_tokens":9}}`
 	alchemyResponseBody   = `{"id":"resp_9b1c2d3e4f5a46b7a8c9d0e1f2a3b4c5","object":"response","status":"completed","model":"zai-org/GLM-5.3","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello!"}]}],"usage":{"input_tokens":9,"output_tokens":10,"total_tokens":19,"input_tokens_details":{"cached_tokens":0}}}`
+	alchemyDecisionBody   = `{"model":"alchemy/systemone-v1","answers":{"large":{"type":"noul","noul":0.92},"tier":{"type":"choice","choice":"enterprise","confidence":0.88,"probabilities":{"starter":0.12,"enterprise":0.88}},"quality":{"type":"score","score":2.4,"probabilities":{"0":0.1,"1":0.2,"2":0.4,"3":0.3}}},"usage":{"input_tokens":42,"output_tokens":0,"input_tokens_details":{"cached_tokens":18}}}`
 )
 
 func TestAlchemyDefaultBaseURL(t *testing.T) {
@@ -614,6 +617,226 @@ func TestAlchemyTranscription(t *testing.T) {
 	}
 }
 
+func alchemyDecisionQuestions() []schemas.DecisionQuestion {
+	return []schemas.DecisionQuestion{
+		{
+			Type:         schemas.DecisionTypePredicate,
+			Name:         schemas.Ptr("large"),
+			Instructions: schemas.NewDecisionText("Is the invoice total above 1000?"),
+		},
+		{
+			Type:         schemas.DecisionTypeChoice,
+			Name:         schemas.Ptr("tier"),
+			Instructions: schemas.NewDecisionText("Customer tier"),
+			Choices: []schemas.DecisionChoice{
+				{Value: schemas.DecisionScalar{Str: schemas.Ptr("starter")}, Description: schemas.NewDecisionText("Small plan")},
+				{Value: schemas.DecisionScalar{Str: schemas.Ptr("enterprise")}, Description: schemas.NewDecisionText("Enterprise plan")},
+			},
+		},
+		{
+			Type:         schemas.DecisionTypeScore,
+			Name:         schemas.Ptr("quality"),
+			Instructions: schemas.NewDecisionText("Rate clarity"),
+			Levels: []schemas.DecisionLevel{
+				{Label: "0", Description: schemas.NewDecisionText("Poor")},
+				{Label: "1", Description: schemas.NewDecisionText("Fair")},
+				{Label: "2", Description: schemas.NewDecisionText("Good")},
+				{Label: "3", Description: schemas.NewDecisionText("Excellent")},
+			},
+		},
+	}
+}
+
+func TestAlchemyDecisionRequestAndResponse(t *testing.T) {
+	provider, captured := newMockAlchemy(t, map[string]http.HandlerFunc{
+		"POST /v1/systemone": jsonResponse(alchemyDecisionBody),
+	})
+
+	req := &schemas.BifrostDecisionRequest{
+		Provider: schemas.Alchemy,
+		Model:    "alchemy/systemone-v1",
+		Input: schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{
+			{Role: "user", Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+				{Type: schemas.DecisionInputPartTypeText, Text: schemas.NewDecisionText("Invoice total is 1250.")},
+				{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("https://example.com/invoice.png")},
+				{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("data:image/png;base64,iVBORw0KGgo=")},
+			}}},
+		}},
+		Questions: alchemyDecisionQuestions(),
+	}
+
+	resp, err := provider.Decision(testContext(t), testKey(), req)
+	if err != nil {
+		t.Fatalf("Decision: %v", llmtests.GetErrorMessage(err))
+	}
+
+	reqs := captured()
+	if len(reqs) != 1 || reqs[0].method != http.MethodPost || reqs[0].path != "/v1/systemone" || reqs[0].auth != "Bearer alch_test_key" {
+		t.Fatalf("unexpected decision request: %+v", reqs)
+	}
+	body := reqs[0].bodyJSON
+	if body["model"] != "alchemy/systemone-v1" {
+		t.Errorf("model = %v, want alchemy/systemone-v1", body["model"])
+	}
+	if streamVal, exists := body["stream"]; !exists || streamVal != false {
+		t.Errorf("stream = %v (exists=%v), want false", streamVal, exists)
+	}
+	wantImages := []any{"https://example.com/invoice.png", "data:image/png;base64,iVBORw0KGgo="}
+	if !reflect.DeepEqual(body["images"], wantImages) {
+		t.Errorf("images = %#v, want %#v", body["images"], wantImages)
+	}
+	if _, ok := body["state"].([]any); !ok {
+		t.Errorf("expected array state for message input, got %T (%#v)", body["state"], body["state"])
+	}
+	questions, ok := body["questions"].(map[string]any)
+	if !ok || len(questions) != 3 {
+		t.Fatalf("expected 3 named questions, got %#v", body["questions"])
+	}
+	if qLarge, _ := questions["large"].(map[string]any); qLarge["type"] != "noul" {
+		t.Errorf("large question = %#v, want type noul", qLarge)
+	}
+
+	// Verify response mapping for noul, choice, score, and cached token usage.
+	if len(resp.Answers) != 3 {
+		t.Fatalf("expected 3 answers, got %d", len(resp.Answers))
+	}
+	if resp.Answers[0].Type != schemas.DecisionTypePredicate || resp.Answers[0].Probability == nil || *resp.Answers[0].Probability != 0.92 {
+		t.Errorf("noul answer = %+v", resp.Answers[0])
+	}
+	if resp.Answers[1].Type != schemas.DecisionTypeChoice || resp.Answers[1].Choice == nil || resp.Answers[1].Choice.Str == nil || *resp.Answers[1].Choice.Str != "enterprise" {
+		t.Errorf("choice answer = %+v", resp.Answers[1])
+	}
+	if resp.Answers[1].Confidence == nil || *resp.Answers[1].Confidence != 0.88 || len(resp.Answers[1].Probabilities) != 2 {
+		t.Errorf("choice confidence/probabilities = %+v", resp.Answers[1])
+	}
+	if resp.Answers[2].Type != schemas.DecisionTypeScore || resp.Answers[2].Score == nil || *resp.Answers[2].Score != 2.4 || len(resp.Answers[2].Probabilities) != 4 {
+		t.Errorf("score answer = %+v", resp.Answers[2])
+	}
+	if resp.Usage == nil || resp.Usage.PromptTokens != 42 || resp.Usage.CompletionTokens != 0 || resp.Usage.TotalTokens != 42 {
+		t.Errorf("usage = %+v", resp.Usage)
+	}
+	if resp.Usage.PromptTokensDetails == nil || resp.Usage.PromptTokensDetails.CachedReadTokens != 18 {
+		t.Errorf("cached tokens = %+v, want 18", resp.Usage.PromptTokensDetails)
+	}
+}
+
+func TestAlchemyDecisionRejectsUnsupportedInputs(t *testing.T) {
+	provider, captured := newMockAlchemy(t, nil)
+
+	tooManyImages := slices.Repeat([]schemas.DecisionInputPart{
+		{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("https://example.com/x.png")},
+	}, 121)
+
+	cases := []struct {
+		name    string
+		req     *schemas.BifrostDecisionRequest
+		wantErr string
+	}{
+		{
+			name: "empty input",
+			req: &schemas.BifrostDecisionRequest{
+				Provider:  schemas.Alchemy,
+				Model:     "m",
+				Questions: alchemyDecisionQuestions()[:1],
+			},
+			wantErr: "decision input is required",
+		},
+		{
+			name: "image by reference",
+			req: &schemas.BifrostDecisionRequest{
+				Provider: schemas.Alchemy,
+				Model:    "m",
+				Input: schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{
+					Role: "user",
+					Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+						{Type: schemas.DecisionInputPartTypeImage, ID: schemas.Ptr("img1"), Data: schemas.DecisionData{File: []byte{0x89, 'P', 'N', 'G'}}},
+					}},
+				}}},
+				Questions: alchemyDecisionQuestions()[:1],
+			},
+			wantErr: "image sent by reference",
+		},
+		{
+			name: "121 images",
+			req: &schemas.BifrostDecisionRequest{
+				Provider: schemas.Alchemy,
+				Model:    "m",
+				Input: schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{
+					Role:    "user",
+					Content: schemas.DecisionInputContent{Parts: tooManyImages},
+				}}},
+				Questions: alchemyDecisionQuestions()[:1],
+			},
+			wantErr: "at most 120 per request",
+		},
+		{
+			name: "box question",
+			req: &schemas.BifrostDecisionRequest{
+				Provider:  schemas.Alchemy,
+				Model:     "m",
+				Input:     schemas.DecisionInput{Text: schemas.Ptr("state")},
+				Questions: []schemas.DecisionQuestion{{Type: schemas.DecisionTypeBox, Name: schemas.Ptr("b")}},
+			},
+			wantErr: "does not support",
+		},
+		{
+			name: "score with 11 levels",
+			req: &schemas.BifrostDecisionRequest{
+				Provider: schemas.Alchemy,
+				Model:    "m",
+				Input:    schemas.DecisionInput{Text: schemas.Ptr("state")},
+				Questions: []schemas.DecisionQuestion{{
+					Type:   schemas.DecisionTypeScore,
+					Name:   schemas.Ptr("s"),
+					Levels: make([]schemas.DecisionLevel, 11),
+				}},
+			},
+			wantErr: "accepts 1 to 10",
+		},
+		{
+			name: "stream true in extra_params",
+			req: &schemas.BifrostDecisionRequest{
+				Provider:    schemas.Alchemy,
+				Model:       "m",
+				Input:       schemas.DecisionInput{Text: schemas.Ptr("state")},
+				Questions:   alchemyDecisionQuestions()[:1],
+				ExtraParams: map[string]any{"stream": true},
+			},
+			wantErr: "does not support streaming",
+		},
+		{
+			name: "audio input part",
+			req: &schemas.BifrostDecisionRequest{
+				Provider: schemas.Alchemy,
+				Model:    "m",
+				Input: schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{
+					Role:    "user",
+					Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{{Type: "input_audio"}}},
+				}}},
+				Questions: alchemyDecisionQuestions()[:1],
+			},
+			wantErr: `"input_audio"`,
+		},
+	}
+
+	for _, tc := range cases {
+		_, err := provider.Decision(testContext(t), testKey(), tc.req)
+		if err == nil || err.StatusCode == nil || *err.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: want 400, got %+v", tc.name, err)
+			continue
+		}
+		if err.Error == nil || err.Error.Type == nil || *err.Error.Type != "invalid_request_error" || err.ExtraFields.ErrorType != schemas.ErrorTypeCallerInvalidRequest {
+			t.Errorf("%s: want caller invalid_request_error, got %+v / %q", tc.name, err.Error, err.ExtraFields.ErrorType)
+		}
+		if !strings.Contains(err.Error.Message, tc.wantErr) {
+			t.Errorf("%s: error %q does not contain %q", tc.name, err.Error.Message, tc.wantErr)
+		}
+	}
+	if len(captured()) != 0 {
+		t.Fatalf("rejected decision requests must not hit upstream, got %d", len(captured()))
+	}
+}
+
 func TestAlchemyErrorMapping402And429RetryAfter(t *testing.T) {
 	t.Run("402 payment_required", func(t *testing.T) {
 		provider, _ := newMockAlchemy(t, map[string]http.HandlerFunc{
@@ -743,5 +966,25 @@ func TestAlchemyUnsupportedOperations(t *testing.T) {
 	}
 	if len(captured()) != 0 {
 		t.Errorf("unsupported operations must not call upstream, got %d requests", len(captured()))
+	}
+}
+
+func BenchmarkToAlchemyDecisionRequest(b *testing.B) {
+	req := &schemas.BifrostDecisionRequest{
+		Provider: schemas.Alchemy,
+		Model:    "alchemy/systemone-v1",
+		Input: schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{
+			{Role: "user", Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+				{Type: schemas.DecisionInputPartTypeText, Text: schemas.NewDecisionText("Invoice total is 1250.")},
+				{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("https://example.com/invoice.png")},
+			}}},
+		}},
+		Questions: alchemyDecisionQuestions(),
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := alchemy.ToAlchemyDecisionRequest(req); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
