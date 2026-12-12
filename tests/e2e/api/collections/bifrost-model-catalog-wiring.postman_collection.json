@@ -267,7 +267,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -513,7 +513,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -655,7 +655,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -901,7 +901,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -1043,7 +1043,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -1185,7 +1185,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -1476,7 +1476,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -1609,7 +1609,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -1855,7 +1855,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -1986,7 +1986,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = true;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -2232,7 +2232,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -2654,7 +2654,7 @@
                   "  var expectAbsentVars = [\"bl_target_openai\"];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = true;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -2945,7 +2945,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -3191,7 +3191,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -3790,7 +3790,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -4036,7 +4036,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -4178,7 +4178,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -4424,7 +4424,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -4566,7 +4566,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -4708,7 +4708,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -4999,7 +4999,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -5132,7 +5132,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -5378,7 +5378,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -5509,7 +5509,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = true;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -5755,7 +5755,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -6177,7 +6177,7 @@
                   "  var expectAbsentVars = [\"bl_target_anthropic\"];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = true;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -6468,7 +6468,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -6714,7 +6714,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -7313,7 +7313,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -7559,7 +7559,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -7701,7 +7701,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -7947,7 +7947,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -8089,7 +8089,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -8231,7 +8231,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -8522,7 +8522,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -8655,7 +8655,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -8901,7 +8901,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -9032,7 +9032,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = true;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -9278,7 +9278,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -9700,7 +9700,7 @@
                   "  var expectAbsentVars = [\"bl_target_gemini\"];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = true;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -9991,7 +9991,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -10237,7 +10237,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -10858,7 +10858,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = true;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -11104,7 +11104,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -11350,7 +11350,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = true;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -11491,7 +11491,7 @@
                   "  var expectAbsentVars = [];",
                   "  var expectEmpty = false;",
                   "  var expectNonEmpty = false;",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -11584,6 +11584,1066 @@
                     "api",
                     "providers",
                     "catwiring-list-models-disabled-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "decisions=true follows a saved supports_decisions on a custom Gemini provider",
+      "description": "A custom Gemini provider whose key allows gemini-2.5-flash does not list it with decisions=true. A saved datasheet entry for the provider's own name with supports_decisions=true lists it; updated to supports_decisions=false it is gone again, while the unfiltered read keeps it.",
+      "item": [
+        {
+          "id": "catwiring-dec-gemini-sheet-01-add-provider",
+          "name": "01. add provider [dec-gemini-sheet]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete datasheet override [dec-gemini-sheet]\";",
+                  "pm.test(\"01. add provider [dec-gemini-sheet]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-dec-gemini-sheet-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"gemini\",\"is_key_less\":false}}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-dec-gemini-sheet-02-add-key",
+          "name": "02. add key k1 [dec-gemini-sheet]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete datasheet override [dec-gemini-sheet]\";",
+                  "pm.test(\"02. add key k1 [dec-gemini-sheet]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-dec-gemini-sheet-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-dec-gemini-sheet-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"dec-gemini-sheet-k1-{{run_id}}\",\"name\":\"catwiring-mc-dec-gemini-sheet-k1-{{run_id}}\",\"value\":\"env.GEMINI_API_KEY\",\"models\":[\"gemini-2.5-flash\"],\"enabled\":true}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-dec-gemini-sheet-03-assert-models",
+          "name": "03. model listed without the decisions filter [dec-gemini-sheet]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete datasheet override [dec-gemini-sheet]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-dec-gemini-sheet-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [\"gemini-2.5-flash\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"03. model listed without the decisions filter [dec-gemini-sheet]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"03. model listed without the decisions filter [dec-gemini-sheet]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-dec-gemini-sheet-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-dec-gemini-sheet-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-dec-gemini-sheet-04-assert-models",
+          "name": "04. decisions=true leaves out a model with no supports_decisions [dec-gemini-sheet]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 1000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete datasheet override [dec-gemini-sheet]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-dec-gemini-sheet-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [\"gemini-2.5-flash\"];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. decisions=true leaves out a model with no supports_decisions [dec-gemini-sheet]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. decisions=true leaves out a model with no supports_decisions [dec-gemini-sheet]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-dec-gemini-sheet-{{run_id}}&limit=1000&decisions=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-dec-gemini-sheet-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                },
+                {
+                  "key": "decisions",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-dec-gemini-sheet-05-save-datasheet-override",
+          "name": "05. save supports_decisions=true for the provider's model [dec-gemini-sheet]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete datasheet override [dec-gemini-sheet]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('save datasheet override status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.override || !body.override.id) { throw new Error('no override id in ' + pm.response.text()); }",
+                  "  pm.collectionVariables.set('dsoid_dec-gemini-sheet', body.override.id);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"05. save supports_decisions=true for the provider's model [dec-gemini-sheet]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/models/datasheet/overrides",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "datasheet",
+                "overrides"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-dec-gemini-sheet-{{run_id}}\",\"model\":\"gemini-2.5-flash\",\"mode\":\"chat\",\"is_custom\":true,\"params_patch\":{\"supports_decisions\":true}}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-dec-gemini-sheet-06-assert-models",
+          "name": "06. decisions=true lists the model once supports_decisions=true [dec-gemini-sheet]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete datasheet override [dec-gemini-sheet]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-dec-gemini-sheet-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [\"gemini-2.5-flash\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. decisions=true lists the model once supports_decisions=true [dec-gemini-sheet]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. decisions=true lists the model once supports_decisions=true [dec-gemini-sheet]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-dec-gemini-sheet-{{run_id}}&limit=1000&decisions=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-dec-gemini-sheet-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                },
+                {
+                  "key": "decisions",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-dec-gemini-sheet-07-save-datasheet-override",
+          "name": "07. update to supports_decisions=false [dec-gemini-sheet]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete datasheet override [dec-gemini-sheet]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('save datasheet override status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.override || !body.override.id) { throw new Error('no override id in ' + pm.response.text()); }",
+                  "  pm.collectionVariables.set('dsoid_dec-gemini-sheet', body.override.id);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"07. update to supports_decisions=false [dec-gemini-sheet]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/models/datasheet/overrides",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "datasheet",
+                "overrides"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-dec-gemini-sheet-{{run_id}}\",\"model\":\"gemini-2.5-flash\",\"mode\":\"chat\",\"is_custom\":true,\"params_patch\":{\"supports_decisions\":false}}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-dec-gemini-sheet-08-assert-models",
+          "name": "08. decisions=true leaves the model out once supports_decisions=false [dec-gemini-sheet]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete datasheet override [dec-gemini-sheet]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-dec-gemini-sheet-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [\"gemini-2.5-flash\"];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"08. decisions=true leaves the model out once supports_decisions=false [dec-gemini-sheet]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"08. decisions=true leaves the model out once supports_decisions=false [dec-gemini-sheet]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-dec-gemini-sheet-{{run_id}}&limit=1000&decisions=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-dec-gemini-sheet-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                },
+                {
+                  "key": "decisions",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-dec-gemini-sheet-09-assert-models",
+          "name": "09. the unfiltered read still lists it [dec-gemini-sheet]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 1000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete datasheet override [dec-gemini-sheet]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-dec-gemini-sheet-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [\"gemini-2.5-flash\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. the unfiltered read still lists it [dec-gemini-sheet]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. the unfiltered read still lists it [dec-gemini-sheet]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-dec-gemini-sheet-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-dec-gemini-sheet-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "catwiring-dec-gemini-sheet-cleanup-datasheet-override",
+              "name": "cleanup: delete datasheet override [dec-gemini-sheet]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var cleanupReq = \"cleanup: delete provider [dec-gemini-sheet]\";",
+                      "function assertNow() {",
+                      "  if ([200, 204, 404].indexOf(pm.response.code) < 0) { throw new Error('cleanup status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                      "}",
+                      "var ok = true, errMsg = '';",
+                      "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                      "pm.test(\"cleanup: delete datasheet override [dec-gemini-sheet]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                      "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/models/datasheet/overrides/{{dsoid_dec-gemini-sheet}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "models",
+                    "datasheet",
+                    "overrides",
+                    "{{dsoid_dec-gemini-sheet}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "catwiring-dec-gemini-sheet-cleanup",
+              "name": "cleanup: delete provider [dec-gemini-sheet]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [dec-gemini-sheet]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-dec-gemini-sheet-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-dec-gemini-sheet-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Decision marker on a key alias follows every serving key",
+      "description": "A custom Gemini provider allowing decisions has a chat key mapping judge to gemini-3-flash and, added last, a decision key mapping judge and sole-judge to gemini-decision-1. GET /v1/models lists judge without the decisions output modality and sole-judge with it.",
+      "item": [
+        {
+          "id": "catwiring-dec-alias-keys-01-add-provider",
+          "name": "01. add provider [dec-alias-keys]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [dec-alias-keys]\";",
+                  "pm.test(\"01. add provider [dec-alias-keys]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-dec-alias-keys-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"gemini\",\"is_key_less\":false,\"allowed_requests\":{\"list_models\":true,\"decisions\":true}}}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-dec-alias-keys-02-add-key",
+          "name": "02. add key chat [dec-alias-keys]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [dec-alias-keys]\";",
+                  "pm.test(\"02. add key chat [dec-alias-keys]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-dec-alias-keys-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-dec-alias-keys-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"dec-alias-keys-chat-{{run_id}}\",\"name\":\"catwiring-mc-dec-alias-keys-chat-{{run_id}}\",\"value\":\"env.GEMINI_API_KEY\",\"models\":[\"judge\"],\"enabled\":true,\"aliases\":{\"judge\":\"gemini-3-flash\"}}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-dec-alias-keys-03-add-key",
+          "name": "03. add key decision [dec-alias-keys]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [dec-alias-keys]\";",
+                  "pm.test(\"03. add key decision [dec-alias-keys]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-dec-alias-keys-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-dec-alias-keys-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"dec-alias-keys-decision-{{run_id}}\",\"name\":\"catwiring-mc-dec-alias-keys-decision-{{run_id}}\",\"value\":\"env.GEMINI_API_KEY\",\"models\":[\"*\"],\"enabled\":true,\"aliases\":{\"judge\":\"gemini-decision-1\",\"sole-judge\":\"gemini-decision-1\"}}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-dec-alias-keys-04-assert-decision-modalities",
+          "name": "04. an alias one serving key maps to a chat model stays unmarked; one every key maps to a decision model is marked [dec-alias-keys]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [dec-alias-keys]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-dec-alias-keys-' + pm.variables.get('run_id');",
+                  "  var expectMarked = [\"sole-judge\"];",
+                  "  var expectUnmarked = [\"judge\"];",
+                  "  if (pm.response.code !== 200) { throw new Error('/v1/models status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var rows = pm.response.json().data || [];",
+                  "  function modalitiesOf(name) {",
+                  "    var row = rows.filter(function (m) { return m.id === providerName + '/' + name; })[0];",
+                  "    if (!row) { throw new Error('model ' + name + ' not listed in ' + JSON.stringify(rows.map(function (m) { return m.id; }))); }",
+                  "    return (row.architecture && row.architecture.output_modalities) || [];",
+                  "  }",
+                  "  expectMarked.forEach(function (m) {",
+                  "    if (modalitiesOf(m).indexOf('decisions') < 0) { throw new Error('expected ' + m + ' marked with the decisions modality'); }",
+                  "  });",
+                  "  expectUnmarked.forEach(function (m) {",
+                  "    if (modalitiesOf(m).indexOf('decisions') >= 0) { throw new Error('expected ' + m + ' without the decisions modality'); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. an alias one serving key maps to a chat model stays unmarked; one every key maps to a decision model is marked [dec-alias-keys]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. an alias one serving key maps to a chat model stays unmarked; one every key maps to a decision model is marked [dec-alias-keys]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/v1/models?provider=catwiring-dec-alias-keys-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-dec-alias-keys-{{run_id}}"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "catwiring-dec-alias-keys-cleanup",
+              "name": "cleanup: delete provider [dec-alias-keys]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [dec-alias-keys]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-dec-alias-keys-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-dec-alias-keys-{{run_id}}"
                   ]
                 }
               }
