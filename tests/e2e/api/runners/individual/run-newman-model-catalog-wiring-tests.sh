@@ -212,7 +212,7 @@ if [ -n "$BIFROST_BINARY" ]; then
         exit 1
     fi
     boot_clean_bifrost "$BIFROST_BINARY" "$PORT" || exit 1
-    BIFROST_BASE_URL="http://localhost:$PORT"
+    BIFROST_BASE_URL="http://127.0.0.1:$PORT"
     # Only a server booted clean holds no other providers that could delay the
     # aggregate listing, so the list-models-timeout upper bound applies only here.
     cmd+=(--env-var "clean_server=true")

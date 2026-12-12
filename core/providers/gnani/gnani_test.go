@@ -146,6 +146,23 @@ func TestEvonStreamingToolRoundTrip(t *testing.T) {
 	require.Equal(t, "पुणे [1] आहे [1]", *resp.Choices[0].Message.Content.ContentStr)
 }
 
+func TestGnaniUnfilteredModels(t *testing.T) {
+	provider := providerFor(t, "https://unused.invalid")
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	key := schemas.Key{
+		ID: "key", Models: []string{"custom"}, BlacklistedModels: []string{"evon-v3.5"},
+		Aliases: schemas.KeyAliases{"evon-v3.5": {ModelID: "unknown"}, "custom": {ModelID: "evon-v3.5"}},
+	}
+	result, err := provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{Unfiltered: true})
+	require.Nil(t, err)
+	all := schemas.Key{ID: "key", Models: []string{"*"}}
+	expected, err := provider.ListModels(ctx, []schemas.Key{all}, &schemas.BifrostListModelsRequest{})
+	require.Nil(t, err)
+	require.NotEmpty(t, expected.Data)
+	require.ElementsMatch(t, expected.Data, result.Data)
+}
+
 func TestGnaniModelRestrictions(t *testing.T) {
 	provider := providerFor(t, "https://unused.invalid")
 	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())

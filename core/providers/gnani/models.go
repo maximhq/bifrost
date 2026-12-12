@@ -16,11 +16,18 @@ func (provider *GnaniProvider) ListModels(ctx *schemas.BifrostContext, keys []sc
 }
 
 func listModelsByKey(_ *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
+	const prefix = string(schemas.Gnani) + "/"
+	response := &schemas.BifrostListModelsResponse{Data: make([]schemas.Model, 0, len(advertisedModels))}
+	if request.Unfiltered {
+		for _, id := range advertisedModels {
+			response.Data = append(response.Data, schemas.Model{ID: prefix + id})
+		}
+		return response, nil
+	}
 	pipeline := providerUtils.ListModelsPipeline{
 		AllowedModels: key.Models, BlacklistedModels: key.BlacklistedModels, Aliases: key.Aliases,
-		Unfiltered: request.Unfiltered, ProviderKey: schemas.Gnani, MatchFns: providerUtils.DefaultMatchFns(),
+		ProviderKey: schemas.Gnani, MatchFns: providerUtils.DefaultMatchFns(),
 	}
-	response := &schemas.BifrostListModelsResponse{Data: []schemas.Model{}}
 	hasModel := func(target string) bool {
 		return slices.ContainsFunc(advertisedModels, func(id string) bool { return strings.EqualFold(id, target) })
 	}
@@ -42,7 +49,6 @@ func listModelsByKey(_ *schemas.BifrostContext, key schemas.Key, request *schema
 		included[normalized] = true
 		response.Data = append(response.Data, model)
 	}
-	const prefix = string(schemas.Gnani) + "/"
 	for _, id := range advertisedModels {
 		for _, match := range pipeline.FilterModel(id) {
 			addModel(match.ResolvedID, schemas.Model{ID: prefix + match.ResolvedID})
