@@ -369,11 +369,13 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"sync/atomic"
 
+	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 	bifrost "github.com/maximhq/bifrost/core"
@@ -387,9 +389,11 @@ import (
 	"github.com/maximhq/bifrost/framework/featureflags"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/mcpcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/maximhq/bifrost/framework/oauth2"
 	"github.com/maximhq/bifrost/framework/objectstore"
 	"github.com/maximhq/bifrost/framework/postgresconn"
@@ -1375,11 +1379,21 @@ func (m *MockConfigStore) SaveAgentPushConfig(ctx context.Context, config *schem
 	return nil
 }
 
+// PrepareAgentPushConfig returns a save that stores config as SaveAgentPushConfig does.
+func (m *MockConfigStore) PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error) {
+	return func(context.Context) error { return nil }, nil
+}
+
 func (m *MockConfigStore) BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error {
 	return nil
 }
 
 func (m *MockConfigStore) GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
+	return nil, nil
+}
+
+// GetAgentPushConfigMetadata returns the config as GetAgentPushConfig does.
+func (m *MockConfigStore) GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
 	return nil, nil
 }
 
@@ -4467,6 +4481,31 @@ func TestLoadMCPConfig_OmittedAuthTypeLoadsAsHeaders(t *testing.T) {
 	assert.Equal(t, schemas.MCPAuthTypeHeaders, cfg.boot.mcpClients[0].AuthType, "the runtime")
 	require.Len(t, store.mcpConfigsCreated, 1)
 	assert.Equal(t, schemas.MCPAuthTypeHeaders, store.mcpConfigsCreated[0].AuthType, "the store")
+}
+
+// TestLoadMCPConfig_NormalizesDescription pins that config.json gets the create API's answer on
+// description: surrounding whitespace is trimmed, and a client whose description breaks the rule
+// (here, spanning several lines) is skipped and not stored, while the client beside it loads.
+func TestLoadMCPConfig_NormalizesDescription(t *testing.T) {
+	initTestLogger()
+	store := NewMockConfigStore()
+	store.mcpConfig = &schemas.MCPConfig{}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
+	client := func(name, description string) *schemas.MCPClientConfig {
+		return &schemas.MCPClientConfig{Name: name, Description: description, ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("http://127.0.0.1:9/mcp"), AuthType: schemas.MCPAuthTypeNone}
+	}
+	configData := &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{
+		client("multi_line", "Dashboards\nalerts"),
+		client("grafana", "  Dashboards and alerts  "),
+	}}}
+
+	loadMCPConfig(context.Background(), cfg, configData)
+
+	require.NotNil(t, cfg.MCPConfig)
+	assert.Equal(t, []string{"grafana"}, mcpClientNames(cfg.boot.mcpClients), "the runtime")
+	assert.Equal(t, "Dashboards and alerts", cfg.boot.mcpClients[0].Description, "the runtime keeps the trimmed description")
+	require.Len(t, store.mcpConfigsCreated, 1)
+	assert.Equal(t, "Dashboards and alerts", store.mcpConfigsCreated[0].Description, "the store keeps the trimmed description")
 }
 
 // TestSourceOfTruthConfigJSON_RefusedAuthTypeKeepsStoredClient: a stored client whose
@@ -23675,6 +23714,148 @@ func TestLoadConfig_ConfigFile_NoConfigStoreSection(t *testing.T) {
 	require.True(t, hasOpenAI, "OpenAI should be loaded")
 }
 
+// A Bedrock key's allow_any_bucket survives boot from config.json, with no store (file-only) and
+// with the default SQLite store, where it is written to the key row and read back from it.
+func TestLoadConfig_BedrockAllowAnyBucketSurvivesBoot(t *testing.T) {
+	initTestLogger()
+	const keys = `{"bedrock": {"keys": [{"name": "bedrock-opt-out", "weight": 1, "models": ["*"],
+		"bedrock_key_config": {"access_key": "AKIAIOSFODNN7EXAMPLE", "secret_key": "secret", "region": "us-east-1",
+			"batch_s3_config": {"allow_any_bucket": true}}}]}}`
+	allowAnyBucket := func(t *testing.T, keys []schemas.Key) {
+		t.Helper()
+		require.Len(t, keys, 1)
+		require.NotNil(t, keys[0].BedrockKeyConfig)
+		require.NotNil(t, keys[0].BedrockKeyConfig.BatchS3Config, "the batch config was lost on boot")
+		data, err := sonic.Marshal(keys[0].BedrockKeyConfig.BatchS3Config)
+		require.NoError(t, err)
+		assert.Contains(t, string(data), `"allow_any_bucket":true`, "allow_any_bucket was dropped on boot")
+	}
+	for name, store := range map[string]string{"file-only": `"config_store": {"enabled": false},`, "default store": ""} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			tempDir := createTempDir(t)
+			require.NoError(t, os.WriteFile(filepath.Join(tempDir, "config.json"), []byte(`{`+store+` "providers": `+keys+`}`), 0o600))
+
+			config, err := LoadConfig(ctx, tempDir)
+			require.NoError(t, err)
+			require.NotNil(t, config)
+			defer config.Close(ctx)
+
+			allowAnyBucket(t, config.GetProviderKeys(schemas.Bedrock))
+			if config.ConfigStore == nil {
+				return
+			}
+			stored, err := config.ConfigStore.GetProviderKeys(ctx, schemas.Bedrock)
+			require.NoError(t, err)
+			allowAnyBucket(t, stored)
+		})
+	}
+}
+
+// Boot warns once per Bedrock provider (including a custom provider built on Bedrock), naming every
+// key that lists no buckets and does not opt out, since such a key now refuses every S3 location a
+// virtual-key caller names. Keys with a list or the opt-out, and other providers, are not named.
+func TestBedrockKeysRefusingCallerBuckets(t *testing.T) {
+	bedrockKey := func(name string, cfg *schemas.BatchS3Config) schemas.Key {
+		return schemas.Key{Name: name, BedrockKeyConfig: &schemas.BedrockKeyConfig{BatchS3Config: cfg}}
+	}
+	providers := map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.Bedrock: {},
+		"my-bedrock":    {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Bedrock}},
+		schemas.OpenAI:  {},
+	}
+	keys := map[schemas.ModelProvider][]schemas.Key{
+		schemas.Bedrock: {
+			bedrockKey("no-config", nil),
+			bedrockKey("empty-list", &schemas.BatchS3Config{}),
+			bedrockKey("listed", &schemas.BatchS3Config{Buckets: []schemas.S3BucketConfig{{BucketName: "team"}}}),
+			bedrockKey("opt-out", &schemas.BatchS3Config{AllowAnyBucket: true}),
+		},
+		"my-bedrock":   {bedrockKey("custom-open", nil)},
+		schemas.OpenAI: {{Name: "openai-key"}},
+	}
+	lines := bedrockKeysRefusingCallerBuckets(providers, keys)
+	require.Len(t, lines, 2, "%v", lines)
+	assert.Contains(t, lines[0], `provider bedrock keys "empty-list", "no-config" list no buckets`)
+	assert.Contains(t, lines[1], `provider my-bedrock keys "custom-open" list no buckets`)
+	for _, line := range lines {
+		assert.Contains(t, line, "batch_s3_config.buckets")
+		assert.Contains(t, line, "batch_s3_config.allow_any_bucket")
+	}
+}
+
+// bootWarnLogger is a test logger that keeps every warning, for checks on what boot logs.
+type bootWarnLogger struct {
+	testLogger
+	mu       sync.Mutex
+	warnings []string
+}
+
+// Warn records one warning.
+func (l *bootWarnLogger) Warn(msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warnings = append(l.warnings, fmt.Sprintf(msg, args...))
+}
+
+func TestSkillsRegistryMIMEWarningDoesNotLogSourceURL(t *testing.T) {
+	recorder := &bootWarnLogger{}
+	SetLogger(recorder)
+	t.Cleanup(initTestLogger)
+	const rawURL = "https://user:password-secret@example.com/%zz/path-secret?token=query-secret"
+	files := configEntryToTableFiles(t.Context(), &SkillsRegistryEntry{
+		Name: "fixture",
+		Files: []SkillsRegistryFile{{
+			Path: "fixture.txt", SourceType: "url", URL: rawURL,
+		}},
+	})
+	require.Equal(t, "application/octet-stream", files[0].MimeType)
+	require.Equal(t, rawURL, *files[0].SourceURL)
+	require.Len(t, recorder.warnings, 1)
+	require.Contains(t, recorder.warnings[0], "<invalid-url>")
+	for _, secret := range []string{"password-secret", "path-secret", "query-secret"} {
+		require.NotContains(t, recorder.warnings[0], secret)
+	}
+}
+
+// Boot from config.json, with no store and with the default SQLite store, logs the warning for a
+// Bedrock key that lists no buckets. Boot keeps keys apart from provider configs, so this checks the
+// keys boot really loaded, not a hand-built ProviderConfig.Keys.
+func TestLoadConfig_WarnsAboutBedrockKeysThatListNoBuckets(t *testing.T) {
+	const keys = `{"bedrock": {"keys": [{"name": "bedrock-open", "weight": 1, "models": ["*"],
+		"bedrock_key_config": {"access_key": "AKIAIOSFODNN7EXAMPLE", "secret_key": "secret", "region": "us-east-1"}},
+		{"name": "bedrock-listed", "weight": 1, "models": ["*"],
+		"bedrock_key_config": {"access_key": "AKIAIOSFODNN7EXAMPLE", "secret_key": "secret", "region": "us-east-1",
+			"batch_s3_config": {"buckets": [{"bucket_name": "team"}]}}}]}}`
+	for name, store := range map[string]string{"file-only": `"config_store": {"enabled": false},`, "default store": ""} {
+		t.Run(name, func(t *testing.T) {
+			recorder := &bootWarnLogger{}
+			SetLogger(recorder)
+			t.Cleanup(initTestLogger)
+			ctx := context.Background()
+			tempDir := createTempDir(t)
+			require.NoError(t, os.WriteFile(filepath.Join(tempDir, "config.json"), []byte(`{`+store+` "providers": `+keys+`}`), 0o600))
+
+			config, err := LoadConfig(ctx, tempDir)
+			require.NoError(t, err)
+			require.NotNil(t, config)
+			defer config.Close(ctx)
+
+			recorder.mu.Lock()
+			defer recorder.mu.Unlock()
+			var found []string
+			for _, warning := range recorder.warnings {
+				if strings.Contains(warning, "list no buckets in batch_s3_config") {
+					found = append(found, warning)
+				}
+			}
+			require.Len(t, found, 1, "boot did not warn once about the Bedrock key that lists no buckets: %v", recorder.warnings)
+			assert.Contains(t, found[0], `provider bedrock keys "bedrock-open" list no buckets`)
+			assert.NotContains(t, found[0], "bedrock-listed")
+		})
+	}
+}
+
 // TestLoadConfig_ConfigFile_ConfigStoreDisabled tests config.json with config_store explicitly disabled
 func TestLoadConfig_ConfigFile_ConfigStoreDisabled(t *testing.T) {
 	initTestLogger()
@@ -25715,6 +25896,41 @@ func TestLoadMCPConfig_PerUserDiscoveryFollowsSourceOfTruth(t *testing.T) {
 			stored, err := storedMCPClient(ctx, store, runtime.ID)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, on(stored.PerUserDiscovery), "stored config")
+		})
+	}
+}
+
+// TestLoadMCPConfig_PerUserHeaderKeysAreLowercased: per_user_header_keys
+// declared with mixed case in config.json reach the runtime and the store
+// lowercase, on the boot that creates the client and on every boot after.
+func TestLoadMCPConfig_PerUserHeaderKeysAreLowercased(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+
+	fileMCP := func() *MCPFileConfig {
+		return &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{{
+			Name:              "notes",
+			ConnectionType:    schemas.MCPConnectionTypeHTTP,
+			ConnectionString:  schemas.NewSecretVar("http://localhost:3001/mcp"),
+			AuthType:          schemas.MCPAuthTypePerUserHeaders,
+			PerUserHeaderKeys: []string{"Authorization"},
+			ToolsToExecute:    schemas.WhiteList{"*"},
+		}}}
+	}
+	want := []string{"authorization"}
+	for _, sot := range []string{SourceOfTruthSplit, SourceOfTruthConfigJSON} {
+		t.Run(sot, func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, createTempDir(t))
+			for _, boot := range []string{"first boot", "second boot"} {
+				config := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
+				loadMCPConfig(ctx, config, &ConfigData{SourceOfTruth: sot, MCP: fileMCP()})
+				require.Len(t, config.boot.mcpClients, 1, boot)
+				runtime := config.boot.mcpClients[0]
+				assert.Equal(t, want, runtime.PerUserHeaderKeys, "%s: runtime config", boot)
+				stored, err := storedMCPClient(ctx, store, runtime.ID)
+				require.NoError(t, err)
+				assert.Equal(t, want, stored.PerUserHeaderKeys, "%s: stored config", boot)
+			}
 		})
 	}
 }
@@ -28499,6 +28715,37 @@ func TestUpdateMCPClient_RequirePublicTargetOnlyTightens(t *testing.T) {
 	assert.True(t, got.Config.RequirePublicTarget)
 }
 
+// TestUpdateMCPClient_KeepsTheDescription: an update carries the description into the live store
+// and the runtime, and a later update of another field that sends the same description (as the
+// handler does when the request omits it) keeps it in both.
+func TestUpdateMCPClient_KeepsTheDescription(t *testing.T) {
+	cfg, stored := newOpenAPIUpdateTestConfig(t, false)
+	runtimeDescription := func() string {
+		clients, err := cfg.client.GetMCPClients()
+		require.NoError(t, err)
+		require.Len(t, clients, 1)
+		return clients[0].Config.Description
+	}
+	liveDescription := func() string {
+		got, ok := cfg.liveMCPClient(stored.ID)
+		require.True(t, ok)
+		return got.Config.Description
+	}
+
+	update := *stored
+	update.Description = "Pets: list, adopt and return"
+	storeMCPClientEdit(t, cfg, &update)
+	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	assert.Equal(t, "Pets: list, adopt and return", liveDescription(), "the live store")
+	assert.Equal(t, "Pets: list, adopt and return", runtimeDescription(), "the runtime")
+
+	update.ToolsToExecute = schemas.WhiteList{"listPets"}
+	storeMCPClientEdit(t, cfg, &update)
+	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	assert.Equal(t, "Pets: list, adopt and return", liveDescription(), "the live store keeps it")
+	assert.Equal(t, "Pets: list, adopt and return", runtimeDescription(), "the runtime keeps it")
+}
+
 // TestRemoveMCPClient_DropsItsCatalogPricing: the pricing catalog is keyed by
 // client name, so a deleted client's prices must leave it with the client.
 // Left behind, they priced the next client registered under the same name.
@@ -29626,4 +29873,88 @@ func storedMCPClient(ctx context.Context, store configstore.ConfigStore, id stri
 	}
 	config := configstore.MCPClientConfigFromTable(row)
 	return &config, nil
+}
+
+// safeguardLiveConfig returns a Config whose live store holds client as its client settings and
+// one record per provider, as the safeguard lookups read them.
+func safeguardLiveConfig(t testing.TB, client configstore.ClientConfig, providers map[schemas.ModelProvider]configstore.ProviderConfig) *Config {
+	t.Helper()
+	live := livestoretest.New(t)
+	records := []livestore.Record{livestore.Rec(live.Singletons.ClientSettings.Collection, &client)}
+	for name, config := range providers {
+		records = append(records, livestore.Rec(live.Collections.Providers, &registry.Provider{Name: name, Config: config}))
+	}
+	require.NoError(t, live.LoadRecords(t.Context(), records))
+	return &Config{LiveStore: live}
+}
+
+func TestSafeguardClassifierModelEligibility(t *testing.T) {
+	cfg := safeguardLiveConfig(t, configstore.ClientConfig{}, nil)
+	require.True(t, cfg.SupportsClassifierScore(schemas.OpenAI, "gpt-6-luna"))
+	require.True(t, cfg.SupportsClassifierScore(schemas.Typesafe, "laya"))
+	require.False(t, cfg.SupportsClassifierText(schemas.OpenAI, "gpt-6-luna"))
+	require.True(t, cfg.SupportsClassifierText(schemas.OpenAI, "gpt-4o-mini"))
+
+	// Classifier prompts are chat requests, so a completion-only model cannot serve them.
+	sheet := filepath.Join(t.TempDir(), "pricing.json")
+	require.NoError(t, os.WriteFile(sheet, []byte(`{
+		"gpt-3.5-turbo-instruct": {"provider": "openai", "mode": "completion", "input_cost_per_token": 1e-06, "output_cost_per_token": 1e-06},
+		"gpt-4o-mini": {"provider": "openai", "mode": "chat", "input_cost_per_token": 1e-06, "output_cost_per_token": 1e-06}
+	}`), 0o600))
+	ds, dsErr := datasheet.New(nil, cfg.LiveStore, bifrost.NewNoOpLogger(), datasheet.Config{URL: "file://" + sheet})
+	require.NoError(t, dsErr)
+	require.NoError(t, ds.LoadFromURLIntoMemory(context.Background()))
+	catalog, err := modelcatalog.NewTestCatalogWithDatasheet(ds)
+	require.NoError(t, err)
+	cfg.ModelCatalog = catalog
+	require.False(t, cfg.SupportsClassifierText(schemas.OpenAI, "gpt-3.5-turbo-instruct"))
+	require.True(t, cfg.SupportsClassifierText(schemas.OpenAI, "gpt-4o-mini"))
+}
+
+func TestSafeguardCustomTypesafeScore(t *testing.T) {
+	const custom = "my-typesafe"
+	cfg := safeguardLiveConfig(t, configstore.ClientConfig{}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		custom: {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Typesafe}},
+	})
+	require.True(t, cfg.UsesDecisionClassifier(custom, "laya"))
+	require.True(t, cfg.SupportsClassifierScore(custom, "laya"), "ten severity levels fit every native Decisions route")
+}
+
+func TestSafeguardReviewerNeedsChat(t *testing.T) {
+	const custom = "embeddings-only"
+	cfg := safeguardLiveConfig(t, configstore.ClientConfig{}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		custom: {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, AllowedRequests: &schemas.AllowedRequests{Embedding: true}}},
+	})
+	require.False(t, cfg.SupportsClassifierText(custom, "uncatalogued"), "a provider without chat cannot run classifier prompts")
+	require.False(t, cfg.SupportsClassifierScore(custom, "uncatalogued"))
+}
+
+func TestHasSafeguardModels(t *testing.T) {
+	pair := &schemas.SafeguardsClassifier{Classifier: schemas.ProviderModel{Provider: "openai", Model: "a"}, Reviewer: schemas.ProviderModel{Provider: "openai", Model: "b"}}
+	cfg := safeguardLiveConfig(t, configstore.ClientConfig{}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}})
+	require.False(t, cfg.HasSafeguardModels())
+	cfg = safeguardLiveConfig(t, configstore.ClientConfig{}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}, schemas.Groq: {SafeguardsClassifier: pair}})
+	require.True(t, cfg.HasSafeguardModels())
+	cfg = safeguardLiveConfig(t, configstore.ClientConfig{SafeguardsClassifier: pair}, nil)
+	require.True(t, cfg.HasSafeguardModels())
+}
+
+func BenchmarkSafeguardNativeScoreEligibility(b *testing.B) {
+	cfg := safeguardLiveConfig(b, configstore.ClientConfig{}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		"my-typesafe": {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Typesafe}},
+	})
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		model    string
+	}{
+		{schemas.OpenAI, "gpt-6-luna"},
+		{"my-typesafe", "laya"},
+	} {
+		b.Run(string(tc.provider), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				cfg.SupportsClassifierScore(tc.provider, tc.model)
+			}
+		})
+	}
 }

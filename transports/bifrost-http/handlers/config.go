@@ -117,6 +117,14 @@ type ConfigHandler struct {
 	store   *lib.Config
 	manager ConfigManager
 	saveMu  sync.Mutex // Serializes updateConfig from snapshot through publication
+	// sockets closes every open dashboard socket when a credential change flushes the sessions.
+	// Nil leaves them open.
+	sockets DashboardSockets
+}
+
+// SetDashboardSockets gives the handler the dashboard sockets a credential change closes.
+func (h *ConfigHandler) SetDashboardSockets(sockets DashboardSockets) {
+	h.sockets = sockets
 }
 
 // NewConfigHandler creates a new handler for configuration management. manager and store (with its
@@ -972,6 +980,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Copied only when sent (validated up front), so an omitted field keeps the stored placement.
+	if _, present := clientConfigFields["safeguards_classifier"]; present {
+		model := payload.ClientConfig.SafeguardsClassifier
+		if !model.Valid() {
+			SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
+			return
+		}
+		updatedConfig.SafeguardsClassifier = model
+	}
 	if _, present := clientConfigFields["extra_fields_placement"]; present {
 		updatedConfig.ExtraFieldsPlacement = payload.ClientConfig.ExtraFieldsPlacement
 	}
@@ -1006,8 +1022,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		updatedConfig.AsyncJobResultTTL = payload.ClientConfig.AsyncJobResultTTL
 	}
 
-	// Handle RequiredHeaders changes (no restart needed: the governance plugin reads the client settings record)
-	updatedConfig.RequiredHeaders = payload.ClientConfig.RequiredHeaders
+	// RequiredHeaders changes only when sent, so a save from another settings page keeps the
+	// header gate; null or [] clears it. No restart needed: the governance plugin reads it via pointer.
+	if _, present := clientConfigFields["required_headers"]; present {
+		updatedConfig.RequiredHeaders = payload.ClientConfig.RequiredHeaders
+	}
 
 	// Handle LoggingHeaders changes (no restart needed: the logging plugin reads the client settings record)
 	updatedConfig.LoggingHeaders = payload.ClientConfig.LoggingHeaders
@@ -1424,6 +1443,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		if authChanged {
 			if flushErr = h.store.ConfigStore.FlushSessions(ctx); flushErr != nil {
 				logger.Warn("updated auth config but failed to flush existing sessions, please restart the server: %v", flushErr)
+			}
+			// Sockets authenticate only at the upgrade, so they end with the credentials they were
+			// opened under, whether or not the flush worked. Clients reconnect with new sessions.
+			if h.sockets != nil {
+				h.sockets.CloseAllClients()
 			}
 		}
 		if reloadErr != nil {
