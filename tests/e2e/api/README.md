@@ -1078,6 +1078,8 @@ Notes:
 
 - Give every run its own clean server, including single runs. Gnani setup and cleanup both address the fixed provider name `gnani`.
   Set `GNANI_API_KEY` on its server and runner, or set `GNANI_CONFIGURED=1` on the runner when the server already has the environment variable.
+  Prefer `--binary` for both wiring suites. If a create response is lost on an external gateway, the suite cannot establish ownership.
+  Restart that disposable gateway with a fresh config store before retrying. A `409` never authorizes deletion.
 - The custom providers use run-scoped names, such as `catwiring-openai-<scenario>-<run-id>`.
 - The catalog's live-model cache is populated asynchronously by the key hooks, so
   every post-mutation catalog read polls with exponential backoff (up to 8 attempts)
@@ -1124,7 +1126,7 @@ It calls real providers through `env.<NAME>` keys, so the server's environment
 needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `AZURE_API_KEY` and
 `AZURE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`,
 and `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`.
-The Gnani alias case runs when the runner has `GNANI_API_KEY` or `GNANI_CONFIGURED=1` and reads `env.GNANI_API_KEY` on the server. Both wiring collections send the
+The Gnani alias cases run when the runner has `GNANI_API_KEY` or `GNANI_CONFIGURED=1` and read `env.GNANI_API_KEY` on the server. The bare alias case also needs the OpenAI key for its second provider. Both wiring collections send the
 setup token on `/api` calls (`BIFROST_SETUP_TOKEN`, default
 `bifrost-e2e-setup-token`), which a server with a setup token and no admin requires.
 

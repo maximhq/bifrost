@@ -1290,7 +1290,7 @@ const collection = buildCollection({
 // /api call, which the OSS setup lock refuses without it while dashboard auth is off.
 collection.event[0].script.exec.push(
   "if (!pm.collectionVariables.get('ns')) {",
-  `  pm.collectionVariables.set('ns', (${scwNamespaceSuffix.toString()})(pm.collectionVariables.get('run_id')));`,
+  `  pm.collectionVariables.set('ns', (${scwNamespaceSuffix.toString()})((pm.variables.get('e2e_seed_prefix') || '') + pm.collectionVariables.get('run_id')));`,
   "}",
   "var setupToken = pm.variables.get('setup_token');",
   "if (setupToken && pm.request.url.getPath().indexOf('/api/') === 0) {",

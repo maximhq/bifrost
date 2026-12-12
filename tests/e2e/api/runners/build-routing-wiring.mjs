@@ -845,6 +845,8 @@ function expandScenario(sc) {
 // Scenarios — governance × model-catalog routing
 // --------------------------------------------------------------------------- //
 
+const GNANI_SHARED_ALIAS = "CatWiring-Gnani-{{run_id}}";
+const GNANI_PEER = providerSeg("gnani-bare-alias", "peer");
 const GNANI_ROUTE_ALIAS = "catwiring-{{run_id}}-evon";
 const GNANI_ROUTE_ALIASES = { "regex:^catwiring-{{run_id}}-(.+)$": "$1-v3.5" };
 
@@ -953,6 +955,28 @@ const SCENARIOS = [
       { type: "updateKey", key: key({ id: "k1", models: [GNANI_ROUTE_ALIAS, PROVIDERS.gnani.model], blacklisted: [GNANI_ROUTE_ALIAS], aliases: GNANI_ROUTE_ALIASES }), label: "blacklist the alias and allow direct Evon requests" },
       refusedGnaniRoute(GNANI_ROUTE_ALIAS, "updated key rejects the blacklisted alias"),
       { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 200, expectKeyId: "k1", expectDirectModel: true, label: "updated key serves Evon directly" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "gnani-bare-alias",
+    title: "A bare alias includes Gnani in catalog routing",
+    description: "The native provider resolves a literal alias case-insensitively. Without a prefix the catalog picks the alphabetically first provider and infers Gnani as the fallback.",
+    requiredVars: ["gnaniConfigured"],
+    steps: [
+      { type: "addProvider", providerType: "gnani", keys: [
+        key({ id: "k1", models: [GNANI_SHARED_ALIAS], aliases: { [GNANI_SHARED_ALIAS]: PROVIDERS.gnani.model } }),
+      ] },
+      { type: "route", model: GNANI_SHARED_ALIAS.toLowerCase(), useVk: false, expectStatus: 200, expectKeyId: "k1", expectResolvedModelId: PROVIDERS.gnani.model, label: "lowercase alias resolves to Evon" },
+      { type: "addProvider", ref: "peer", providerType: "openai", keys: [
+        key({ id: "k2", models: [GNANI_SHARED_ALIAS], aliases: { [GNANI_SHARED_ALIAS]: MODEL_B } }),
+      ] },
+      { type: "route", model: GNANI_SHARED_ALIAS, bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["peer"], expectKeyId: "k2", expectResolvedModelId: MODEL_B, label: "the bare alias routes through the catalog" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: [
+        "[model-catalog]",
+        "No provider specified for model " + GNANI_SHARED_ALIAS + ", found 2 options in model catalog: [" + GNANI_PEER + ", gnani], selected: " + GNANI_PEER,
+        "Added 1 catalog fallback provider(s) for model " + GNANI_SHARED_ALIAS + ": [gnani]",
+      ], label: "the catalog selects the peer and infers Gnani as its only fallback" },
       { type: "cleanup" },
     ],
   },

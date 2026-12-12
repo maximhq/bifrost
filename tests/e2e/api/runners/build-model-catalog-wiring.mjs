@@ -173,6 +173,8 @@ function inferenceAssertLines(resolvedModel, provider) {
 function expandScenario(sc) {
   const sid = sc.id;
   const provider = sc.provider;
+  // Gnani advertises a local inventory. Read immediately and retry only while a mutation propagates.
+  const beforePoll = (step) => pollPrerequest(provider === GNANI ? 0 : step.waitSeconds);
   const stem = providerStem(`catwiring-${sid}`);
   const seg = provider.standardOnly ? provider.type : `${stem}-{{run_id}}`;
   const jsName = provider.standardOnly ? JSON.stringify(seg) : `'${stem}-' + pm.variables.get('run_id')`;
@@ -240,13 +242,13 @@ function expandScenario(sc) {
         const name = uniq(step.label);
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "1000" }];
         items.push(item(nextId("assert-models"), name, request("GET", url(["api", "models"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(jsName, step, provider === GNANI), cleanupName))));
+          events(beforePoll(step), pollTest(name, listModelsAssertLines(jsName, step, provider === GNANI), cleanupName))));
         break;
       }
       case "assertProviderModels": {
         const name = uniq(step.label);
         const lines = [
-          "pm.response.to.have.status(200);",
+          "if (pm.response.code !== 200) { throw new Error('provider models status ' + pm.response.code + ' body ' + pm.response.text()); }",
           "var models = pm.response.json().data.map(function (m) { return [m.id, m.alias || null]; });",
           `var expected = ${JSON.stringify(step.expected)}.map(function (pair) { return [pm.variables.replaceIn(pair[0]), pair[1]]; });`,
           "pm.expect(models).to.have.deep.members(expected);",
@@ -260,27 +262,27 @@ function expandScenario(sc) {
         const name = uniq(step.label);
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "2000" }];
         items.push(item(nextId("capture-model"), name, request("GET", url(["api", "models"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, captureModelAssertLines(jsName, step.varName), cleanupName))));
+          events(beforePoll(step), pollTest(name, captureModelAssertLines(jsName, step.varName), cleanupName))));
         break;
       }
       case "assertModelDetails": {
         const name = uniq(step.label);
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "1000" }];
         items.push(item(nextId("assert-model-details"), name, request("GET", url(["api", "models", "details"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(jsName, step, provider === GNANI), cleanupName))));
+          events(beforePoll(step), pollTest(name, listModelsAssertLines(jsName, step, provider === GNANI), cleanupName))));
         break;
       }
       case "assertProviders": {
         const name = uniq(step.label);
         items.push(item(nextId("assert-providers"), name, request("GET", url(["api", "providers"]), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, providersAssertLines(jsName), cleanupName))));
+          events(beforePoll(step), pollTest(name, providersAssertLines(jsName), cleanupName))));
         break;
       }
       case "assertBaseModels": {
         const name = uniq(step.label);
         const query = [{ key: "query", value: step.model }, { key: "limit", value: "1000" }];
         items.push(item(nextId("assert-base-models"), name, request("GET", url(["api", "models", "base"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, baseModelsAssertLines(step.model), cleanupName))));
+          events(beforePoll(step), pollTest(name, baseModelsAssertLines(step.model), cleanupName))));
         break;
       }
       case "assertInference": {
@@ -367,8 +369,10 @@ function scenariosFor(provider) {
         { type: "assertModels", subset: [MODEL_A], waitSeconds: 2, label: "model present while enabled" },
         { type: "updateKey", key: key({ id: "k1", models: [MODEL_A], enabled: false }) },
         { type: "assertModels", absent: [MODEL_A], waitSeconds: 2, label: "model gone while disabled" },
+        { type: "assertModelDetails", absent: [MODEL_A], waitSeconds: 2, label: "details omit the disabled key" },
         { type: "updateKey", key: key({ id: "k1", models: [MODEL_A], enabled: true }) },
         { type: "assertModels", subset: [MODEL_A], waitSeconds: 2, label: "model returns when re-enabled" },
+        { type: "assertModelDetails", subset: [MODEL_A], waitSeconds: 2, label: "details restore the re-enabled key" },
         { type: "cleanup" },
       ],
     },

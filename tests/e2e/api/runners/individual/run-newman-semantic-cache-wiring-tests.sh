@@ -154,9 +154,8 @@ port_in_use() {
 WORK_ROOT="$(mktemp -d)"
 SERVER_PIDS=()
 NEWMAN_PIDS=()
-# A prefix per runner invocation: every run id, and so every vector store namespace, starts with
-# it, which is how cleanup finds this run's Weaviate classes. The PID keeps two runners started
-# in the same second from sharing it, and so from deleting each other's classes.
+# The namespace suffix retains the full seed and store even when provider names
+# use a short run id. Match the store after the PID so 123 cannot match 1234.
 RUN_SEED="scw$(date +%s)$$"
 SETUP_TOKEN="scw-setup-$(date +%s)-$RANDOM"
 # The pgvector run's own database, so its vector tables start empty like the other stores' runs.
@@ -205,7 +204,7 @@ cleanup() {
     # Weaviate keeps a class per namespace; drop the ones this run created. Best effort, and
     # time-limited so an unresponsive Weaviate cannot hold the exit up.
     if [[ " ${STORES[*]} " == *" weaviate "* ]] && command -v jq &>/dev/null; then
-        for class in $(curl -s --connect-timeout 5 --max-time 15 "http://$WEAVIATE_HOST/v1/schema" 2>/dev/null | jq -r '.classes[]?.class' 2>/dev/null | grep -i "$RUN_SEED" || true); do
+        for class in $(curl -s --connect-timeout 5 --max-time 15 "http://$WEAVIATE_HOST/v1/schema" 2>/dev/null | jq -r '.classes[]?.class' 2>/dev/null | grep -iE "^Scw[[:alnum:]]*${RUN_SEED}weaviate[[:alnum:]]*$" || true); do
             curl -s --connect-timeout 5 --max-time 15 -o /dev/null -X DELETE "http://$WEAVIATE_HOST/v1/schema/$class" 2>/dev/null || true
         done
     fi

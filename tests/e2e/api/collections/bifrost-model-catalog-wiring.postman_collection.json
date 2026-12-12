@@ -1119,8 +1119,106 @@
           }
         },
         {
-          "id": "catwiring-openai-disable-reenable-key-06-update-key",
-          "name": "06. update key k1 [openai-disable-reenable-key]",
+          "id": "catwiring-openai-disable-reenable-key-06-assert-model-details",
+          "name": "06. details omit the disabled key [openai-disable-reenable-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [openai-disable-reenable-key]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-openai-disable-reenable-key-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [\"gpt-4o\"];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. details omit the disabled key [openai-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. details omit the disabled key [openai-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=catwiring-openai-disable-reenable-key-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-openai-disable-reenable-key-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-openai-disable-reenable-key-07-update-key",
+          "name": "07. update key k1 [openai-disable-reenable-key]",
           "event": [
             {
               "listen": "test",
@@ -1129,7 +1227,7 @@
                 "exec": [
                   "var acceptable = [200];",
                   "var cleanupReq = \"cleanup: delete provider [openai-disable-reenable-key]\";",
-                  "pm.test(\"06. update key k1 [openai-disable-reenable-key]\", function () {",
+                  "pm.test(\"07. update key k1 [openai-disable-reenable-key]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
@@ -1165,8 +1263,8 @@
           }
         },
         {
-          "id": "catwiring-openai-disable-reenable-key-07-assert-models",
-          "name": "07. model returns when re-enabled [openai-disable-reenable-key]",
+          "id": "catwiring-openai-disable-reenable-key-08-assert-models",
+          "name": "08. model returns when re-enabled [openai-disable-reenable-key]",
           "event": [
             {
               "listen": "prerequest",
@@ -1221,7 +1319,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"07. model returns when re-enabled [openai-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"08. model returns when re-enabled [openai-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -1229,7 +1327,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"07. model returns when re-enabled [openai-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"08. model returns when re-enabled [openai-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -1247,6 +1345,104 @@
               "path": [
                 "api",
                 "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-openai-disable-reenable-key-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-openai-disable-reenable-key-09-assert-model-details",
+          "name": "09. details restore the re-enabled key [openai-disable-reenable-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [openai-disable-reenable-key]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-openai-disable-reenable-key-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [\"gpt-4o\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. details restore the re-enabled key [openai-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. details restore the re-enabled key [openai-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=catwiring-openai-disable-reenable-key-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
               ],
               "query": [
                 {
@@ -4656,8 +4852,106 @@
           }
         },
         {
-          "id": "catwiring-anthropic-disable-reenable-key-06-update-key",
-          "name": "06. update key k1 [anthropic-disable-reenable-key]",
+          "id": "catwiring-anthropic-disable-reenable-key-06-assert-model-details",
+          "name": "06. details omit the disabled key [anthropic-disable-reenable-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [anthropic-disable-reenable-key]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-anthropic-disable--06859200-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [\"claude-sonnet-4-5\"];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. details omit the disabled key [anthropic-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. details omit the disabled key [anthropic-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=catwiring-anthropic-disable--06859200-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-anthropic-disable--06859200-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-anthropic-disable-reenable-key-07-update-key",
+          "name": "07. update key k1 [anthropic-disable-reenable-key]",
           "event": [
             {
               "listen": "test",
@@ -4666,7 +4960,7 @@
                 "exec": [
                   "var acceptable = [200];",
                   "var cleanupReq = \"cleanup: delete provider [anthropic-disable-reenable-key]\";",
-                  "pm.test(\"06. update key k1 [anthropic-disable-reenable-key]\", function () {",
+                  "pm.test(\"07. update key k1 [anthropic-disable-reenable-key]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
@@ -4702,8 +4996,8 @@
           }
         },
         {
-          "id": "catwiring-anthropic-disable-reenable-key-07-assert-models",
-          "name": "07. model returns when re-enabled [anthropic-disable-reenable-key]",
+          "id": "catwiring-anthropic-disable-reenable-key-08-assert-models",
+          "name": "08. model returns when re-enabled [anthropic-disable-reenable-key]",
           "event": [
             {
               "listen": "prerequest",
@@ -4758,7 +5052,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"07. model returns when re-enabled [anthropic-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"08. model returns when re-enabled [anthropic-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -4766,7 +5060,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"07. model returns when re-enabled [anthropic-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"08. model returns when re-enabled [anthropic-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -4784,6 +5078,104 @@
               "path": [
                 "api",
                 "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-anthropic-disable--06859200-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-anthropic-disable-reenable-key-09-assert-model-details",
+          "name": "09. details restore the re-enabled key [anthropic-disable-reenable-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [anthropic-disable-reenable-key]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-anthropic-disable--06859200-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [\"claude-sonnet-4-5\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. details restore the re-enabled key [anthropic-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. details restore the re-enabled key [anthropic-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=catwiring-anthropic-disable--06859200-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
               ],
               "query": [
                 {
@@ -8193,8 +8585,106 @@
           }
         },
         {
-          "id": "catwiring-gemini-disable-reenable-key-06-update-key",
-          "name": "06. update key k1 [gemini-disable-reenable-key]",
+          "id": "catwiring-gemini-disable-reenable-key-06-assert-model-details",
+          "name": "06. details omit the disabled key [gemini-disable-reenable-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gemini-disable-reenable-key]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-gemini-disable-reenable-key-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [\"gemini-2.5-flash\"];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. details omit the disabled key [gemini-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. details omit the disabled key [gemini-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=catwiring-gemini-disable-reenable-key-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-gemini-disable-reenable-key-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gemini-disable-reenable-key-07-update-key",
+          "name": "07. update key k1 [gemini-disable-reenable-key]",
           "event": [
             {
               "listen": "test",
@@ -8203,7 +8693,7 @@
                 "exec": [
                   "var acceptable = [200];",
                   "var cleanupReq = \"cleanup: delete provider [gemini-disable-reenable-key]\";",
-                  "pm.test(\"06. update key k1 [gemini-disable-reenable-key]\", function () {",
+                  "pm.test(\"07. update key k1 [gemini-disable-reenable-key]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
@@ -8239,8 +8729,8 @@
           }
         },
         {
-          "id": "catwiring-gemini-disable-reenable-key-07-assert-models",
-          "name": "07. model returns when re-enabled [gemini-disable-reenable-key]",
+          "id": "catwiring-gemini-disable-reenable-key-08-assert-models",
+          "name": "08. model returns when re-enabled [gemini-disable-reenable-key]",
           "event": [
             {
               "listen": "prerequest",
@@ -8295,7 +8785,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"07. model returns when re-enabled [gemini-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"08. model returns when re-enabled [gemini-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -8303,7 +8793,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"07. model returns when re-enabled [gemini-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"08. model returns when re-enabled [gemini-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -8321,6 +8811,104 @@
               "path": [
                 "api",
                 "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-gemini-disable-reenable-key-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gemini-disable-reenable-key-09-assert-model-details",
+          "name": "09. details restore the re-enabled key [gemini-disable-reenable-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gemini-disable-reenable-key]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-gemini-disable-reenable-key-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [\"gemini-2.5-flash\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. details restore the re-enabled key [gemini-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. details restore the re-enabled key [gemini-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=catwiring-gemini-disable-reenable-key-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
               ],
               "query": [
                 {
@@ -10773,7 +11361,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.collectionVariables.unset(\"owns_provider_gnani-add-provider-and-key\");"
+                  "pm.collectionVariables.unset(\"owns_provider_gnani-add-provider-and-key\");",
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-add-provider-and-key\", '1'); }"
                 ]
               }
             },
@@ -10786,6 +11375,7 @@
                   "if (pm.response.code === 500) {",
                   "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
                   "}",
+                  "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-add-provider-and-key\"); }",
                   "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-add-provider-and-key\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-add-provider-and-key]\";",
@@ -10878,8 +11468,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -11044,7 +11633,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.collectionVariables.unset(\"owns_provider_gnani-update-key-models\");"
+                  "pm.collectionVariables.unset(\"owns_provider_gnani-update-key-models\");",
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-update-key-models\", '1'); }"
                 ]
               }
             },
@@ -11057,6 +11647,7 @@
                   "if (pm.response.code === 500) {",
                   "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
                   "}",
+                  "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-update-key-models\"); }",
                   "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-update-key-models\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-update-key-models]\";",
@@ -11149,8 +11740,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -11293,8 +11883,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -11460,7 +12049,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.collectionVariables.unset(\"owns_provider_gnani-disable-reenable-key\");"
+                  "pm.collectionVariables.unset(\"owns_provider_gnani-disable-reenable-key\");",
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-disable-reenable-key\", '1'); }"
                 ]
               }
             },
@@ -11473,6 +12063,7 @@
                   "if (pm.response.code === 500) {",
                   "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
                   "}",
+                  "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-disable-reenable-key\"); }",
                   "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-disable-reenable-key\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-disable-reenable-key]\";",
@@ -11565,8 +12156,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -11709,8 +12299,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -11796,8 +12385,106 @@
           }
         },
         {
-          "id": "catwiring-gnani-disable-reenable-key-06-update-key",
-          "name": "06. update key k1 [gnani-disable-reenable-key]",
+          "id": "catwiring-gnani-disable-reenable-key-06-assert-model-details",
+          "name": "06. details omit the disabled key [gnani-disable-reenable-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-disable-reenable-key]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [\"evon-v3.5\"];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. details omit the disabled key [gnani-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. details omit the disabled key [gnani-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-disable-reenable-key-07-update-key",
+          "name": "07. update key k1 [gnani-disable-reenable-key]",
           "event": [
             {
               "listen": "test",
@@ -11806,7 +12493,7 @@
                 "exec": [
                   "var acceptable = [200];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-disable-reenable-key]\";",
-                  "pm.test(\"06. update key k1 [gnani-disable-reenable-key]\", function () {",
+                  "pm.test(\"07. update key k1 [gnani-disable-reenable-key]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
@@ -11842,8 +12529,8 @@
           }
         },
         {
-          "id": "catwiring-gnani-disable-reenable-key-07-assert-models",
-          "name": "07. model returns when re-enabled [gnani-disable-reenable-key]",
+          "id": "catwiring-gnani-disable-reenable-key-08-assert-models",
+          "name": "08. model returns when re-enabled [gnani-disable-reenable-key]",
           "event": [
             {
               "listen": "prerequest",
@@ -11853,8 +12540,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -11899,7 +12585,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"07. model returns when re-enabled [gnani-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"08. model returns when re-enabled [gnani-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -11907,7 +12593,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"07. model returns when re-enabled [gnani-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"08. model returns when re-enabled [gnani-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -11925,6 +12611,104 @@
               "path": [
                 "api",
                 "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-disable-reenable-key-09-assert-model-details",
+          "name": "09. details restore the re-enabled key [gnani-disable-reenable-key]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-disable-reenable-key]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [\"evon-v3.5\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. details restore the re-enabled key [gnani-disable-reenable-key]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. details restore the re-enabled key [gnani-disable-reenable-key]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
               ],
               "query": [
                 {
@@ -12019,7 +12803,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.collectionVariables.unset(\"owns_provider_gnani-delete-key-sibling-survives\");"
+                  "pm.collectionVariables.unset(\"owns_provider_gnani-delete-key-sibling-survives\");",
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-delete-key-sibling-survives\", '1'); }"
                 ]
               }
             },
@@ -12032,6 +12817,7 @@
                   "if (pm.response.code === 500) {",
                   "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
                   "}",
+                  "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-delete-key-sibling-survives\"); }",
                   "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-delete-key-sibling-survives\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-delete-key-sibling-survives]\";",
@@ -12169,8 +12955,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -12305,8 +13090,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -12472,7 +13256,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.collectionVariables.unset(\"owns_provider_gnani-delete-provider\");"
+                  "pm.collectionVariables.unset(\"owns_provider_gnani-delete-provider\");",
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-delete-provider\", '1'); }"
                 ]
               }
             },
@@ -12485,6 +13270,7 @@
                   "if (pm.response.code === 500) {",
                   "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
                   "}",
+                  "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-delete-provider\"); }",
                   "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-delete-provider\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-delete-provider]\";",
@@ -12577,8 +13363,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -12711,8 +13496,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 1000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -12877,7 +13661,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.collectionVariables.unset(\"owns_provider_gnani-alias-resolution\");"
+                  "pm.collectionVariables.unset(\"owns_provider_gnani-alias-resolution\");",
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-alias-resolution\", '1'); }"
                 ]
               }
             },
@@ -12890,6 +13675,7 @@
                   "if (pm.response.code === 500) {",
                   "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
                   "}",
+                  "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-alias-resolution\"); }",
                   "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-alias-resolution\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-alias-resolution]\";",
@@ -12982,8 +13768,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -13199,7 +13984,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.collectionVariables.unset(\"owns_provider_gnani-blacklist-regate\");"
+                  "pm.collectionVariables.unset(\"owns_provider_gnani-blacklist-regate\");",
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-blacklist-regate\", '1'); }"
                 ]
               }
             },
@@ -13212,6 +13998,7 @@
                   "if (pm.response.code === 500) {",
                   "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
                   "}",
+                  "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-blacklist-regate\"); }",
                   "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-blacklist-regate\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-blacklist-regate]\";",
@@ -13304,8 +14091,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -13448,8 +14234,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -13614,7 +14399,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.collectionVariables.unset(\"owns_provider_gnani-multi-key-union\");"
+                  "pm.collectionVariables.unset(\"owns_provider_gnani-multi-key-union\");",
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-multi-key-union\", '1'); }"
                 ]
               }
             },
@@ -13627,6 +14413,7 @@
                   "if (pm.response.code === 500) {",
                   "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
                   "}",
+                  "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-multi-key-union\"); }",
                   "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-multi-key-union\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-multi-key-union]\";",
@@ -13764,8 +14551,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -13931,7 +14717,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.collectionVariables.unset(\"owns_provider_gnani-model-details-gating\");"
+                  "pm.collectionVariables.unset(\"owns_provider_gnani-model-details-gating\");",
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-model-details-gating\", '1'); }"
                 ]
               }
             },
@@ -13944,6 +14731,7 @@
                   "if (pm.response.code === 500) {",
                   "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
                   "}",
+                  "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-model-details-gating\"); }",
                   "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-model-details-gating\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-model-details-gating]\";",
@@ -14036,8 +14824,7 @@
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
-                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
                 ]
               }
             },
@@ -14204,7 +14991,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.collectionVariables.unset(\"owns_provider_gnani-pattern-alias\");"
+                  "pm.collectionVariables.unset(\"owns_provider_gnani-pattern-alias\");",
+                  "if (pm.environment.get('wiring_disposable_gateway') === '1') { pm.collectionVariables.set(\"owns_provider_gnani-pattern-alias\", '1'); }"
                 ]
               }
             },
@@ -14217,6 +15005,7 @@
                   "if (pm.response.code === 500) {",
                   "  try { saved = pm.response.json().error.code === 'saved_not_applied'; } catch (_) {}",
                   "}",
+                  "if (pm.response.code === 409) { pm.collectionVariables.unset(\"owns_provider_gnani-pattern-alias\"); }",
                   "if (saved) { pm.collectionVariables.set(\"owns_provider_gnani-pattern-alias\", '1'); }",
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias]\";",
@@ -14505,7 +15294,7 @@
                 "exec": [
                   "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias]\";",
                   "function assertNow() {",
-                  "  pm.response.to.have.status(200);",
+                  "  if (pm.response.code !== 200) { throw new Error('provider models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var models = pm.response.json().data.map(function (m) { return [m.id, m.alias || null]; });",
                   "  var expected = [[\"gnani/catalog-{{run_id}}-evon\",\"evon-v3.5\"]].map(function (pair) { return [pm.variables.replaceIn(pair[0]), pair[1]]; });",
                   "  pm.expect(models).to.have.deep.members(expected);",
@@ -14793,7 +15582,7 @@
                 "exec": [
                   "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias]\";",
                   "function assertNow() {",
-                  "  pm.response.to.have.status(200);",
+                  "  if (pm.response.code !== 200) { throw new Error('provider models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var models = pm.response.json().data.map(function (m) { return [m.id, m.alias || null]; });",
                   "  var expected = [[\"gnani/evon-v3.5\",null]].map(function (pair) { return [pm.variables.replaceIn(pair[0]), pair[1]]; });",
                   "  pm.expect(models).to.have.deep.members(expected);",

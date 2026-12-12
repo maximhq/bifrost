@@ -1094,6 +1094,17 @@ test("routing-wiring: the alias-collision case checks each key's alias target on
 
 const catalogWiring = JSON.parse(readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"));
 
+test("semantic cache: namespaces retain the runner's full cleanup seed independently of provider names", () => {
+  const collection = JSON.parse(readFileSync(join(here, "bifrost-semantic-cache-wiring.postman_collection.json"), "utf8"));
+  const seed = "scw179700000012345";
+  const { pm, vars } = sandbox({ variables: { e2e_seed_prefix: seed + "-weaviate" } });
+  pm.variables.replaceIn = () => "12345678-1234-4567-8901-123456789abc";
+  new Function("pm", listenScript(collection, "prerequest"))(pm);
+  assert.ok(vars.run_id.length <= 12);
+  assert.ok(vars.ns.startsWith(seed + "weaviate"));
+  assert.match(vars.ns, /^[a-zA-Z0-9]+$/);
+});
+
 test("wiring: generated provider names fit the PostgreSQL column and stay distinct", () => {
   for (const collection of [catalogWiring, routingWiring]) {
     for (const seed of ["", "sqlstate-".repeat(40)]) {
@@ -1129,13 +1140,17 @@ test("catalog-wiring: the native model list includes exactly the supported alias
   ]) {
     const { pm, state } = sandbox({ responseBody: JSON.stringify({ data }), variables: { run_id: "run7" } });
     pm.variables.replaceIn = (s) => s.replace("{{run_id}}", pm.variables.get("run_id"));
-    pm.response.to = { have: { status: (code) => assert.equal(pm.response.code, code) } };
     pm.expect = (actual) => ({ to: { have: { deep: { members: (expected) => assert.deepEqual(actual.toSorted(), expected.toSorted()) } } } });
     pm.execution.setNextRequest = (name) => { state.next = name; };
     new Function("pm", listenScript(row, "test"))(pm);
     assert.deepEqual(state.tests.map((test) => test.passed), [valid]);
     assert.equal(state.next, valid ? undefined : folder.item.at(-1).item[0].name);
   }
+  const { pm, state } = sandbox({ responseCode: 502, responseBody: "gateway unavailable" });
+  pm.execution.setNextRequest = (name) => { state.next = name; };
+  new Function("pm", listenScript(row, "test"))(pm);
+  assert.match(state.tests[0].err.message, /502.*gateway unavailable/);
+  assert.equal(state.next, folder.item.at(-1).item[0].name);
 });
 
 test("catalog-wiring: Gnani mutations require the exact model list, including an explicit empty list", () => {
@@ -1143,6 +1158,8 @@ test("catalog-wiring: Gnani mutations require the exact model list, including an
     ["removing the provider clears its catalog entries", []],
     ["removing the provider clears its model details", []],
     ["model gone while disabled", []],
+    ["details omit the disabled key", []],
+    ["details restore the re-enabled key", ["evon-v3.5"]],
     ["catalog lists union of both keys' models", ["evon-v3.5", "catwiring-gnani-sibling-run7"]],
   ]) {
     const folder = catalogWiring.item.find((f) => f.item.some((r) => r.name.includes(label) && r.name.includes("[gnani-")));
@@ -1167,14 +1184,24 @@ test("native provider teardown distinguishes a saved create from a rejected crea
     const folder = collection.item.find((item) => item.name.startsWith(title));
     const create = folder.item[0];
     const cleanup = folder.item.at(-1).item[0];
-    for (const [responseCode, responseBody, saved] of [
+    for (const [responseCode, responseBody, saved, disposable] of [
       [201, "{}", true], [409, "{}", false], [500, '{"error":{"code":"saved_not_applied"}}', true],
       [500, '{"error":{"code":"internal_error"}}', false], [500, "invalid JSON", false],
+      [504, "", false], [504, "", true, "1"], [409, "{}", false, "1"],
+      [null, "", false], [null, "", true, "1"],
     ]) {
-      const { pm, state } = sandbox({ responseCode, responseBody });
+      const owner = collection === catalogWiring ? "owns_provider_gnani-pattern-alias" : "owns_gnani";
+      const variables = responseCode === 409 ? { [owner]: "1" } : {};
+      const { pm, state } = sandbox({ responseCode, responseBody, variables });
+      pm.environment = { get: (name) => name === "wiring_disposable_gateway" ? disposable : undefined };
       pm.expect = (allowed) => ({ to: { include: (code) => assert.ok(allowed.includes(code)) } });
       pm.execution.setNextRequest = (name) => { state.next = name; };
       new Function("pm", listenScript(create, "prerequest"))(pm);
+      if (responseCode === null) {
+        new Function("pm", listenScript(cleanup, "prerequest"))(pm);
+        assert.equal(state.skipped, !saved);
+        continue;
+      }
       new Function("pm", listenScript(create, "test"))(pm);
       assert.equal(state.tests[0].passed, responseCode === 201);
       assert.equal(state.next, responseCode === 201 ? undefined : cleanup.name);
