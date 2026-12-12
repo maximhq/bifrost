@@ -675,6 +675,22 @@ false
 {{- if .Values.bifrost.server.a2aAllowPrivatePushCallbacks }}
 {{- $_ := set $server "a2a_allow_private_push_callbacks" true }}
 {{- end }}
+{{- with .Values.bifrost.server.codeModeDiscoveryRanker }}
+{{- if or .decisionModel .fallbacks .timeoutSeconds }}
+{{- /* decision_model may come from BIFROST_CODE_MODE_DISCOVERY_RANKER_DECISION_MODEL, which keeps these fields */}}
+{{- $ranker := dict }}
+{{- if .decisionModel }}
+{{- $_ := set $ranker "decision_model" .decisionModel }}
+{{- end }}
+{{- if .fallbacks }}
+{{- $_ := set $ranker "fallbacks" .fallbacks }}
+{{- end }}
+{{- if .timeoutSeconds }}
+{{- $_ := set $ranker "timeout_seconds" (.timeoutSeconds | int) }}
+{{- end }}
+{{- $_ := set $server "code_mode_discovery_ranker" $ranker }}
+{{- end }}
+{{- end }}
 {{- if $server }}
 {{- $_ := set $config "server" $server }}
 {{- end }}

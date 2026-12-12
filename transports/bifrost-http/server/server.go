@@ -3753,6 +3753,10 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	if s.Config.MCPPerUserDiscoveryStore != nil {
 		perUserDiscoveryStore = s.Config.MCPPerUserDiscoveryStore
 	}
+	var codeModeDiscoveryRanker *schemas.MCPCodeModeDiscoveryRanker
+	if s.Config.ServerConfig != nil {
+		codeModeDiscoveryRanker = s.Config.ServerConfig.CodeModeDiscoveryRanker
+	}
 	s.Client, err = bifrost.Init(ctx, schemas.BifrostConfig{
 		Account:            account,
 		InitialPoolSize:    clientSettings.InitialPoolSize,
@@ -3770,6 +3774,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 
 		MCPSharedDiscoveryStore:  sharedDiscoveryStore,
 		MCPPerUserDiscoveryStore: perUserDiscoveryStore,
+		CodeModeDiscoveryRanker:  codeModeDiscoveryRanker,
 
 		UsageEstimationTokenizers: clientSettings.UsageEstimationTokenizers,
 	})

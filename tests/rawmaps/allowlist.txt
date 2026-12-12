@@ -30,6 +30,7 @@ syncmap	core/mcp	MCPManager.perCallConns	core: OSS core cannot import livestore
 syncmap	core/mcp	MCPManager.reconnectingClients	core: OSS core cannot import livestore
 lockedmap	core/mcp	memoryDiscoveryStore.discoveries	core: OSS core cannot import livestore
 pkgsyncmap	core/mcp	progressRoutes	core: OSS core cannot import livestore; inflight: maps progress tokens to the call that sent them, removed when the call ends
+lockedmap	core/mcp/codemode/starlark	discoveryRankCache.entries	core: OSS core cannot import livestore; relies on a size cap (256 rankings, oldest evicted first) that livestore.Cache has no option for
 lockedmap	core/network	HTTPClientFactory.fasthttpClients	core: OSS core cannot import livestore
 lockedmap	core/network	HTTPClientFactory.httpClients	core: OSS core cannot import livestore
 lockedmap	core/network	HTTPClientFactory.liveFasthttp	core: OSS core cannot import livestore

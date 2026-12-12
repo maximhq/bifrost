@@ -453,6 +453,42 @@ func TestValidateConfigSchema_EmptyObject(t *testing.T) {
 	}
 }
 
+// TestValidateConfigSchema_CodeModeDiscoveryRanker pins that the schema
+// mirrors MCPCodeModeDiscoveryRanker.Validate and keeps the ranker on the
+// boot-only server block.
+func TestValidateConfigSchema_CodeModeDiscoveryRanker(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ranker string
+		valid  bool
+	}{
+		"empty":                          {`{}`, true},
+		"decision model with fallback":   {`{"decision_model":"openai/gpt-5-nano","fallbacks":["anthropic/claude-haiku"],"timeout_seconds":5}`, true},
+		"empty fallbacks":                {`{"fallbacks":[]}`, true},
+		"empty decision model":           {`{"decision_model":""}`, true},
+		"malformed decision model":       {`{"decision_model":"gpt-5-nano"}`, false},
+		"decision model, trailing space": {`{"decision_model":"openai/gpt-5-nano "}`, false},
+		"one-char decision model":        {`{"decision_model":"custom/m"}`, true},
+		"fallbacks, empty model":         {`{"decision_model":"","fallbacks":["openai/gpt-5-nano"]}`, false},
+		"fallback, trailing space":       {`{"decision_model":"openai/gpt-5-nano","fallbacks":["anthropic/claude-haiku "]}`, false},
+		"fallback, one-char model":       {`{"decision_model":"openai/gpt-5-nano","fallbacks":["custom/m"]}`, true},
+		"nested model path":              {`{"decision_model":"vertex/publishers/google/models/gemini","fallbacks":["vertex/publishers/anthropic/models/claude"]}`, true},
+		"fallbacks without model":        {`{"fallbacks":["openai/gpt-5-nano"]}`, false},
+		"timeout above 30":               {`{"decision_model":"openai/gpt-5-nano","timeout_seconds":31}`, false},
+		"removed url field":              {`{"url":"https://ranker.example/rank"}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := `{"server":{"read_buffer_size":65536,"code_mode_discovery_ranker":` + tc.ranker + `}}`
+			err := ValidateConfigSchema([]byte(config), loadLocalSchema(t))
+			if tc.valid && err != nil {
+				t.Fatalf("expected %s to pass validation, got %v", tc.ranker, err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatalf("expected %s to fail validation", tc.ranker)
+			}
+		})
+	}
+}
+
 func TestValidateConfigSchema_CustomSchemaURL(t *testing.T) {
 	schema := loadLocalSchema(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

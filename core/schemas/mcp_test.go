@@ -88,6 +88,35 @@ func TestMCPCodeModeLimitsValidate(t *testing.T) {
 	}
 }
 
+func TestMCPCodeModeDiscoveryRankerValidate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ranker  MCPCodeModeDiscoveryRanker
+		wantErr bool
+	}{
+		{"empty disables the ranker", MCPCodeModeDiscoveryRanker{}, false},
+		{"decision model", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano"}, false},
+		{"decision model with fallbacks", MCPCodeModeDiscoveryRanker{DecisionModel: "typesafe/system-one", Fallbacks: []string{"openai/gpt-5-nano", "my-custom/org/model"}}, false},
+		{"nested model path", MCPCodeModeDiscoveryRanker{DecisionModel: "vertex/publishers/google/models/gemini"}, false},
+		{"maximum timeout", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano", TimeoutSeconds: 30}, false},
+		{"decision model without provider", MCPCodeModeDiscoveryRanker{DecisionModel: "gpt-5-nano"}, true},
+		{"decision model with empty provider", MCPCodeModeDiscoveryRanker{DecisionModel: "/gpt-5-nano"}, true},
+		{"decision model with empty model", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/"}, true},
+		{"decision model with padding", MCPCodeModeDiscoveryRanker{DecisionModel: " openai/gpt-5-nano"}, true},
+		{"fallback without provider", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano", Fallbacks: []string{"gpt-5-mini"}}, true},
+		{"fallbacks without decision model", MCPCodeModeDiscoveryRanker{Fallbacks: []string{"openai/gpt-5-nano"}}, true},
+		{"timeout above maximum", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano", TimeoutSeconds: 31}, true},
+		{"negative timeout", MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano", TimeoutSeconds: -1}, true},
+	} {
+		if err := tc.ranker.Validate(); (err != nil) != tc.wantErr {
+			t.Fatalf("%s: Validate() = %v, wantErr %v", tc.name, err, tc.wantErr)
+		}
+	}
+	if got := (MCPCodeModeDiscoveryRanker{}).Timeout(); got != DefaultCodeModeDiscoveryRankerTimeout {
+		t.Fatalf("default timeout = %v", got)
+	}
+}
+
 func TestMCPConnectionTypeOpenAPI_OTelNetworkTransport(t *testing.T) {
 	if got := MCPConnectionTypeOpenAPI.OTelNetworkTransport(); got != "tcp" {
 		t.Fatalf("openapi tools reach their upstream over HTTP; OTelNetworkTransport() = %q, want tcp", got)
