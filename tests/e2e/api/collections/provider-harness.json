@@ -7350,6 +7350,47 @@
               "description": "Text-to-speech endpoint. Supported: OpenAI, Azure. Anthropic/Gemini/Vertex/Bedrock have no `/v1/audio/speech`-equivalent endpoint in Bifrost.",
               "item": [
                 {
+                  "name": "[EXPECT-400] huggingface/hf-inference/facebook/mms-tts-eng speech without params returns a voice validation error",
+                  "event": [
+                    {
+                      "listen": "test",
+                      "script": {
+                        "type": "text/javascript",
+                        "exec": [
+                          "pm.test('speech without params returns 400', function () {",
+                          "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+                          "  pm.expect(pm.response.json().error.message).to.equal('voice is required for speech completion');",
+                          "});"
+                        ]
+                      }
+                    }
+                  ],
+                  "request": {
+                    "method": "POST",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/json"
+                      }
+                    ],
+                    "body": {
+                      "mode": "raw",
+                      "raw": "{\n  \"model\": \"huggingface/hf-inference/facebook/mms-tts-eng\",\n  \"input\": \"Hello, world.\"\n}"
+                    },
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/audio/speech",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "audio",
+                        "speech"
+                      ]
+                    }
+                  }
+                },
+                {
                   "name": "openai/tts-1",
                   "request": {
                     "method": "POST",
@@ -367653,6 +367694,111 @@
                 "{{baseUrl}}"
               ],
               "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Perplexity nested options on fallback (PR #9267)",
+      "description": "An invalid primary Sonar model makes Perplexity reject the first request after conversion. The explicit Sonar fallback converts the same parameters again. Inspect the fallback wire body for the media override consumed by the first conversion.",
+      "item": [
+        {
+          "name": "perplexity/sonar /v1/chat/completions preserves nested options on fallback",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Sonar fallback forwards the media override', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  if (typeof raw === 'string') raw = JSON.parse(raw);",
+                  "  pm.expect(raw, pm.response.text()).to.be.an('object');",
+                  "  pm.expect(raw.model).to.equal('sonar');",
+                  "  pm.expect(raw.media_response).to.have.nested.property('overrides.return_videos', false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"perplexity/sonar-bifrost-invalid-model\",\n  \"fallbacks\": [\n    \"perplexity/sonar\"\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the capital of Nova Scotia?\"\n    }\n  ],\n  \"media_response\": {\n    \"overrides\": {\n      \"return_videos\": false\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "perplexity/sonar /openai/v1/chat/completions preserves nested options on fallback",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Sonar fallback forwards the media override', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  if (typeof raw === 'string') raw = JSON.parse(raw);",
+                  "  pm.expect(raw, pm.response.text()).to.be.an('object');",
+                  "  pm.expect(raw.model).to.equal('sonar');",
+                  "  pm.expect(raw.media_response).to.have.nested.property('overrides.return_videos', false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"perplexity/sonar-bifrost-invalid-model\",\n  \"fallbacks\": [\n    \"perplexity/sonar\"\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the capital of Nova Scotia?\"\n    }\n  ],\n  \"media_response\": {\n    \"overrides\": {\n      \"return_videos\": false\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
                 "v1",
                 "chat",
                 "completions"
