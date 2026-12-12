@@ -392358,6 +392358,63 @@
           ]
         }
       ]
+    },
+    {
+      "name": "589. Sarvam Prism decisions stay native (sarvam-prism-native)",
+      "description": "The sarvam provider serves its decision model Sarvam Prism natively on POST {base}/v2/systemone, in Typesafe's System One shape. With convert_decision_to_responses on, the compat plugin leaves sarvam-prism (and models sharing that prefix) on the native route instead of emulating it through the Responses API, which Prism does not serve; other Sarvam models are emulated as before.",
+      "item": [
+        {
+          "name": "/v1/decisions - Prism stays native with decision emulation on - sarvam/sarvam-prism",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Sarvam Prism is not emulated through Responses', function () {",
+                  "  pm.expect(pm.response.code, 'Prism serves only /v2/systemone, so an emulated call fails: ' + pm.response.text()).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.answers, 'answers: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(body.answers[0].type).to.eql('predicate');",
+                  "  pm.expect(body.answers[0].probability).to.be.within(0, 1);",
+                  "  var routing = (body.extra_fields || {}).routing_info || {};",
+                  "  pm.expect(routing.provider, 'routing: ' + JSON.stringify(body.extra_fields)).to.eql('sarvam');",
+                  "  pm.expect(routing.model).to.eql('sarvam-prism');",
+                  "  pm.expect((body.extra_fields || {}).converted_request_type, 'no emulation ran').to.not.be.ok;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"sarvam/sarvam-prism\",\n  \"input\": \"Customer: I was double charged last month and nobody answered my two emails. Refund me today or I cancel.\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"is_frustrated\",\n      \"instructions\": \"Is the customer frustrated?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
