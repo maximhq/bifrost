@@ -56,7 +56,8 @@
           "  var __expectedStatus = __rn.match(/\\[EXPECT-([1-5][0-9]{2})\\]/);",
           "  var __status = __expectedStatus ? Number(__expectedStatus[1]) : 200;",
           "  pm.test('Status code is ' + __status, function () {",
-          "      pm.expect(pm.response.code, 'expected HTTP ' + __status + ', got ' + pm.response.code).to.equal(__status);",
+          "    var detail = pm.response.code === __status ? '' : ': ' + pm.response.text().slice(0, 300);",
+          "    pm.expect(pm.response.code, 'expected HTTP ' + __status + ', got ' + pm.response.code + detail).to.equal(__status);",
           "  });",
           "}",
           "",
@@ -392352,6 +392353,1121 @@
                   "  pm.expect(Number(completed.usage && completed.usage.input_tokens), body.slice(-400)).to.be.above(0);",
                   "  pm.expect(Number(completed.usage && completed.usage.output_tokens), body.slice(-400)).to.be.above(0);",
                   "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "451. Gnani AI [SERIAL] [INDEPENDENT]",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.environment.get('gnaniConfigured') !== '1') { console.info('SKIP Gnani: no configured gateway or key'); pm.execution.skipRequest(); }",
+              "const vk = pm.environment.get('bifrostVirtualKey');",
+              "if (vk) { pm.request.headers.upsert({ key: 'x-bf-vk', value: vk }); }",
+              "// The free plan admits one request per second. Space starts within this serial folder.",
+              "const last = Number(pm.collectionVariables.get('gnaniLastRequestAt') || 0);",
+              "const wait = Math.max(0, 1100 - (Date.now() - last));",
+              "setTimeout(() => pm.collectionVariables.set('gnaniLastRequestAt', Date.now()), wait);"
+            ]
+          }
+        },
+        {
+          "name": "timbre-v2.5 speech WAV via /v1/audio/speech",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/timbre-v2.5\",\n  \"voice\": \"Nalini\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Waveform audio', () => pm.expect(pm.response.stream.toString('ascii',0,4)).to.equal('RIFF'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "timbre-v2.5 speech SSE via /v1/audio/speech",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/timbre-v2.5\",\n  \"voice\": \"Nalini\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\",\n  \"stream_format\": \"sse\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Ordered stream finishes', () => { const s=pm.response.text(); pm.expect(s).to.include('speech.audio.delta'); pm.expect(s).to.include('speech.audio.done'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "timbre-v3.0 speech WAV via /openai/v1/audio/speech",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/timbre-v3.0\",\n  \"voice\": \"Avinash\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Waveform audio', () => pm.expect(pm.response.stream.toString('ascii',0,4)).to.equal('RIFF'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "timbre-v3.0 speech SSE via /openai/v1/audio/speech",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/timbre-v3.0\",\n  \"voice\": \"Avinash\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\",\n  \"stream_format\": \"sse\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Ordered stream finishes', () => { const s=pm.response.text(); pm.expect(s).to.include('speech.audio.delta'); pm.expect(s).to.include('speech.audio.done'); });"
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "item": [
+        {
+          "name": "List Evon",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models?provider=gnani",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "pm.test('Evon is listed', () => pm.expect(pm.response.json().data.map(m => m.id)).to.include('gnani/evon-v3.5'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Evon chat",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/evon-v3.5\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word hello.\"\n    }\n  ],\n  \"reasoning_effort\": \"none\",\n  \"max_completion_tokens\": 64\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "pm.test('Assistant text', () => pm.expect(pm.response.json().choices[0].message.content).to.be.a('string').and.not.empty);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Evon streaming chat",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/evon-v3.5\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word hello.\"\n    }\n  ],\n  \"stream\": true,\n  \"reasoning_effort\": \"none\",\n  \"max_completion_tokens\": 64\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "const chunks = pm.response.text().split(/\\r?\\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).filter(data => data && data !== '[DONE]').map(data => JSON.parse(data));",
+                  "pm.test('Assistant text is streamed', () => pm.expect(chunks.map(chunk => chunk.choices?.[0]?.delta?.content || '').join('').trim()).not.to.be.empty);",
+                  "pm.test('Chat stream ends', () => pm.expect(pm.response.text()).to.include('data: [DONE]'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Evon stateless Responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/evon-v3.5\",\n  \"input\": \"Reply with hello.\",\n  \"reasoning\": {\n    \"effort\": \"none\"\n  },\n  \"max_output_tokens\": 64\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "pm.test('Response completed', () => pm.expect(pm.response.json().status).to.equal('completed'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Evon chat preserves a one-token limit",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/evon-v3.5\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Count from one to ten.\"\n    }\n  ],\n  \"reasoning_effort\": \"none\",\n  \"max_completion_tokens\": 1\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "const evon = pm.response.json();",
+                  "const value = evon.extra_fields && evon.extra_fields.raw_request;",
+                  "const wire = typeof value === 'string' ? JSON.parse(value) : value;",
+                  "pm.test('Upstream completion budget is one', () => pm.expect(wire.max_completion_tokens).to.equal(1));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Evon chat forwards thinking controls",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/evon-v3.5\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 7 + 4?\"\n    }\n  ],\n  \"reasoning\": {\n    \"max_tokens\": 64,\n    \"enabled\": true\n  },\n  \"max_completion_tokens\": 256\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "const evon = pm.response.json();",
+                  "const value = evon.extra_fields && evon.extra_fields.raw_request;",
+                  "const wire = typeof value === 'string' ? JSON.parse(value) : value;",
+                  "pm.test('Evon receives the reasoning budget and thinking flag', () => {",
+                  "  pm.expect(wire.reasoning_budget).to.equal(64);",
+                  "  pm.expect(wire.enable_thinking).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Evon chat forwards the built-in search tool",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/evon-v3.5\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello.\"\n    }\n  ],\n  \"reasoning_effort\": \"none\",\n  \"tools\": [\n    {\n      \"type\": \"web_search\"\n    }\n  ],\n  \"tool_choice\": \"none\",\n  \"max_completion_tokens\": 16\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "const evon = pm.response.json();",
+                  "const value = evon.extra_fields && evon.extra_fields.raw_request;",
+                  "const wire = typeof value === 'string' ? JSON.parse(value) : value;",
+                  "pm.test('Evon receives its search tool with search disabled for this turn', () => {",
+                  "  pm.expect(wire.tools).to.deep.equal([{ type: 'web_search' }]);",
+                  "  pm.expect(wire.tool_choice).to.equal('none');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Evon chat streams sources before the answer",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/evon-v3.5\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Use web search now to look up NASA's Astronomy Picture of the Day. Cite a source and answer in one sentence.\"\n    }\n  ],\n  \"reasoning_effort\": \"none\",\n  \"tools\": [\n    {\n      \"type\": \"web_search\"\n    }\n  ],\n  \"stream\": true,\n  \"max_completion_tokens\": 512\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "const events = pm.response.text().split(/\\r?\\n/).filter(l => l.startsWith('data:') && l.slice(5).trim() !== '[DONE]').map(l => JSON.parse(l.slice(5)));",
+                  "const text = e => (e.choices || []).some(c => c.delta && c.delta.content);",
+                  "const sources = events.findIndex(e => e.citations && e.citations.length && e.search_results && e.search_results.length && !text(e));",
+                  "pm.test('Source-only chat chunk precedes the answer', () => {",
+                  "  pm.expect(sources).to.be.at.least(0); pm.expect(events.findIndex(text)).to.be.above(sources);",
+                  "  pm.expect(events[sources].search_results[0].url).to.equal(events[sources].citations[0]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Evon Responses preserves a one-token limit",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/evon-v3.5\",\n  \"input\": \"Count from one to ten.\",\n  \"reasoning\": {\n    \"effort\": \"none\"\n  },\n  \"max_output_tokens\": 1\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "const evon = pm.response.json();",
+                  "const value = evon.extra_fields && evon.extra_fields.raw_request;",
+                  "const wire = typeof value === 'string' ? JSON.parse(value) : value;",
+                  "pm.test('Upstream completion budget is one', () => pm.expect(wire.max_completion_tokens).to.equal(1));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Evon Responses forwards thinking controls",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/evon-v3.5\",\n  \"input\": \"What is 7 + 4?\",\n  \"reasoning\": {\n    \"max_tokens\": 64,\n    \"effort\": \"low\"\n  },\n  \"enable_thinking\": true,\n  \"max_output_tokens\": 256\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "const evon = pm.response.json();",
+                  "const value = evon.extra_fields && evon.extra_fields.raw_request;",
+                  "const wire = typeof value === 'string' ? JSON.parse(value) : value;",
+                  "pm.test('Evon receives the reasoning budget and thinking flag', () => {",
+                  "  pm.expect(wire.reasoning_budget).to.equal(64);",
+                  "  pm.expect(wire.enable_thinking).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Evon Responses forwards the built-in search tool",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/evon-v3.5\",\n  \"input\": \"Say hello.\",\n  \"reasoning\": {\n    \"effort\": \"none\"\n  },\n  \"tools\": [\n    {\n      \"type\": \"web_search\"\n    }\n  ],\n  \"tool_choice\": \"none\",\n  \"max_output_tokens\": 16\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "const evon = pm.response.json();",
+                  "const value = evon.extra_fields && evon.extra_fields.raw_request;",
+                  "const wire = typeof value === 'string' ? JSON.parse(value) : value;",
+                  "pm.test('Evon receives its search tool with search disabled for this turn', () => {",
+                  "  pm.expect(wire.tools).to.deep.equal([{ type: 'web_search' }]);",
+                  "  pm.expect(wire.tool_choice).to.equal('none');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Evon Responses streams sources before the answer",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/evon-v3.5\",\n  \"input\": \"Use web search now to look up NASA's Astronomy Picture of the Day. Cite a source and answer in one sentence.\",\n  \"reasoning\": {\n    \"effort\": \"none\"\n  },\n  \"tools\": [\n    {\n      \"type\": \"web_search\"\n    }\n  ],\n  \"stream\": true,\n  \"max_output_tokens\": 512\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "const events = pm.response.text().split(/\\r?\\n/).filter(l => l.startsWith('data:') && l.slice(5).trim() !== '[DONE]').map(l => JSON.parse(l.slice(5)));",
+                  "const sources = events.findIndex(e => e.type !== 'response.completed' && e.citations && e.search_results && e.search_results.length);",
+                  "const text = events.findIndex(e => e.type === 'response.output_text.delta' && e.delta);",
+                  "pm.test('Sources survive the source-only frame by the first text delta', () => {",
+                  "  pm.expect(sources).to.be.at.least(0); pm.expect(text).to.be.at.least(sources);",
+                  "});",
+                  "pm.test('Completed response retains the source URLs and titles', () => {",
+                  "  const done = events.find(e => e.type === 'response.completed').response;",
+                  "  pm.expect(done.citations).to.deep.equal(events[sources].citations);",
+                  "  pm.expect(done.search_results).to.deep.equal(events[sources].search_results);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[EXPECT-400] Evon Responses rejects unsupported search options",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/evon-v3.5\",\n  \"input\": \"Search for Pune.\",\n  \"tools\": [\n    {\n      \"type\": \"web_search\",\n      \"external_web_access\": false\n    }\n  ]\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 400', () => pm.expect(pm.response.code, pm.response.text()).to.equal(400));",
+                  "pm.test('Evon rejects search options', () => pm.expect(pm.response.json().error.message).to.include('web_search accepts only the tool type'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "prisma-v2.5 file transcription",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "gnani/prisma-v2.5",
+                  "type": "text"
+                },
+                {
+                  "key": "language",
+                  "value": "en",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/realtime/testdata/ask-weather.wav",
+                  "type": "file"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "pm.test('Weather question transcribed', () => pm.expect(pm.response.json().text).to.match(/weather/i));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "prisma-v3.0 file transcription",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "gnani/prisma-v3.0",
+                  "type": "text"
+                },
+                {
+                  "key": "language",
+                  "value": "indic-auto",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/realtime/testdata/ask-weather.wav",
+                  "type": "file"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "pm.test('Weather question transcribed', () => pm.expect(pm.response.json().text).to.match(/weather/i));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Prisma transcription fixture complete JSON",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "gnani/prisma-v3.0",
+                  "type": "text"
+                },
+                {
+                  "key": "language",
+                  "value": "indic-auto",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/realtime/testdata/ask-weather.wav",
+                  "type": "file"
+                },
+                {
+                  "key": "response_format",
+                  "value": "json",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.environment.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "pm.test('Transcript text', () => pm.expect(pm.response.json().text).to.equal('Weather in Paris'));",
+                  "pm.test('Complete result', () => pm.expect(pm.response.json()).not.to.have.property('truncated'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Prisma transcription fixture partial JSON",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "gnani/prisma-v3.0",
+                  "type": "text"
+                },
+                {
+                  "key": "language",
+                  "value": "indic-auto",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/realtime/testdata/ask-weather.wav",
+                  "type": "file"
+                },
+                {
+                  "key": "response_format",
+                  "value": "json",
+                  "type": "text"
+                },
+                {
+                  "key": "prompt",
+                  "value": "fixture-partial",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.environment.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "pm.test('Transcript text', () => pm.expect(pm.response.json().text).to.equal('partial weather'));",
+                  "pm.test('Partial result is marked', () => pm.expect(pm.response.json().truncated).to.equal(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[EXPECT-500] Prisma transcription fixture partial text",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "gnani/prisma-v3.0",
+                  "type": "text"
+                },
+                {
+                  "key": "language",
+                  "value": "indic-auto",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/realtime/testdata/ask-weather.wav",
+                  "type": "file"
+                },
+                {
+                  "key": "response_format",
+                  "value": "text",
+                  "type": "text"
+                },
+                {
+                  "key": "prompt",
+                  "value": "fixture-partial",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.environment.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 500', () => pm.expect(pm.response.code, pm.response.text()).to.equal(500));",
+                  "pm.test('Partial text returns an actionable error', () => pm.expect(pm.response.json().error.message).to.include('partial transcript'));"
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "description": "Run Evon requests sequentially for accounts with a single concurrent request. The wire assertions use the integration config's raw request visibility. Streaming search cases require a search-enabled key or a gateway pointed at a fixture that emits Evon source frames."
+    },
+    {
+      "name": "452. OpenAI-compatible streaming citations (provider error fixture)",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.environment.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }",
+              "const vk = pm.environment.get('bifrostVirtualKey');",
+              "if (vk) { pm.request.headers.upsert({ key: 'x-bf-vk', value: vk }); }"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "OpenAI-compatible stream with citations on its finish frame",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-finish-citations\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Hello\"\n    }\n  ],\n  \"stream\": true\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "const ssePayloads = pm.response.text().split(/\\r?\\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim());",
+                  "pm.test('Stream completes', () => pm.expect(ssePayloads[ssePayloads.length - 1]).to.equal('[DONE]'));",
+                  "const citationFrames = ssePayloads.filter(line => line && line !== '[DONE]').map(line => JSON.parse(line));",
+                  "pm.test('One finish reason', () => pm.expect(citationFrames.flatMap(f => f.choices || []).map(c => c.finish_reason).filter(Boolean)).to.eql(['stop']));",
+                  "pm.test('One citation', () => pm.expect(citationFrames.flatMap(f => f.citations || [])).to.eql(['https://example.org/source']));"
                 ]
               }
             }

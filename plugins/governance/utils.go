@@ -402,6 +402,14 @@ func RecordedAccessReaches(ctx *schemas.BifrostContext, provider schemas.ModelPr
 	return true, access.IsModelAllowed(string(provider), model)
 }
 
+// ApplyRecordedKeyRestrictions narrows key selection for an admitted realtime
+// session. The first per-turn hook runs only after the upstream is connected.
+func ApplyRecordedKeyRestrictions(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) {
+	if ids, restricted := accessKeysForModel(ctx, string(provider), model); restricted {
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, []string(ids))
+	}
+}
+
 // ResolvedVirtualKeyID returns the id of the virtual key the request resolved to, or "" when it
 // presented none, presented one that matched no row, or matched a row whose access may not be used
 // (inactive or expired). Like PresentedCredentialResolved it reads what the per-request pipeline
