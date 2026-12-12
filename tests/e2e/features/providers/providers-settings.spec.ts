@@ -408,7 +408,8 @@ test.describe("Provider Settings", () => {
         await openNetworkTab();
         const cleanupInput = page.getByTestId("network-config-list-models-timeout-input");
         if ((await cleanupInput.inputValue()) !== originalValue) {
-          await providerSettingsPage.fillNumberInput(cleanupInput, originalValue);
+          await cleanupInput.fill(originalValue);
+          await cleanupInput.blur();
           await providerSettingsPage.saveNetworkConfig();
         }
       }
