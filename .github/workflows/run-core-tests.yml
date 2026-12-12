@@ -63,6 +63,7 @@ jobs:
       PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
       SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
       CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+      LLMGATEWAY_API_KEY: ${{ secrets.LLMGATEWAY_API_KEY }}
       MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
       SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
       BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
@@ -123,6 +124,7 @@ jobs:
             api.enterprise.githubcopilot.com:443
             api.individual.githubcopilot.com:443
             api.groq.com:443
+            api.llmgateway.io:443
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443

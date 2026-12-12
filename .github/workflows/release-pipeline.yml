@@ -403,6 +403,7 @@ jobs:
             api.enterprise.githubcopilot.com:443
             api.individual.githubcopilot.com:443
             api.groq.com:443
+            api.llmgateway.io:443
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
@@ -519,6 +520,7 @@ jobs:
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          LLMGATEWAY_API_KEY: ${{ secrets.LLMGATEWAY_API_KEY }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
@@ -902,6 +904,7 @@ jobs:
             api.enterprise.githubcopilot.com:443
             api.individual.githubcopilot.com:443
             api.groq.com:443
+            api.llmgateway.io:443
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
@@ -1021,6 +1024,7 @@ jobs:
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          LLMGATEWAY_API_KEY: ${{ secrets.LLMGATEWAY_API_KEY }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
@@ -1393,6 +1397,7 @@ jobs:
             api.elevenlabs.io:443
             api.github.com:443
             api.groq.com:443
+            api.llmgateway.io:443
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
@@ -1484,6 +1489,7 @@ jobs:
           AWS_REGION: ${{ secrets.AWS_REGION }}
           BIFROST_ENCRYPTION_KEY: ${{ secrets.BIFROST_ENCRYPTION_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          LLMGATEWAY_API_KEY: ${{ secrets.LLMGATEWAY_API_KEY }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
@@ -1637,6 +1643,7 @@ jobs:
             api.elevenlabs.io:443
             api.github.com:443
             api.groq.com:443
+            api.llmgateway.io:443
             api.mistral.ai:443
             api.parasail.io:443
             api.tokenfactory.nebius.com:443
@@ -1709,6 +1716,7 @@ jobs:
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          LLMGATEWAY_API_KEY: ${{ secrets.LLMGATEWAY_API_KEY }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
@@ -1768,6 +1776,7 @@ jobs:
             api.deepseek.com:443
             api.elevenlabs.io:443
             api.groq.com:443
+            api.llmgateway.io:443
             api.mistral.ai:443
             api.parasail.io:443
             api.tokenfactory.nebius.com:443
@@ -1851,6 +1860,7 @@ jobs:
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          LLMGATEWAY_API_KEY: ${{ secrets.LLMGATEWAY_API_KEY }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
@@ -1904,6 +1914,7 @@ jobs:
             api.deepseek.com:443
             api.elevenlabs.io:443
             api.groq.com:443
+            api.llmgateway.io:443
             api.mistral.ai:443
             api.parasail.io:443
             api.tokenfactory.nebius.com:443
@@ -2057,6 +2068,7 @@ jobs:
             api.elevenlabs.io:443
             api.github.com:443
             api.groq.com:443
+            api.llmgateway.io:443
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
@@ -2244,6 +2256,7 @@ jobs:
             api.enterprise.githubcopilot.com:443
             api.individual.githubcopilot.com:443
             api.groq.com:443
+            api.llmgateway.io:443
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
@@ -2359,6 +2372,7 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          LLMGATEWAY_API_KEY: ${{ secrets.LLMGATEWAY_API_KEY }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
@@ -2543,6 +2557,7 @@ jobs:
             api.elevenlabs.io:443
             api.github.com:443
             api.groq.com:443
+            api.llmgateway.io:443
             api.mistral.ai:443
             api.parasail.io:443
             api.tokenfactory.nebius.com:443
@@ -2646,6 +2661,7 @@ jobs:
             api.elevenlabs.io:443
             api.github.com:443
             api.groq.com:443
+            api.llmgateway.io:443
             api.mistral.ai:443
             api.parasail.io:443
             api.tokenfactory.nebius.com:443
@@ -2758,6 +2774,7 @@ jobs:
             api.enterprise.githubcopilot.com:443
             api.individual.githubcopilot.com:443
             api.groq.com:443
+            api.llmgateway.io:443
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
@@ -2838,6 +2855,7 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          LLMGATEWAY_API_KEY: ${{ secrets.LLMGATEWAY_API_KEY }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
@@ -2920,6 +2938,7 @@ jobs:
             api.enterprise.githubcopilot.com:443
             api.individual.githubcopilot.com:443
             api.groq.com:443
+            api.llmgateway.io:443
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
@@ -3010,6 +3029,7 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          LLMGATEWAY_API_KEY: ${{ secrets.LLMGATEWAY_API_KEY }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
@@ -3147,6 +3167,7 @@ jobs:
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          LLMGATEWAY_API_KEY: ${{ secrets.LLMGATEWAY_API_KEY }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
@@ -3279,6 +3300,7 @@ jobs:
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          LLMGATEWAY_API_KEY: ${{ secrets.LLMGATEWAY_API_KEY }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
@@ -3428,6 +3450,7 @@ jobs:
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          LLMGATEWAY_API_KEY: ${{ secrets.LLMGATEWAY_API_KEY }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
