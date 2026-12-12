@@ -384,3 +384,31 @@ func BenchmarkHandleAnthropicResponsesStream(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkHandleAnthropicResponsesStreamRawCapture is BenchmarkHandleAnthropicResponsesStream with
+// raw responses captured, off the Anthropic routes: the stream's message_delta frame makes no chunk
+// and is held for the closing one.
+func BenchmarkHandleAnthropicResponsesStreamRawCapture(b *testing.B) {
+	srv := newBenchAnthropicSSEServer(b)
+	client := newBenchAnthropicStreamingClient()
+	body := []byte(`{"model":"claude-sonnet-4-5-20250929","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	headers := map[string]string{"Accept": "text/event-stream"}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		stream, bifrostErr := HandleAnthropicResponsesStream(
+			ctx, client, srv.URL, body, headers, nil, 30, nil,
+			false, true, schemas.Anthropic, truncationPassthroughPostHook,
+			nil, nil, truncationTestLogger{}, nil,
+		)
+		if bifrostErr != nil {
+			b.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+		for chunk := range stream {
+			if chunk != nil && chunk.BifrostError != nil {
+				b.Fatalf("stream chunk error: %v", chunk.BifrostError)
+			}
+		}
+	}
+}
