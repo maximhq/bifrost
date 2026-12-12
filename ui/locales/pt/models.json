@@ -789,6 +789,8 @@
 			"sessionRouting": "Encaminhamento de sessão",
 			"sessionRoutingHelp": "Envie o prompt_cache_key de cada pedido para os modelos Gemini como session_id. O Vertex encaminha pedidos com o mesmo ID de sessão para a mesma réplica, para reutilizarem a respetiva cache implícita. Ative apenas se a Google tiver ativado o encaminhamento de sessão para o projeto desta chave.",
 			"cloudflareAccountIdHelp": "A conta Cloudflare que executa o Workers AI.",
+			"coreweaveForgeProject": "Projeto",
+			"coreweaveForgeProjectHelp": "Projeto de cobrança da CoreWeave no formato <team>/<project> (enviado no cabeçalho OpenAI-Project). Deixe em branco para cobrar no projeto \"inference\" da sua equipe padrão.",
 			"oauthTab": "OAuth (token emitido)",
 			"oauthHelp": "O Bifrost pede um token de acesso ao endpoint de tokens, envia-o como bearer, guarda-o em cache por credencial e renova-o antes de expirar. Use esta opção para serviços a montante que emitem tokens de curta duração em vez de uma chave estática.",
 			"oauthGrantType": "Tipo de concessão",

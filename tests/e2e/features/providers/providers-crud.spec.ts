@@ -758,6 +758,57 @@ test.describe("Providers", () => {
       expect(saved?.cloudflare_key_config?.account_id?.value).toBe(accountId);
     });
 
+    test("should save a CoreWeave Forge key with its project and persist it across reload", async ({
+      providersPage,
+      page,
+    }) => {
+      if (!(await providersPage.providerExists("coreweave_forge"))) {
+        await providersPage.addKnownProviderFromDropdown("coreweave_forge");
+        createdProviders.push("coreweave_forge");
+      }
+      await expect(providersPage.getProviderItem("coreweave_forge")).toBeVisible({
+        timeout: 15000,
+      });
+      await providersPage.selectProvider("coreweave_forge");
+
+      const keyName = `CoreWeave-Forge-Key-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const project = "acme-team/inference-prod";
+      createdKeys.push({ provider: "coreweave_forge", keyName });
+
+      await providersPage.dismissToasts();
+      await providersPage.addKeyBtn.click();
+      await expect(providersPage.keyForm).toBeVisible();
+
+      await page.getByLabel("Name").fill(keyName);
+      await page.getByLabel("API Key").fill("e2e-coreweave-forge-api-key");
+      const projectInput = page.getByTestId("key-input-coreweave-forge-project");
+      await expect(projectInput).toBeVisible();
+      await projectInput.fill(project);
+
+      // Model discovery runs on save and fails against a fake token; the key must still save.
+      await providersPage.keySaveBtn.click();
+      await providersPage.waitForSuccessToast();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      expect(await providersPage.keyExists(keyName)).toBe(true);
+
+      const keysResponse = await page.request.get("/api/providers/coreweave_forge/keys");
+      expect(keysResponse.ok()).toBe(true);
+      const provider = (await keysResponse.json()) as {
+        keys: { name: string; coreweave_forge_key_config?: { project?: string } }[];
+      };
+      const saved = provider.keys.find((k) => k.name === keyName);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.coreweave_forge_key_config?.project).toBe(project);
+
+      await page.reload();
+      await providersPage.selectProvider("coreweave_forge");
+      await providersPage.dismissToasts();
+      await providersPage.getKeyRow(keyName).getByTestId("key-actions-trigger").click();
+      await page.getByRole("menuitem", { name: /Edit/i }).click();
+      await expect(providersPage.keyForm).toBeVisible();
+      await expect(page.getByTestId("key-input-coreweave-forge-project")).toHaveValue(project);
+    });
+
     test("should add MachGen from the provider list and save a key", async ({
       providersPage,
       page,

@@ -1112,6 +1112,19 @@ export const ProviderIcons = {
 			/>
 		);
 	},
+	coreweave_forge: ({ className = "" }: IconProps) => {
+		return (
+			<img
+				src={withBasePath("/images/coreweave-forge.webp")}
+				alt="coreweave_forge"
+				width={14}
+				height={14}
+				loading="lazy"
+				decoding="async"
+				className={cn("object-contain", className)}
+			/>
+		);
+	},
 } as const;
 
 // Routing Engine Icons

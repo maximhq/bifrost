@@ -777,6 +777,8 @@
 			"sessionRouting": "Routage de session",
 			"sessionRoutingHelp": "Envoie le prompt_cache_key de chaque requête aux modèles Gemini comme session_id. Vertex achemine les requêtes avec le même ID de session vers une même réplique, qui réutilise ainsi son cache implicite. Activez cette option uniquement si Google a activé le routage de session pour le projet associé à cette clé.",
 			"cloudflareAccountIdHelp": "Compte Cloudflare qui exécute Workers AI.",
+			"coreweaveForgeProject": "Projet",
+			"coreweaveForgeProjectHelp": "Projet de facturation CoreWeave au format <team>/<project> (envoyé via l'en-tête OpenAI-Project). Laissez vide pour facturer sur le projet \"inference\" de votre équipe par défaut.",
 			"oauthTab": "OAuth (jeton généré)",
 			"oauthHelp": "Bifrost demande un jeton d’accès au point de terminaison de jetons, l’envoie comme jeton Bearer, le met en cache par identifiant et le renouvelle avant son expiration. À utiliser avec les services qui émettent des jetons de courte durée plutôt qu’une clé statique.",
 			"oauthGrantType": "Type d’octroi",
