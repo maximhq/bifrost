@@ -12,6 +12,12 @@ import (
 func parseReplicateError(resp *fasthttp.Response) *schemas.BifrostError {
 	body := resp.Body()
 	statusCode := resp.StatusCode()
+	if statusCode == fasthttp.StatusGatewayTimeout {
+		// The shared parser preserves the JSON detail while keeping an
+		// unparsed body out of the client message.
+		var apiError ReplicateError
+		return providerUtils.HandleProviderAPIError(resp, &apiError)
+	}
 
 	bifrostErr := &schemas.BifrostError{
 		IsBifrostError: false,

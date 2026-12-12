@@ -97,6 +97,7 @@ import PluginLogsView from "../views/pluginLogsView";
 import SpeechView from "../views/speechView";
 import TranscriptionView from "../views/transcriptionView";
 import VideoView from "../views/videoView";
+import { getTimeoutDetails } from "../utils/timeoutDetails";
 import {
 	decisionQuestions,
 	extractProviderErrorMessage,
@@ -756,6 +757,7 @@ export function LogDetailView({
 	};
 
 	if (!log) return null;
+	const timeoutDetails = getTimeoutDetails(log.error_details, getLocale());
 
 	const selectedPromptDisplayName = resolvedSelectedPromptName ?? log.selected_prompt_name ?? "";
 
@@ -2612,6 +2614,25 @@ export function LogDetailView({
 							)}
 					</div>
 				</details>
+				{timeoutDetails.length > 0 && (
+					<div className="bg-card space-y-3 rounded-sm border p-4">
+						<BlockHeader title={t("logs.detail.timeoutDiagnostics.title")} />
+						<dl className="space-y-1 text-sm" data-testid="logdetails-timeout-diagnostics">
+							{timeoutDetails.map(({ label, value }) => (
+								<div key={label} className="flex flex-wrap gap-x-2">
+									<dt className="font-medium">{t(label)}</dt>
+									<dd>
+										{label === "logs.detail.timeoutDiagnostics.source"
+											? t(value)
+											: typeof value === "boolean"
+												? t(value ? "yes" : "no", { ns: "common" })
+												: value}
+									</dd>
+								</div>
+							))}
+						</dl>
+					</div>
+				)}
 				<Tabs key={log.id} value={activeTab} onValueChange={setTabParam} className="gap-2">
 					<TabsList className="bg-muted/60 h-10 w-fit">
 						{showBatchDetailsTab && (

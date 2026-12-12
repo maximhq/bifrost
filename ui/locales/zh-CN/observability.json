@@ -292,6 +292,21 @@
 			"loadMore": "加载更多"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"title": "超时诊断",
+				"sources": {
+					"bifrostContextDeadline": "Bifrost 上下文截止时间",
+					"bifrostHTTPClient": "Bifrost HTTP 客户端超时",
+					"upstreamConnectionTimeout": "上游连接超时",
+					"upstreamConnectionError": "上游连接错误",
+					"upstreamHTTP504": "上游 HTTP 504",
+					"unknown": "超时来源未知"
+				},
+				"source": "超时来源",
+				"elapsed": "已耗时",
+				"configured": "配置的超时时间",
+				"responseReceived": "已收到上游响应"
+			},
 			"timings": "时间线",
 			"startTimestamp": "开始时间戳",
 			"endTimestamp": "结束时间戳",

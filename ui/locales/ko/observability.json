@@ -292,6 +292,21 @@
 			"loadMore": "더 불러오기"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"title": "시간 초과 진단",
+				"sources": {
+					"bifrostContextDeadline": "Bifrost 컨텍스트 기한",
+					"bifrostHTTPClient": "Bifrost HTTP 클라이언트 시간 초과",
+					"upstreamConnectionTimeout": "업스트림 연결 시간 초과",
+					"upstreamConnectionError": "업스트림 연결 오류",
+					"upstreamHTTP504": "업스트림 HTTP 504",
+					"unknown": "시간 초과 원인 알 수 없음"
+				},
+				"source": "시간 초과 원인",
+				"elapsed": "경과 시간",
+				"configured": "설정된 시간 제한",
+				"responseReceived": "업스트림 응답 수신"
+			},
 			"timings": "타이밍",
 			"startTimestamp": "타임스탬프 시작",
 			"endTimestamp": "타임스탬프 종료",

@@ -465,7 +465,7 @@ func markNativeSchemaRejection(ctx *schemas.BifrostContext, jsonData []byte, bEr
 
 // newRequestError classifies a failed net/http request the way the shared fasthttp
 // path does in makeRequestWithDoFunc.
-func newRequestError(err error, latency time.Duration) *schemas.BifrostError {
+func newRequestError(ctx context.Context, timeout time.Duration, err error, latency time.Duration) *schemas.BifrostError {
 	if errors.Is(err, context.Canceled) {
 		return providerUtils.SetErrorLatency(&schemas.BifrostError{
 			IsBifrostError: false,
@@ -476,16 +476,7 @@ func newRequestError(err error, latency time.Duration) *schemas.BifrostError {
 			},
 		}, latency)
 	}
-	var netErr net.Error
-	if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, http.ErrHandlerTimeout) || errors.Is(err, context.DeadlineExceeded) {
-		return providerUtils.SetErrorLatency(providerUtils.NewBifrostTimeoutError(schemas.ErrProviderRequestTimedOut, err), latency)
-	}
-	var opErr *net.OpError
-	var dnsErr *net.DNSError
-	if errors.As(err, &opErr) || errors.As(err, &dnsErr) {
-		return providerUtils.SetErrorLatency(providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderNetworkError, err), latency)
-	}
-	return providerUtils.SetErrorLatency(providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderDoRequest, err), latency)
+	return providerUtils.ClassifyTransportError(ctx, timeout, err, latency)
 }
 
 // executeBedrockRequest sends an already-built (and authenticated) request via the
@@ -497,7 +488,7 @@ func (provider *BedrockProvider) executeBedrockRequest(req *http.Request) ([]byt
 	resp, err := providerUtils.DoHTTPRequest(provider.client, req)
 	latency := time.Since(startTime)
 	if err != nil {
-		return nil, latency, nil, newRequestError(err, latency)
+		return nil, latency, nil, newRequestError(req.Context(), provider.client.Timeout, err, latency)
 	}
 
 	// Extract provider response headers before closing the body
@@ -569,7 +560,7 @@ func (provider *BedrockProvider) completeAgentRuntimeRequest(ctx *schemas.Bifros
 	resp, err := providerUtils.DoHTTPRequest(provider.client, req)
 	latency := time.Since(startTime)
 	if err != nil {
-		return nil, latency, nil, newRequestError(err, latency)
+		return nil, latency, nil, newRequestError(req.Context(), provider.client.Timeout, err, latency)
 	}
 
 	// Extract provider response headers before closing the body
@@ -640,7 +631,7 @@ func (provider *BedrockProvider) makeStreamingRequest(ctx *schemas.BifrostContex
 	resp, respErr := providerUtils.DoHTTPRequest(provider.streamingClient, req)
 	latency := time.Since(startTime)
 	if respErr != nil {
-		return nil, newRequestError(respErr, latency)
+		return nil, newRequestError(req.Context(), provider.streamingClient.Timeout, respErr, latency)
 	}
 
 	// Extract provider response headers before status check so error responses also forward them
@@ -950,7 +941,7 @@ func (provider *BedrockProvider) listModelsByKey(ctx *schemas.BifrostContext, ke
 	resp, err := providerUtils.DoHTTPRequest(provider.client, req)
 	latency := time.Since(startTime)
 	if err != nil {
-		return nil, newRequestError(err, latency)
+		return nil, newRequestError(req.Context(), provider.client.Timeout, err, latency)
 	}
 
 	// Read response body and close

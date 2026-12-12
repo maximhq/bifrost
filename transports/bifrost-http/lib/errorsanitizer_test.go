@@ -2,7 +2,10 @@ package lib
 
 import (
 	"errors"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
@@ -113,5 +116,60 @@ func TestSanitizeBifrostErrorForClientHidesFallbackAttemptDetails(t *testing.T) 
 	}
 	if err.ExtraFields.FallbackAttempts[0].Message == ClientSafeInternalErrorMessage {
 		t.Fatal("expected original fallback attempts to remain unchanged")
+	}
+}
+
+func TestSanitizeBifrostTimeoutErrorKeepsMetadataAndHidesCause(t *testing.T) {
+	err := &schemas.BifrostError{
+		Error: &schemas.ErrorField{Message: "upstream connection timed out", Error: errors.New("dial tcp secret.internal: timeout"), Param: "secret"},
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			TimeoutSource:            schemas.TimeoutSourceUpstreamConnection,
+			ConfiguredTimeoutSeconds: 600,
+			ElapsedMS:                27_000,
+			UpstreamResponseReceived: schemas.Ptr(false),
+			RawRequest:               "sensitive request",
+			RawResponse:              "sensitive upstream response",
+		},
+	}
+
+	sanitized := SanitizeBifrostErrorForClient(err)
+	if sanitized.Error.Error != nil || sanitized.Error.Param != nil {
+		t.Fatal("timeout cause and param must not be returned to clients")
+	}
+	if sanitized.ExtraFields.RawRequest != nil || sanitized.ExtraFields.RawResponse != nil {
+		t.Fatal("timeout payloads must not be returned to clients")
+	}
+	if sanitized.ExtraFields.TimeoutSource != schemas.TimeoutSourceUpstreamConnection || sanitized.ExtraFields.ConfiguredTimeoutSeconds != 600 {
+		t.Fatal("safe structured timeout metadata must be preserved")
+	}
+	if err.Error.Error == nil || err.ExtraFields.RawRequest == nil {
+		t.Fatal("sanitizer must not mutate the original error")
+	}
+}
+
+func TestSanitizeUpstreamHTTP504KeepsProviderMessage(t *testing.T) {
+	const hint = "provider API error: generation timed out; reduce max_tokens"
+	err := &schemas.BifrostError{
+		Error: &schemas.ErrorField{Message: hint, Error: errors.New("raw upstream detail")},
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			TimeoutSource: schemas.TimeoutSourceUpstreamHTTP504,
+			RawResponse:   "raw upstream payload",
+		},
+	}
+
+	sanitized := SanitizeBifrostErrorForClient(err)
+	if sanitized.Error.Message != hint || sanitized.Error.Error != nil || sanitized.ExtraFields.RawResponse != nil {
+		t.Fatalf("expected only the parsed provider message, got %#v", sanitized)
+	}
+	if err.Error.Error == nil || err.ExtraFields.RawResponse == nil {
+		t.Fatal("sanitizer must not mutate the original error")
+	}
+}
+
+func TestSanitizeBifrostTimeoutErrorKeepsFirstTokenMessage(t *testing.T) {
+	err := providerUtils.NewFirstTokenTimeoutError(30 * time.Second)
+	sanitized := SanitizeBifrostErrorForClient(err)
+	if sanitized.Error.Message != err.Error.Message || !strings.Contains(sanitized.Error.Message, "30s") {
+		t.Fatalf("expected the first-token timeout message, got %q", sanitized.Error.Message)
 	}
 }

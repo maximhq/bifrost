@@ -55,9 +55,20 @@ func SanitizeBifrostErrorForClient(err *schemas.BifrostError) *schemas.BifrostEr
 	}
 
 	sanitized := *err
+	if err.ExtraFields.TimeoutSource != "" {
+		sanitized.ExtraFields.RawRequest = nil
+		sanitized.ExtraFields.RawResponse = nil
+	}
 	if err.Error != nil {
 		errorField := *err.Error
-		if shouldHideErrorDetails(err, err.Error) {
+		if err.ExtraFields.TimeoutSource != "" {
+			errorField.Error = nil
+			errorField.Param = nil
+			if err.ExtraFields.TimeoutSource == schemas.TimeoutSourceUpstreamHTTP504 &&
+				(errorField.Message == "" || shouldHideErrorDetails(err, &errorField)) {
+				errorField.Message = schemas.TimeoutSourceUpstreamHTTP504.SafeMessage()
+			}
+		} else if shouldHideErrorDetails(err, err.Error) {
 			errorField.Message = ClientSafeInternalErrorMessage
 			errorField.Error = nil
 			errorField.Param = nil

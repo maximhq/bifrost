@@ -3974,7 +3974,7 @@ func TestVertexBatchLocationsFollowTheKeyBucketList(t *testing.T) {
 			manifestFile string
 			wantStatus   int // 0: created
 		}{
-			"a replacement manifest inside the list is checked and nothing is uploaded": {manifestFile: "gs://team-files/uploads/doc.pdf"},
+			"a replacement manifest inside the list is checked and nothing is uploaded":              {manifestFile: "gs://team-files/uploads/doc.pdf"},
 			"a replacement manifest that names a file outside the list is refused before any upload": {manifestFile: "gs://other-bucket/doc.pdf", wantStatus: http.StatusForbidden},
 		} {
 			t.Run(name, func(t *testing.T) {
@@ -4222,4 +4222,37 @@ func BenchmarkVertexBatchJobLocationsRefusal(b *testing.B) {
 			_ = vertexBatchJobLocationsRefusal(listed, body)
 		}
 	})
+}
+
+func TestVertexPassthroughStreamAttributesHeaderTimeoutToClient(t *testing.T) {
+	const readTimeout = time.Second
+	release := make(chan struct{})
+	provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		<-release // Keep the connection open without writing response headers.
+	}))
+	defer close(release)
+	provider.streamingClient.ReadTimeout = readTimeout
+
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, int64(1024))
+	stream, bifrostErr := provider.PassthroughStream(ctx, nil, nil, key, &schemas.BifrostPassthroughRequest{
+		Method:      http.MethodPost,
+		Path:        "/projects/project-123/locations/us-west1/interactions",
+		APIVersion:  "v1beta1",
+		RawQuery:    "alt=sse",
+		Body:        []byte(`{"model":"gemini-3-flash","input":"hi"}`),
+		SafeHeaders: map[string]string{"content-type": "application/json"},
+	})
+	if stream != nil || bifrostErr == nil {
+		t.Fatalf("PassthroughStream returned stream %v, error %v, want a header timeout", stream, bifrostErr)
+	}
+	if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("PassthroughStream returned %v, want HTTP 504", bifrostErr)
+	}
+	extra := bifrostErr.ExtraFields
+	if extra.TimeoutSource != schemas.TimeoutSourceBifrostHTTPClient || extra.ConfiguredTimeoutSeconds != int(readTimeout/time.Second) {
+		t.Fatalf("timeout source = %q, configured timeout = %ds, want %q and %s",
+			extra.TimeoutSource, extra.ConfiguredTimeoutSeconds, schemas.TimeoutSourceBifrostHTTPClient, readTimeout)
+	}
 }

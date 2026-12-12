@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -990,4 +991,10 @@ func TestGetOrStoreOpencodeSession(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestProviderTimeoutMessageDoesNotClaimHardcodedDefault(t *testing.T) {
+	if strings.Contains(ErrProviderRequestTimedOut, "default is 300 seconds") {
+		t.Fatalf("provider timeout message must not claim a hardcoded default: %q", ErrProviderRequestTimedOut)
+	}
 }
