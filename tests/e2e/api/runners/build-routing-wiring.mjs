@@ -34,6 +34,7 @@ import {
   events,
   request,
   item,
+  providerStem,
   folderPrerequest,
   pollPrerequest,
   pollTest,
@@ -158,11 +159,9 @@ function keyBody(k, name, prov) {
 
 const keyNameSeg = (sid, kid) => `catwiring-rt-${sid}-${kid}-{{run_id}}`;
 const jsKeyName = (sid, kid) => `'catwiring-rt-${sid}-${kid}-' + pm.variables.get('run_id')`;
-// JS expression for a provider's run-scoped name (ref "self" = primary provider).
-const jsSegFor = (sid, ref) =>
-  !ref || ref === "self"
-    ? `'${NAME_PREFIX}${sid}-' + pm.variables.get('run_id')`
-    : `'${NAME_PREFIX}${sid}-${ref}-' + pm.variables.get('run_id')`;
+const stemFor = (sid, ref) => providerStem(NAME_PREFIX + sid + (!ref || ref === "self" ? "" : "-" + ref));
+const providerSeg = (sid, ref) => `${stemFor(sid, ref)}-{{run_id}}`;
+const jsSegFor = (sid, ref) => `'${stemFor(sid, ref)}-' + pm.variables.get('run_id')`;
 
 // A VK provider config. provider_ref 'self' targets this scenario's provider.
 function vkProvider({ providerRef = "self", keyIds = ["*"], allowedModels = ["*"], blacklistedModels = [], weight = 1 } = {}) {
@@ -170,8 +169,6 @@ function vkProvider({ providerRef = "self", keyIds = ["*"], allowedModels = ["*"
 }
 
 const keyId = (kid) => `${kid}-{{run_id}}`;
-const providerSeg = (sid) => NAME_PREFIX + sid + "-{{run_id}}";
-const jsProviderName = (sid) => `'${NAME_PREFIX}${sid}-' + pm.variables.get('run_id')`;
 
 // --------------------------------------------------------------------------- //
 // Assertion line builders
@@ -429,7 +426,6 @@ function vkWeightAssertLines(step, jsNameOf) {
 
 function expandScenario(sc) {
   const sid = sc.id;
-  const seg = providerSeg(sid);
   const cleanupProvider = `cleanup: delete provider [${sid}]`;
   const cleanupVk = `cleanup: delete vk [${sid}]`;
   // A failing step jumps to the FIRST cleanup item so the whole teardown runs in
@@ -443,7 +439,7 @@ function expandScenario(sc) {
   // A scenario may stand up more than one provider (e.g. governance LB across
   // providers). ref "self" is the scenario's primary provider; any other ref
   // gets its own run-scoped name. All created providers are torn down.
-  const segFor = (ref) => (!ref || ref === "self" ? seg : `${NAME_PREFIX}${sid}-${ref}-{{run_id}}`);
+  const segFor = (ref) => providerSeg(sid, ref);
   // Resolve each provider ref (kind-aware). A "custom" provider is run-namespaced
   // (parallel-safe); a "standard" provider uses the fixed base-type name (e.g.
   // "openai") — a GLOBAL singleton, so standard-provider scenarios are NOT
@@ -1261,7 +1257,7 @@ const SCENARIOS = [
       { type: "addProvider", ref: "self", providerType: "openai", keys: [key({ id: "ka", models: ["catwiring-mce04-{{run_id}}"], aliases: { "catwiring-mce04-{{run_id}}": MODEL_B } })] },
       { type: "addProvider", ref: "b", providerType: "openai", keys: [key({ id: "kb", models: ["catwiring-mce04-{{run_id}}"], aliases: { "catwiring-mce04-{{run_id}}": MODEL_B } })] },
       { type: "route", endpoint: "anthropic", model: "catwiring-mce04-{{run_id}}", bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["self", "b"], label: "/anthropic resolves the alias to one of the two providers (Messages-shaped 200)" },
-      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["[model-catalog]", "No provider specified for model catwiring-mce04-{{run_id}}, found 2 options in model catalog: [", "catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}", "catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}"], waitSeconds: 2, label: "trail: the catalog's candidates are exactly the two providers, not Anthropic" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["[model-catalog]", "No provider specified for model catwiring-mce04-{{run_id}}, found 2 options in model catalog: [", providerSeg("anthropic-route-catalog-candidates"), providerSeg("anthropic-route-catalog-candidates", "b")], waitSeconds: 2, label: "trail: the catalog's candidates are exactly the two providers, not Anthropic" },
       { type: "cleanup" },
     ],
   },
@@ -1276,7 +1272,7 @@ const SCENARIOS = [
       { type: "createRule", cel: "model == 'catwiring-rr16-{{run_id}}'", targets: [{ providerRef: "self", model: "catwiring-rr16-{{run_id}}" }], fallbacks: [{ providerRef: "c", model: "catwiring-rr16-{{run_id}}" }, { providerRef: "b", model: "catwiring-rr16-{{run_id}}" }], label: "create the rule: A, fallbacks [C, B]" },
       { type: "deleteProvider", ref: "c", label: "delete provider C after saving the rule" },
       { type: "route", model: "catwiring-rr16-{{run_id}}", bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: true, expectPrimaryProviderRef: "self", label: "the rule's A fails; B serves" },
-      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["fallback \"catwiring-rt-rule-fallback-to-deleted-provider-c-{{run_id}}/catwiring-rr16-{{run_id}}\" skipped: it does not name a known provider"], waitSeconds: 2, label: "trail: the deleted C fallback is skipped with a warning" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: [`fallback "${providerSeg("rule-fallback-to-deleted-provider", "c")}/catwiring-rr16-{{run_id}}" skipped: it does not name a known provider`], waitSeconds: 2, label: "trail: the deleted C fallback is skipped with a warning" },
       { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "success", waitSeconds: 0, label: "B served as fallback 1" },
       { type: "cleanup" },
     ],
@@ -1325,7 +1321,7 @@ const SCENARIOS = [
       { type: "addProvider", ref: "b", providerType: "openai", keys: [key({ id: "kb", models: ["*"] })] },
       { type: "createVK", providerConfigs: [vkProvider({ providerRef: "self", weight: 1, allowedModels: [MODEL_B] }), vkProvider({ providerRef: "b", weight: 1, allowedModels: [MODEL_A] })] },
       { type: "providerDistribution", model: MODEL_B, bareModel: true, n: 10, expectOnly: ["self"], expectNever: ["b"], label: "every request goes to A, the only provider the VK permits the model on" },
-      { type: "assertRoutingTrail", expectSubstrings: ["Provider catwiring-rt-vk-allowed-models-exclude-provider-b-{{run_id}} excluded: model gpt-4o-mini is not permitted", "(from 1 weighted:"], expectAbsent: ["fallback providers"], waitSeconds: 2, label: "trail: B excluded by allowed_models, the pick over A alone, no fallbacks attached" },
+      { type: "assertRoutingTrail", expectSubstrings: [`Provider ${providerSeg("vk-allowed-models-exclude-provider", "b")} excluded: model gpt-4o-mini is not permitted`, "(from 1 weighted:"], expectAbsent: ["fallback providers"], waitSeconds: 2, label: "trail: B excluded by allowed_models, the pick over A alone, no fallbacks attached" },
       { type: "cleanup" },
     ],
   },
@@ -1338,9 +1334,9 @@ const SCENARIOS = [
       { type: "addProvider", ref: "b", providerType: "openai", keys: [key({ id: "kb", models: ["*"] })] },
       { type: "createVK", providerConfigs: [vkProvider({ providerRef: "self", weight: 1 }), vkProvider({ providerRef: "b", weight: 1 })] },
       { type: "route", routeRef: "b", model: MODEL_B, requestId: true, expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: false, label: "B/m with the VK is served by B" },
-      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["Skipping load balancing for model gpt-4o-mini: provider catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}} already set"], expectAbsent: ["fallback providers", "Selected provider", "[model-catalog]"], waitSeconds: 2, label: "trail (with the VK): governance skips load balancing, attaches nothing, and the catalog writes nothing" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: [`Skipping load balancing for model gpt-4o-mini: provider ${providerSeg("named-provider-skips-load-balancing", "b")} already set`], expectAbsent: ["fallback providers", "Selected provider", "[model-catalog]"], waitSeconds: 2, label: "trail (with the VK): governance skips load balancing, attaches nothing, and the catalog writes nothing" },
       { type: "route", routeRef: "b", model: MODEL_B, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: false, label: "B/m without a VK is served by B" },
-      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["Skipping load balancing for model gpt-4o-mini: provider catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}} already set"], expectAbsent: ["fallback providers", "Selected provider", "[model-catalog]"], waitSeconds: 2, label: "trail (without a VK): governance skips load balancing, attaches nothing, and the catalog writes nothing" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: [`Skipping load balancing for model gpt-4o-mini: provider ${providerSeg("named-provider-skips-load-balancing", "b")} already set`], expectAbsent: ["fallback providers", "Selected provider", "[model-catalog]"], waitSeconds: 2, label: "trail (without a VK): governance skips load balancing, attaches nothing, and the catalog writes nothing" },
       { type: "cleanup" },
     ],
   },

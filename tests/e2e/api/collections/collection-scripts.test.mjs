@@ -1094,6 +1094,29 @@ test("routing-wiring: the alias-collision case checks each key's alias target on
 
 const catalogWiring = JSON.parse(readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"));
 
+test("wiring: generated provider names fit the PostgreSQL column and stay distinct", () => {
+  for (const collection of [catalogWiring, routingWiring]) {
+    for (const seed of ["", "sqlstate-".repeat(40)]) {
+      const { pm, vars } = sandbox({ variables: { e2e_seed_prefix: seed } });
+      pm.environment = { get: () => undefined };
+      pm.variables.replaceIn = (v) => v === "{{$guid}}" ? "12345678-1234-4567-8901-123456789abc" : v;
+      pm.request.url = { getPath: () => "/v1" };
+      new Function("pm", listenScript(collection, "prerequest"))(pm);
+      const names = new Set();
+      for (const { request } of wiringRequests(collection)) {
+        if (request.method !== "POST" || !request.url.raw.endsWith("/api/providers")) continue;
+        const name = JSON.parse(request.body.raw).provider;
+        if (!name.includes("{{run_id}}")) continue;
+        const resolved = name.replace("{{run_id}}", vars.run_id);
+        assert.ok(resolved.length <= 50, resolved);
+        assert.ok(!names.has(resolved), resolved);
+        names.add(resolved);
+      }
+      assert.ok(names.size > 0);
+    }
+  }
+});
+
 test("catalog-wiring: the native model list includes exactly the supported alias and its target", () => {
   const folder = catalogWiring.item.find((item) => item.name.startsWith("Gnani lists concrete aliases"));
   const row = folder.item.find((item) => item.name.includes("provider expands only the alias"));
@@ -1115,17 +1138,27 @@ test("catalog-wiring: the native model list includes exactly the supported alias
   }
 });
 
-test("catalog-wiring: a missing model list cannot prove deletion", () => {
-  const folder = catalogWiring.item.find((item) => item.name.startsWith("Gnani lists concrete aliases"));
-  const row = folder.item.find((item) => item.name.includes("removing the provider clears"));
-  for (const [body, valid] of [[{ models: [] }, true], [{}, false], [{ models: null }, false], [{ models: [{ provider: "gnani" }] }, false]]) {
-    const { pm, state } = sandbox({ responseBody: JSON.stringify(body) });
-    pm.info = { requestName: row.name };
-    pm.collectionVariables.set("__poll_" + row.name, "99");
-    pm.execution.setNextRequest = (name) => { state.next = name; };
-    new Function("pm", listenScript(row, "test"))(pm);
-    assert.deepEqual(state.tests.map((test) => test.passed), [valid]);
-    assert.equal(state.next, valid ? undefined : folder.item.at(-1).item[0].name);
+test("catalog-wiring: Gnani mutations require the exact model list, including an explicit empty list", () => {
+  for (const [label, expected] of [
+    ["removing the provider clears its catalog entries", []],
+    ["removing the provider clears its model details", []],
+    ["model gone while disabled", []],
+    ["catalog lists union of both keys' models", ["evon-v3.5", "catwiring-gnani-sibling-run7"]],
+  ]) {
+    const folder = catalogWiring.item.find((f) => f.item.some((r) => r.name.includes(label) && r.name.includes("[gnani-")));
+    const row = folder.item.find((r) => r.name.includes(label));
+    const models = expected.map((name) => ({ provider: "gnani", name }));
+    for (const [body, valid] of [[{ models }, true], [{}, false], [{ models: null }, false],
+      [{ models: [...models, { provider: "gnani", name: "unexpected" }] }, false]]) {
+      const { pm, state } = sandbox({ responseBody: JSON.stringify(body) });
+      pm.variables.replaceIn = (s) => s.replace("{{run_id}}", "run7");
+      pm.info = { requestName: row.name };
+      pm.collectionVariables.set("__poll_" + row.name, "99");
+      pm.execution.setNextRequest = (name) => { state.next = name; };
+      new Function("pm", listenScript(row, "test"))(pm);
+      assert.deepEqual(state.tests.map((test) => test.passed), [valid], label);
+      assert.equal(state.next, valid ? undefined : folder.item.at(-1).item[0].name);
+    }
   }
 });
 
@@ -1160,7 +1193,7 @@ test("routing-wiring: a seed with quotes, backslashes and regex metacharacters p
   const folder = routingWiring.item.find((item) => item.name.startsWith("Gnani routes a concrete regex alias"));
   const { pm, vars } = sandbox({ variables: { gnaniConfigured: "1", e2e_seed_prefix: 'sqlstate+.\\x"y' } });
   pm.request.url = { getPath: () => "/v1" };
-  pm.variables.set = pm.collectionVariables.set;
+  pm.variables.replaceIn = (v) => v === "{{$guid}}" ? "12345678-1234-4567-8901-123456789abc" : v;
   new Function("pm", listenScript(routingWiring, "prerequest"))(pm);
   assert.match(vars.run_id, /^[a-z0-9-]+$/);
   assert.doesNotMatch(vars.run_id, /sqlstate/i);
@@ -1194,15 +1227,15 @@ test("routing-wiring: the weighted key split takes enough samples that a fair sp
   assert.ok(samples.length >= 24, `only ${samples.length} samples`);
 });
 
-// routingWiringRequests lists every request of the routing-wiring collection, in order.
-function routingWiringRequests() {
+// List every request in collection order, including nested cleanup folders.
+function wiringRequests(collection) {
   const out = [];
   (function walk(items) {
     for (const item of items) {
       if (item.item) walk(item.item);
       else out.push(item);
     }
-  })(routingWiring.item);
+  })(collection.item);
   return out;
 }
 
@@ -1216,7 +1249,7 @@ function listenScript(item, listen) {
 // JSON.stringify that builds the body, never built up and changed field by field, so the payload's
 // field order is fixed (the repository's rule for E2E payloads).
 test("routing-wiring: a virtual key update builds its provider configs as literals", () => {
-  const updates = routingWiringRequests().filter((item) => listenScript(item, "prerequest").includes("provider_configs"));
+  const updates = wiringRequests(routingWiring).filter((item) => listenScript(item, "prerequest").includes("provider_configs"));
   assert.ok(updates.length > 0, "no virtual key update found");
   for (const item of updates) {
     const src = listenScript(item, "prerequest");
@@ -1241,7 +1274,7 @@ test("routing-wiring: a virtual key update builds its provider configs as litera
 // Every entry of a trail check's expectAbsent is resolved like its expectSubstrings, so an entry
 // naming the run's resources ({{run_id}}) is checked against what the trail really says.
 test("routing-wiring: a trail check resolves run variables in the lines it expects absent", () => {
-  const check = routingWiringRequests().find((item) => /var absent = \[/.test(listenScript(item, "test")));
+  const check = wiringRequests(routingWiring).find((item) => /var absent = \[/.test(listenScript(item, "test")));
   assert.ok(check, "no trail check with expectAbsent found");
   let src = listenScript(check, "test");
   const body = src.slice(src.indexOf("function assertNow() {") + "function assertNow() {".length, src.indexOf("\n}\nvar ok = true"));

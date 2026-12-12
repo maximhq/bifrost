@@ -17,6 +17,7 @@ import {
   events,
   request,
   item,
+  providerStem,
   folderPrerequest,
   pollPrerequest,
   pollTest,
@@ -81,14 +82,12 @@ const keyId = (sid, kid) => `${sid}-${kid}-{{run_id}}`;
 // Updates resend this same name: a PUT with no name clears it to "", and empty
 // names collide with each other across providers (names are globally unique).
 const keyName = (sid, kid) => `catwiring-mc-${sid}-${kid}-{{run_id}}`;
-const providerSeg = (sid) => `catwiring-${sid}-{{run_id}}`;
-const jsProviderName = (sid) => `'catwiring-${sid}-' + pm.variables.get('run_id')`;
 
 // --------------------------------------------------------------------------- //
 // Assertion line builders
 // --------------------------------------------------------------------------- //
 
-function listModelsAssertLines(providerName, { subset = [], superset = [], absent = [], absentVars = [], empty = false, nonEmpty = false, exact = false }) {
+function listModelsAssertLines(providerName, { subset = [], superset = [], absent = [], absentVars = [], empty = false, nonEmpty = false }, exact) {
   return [
     `var providerName = ${providerName};`,
     `var expectSubset = ${JSON.stringify(subset)};`,
@@ -102,7 +101,7 @@ function listModelsAssertLines(providerName, { subset = [], superset = [], absen
     "if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
     "var names = body.models.filter(function (m) { return m.provider === providerName; })",
     "  .map(function (m) { return m.name; });",
-    ...(exact ? ["if (names.length !== expectSubset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }"] : []),
+    ...(exact ? ["if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }"] : []),
     "if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
     "if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
     "expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -174,8 +173,9 @@ function inferenceAssertLines(resolvedModel, provider) {
 function expandScenario(sc) {
   const sid = sc.id;
   const provider = sc.provider;
-  const seg = provider.standardOnly ? provider.type : providerSeg(sid);
-  const jsName = provider.standardOnly ? JSON.stringify(seg) : jsProviderName(sid);
+  const stem = providerStem(`catwiring-${sid}`);
+  const seg = provider.standardOnly ? provider.type : `${stem}-{{run_id}}`;
+  const jsName = provider.standardOnly ? JSON.stringify(seg) : `'${stem}-' + pm.variables.get('run_id')`;
   const cleanupName = `cleanup: delete provider [${sid}]`;
   const owner = "owns_provider_" + sid;
   const items = [];
@@ -240,7 +240,7 @@ function expandScenario(sc) {
         const name = uniq(step.label);
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "1000" }];
         items.push(item(nextId("assert-models"), name, request("GET", url(["api", "models"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(jsName, step), cleanupName))));
+          events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(jsName, step, provider === GNANI), cleanupName))));
         break;
       }
       case "assertProviderModels": {
@@ -267,7 +267,7 @@ function expandScenario(sc) {
         const name = uniq(step.label);
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "1000" }];
         items.push(item(nextId("assert-model-details"), name, request("GET", url(["api", "models", "details"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(jsName, step), cleanupName))));
+          events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(jsName, step, provider === GNANI), cleanupName))));
         break;
       }
       case "assertProviders": {
@@ -417,11 +417,11 @@ function scenariosFor(provider) {
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: ["*"] })] },
         provider.catalogSiblings
-          ? { type: "assertModels", subset: [MODEL_A, ...provider.catalogSiblings], exact: true, waitSeconds: 2, label: "wildcard catalog serves live models" }
+          ? { type: "assertModels", subset: [MODEL_A, ...provider.catalogSiblings], waitSeconds: 2, label: "wildcard catalog serves live models" }
           : { type: "captureModel", varName: BL_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" },
         { type: "updateKey", key: key({ id: "k1", models: ["*"], blacklisted: [provider.catalogSiblings ? MODEL_A : `{{${BL_VAR}}}`] }) },
         { type: "assertModels", ...(provider.catalogSiblings
-          ? { subset: provider.catalogSiblings, exact: true, absent: [MODEL_A] }
+          ? { subset: provider.catalogSiblings, absent: [MODEL_A] }
           : { absentVars: [BL_VAR], nonEmpty: true }), waitSeconds: 2, label: provider.catalogSiblings ? "blacklist removes only its target" : "blacklisted model gated out, catalog still populated" },
         { type: "cleanup" },
       ],
@@ -442,7 +442,7 @@ function scenariosFor(provider) {
       description: "/api/models/details lists only the models the provider's keys allow, like the plain list endpoint.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] })] },
-        { type: "assertModelDetails", subset: [MODEL_A], absent: [MODEL_B], exact: provider.standardOnly, waitSeconds: 2, label: "details list gated to key models" },
+        { type: "assertModelDetails", subset: [MODEL_A], absent: [MODEL_B], waitSeconds: 2, label: "details list gated to key models" },
         { type: "cleanup" },
       ],
     },
@@ -486,6 +486,7 @@ const GLOBAL_SCENARIOS = [
       { type: "assertProviderModels", expected: [["gnani/evon-v3.5", null]], label: "provider excludes the blacklisted alias" },
       { type: "deleteProvider" },
       { type: "assertModels", empty: true, label: "removing the provider clears its catalog entries" },
+      { type: "assertModelDetails", empty: true, label: "removing the provider clears its model details" },
       { type: "cleanup" },
     ],
   },

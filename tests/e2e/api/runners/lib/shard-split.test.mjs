@@ -838,6 +838,10 @@ test("Gnani folder and model take precedence over provider names in prompts", ()
   const openai = { name: "OpenAI using raw JSON", request: { method: "POST", url: "http://localhost/openai/v1/chat/completions",
     body: { mode: "raw", raw: JSON.stringify({ model: "openai/gpt-4o" }), formdata: upload.request.body.formdata } } };
   openai.request.body.raw = JSON.stringify({ metadata: { model: "gnani/evon-v3.5" }, model: "openai/gpt-4o" });
+  const chat = { name: "Chat ignores provider query", request: {
+    ...openai.request, url: "http://localhost/v1/chat/completions?provider=gnani",
+  } };
+  const gnaniChat = { name: "Gnani chat", request: { ...item.request, url: "http://localhost/v1/chat/completions?provider=openai" } };
   const models = { name: "Model list", request: { method: "GET", url: { raw: "http://localhost/v1/models?provider=gnani" } } };
   const disabledQuery = { name: "Inactive query", request: { method: "GET", url: {
     raw: "http://localhost/v1/models?provider=gnani", query: [{ key: "provider", value: "gnani", disabled: true }],
@@ -848,10 +852,10 @@ test("Gnani folder and model take precedence over provider names in prompts", ()
   const braces = { name: "Literal braces", request: { ...item.request, body: { mode: "raw",
     raw: '{"user":"{{","model":"gnani/evon-v3.5","stop":"}}"}',
   } } };
-  const collection = { info: { name: "providers" }, item: [item, upload, openai, models, disabledQuery, templated, braces, { name: "451. Gnani AI", item: [list] }] };
+  const collection = { info: { name: "providers" }, item: [item, upload, openai, chat, gnaniChat, models, disabledQuery, templated, braces, { name: "451. Gnani AI", item: [list] }] };
   writeFileSync(source, JSON.stringify(collection));
-  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Evon", "List Evon", "Literal braces", "Model list", "Prisma", "Templated Evon"]);
-  assert.deepEqual(runFilter(["--provider", "openai"], { source }), [openai.name]);
+  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Evon", "Gnani chat", "List Evon", "Literal braces", "Model list", "Prisma", "Templated Evon"]);
+  assert.deepEqual(runFilter(["--provider", "openai"], { source }), [openai.name, chat.name]);
   assert.deepEqual(runFilter(["--provider", "openrouter"], { source }), []);
 });
 

@@ -60,10 +60,16 @@ export function declaredProviderOf(item) {
   let value = named(fields);
   if (value === undefined) {
     const url = request?.url;
+    // The inference endpoints select their provider from the model. Only resource
+    // routes that read the provider query may use it to choose a partition.
+    const raw = typeof url === "string" ? url : url?.raw;
+    const path = typeof raw === "string" ? raw.split(/[?#]/, 1)[0] :
+      "/" + (Array.isArray(url?.path) ? url.path.join("/") : url?.path || "");
+    if (!/\/(?:models|files|batches|containers)(?:\/|$)|\/responses\/[^/]+|\/videos(?:\/edits)?\/?$/.test(path)) return undefined;
+    if (request.method === "POST" && /\/videos\/?$/.test(path)) return undefined;
     if (Array.isArray(url?.query)) {
       value = named(url.query);
     } else {
-      const raw = typeof url === "string" ? url : url?.raw;
       if (typeof raw === "string" && raw.includes("?")) {
         value = new URLSearchParams(raw.slice(raw.indexOf("?") + 1)).get("provider") ?? undefined;
       }

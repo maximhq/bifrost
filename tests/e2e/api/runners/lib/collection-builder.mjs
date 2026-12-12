@@ -5,6 +5,7 @@
 // routing generators rely on. Everything here produces plain Postman v2.1 JSON;
 // the generators add their scenario-specific request bodies and assertions.
 
+import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 
 export const MAX_POLL_ATTEMPTS = 8;
@@ -13,6 +14,14 @@ export const MAX_POLL_ATTEMPTS = 8;
 // Collection / folder / request-level event scripts (arrays of JS source lines)
 // --------------------------------------------------------------------------- //
 
+// TableProvider.Name is varchar(50). Leave room for the hyphen and 12-character run ID.
+// Hash the full scenario and ref so names sharing a long prefix remain distinct.
+export function providerStem(name) {
+  if (name.length <= 37) return name;
+  const suffix = createHash("sha256").update(name).digest("hex").slice(0, 8);
+  return `${name.slice(0, 28)}-${suffix}`;
+}
+
 // Build a single run id for the whole run so every created resource is
 // namespaced and parallel runs never collide. Runs before every request, so it
 // only sets the id once.
@@ -20,10 +29,10 @@ export function collectionPrerequest() {
   return [
     "if (!pm.collectionVariables.get('run_id')) {",
     "  var seed = pm.variables.get('e2e_seed_prefix') || pm.environment.get('e2e_seed_prefix') || 'local';",
-    // The seed enters regex aliases, JSON and error messages. Keep it bounded and literal.
-    "  seed = String(seed).slice(0, 12).split('').map(function (c) { return c.charCodeAt(0).toString(16).padStart(4, '0'); }).join('');",
-    "  var nonce = Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000000).toString(36);",
-    "  pm.collectionVariables.set('run_id', seed + '-' + nonce);",
+    // Keep the run token safe for JSON and regex aliases and at most 12 characters.
+    "  var tag = String(seed).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 3) || 'run';",
+    "  var nonce = pm.variables.replaceIn('{{$guid}}').slice(0, 8);",
+    "  pm.collectionVariables.set('run_id', tag + '-' + nonce);",
     "  console.log('run_id = ' + pm.collectionVariables.get('run_id'));",
     "}",
   ];

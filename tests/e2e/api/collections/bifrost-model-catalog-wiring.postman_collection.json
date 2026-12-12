@@ -40,9 +40,9 @@
         "exec": [
           "if (!pm.collectionVariables.get('run_id')) {",
           "  var seed = pm.variables.get('e2e_seed_prefix') || pm.environment.get('e2e_seed_prefix') || 'local';",
-          "  seed = String(seed).slice(0, 12).split('').map(function (c) { return c.charCodeAt(0).toString(16).padStart(4, '0'); }).join('');",
-          "  var nonce = Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000000).toString(36);",
-          "  pm.collectionVariables.set('run_id', seed + '-' + nonce);",
+          "  var tag = String(seed).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 3) || 'run';",
+          "  var nonce = pm.variables.replaceIn('{{$guid}}').slice(0, 8);",
+          "  pm.collectionVariables.set('run_id', tag + '-' + nonce);",
           "  console.log('run_id = ' + pm.collectionVariables.get('run_id'));",
           "}",
           "var __setupToken = pm.variables.get('setup_token');",
@@ -1362,7 +1362,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-openai-delete-key-sibling-survives-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-openai-delete-key--6d2bd449-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
             }
           }
         },
@@ -1394,14 +1394,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-openai-delete-key-sibling-survives-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-openai-delete-key--6d2bd449-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-openai-delete-key-sibling-survives-{{run_id}}",
+                "catwiring-openai-delete-key--6d2bd449-{{run_id}}",
                 "keys"
               ]
             },
@@ -1439,14 +1439,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-openai-delete-key-sibling-survives-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-openai-delete-key--6d2bd449-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-openai-delete-key-sibling-survives-{{run_id}}",
+                "catwiring-openai-delete-key--6d2bd449-{{run_id}}",
                 "keys"
               ]
             },
@@ -1483,7 +1483,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [openai-delete-key-sibling-survives]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-openai-delete-key-sibling-survives-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-openai-delete-key--6d2bd449-' + pm.variables.get('run_id');",
                   "  var expectSubset = [];",
                   "  var expectSuperset = [\"gpt-4o\",\"gpt-4o-mini\"];",
                   "  var expectAbsent = [];",
@@ -1532,7 +1532,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-openai-delete-key-sibling-survives-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-openai-delete-key--6d2bd449-{{run_id}}&limit=1000",
               "host": [
                 "{{base_url}}"
               ],
@@ -1543,7 +1543,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-openai-delete-key-sibling-survives-{{run_id}}"
+                  "value": "catwiring-openai-delete-key--6d2bd449-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -1576,14 +1576,14 @@
             "method": "DELETE",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-openai-delete-key-sibling-survives-{{run_id}}/keys/openai-delete-key-sibling-survives-k1-{{run_id}}",
+              "raw": "{{base_url}}/api/providers/catwiring-openai-delete-key--6d2bd449-{{run_id}}/keys/openai-delete-key-sibling-survives-k1-{{run_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-openai-delete-key-sibling-survives-{{run_id}}",
+                "catwiring-openai-delete-key--6d2bd449-{{run_id}}",
                 "keys",
                 "openai-delete-key-sibling-survives-k1-{{run_id}}"
               ]
@@ -1617,7 +1617,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [openai-delete-key-sibling-survives]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-openai-delete-key-sibling-survives-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-openai-delete-key--6d2bd449-' + pm.variables.get('run_id');",
                   "  var expectSubset = [\"gpt-4o-mini\"];",
                   "  var expectSuperset = [];",
                   "  var expectAbsent = [\"gpt-4o\"];",
@@ -1666,7 +1666,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-openai-delete-key-sibling-survives-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-openai-delete-key--6d2bd449-{{run_id}}&limit=1000",
               "host": [
                 "{{base_url}}"
               ],
@@ -1677,7 +1677,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-openai-delete-key-sibling-survives-{{run_id}}"
+                  "value": "catwiring-openai-delete-key--6d2bd449-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -1710,14 +1710,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-openai-delete-key-sibling-survives-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-openai-delete-key--6d2bd449-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-openai-delete-key-sibling-survives-{{run_id}}"
+                    "catwiring-openai-delete-key--6d2bd449-{{run_id}}"
                   ]
                 }
               }
@@ -3729,7 +3729,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-anthropic-add-provider-and-key-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-anthropic-add-prov-d2b4d500-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
             }
           }
         },
@@ -3761,14 +3761,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-anthropic-add-provider-and-key-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-anthropic-add-prov-d2b4d500-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-anthropic-add-provider-and-key-{{run_id}}",
+                "catwiring-anthropic-add-prov-d2b4d500-{{run_id}}",
                 "keys"
               ]
             },
@@ -3805,7 +3805,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [anthropic-add-provider-and-key]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-anthropic-add-provider-and-key-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-anthropic-add-prov-d2b4d500-' + pm.variables.get('run_id');",
                   "  var expectSubset = [\"claude-sonnet-4-5\"];",
                   "  var expectSuperset = [];",
                   "  var expectAbsent = [];",
@@ -3854,7 +3854,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-anthropic-add-provider-and-key-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-anthropic-add-prov-d2b4d500-{{run_id}}&limit=1000",
               "host": [
                 "{{base_url}}"
               ],
@@ -3865,7 +3865,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-anthropic-add-provider-and-key-{{run_id}}"
+                  "value": "catwiring-anthropic-add-prov-d2b4d500-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -3898,14 +3898,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-anthropic-add-provider-and-key-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-anthropic-add-prov-d2b4d500-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-anthropic-add-provider-and-key-{{run_id}}"
+                    "catwiring-anthropic-add-prov-d2b4d500-{{run_id}}"
                   ]
                 }
               }
@@ -4366,7 +4366,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-anthropic-disable-reenable-key-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-anthropic-disable--06859200-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
             }
           }
         },
@@ -4398,14 +4398,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-anthropic-disable-reenable-key-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-anthropic-disable--06859200-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-anthropic-disable-reenable-key-{{run_id}}",
+                "catwiring-anthropic-disable--06859200-{{run_id}}",
                 "keys"
               ]
             },
@@ -4442,7 +4442,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [anthropic-disable-reenable-key]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-anthropic-disable-reenable-key-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-anthropic-disable--06859200-' + pm.variables.get('run_id');",
                   "  var expectSubset = [\"claude-sonnet-4-5\"];",
                   "  var expectSuperset = [];",
                   "  var expectAbsent = [];",
@@ -4491,7 +4491,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-anthropic-disable-reenable-key-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-anthropic-disable--06859200-{{run_id}}&limit=1000",
               "host": [
                 "{{base_url}}"
               ],
@@ -4502,7 +4502,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-anthropic-disable-reenable-key-{{run_id}}"
+                  "value": "catwiring-anthropic-disable--06859200-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -4540,14 +4540,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-anthropic-disable-reenable-key-{{run_id}}/keys/anthropic-disable-reenable-key-k1-{{run_id}}",
+              "raw": "{{base_url}}/api/providers/catwiring-anthropic-disable--06859200-{{run_id}}/keys/anthropic-disable-reenable-key-k1-{{run_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-anthropic-disable-reenable-key-{{run_id}}",
+                "catwiring-anthropic-disable--06859200-{{run_id}}",
                 "keys",
                 "anthropic-disable-reenable-key-k1-{{run_id}}"
               ]
@@ -4585,7 +4585,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [anthropic-disable-reenable-key]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-anthropic-disable-reenable-key-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-anthropic-disable--06859200-' + pm.variables.get('run_id');",
                   "  var expectSubset = [];",
                   "  var expectSuperset = [];",
                   "  var expectAbsent = [\"claude-sonnet-4-5\"];",
@@ -4634,7 +4634,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-anthropic-disable-reenable-key-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-anthropic-disable--06859200-{{run_id}}&limit=1000",
               "host": [
                 "{{base_url}}"
               ],
@@ -4645,7 +4645,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-anthropic-disable-reenable-key-{{run_id}}"
+                  "value": "catwiring-anthropic-disable--06859200-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -4683,14 +4683,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-anthropic-disable-reenable-key-{{run_id}}/keys/anthropic-disable-reenable-key-k1-{{run_id}}",
+              "raw": "{{base_url}}/api/providers/catwiring-anthropic-disable--06859200-{{run_id}}/keys/anthropic-disable-reenable-key-k1-{{run_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-anthropic-disable-reenable-key-{{run_id}}",
+                "catwiring-anthropic-disable--06859200-{{run_id}}",
                 "keys",
                 "anthropic-disable-reenable-key-k1-{{run_id}}"
               ]
@@ -4728,7 +4728,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [anthropic-disable-reenable-key]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-anthropic-disable-reenable-key-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-anthropic-disable--06859200-' + pm.variables.get('run_id');",
                   "  var expectSubset = [\"claude-sonnet-4-5\"];",
                   "  var expectSuperset = [];",
                   "  var expectAbsent = [];",
@@ -4777,7 +4777,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-anthropic-disable-reenable-key-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-anthropic-disable--06859200-{{run_id}}&limit=1000",
               "host": [
                 "{{base_url}}"
               ],
@@ -4788,7 +4788,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-anthropic-disable-reenable-key-{{run_id}}"
+                  "value": "catwiring-anthropic-disable--06859200-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -4821,14 +4821,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-anthropic-disable-reenable-key-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-anthropic-disable--06859200-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-anthropic-disable-reenable-key-{{run_id}}"
+                    "catwiring-anthropic-disable--06859200-{{run_id}}"
                   ]
                 }
               }
@@ -4899,7 +4899,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-anthropic-delete-key-sibling-survives-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-anthropic-delete-k-81312bbc-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
             }
           }
         },
@@ -4931,14 +4931,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-anthropic-delete-key-sibling-survives-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-anthropic-delete-k-81312bbc-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-anthropic-delete-key-sibling-survives-{{run_id}}",
+                "catwiring-anthropic-delete-k-81312bbc-{{run_id}}",
                 "keys"
               ]
             },
@@ -4976,14 +4976,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-anthropic-delete-key-sibling-survives-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-anthropic-delete-k-81312bbc-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-anthropic-delete-key-sibling-survives-{{run_id}}",
+                "catwiring-anthropic-delete-k-81312bbc-{{run_id}}",
                 "keys"
               ]
             },
@@ -5020,7 +5020,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [anthropic-delete-key-sibling-survives]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-anthropic-delete-key-sibling-survives-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-anthropic-delete-k-81312bbc-' + pm.variables.get('run_id');",
                   "  var expectSubset = [];",
                   "  var expectSuperset = [\"claude-sonnet-4-5\",\"claude-haiku-4-5\"];",
                   "  var expectAbsent = [];",
@@ -5069,7 +5069,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-anthropic-delete-key-sibling-survives-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-anthropic-delete-k-81312bbc-{{run_id}}&limit=1000",
               "host": [
                 "{{base_url}}"
               ],
@@ -5080,7 +5080,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-anthropic-delete-key-sibling-survives-{{run_id}}"
+                  "value": "catwiring-anthropic-delete-k-81312bbc-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -5113,14 +5113,14 @@
             "method": "DELETE",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-anthropic-delete-key-sibling-survives-{{run_id}}/keys/anthropic-delete-key-sibling-survives-k1-{{run_id}}",
+              "raw": "{{base_url}}/api/providers/catwiring-anthropic-delete-k-81312bbc-{{run_id}}/keys/anthropic-delete-key-sibling-survives-k1-{{run_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-anthropic-delete-key-sibling-survives-{{run_id}}",
+                "catwiring-anthropic-delete-k-81312bbc-{{run_id}}",
                 "keys",
                 "anthropic-delete-key-sibling-survives-k1-{{run_id}}"
               ]
@@ -5154,7 +5154,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [anthropic-delete-key-sibling-survives]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-anthropic-delete-key-sibling-survives-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-anthropic-delete-k-81312bbc-' + pm.variables.get('run_id');",
                   "  var expectSubset = [\"claude-haiku-4-5\"];",
                   "  var expectSuperset = [];",
                   "  var expectAbsent = [\"claude-sonnet-4-5\"];",
@@ -5203,7 +5203,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-anthropic-delete-key-sibling-survives-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-anthropic-delete-k-81312bbc-{{run_id}}&limit=1000",
               "host": [
                 "{{base_url}}"
               ],
@@ -5214,7 +5214,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-anthropic-delete-key-sibling-survives-{{run_id}}"
+                  "value": "catwiring-anthropic-delete-k-81312bbc-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -5247,14 +5247,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-anthropic-delete-key-sibling-survives-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-anthropic-delete-k-81312bbc-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-anthropic-delete-key-sibling-survives-{{run_id}}"
+                    "catwiring-anthropic-delete-k-81312bbc-{{run_id}}"
                   ]
                 }
               }
@@ -6666,7 +6666,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-anthropic-model-details-gating-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-anthropic-model-de-14a9b731-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
             }
           }
         },
@@ -6698,14 +6698,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-anthropic-model-details-gating-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-anthropic-model-de-14a9b731-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-anthropic-model-details-gating-{{run_id}}",
+                "catwiring-anthropic-model-de-14a9b731-{{run_id}}",
                 "keys"
               ]
             },
@@ -6742,7 +6742,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [anthropic-model-details-gating]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-anthropic-model-details-gating-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-anthropic-model-de-14a9b731-' + pm.variables.get('run_id');",
                   "  var expectSubset = [\"claude-sonnet-4-5\"];",
                   "  var expectSuperset = [];",
                   "  var expectAbsent = [\"claude-haiku-4-5\"];",
@@ -6791,7 +6791,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models/details?provider=catwiring-anthropic-model-details-gating-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models/details?provider=catwiring-anthropic-model-de-14a9b731-{{run_id}}&limit=1000",
               "host": [
                 "{{base_url}}"
               ],
@@ -6803,7 +6803,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-anthropic-model-details-gating-{{run_id}}"
+                  "value": "catwiring-anthropic-model-de-14a9b731-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -6836,14 +6836,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-anthropic-model-details-gating-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-anthropic-model-de-14a9b731-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-anthropic-model-details-gating-{{run_id}}"
+                    "catwiring-anthropic-model-de-14a9b731-{{run_id}}"
                   ]
                 }
               }
@@ -6914,7 +6914,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-anthropic-base-models-stable-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-anthropic-base-mod-688ded54-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"anthropic\",\"is_key_less\":false}}"
             }
           }
         },
@@ -6946,14 +6946,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-anthropic-base-models-stable-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-anthropic-base-mod-688ded54-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-anthropic-base-models-stable-{{run_id}}",
+                "catwiring-anthropic-base-mod-688ded54-{{run_id}}",
                 "keys"
               ]
             },
@@ -7069,14 +7069,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-anthropic-base-models-stable-{{run_id}}/keys/anthropic-base-models-stable-k1-{{run_id}}",
+              "raw": "{{base_url}}/api/providers/catwiring-anthropic-base-mod-688ded54-{{run_id}}/keys/anthropic-base-models-stable-k1-{{run_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-anthropic-base-models-stable-{{run_id}}",
+                "catwiring-anthropic-base-mod-688ded54-{{run_id}}",
                 "keys",
                 "anthropic-base-models-stable-k1-{{run_id}}"
               ]
@@ -7188,14 +7188,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-anthropic-base-models-stable-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-anthropic-base-mod-688ded54-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-anthropic-base-models-stable-{{run_id}}"
+                    "catwiring-anthropic-base-mod-688ded54-{{run_id}}"
                   ]
                 }
               }
@@ -8436,7 +8436,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-gemini-delete-key-sibling-survives-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"gemini\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"catwiring-gemini-delete-key--5ca78274-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"gemini\",\"is_key_less\":false}}"
             }
           }
         },
@@ -8468,14 +8468,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-gemini-delete-key-sibling-survives-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-gemini-delete-key--5ca78274-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-gemini-delete-key-sibling-survives-{{run_id}}",
+                "catwiring-gemini-delete-key--5ca78274-{{run_id}}",
                 "keys"
               ]
             },
@@ -8513,14 +8513,14 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-gemini-delete-key-sibling-survives-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/catwiring-gemini-delete-key--5ca78274-{{run_id}}/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-gemini-delete-key-sibling-survives-{{run_id}}",
+                "catwiring-gemini-delete-key--5ca78274-{{run_id}}",
                 "keys"
               ]
             },
@@ -8557,7 +8557,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [gemini-delete-key-sibling-survives]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-gemini-delete-key-sibling-survives-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-gemini-delete-key--5ca78274-' + pm.variables.get('run_id');",
                   "  var expectSubset = [];",
                   "  var expectSuperset = [\"gemini-2.5-flash\",\"gemini-2.5-flash-lite\"];",
                   "  var expectAbsent = [];",
@@ -8606,7 +8606,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-gemini-delete-key-sibling-survives-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-gemini-delete-key--5ca78274-{{run_id}}&limit=1000",
               "host": [
                 "{{base_url}}"
               ],
@@ -8617,7 +8617,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-gemini-delete-key-sibling-survives-{{run_id}}"
+                  "value": "catwiring-gemini-delete-key--5ca78274-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -8650,14 +8650,14 @@
             "method": "DELETE",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-gemini-delete-key-sibling-survives-{{run_id}}/keys/gemini-delete-key-sibling-survives-k1-{{run_id}}",
+              "raw": "{{base_url}}/api/providers/catwiring-gemini-delete-key--5ca78274-{{run_id}}/keys/gemini-delete-key-sibling-survives-k1-{{run_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-gemini-delete-key-sibling-survives-{{run_id}}",
+                "catwiring-gemini-delete-key--5ca78274-{{run_id}}",
                 "keys",
                 "gemini-delete-key-sibling-survives-k1-{{run_id}}"
               ]
@@ -8691,7 +8691,7 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [gemini-delete-key-sibling-survives]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-gemini-delete-key-sibling-survives-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-gemini-delete-key--5ca78274-' + pm.variables.get('run_id');",
                   "  var expectSubset = [\"gemini-2.5-flash-lite\"];",
                   "  var expectSuperset = [];",
                   "  var expectAbsent = [\"gemini-2.5-flash\"];",
@@ -8740,7 +8740,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-gemini-delete-key-sibling-survives-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-gemini-delete-key--5ca78274-{{run_id}}&limit=1000",
               "host": [
                 "{{base_url}}"
               ],
@@ -8751,7 +8751,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-gemini-delete-key-sibling-survives-{{run_id}}"
+                  "value": "catwiring-gemini-delete-key--5ca78274-{{run_id}}"
                 },
                 {
                   "key": "limit",
@@ -8784,14 +8784,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-gemini-delete-key-sibling-survives-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/catwiring-gemini-delete-key--5ca78274-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-gemini-delete-key-sibling-survives-{{run_id}}"
+                    "catwiring-gemini-delete-key--5ca78274-{{run_id}}"
                   ]
                 }
               }
@@ -10905,6 +10905,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -11175,6 +11176,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -11318,6 +11320,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -11589,6 +11592,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -11732,6 +11736,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -11875,6 +11880,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -12190,6 +12196,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -12325,6 +12332,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -12596,6 +12604,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -12729,6 +12738,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -12999,6 +13009,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -13320,7 +13331,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
-                  "  if (names.length !== expectSubset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -13464,7 +13475,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
-                  "  if (names.length !== expectSubset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -13780,6 +13791,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -14051,7 +14063,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
-                  "  if (names.length !== expectSubset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -14323,6 +14335,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -14420,6 +14433,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -14609,6 +14623,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -14706,6 +14721,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -14885,6 +14901,7 @@
                   "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
                   "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
                   "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
                   "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
                   "  expectSubset.concat(expectSuperset).forEach(function (m) {",
@@ -14929,6 +14946,104 @@
               "path": [
                 "api",
                 "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-pattern-alias-12-assert-model-details",
+          "name": "12. removing the provider clears its model details [gnani-pattern-alias]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = true;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+                  "  var names = body.models.filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"12. removing the provider clears its model details [gnani-pattern-alias]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"12. removing the provider clears its model details [gnani-pattern-alias]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
               ],
               "query": [
                 {
