@@ -76,6 +76,7 @@
 - **Databricks Scoped OAuth Secrets** - Databricks service principals whose OAuth secret is limited to specific scopes work without configuration: Bifrost retries the token request with the scopes its routes need, and a scope 403 is reported as the provider's own message
 - **Virtual MCPs on Virtual Keys** - The virtual key details sheet lists the Virtual MCPs assigned to the key
 - **FIPS-Approved Key Derivation** - In FIPS 140-3 mode, the encryption data key is derived with PBKDF2-HMAC-SHA-256 and passwords are hashed with PBKDF2-HMAC-SHA-256. Standard builds keep writing the earlier formats, and both formats stay readable, so a rolling deploy is safe
+- **Proxy Pools** - A provider's `proxy_config` can be a `pool` of exits, each a proxy on another machine or `none` for this host, so one provider's requests leave from several egress IPs. Requests spread round-robin (each retry moves on to the next exit), or with `strategy: session_sticky` each session keeps one exit. Connections are kept per exit, and an exit that cannot be set up fails its requests instead of leaving through another address. Pools are configured through `config.json` or the API; the dashboard shows the pool but does not edit its exits, and saving the proxy tab keeps them (thanks [@Xytronix](https://github.com/Xytronix)!)
 
 ## 🐞 Fixed
 

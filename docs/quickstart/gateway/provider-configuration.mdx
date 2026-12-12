@@ -932,6 +932,37 @@ curl --location 'http://localhost:8080/api/providers' \
 
 </Tabs>
 
+### Spreading Requests Over Several Egress IPs
+
+Some providers rate-limit per source IP. A proxy pool (`"type": "pool"`) spreads one provider's requests over several egress addresses. Each **exit** is a complete proxy of its own, usually a proxy running on another machine so that the request leaves from that machine's IP. An exit with `"type": "none"` sends requests from the address Bifrost itself runs on.
+
+```json
+{
+  "providers": {
+    "openai": {
+      "keys": [
+        { "name": "openai-key-1", "value": "env.OPENAI_API_KEY", "models": ["*"], "weight": 1.0 }
+      ],
+      "proxy_config": {
+        "type": "pool",
+        "strategy": "round_robin",
+        "exits": [
+          { "type": "socks5", "url": "env.EXIT_MACHINE_A", "username": "user", "password": "env.EXIT_MACHINE_A_PASSWORD" },
+          { "type": "socks5", "url": "env.EXIT_MACHINE_B", "username": "user", "password": "env.EXIT_MACHINE_B_PASSWORD" },
+          { "type": "none" }
+        ]
+      }
+    }
+  }
+}
+```
+
+- **`strategy`**: `round_robin` (the default) sends each request, and each retry, through the next exit in turn. `session_sticky` keeps every request of one session on one exit, chosen by hashing the session id; requests without a session id round-robin.
+- **Exits** take the same `type`, `url`, `username`, `password` and `ca_cert_pem` fields as a provider proxy. An exit cannot itself be a pool, and at least one exit is required.
+- **Connections** are kept per exit, so a request never reuses a connection opened through another exit.
+- **Failures** are not hidden: an exit that cannot be set up (for example a missing URL or unset environment variable) fails the requests routed to it instead of quietly sending them from another address.
+- **Limits**: `max_conns_per_host` applies to each exit. Bedrock and websocket connections go through Go's `net/http` stack: there all exits must share `ca_cert_pem` and `skip_tls_verify`, and `https://` proxy exits are refused. Relays do not accept pool proxies. Pools are configured through `config.json` or the API; the dashboard shows a pool but does not edit its exits.
+
 ### Send Back Raw Response
 
 Include the original provider response alongside Bifrost's standardized response format. Useful for debugging and accessing provider-specific metadata.

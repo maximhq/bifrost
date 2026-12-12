@@ -702,7 +702,7 @@ func (h *WSRealtimeHandler) openRealtimeUpstream(
 	if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(providerKey)); ok {
 		proxyConfig = stored.Config.ProxyConfig
 	}
-	upstream, err := h.pool.Get(bfws.PoolKey{
+	upstream, err := h.pool.Get(bifrostCtx, bfws.PoolKey{
 		Provider: providerKey,
 		KeyID:    key.ID,
 		Endpoint: wsURL,

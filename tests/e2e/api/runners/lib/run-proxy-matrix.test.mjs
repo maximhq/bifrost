@@ -886,7 +886,7 @@ await test("seed_cell turns off the profile's vector store in every mode", () =>
   assert.ok(fn, "seed_cell() not found");
   const profile = path.join(REPO_ROOT, "tests/integrations/python/config.json");
   assert.strictEqual(JSON.parse(readFileSync(profile, "utf8")).vector_store?.enabled, true, "precondition: the profile enables a vector store");
-  for (const mode of ["global", "provider", "env"]) {
+  for (const mode of ["global", "provider", "env", "pool"]) {
     const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-seed-"));
     const script = `set -euo pipefail
 : "\${PROFILE:?}"
@@ -906,6 +906,35 @@ jq -c '.vector_store.enabled' "$APP_DIR/config.json"
     }
     assert.strictEqual(out.trim(), "false", `${mode} cell boots with the vector store on`);
   }
+});
+
+// A pool cell gives every provider a pool whose exits are all the cell's proxy, so the route
+// check proves pool traffic left through the proxy, whichever exit it took. Relays refuse
+// pools and take the cell's proxy directly.
+await test("seed_cell pool gives providers a pool of the cell's proxy and relays the proxy itself", () => {
+  const fn = shellFunction("seed_cell");
+  const profile = path.join(REPO_ROOT, "tests/integrations/python/config.json");
+  const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-pool-"));
+  const script = `set -euo pipefail
+APP_DIR="$1/app"; PROXY_DIR="$1"; NO_PROXY_LIST=localhost; INFRA_PROXY=http://127.0.0.1:3129; CA_BUNDLE=""
+PROXY_USER=u; PROXY_PASS=p
+harness_seed_app_dir() { mkdir -p "$1"; cp "${profile}" "$1/config.json"; }
+cell_proxy_url() { echo "socks5://127.0.0.1:1080"; }
+${fn}
+seed_cell pool socks5
+jq -c '[([.providers[].proxy_config] | unique), ([.relays[].proxy_config.type] | unique)]' "$APP_DIR/config.json"
+echo "$HARNESS_GATEWAY_ENV"
+`;
+  let out;
+  try {
+    out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const [configs, env] = out.trim().split("\n");
+  const exit = { type: "socks5", url: "socks5://127.0.0.1:1080", username: "u", password: "p" };
+  assert.deepStrictEqual(JSON.parse(configs), [[{ type: "pool", strategy: "round_robin", exits: [exit, exit] }], ["socks5"]]);
+  assert.ok(env.includes("HTTPS_PROXY=http://127.0.0.1:3129"), `pool cells keep the infra proxy in the environment: ${env}`);
 });
 
 // A cell that fails setup keeps the newman outputs in its artifacts, so they must be its

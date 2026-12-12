@@ -541,6 +541,7 @@
 		"proxyAlert": "HTTP リクエストおよび WebSocket ベースのリアルタイム/レスポンス接続に適用されます。WebRTC ベースのリアルタイムセッションは、このプロキシでカバーされない別のメディアパスを使用します。",
 		"proxyCaHelp": "SSLインターセプトプロキシを通じたTLS接続のために信頼するPEM形式のCA証明書。<code> env.YOUR_PROXY_CA_CERT_VAR</code>も使用できます。",
 		"proxyEnvironment": "環境",
+		"proxyPool": "プール",
 		"concurrency": "同時実行",
 		"bufferSize": "バッファサイズ",
 		"rateLimitingConfiguration": "レート制限の設定",

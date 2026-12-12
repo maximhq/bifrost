@@ -392358,6 +392358,249 @@
           ]
         }
       ]
+    },
+    {
+      "name": "486. Proxy pools: invalid pools are rejected on create and update (proxy-pool-validation)",
+      "description": "A provider's proxy_config of type pool spreads its requests over exits, so a pool with no exits, or with a pool as an exit, cannot route anything. The gateway rejects both with 400 on create and on update, and a rejected update keeps the stored pool. Routing over exits is covered by the proxy e2e flow (pool cells of run-proxy-matrix.sh) and Go tests. Every request here is a management call. Run with FEATURE=\"proxy-pool-validation\".",
+      "item": [
+        {
+          "name": "[EXPECT-400] openai custom provider: a pool proxy without exits is rejected on create - proxy-pool-validation",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "exec": [
+                  "// ---- in-script management calls (see the folder description) ----",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "function call(method, path, body, cb) {",
+                  "  var req = { url: BASE + path, method: method, header: { 'Content-Type': 'application/json' } };",
+                  "  if (body !== null && body !== undefined) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    if (err) { pm.test(method + ' ' + path + ' reached the gateway', function () { pm.expect.fail(String(err)); }); return cb(null, null); }",
+                  "    var json = null; try { json = res.json(); } catch (e) { json = null; }",
+                  "    cb(res, json);",
+                  "  });",
+                  "}",
+                  "function expectOk(label, res) {",
+                  "  pm.test(label, function () { pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : 'no response')).to.eql(200); });",
+                  "  return !!(res && res.code === 200);",
+                  "}",
+                  "function errorMessage(json) { return ((json || {}).error || {}).message || ''; }",
+                  "var PREFIX = 'harness-proxypool-';",
+                  "// Providers left by an aborted earlier run carry their run timestamp in their names. Only ones older",
+                  "// than ten minutes are swept, so a parallel shard's live provider is never touched.",
+                  "function isStale(name) {",
+                  "  var m = String(name || '').indexOf(PREFIX) === 0 && String(name).match(/run-(\\d+)/);",
+                  "  return !!(m && (Date.now() - Number(m[1])) > 10 * 60 * 1000);",
+                  "}",
+                  "function sweepThen(done) {",
+                  "  call('GET', '/api/providers', null, function (res, j) {",
+                  "    if (!expectOk('setup: listed providers to sweep stale run-scoped ones', res)) { return; }",
+                  "    var stale = ((j && j.providers) || []).filter(function (p) { return isStale(p.name); });",
+                  "    var i = 0;",
+                  "    (function next() {",
+                  "      if (i < stale.length) {",
+                  "        var name = stale[i++].name;",
+                  "        return call('DELETE', '/api/providers/' + encodeURIComponent(name), null, function (r) { expectOk('setup: swept stale provider ' + name, r); next(); });",
+                  "      }",
+                  "      done();",
+                  "    })();",
+                  "  });",
+                  "}",
+                  "var provider = PREFIX + 'run-' + Date.now();",
+                  "pm.collectionVariables.set('proxyPoolProvider', provider);",
+                  "sweepThen(function () {});"
+                ],
+                "type": "text/javascript"
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "// ---- in-script management calls (see the folder description) ----",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "function call(method, path, body, cb) {",
+                  "  var req = { url: BASE + path, method: method, header: { 'Content-Type': 'application/json' } };",
+                  "  if (body !== null && body !== undefined) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    if (err) { pm.test(method + ' ' + path + ' reached the gateway', function () { pm.expect.fail(String(err)); }); return cb(null, null); }",
+                  "    var json = null; try { json = res.json(); } catch (e) { json = null; }",
+                  "    cb(res, json);",
+                  "  });",
+                  "}",
+                  "function expectOk(label, res) {",
+                  "  pm.test(label, function () { pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : 'no response')).to.eql(200); });",
+                  "  return !!(res && res.code === 200);",
+                  "}",
+                  "function errorMessage(json) { return ((json || {}).error || {}).message || ''; }",
+                  "var PREFIX = 'harness-proxypool-';",
+                  "var provider = pm.collectionVariables.get('proxyPoolProvider');",
+                  "var mainJson = null; try { mainJson = pm.response.json(); } catch (e) { mainJson = null; }",
+                  "pm.test('a pool without exits is rejected with 400', function () {",
+                  "  pm.expect(pm.response.code, 'a pool with no exits must never be stored: ' + pm.response.text()).to.eql(400);",
+                  "});",
+                  "pm.test('the error names the missing exit', function () {",
+                  "  pm.expect(errorMessage(mainJson), pm.response.text()).to.include('at least one exit');",
+                  "});",
+                  "call('GET', '/api/providers/' + encodeURIComponent(provider), null, function (res) {",
+                  "  pm.test('the rejected provider was not created (404)', function () {",
+                  "    pm.expect(res && res.code, res ? res.text() : 'no response').to.eql(404);",
+                  "  });",
+                  "  if (res && res.code === 200) { call('DELETE', '/api/providers/' + encodeURIComponent(provider), null, function (r) { expectOk('cleanup: deleted the provider the rejected create left behind', r); }); }",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"provider\": \"{{proxyPoolProvider}}\", \"custom_provider_config\": { \"base_provider_type\": \"openai\", \"is_key_less\": false }, \"proxy_config\": { \"type\": \"pool\", \"exits\": [] } }"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai custom provider: a pool nested as an exit is rejected on update and the stored pool is kept - proxy-pool-validation",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "exec": [
+                  "// ---- in-script management calls (see the folder description) ----",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "function call(method, path, body, cb) {",
+                  "  var req = { url: BASE + path, method: method, header: { 'Content-Type': 'application/json' } };",
+                  "  if (body !== null && body !== undefined) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    if (err) { pm.test(method + ' ' + path + ' reached the gateway', function () { pm.expect.fail(String(err)); }); return cb(null, null); }",
+                  "    var json = null; try { json = res.json(); } catch (e) { json = null; }",
+                  "    cb(res, json);",
+                  "  });",
+                  "}",
+                  "function expectOk(label, res) {",
+                  "  pm.test(label, function () { pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : 'no response')).to.eql(200); });",
+                  "  return !!(res && res.code === 200);",
+                  "}",
+                  "function errorMessage(json) { return ((json || {}).error || {}).message || ''; }",
+                  "var PREFIX = 'harness-proxypool-';",
+                  "// Providers left by an aborted earlier run carry their run timestamp in their names. Only ones older",
+                  "// than ten minutes are swept, so a parallel shard's live provider is never touched.",
+                  "function isStale(name) {",
+                  "  var m = String(name || '').indexOf(PREFIX) === 0 && String(name).match(/run-(\\d+)/);",
+                  "  return !!(m && (Date.now() - Number(m[1])) > 10 * 60 * 1000);",
+                  "}",
+                  "function sweepThen(done) {",
+                  "  call('GET', '/api/providers', null, function (res, j) {",
+                  "    if (!expectOk('setup: listed providers to sweep stale run-scoped ones', res)) { return; }",
+                  "    var stale = ((j && j.providers) || []).filter(function (p) { return isStale(p.name); });",
+                  "    var i = 0;",
+                  "    (function next() {",
+                  "      if (i < stale.length) {",
+                  "        var name = stale[i++].name;",
+                  "        return call('DELETE', '/api/providers/' + encodeURIComponent(name), null, function (r) { expectOk('setup: swept stale provider ' + name, r); next(); });",
+                  "      }",
+                  "      done();",
+                  "    })();",
+                  "  });",
+                  "}",
+                  "var provider = PREFIX + 'run-' + Date.now();",
+                  "pm.collectionVariables.set('proxyPoolProvider', provider);",
+                  "sweepThen(function () {",
+                  "  // The provider never serves a request; it only holds a valid pool for the update to replace.",
+                  "  call('POST', '/api/providers', { provider: provider, custom_provider_config: { base_provider_type: 'openai', is_key_less: false }, proxy_config: { type: 'pool', strategy: 'round_robin', exits: [{ type: 'none' }] } }, function (r1) {",
+                  "    expectOk('setup: created the run-scoped provider with a one-exit pool', r1);",
+                  "  });",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "// ---- in-script management calls (see the folder description) ----",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "function call(method, path, body, cb) {",
+                  "  var req = { url: BASE + path, method: method, header: { 'Content-Type': 'application/json' } };",
+                  "  if (body !== null && body !== undefined) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    if (err) { pm.test(method + ' ' + path + ' reached the gateway', function () { pm.expect.fail(String(err)); }); return cb(null, null); }",
+                  "    var json = null; try { json = res.json(); } catch (e) { json = null; }",
+                  "    cb(res, json);",
+                  "  });",
+                  "}",
+                  "function expectOk(label, res) {",
+                  "  pm.test(label, function () { pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : 'no response')).to.eql(200); });",
+                  "  return !!(res && res.code === 200);",
+                  "}",
+                  "function errorMessage(json) { return ((json || {}).error || {}).message || ''; }",
+                  "var PREFIX = 'harness-proxypool-';",
+                  "var provider = pm.collectionVariables.get('proxyPoolProvider');",
+                  "var mainJson = null; try { mainJson = pm.response.json(); } catch (e) { mainJson = null; }",
+                  "pm.test('an update whose pool nests a pool is rejected with 400', function () {",
+                  "  pm.expect(pm.response.code, 'a nested pool must never be stored: ' + pm.response.text()).to.eql(400);",
+                  "});",
+                  "pm.test('the error names the exit type', function () {",
+                  "  pm.expect(errorMessage(mainJson), pm.response.text()).to.include('exits must be none, http, socks5 or environment');",
+                  "});",
+                  "call('GET', '/api/providers/' + encodeURIComponent(provider), null, function (res, j) {",
+                  "  var proxy = (j && j.proxy_config) || {};",
+                  "  pm.test('the stored pool is unchanged: one direct exit', function () {",
+                  "    pm.expect({ type: proxy.type, exits: (proxy.exits || []).map(function (e) { return e.type; }) }, res ? res.text() : 'no response').to.eql({ type: 'pool', exits: ['none'] });",
+                  "  });",
+                  "  call('DELETE', '/api/providers/' + encodeURIComponent(provider), null, function (r2) { expectOk('cleanup: deleted the run-scoped provider', r2); });",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/{{proxyPoolProvider}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "{{proxyPoolProvider}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"custom_provider_config\": { \"base_provider_type\": \"openai\", \"is_key_less\": false }, \"concurrency_and_buffer_size\": { \"concurrency\": 1000, \"buffer_size\": 5000 }, \"proxy_config\": { \"type\": \"pool\", \"exits\": [ { \"type\": \"pool\" } ] } }"
+            }
+          }
+        }
+      ]
     }
   ]
 }

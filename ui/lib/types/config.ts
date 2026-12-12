@@ -533,7 +533,7 @@ export interface ConcurrencyAndBufferSize {
 }
 
 // Proxy types matching Go's schemas.ProxyType
-export type ProxyType = "none" | "http" | "socks5" | "environment";
+export type ProxyType = "none" | "http" | "socks5" | "environment" | "pool";
 
 // ProxyConfig matching Go's schemas.ProxyConfig
 export interface ProxyConfig {
@@ -542,6 +542,9 @@ export interface ProxyConfig {
 	username?: SecretVar;
 	password?: SecretVar;
 	ca_cert_pem?: SecretVar;
+	// Pool only: how requests are spread over exits, and the exits themselves (each a proxy of its own).
+	strategy?: "round_robin" | "session_sticky";
+	exits?: ProxyConfig[];
 }
 
 // Request types matching Go's schemas.RequestType

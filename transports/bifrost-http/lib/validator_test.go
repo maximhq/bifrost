@@ -174,6 +174,24 @@ func TestValidateConfigSchema_GlobalProxyTypes(t *testing.T) {
 	}
 }
 
+// TestValidateConfigSchema_ProxyURLForms pins that a provider proxy URL and a pool exit URL each
+// accept an env.VAR reference and a literal URL: the two oneOf branches must not both match.
+func TestValidateConfigSchema_ProxyURLForms(t *testing.T) {
+	for _, url := range []string{"env.PROXY_URL", "http://proxy.example:3128"} {
+		for name, proxy := range map[string]string{
+			"provider proxy": `{"type": "http", "url": "` + url + `"}`,
+			"pool exit":      `{"type": "pool", "exits": [{"type": "http", "url": "` + url + `"}]}`,
+		} {
+			t.Run(name+" "+url, func(t *testing.T) {
+				config := `{"providers": {"openai": {"keys": [{"name": "k", "value": "sk-x", "models": ["*"], "weight": 1}], "proxy_config": ` + proxy + `}}}`
+				if err := ValidateConfigSchema([]byte(config), loadLocalSchema(t)); err != nil {
+					t.Fatalf("proxy url %q refused: %v", url, err)
+				}
+			})
+		}
+	}
+}
+
 // TestValidateConfigSchema_RelayBodyOverrides pins that body_overrides is accepted on a relay and a
 // route with any JSON value, and that a key the relay would refuse (path syntax, an array index) is
 // refused when config.json loads.

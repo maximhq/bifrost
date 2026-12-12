@@ -595,6 +595,10 @@ func (c *RelayConfig) Validate() error {
 	if c == nil {
 		return nil
 	}
+	// A relay row stores only a single proxy's fields, so a pool would lose its exits on save.
+	if c.ProxyConfig != nil && c.ProxyConfig.Type == PoolProxy {
+		return fmt.Errorf("proxy_config.type: relays do not support pool proxies")
+	}
 	if err := c.Auth.validate(); err != nil {
 		return err
 	}

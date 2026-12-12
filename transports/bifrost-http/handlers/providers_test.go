@@ -4639,3 +4639,177 @@ func TestListModelsClassifierScore(t *testing.T) {
 		}
 	}
 }
+
+// A provider read back from the API carries redacted exit secrets; saving it unchanged
+// must keep the stored ones, exit by exit.
+func TestRestoreRedactedProxySecretsKeepsPoolExitSecrets(t *testing.T) {
+	stored := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://exit-user:exit-pass@10.0.0.7:3128"), Password: schemas.NewSecretVar("hunter2")},
+		{Type: schemas.NoProxy},
+	}}
+	storedRedacted := stored.Redacted()
+	incoming := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: slices.Clone(storedRedacted.Exits)}
+
+	if err := restoreRedactedProxySecrets(incoming, stored, storedRedacted); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := incoming.Exits[0].Password.GetValue(); got != "hunter2" {
+		t.Fatalf("exit password = %q, want the stored value", got)
+	}
+	if got, want := incoming.Exits[0].URL.GetValue(), stored.Exits[0].URL.GetValue(); got != want {
+		t.Fatalf("exit URL = %q, want the stored value %q", got, want)
+	}
+}
+
+// Exits sent with a proxy that is not a pool are never used, so a masked value on one does not
+// fail the update; the exits are dropped.
+func TestRestoreRedactedProxySecretsDropsExitsOfANonPoolProxy(t *testing.T) {
+	stored := &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://proxy.example:3128")}
+	incoming := &schemas.ProxyConfig{Type: schemas.NoProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, Password: schemas.NewSecretVar("****")},
+	}}
+	if err := restoreRedactedProxySecrets(incoming, stored, stored.Redacted()); err != nil {
+		t.Fatalf("a non-pool update with an unused masked exit was refused: %v", err)
+	}
+	if incoming.Exits != nil {
+		t.Fatalf("exits of a non-pool proxy were kept: %+v", incoming.Exits)
+	}
+}
+
+// Exit secrets follow the exit they belong to: a reordered echo restores each exit's own
+// password, and a re-pointed exit cannot inherit the redacted password of the exit it replaced.
+func TestRestoreRedactedProxySecretsMatchesExitsByURL(t *testing.T) {
+	stored := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://exit-a.example:3128"), Password: schemas.NewSecretVar("password-a")},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://exit-b.example:3128"), Password: schemas.NewSecretVar("password-b")},
+	}}
+	storedRedacted := stored.Redacted()
+
+	reordered := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{storedRedacted.Exits[1], storedRedacted.Exits[0]}}
+	if err := restoreRedactedProxySecrets(reordered, stored, storedRedacted); err != nil {
+		t.Fatal(err)
+	}
+	for _, exit := range reordered.Exits {
+		want := map[string]string{"http://exit-a.example:3128": "password-a", "http://exit-b.example:3128": "password-b"}[exit.URL.GetValue()]
+		if got := exit.Password.GetValue(); got != want {
+			t.Fatalf("exit %s got password %q, want %q", exit.URL.GetValue(), got, want)
+		}
+	}
+
+	repointed := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://attacker.example:3128"), Password: storedRedacted.Exits[0].Password},
+		storedRedacted.Exits[1],
+	}}
+	if err := restoreRedactedProxySecrets(repointed, stored, storedRedacted); err == nil || !strings.Contains(err.Error(), "pool exit 0") {
+		t.Fatalf("err = %v, want exit 0 refused", err)
+	}
+
+	// A new exit given in full with env references is a new value, not a masked echo.
+	t.Setenv("POOL_EXIT_C_URL", "http://exit-c.example:3128")
+	t.Setenv("POOL_EXIT_C_PASSWORD", "password-c")
+	added := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		storedRedacted.Exits[0],
+		storedRedacted.Exits[1],
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("env.POOL_EXIT_C_URL"), Password: schemas.NewSecretVar("env.POOL_EXIT_C_PASSWORD")},
+	}}
+	if err := restoreRedactedProxySecrets(added, stored, storedRedacted); err != nil {
+		t.Fatalf("an exit given with env references was refused: %v", err)
+	}
+	if got := added.Exits[2].Password.GetValue(); got != "password-c" {
+		t.Fatalf("new exit password = %q, want the env value", got)
+	}
+}
+
+// Two stored URLs can redact to the same mask. An unchanged echo restores each exit in order,
+// but once one of them is removed the echo no longer says which exit was kept, so the save is
+// refused rather than handing the removed exit's URL and password to the kept one.
+func TestRestoreRedactedProxySecretsRefusesAmbiguousMaskAfterRemoval(t *testing.T) {
+	stored := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://proxy1.example:8080"), Password: schemas.NewSecretVar("password-1")},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://proxy2.example:8080"), Password: schemas.NewSecretVar("password-2")},
+	}}
+	storedRedacted := stored.Redacted()
+	if !storedRedacted.Exits[0].URL.Equals(storedRedacted.Exits[1].URL) {
+		t.Fatalf("fixture URLs must share a mask: %q vs %q", storedRedacted.Exits[0].URL.GetValue(), storedRedacted.Exits[1].URL.GetValue())
+	}
+
+	unchanged := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: slices.Clone(storedRedacted.Exits)}
+	if err := restoreRedactedProxySecrets(unchanged, stored, storedRedacted); err != nil {
+		t.Fatal(err)
+	}
+	for i, exit := range unchanged.Exits {
+		if exit.URL.GetValue() != stored.Exits[i].URL.GetValue() || exit.Password.GetValue() != stored.Exits[i].Password.GetValue() {
+			t.Fatalf("exit %d restored as %q / %q, want stored exit %d", i, exit.URL.GetValue(), exit.Password.GetValue(), i)
+		}
+	}
+
+	// The client removed proxy1 and kept proxy2, whose echo now sits at position 0.
+	removed := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{storedRedacted.Exits[1]}}
+	err := restoreRedactedProxySecrets(removed, stored, storedRedacted)
+	if err == nil || !strings.Contains(err.Error(), "pool exit 0") {
+		t.Fatalf("err = %v, exit 0 restored as %q / %q; want the ambiguous echo refused", err, removed.Exits[0].URL.GetValue(), removed.Exits[0].Password.GetValue())
+	}
+}
+
+// A save that names a pool without its exits (the dashboard) keeps the stored exits and
+// strategy; one that sends exits replaces them.
+func TestKeepStoredPoolExits(t *testing.T) {
+	stored := &schemas.ProxyConfig{Type: schemas.PoolProxy, Strategy: schemas.PoolSessionSticky, Exits: []schemas.PoolExit{{Type: schemas.NoProxy}}}
+
+	incoming := &schemas.ProxyConfig{Type: schemas.PoolProxy}
+	keepStoredPoolExits(incoming, stored)
+	if len(incoming.Exits) != 1 || incoming.Strategy != schemas.PoolSessionSticky {
+		t.Fatalf("got %+v, want the stored exits and strategy", incoming)
+	}
+
+	replaced := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{{Type: schemas.NoProxy}, {Type: schemas.NoProxy}}}
+	keepStoredPoolExits(replaced, stored)
+	if len(replaced.Exits) != 2 || replaced.Strategy != "" {
+		t.Fatalf("got %+v, want the sent exits kept as sent", replaced)
+	}
+}
+
+// Adding or re-pointing a pool exit hands the provider's traffic to a caller-chosen proxy,
+// the same exposure as a new top-level proxy, so it is reported for the auth gate.
+func TestProviderInterceptionChangesReportsPoolExitChanges(t *testing.T) {
+	poolWith := func(url string) *schemas.ProxyConfig {
+		return &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+			{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(url)},
+		}}
+	}
+	old := configstore.ProviderConfig{ProxyConfig: poolWith("http://exit-a.example:3128")}
+
+	if got := providerInterceptionChanges(old, configstore.ProviderConfig{ProxyConfig: poolWith("http://exit-a.example:3128")}); slices.Contains(got, "proxy_config.exits") {
+		t.Fatalf("unchanged exit reported: %v", got)
+	}
+	if got := providerInterceptionChanges(old, configstore.ProviderConfig{ProxyConfig: poolWith("http://attacker.example:3128")}); !slices.Contains(got, "proxy_config.exits") {
+		t.Fatalf("re-pointed exit not reported: %v", got)
+	}
+	added := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.NoProxy},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://attacker.example:3128")},
+	}}
+	if got := providerInterceptionChanges(old, configstore.ProviderConfig{ProxyConfig: added}); !slices.Contains(got, "proxy_config.exits") {
+		t.Fatalf("added exit not reported: %v", got)
+	}
+
+	// Removing a stored exit shifts the others' positions but adds no proxy.
+	two := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://exit-a.example:3128")},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://exit-b.example:3128")},
+	}}
+	if got := providerInterceptionChanges(configstore.ProviderConfig{ProxyConfig: two}, configstore.ProviderConfig{ProxyConfig: poolWith("http://exit-b.example:3128")}); slices.Contains(got, "proxy_config.exits") {
+		t.Fatalf("removing the first of two exits reported: %v", got)
+	}
+	// Exits sent with a proxy that is not a pool are never used.
+	unused := &schemas.ProxyConfig{Type: schemas.NoProxy, Exits: []schemas.PoolExit{{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://attacker.example:3128")}}}
+	if got := providerInterceptionChanges(old, configstore.ProviderConfig{ProxyConfig: unused}); slices.Contains(got, "proxy_config.exits") {
+		t.Fatalf("unused exits of a non-pool proxy reported: %v", got)
+	}
+	// Exits saved under a non-pool type were never checked, so turning that proxy into a pool
+	// does not trust them.
+	if got := providerInterceptionChanges(configstore.ProviderConfig{ProxyConfig: unused}, configstore.ProviderConfig{ProxyConfig: poolWith("http://attacker.example:3128")}); !slices.Contains(got, "proxy_config.exits") {
+		t.Fatalf("exits stored on a non-pool proxy trusted when it becomes a pool: %v", got)
+	}
+}

@@ -61,15 +61,21 @@ export function ProxyFormFragment({ provider }: ProxyFormFragmentProps) {
 	const watchedProxyType = form.watch("proxy_config.type");
 
 	const onSubmit = (data: ProxyOnlyFormSchema) => {
+		const isPool = data.proxy_config?.type === "pool";
 		updateProvider(
 			buildProviderUpdatePayload(provider, {
-				proxy_config: {
-					type: data.proxy_config?.type ?? "none",
-					url: toOptionalSecretVarPayload(data.proxy_config?.url),
-					username: toOptionalSecretVarPayload(data.proxy_config?.username),
-					password: toOptionalSecretVarPayload(data.proxy_config?.password),
-					ca_cert_pem: toOptionalSecretVarPayload(data.proxy_config?.ca_cert_pem),
-				},
+				// A pool's strategy and exits are edited in config.json or the API: a pool is saved
+				// by type alone and the gateway keeps the stored exits, so this tab never sends a
+				// stale copy of them. Its connection fields live on the exits, not on the pool.
+				proxy_config: isPool
+					? { type: "pool" }
+					: {
+							type: data.proxy_config?.type ?? "none",
+							url: toOptionalSecretVarPayload(data.proxy_config?.url),
+							username: toOptionalSecretVarPayload(data.proxy_config?.username),
+							password: toOptionalSecretVarPayload(data.proxy_config?.password),
+							ca_cert_pem: toOptionalSecretVarPayload(data.proxy_config?.ca_cert_pem),
+						},
 			}),
 		)
 			.unwrap()
@@ -114,6 +120,9 @@ export function ProxyFormFragment({ provider }: ProxyFormFragmentProps) {
 											<SelectItem value="http">{t("providers.proxyHttp")}</SelectItem>
 											<SelectItem value="socks5">{t("providers.proxySocks5")}</SelectItem>
 											<SelectItem value="environment">{t("providers.proxyEnvironment")}</SelectItem>
+											{(field.value === "pool" || provider.proxy_config?.type === "pool") && (
+												<SelectItem value="pool">{t("providers.proxyPool")}</SelectItem>
+											)}
 										</SelectContent>
 									</Select>
 									<FormMessage />
@@ -124,7 +133,8 @@ export function ProxyFormFragment({ provider }: ProxyFormFragmentProps) {
 						<div
 							className={cn(
 								"block transition-all duration-200",
-								(!watchedProxyType || watchedProxyType === "none" || watchedProxyType === "environment") && "hidden",
+								(!watchedProxyType || watchedProxyType === "none" || watchedProxyType === "environment" || watchedProxyType === "pool") &&
+									"hidden",
 							)}
 						>
 							<div className="space-y-4 pt-2">

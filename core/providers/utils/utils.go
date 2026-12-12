@@ -788,6 +788,16 @@ func configureDialer(
 	// Configure stale-connection retry policy
 	client.RetryIfErr = network.StaleConnectionRetryIfErr
 
+	// A pool client never dials itself: each exit dials under the rules of a direct client,
+	// through ConfigureDialer on a probe client that carries the exit's own dial.
+	if pool, ok := client.Transport.(*egressTransport); ok {
+		pool.wrapDials(func(exitDial fasthttp.DialFunc) fasthttp.DialFunc {
+			probe := &fasthttp.Client{Dial: exitDial, DialTimeout: client.DialTimeout, ReadTimeout: client.ReadTimeout, WriteTimeout: client.WriteTimeout}
+			return ConfigureDialer(probe, allowPrivateNetwork).Dial
+		})
+		return client
+	}
+
 	// Every Bifrost client goes through the context-aware transport: it applies
 	// the client's timeouts to the header phase only on streamed responses and
 	// closes the socket when the request context ends (see roundtripper.go).
@@ -898,6 +908,9 @@ func configureProxy(client *fasthttp.Client, proxyConfig *schemas.ProxyConfig, l
 
 	if proxyConfig.Type == schemas.NoProxy {
 		return client
+	}
+	if proxyConfig.Type == schemas.PoolProxy {
+		return configurePool(client, proxyConfig, logger, schemeFor)
 	}
 
 	// The proxy CA is trusted for TLS through the proxy (a TLS-inspecting proxy re-signs
@@ -1033,6 +1046,9 @@ func NetHTTPProxy(proxyConfig *schemas.ProxyConfig) (func(*http.Request) (*url.U
 func NetHTTPProxyWithHopTLS(proxyConfig *schemas.ProxyConfig) (proxy func(*http.Request) (*url.URL, error), targetTLS, hopTLS *tls.Config, err error) {
 	if proxyConfig == nil {
 		return nil, nil, nil, nil
+	}
+	if proxyConfig.Type == schemas.PoolProxy {
+		return netHTTPPool(proxyConfig)
 	}
 
 	switch proxyConfig.Type {
@@ -1195,9 +1211,11 @@ func DialHTTPSProxyWithHopTLS(transport *http.Transport, hopTLS *tls.Config) {
 }
 
 // dialWebSocketUpstream opens the TCP stream to a WebSocket upstream: through the proxy
-// that proxy picks for scheme://addr, or directly when it picks none.
+// that proxy picks for scheme://addr, or directly when it picks none. The request proxy
+// sees carries ctx, so a session_sticky pool picks the exit of the session ctx carries.
 func dialWebSocketUpstream(ctx context.Context, proxy func(*http.Request) (*url.URL, error), scheme, addr string, proxyTLS *tls.Config) (net.Conn, error) {
-	proxyURL, err := proxy(&http.Request{URL: &url.URL{Scheme: scheme, Host: addr}})
+	probe := (&http.Request{URL: &url.URL{Scheme: scheme, Host: addr}}).WithContext(ctx)
+	proxyURL, err := proxy(probe)
 	if err != nil {
 		return nil, err
 	}
@@ -1250,7 +1268,14 @@ func NewProviderHTTPClient(proxyConfig *schemas.ProxyConfig, networkConfig schem
 	})
 	client = ConfigureTLS(client, networkConfig, logger)
 	client.Dial = directForLocalTargets(client.Dial, timeout)
-	client.Transport = NewContextTransport()
+	if pool, ok := client.Transport.(*egressTransport); ok {
+		// The pool's exits keep the auth client's direct-for-local rule, as its own dialer does.
+		pool.wrapDials(func(exitDial fasthttp.DialFunc) fasthttp.DialFunc {
+			return directForLocalTargets(exitDial, timeout)
+		})
+	} else {
+		client.Transport = NewContextTransport()
+	}
 	return &http.Client{Transport: &fasthttpRoundTripper{client: client, schemes: schemes}, Timeout: timeout}
 }
 
@@ -1435,6 +1460,10 @@ func ConfigureTLS(client *fasthttp.Client, networkConfig schemas.NetworkConfig, 
 	if err != nil {
 		logger.Error(err.Error())
 		client.Dial = dialErrorFunc(err.Error())
+		// A pool client sends every request through its exits' own dials, so they fail too.
+		if pool, ok := client.Transport.(*egressTransport); ok {
+			pool.wrapDials(func(fasthttp.DialFunc) fasthttp.DialFunc { return dialErrorFunc(err.Error()) })
+		}
 		return client
 	}
 	client.TLSConfig = tlsConfig
