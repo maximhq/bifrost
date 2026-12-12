@@ -1267,7 +1267,7 @@ test("catalog-wiring: custom provider details reject foreign rows even while dis
 });
 
 test("native provider teardown distinguishes a saved create from a rejected create", () => {
-  for (const [collection, title] of [[catalogWiring, "Gnani lists concrete aliases"], [routingWiring, "Gnani routes a concrete regex alias"]]) {
+  for (const [collection, title] of [[catalogWiring, "Gnani lists concrete aliases"], [routingWiring, "Gnani routes a concrete regex alias"], [routingWiring, "Wildcard blacklist and key deletion"]]) {
     const folder = collection.item.find((item) => item.name.startsWith(title));
     const create = folder.item[0];
     const cleanup = folder.item.at(-1).item[0];
@@ -1326,18 +1326,41 @@ test("routing-wiring: a seed with quotes, backslashes and regex metacharacters p
   assert.strictEqual(alias.test(body.models[0].replace(vars.run_id, "other")), false);
 });
 
+test("catalog-wiring: an alias must resolve through the expected Gnani key", () => {
+  const folder = catalogWiring.item.find((f) => f.name === "Alias resolves to underlying model at inference (gnani)");
+  const row = folder.item.find((item) => item.name.includes("alias resolves to underlying model"));
+  const route = { provider: "gnani", key: "catwiring-mc-gnani-alias-resolution-k1-run7", resolved_key_alias: { model_id: "evon-v3.5" } };
+  for (const routing_info of [route, undefined, { ...route, key: "other" }, { ...route, provider: "openai" }, { ...route, resolved_key_alias: undefined }]) {
+    const body = { choices: [{}], model: "evon-v3.5", extra_fields: { routing_info } };
+    const { pm, state } = sandbox({ responseBody: JSON.stringify(body) });
+    pm.variables.replaceIn = (s) => s.replace("{{run_id}}", "run7");
+    pm.execution.setNextRequest = (name) => { state.next = name; };
+    new Function("pm", listenScript(row, "test"))(pm);
+    assert.deepStrictEqual(state.tests.map((t) => t.passed), [routing_info === route]);
+    assert.strictEqual(state.next, routing_info === route ? undefined : folder.item.at(-1).item[0].name);
+  }
+});
+
 test("routing-wiring: a Gnani key refusal identifies the exact model and provider without a selected key", () => {
   const row = requestsIn("Gnani routes a concrete regex alias").find((item) => item.name.includes("key rejects a direct request"));
   const check = new Function("pm", listenScript(row, "test"));
   const expected = { type: "no_key_supports_model", error: { message: "no keys found that support model: evon-v3.5" }, extra_fields: { provider: "gnani", routing_info: {} } };
-  function verify(body, headerKey) {
-    check({ variables: { replaceIn: (value) => value }, response: { code: 400, json: () => body, headers: { get: () => headerKey } }, test: (_, assertion) => assertion() });
+  const folder = routingWiring.item.find((item) => item.name.startsWith("Gnani routes a concrete regex alias"));
+  function verify(body, error, headerKey) {
+    const { pm, state } = sandbox({ responseCode: 400, responseBody: JSON.stringify(body) });
+    pm.variables.replaceIn = (value) => value;
+    pm.response.headers = { get: () => headerKey };
+    pm.execution.setNextRequest = (name) => { state.next = name; };
+    check(pm);
+    assert.deepStrictEqual(state.tests.map((test) => test.passed), [!error]);
+    if (error) assert.match(state.tests[0].err.message, error);
+    assert.strictEqual(state.next, error ? folder.item.at(-1).item[0].name : undefined);
   }
   verify(expected);
-  assert.throws(() => verify({ ...expected, error: { message: "no keys found that support model: another" } }), /error message/);
-  assert.throws(() => verify({ ...expected, extra_fields: { provider: "openai" } }), /error provider/);
-  assert.throws(() => verify({ ...expected, extra_fields: { provider: "gnani", routing_info: { key: "selected" } } }), /unexpected selected key/);
-  assert.throws(() => verify(expected, "selected"), /unexpected selected key/);
+  verify({ ...expected, error: { message: "no keys found that support model: another" } }, /error message/);
+  verify({ ...expected, extra_fields: { provider: "openai" } }, /error provider/);
+  verify({ ...expected, extra_fields: { provider: "gnani", routing_info: { key: "selected" } } }, /unexpected selected key/);
+  verify(expected, /unexpected selected key/, "selected");
 });
 
 // With two equal keys, n samples all land on one key one run in 2^(n-1): 8 samples fail one run in

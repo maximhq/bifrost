@@ -14686,6 +14686,10 @@
                   "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
+                  "  var route = (body.extra_fields || {}).routing_info || {};",
+                  "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-gnani-alias-resolution-k1-{{run_id}}\");",
+                  "  if (route.provider !== 'gnani' || route.key !== expectedKey) { throw new Error('unexpected alias provider or key'); }",
+                  "  if (!route.resolved_key_alias || route.resolved_key_alias.model_id !== \"evon-v3.5\") { throw new Error('unexpected alias target'); }",
                   "  var used = body.model || '';",
                   "  if (used !== \"evon-v3.5\" && used !== \"gnani/evon-v3.5\") { throw new Error('unexpected resolved model ' + used); }",
                   "}",
@@ -14791,7 +14795,7 @@
     },
     {
       "name": "Blacklisting a model re-gates a wildcard catalog (gnani)",
-      "description": "A wildcard key surfaces the upstream's live model list; adding one of those models to the key's blacklist drops it from the catalog while the rest of the list stays. The target model is captured from the live list at run time because some upstreams only report dated ids.",
+      "description": "Blacklisting evon-v3.5 on the wildcard key removes it from both catalog endpoints. Both lists become empty.",
       "item": [
         {
           "id": "catwiring-gnani-blacklist-regate-01-add-provider",

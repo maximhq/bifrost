@@ -599,9 +599,20 @@ function expandScenario(sc) {
         const ref = step.ref || "self";
         const name = uniq(step.label);
         const prov = PROVIDERS[providerByRef[ref].pt];
+        const body = keyBody(step.key, keyNameSeg(sid, step.key.id), prov);
+        if (step.clearBlacklist) body.blacklisted_models = [];
         items.push(item(nextId("update-key"), name,
-          request("PUT", url(["api", "providers", nameOf(ref), "keys", keyId(step.key.id)]), keyBody(step.key, keyNameSeg(sid, step.key.id), prov)),
+          request("PUT", url(["api", "providers", nameOf(ref), "keys", keyId(step.key.id)]), body),
           events(prov.base === "gnani" ? skipUnownedProvider("owns_" + nameOf(ref), cleanupTarget) : null, mutationTest(name, [200], cleanupTarget))));
+        break;
+      }
+      case "deleteKey": {
+        const ref = step.ref || "self";
+        const name = uniq(step.label);
+        const guard = nameOf(ref) === "gnani" ? skipUnownedProvider("owns_gnani", cleanupTarget) : null;
+        items.push(item(nextId("delete-key"), name,
+          request("DELETE", url(["api", "providers", nameOf(ref), "keys", keyId(step.id)]), null),
+          events(guard, mutationTest(name, [200, 204], cleanupTarget))));
         break;
       }
       case "aliasPricing": {
@@ -848,6 +859,7 @@ function expandScenario(sc) {
 // Scenarios — governance × model-catalog routing
 // --------------------------------------------------------------------------- //
 
+const GNANI_SIBLING = "catwiring-gnani-sibling-{{run_id}}";
 const GNANI_SHARED_ALIAS = "CatWiring-Gnani-{{run_id}}";
 const GNANI_PEER = providerSeg("gnani-bare-alias", "peer");
 const GNANI_ROUTE_ALIAS = "catwiring-{{run_id}}-evon";
@@ -949,6 +961,28 @@ const SCENARIOS = [
     ],
   },
   {
+    id: "gnani-key-mutations",
+    title: "Wildcard blacklist and key deletion take effect on the next Gnani request",
+    description: "A wildcard key serves Evon until it is blacklisted. After restoring direct access and deleting that key, only the sibling alias remains routable.",
+    requiredVars: ["gnaniConfigured"],
+    steps: [
+      { type: "addProvider", providerType: "gnani", keys: [
+        key({ id: "k1", models: ["*"] }),
+        key({ id: "k2", models: [GNANI_SIBLING], aliases: { [GNANI_SIBLING]: PROVIDERS.gnani.model } }),
+      ] },
+      { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 200, expectKeyId: "k1", expectDirectModel: true, label: "the wildcard key serves Evon" },
+      { type: "updateKey", key: key({ id: "k1", models: ["*"], blacklisted: [PROVIDERS.gnani.model] }), label: "blacklist Evon on the wildcard key" },
+      refusedGnaniRoute(PROVIDERS.gnani.model, "the blacklist overrides wildcard access"),
+      { type: "updateKey", key: key({ id: "k1", models: [PROVIDERS.gnani.model] }), clearBlacklist: true, label: "restore only direct Evon access" },
+      { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 200, expectKeyId: "k1", expectDirectModel: true, label: "the updated key serves Evon" },
+      { type: "route", model: GNANI_SIBLING, useVk: false, expectStatus: 200, expectKeyId: "k2", expectResolvedModelId: PROVIDERS.gnani.model, label: "the sibling key serves its alias" },
+      { type: "deleteKey", id: "k1", label: "delete the direct Evon key" },
+      refusedGnaniRoute(PROVIDERS.gnani.model, "the deleted key can no longer serve Evon"),
+      { type: "route", model: GNANI_SIBLING, useVk: false, expectStatus: 200, expectKeyId: "k2", expectResolvedModelId: PROVIDERS.gnani.model, label: "the surviving key still serves its alias" },
+      { type: "cleanup" },
+    ],
+  },
+  {
     id: "gnani-pattern-alias-route",
     title: "Gnani routes a concrete regex alias to Evon",
     description: "A key initially serves Evon only through its regex alias. Blacklisting the alias, disabling the key and re-enabling it each affect the next request.",
@@ -970,6 +1004,9 @@ const SCENARIOS = [
     ],
   },
   {
+    // This exercises catalog discovery. TestScenarioGnaniInferredFallback in
+    // core/bifrost_test.go controls peer errors and counts actual upstream calls
+    // for caller faults, retryable errors and a peer without a supporting key.
     id: "gnani-bare-alias",
     title: "A bare alias includes Gnani in catalog routing",
     description: "The native provider resolves a literal alias case-insensitively. The catalog infers Gnani as the peer’s fallback until the provider is deleted.",

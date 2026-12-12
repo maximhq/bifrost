@@ -154,11 +154,17 @@ function baseModelsAssertLines(target) {
   ];
 }
 
-function inferenceAssertLines(resolvedModel, provider) {
+function inferenceAssertLines(resolvedModel, provider, expectedKey) {
   return [
     "if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
     "var body = pm.response.json();",
     "if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
+    ...(provider === GNANI ? [
+      "var route = (body.extra_fields || {}).routing_info || {};",
+      `var expectedKey = pm.variables.replaceIn(${JSON.stringify(expectedKey)});`,
+      "if (route.provider !== 'gnani' || route.key !== expectedKey) { throw new Error('unexpected alias provider or key'); }",
+      `if (!route.resolved_key_alias || route.resolved_key_alias.model_id !== ${JSON.stringify(resolvedModel)}) { throw new Error('unexpected alias target'); }`,
+    ] : []),
     "var used = body.model || '';",
     provider.standardOnly
       ? `if (used !== ${JSON.stringify(resolvedModel)} && used !== ${JSON.stringify(provider.type + "/" + resolvedModel)}) { throw new Error('unexpected resolved model ' + used); }`
@@ -296,7 +302,7 @@ function expandScenario(sc) {
         // Sent once: the catalog read before it already waited for the alias to be listed, and a
         // poll that re-sent the request would only prove the alias resolved once in several tries.
         items.push(item(nextId("assert-inference"), name, request("POST", url(["v1", "chat", "completions"]), body),
-          events(null, singleTest(name, inferenceAssertLines(step.expectResolved, provider), cleanupName))));
+          events(null, singleTest(name, inferenceAssertLines(step.expectResolved, provider, keyName(sid, step.expectKeyId)), cleanupName))));
         break;
       }
       case "cleanup":
@@ -415,15 +421,17 @@ function scenariosFor(provider) {
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [ALIAS, INFERENCE_MODEL], aliases: { [ALIAS]: INFERENCE_MODEL } })] },
         { type: "assertModels", subset: provider.standardOnly ? [ALIAS, INFERENCE_MODEL] : [INFERENCE_MODEL], waitSeconds: 2, label: "aliased key model present" },
-        { type: "assertInference", requestModel: ALIAS, expectResolved: INFERENCE_MODEL, label: "alias resolves to underlying model" },
+        { type: "assertInference", requestModel: ALIAS, expectResolved: INFERENCE_MODEL, expectKeyId: "k1", label: "alias resolves to underlying model" },
         { type: "cleanup" },
       ],
     },
     {
       id: `${p}-blacklist-regate`,
       title: `Blacklisting a model re-gates a wildcard catalog (${p})`,
-      description:
-        "A wildcard key surfaces the upstream's live model list; adding one of those models to the key's " +
+      description: provider.catalogSiblings
+        ? `Blacklisting ${MODEL_A} on the wildcard key removes it from both catalog endpoints. ` +
+          (provider.catalogSiblings.length ? `${provider.catalogSiblings.join(" and ")} remain available.` : "Both lists become empty.")
+        : "A wildcard key surfaces the upstream's live model list; adding one of those models to the key's " +
         "blacklist drops it from the catalog while the rest of the list stays. The target model is captured " +
         "from the live list at run time because some upstreams only report dated ids.",
       steps: [
