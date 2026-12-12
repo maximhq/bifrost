@@ -1,16 +1,22 @@
 import { LogsFilterSidebar } from "@/components/filters/logsFilterSidebar";
+import { Button } from "@/components/ui/button";
 import { DateTimePickerWithRange } from "@/components/ui/datePickerWithRange";
 import { ScrollArea } from "@/components/ui/scrollArea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
-import { parseAsSafeArrayOf } from "@/lib/queryParamsParser";
-import { useGetMCPAvailableFilterDataQuery } from "@/lib/store";
-import type { LogFilters, MCPToolLogFilters } from "@/lib/types/logs";
+import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
+import { useAppDispatch, useAppSelector, useGetMCPAvailableFilterDataQuery } from "@/lib/store";
+import { baseApi } from "@/lib/store/apis/baseApi";
+import type { LogFilters, MCPToolLogFilters, ModelGroupBy } from "@/lib/types/logs";
 import { dateUtils } from "@/lib/types/logs";
+import { parseMetadataFiltersParam } from "@/lib/utils/metadataFilters";
 import { getRangeForPeriod, TIME_PERIODS } from "@/lib/utils/timeRange";
 import { useLocation } from "@tanstack/react-router";
+import { RefreshCw } from "lucide-react";
 import { parseAsBoolean, parseAsInteger, parseAsString, useQueryStates } from "nuqs";
-import { type RefObject, useCallback, useMemo, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { type ChartType } from "./components/charts/chartTypeToggle";
 import { ModelFilterSelect } from "./components/charts/modelFilterSelect";
 import { ExportPopover } from "./components/exportPopover";
@@ -32,6 +38,7 @@ const nextFrames = () =>
 	});
 
 export default function DashboardPage() {
+	const { t } = useTranslation("observability");
 	// MCP filter data
 	const { data: mcpFilterData } = useGetMCPAvailableFilterDataQuery();
 
@@ -55,15 +62,19 @@ export default function DashboardPage() {
 			objects: parseAsSafeArrayOf.withDefault([]),
 			status: parseAsSafeArrayOf.withDefault([]),
 			routing_rule_ids: parseAsSafeArrayOf.withDefault([]),
+			model_router_ids: parseAsSafeArrayOf.withDefault([]),
 			routing_engine_used: parseAsSafeArrayOf.withDefault([]),
 			stop_reasons: parseAsSafeArrayOf.withDefault([]),
+			tool_call_names: parseAsSafeArrayOf.withDefault([]),
 			cache_hit_types: parseAsSafeArrayOf.withDefault([]),
 			missing_cost_only: parseAsBoolean.withDefault(false),
+			safeguard_classifier_only: parseAsBoolean.withDefault(false),
 			metadata_filters: parseAsString.withDefault(""),
 			volume_chart: parseAsString.withDefault("bar"),
 			token_chart: parseAsString.withDefault("bar"),
 			cost_chart: parseAsString.withDefault("bar"),
 			model_chart: parseAsString.withDefault("bar"),
+			model_group_by: parseAsString.withDefault("model_provider"),
 			latency_chart: parseAsString.withDefault("bar"),
 			overhead_chart: parseAsString.withDefault("bar"),
 			throughput_chart: parseAsString.withDefault("bar"),
@@ -82,12 +93,19 @@ export default function DashboardPage() {
 			mcp_tool_names: parseAsString.withDefault(""),
 			mcp_server_labels: parseAsString.withDefault(""),
 			parent_request_id: parseAsString.withDefault(""),
+			agent_names: parseAsSafeArrayOf.withDefault([]),
+			session_id: parseAsSafeString.withDefault(""),
+			agent_correlation_id: parseAsSafeString.withDefault(""),
 			user_ids: parseAsSafeArrayOf.withDefault([]),
 			team_ids: parseAsSafeArrayOf.withDefault([]),
 			customer_ids: parseAsSafeArrayOf.withDefault([]),
 			business_unit_ids: parseAsSafeArrayOf.withDefault([]),
+			project_ids: parseAsSafeArrayOf.withDefault([]),
 			aliases: parseAsSafeArrayOf.withDefault([]),
 			apps: parseAsSafeArrayOf.withDefault([]),
+			complexity_tiers: parseAsSafeArrayOf.withDefault([]),
+			complexity_mechanisms: parseAsSafeArrayOf.withDefault([]),
+			topic_ids: parseAsSafeArrayOf.withDefault([]),
 		},
 		{
 			history: "push",
@@ -102,14 +120,7 @@ export default function DashboardPage() {
 		[urlState.mcp_server_labels],
 	);
 
-	const metadataFilters = useMemo(() => {
-		if (!urlState.metadata_filters) return undefined;
-		try {
-			return JSON.parse(urlState.metadata_filters) as Record<string, string>;
-		} catch {
-			return undefined;
-		}
-	}, [urlState.metadata_filters]);
+	const metadataFilters = useMemo(() => parseMetadataFiltersParam(urlState.metadata_filters), [urlState.metadata_filters]);
 
 	const filters: LogFilters = useMemo(
 		() => ({
@@ -130,29 +141,42 @@ export default function DashboardPage() {
 			...(urlState.routing_rule_ids.length > 0 && {
 				routing_rule_ids: urlState.routing_rule_ids,
 			}),
+			...(urlState.model_router_ids.length > 0 && { model_router_ids: urlState.model_router_ids }),
 			...(urlState.routing_engine_used.length > 0 && {
 				routing_engine_used: urlState.routing_engine_used,
 			}),
 			...(urlState.stop_reasons.length > 0 && { stop_reasons: urlState.stop_reasons }),
+			...(urlState.tool_call_names.length > 0 && { tool_call_names: urlState.tool_call_names }),
 			...(urlState.cache_hit_types.length > 0 && { cache_hit_types: urlState.cache_hit_types }),
 			...(urlState.missing_cost_only && { missing_cost_only: true }),
+			...(urlState.safeguard_classifier_only && { safeguard_classifier_only: true }),
 			...(metadataFilters &&
 				Object.keys(metadataFilters).length > 0 && {
 					metadata_filters: metadataFilters,
 				}),
 			...(urlState.parent_request_id && { parent_request_id: urlState.parent_request_id }),
+			...(urlState.agent_names.length > 0 && { agent_names: urlState.agent_names }),
+			...(urlState.session_id && { session_id: urlState.session_id }),
+			...(urlState.agent_correlation_id && { agent_correlation_id: urlState.agent_correlation_id }),
 			...(urlState.user_ids.length > 0 && { user_ids: urlState.user_ids }),
 			...(urlState.team_ids.length > 0 && { team_ids: urlState.team_ids }),
 			...(urlState.customer_ids.length > 0 && { customer_ids: urlState.customer_ids }),
 			...(urlState.business_unit_ids.length > 0 && { business_unit_ids: urlState.business_unit_ids }),
+			...(urlState.project_ids.length > 0 && { project_ids: urlState.project_ids }),
 			...(urlState.aliases.length > 0 && { aliases: urlState.aliases }),
 			...(urlState.apps.length > 0 && { apps: urlState.apps }),
+			...(urlState.complexity_tiers.length > 0 && { complexity_tiers: urlState.complexity_tiers }),
+			...(urlState.complexity_mechanisms.length > 0 && { complexity_mechanisms: urlState.complexity_mechanisms }),
+			...(urlState.topic_ids.length > 0 && { topic_ids: urlState.topic_ids }),
 		}),
 		[
 			urlState.period,
 			urlState.start_time,
 			urlState.end_time,
 			urlState.parent_request_id,
+			urlState.agent_names,
+			urlState.session_id,
+			urlState.agent_correlation_id,
 			urlState.providers,
 			urlState.models,
 			urlState.selected_key_ids,
@@ -160,17 +184,24 @@ export default function DashboardPage() {
 			urlState.objects,
 			urlState.status,
 			urlState.routing_rule_ids,
+			urlState.model_router_ids,
 			urlState.routing_engine_used,
 			urlState.stop_reasons,
+			urlState.tool_call_names,
 			urlState.cache_hit_types,
 			urlState.missing_cost_only,
+			urlState.safeguard_classifier_only,
 			metadataFilters,
 			urlState.user_ids,
 			urlState.team_ids,
 			urlState.customer_ids,
 			urlState.business_unit_ids,
+			urlState.project_ids,
 			urlState.aliases,
 			urlState.apps,
+			urlState.complexity_tiers,
+			urlState.complexity_mechanisms,
+			urlState.topic_ids,
 		],
 	);
 
@@ -188,6 +219,8 @@ export default function DashboardPage() {
 			...(selectedMcpServerLabels.length > 0 && {
 				server_labels: selectedMcpServerLabels,
 			}),
+			...(urlState.agent_names.length > 0 && { agent_names: urlState.agent_names }),
+			...(urlState.agent_correlation_id && { agent_correlation_id: urlState.agent_correlation_id }),
 			...(urlState.status.length > 0 && { status: urlState.status }),
 			...(urlState.virtual_key_ids.length > 0 && {
 				virtual_key_ids: urlState.virtual_key_ids,
@@ -199,6 +232,8 @@ export default function DashboardPage() {
 			urlState.end_time,
 			selectedMcpToolNames,
 			selectedMcpServerLabels,
+			urlState.agent_names,
+			urlState.agent_correlation_id,
 			urlState.status,
 			urlState.virtual_key_ids,
 		],
@@ -212,6 +247,7 @@ export default function DashboardPage() {
 	const teamRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
 	const customerRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
 	const buRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
+	const projectRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
 	const userRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
 	const virtualKeyRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
 	const appRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
@@ -224,6 +260,7 @@ export default function DashboardPage() {
 		teamRankingsRef,
 		customerRankingsRef,
 		buRankingsRef,
+		projectRankingsRef,
 		userRankingsRef,
 		virtualKeyRankingsRef,
 		appRankingsRef,
@@ -247,6 +284,7 @@ export default function DashboardPage() {
 			teamRankingsData: null,
 			customerRankingsData: null,
 			buRankingsData: null,
+			projectRankingsData: null,
 			userRankingsData: null,
 			virtualKeyRankingsData: null,
 			appRankingsData: null,
@@ -260,6 +298,9 @@ export default function DashboardPage() {
 	// Which scope the in-flight export covers; null when not exporting.
 	// "all" force-mounts every tab, a single tab exports only what is open.
 	const [exportScope, setExportScope] = useState<ExportTab | null>(null);
+	// Set when the export menu starts, before exportScope: the PDF flow awaits a frame and a module import first.
+	const [exportBusy, setExportBusy] = useState(false);
+	const handleExportStart = useCallback(() => setExportBusy(true), []);
 	const exportingAll = exportScope === "all";
 	/** True while this tab is part of the running export, so rankings render their uncapped snapshot. */
 	const isExportingTab = (tab: DashboardTab) => exportingAll || exportScope === tab;
@@ -281,6 +322,7 @@ export default function DashboardPage() {
 			"team-rankings": teamRankingsRef,
 			"customer-rankings": customerRankingsRef,
 			"bu-rankings": buRankingsRef,
+			"project-rankings": projectRankingsRef,
 			"user-rankings": userRankingsRef,
 			"virtual-key-rankings": virtualKeyRankingsRef,
 			"app-rankings": appRankingsRef,
@@ -322,6 +364,7 @@ export default function DashboardPage() {
 
 	// Model / provider filter changes
 	const handleCostModelChange = useCallback((model: string) => setUrlState({ cost_model: model }), [setUrlState]);
+	const handleModelGroupByChange = useCallback((groupBy: ModelGroupBy) => setUrlState({ model_group_by: groupBy }), [setUrlState]);
 	const handleUsageModelChange = useCallback((model: string) => setUrlState({ usage_model: model }), [setUrlState]);
 	const handleProviderCostProviderChange = useCallback(
 		(provider: string) => setUrlState({ provider_cost_provider: provider }),
@@ -359,21 +402,31 @@ export default function DashboardPage() {
 				objects: newFilters.objects || [],
 				status: newFilters.status || [],
 				routing_rule_ids: newFilters.routing_rule_ids || [],
+				model_router_ids: newFilters.model_router_ids || [],
 				routing_engine_used: newFilters.routing_engine_used || [],
 				stop_reasons: newFilters.stop_reasons || [],
+				tool_call_names: newFilters.tool_call_names || [],
 				cache_hit_types: newFilters.cache_hit_types || [],
 				missing_cost_only: newFilters.missing_cost_only ?? false,
+				safeguard_classifier_only: newFilters.safeguard_classifier_only ?? false,
 				metadata_filters:
 					newFilters.metadata_filters && Object.keys(newFilters.metadata_filters).length > 0
 						? JSON.stringify(newFilters.metadata_filters)
 						: "",
 				parent_request_id: newFilters.parent_request_id || "",
+				agent_names: newFilters.agent_names || [],
+				session_id: newFilters.session_id || "",
+				agent_correlation_id: newFilters.agent_correlation_id || "",
 				user_ids: newFilters.user_ids || [],
 				team_ids: newFilters.team_ids || [],
 				customer_ids: newFilters.customer_ids || [],
 				business_unit_ids: newFilters.business_unit_ids || [],
+				project_ids: newFilters.project_ids || [],
 				aliases: newFilters.aliases || [],
 				apps: newFilters.apps || [],
+				complexity_tiers: newFilters.complexity_tiers || [],
+				complexity_mechanisms: newFilters.complexity_mechanisms || [],
+				topic_ids: newFilters.topic_ids || [],
 			});
 		},
 		[setUrlState, urlState.start_time, urlState.end_time],
@@ -464,14 +517,30 @@ export default function DashboardPage() {
 		hiddenTabsRef.current = [];
 
 		setExportScope(null);
+		setExportBusy(false);
 	}, []);
+
+	const dispatch = useAppDispatch();
+	const queriesPending = useAppSelector((state) => Object.values(state[baseApi.reducerPath].queries).some((q) => q?.status === "pending"));
+	const [refreshing, setRefreshing] = useState(false);
+	// Spins from the click until the refetches settle, with a short floor so a fast reply still shows feedback.
+	useEffect(() => {
+		if (!refreshing || queriesPending) return;
+		const id = setTimeout(() => setRefreshing(false), 400);
+		return () => clearTimeout(id);
+	}, [refreshing, queriesPending]);
+
+	const handleRefresh = useCallback(() => {
+		setRefreshing(true);
+		dispatch(baseApi.util.invalidateTags(["Logs", "MCPLogs"]));
+	}, [dispatch]);
 
 	const activeTab = (urlState.tab || "overview") as DashboardTab;
 
 	return (
 		<div
 			id="dashboard-root"
-			className="no-padding-parent no-border-parent bg-background flex h-[calc(var(--app-content-viewport)_-_16px)] w-full gap-3"
+			className="no-padding-parent no-border-parent bg-background flex h-[calc(var(--app-content-viewport)_-_var(--app-bottom-padding))] w-full gap-3"
 		>
 			{/* Sidebar Filters */}
 			<LogsFilterSidebar filters={filters} onFiltersChange={setFilters} />
@@ -490,43 +559,63 @@ export default function DashboardPage() {
 								    stretch every tab across the row. */}
 								<TabsList className="w-max min-w-max">
 									<TabsTrigger className="shrink-0" value="overview" data-testid="dashboard-tab-overview">
-										Overview
+										{t("dashboard.tabs.overview")}
 									</TabsTrigger>
 									<TabsTrigger className="shrink-0" value="provider-usage" data-testid="dashboard-tab-provider-usage">
-										Provider Usage
+										{t("dashboard.tabs.providerUsage")}
 									</TabsTrigger>
 									<TabsTrigger className="shrink-0" value="rankings" data-testid="dashboard-tab-rankings">
-										Model Rankings
+										{t("dashboard.tabs.modelRankings")}
 									</TabsTrigger>
 									<TabsTrigger className="shrink-0" value="mcp" data-testid="dashboard-tab-mcp">
-										MCP usage
+										{t("dashboard.tabs.mcpUsage")}
 									</TabsTrigger>
 									<TabsTrigger className="shrink-0" value="team-rankings" data-testid="dashboard-tab-team-rankings">
-										Team Rankings
+										{t("dashboard.tabs.teamRankings")}
 									</TabsTrigger>
 									<TabsTrigger className="shrink-0" value="user-rankings" data-testid="dashboard-tab-user-rankings">
-										User Rankings
+										{t("dashboard.tabs.userRankings")}
 									</TabsTrigger>
 									<TabsTrigger className="shrink-0" value="virtual-key-rankings" data-testid="dashboard-tab-virtual-key-rankings">
-										Virtual Key Rankings
+										{t("dashboard.tabs.virtualKeyRankings")}
 									</TabsTrigger>
 									<TabsTrigger className="shrink-0" value="customer-rankings" data-testid="dashboard-tab-customer-rankings">
-										Customer Rankings
+										{t("dashboard.tabs.customerRankings")}
 									</TabsTrigger>
 									<TabsTrigger className="shrink-0" value="bu-rankings" data-testid="dashboard-tab-bu-rankings">
-										BU Rankings
+										{t("dashboard.tabs.buRankings")}
+									</TabsTrigger>
+									<TabsTrigger className="shrink-0" value="project-rankings" data-testid="dashboard-tab-project-rankings">
+										{t("dashboard.tabs.projectRankings")}
 									</TabsTrigger>
 									<TabsTrigger value="app-rankings" data-testid="dashboard-tab-app-rankings">
-										App Rankings
+										{t("dashboard.tabs.appRankings")}
 									</TabsTrigger>
 								</TabsList>
 							</div>
 							<div className="flex shrink-0 flex-wrap items-center gap-2 lg:ml-auto">
+								<Tooltip>
+									<TooltipTrigger asChild>
+										<Button
+											variant="outline"
+											size="icon"
+											className="size-7.5"
+											onClick={handleRefresh}
+											disabled={refreshing || exportBusy || exportScope !== null}
+											data-testid="dashboard-refresh-btn"
+											aria-label={t("labels.refresh")}
+										>
+											<RefreshCw className={refreshing ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
+										</Button>
+									</TooltipTrigger>
+									<TooltipContent side="bottom">{t("labels.refresh")}</TooltipContent>
+								</Tooltip>
 								<ExportPopover
 									getData={getDashboardData}
 									activeTab={activeTab}
 									onPreloadData={handlePreloadData}
 									onPdfExport={handlePdfExport}
+									onExportStart={handleExportStart}
 									onExportDone={handleExportDone}
 								/>
 								{activeTab === "mcp" && mcpFilterData && (
@@ -542,7 +631,7 @@ export default function DashboardPage() {
 														setUrlState({ mcp_tool_names: value });
 													}
 												}}
-												placeholder="All Tools"
+												placeholder={t("labels.allTools")}
 												data-testid="dashboard-mcp-tool-filter"
 											/>
 										)}
@@ -557,7 +646,7 @@ export default function DashboardPage() {
 														setUrlState({ mcp_server_labels: value });
 													}
 												}}
-												placeholder="All Servers"
+												placeholder={t("labels.allServers")}
 												data-testid="dashboard-mcp-server-filter"
 											/>
 										)}
@@ -570,6 +659,8 @@ export default function DashboardPage() {
 									predefinedPeriod={urlState.period || undefined}
 									onPredefinedPeriodChange={handlePeriodChange}
 									triggerTestId="dashboard-filter-daterange"
+									className="flex-1 lg:flex-none"
+									buttonClassName="w-full lg:w-auto"
 									popupAlignment="end"
 									showTimezone
 									timezone={timezone}
@@ -647,6 +738,8 @@ export default function DashboardPage() {
 									startTime={urlState.start_time}
 									endTime={urlState.end_time}
 									pdfMode={isExportingTab("rankings")}
+									groupBy={urlState.model_group_by === "model" ? "model" : "model_provider"}
+									onGroupByChange={handleModelGroupByChange}
 								/>
 							</div>
 						</TabsContent>
@@ -676,7 +769,7 @@ export default function DashboardPage() {
 									filters={filters}
 									active={activeTab === "team-rankings" || exportingAll}
 									dimension="team"
-									dimensionLabel="Team"
+									dimensionLabel={t("labels.team")}
 									testIdPrefix="dashboard-team-rankings"
 									dataKey="teamRankingsData"
 									pdfMode={isExportingTab("team-rankings")}
@@ -692,7 +785,7 @@ export default function DashboardPage() {
 									filters={filters}
 									active={activeTab === "customer-rankings" || exportingAll}
 									dimension="customer"
-									dimensionLabel="Customer"
+									dimensionLabel={t("labels.customer")}
 									testIdPrefix="dashboard-customer-rankings"
 									dataKey="customerRankingsData"
 									pdfMode={isExportingTab("customer-rankings")}
@@ -708,10 +801,26 @@ export default function DashboardPage() {
 									filters={filters}
 									active={activeTab === "bu-rankings" || exportingAll}
 									dimension="business_unit"
-									dimensionLabel="Business Unit"
+									dimensionLabel={t("labels.businessUnit")}
 									testIdPrefix="dashboard-bu-rankings"
 									dataKey="buRankingsData"
 									pdfMode={isExportingTab("bu-rankings")}
+								/>
+							</div>
+						</TabsContent>
+
+						{/* Project Rankings Tab */}
+						<TabsContent value="project-rankings" {...(exportingAll && { forceMount: true })}>
+							<div id="dashboard-section-project-rankings">
+								<DimensionRankingsTabView
+									ref={projectRankingsRef}
+									filters={filters}
+									active={activeTab === "project-rankings" || exportingAll}
+									dimension="project"
+									dimensionLabel={t("labels.project")}
+									testIdPrefix="dashboard-project-rankings"
+									dataKey="projectRankingsData"
+									pdfMode={isExportingTab("project-rankings")}
 								/>
 							</div>
 						</TabsContent>
@@ -724,7 +833,7 @@ export default function DashboardPage() {
 									filters={filters}
 									active={activeTab === "user-rankings" || exportingAll}
 									dimension="user"
-									dimensionLabel="User"
+									dimensionLabel={t("labels.user")}
 									testIdPrefix="dashboard-user-rankings"
 									dataKey="userRankingsData"
 									pdfMode={isExportingTab("user-rankings")}
@@ -740,7 +849,7 @@ export default function DashboardPage() {
 									filters={filters}
 									active={activeTab === "virtual-key-rankings" || exportingAll}
 									dimension="virtual_key"
-									dimensionLabel="Virtual Key"
+									dimensionLabel={t("labels.virtualKey")}
 									testIdPrefix="dashboard-virtual-key-rankings"
 									dataKey="virtualKeyRankingsData"
 									pdfMode={isExportingTab("virtual-key-rankings")}
@@ -755,7 +864,7 @@ export default function DashboardPage() {
 									filters={filters}
 									active={activeTab === "app-rankings" || isExportingTab("app-rankings")}
 									dimension="app"
-									dimensionLabel="App"
+									dimensionLabel={t("labels.app")}
 									testIdPrefix="dashboard-app-rankings"
 									dataKey="appRankingsData"
 									pdfMode={isExportingTab("app-rankings")}

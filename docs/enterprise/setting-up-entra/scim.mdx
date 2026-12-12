@@ -94,9 +94,10 @@ bifrost:
         groups:
           attributeType: "group"        # "user" (SCIM User attribute) or "group" (match SCIM Group)
           attributeValue: "displayName"
+      claimsSyncMode: "both"                                # provisioning source: "both" (SCIM + login claims) or "scim" (SCIM only - ignore login claims)
 ```
 
-The same keys (`provisioningToken`, `claimScimAttributes`) apply directly under `scim_config.config` in a raw `config.json`.
+The same keys (`provisioningToken`, `claimScimAttributes`, `claimsSyncMode`) apply directly under `scim_config.config` in a raw `config.json`.
 
 </Step>
 
@@ -110,6 +111,25 @@ Then use this token as the **Secret Token** and your deployment's SCIM endpoint 
 
 ---
 
+### Provisioning source
+
+The provider configuration includes a **Provisioning source** setting that controls whether IdP login claims still provision users, or whether SCIM is the sole source of truth:
+
+<Frame caption="The Provisioning source setting in the provider configuration - choose between SCIM and login claims (default) or SCIM only.">
+  <img src="/media/user-provisioning/scim-provisioning-source.png" alt="Provisioning source dropdown showing SCIM and login claims (default) and SCIM only - ignore login claims options" />
+</Frame>
+
+| Option | Config value | Behavior |
+| --- | --- | --- |
+| **SCIM and login claims** (default) | `both` | Both SCIM and IdP login / token-refresh claims create and update users, roles, teams, and business units. |
+| **SCIM only - ignore login claims** | `scim` | SCIM is the sole source of truth. OIDC claims will be ignored and will never create or update users from claims - new users must be pushed by SCIM. At login, a user is admitted only if what SCIM last pushed for them resolves to a role, even if they already hold one; anyone SCIM hasn't pushed yet is denied. |
+
+Choose **SCIM only** when provisioning must be fully controlled by your IdP's SCIM app and login-time claim changes should never alter membership. Leave it on the default **SCIM and login claims** if users are also provisioned just-in-time on first login.
+
+This maps to the `claimsSyncMode` config key (`both` or `scim`) and is inert when SCIM Provisioning is disabled - claims always sync then.
+
+---
+
 ## Step 2: Configure Entra provisioning
 
 <Steps>
@@ -118,36 +138,48 @@ Then use this token as the **Secret Token** and your deployment's SCIM endpoint 
 
 In the [Azure Portal](https://portal.azure.com), go to **Microsoft Entra ID → Enterprise applications → Bifrost Enterprise**.
 
-Open the **Provisioning** tab and click **Get started**.
+Open **Provisioning**. On the **Get started** tab, click **Connect your application** under **Create configuration**.
 
-<Frame caption="Enterprise Application Provisioning tab - click Get started to configure the SCIM connection.">
-  <img src="/media/user-provisioning/entra/entra-provisioning-get-started.png" alt="Microsoft Entra Enterprise Application Provisioning tab with Get started button" />
+<Note>
+These steps follow Entra's new provisioning experience. If your tenant still shows the legacy layout, select **Get started**, set **Provisioning Mode** to **Automatic**, and then use the same settings on that one Provisioning page: **Admin Credentials** for the Tenant URL and Secret Token, **Mappings** for attribute mappings, and **Settings** for the scope.
+</Note>
+
+<Frame caption="Provisioning Get started tab - Connect your application opens the SCIM connection settings.">
+  <img src="/media/user-provisioning/entra/entra-provisioning-get-started.png" alt="Microsoft Entra provisioning Get started tab with the Create configuration card highlighted" />
 </Frame>
 
 </Step>
 
 <Step title="Set the provisioning mode and credentials">
 
-Set **Provisioning Mode** to **Automatic**.
-
-Under **Admin Credentials**, enter:
+On the **Connectivity** page, keep **Bearer authentication** as the authentication method and enter:
 
 | Field | Value |
 | --- | --- |
-| **Tenant URL** | The SCIM Endpoint URL from [Step 1](#step-1-enable-scim-in-bifrost) |
+| **Tenant URL** | The SCIM Endpoint URL from [Step 1](#step-1-enable-scim-in-bifrost), followed by `?aadOptscim062020` |
 | **Secret Token** | The Provisioning Token from [Step 1](#step-1-enable-scim-in-bifrost) |
 
-Click **Test Connection** to verify, then **Save**.
+For example, if your SCIM Endpoint URL is `https://bifrost.example.com/scim/v2`, set the Tenant URL to:
 
-<Frame caption="Admin Credentials - enter the SCIM Endpoint URL as Tenant URL and the Provisioning Token as Secret Token, then test the connection.">
-  <img src="/media/user-provisioning/entra/entra-scim-admin-credentials.png" alt="Entra Provisioning admin credentials form with Tenant URL and Secret Token fields filled in and Test Connection button highlighted" />
+```text
+https://bifrost.example.com/scim/v2?aadOptscim062020
+```
+
+<Warning>
+  Add `?aadOptscim062020` to the Tenant URL. This flag switches Entra to [SCIM-compliant PATCH requests](https://learn.microsoft.com/en-us/entra/identity/app-provisioning/application-provisioning-config-problem-scim-compatibility).
+</Warning>
+
+Click **Test connection** to verify, then **Save**. Entra only enables **Save** after a successful test.
+
+<Frame caption="Connectivity - enter the SCIM Endpoint URL as Tenant URL and the Provisioning Token as Secret token, then test the connection.">
+  <img src="/media/user-provisioning/entra/entra-scim-admin-credentials.png" alt="Entra Connectivity page with Tenant URL and Secret token filled in and the Test connection button highlighted" />
 </Frame>
 
 </Step>
 
 <Step title="Configure attribute mappings (optional)">
 
-Expand **Mappings** to review or adjust how Entra user and group attributes are mapped to SCIM fields that Bifrost receives.
+Open **Attribute mapping** to review or adjust how Entra user and group attributes are mapped to SCIM fields that Bifrost receives.
 
 The default mappings cover standard fields (name, email, active status, groups). Skip this step unless you need to sync custom attributes.
 
@@ -155,14 +187,14 @@ The default mappings cover standard fields (name, email, active status, groups).
 
 To include a custom attribute in the SCIM payload Entra sends to Bifrost:
 
-1. Under **Mappings**, click **Provision Microsoft Entra ID Users**
-2. Click **Add New Mapping**
+1. Open **Attribute mapping** and stay on the **Users** tab
+2. Click **Add attribute mapping**
 3. Set the **Source attribute** to the Entra user property (e.g. `employeeId`, `department`)
 4. Set the **Target attribute** to the corresponding SCIM attribute name (e.g. `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber`)
-5. Click **Ok** and **Save**
+5. Click **Add**, then **Save**
 
-<Frame caption="Add New Mapping - map an Entra user attribute to the SCIM attribute Bifrost will receive.">
-  <img src="/media/user-provisioning/entra/entra-scim-attribute-mapping.png" alt="Entra provisioning attribute mapping dialog showing Source attribute and Target attribute dropdowns" />
+<Frame caption="Attribute mapping - map an Entra user attribute to the SCIM attribute Bifrost will receive.">
+  <img src="/media/user-provisioning/entra/entra-scim-attribute-mapping.png" alt="Entra attribute mapping panel mapping employeeId to the SCIM enterprise employeeNumber attribute" />
 </Frame>
 
 Back in Bifrost, go to **Attribute Mapping** in the provider setup and add a **SCIM Attribute** entry using the same attribute name. The name must match exactly - including case.
@@ -173,7 +205,7 @@ Back in Bifrost, go to **Attribute Mapping** in the provider setup and add a **S
 
 <Step title="Enable provisioning">
 
-Back on the main Provisioning settings page, set **Provisioning Status** to **On** and click **Save**.
+Open **Manage → Provisioning**, confirm **Provisioning Mode** is **Automatic**, set **Provisioning Status** to **On** and click **Save**.
 
 <Frame caption="Set Provisioning Status to On to start the SCIM sync cycle.">
   <img src="/media/user-provisioning/entra/entra-scim-provisioning-on.png" alt="Entra Provisioning settings page with Provisioning Status toggle set to On" />
@@ -213,6 +245,10 @@ To provision a specific user immediately without waiting for the next cycle, go 
 
 Search for the user, select them, and click **Provision**.
 
+<Note>
+  Entra ignores the `aadOptscim062020` flag for on-demand provisioning, so an on-demand run only adds roles and does not remove them. Role removals are applied on the next scheduled cycle. To start one immediately, click **Restart provisioning** on the provisioning **Overview** page.
+</Note>
+
 <Frame caption="Provision on demand - push a specific user to Bifrost immediately for testing or urgent onboarding.">
   <img src="/media/user-provisioning/entra/entra-scim-provision-on-demand.png" alt="Entra Provision on demand screen with a user selected and Provision button" />
 </Frame>
@@ -241,13 +277,15 @@ Changes in Entra - new assignments, group membership updates, deactivations - wi
 
 **Incremental cycles** - after the initial sync, Entra pushes only changes (new users, deactivations, attribute updates, group membership changes) every ~40 minutes.
 
-**Background reconciliation** - Bifrost also runs a full reconciliation from the Microsoft Graph API every 24 hours to catch anything the SCIM push may have missed.
+**No background reconciliation while SCIM Provisioning is on** - Bifrost's scheduled directory sync from the Microsoft Graph API is turned off while SCIM Provisioning is enabled, so make sure Entra's provisioning job pushes every change, including deactivations.
 
 ---
 
 ## Troubleshooting
 
-**Test Connection fails** - verify the Tenant URL has no trailing slash and the Secret Token matches exactly what Bifrost generated. Rotate the token in Bifrost and update Entra if needed.
+**Test Connection fails** - verify the Tenant URL has no trailing slash before `?aadOptscim062020` and the Secret Token matches exactly what Bifrost generated. Rotate the token in Bifrost and update Entra if needed.
+
+**Removed app roles are still on the user in Bifrost** - check that the Tenant URL ends with `?aadOptscim062020`. After adding it, click **Restart provisioning**. The next scheduled cycle replaces each user's roles with their current assignments. On-demand provisioning ignores the flag.
 
 **Users are provisioned but have no role** - SCIM provisions the user record; role assignment comes from attribute mappings in the OIDC provider. Confirm your Attribute-to-Role mappings are configured and the relevant claims are present in the JWT at login time.
 

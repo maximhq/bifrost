@@ -1,8 +1,12 @@
 package vertex
 
 import (
+	"bytes"
 	"fmt"
+	"regexp"
 	"strings"
+
+	"github.com/tidwall/gjson"
 
 	"github.com/maximhq/bifrost/core/providers/gemini"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -87,6 +91,34 @@ func isVertexMultiRegionEndpoint(region string) bool {
 	return region == "us" || region == "eu"
 }
 
+var vertexRegionRe = regexp.MustCompile(`^[a-z0-9-]+$`)
+
+// parseVertexResourceName matches a full resource name against shape ("" marks a caller-supplied segment) and returns its escaped segments.
+func parseVertexResourceName(name, field string, shape ...string) ([]string, *schemas.BifrostError) {
+	parts := strings.Split(name, "/")
+	if len(parts) != len(shape) {
+		return nil, providerUtils.NewBifrostBadRequestError(fmt.Sprintf("invalid %s: unexpected resource name", field))
+	}
+	for i, want := range shape {
+		if want != "" {
+			if parts[i] != want {
+				return nil, providerUtils.NewBifrostBadRequestError(fmt.Sprintf("invalid %s: unexpected resource name", field))
+			}
+			continue
+		}
+		// The region also selects the API host, so it gets a stricter charset.
+		if i > 0 && shape[i-1] == "locations" && !vertexRegionRe.MatchString(parts[i]) {
+			return nil, providerUtils.NewBifrostBadRequestError(fmt.Sprintf("invalid %s: unexpected region", field))
+		}
+		escaped, bifrostErr := providerUtils.EscapeResourceID(parts[i], field)
+		if bifrostErr != nil {
+			return nil, bifrostErr
+		}
+		parts[i] = escaped
+	}
+	return parts, nil
+}
+
 // getVertexAPIHost returns the Vertex API host used for prediction requests.
 // For multi-region pool locations (us/eu), returns the rep.googleapis.com host
 // unconditionally. Use getVertexModelAwareAPIHost when model-level gating is needed.
@@ -154,15 +186,6 @@ func vertexRegionToPool(region string) (string, bool) {
 	return "", false
 }
 
-// getVertexModelListingAPIHost returns the Vertex API host used for Model Garden listing.
-// The multi-region prediction hosts reject publishers.models.list, so listing stays on the standard Vertex API host.
-func getVertexModelListingAPIHost(region string) string {
-	if region == "global" || isVertexMultiRegionEndpoint(region) {
-		return "aiplatform.googleapis.com"
-	}
-	return fmt.Sprintf("%s-aiplatform.googleapis.com", region)
-}
-
 func getVertexAPIBaseURL(region string, apiVersion string) string {
 	return fmt.Sprintf("https://%s/%s", getVertexAPIHost(region), apiVersion)
 }
@@ -228,25 +251,46 @@ func getCompleteURLForGeminiEndpoint(deployment string, region string, projectID
 }
 
 // vertexPriorityModels lists model name prefixes that support Priority PayGo on Vertex.
-// Source: https://cloud.google.com/vertex-ai/generative-ai/docs/priority-paygo
+// Source: https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/priority-paygo
 var vertexPriorityModels = []string{
+	"gemini-4-hydrogen",
+	"gemini-4-carbon",
+	"gemini-4-carbon-cyber-permissive",
+	"gemini-4-argon",
+	"gemini-4-argon-cyber-permissive",
+	"gemini-3.8-flash-cyber",
+	"gemini-3.8-flash",
+	"gemini-3.7-flash",
+	"gemini-3.6-flash",
+	"gemini-3.5-flash-lite",
+	"gemini-3.1-flash-lite-image",
+	"gemini-3-pro-image",
+	"gemini-nano-banana-2.1",
+	"gemini-3.1-flash-image",
+	"gemini-3.5-flash",
+	"gemini-3.1-flash-lite",
+	"gemini-3.1-pro-preview",
+	"gemini-3-flash-preview",
 	"gemini-2.5-pro",
 	"gemini-2.5-flash",
 	"gemini-2.5-flash-lite",
-	"gemini-3-flash-preview",
-	"gemini-3.1-pro-preview",
-	"gemini-3.1-flash-lite",
 }
 
 // vertexFlexModels lists model name prefixes that support Flex PayGo on Vertex.
-// Source: https://cloud.google.com/vertex-ai/generative-ai/docs/flex-paygo
+// Source: https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/flex-paygo
 var vertexFlexModels = []string{
-	"gemini-3.1-flash-lite",
-	"gemini-3.1-flash-image-preview",
-	"gemini-3.1-pro-preview",
+	"gemini-3.8-flash-cyber",
+	"gemini-3.8-flash",
+	"gemini-3.7-flash",
+	"gemini-3.6-flash",
 	"gemini-3.5-flash-lite",
+	"gemini-3.1-flash-lite-image",
+	"gemini-3-pro-image",
+	"gemini-3.1-flash-image",
+	"gemini-3.5-flash",
+	"gemini-3.1-flash-lite",
+	"gemini-3.1-pro-preview",
 	"gemini-3-flash-preview",
-	"gemini-3-pro-image-preview",
 }
 
 // isVertexModelSupportedForTier reports whether a model supports the given service tier.
@@ -283,26 +327,39 @@ func vertexTierPrefixMatch(normalized string, tier schemas.BifrostServiceTier) b
 }
 
 // vertexServiceTierHeaderValue returns the value for the X-Vertex-AI-LLM-Shared-Request-Type header,
-// or "" if no header should be set. Requires the global endpoint and a supported model.
+// or "" if no header should be set. Priority PayGo is served on the global and us/eu multi-region
+// endpoints, Flex PayGo on global only; neither on a single region.
 func vertexServiceTierHeaderValue(region string, model string, tier schemas.BifrostServiceTier) string {
-	if region != "global" {
+	switch tier {
+	case schemas.BifrostServiceTierPriority:
+		if region != "global" && !isVertexMultiRegionEndpoint(region) {
+			return ""
+		}
+	case schemas.BifrostServiceTierFlex:
+		if region != "global" {
+			return ""
+		}
+	default:
 		return ""
 	}
 	if !isVertexModelSupportedForTier(model, tier) {
 		return ""
 	}
-	switch tier {
-	case schemas.BifrostServiceTierPriority:
-		return "priority"
-	case schemas.BifrostServiceTierFlex:
-		return "flex"
-	default:
-		return ""
+	return string(tier)
+}
+
+// vertexKeyUsesAPIKeyOnly reports whether key authenticates with an API key alone, with no service
+// account or workload identity to mint the OAuth token that Model Garden listing requires.
+func vertexKeyUsesAPIKeyOnly(key schemas.Key) bool {
+	if key.Value.GetValue() == "" {
+		return false
 	}
+	cfg := key.VertexKeyConfig
+	return cfg == nil || (cfg.AuthCredentials.GetValue() == "" && !cfg.AWSWorkloadIdentity.IsSet())
 }
 
 // buildResponseFromConfig builds a list models response from configured deployments and allowedModels.
-// This is used when the user has explicitly configured which models they want to use.
+// This is used for API-key-only keys, which cannot list the Model Garden catalog.
 func buildResponseFromConfig(deployments schemas.KeyAliases, allowedModels schemas.WhiteList, blacklistedModels schemas.BlackList) *schemas.BifrostListModelsResponse {
 	response := &schemas.BifrostListModelsResponse{
 		Data: make([]schemas.Model, 0),
@@ -345,6 +402,9 @@ func buildResponseFromConfig(deployments schemas.KeyAliases, allowedModels schem
 		return response
 	}
 	for _, allowedModel := range allowedModels {
+		if schemas.IsRegexEntry(allowedModel) {
+			continue
+		}
 		modelID := string(schemas.Vertex) + "/" + allowedModel
 		if addedModelIDs[modelID] {
 			continue
@@ -378,4 +438,94 @@ func extractModelIDFromName(name string) string {
 		return parts[len(parts)-1]
 	}
 	return ""
+}
+
+// isAnthropicPassthroughPath reports whether a Vertex passthrough path targets an Anthropic
+// model. Anthropic on Vertex is served from the anthropic publisher via :rawPredict /
+// :streamRawPredict, whose payloads are Anthropic Messages shapes — not Gemini ones — so usage
+// must be parsed by the Anthropic parsers.
+func isAnthropicPassthroughPath(path string) bool {
+	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+		path = path[:idx]
+	}
+	return strings.Contains(strings.ToLower(path), "/publishers/anthropic/")
+}
+
+// isMistralPassthroughPath reports whether a Vertex passthrough path targets a Mistral model.
+// Mistral on Vertex serves OpenAI chat-completion shapes via :rawPredict / :streamRawPredict,
+// so usage must be parsed by the OpenAI parsers.
+func isMistralPassthroughPath(path string) bool {
+	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+		path = path[:idx]
+	}
+	return strings.Contains(strings.ToLower(path), "/publishers/mistralai/")
+}
+
+// isOpenAICompatPassthroughPath reports whether a Vertex passthrough path targets an
+// OpenAI-compatible endpoint. Vertex serves MaaS partner models (Llama, Grok, Qwen, DeepSeek,
+// gpt-oss) from /endpoints/openapi/*, and Muse and GPT-6 from the meta and openai publishers'
+// Responses API at /publishers/{meta,openai}/v1/*. All speak OpenAI shapes, so usage must be
+// parsed by the OpenAI parsers rather than the Gemini ones.
+func isOpenAICompatPassthroughPath(path string) bool {
+	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+		path = path[:idx]
+	}
+	path = strings.ToLower(path)
+	return strings.Contains(path, "/endpoints/openapi/") ||
+		strings.Contains(path, "/publishers/meta/v1/") ||
+		strings.Contains(path, "/publishers/openai/v1/")
+}
+
+// PassthroughWireFormat reports which provider's wire shape a Vertex passthrough path speaks:
+// Anthropic for /publishers/anthropic/, Mistral (OpenAI chat shapes) for /publishers/mistralai/,
+// OpenAI for the /endpoints/openapi/ MaaS endpoint and the meta and openai publishers' /v1/ API,
+// and Gemini for everything else. Usage extraction and passthrough log parsing both dispatch on this.
+func PassthroughWireFormat(path string) schemas.ModelProvider {
+	switch {
+	case isAnthropicPassthroughPath(path):
+		return schemas.Anthropic
+	case isMistralPassthroughPath(path):
+		return schemas.Mistral
+	case isOpenAICompatPassthroughPath(path):
+		return schemas.OpenAI
+	}
+	return schemas.Gemini
+}
+
+var (
+	vertexBodyProjectsLit = []byte("projects/")
+	vertexLocationsLit    = []byte("/locations/")
+	vertexShortModelLit   = []byte(`"models/`)
+)
+
+// vertexPassthroughResourceFields are the top-level body fields the google-genai SDK fills with the client's
+// project and location. Only these are rewritten; prompt text and every other field pass through untouched.
+var vertexPassthroughResourceFields = []string{"model", "cachedContent", "operationName"}
+
+// rewritePassthroughBody points a JSON passthrough body at the key's project and region: the project and
+// location segments of vertexPassthroughResourceFields are replaced and a short-form "models/X" is expanded
+// to a full resource path. Returns the original slice with changed=false when there is nothing to rewrite.
+func rewritePassthroughBody(body []byte, projectID, region string) (out []byte, changed bool) {
+	out = body
+	if !bytes.Contains(body, vertexBodyProjectsLit) && !bytes.Contains(body, vertexLocationsLit) && !bytes.Contains(body, vertexShortModelLit) {
+		return out, false
+	}
+	for _, field := range vertexPassthroughResourceFields {
+		value := providerUtils.GetJSONField(out, field)
+		if value.Type != gjson.String {
+			continue
+		}
+		name := vertexBodyProjectsRe.ReplaceAllString(value.Str, "${1}projects/"+projectID)
+		name = vertexLocationsPathRe.ReplaceAllString(name, "/locations/"+region)
+		if strings.HasPrefix(name, "models/") && strings.Count(name, "/") == 1 {
+			name = "projects/" + projectID + "/locations/" + region + "/publishers/google/" + name
+		}
+		if name == value.Str {
+			continue
+		}
+		if rewritten, err := providerUtils.SetJSONField(out, field, name); err == nil {
+			out, changed = rewritten, true
+		}
+	}
+	return out, changed
 }

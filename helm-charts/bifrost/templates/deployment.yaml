@@ -55,9 +55,9 @@ spec:
       {{- if .Values.terminationGracePeriodSeconds }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- end }}
-      {{- with .Values.initContainers }}
+      {{- with include "bifrost.initContainers" . }}
       initContainers:
-        {{- toYaml . | nindent 8 }}
+        {{- . | nindent 8 }}
       {{- end }}
       containers:
         - name: {{ .Chart.Name }}
@@ -129,6 +129,15 @@ spec:
                   name: {{ .Values.postgresql.auth.existingSecret }}
                   key: {{ .Values.postgresql.auth.passwordKey | default "password" }}
             {{- end }}
+            {{- /* Separate logs-store PostgreSQL password from existing secret. Only inject when the logs store is enabled and resolves to postgres, mirroring the config block. */ -}}
+            {{- $logsStoreType := .Values.storage.logsStore.type | default .Values.storage.mode }}
+            {{- if and .Values.storage.logsStore.enabled (eq $logsStoreType "postgres") (dig "postgres" "enabled" false .Values.storage.logsStore) (dig "postgres" "existingSecret" "" .Values.storage.logsStore) }}
+            - name: BIFROST_LOGS_POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.storage.logsStore.postgres.existingSecret }}
+                  key: {{ .Values.storage.logsStore.postgres.passwordKey | default "password" }}
+            {{- end }}
             {{- /* Redis password from existing secret */ -}}
             {{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "redis") .Values.vectorStore.redis.external.enabled .Values.vectorStore.redis.external.existingSecret }}
             - name: BIFROST_REDIS_PASSWORD
@@ -136,6 +145,14 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.vectorStore.redis.external.existingSecret }}
                   key: {{ .Values.vectorStore.redis.external.passwordKey | default "password" }}
+            {{- end }}
+            {{- /* pgvector password from existing secret, for its external database */ -}}
+            {{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "pgvector") (dig "pgvector" "external" "enabled" false .Values.vectorStore) (dig "pgvector" "external" "existingSecret" "" .Values.vectorStore) }}
+            - name: BIFROST_PGVECTOR_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.vectorStore.pgvector.external.existingSecret }}
+                  key: {{ .Values.vectorStore.pgvector.external.passwordKey | default "password" }}
             {{- end }}
             {{- /* Weaviate API key from existing secret */ -}}
             {{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "weaviate") .Values.vectorStore.weaviate.external.enabled .Values.vectorStore.weaviate.external.existingSecret }}
@@ -195,6 +212,13 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.storage.logsStore.objectStorage.existingSecret }}
                   key: {{ .Values.storage.logsStore.objectStorage.credentialsJsonKey | default "credentials-json" }}
+            {{- end }}
+            {{- if eq .Values.storage.logsStore.objectStorage.type "azure" }}
+            - name: BIFROST_OBJECT_STORAGE_CONNECTION_STRING
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.storage.logsStore.objectStorage.existingSecret }}
+                  key: {{ .Values.storage.logsStore.objectStorage.connectionStringKey | default "connection-string" }}
             {{- end }}
             {{- end }}
             {{- /* Maxim API key from existing secret */ -}}
@@ -267,6 +291,10 @@ spec:
           envFrom:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- with .Values.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           livenessProbe:
             {{- toYaml .Values.livenessProbe | nindent 12 }}
           readinessProbe:
@@ -285,6 +313,9 @@ spec:
             {{- with .Values.volumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+        {{- with .Values.extraContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       volumes:
         - name: config
           configMap:
@@ -308,6 +339,10 @@ spec:
       {{- with .Values.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- include "bifrost.topologySpreadConstraints" . | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:
