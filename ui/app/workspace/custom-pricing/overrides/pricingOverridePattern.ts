@@ -1,11 +1,12 @@
+import i18n from "@/lib/i18n";
 import type { PricingOverrideMatchType } from "@/lib/types/governance";
 
 export function patternError(matchType: PricingOverrideMatchType, pattern: string): string | undefined {
 	const trimmed = pattern.trim();
-	if (!trimmed) return "Pattern is required";
+	if (!trimmed) return i18n.t("customPricing.patternRequired", { ns: "models" });
 
 	if (matchType === "exact") {
-		if (trimmed.includes("*")) return "Exact pattern cannot contain *";
+		if (trimmed.includes("*")) return i18n.t("customPricing.exactNoStar", { ns: "models" });
 		return undefined;
 	}
 
@@ -17,11 +18,11 @@ export function patternError(matchType: PricingOverrideMatchType, pattern: strin
 
 	if (!startsWithWildcard && !endsWithWildcard) {
 		return trimmed.includes("*")
-			? "Wildcard (*) is only supported at the beginning, end, or both ends"
-			: "Wildcard pattern must include * at the beginning, end, or both ends";
+			? i18n.t("customPricing.wildcardEdgesOnly", { ns: "models" })
+			: i18n.t("customPricing.wildcardNeedsStar", { ns: "models" });
 	}
-	if (!literal) return "Wildcard pattern must include at least one non-wildcard character";
-	if (literal.includes("*")) return "Wildcard (*) is only supported at the beginning, end, or both ends";
+	if (!literal) return i18n.t("customPricing.wildcardNeedsLiteral", { ns: "models" });
+	if (literal.includes("*")) return i18n.t("customPricing.wildcardEdgesOnly", { ns: "models" });
 
 	return undefined;
 }

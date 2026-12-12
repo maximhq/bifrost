@@ -21,10 +21,18 @@ const (
 
 	// AnthropicBetaHeader is the HTTP header name used to enable Anthropic beta features.
 	AnthropicBetaHeader = "anthropic-beta"
+	// AnthropicDangerousToolUseBetaHeader activates safeguards evaluation.
+	AnthropicDangerousToolUseBetaHeader       = "dangerous-tool-use-2026-09-03"
+	AnthropicDangerousToolUseBetaHeaderPrefix = "dangerous-tool-use-"
+	// AnthropicAutoModeClassifierBetaHeaderPrefix rides on Claude Code's auto-mode
+	// classifier follow-up requests; sibling of dangerous-tool-use, same feature gate.
+	AnthropicAutoModeClassifierBetaHeaderPrefix = "auto-mode-classifier-"
 
 	// Beta headers for various Anthropic features
 	// AnthropicFilesAPIBetaHeader is the required beta header for the Files API.
 	AnthropicFilesAPIBetaHeader = "files-api-2025-04-14"
+	// AnthropicOAuthBetaHeader must accompany every request authenticated with an OAuth bearer.
+	AnthropicOAuthBetaHeader = "oauth-2025-04-20"
 	// AnthropicStructuredOutputsBetaHeader is required for strict tool validation and output_format.
 	AnthropicStructuredOutputsBetaHeader = "structured-outputs-2025-11-13"
 	// AnthropicAdvancedToolUseBetaHeader now gates only allowed_callers (programmatic
@@ -52,6 +60,8 @@ const (
 	AnthropicMCPClientBetaHeader = "mcp-client-2025-11-20"
 	// AnthropicMCPClientBetaHeaderDeprecated is the previous MCP beta header (kept for fallback).
 	AnthropicMCPClientBetaHeaderDeprecated = "mcp-client-2025-04-04"
+	// AnthropicMCPClientInlineToolsBetaHeader is required for an mcp_toolset defined by value in a tool_addition block.
+	AnthropicMCPClientInlineToolsBetaHeader = "mcp-client-2026-09-15"
 	// AnthropicPromptCachingScopeBetaHeader is required for prompt caching scope.
 	AnthropicPromptCachingScopeBetaHeader = "prompt-caching-scope-2026-01-05"
 	// AnthropicCompactionBetaHeader is required for compaction.
@@ -89,17 +99,31 @@ const (
 	AnthropicServerSideFallbackDefaultBetaHeader = "server-side-fallback-2026-07-01"
 	// AnthropicFallbackCreditBetaHeader is required to receive fallback_credit_token
 	// on a refusal and to redeem it on the retry. Unlike server-side fallback this is
-	// supported on every Anthropic-family surface — but AWS ships it under its own date.
+	// supported on every Anthropic-family surface, under the same date.
 	AnthropicFallbackCreditBetaHeader = "fallback-credit-2026-06-01"
-	// AnthropicFallbackCreditBetaHeaderAWS is the same feature's header on the
-	// AWS-operated surfaces (Bedrock Converse and Bedrock Mantle), which are a
-	// release behind the Claude API. See betaHeaderProviderVersion in utils.go.
-	AnthropicFallbackCreditBetaHeaderAWS = "fallback-credit-2026-06-09"
 	// AnthropicMidConversationToolChangesBetaHeader enables tool_addition / tool_removal
 	// blocks inside mid_conv_system messages, so tools can be offered/withdrawn mid-turn
 	// while the tools array (and the cached prefix) stays fixed. Native Anthropic surface
 	// (Claude API direct + Claude in Amazon Bedrock via Mantle); Bedrock is Opus 5 only.
 	AnthropicMidConversationToolChangesBetaHeader = "mid-conversation-tool-changes-2026-07-01"
+	// AnthropicInlineToolsBetaHeader lets a tool_addition block carry the tool by value
+	// ({type: tool_definition, definition: {...}}). It also enables the by-reference blocks,
+	// so it can be sent alone. Claude API direct (+ Bedrock Mantle, which forwards the body).
+	AnthropicInlineToolsBetaHeader = "inline-tools-2026-09-15"
+	// AnthropicMidConversationOutputConfigBetaHeader enables output_config.effort on a
+	// role:"system" message inside messages (per-message effort), so the effort level can
+	// change from that point on without invalidating the cached prefix. Claude API direct;
+	// Fable/Mythos, Opus 5+, Sonnet 5.5. Other models 400 on the field.
+	AnthropicMidConversationOutputConfigBetaHeader = "mid-conversation-output-config-2026-07-01"
+	// AnthropicThinkingDisplayUpdatesBetaHeader gates thinking.display:"updates": reasoning blocks
+	// come back empty (as with "omitted") while the short progress updates written between tool
+	// calls come back as text. Without it the value is rejected like an unknown display value.
+	AnthropicThinkingDisplayUpdatesBetaHeader = "thinking-display-updates-2026-08-18"
+	// AnthropicThinkingDisplayUpdates is the thinking.display value that needs that beta.
+	AnthropicThinkingDisplayUpdates = "updates"
+	// AnthropicThinkingBindingControlsBetaHeader gates thinking.block_binding (and the
+	// response's input_transformations). Without it the field is a 400.
+	AnthropicThinkingBindingControlsBetaHeader = "thinking-binding-controls-2026-08-01"
 
 	// AnthropicComputerUseBetaHeader is required for computer use (version-specific).
 	// computer_20251124 (Opus 4.6, Sonnet 4.6, Opus 4.5) uses the newer beta header.
@@ -130,7 +154,11 @@ const (
 	AnthropicServerSideFallbackBetaHeaderPrefix  = "server-side-fallback-"
 	AnthropicFallbackCreditBetaHeaderPrefix      = "fallback-credit-"
 	// Mid-conversation tool changes (Opus 5).
-	AnthropicMidConversationToolChangesBetaHeaderPrefix = "mid-conversation-tool-changes-"
+	AnthropicMidConversationToolChangesBetaHeaderPrefix  = "mid-conversation-tool-changes-"
+	AnthropicMidConversationOutputConfigBetaHeaderPrefix = "mid-conversation-output-config-"
+	AnthropicInlineToolsBetaHeaderPrefix                 = "inline-tools-"
+	AnthropicThinkingDisplayUpdatesBetaHeaderPrefix      = "thinking-display-updates-"
+	AnthropicThinkingBindingControlsBetaHeaderPrefix     = "thinking-binding-controls-"
 )
 
 // ProviderFeatureSupport defines which Anthropic features a given provider supports.
@@ -150,6 +178,8 @@ const (
 //	     https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-anthropic-claude-messages.html
 //	B-platform = https://platform.claude.com/docs/en/build-with-claude/claude-on-amazon-bedrock
 //	V-platform = https://platform.claude.com/docs/en/build-with-claude/claude-on-vertex-ai
+//	V-fast = Claude fast mode on Vertex AI (supported models, locations, no beta header):
+//	     https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/fast-mode
 //	Az-platform = https://platform.claude.com/docs/en/build-with-claude/claude-in-microsoft-foundry
 //	MCP-excl = MCP connector explicit Bedrock/Vertex exclusion:
 //	     https://platform.claude.com/docs/en/agents-and-tools/mcp-connector
@@ -170,6 +200,7 @@ type ProviderFeatureSupport struct {
 	Memory                 bool // memory client tool — on Bedrock bundled under context-management-2025-06-27 (cite: A, B-header)
 	TextEditor             bool // text_editor client tool (cite: A)
 	ToolSearch             bool // tool_search server tool + tool.defer_loading — tool-search-tool-2025-10-19 (cite: A). On classic Amazon Bedrock AWS restricts this to InvokeModel/InvokeModelWithResponseStream, never Converse (cite: TS-bedrock); the Bedrock provider routes any request carrying a tool_search tool or defer_loading to InvokeModel (bedrock.go, InvokeModel section), so the flag is on.
+	ToolSearchHeaderless   bool // tool search served without (and rejecting) the tool-search-tool-* beta header
 	MCP                    bool // MCP connector — explicit "not supported on Bedrock/Vertex" (cite: MCP-excl)
 	AdvancedToolUse        bool // advanced-tool-use-2025-11-20 bundle: allowed_callers only as of current docs — defer_loading now has its own beta, see ToolSearch (cite: A)
 	InputExamples          bool // tool.input_examples standalone — tool-examples-2025-10-29. Bedrock supports this independently of the AdvancedToolUse bundle (cite: B-header). On Anthropic / Azure the bundle implicitly covers it.
@@ -184,6 +215,7 @@ type ProviderFeatureSupport struct {
 	ContainerBasic         bool // Bare string-form container id — universally supported (cite: A)
 	Context1M              bool // 1M context window — context-1m-2025-08-07 (cite: A)
 	FastMode               bool // Opus 4.6 research preview — fast-mode-2026-02-01 (cite: A)
+	FastModeHeaderless     bool // speed:"fast" served without the fast-mode-* beta header (Vertex); the header is never added and is stripped if a client sends it
 	RedactThinking         bool // redact-thinking-2026-02-12 (cite: A) — note Bedrock has its own "thinking encryption" (different mechanism)
 	TaskBudgets            bool // output_config.task_budget — task-budgets-2026-03-13 (cite: A)
 	InferenceGeo           bool // inference_geo field — Claude API only; Bedrock/Vertex/Azure use their own region-routing mechanisms (cite: A)
@@ -194,8 +226,12 @@ type ProviderFeatureSupport struct {
 	ServiceTier            bool // service_tier request field — strip when false (Vertex uses headers instead)
 	Diagnostics            bool // diagnostics request field — cache diagnostics (cache-diagnosis-2026-04-07 beta, diagnostics.previous_message_id). Claude API only per docs ("not supported on Amazon Bedrock or Vertex AI"); stripped elsewhere fail-closed. Azure rejects it.
 	ServerSideFallback     bool // native "fallbacks" request field — server-side-fallback-2026-06-01. Claude API only per docs ("not available on Amazon Bedrock, Google Cloud, or Microsoft Foundry").
-	FallbackCredit         bool // fallback_credit_token request field + stop_details credit fields — fallback-credit-2026-06-01 (AWS surfaces: -2026-06-09). Documented on the Claude API, Amazon Bedrock, Google Cloud and Microsoft Foundry, i.e. the inverse of ServerSideFallback.
-	MidConvToolChanges     bool // tool_addition/tool_removal blocks — mid-conversation-tool-changes-2026-07-01. Native Anthropic surface (Claude API + Bedrock Mantle); Bedrock is Opus 5 only, enforced upstream.
+	FallbackCredit         bool // fallback_credit_token request field + stop_details credit fields — fallback-credit-2026-06-01. Documented on the Claude API, Amazon Bedrock, Google Cloud and Microsoft Foundry, i.e. the inverse of ServerSideFallback.
+	Safeguards             bool // Opaque Claude auto-mode classifier payloads; supported models require the dangerous-tool-use beta.
+	MidConvToolChanges     bool // tool_addition/tool_removal blocks — mid-conversation-tool-changes-2026-07-01 (+ inline-tools-2026-09-15). Model gate enforced upstream; Bedrock carries them on InvokeModel only.
+	MidConvOutputConfig    bool // per-message output_config.effort on role:"system" messages — mid-conversation-output-config-2026-07-01. Claude API direct only; model-gated by DefaultSupportsMidConversationOutputConfig.
+	ThinkingDisplayUpdates bool // thinking.display:"updates" — thinking-display-updates-2026-08-18. Surface-level; SupportsThinkingDisplayUpdates adds the per-model gate.
+	ThinkingBinding        bool // thinking.block_binding — thinking-binding-controls-2026-08-01. Claude API, Foundry, Vertex, Bedrock and Bedrock Mantle (verified); stripped elsewhere.
 }
 
 // ProviderFeatures maps each provider to its supported Anthropic features.
@@ -213,15 +249,20 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 		InterleavedThinking: true, Skills: true, ContainerBasic: true, Context1M: true,
 		FastMode: true, RedactThinking: true, TaskBudgets: true,
 		InferenceGeo: true, EagerInputStreaming: true, AdvisorTool: true,
-		ServiceTier:        true,
-		Diagnostics:        true, // cache-diagnosis-2026-04-07 — Claude API only; only this provider keeps diagnostics.previous_message_id.
-		ServerSideFallback: true, // server-side-fallback-2026-06-01 — Claude API only.
-		FallbackCredit:     true, // fallback-credit-2026-06-01.
-		MidConvToolChanges: true, // mid-conversation-tool-changes-2026-07-01.
+		ServiceTier:         true,
+		Diagnostics:         true, // cache-diagnosis-2026-04-07 — Claude API only; only this provider keeps diagnostics.previous_message_id.
+		ServerSideFallback:  true, // server-side-fallback-2026-06-01 — Claude API only.
+		FallbackCredit:      true, // fallback-credit-2026-06-01.
+		Safeguards:          true, // Claude Code auto-mode classifier; model-gated with the required beta.
+		MidConvToolChanges:  true, // mid-conversation-tool-changes-2026-07-01.
+		MidConvOutputConfig: true, // mid-conversation-output-config-2026-07-01.
+
+		ThinkingDisplayUpdates: true, // thinking-display-updates-2026-08-18.
+		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01.
 	},
 	// Google Vertex AI — cite: A (overview table) and V-platform.
 	// Notably NOT supported: MCP (MCP-excl), Skills/container.skills,
-	// InferenceGeo, FastMode, TaskBudgets, AdvisorTool, StructuredOutputs,
+	// InferenceGeo, TaskBudgets, AdvisorTool, StructuredOutputs,
 	// PromptCachingScope (per A overview "Automatic prompt caching" row =
 	//     claudeApi + azureAiBeta only; not yet rolled out to Vertex),
 	// FilesAPI, WebFetch, CodeExecution, AdvancedToolUse, RedactThinking.
@@ -247,6 +288,12 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 		Context1M:              true,
 		EagerInputStreaming:    true, // fine-grained-tool-streaming GA per A
 		FallbackCredit:         true, // fallback credit is documented on Google Cloud
+		ThinkingDisplayUpdates: true, // thinking-display-updates-2026-08-18 — accepted on Vertex (verified live with the beta forwarded; without it display:"updates" 400s).
+		FastMode:               true, // speed:"fast" GA on Vertex for the models DefaultSupportsFastMode lists (Fable 5.2); global/us/eu locations only, Vertex 400s elsewhere (cite: V-fast)
+		FastModeHeaderless:     true, // V-fast: "No anthropic-beta header is required"
+		MidConvToolChanges:     true, // mid-conversation-tool-changes-2026-07-01 — accepted on rawPredict for Claude 5 (verified live 2026-11-10).
+		Safeguards:             true, // Claude Code auto-mode classifier — Vertex shares Anthropic's native request shape via BuildAnthropicResponsesRequestBody, so this is model-gated the same way as Anthropic direct's own model list (Sonnet 5 / Opus 4.7+ / Fable) via SupportsSafeguards.
+		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01 — accepted on rawPredict (verified live: "error" returns the binding 400, "drop_block" drops only the bound-elsewhere block).
 	},
 	// AWS Bedrock — cite: A + B-header (definitive beta-header list).
 	// Notably NOT supported per docs: MCP, Skills, FilesAPI, WebFetch,
@@ -274,7 +321,12 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 		// (advanced-tool-use-2025-11-20) is not listed in B-header; only the
 		// narrow tool-examples-2025-10-29 header is, gated via InputExamples above.
 		ServiceTier:    true, // Bedrock handles service_tier via its own typed conversion
-		FallbackCredit: true, // fallback-credit-2026-06-09 (AWS date) per the Bedrock userguide
+		FallbackCredit: true, // fallback-credit-2026-06-01 per docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-fallback-credit.html; -07-01 also enables it (verified live)
+		Safeguards:     true, // Claude Code auto-mode classifier, model-gated via SupportsSafeguards (Sonnet 5 / Opus 4.7+ / Fable). Converse has no slot for this undocumented Anthropic-native field, so responsesUsesAnthropicInvokePath (bedrock.go) routes a safeguards-bearing request to InvokeModel — same pattern as Compaction/ToolSearch above (#6825) — which reuses this package's builder end to end and this flag applies there.
+
+		ThinkingDisplayUpdates: true, // thinking-display-updates-2026-08-18 — accepted on Converse (verified live, beta in additionalModelRequestFields.anthropic_beta); InvokeModel carries the same body field.
+		MidConvToolChanges:     true, // mid-conversation-tool-changes-2026-07-01 — InvokeModel only; responsesUsesAnthropicInvokePath routes requests carrying the blocks there.
+		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01 — honored on InvokeModel and Converse (verified live: "error" returns the binding 400, "drop_block" drops only the bound-elsewhere block; Converse returns no input_transformations).
 	},
 	// Bedrock Mantle — same AWS-hosted Claude models as Bedrock, reached through
 	// the native Anthropic Messages surface (/anthropic/v1/messages) instead of
@@ -286,7 +338,7 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 	// does support it is "Claude Platform on AWS"
 	// (aws-external-anthropic.{region}.api.aws), a separate Anthropic-operated
 	// endpoint Bifrost does not implement. FallbackCredit is a different feature and
-	// is supported here — see AnthropicFallbackCreditBetaHeaderAWS for the date skew.
+	// is supported here.
 	//
 	// WebSearchNova / CodeExecNova are intentionally OFF here. They exist only to
 	// keep web_search / code_interpreter tools so the Bedrock Converse/Responses
@@ -315,8 +367,11 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 		EagerInputStreaming:    true,
 		InputExamples:          true,
 		ServiceTier:            true,
-		FallbackCredit:         true, // fallback-credit-2026-06-09 (AWS date) per the Bedrock userguide
+		FallbackCredit:         true, // same date as Bedrock; the AWS userguide covers bedrock-mantle
 		MidConvToolChanges:     true, // mid-conversation-tool-changes-2026-07-01 — Opus 5 on Bedrock, enforced upstream.
+		ThinkingDisplayUpdates: true, // thinking-display-updates-2026-08-18 — accepted on Mantle (verified live with the beta forwarded).
+		Safeguards:             true,
+		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01 — accepted on Mantle (verified live: "error" returns the binding 400, "drop_block" drops only the bound-elsewhere block).
 	},
 	// Microsoft Azure AI Foundry — cite: A (most features azureAiBeta) +
 	// Az-platform ("supports most of Claude's features"). Excluded per
@@ -335,6 +390,11 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 		// FastMode, InferenceGeo, AdvisorTool, TaskBudgets — not documented on Az-platform; leave off.
 		ServiceTier:    true,
 		FallbackCredit: true, // fallback credit is documented on Microsoft Foundry
+		Safeguards:     true, // Claude Code auto-mode classifier — Azure shares Anthropic's native request shape via BuildAnthropicResponsesRequestBody, model-gated via SupportsSafeguards (Sonnet 5 / Opus 4.7+ / Fable), same as Vertex above.
+
+		ThinkingDisplayUpdates: true, // thinking-display-updates-2026-08-18 — accepted on Foundry (verified live with the beta forwarded).
+		MidConvToolChanges:     true, // mid-conversation-tool-changes-2026-07-01.
+		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01 — accepted on Foundry (verified live with the beta forwarded; the field alone 400s).
 	},
 	schemas.DeepSeek: {
 		WebSearch:              true,
@@ -405,6 +465,17 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 	// through the capability datasheet.
 	schemas.VLLM: {},
 	schemas.SGL:  {},
+	// GitHub documents no feature list, so the cells are what the first-party
+	// VS Code Copilot Chat client sends. Tool search works with no beta header or
+	// advanced-tool-use-2025-11-20, but tool-search-tool-2025-10-19 is a 400.
+	schemas.GithubCopilot: {
+		ToolSearch:             true,
+		ToolSearchHeaderless:   true,
+		AdvancedToolUse:        true,
+		ContextEditing:         true,
+		ContextManagementField: true,
+		InterleavedThinking:    true,
+	},
 }
 
 // ==================== REQUEST TYPES ====================
@@ -548,6 +619,11 @@ type AnthropicMessageRequest struct {
 	// the retry's cache writes. Requires the fallback-credit beta header, and is
 	// rejected on count_tokens.
 	FallbackCreditToken *string `json:"fallback_credit_token,omitempty"`
+
+	// Safeguards carries Claude Code's auto-mode server-side classifier request
+	// (opaque shape, undocumented; see the Claude Code gateway compatibility guide's
+	// feature pass-through section). Claude API only; stripped elsewhere fail-closed.
+	Safeguards json.RawMessage `json:"safeguards,omitempty"`
 
 	// Extra params for advanced use cases
 	ExtraParams map[string]interface{} `json:"-"`
@@ -695,6 +771,11 @@ func (req *AnthropicMessageRequest) GetExtraParams() map[string]interface{} {
 	return req.ExtraParams
 }
 
+// SetExtraParams implements the integration router's extra-parameter setter.
+func (req *AnthropicMessageRequest) SetExtraParams(params map[string]interface{}) {
+	req.ExtraParams = params
+}
+
 type AnthropicMetaData struct {
 	UserID *string `json:"user_id"`
 }
@@ -708,9 +789,17 @@ type AnthropicDiagnostics struct {
 }
 
 type AnthropicThinking struct {
-	Type         string  `json:"type"`                    // "enabled", "disabled", or "adaptive"
+	Type         string  `json:"type"`                    // "enabled", "disabled", "adaptive", or "between_tools"
 	BudgetTokens *int    `json:"budget_tokens,omitempty"` // Only for type "enabled" (not supported on Opus 4.7+)
-	Display      *string `json:"display,omitempty"`       // "summarized" | "omitted" — controls whether thinking content appears in the response (Opus 4.7+)
+	Display      *string `json:"display,omitempty"`       // "summarized" | "omitted" | "updates" (beta) — controls whether thinking content appears in the response (Opus 4.7+)
+
+	BlockBinding *AnthropicThinkingBlockBinding `json:"block_binding,omitempty"` // thinking-binding-controls beta; adaptive/enabled only
+}
+
+// AnthropicThinkingBlockBinding is thinking.block_binding: what the API does with a
+// thinking block whose signature fails the conversation prefix check.
+type AnthropicThinkingBlockBinding struct {
+	PrefixMismatchBehavior *string `json:"prefix_mismatch_behavior,omitempty"` // "error" | "drop_block"; nil = model default
 }
 
 type ContextManagementEditType string
@@ -961,6 +1050,7 @@ var anthropicMessageRequestKnownFields = map[string]bool{
 	"container":             true,
 	"diagnostics":           true,
 	"fallback_credit_token": true,
+	"safeguards":            true,
 	"extra_params":          true,
 	"fallbacks":             true,
 }
@@ -995,6 +1085,12 @@ func (req *AnthropicMessageRequest) UnmarshalJSON(data []byte) error {
 		var buf bytes.Buffer
 		if err := json.Compact(&buf, req.OutputConfig.Format); err == nil {
 			req.OutputConfig.Format = json.RawMessage(buf.Bytes())
+		}
+	}
+	if len(req.Safeguards) > 0 {
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, req.Safeguards); err == nil {
+			req.Safeguards = json.RawMessage(buf.Bytes())
 		}
 	}
 
@@ -1125,8 +1221,18 @@ const (
 
 // AnthropicMessage represents a message in Anthropic format
 type AnthropicMessage struct {
-	Role    AnthropicMessageRole `json:"role"`    // "user", "assistant", "system"
-	Content AnthropicContent     `json:"content"` // Array of content blocks
+	Role         AnthropicMessageRole          `json:"role"`                    // "user", "assistant", "system"
+	Content      AnthropicContent              `json:"content"`                 // Array of content blocks
+	OutputConfig *AnthropicMessageOutputConfig `json:"output_config,omitempty"` // per-message effort on role:"system" (beta mid-conversation-output-config)
+}
+
+// AnthropicMessageOutputConfig is the per-message output_config Anthropic accepts on a
+// role:"system" message under beta mid-conversation-output-config-2026-07-01. Only effort
+// is documented there; the message carries an empty content array when it exists solely to
+// change the effort level, and such a message is exempt from the mid-conversation system
+// placement rules.
+type AnthropicMessageOutputConfig struct {
+	Effort *string `json:"effort,omitempty"` // "low" | "medium" | "high" | "xhigh" | "max"
 }
 
 // AnthropicContent represents content that can be either string or array of blocks
@@ -1150,7 +1256,13 @@ func (mc AnthropicContent) MarshalJSON() ([]byte, error) {
 		return providerUtils.MarshalSorted(*mc.ContentStr)
 	}
 	if mc.ContentObj != nil {
-		return providerUtils.MarshalSorted(mc.ContentObj)
+		data, err := providerUtils.MarshalSorted(mc.ContentObj)
+		// Anthropic requires tool_references on a search result even when the search
+		// found nothing; omitempty would drop an empty list.
+		if err == nil && mc.ContentObj.Type == AnthropicContentBlockTypeToolSearchToolSearchResult && len(mc.ContentObj.ToolReferences) == 0 {
+			return providerUtils.SetRawJSONField(data, "tool_references", []byte("[]"))
+		}
+		return data, err
 	}
 	if mc.ContentBlocks != nil {
 		return providerUtils.MarshalSorted(mc.ContentBlocks)
@@ -1206,6 +1318,7 @@ const (
 	AnthropicContentBlockTypeBashCodeExecutionToolResult       AnthropicContentBlockType = "bash_code_execution_tool_result"
 	AnthropicContentBlockTypeTextEditorCodeExecutionToolResult AnthropicContentBlockType = "text_editor_code_execution_tool_result"
 	AnthropicContentBlockTypeToolSearchToolResult              AnthropicContentBlockType = "tool_search_tool_result"
+	AnthropicContentBlockTypeToolSearchToolSearchResult        AnthropicContentBlockType = "tool_search_tool_search_result" // content object of a tool_search_tool_result
 	AnthropicContentBlockTypeToolReference                     AnthropicContentBlockType = "tool_reference"
 	AnthropicContentBlockTypeContainerUpload                   AnthropicContentBlockType = "container_upload"
 	AnthropicContentBlockTypeAdvisorToolResult                 AnthropicContentBlockType = "advisor_tool_result"
@@ -1214,7 +1327,9 @@ const (
 	AnthropicContentBlockTypeThinking                          AnthropicContentBlockType = "thinking"
 	AnthropicContentBlockTypeRedactedThinking                  AnthropicContentBlockType = "redacted_thinking"
 	AnthropicContentBlockTypeCompaction                        AnthropicContentBlockType = "compaction"
-	AnthropicContentBlockTypeFallback                          AnthropicContentBlockType = "fallback" // server-side fallback boundary marker (server-side-fallback-2026-06-01)
+	AnthropicContentBlockTypeFallback                          AnthropicContentBlockType = "fallback"      // server-side fallback boundary marker (server-side-fallback-2026-06-01)
+	AnthropicContentBlockTypeToolAddition                      AnthropicContentBlockType = "tool_addition" // role:"system" only; mid-conversation-tool-changes / inline-tools betas
+	AnthropicContentBlockTypeToolRemoval                       AnthropicContentBlockType = "tool_removal"  // role:"system" only; tool is always a reference
 
 	// code_execution inner result-content discriminators (the "content" object on
 	// a *_code_execution_tool_result block; ContentObj.Type carries these).
@@ -1278,6 +1393,11 @@ type AnthropicContentBlock struct {
 	ErrorCode        *string                   `json:"error_code,omitempty"`        // any *_tool_result_error variant
 	StopReason       *string                   `json:"stop_reason,omitempty"`       // advisor_result / advisor_redacted_result inner block; present when advisor tool max_tokens is set
 	Caller           *AnthropicToolCaller      `json:"caller,omitempty"`            // tool_use, server_tool_use, every *_tool_result block
+	// ToolsetName names the client toolset a member call belongs to ("computer").
+	// It must appear on both halves of a pair or neither: a tool_result answering
+	// a member tool_use without it, or carrying it when the tool_use does not, is
+	// a 400. Set on tool_use and tool_result only.
+	ToolsetName *string `json:"toolset_name,omitempty"`
 
 	// search_result block: the API uses the literal key "source" with a plain
 	// string value, which collides with the existing Source *AnthropicSource
@@ -1323,7 +1443,30 @@ type AnthropicContentBlock struct {
 	From    *AnthropicFallbackModel   `json:"from,omitempty"`    // declining model
 	To      *AnthropicFallbackModel   `json:"to,omitempty"`      // model that continues
 	Trigger *AnthropicFallbackTrigger `json:"trigger,omitempty"` // why the handoff happened
+
+	// tool_addition / tool_removal block — the tool named or defined
+	Tool *AnthropicToolChangeTarget `json:"tool,omitempty"`
+	// compaction block — server-recorded tool_addition / tool_removal entries of the compacted range, replayed verbatim
+	ToolChanges []AnthropicContentBlock `json:"tool_changes,omitempty"`
 }
+
+// AnthropicToolChangeTarget is the `tool` field of a tool_addition / tool_removal block, a
+// discriminated union on Type: tool_reference (Name), mcp_tool_reference (ServerName, Name),
+// mcp_toolset_reference (ServerName), tool_definition (Definition, any tools[] entry).
+// https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
+type AnthropicToolChangeTarget struct {
+	Type       string         `json:"type"`
+	Name       *string        `json:"name,omitempty"`
+	ServerName *string        `json:"server_name,omitempty"`
+	Definition *AnthropicTool `json:"definition,omitempty"`
+}
+
+const (
+	AnthropicToolChangeTargetTypeToolReference       = "tool_reference"
+	AnthropicToolChangeTargetTypeMCPToolReference    = "mcp_tool_reference"
+	AnthropicToolChangeTargetTypeMCPToolsetReference = "mcp_toolset_reference"
+	AnthropicToolChangeTargetTypeToolDefinition      = "tool_definition"
+)
 
 // DiscoveredToolReferences returns the tool_reference blocks a
 // tool_search_tool_result carries, accepting both shapes the payload arrives in.
@@ -1340,8 +1483,8 @@ type AnthropicContentBlock struct {
 // ToolReferences is declared flat, so live traffic never populates it:
 // AnthropicContent.UnmarshalJSON's single-object fallback parks the inner object in
 // Content.ContentBlocks, one level below where every reader was looking. Bifrost's
-// own rebuild (convertBifrostToolSearchCallToAnthropicBlocks) does set the flat
-// field, so both are honoured, flat first. The error variant
+// own rebuild (anthropicToolSearchResultBlock) nests it in Content.ContentObj; the
+// flat field is still honoured first for older payloads. The error variant
 // (tool_search_tool_result_error) legitimately carries none and yields nil.
 func (b *AnthropicContentBlock) DiscoveredToolReferences() []AnthropicContentBlock {
 	if b == nil {
@@ -1352,6 +1495,9 @@ func (b *AnthropicContentBlock) DiscoveredToolReferences() []AnthropicContentBlo
 	}
 	if b.Content == nil {
 		return nil
+	}
+	if b.Content.ContentObj != nil && len(b.Content.ContentObj.ToolReferences) > 0 {
+		return b.Content.ContentObj.ToolReferences
 	}
 	for _, inner := range b.Content.ContentBlocks {
 		if len(inner.ToolReferences) > 0 {
@@ -1595,6 +1741,12 @@ const (
 	AnthropicToolTypeTextEditor20250429 AnthropicToolType = "text_editor_20250429"
 	AnthropicToolTypeTextEditor20250728 AnthropicToolType = "text_editor_20250728"
 
+	// Client toolsets. A toolset entry carries no name and no display_* fields —
+	// its members are fixed by the dated type — and every call comes back under a
+	// member name ("screenshot", "left_click") tagged with toolset_name.
+	AnthropicToolTypeComputerToolset20260801 AnthropicToolType = "computer_toolset_20260801"
+	AnthropicToolTypeBrowserToolset20260801  AnthropicToolType = "browser_toolset_20260801"
+
 	// Code execution
 	AnthropicToolTypeCodeExecution20250522 AnthropicToolType = "code_execution_20250522" // Legacy Python-only
 	AnthropicToolTypeCodeExecution         AnthropicToolType = "code_execution_20250825"
@@ -1711,7 +1863,9 @@ type AnthropicToolInputExample struct {
 
 // AnthropicTool represents a tool in Anthropic format
 type AnthropicTool struct {
-	Name                string                          `json:"name"`
+	// Name is omitted when empty: a toolset entry rejects it outright ("name is
+	// not accepted on a toolset entry"), and every other tool always sets one.
+	Name                string                          `json:"name,omitempty"`
 	Type                *AnthropicToolType              `json:"type,omitempty"`
 	Description         *string                         `json:"description,omitempty"`
 	InputSchema         *schemas.ToolFunctionParameters `json:"input_schema,omitempty"`
@@ -1955,6 +2109,13 @@ type AnthropicMessageResponse struct {
 	// omitempty when absent; a present-but-null value (no divergence) is conveyed by a
 	// non-nil pointer with a nil CacheMissReason — see schemas.CacheDiagnostics.
 	Diagnostics *schemas.CacheDiagnostics `json:"diagnostics,omitempty"`
+	// SafeguardResults carries the Claude Code auto-mode server-side classifier
+	// verdicts (opaque, undocumented shape; the gateway compatibility guide requires
+	// forwarding it unchanged). Present only when the request carried safeguards.
+	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"`
+	// InputTransformations lists the thinking blocks the API dropped or let through
+	// (thinking-binding-controls-2026-08-01); an empty array means none.
+	InputTransformations *[]schemas.InputTransformation `json:"input_transformations,omitempty"`
 
 	// ExtraFields carries Bifrost's own response metadata (raw_request, raw_response,
 	// routing info, latency) on this route, mirroring the extra_fields member that
@@ -1997,6 +2158,8 @@ type AnthropicUsage struct {
 	Speed                    *string                       `json:"speed,omitempty"`                 // "fast" or "standard" — which speed was actually served (fast mode research preview)
 	InferenceGeo             *string                       `json:"inference_geo,omitempty"`         // the geographic region for inference processing. If not specified, the workspace's default_inference_geo is used.
 	Iterations               []AnthropicUsage              `json:"iterations,omitempty"`            // Iterations statistics
+
+	absentPromptCounters uint8 // prompt counters to render as absent, not zero; see MarshalJSON in streamdeltausage.go
 }
 
 // AnthropicOutputTokensDetails breaks down output_tokens for extended-thinking responses.
@@ -2024,6 +2187,20 @@ const AnthropicUsageIterationTypeFallbackMessage = "fallback_message"
 // AnthropicUsageIterationTypeCompaction marks the usage.iterations entry for the
 // compaction summarization pass when context_management compaction fires.
 const AnthropicUsageIterationTypeCompaction = "compaction"
+
+// anthropicCacheCreationTotal returns the cache-write tokens a usage object bills. cache_creation is
+// the 5m/1h split OF cache_creation_input_tokens, a breakdown and not an addend, so it stands in for
+// the total only when the top-level counter is absent. Every Anthropic usage converter goes through
+// this, so the same usage object bills the same on each route.
+func anthropicCacheCreationTotal(u *AnthropicUsage) int {
+	if u == nil {
+		return 0
+	}
+	if u.CacheCreationInputTokens != 0 {
+		return u.CacheCreationInputTokens
+	}
+	return u.CacheCreation.Ephemeral5mInputTokens + u.CacheCreation.Ephemeral1hInputTokens
+}
 
 // billableAnthropicUsage returns the usage Anthropic actually charges for billing.
 // Top-level input/output/cache fields mirror the reply (message) pass only; the
@@ -2136,6 +2313,7 @@ const (
 	AnthropicStreamEventTypeContentBlockStop  AnthropicStreamEventType = "content_block_stop"
 	AnthropicStreamEventTypeMessageDelta      AnthropicStreamEventType = "message_delta"
 	AnthropicStreamEventTypePing              AnthropicStreamEventType = "ping"
+	AnthropicStreamEventTypeSafeguardsUpdate  AnthropicStreamEventType = "safeguards_update"
 	AnthropicStreamEventTypeError             AnthropicStreamEventType = "error"
 )
 
@@ -2149,6 +2327,11 @@ type AnthropicStreamEvent struct {
 	Delta        *AnthropicStreamDelta     `json:"delta,omitempty"`
 	Usage        *AnthropicUsage           `json:"usage,omitempty"`
 	Error        *AnthropicStreamError     `json:"error,omitempty"`
+
+	// SafeguardResults carries the Claude Code auto-mode server-side classifier
+	// verdicts on a stream event (opaque, undocumented shape; the gateway
+	// compatibility guide requires forwarding it unchanged).
+	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"`
 }
 
 type AnthropicStreamDeltaType string
@@ -2177,6 +2360,8 @@ type AnthropicStreamDelta struct {
 	// Container is the code-execution sandbox container, surfaced on the final
 	// message_delta of a response that used the code execution tool.
 	Container *AnthropicResponseContainer `json:"container,omitempty"`
+	// SafeguardResults carries Claude Code's auto-mode verdicts on the final message_delta.
+	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"`
 }
 
 // ==================== MODEL TYPES ====================
@@ -2185,6 +2370,7 @@ type AnthropicModel struct {
 	ID             string          `json:"id"`
 	Type           string          `json:"type"`
 	DisplayName    string          `json:"display_name"`
+	Description    string          `json:"description,omitempty"`
 	CreatedAt      time.Time       `json:"created_at"`
 	MaxInputTokens *int            `json:"max_input_tokens,omitempty"`
 	MaxTokens      *int            `json:"max_tokens,omitempty"`

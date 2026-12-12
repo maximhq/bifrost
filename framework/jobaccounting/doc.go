@@ -101,6 +101,21 @@
 //     cache tokens — inclusive of the base input count or exclusive of it — are
 //     normalized apart in usageFromValue.
 //
+// # Kinds: relay
+//
+// RelaySettler polls with the route's configured request and prices with the route's
+// usage, so it brings its own LogsRecorder (the Relay Logs and the relay reporter) and its
+// own schedule (per-job interval, no attempt cap, ended by the job's timeout). Poll
+// holds no claim, so every ending is decided in Settle, where a written row wins.
+//
+// # Kinds: response
+//
+// ResponseSettler is the Settler for ProviderJobKindResponse, a Responses API response created
+// with background=true. The create answers queued with no usage and records the job; the first
+// retrieve that returns the response finished, or the sweeper, settles it once from the usage on
+// that final object, at the model the create named. A create that returns finished is charged
+// from its own response and never gets a job row.
+//
 // # Entry points
 //
 //   - AccountJob settles one job: claim → price via the Settler → write the

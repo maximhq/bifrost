@@ -27,6 +27,7 @@ If no repo is specified, uses the current git repository's remote origin.
 3. **Create tracking file** - Maintain state across the session
 4. **For each comment**:
    - Get full details and any existing replies
+   - Find the theme the comment belongs to and audit every sibling case in the PR diff (see "Find the theme before proposing a fix")
    - Show the diff view of existing code in a proper diff view
    - Before suggesting the fix - do the research via documentations. And present all that docs research and relevant links to the user with the fix. Use context 7. **MAKE SURE YOU DO THIS ALWAYS**
    - Present to user with options (FIX, REPLY, SKIP)
@@ -166,15 +167,23 @@ Create at `/tmp/pr-review/pr-<NUMBER>-comments.md`:
 |----|--------|---------|
 ```
 
-## Step 4: Present Each Comment
+## Step 4: Present Each Theme
 
-For each unresolved comment, present in this format:
+Group the unresolved comments by theme first (see "Find the theme before
+proposing a fix" below). Ask once per theme, not once per comment: a theme
+with one comment and no siblings is still presented this way. Present each
+theme in this format:
 
 ```
-**Comment #<N>/<TOTAL>: ID <ID> - <File>**
+**Theme #<N>/<TOTAL>: <the rule the code should obey, in one sentence>**
 
-**What it says:**
-<Summary of the comment's concern>
+**Comments it covers:**
+- ID <ID> - <File>:<line> - <Summary of the comment's concern>
+- ID <ID> - <File>:<line> - <...>
+
+**Sibling cases the audit found:**
+- <File>:<line> - affected | not affected (<the line that proves it>) | not reachable
+- <"none: the class has one member" when the audit found nothing more>
 
 **Current code state:**
 <Show relevant code snippet if applicable - READ THE FILE>
@@ -183,14 +192,61 @@ For each unresolved comment, present in this format:
 For anything related to LLM calls (in /core module) - make sure you refer to the documentation. You have access to web_search and context7. and show that too 
 
 **Options:**
-1. **FIX** - <Describe what the fix would be>
-2. **REPLY** - <Describe the reply explaining why no fix needed>
-3. **SKIP** - Move on without action
+1. **FIX the class** - <Describe the fix for every affected member, and the test that pins the class>
+2. **FIX the reported case only** - <Describe the point fix, and name the members it leaves>
+3. **REPLY** - <Describe the reply explaining why no fix needed>
+4. **SKIP** - Move on without action
 
 **My recommendation:** <OPTION> - <Brief reasoning>
 
 Go ahead?
 ```
+
+### Find the theme before proposing a fix
+
+A comment names one case. The defect is usually a rule that several places
+break, and a point fix leaves the siblings for the next review round. Before
+presenting a FIX:
+
+1. **Name the theme in one sentence, as a rule the code should obey**, not as
+   the reported symptom. Comments that reduce to the same sentence are one
+   theme: present and fix them together.
+2. **Check earlier rounds.** A second finding on one function, or one caused by
+   an earlier fix on this PR, means that fix was a point fix. Say so.
+3. **Enumerate every member of the class across the whole change.** First
+   check whether the PR is part of a stack (`gt log short`, or a PR base that
+   is another feature branch). If it is, a later branch can add a sibling case
+   that `gh pr diff` never shows: audit the whole stack diff
+   (`git diff <trunk>...<stack tip>`), or stop and use the
+   `resolve-pr-comments-stack` skill, which fixes each member on the branch
+   that owns it. For a standalone PR, use `gh pr diff <PR_NUMBER> --name-only`
+   and read the changed code. Walk every caller, every branch of the switch,
+   every type, every field, every path that reaches the same state. Mark each
+   as affected, not affected (with the line that proves it), or not reachable.
+4. **Present the theme**: the rule, the comments it covers, the extra members
+   the audit found, and the class fix. Offer "fix only the reported case" as
+   an explicit option; the user still approves before any edit.
+5. **Pin the class with a test that fails by name for a new member.** Use a
+   reflection or schema walk when the class is "every field". A table over the
+   siblings is not enough on its own: a table of cases A and B still passes
+   when case C is added later. So check the table against an authoritative
+   list of the class (the enum's values, the schema's fields, the switch's
+   cases, the registered types) and fail when a member has no row. When no
+   such list exists, say so and name the members the table covers. A test for
+   the reported case alone does not close a theme.
+
+Members of the class are in scope; unrelated cleanups are not.
+
+When the root cause sits in code the PR does not change, ask whether the
+failure could happen before the PR:
+
+- **Reachable before the PR**: a pre-existing defect. REPLY with the file and
+  line, and the path that reached it before.
+- **Newly reachable because of the PR** (the PR passes the unchanged code a new
+  input, calls it from a new path, or turns on a mode it never ran in): the PR
+  introduced the observable regression. That is a FIX: guard or adapt in the
+  PR's own code, or fix the helper when that is the smaller and safer change.
+  Present it like any other fix, with the path the PR opened.
 
 ### Getting Full Comment Details
 
@@ -232,7 +288,7 @@ gh api repos/OWNER/REPO/pulls/PR_NUMBER/comments/COMMENT_ID/replies -X POST -f b
 
 After the local edits for a comment (or for the batch), run the tests yourself and report the result. Do **not** run the provider harness - that run is the user's to trigger.
 
-Use the Makefile recipes, never raw `go test`. For a non-exempt wire-visible change under `core/` or a provider package, `make test-core` is required rather than optional: it is the canonical provider-test harness, and AGENTS.md names it and the unit tests together as the agent's finish line.
+Use the Makefile recipes, never raw `go test`. A non-exempt wire-visible change on any layer of the request path (`core/`, `framework/`, `transports/bifrost-http/`, `plugins/`) requires the regression tests from AGENTS.md "Testing" rather than treating them as optional - unit tests plus a provider-harness case. When `core/` or a provider package is touched, `make test-core` is the canonical provider-test harness, and AGENTS.md names it and the unit tests together as the agent's finish line.
 
 ```bash
 # scoped to the tests you touched (preferred; PATTERN is a regex)
@@ -243,6 +299,12 @@ make test-core PROVIDER=<provider> TESTCASE=<leaf-subtest-name>
 ```
 
 Report which scope ran, with pass and fail counts. A bare `make test-core PROVIDER=<provider>` runs only the live `Test<Provider>` e2e umbrella and skips every standalone unit test in that package, so it is never a substitute for a scoped run.
+
+A fix to MCP behaviour (MCP clients, `/mcp`, tool execution, MCP tools in inference, filtering, Virtual MCPs, per-user discovery, MCP logs) needs MCP harness cases instead of a provider-harness case: write them from `.claude/skills/mcp-harness/SKILL.md` and run them yourself with `TESTS=<ID>,<ID> make run-mcp-harness-test`, since that harness is hermetic. Report the IDs and results; hand over the provider-harness block below only when the fix also changes how a provider converts tool definitions or tool calls.
+
+A fix to semantic cache behaviour (what the cache writes, hits or replays, `cache_debug` and the cache headers, identity scoping, the clear endpoints, the plugin's config, the vector stores) needs semantic cache wiring rows instead of a provider-harness case: write them from `.claude/skills/semantic-cache-wiring/SKILL.md`, regenerate the collection, run the offline checks from skill section 5 (unit tests on the plugin's fake stores, the transport tests, `node tests/e2e/api/runners/lib/semantic-cache-wiring.test.mjs`) with the commands as the section writes them, since no Makefile recipe runs plugin or transport tests by name and the raw `go test` rule above is about provider tests, and close the report with skill section 5's block in place of the provider-harness block below: the whole plugin package, whose existing tests need `OPENAI_API_KEY` and a running Weaviate and skip themselves without them, and the suite's live run scoped to the folders the fix reaches. Both need provider keys and are paid. Report a skipped test as skipped, never as passed. Hand over the provider-harness block as well only when the fix also changes what a provider receives or returns on a request the cache does not answer.
+
+A fix to routing behaviour (routing rules, model routers and the complexity router, the model catalog and key aliases, virtual key routing and governance load balancing, key selection, key pins and direct keys, session affinity, fallbacks and retries, `routing_info` and the routing log) needs routing harness cases instead of a provider-harness case: write them from `.claude/skills/routing-harness/SKILL.md`, extending the generator when it has no step for the case, regenerate the collections, run the Go tests from skill section 5 with the commands as the section writes them (no Makefile recipe runs these packages' tests by name, and the raw `go test` rule above is about provider tests) and `node tests/e2e/api/collections/collection-scripts.test.mjs`, and close the report with the routing harness runs (skill section 5) in place of the provider-harness block below, since those runs are paid. Hand over the provider-harness block as well when the fix also changes what a provider receives or returns, or touches an existing routing folder in `provider-harness.json`.
 
 Close the report with this block. Both commands must be final and copy-pasteable: the `make dev` line that starts the server, and the single-line `make run-provider-harness-test` line that runs against it. Do not draw a box around them, since border characters make the commands impossible to select.
 

@@ -14,7 +14,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
@@ -26,9 +26,22 @@ type VirtualMCPHandler struct {
 	logger            schemas.Logger
 }
 
-// NewVirtualMCPHandler creates a Virtual MCP handler.
-func NewVirtualMCPHandler(store *lib.Config, client *bifrost.Bifrost, governanceManager GovernanceManager, logger schemas.Logger) *VirtualMCPHandler {
-	return &VirtualMCPHandler{store: store, client: client, governanceManager: governanceManager, logger: logger}
+// NewVirtualMCPHandler creates a Virtual MCP handler. store, client, governanceManager and logger
+// are required.
+func NewVirtualMCPHandler(store *lib.Config, client *bifrost.Bifrost, governanceManager GovernanceManager, logger schemas.Logger) (*VirtualMCPHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("virtual mcp", "store")
+	}
+	if client == nil {
+		return nil, MissingDependency("virtual mcp", "client")
+	}
+	if governanceManager == nil {
+		return nil, MissingDependency("virtual mcp", "governanceManager")
+	}
+	if logger == nil {
+		return nil, MissingDependency("virtual mcp", "logger")
+	}
+	return &VirtualMCPHandler{store: store, client: client, governanceManager: governanceManager, logger: logger}, nil
 }
 
 // RegisterRoutes registers the Virtual MCP routes.
@@ -61,8 +74,10 @@ type VirtualMCPResponse struct {
 	Enabled       bool                            `json:"enabled"`
 	Tools         []configstoreTables.MCPToolSpec `json:"tools"`
 	VirtualKeyIDs []string                        `json:"virtual_key_ids"`
-	CreatedAt     string                          `json:"created_at"`
-	UpdatedAt     string                          `json:"updated_at"`
+	// ConfigIssues lists, one per line, what config.json reconciliation could not apply.
+	ConfigIssues *string `json:"config_issues,omitempty"`
+	CreatedAt    string  `json:"created_at"`
+	UpdatedAt    string  `json:"updated_at"`
 }
 
 // toResponse builds the API shape from a definition and its assigned virtual keys. vkIDs are passed in
@@ -84,6 +99,7 @@ func (h *VirtualMCPHandler) toResponse(def *configstoreTables.TableVirtualMCP, v
 		Enabled:       def.Enabled,
 		Tools:         tools,
 		VirtualKeyIDs: vkIDs,
+		ConfigIssues:  def.ConfigIssues,
 		CreatedAt:     def.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
 		UpdatedAt:     def.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
 	}
@@ -101,24 +117,23 @@ func (h *VirtualMCPHandler) withVKs(ctx context.Context, def *configstoreTables.
 	return h.toResponse(def, vkIDs), nil
 }
 
-// validateToolSpecs rejects specs whose MCP client is not configured. Tool names are not checked
-// here: a client's advertised set can change between save and use, so names are enforced at call time.
+// validateToolSpecs rejects specs whose MCP client is not configured. A spec names its client by
+// client_id, the key grants are resolved by; a client's name is refused rather than saved as a spec
+// that grants nothing. Tool names are not checked here: a client's advertised set can change between
+// save and use, so names are enforced at call time.
 func (h *VirtualMCPHandler) validateToolSpecs(tools []configstoreTables.MCPToolSpec) string {
 	if len(tools) == 0 {
 		return ""
 	}
 	known := map[string]bool{}
-	if h.client != nil {
-		clients, err := h.client.GetMCPClients()
-		if err != nil {
-			h.logger.Error("failed to list MCP clients for validation: %v", err)
-			return "could not validate MCP clients"
-		}
-		for _, c := range clients {
-			if c.Config != nil {
-				known[c.Config.ID] = true
-				known[c.Config.Name] = true
-			}
+	clients, err := h.client.GetMCPClients()
+	if err != nil {
+		h.logger.Error("failed to list MCP clients for validation: %v", err)
+		return "could not validate MCP clients"
+	}
+	for _, c := range clients {
+		if c.Config != nil {
+			known[c.Config.ID] = true
 		}
 	}
 	var invalid []string
@@ -138,11 +153,15 @@ func (h *VirtualMCPHandler) listVirtualMCPs(ctx *fasthttp.RequestCtx) {
 	offset, _ := strconv.Atoi(string(ctx.QueryArgs().Peek("offset")))
 	limit, offset = ClampPaginationParams(limit, offset)
 	search := string(ctx.QueryArgs().Peek("search"))
+	// Reverse lookup: only the Virtual MCPs that bundle this source server, matched in the query so
+	// total_count is exact and no page has to be scanned client-side.
+	mcpClientID := string(ctx.QueryArgs().Peek("mcp_client_id"))
 
 	defs, total, err := h.store.ConfigStore.GetVirtualMCPsPaginated(ctx, configstore.VirtualMCPsQueryParams{
-		Limit:  limit,
-		Offset: offset,
-		Search: search,
+		Limit:       limit,
+		Offset:      offset,
+		Search:      search,
+		MCPClientID: mcpClientID,
 	})
 	if err != nil {
 		h.logger.Error("failed to list virtual MCPs: %v", err)
@@ -217,7 +236,7 @@ func (h *VirtualMCPHandler) createVirtualMCP(ctx *fasthttp.RequestCtx) {
 		ParsedTools:  req.Tools,
 	}
 	if err := h.store.ConfigStore.CreateVirtualMCP(ctx, def); err != nil {
-		if code, msg, ok := virtualMCPConflict(err); ok {
+		if code, msg, ok := virtualMCPStoreError(err); ok {
 			SendError(ctx, code, msg)
 			return
 		}
@@ -225,7 +244,11 @@ func (h *VirtualMCPHandler) createVirtualMCP(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
 		return
 	}
-	h.refreshDefinition(ctx, def.ID)
+	lib.RecordAuditChange(ctx, "virtual_mcp.created", "virtual_mcp", strconv.FormatUint(uint64(def.ID), 10), def.Name, nil, h.toResponse(def, nil))
+	if err := h.refreshDefinition(ctx, def.ID); err != nil {
+		SendReloadFailure(ctx, "Virtual MCP created")
+		return
+	}
 	ctx.SetStatusCode(fasthttp.StatusCreated)
 	SendJSON(ctx, map[string]any{"virtual_mcp": h.toResponse(def, nil)})
 }
@@ -245,6 +268,7 @@ func (h *VirtualMCPHandler) updateVirtualMCP(ctx *fasthttp.RequestCtx) {
 		h.sendLookupError(ctx, err)
 		return
 	}
+	before := lib.AuditSnapshot(h.toResponse(def, nil))
 	if req.Tools != nil {
 		if msg := h.validateToolSpecs(req.Tools); msg != "" {
 			SendError(ctx, fasthttp.StatusBadRequest, msg)
@@ -263,7 +287,7 @@ func (h *VirtualMCPHandler) updateVirtualMCP(ctx *fasthttp.RequestCtx) {
 	}
 	// EndpointSlug is immutable: ignored even if the body carries one.
 	if err := h.store.ConfigStore.UpdateVirtualMCP(ctx, def); err != nil {
-		if code, msg, ok := virtualMCPConflict(err); ok {
+		if code, msg, ok := virtualMCPStoreError(err); ok {
 			SendError(ctx, code, msg)
 			return
 		}
@@ -271,34 +295,55 @@ func (h *VirtualMCPHandler) updateVirtualMCP(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
 		return
 	}
-	h.refreshDefinition(ctx, def.ID)
+	rec := lib.RecordAuditChange(ctx, "virtual_mcp.updated", "virtual_mcp", strconv.FormatUint(uint64(def.ID), 10), def.Name, before, h.toResponse(def, nil))
+	if err := h.refreshDefinition(ctx, def.ID); err != nil {
+		SendReloadFailure(ctx, "Virtual MCP updated")
+		return
+	}
 	resp, err := h.withVKs(ctx, def)
 	if err != nil {
 		h.logger.Error("failed to load VK assignments for virtual MCP %d: %v", def.ID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
 		return
 	}
+	rec.SetAfter(h.toResponse(def, nil))
 	SendJSON(ctx, map[string]any{"virtual_mcp": resp})
 }
 
+// deleteVirtualMCP handles DELETE /api/mcp/virtual-mcps/{id}: it deletes the definition, which cascades
+// over the keys' assignments of it, then drops it from memory and re-reads the keys the delete's
+// transaction found assigned it, so no key record keeps the deleted ID.
 func (h *VirtualMCPHandler) deleteVirtualMCP(ctx *fasthttp.RequestCtx) {
 	id, ok := h.parseID(ctx)
 	if !ok {
 		return
 	}
-	if _, err := h.store.ConfigStore.GetVirtualMCPByID(ctx, id); err != nil {
+	def, err := h.store.ConfigStore.GetVirtualMCPByID(ctx, id)
+	if err != nil {
 		h.sendLookupError(ctx, err)
 		return
 	}
 	if err := h.store.ConfigStore.DeleteVirtualMCP(ctx, id); err != nil {
+		// A definition gone since the read above was deleted elsewhere: 404, memory untouched.
+		if errors.Is(err, configstore.ErrNotFound) {
+			h.sendLookupError(ctx, err)
+			return
+		}
 		h.logger.Error("failed to delete virtual MCP: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete Virtual MCP")
 		return
 	}
-	h.removeDefinition(ctx, id)
+	lib.RecordAuditChange(ctx, "virtual_mcp.deleted", "virtual_mcp", strconv.FormatUint(uint64(def.ID), 10), def.Name, h.toResponse(def, nil), nil)
+	if err := h.governanceManager.RemoveVirtualMCP(ctx, id); err != nil {
+		h.logger.Error("failed to remove virtual MCP %d from memory after its delete: %v", id, err)
+		SendReloadFailure(ctx, "Virtual MCP deleted")
+		return
+	}
 	SendJSON(ctx, map[string]any{"success": true})
 }
 
+// attachVirtualKey assigns a Virtual MCP to a virtual key. When the key fails to reload after the
+// write, the assignment stands and the request answers 500.
 func (h *VirtualMCPHandler) attachVirtualKey(ctx *fasthttp.RequestCtx) {
 	id, ok := h.parseID(ctx)
 	if !ok {
@@ -309,11 +354,13 @@ func (h *VirtualMCPHandler) attachVirtualKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "virtual key id is required")
 		return
 	}
-	if _, err := h.store.ConfigStore.GetVirtualMCPByID(ctx, id); err != nil {
+	def, err := h.store.ConfigStore.GetVirtualMCPByID(ctx, id)
+	if err != nil {
 		h.sendLookupError(ctx, err)
 		return
 	}
-	if _, err := h.store.ConfigStore.GetVirtualKey(ctx, vkID); err != nil {
+	vk, err := h.store.ConfigStore.GetVirtualKey(ctx, vkID)
+	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "virtual key not found")
 			return
@@ -331,10 +378,17 @@ func (h *VirtualMCPHandler) attachVirtualKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
 		return
 	}
-	h.refreshAttachment(ctx, vkID, id, true)
+	lib.RecordAuditChange(ctx, "virtual_mcp.virtual_key_attached", "virtual_mcp", strconv.FormatUint(uint64(def.ID), 10), def.Name, nil, map[string]any{"virtual_key_id": vkID, "virtual_key_name": vk.Name})
+	if err := h.refreshAttachment(ctx, vkID, id, true); err != nil {
+		h.logger.Error("failed to reload VK %s after attaching virtual MCP %d: %v", vkID, id, err)
+		SendReloadFailure(ctx, "Virtual MCP assignment attached")
+		return
+	}
 	SendJSON(ctx, map[string]any{"success": true})
 }
 
+// detachVirtualKey removes a Virtual MCP from a virtual key. When the key fails to reload after the
+// write, the removal stands and the request answers 500.
 func (h *VirtualMCPHandler) detachVirtualKey(ctx *fasthttp.RequestCtx) {
 	id, ok := h.parseID(ctx)
 	if !ok {
@@ -346,52 +400,44 @@ func (h *VirtualMCPHandler) detachVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	// Gate on the vMCP like attach does: no visibility (404 under DAC), no detach.
-	if _, err := h.store.ConfigStore.GetVirtualMCPByID(ctx, id); err != nil {
+	def, err := h.store.ConfigStore.GetVirtualMCPByID(ctx, id)
+	if err != nil {
 		h.sendLookupError(ctx, err)
 		return
+	}
+	vkName := vkID
+	if vk, err := h.store.ConfigStore.GetVirtualKey(ctx, vkID); err == nil && vk != nil {
+		vkName = vk.Name
 	}
 	if err := h.store.ConfigStore.DetachVirtualMCPFromVirtualKey(ctx, id, vkID); err != nil {
 		h.logger.Error("failed to detach virtual MCP %d from VK %s: %v", id, vkID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
 		return
 	}
-	h.refreshAttachment(ctx, vkID, id, false)
+	lib.RecordAuditChange(ctx, "virtual_mcp.virtual_key_detached", "virtual_mcp", strconv.FormatUint(uint64(def.ID), 10), def.Name, map[string]any{"virtual_key_id": vkID, "virtual_key_name": vkName}, nil)
+	if err := h.refreshAttachment(ctx, vkID, id, false); err != nil {
+		h.logger.Error("failed to reload VK %s after detaching virtual MCP %d: %v", vkID, id, err)
+		SendReloadFailure(ctx, "Virtual MCP assignment detached")
+		return
+	}
 	SendJSON(ctx, map[string]any{"success": true})
 }
 
-// The refresh helpers update the governance cache after a write. A failure is logged, not returned:
-// the write already persisted, and the cache still rebuilds at startup.
-func (h *VirtualMCPHandler) refreshDefinition(ctx context.Context, id uint) {
-	if h.governanceManager == nil {
-		return
-	}
-	if _, err := h.governanceManager.ReloadVirtualMCP(ctx, id); err != nil {
+// refreshDefinition updates the governance cache after a definition write and returns a failure,
+// which the caller answers as a saved change memory did not follow: the write already persisted.
+func (h *VirtualMCPHandler) refreshDefinition(ctx context.Context, id uint) error {
+	if err := h.governanceManager.ReloadVirtualMCP(ctx, id); err != nil {
 		h.logger.Error("failed to refresh virtual MCP %d in cache: %v", id, err)
+		return err
 	}
+	return nil
 }
 
-func (h *VirtualMCPHandler) removeDefinition(ctx context.Context, id uint) {
-	if h.governanceManager == nil {
-		return
-	}
-	if err := h.governanceManager.RemoveVirtualMCP(ctx, id); err != nil {
-		h.logger.Error("failed to drop virtual MCP %d from cache: %v", id, err)
-	}
-}
-
-func (h *VirtualMCPHandler) refreshAttachment(ctx context.Context, vkID string, id uint, attached bool) {
-	if h.governanceManager == nil {
-		return
-	}
-	var err error
-	if attached {
-		err = h.governanceManager.AttachVirtualMCPToVirtualKeyInMemory(ctx, vkID, id)
-	} else {
-		err = h.governanceManager.DetachVirtualMCPFromVirtualKeyInMemory(ctx, vkID, id)
-	}
-	if err != nil {
-		h.logger.Error("failed to refresh virtual MCP %d / VK %s assignment in cache: %v", id, vkID, err)
-	}
+// refreshAttachment brings a key's Virtual MCP assignment, attached or detached in the database, into
+// memory. A failure is returned so the caller answers it: until the key is reloaded, it keeps the
+// assignment it had before the write.
+func (h *VirtualMCPHandler) refreshAttachment(ctx context.Context, vkID string, id uint, attached bool) error {
+	return h.governanceManager.ReloadVirtualMCPAssignment(ctx, vkID, id, attached)
 }
 
 func (h *VirtualMCPHandler) parseID(ctx *fasthttp.RequestCtx) (uint, bool) {
@@ -404,12 +450,15 @@ func (h *VirtualMCPHandler) parseID(ctx *fasthttp.RequestCtx) (uint, bool) {
 	return uint(id), true
 }
 
-// virtualMCPConflict maps a uniqueness conflict to a 409 with a clear message: an explicit endpoint
-// clash, or a name clash surfaced by the table's own unique index.
-func virtualMCPConflict(err error) (int, string, bool) {
+// virtualMCPStoreError maps a store error the caller caused to its status and a clear message: an
+// explicit endpoint clash or a name clash surfaced by the table's own unique index is a 409, and a
+// name that yields no endpoint slug, with none supplied, is a 400.
+func virtualMCPStoreError(err error) (int, string, bool) {
 	switch {
 	case errors.Is(err, configstore.ErrMCPEndpointSlugExists):
 		return fasthttp.StatusConflict, configstore.ErrMCPEndpointSlugExists.Error(), true
+	case errors.Is(err, configstore.ErrMCPEndpointSlugInvalid):
+		return fasthttp.StatusBadRequest, configstore.ErrMCPEndpointSlugInvalid.Error(), true
 	case IsUniqueConstraintError(err):
 		return fasthttp.StatusConflict, "a virtual MCP with this name or endpoint already exists", true
 	}

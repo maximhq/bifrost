@@ -1,13 +1,19 @@
 package anthropic
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -16,6 +22,7 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/maximhq/bifrost/core/internal/memtest"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
@@ -829,6 +836,112 @@ func TestAddMissingBetaHeadersToContext_PerProvider(t *testing.T) {
 			},
 			expectHeaders: []string{AnthropicCompactionBetaHeader},
 		},
+		// Thinking display "updates" tests
+		{
+			name:     "Anthropic gets thinking display updates header",
+			provider: schemas.Anthropic,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", Display: new("updates")},
+			},
+			expectHeaders: []string{AnthropicThinkingDisplayUpdatesBetaHeader},
+		},
+		{
+			name:     "Vertex gets thinking display updates header",
+			provider: schemas.Vertex,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", Display: new("updates")},
+			},
+			expectHeaders: []string{AnthropicThinkingDisplayUpdatesBetaHeader},
+		},
+		{
+			name:     "Bedrock gets thinking display updates header",
+			provider: schemas.Bedrock,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", Display: new("updates")},
+			},
+			expectHeaders: []string{AnthropicThinkingDisplayUpdatesBetaHeader},
+		},
+		{
+			name:     "Anthropic skips thinking display updates header for summarized",
+			provider: schemas.Anthropic,
+			req: &AnthropicMessageRequest{
+				Thinking: &AnthropicThinking{Type: "adaptive", Display: new("summarized")},
+			},
+			unexpectHeaders: []string{AnthropicThinkingDisplayUpdatesBetaHeader},
+		},
+		{
+			name:     "Anthropic skips thinking display updates header without a display",
+			provider: schemas.Anthropic,
+			req: &AnthropicMessageRequest{
+				Thinking: &AnthropicThinking{Type: "adaptive"},
+			},
+			unexpectHeaders: []string{AnthropicThinkingDisplayUpdatesBetaHeader},
+		},
+		{
+			name:     "Anthropic skips thinking display updates header when thinking is disabled",
+			provider: schemas.Anthropic,
+			req: &AnthropicMessageRequest{
+				Thinking: &AnthropicThinking{Type: "disabled", Display: new("updates")},
+			},
+			unexpectHeaders: []string{AnthropicThinkingDisplayUpdatesBetaHeader},
+		},
+		// thinking.block_binding tests
+		{
+			name:     "Anthropic gets thinking binding controls header",
+			provider: schemas.Anthropic,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Azure gets thinking binding controls header",
+			provider: schemas.Azure,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-sonnet-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Vertex gets thinking binding controls header",
+			provider: schemas.Vertex,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Bedrock Mantle gets thinking binding controls header",
+			provider: schemas.BedrockMantle,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Bedrock gets thinking binding controls header",
+			provider: schemas.Bedrock,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Anthropic skips thinking binding controls header when thinking is disabled",
+			provider: schemas.Anthropic,
+			req: &AnthropicMessageRequest{
+				Thinking: &AnthropicThinking{Type: "disabled", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			unexpectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
 		// Interleaved thinking tests
 		{
 			name:     "Anthropic gets interleaved thinking header for enabled",
@@ -997,6 +1110,24 @@ func TestAddMissingBetaHeadersToContext_PerProvider(t *testing.T) {
 	}
 }
 
+// A client that already sends thinking-display-updates keeps it on the surfaces that ship the
+// beta. Vertex validates betas and 400s on one it does not know, so the header is only forwarded
+// where the feature flag says it is accepted.
+func TestFilterBetaHeadersForProvider_ThinkingDisplayUpdates(t *testing.T) {
+	for provider, want := range map[schemas.ModelProvider]bool{
+		schemas.Anthropic:     true,
+		schemas.Vertex:        true,
+		schemas.Bedrock:       true,
+		schemas.BedrockMantle: true,
+		schemas.Azure:         true,
+	} {
+		got := slices.Contains(FilterBetaHeadersForProvider([]string{AnthropicThinkingDisplayUpdatesBetaHeader}, provider), AnthropicThinkingDisplayUpdatesBetaHeader)
+		if got != want {
+			t.Errorf("%s: header forwarded = %v, want %v", provider, got, want)
+		}
+	}
+}
+
 func TestAddMissingBetaHeadersToContext_PassthroughWins(t *testing.T) {
 	// When a same-prefix header is already set from passthrough, auto-injection should NOT add a second version.
 	t.Run("passthrough_mcp_header_prevents_auto_inject", func(t *testing.T) {
@@ -1076,9 +1207,9 @@ func TestMergeBetaHeaders(t *testing.T) {
 
 	t.Run("provider_extra_headers_case_insensitive_key", func(t *testing.T) {
 		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
-		got := MergeBetaHeaders(ctx, map[string]string{
+		got := MergeBetaHeaders(ctx, schemas.NewSecretVarMap(map[string]string{
 			"Anthropic-Beta": "mcp-client-2025-04-04",
-		})
+		}))
 		want := []string{"mcp-client-2025-04-04"}
 		if !slices.Equal(got, want) {
 			t.Fatalf("got %v, want %v", got, want)
@@ -1090,9 +1221,9 @@ func TestMergeBetaHeaders(t *testing.T) {
 		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{
 			"ANTHROPIC-BETA": {"foo,bar", "bar,baz"},
 		})
-		got := MergeBetaHeaders(ctx, map[string]string{
+		got := MergeBetaHeaders(ctx, schemas.NewSecretVarMap(map[string]string{
 			"anthropic-beta": "foo",
-		})
+		}))
 		sort.Strings(got)
 		wantSorted := []string{"bar", "baz", "foo"}
 		if !slices.Equal(got, wantSorted) {
@@ -1380,6 +1511,22 @@ func TestFilterBetaHeadersForProvider(t *testing.T) {
 			}
 		})
 	}
+
+	// Claude Code auto mode sends two betas: dangerous-tool-use-* pairs with the
+	// safeguards body field, and auto-mode-classifier-* rides on the classifier's
+	// follow-up requests. Every surface that forwards safeguards must forward both.
+	t.Run("auto_mode_classifier_follows_safeguards_gate", func(t *testing.T) {
+		const classifierBeta = "auto-mode-classifier-2026-07-16"
+		for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Bedrock, schemas.BedrockMantle, schemas.Vertex, schemas.Azure} {
+			result := FilterBetaHeadersForProvider([]string{classifierBeta}, provider)
+			if !ProviderFeatures[provider].Safeguards {
+				t.Fatalf("precondition: %s is expected to support safeguards", provider)
+			}
+			if !containsHeader(result, classifierBeta) {
+				t.Errorf("expected %q forwarded to %s, got %v", classifierBeta, provider, result)
+			}
+		}
+	})
 }
 
 // TestNetworkConfigBetaOverridesFlow proves the production sequence
@@ -1398,14 +1545,22 @@ func TestNetworkConfigBetaOverridesFlow(t *testing.T) {
 		allowedByDefaultPfx string
 	}
 	cases := []pCase{
-		{schemas.Anthropic, "interleaved-thinking-2025-05-14", AnthropicInterleavedThinkingBetaHeaderPrefix,
-			"prompt-caching-2024-07-31", "prompt-caching-"},
-		{schemas.Vertex, "mcp-client-2025-11-20", AnthropicMCPClientBetaHeaderPrefix,
-			"interleaved-thinking-2025-05-14", AnthropicInterleavedThinkingBetaHeaderPrefix},
-		{schemas.Bedrock, "files-api-2025-04-14", "files-api-",
-			"context-management-2025-06-27", AnthropicContextManagementBetaHeaderPrefix},
-		{schemas.Azure, "fast-mode-2026-02-01", AnthropicFastModeBetaHeaderPrefix,
-			"context-management-2025-06-27", AnthropicContextManagementBetaHeaderPrefix},
+		{
+			schemas.Anthropic, "interleaved-thinking-2025-05-14", AnthropicInterleavedThinkingBetaHeaderPrefix,
+			"prompt-caching-2024-07-31", "prompt-caching-",
+		},
+		{
+			schemas.Vertex, "mcp-client-2025-11-20", AnthropicMCPClientBetaHeaderPrefix,
+			"interleaved-thinking-2025-05-14", AnthropicInterleavedThinkingBetaHeaderPrefix,
+		},
+		{
+			schemas.Bedrock, "files-api-2025-04-14", "files-api-",
+			"context-management-2025-06-27", AnthropicContextManagementBetaHeaderPrefix,
+		},
+		{
+			schemas.Azure, "fast-mode-2026-02-01", AnthropicFastModeBetaHeaderPrefix,
+			"context-management-2025-06-27", AnthropicContextManagementBetaHeaderPrefix,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1463,7 +1618,7 @@ func TestNetworkConfigBetaOverridesFlow(t *testing.T) {
 				AnthropicBetaHeader: tc.allowedByDefault,
 			}
 			overrides := map[string]bool{tc.allowedByDefaultPfx: false}
-			got := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, providerExtra), tc.provider, overrides)
+			got := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, schemas.NewSecretVarMap(providerExtra)), tc.provider, overrides)
 			if len(got) != 0 {
 				t.Fatalf("expected override to drop %q from merged sources for %s, got %v", tc.allowedByDefault, tc.provider, got)
 			}
@@ -1493,6 +1648,40 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			}
 			if providerUtils.JSONFieldExists(result, "diagnostics") {
 				t.Errorf("expected diagnostics to be stripped for %s, got: %s", provider, string(result))
+			}
+		}
+	})
+
+	t.Run("safeguards_gated_via_feature_map", func(t *testing.T) {
+		// safeguards is the Claude Code auto-mode classifier request field —
+		// supported providers retain it for Sonnet 5 / Opus 4.7+ / Fable only.
+		const body = `{"model":"claude-opus-4-8","safeguards":{"check":"auto_mode"}}`
+		const haikuBody = `{"model":"claude-haiku-4-5","safeguards":{"check":"auto_mode"}}`
+		result, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Anthropic, "claude-opus-4-8")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !providerUtils.JSONFieldExists(result, "safeguards") {
+			t.Errorf("expected safeguards to be kept for Anthropic, got: %s", string(result))
+		}
+		// Anthropic direct is model-gated too: haiku is outside the auto-mode set.
+		result, err = StripUnsupportedFieldsFromRawBody([]byte(haikuBody), schemas.Anthropic, "claude-haiku-4-5")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if providerUtils.JSONFieldExists(result, "safeguards") {
+			t.Errorf("expected safeguards to be stripped for Anthropic on haiku, got: %s", string(result))
+		}
+		// Cloud surfaces retain safeguards on supported models with the required beta.
+		for _, provider := range []schemas.ModelProvider{schemas.Azure, schemas.Bedrock, schemas.BedrockMantle, schemas.Vertex} {
+			for _, b := range []string{body, haikuBody} {
+				result, err := StripUnsupportedFieldsFromRawBody([]byte(b), provider, "")
+				if err != nil {
+					t.Fatalf("unexpected error for %s: %v", provider, err)
+				}
+				if providerUtils.JSONFieldExists(result, "safeguards") != (b == body) {
+					t.Errorf("unexpected safeguards model gate on %s, got: %s", provider, string(result))
+				}
 			}
 		}
 	})
@@ -1899,6 +2088,52 @@ func TestStripUnsupportedAnthropicFields_ToolSearchGating(t *testing.T) {
 			t.Errorf("expected defer_loading to survive for Bedrock (ToolSearch=true via InvokeModel routing), got %v", req.Tools[0].DeferLoading)
 		}
 	})
+
+	t.Run("github_copilot_keeps_defer_loading", func(t *testing.T) {
+		// Copilot serves tool search without the beta header, so the body survives.
+		req := &AnthropicMessageRequest{
+			Model: "claude-opus-5.5",
+			Tools: []AnthropicTool{{Name: "search", DeferLoading: schemas.Ptr(true)}},
+		}
+		stripUnsupportedAnthropicFields(req, schemas.GithubCopilot, "claude-opus-5.5")
+		if req.Tools[0].DeferLoading == nil || !*req.Tools[0].DeferLoading {
+			t.Errorf("expected defer_loading to survive for GitHub Copilot, got %v", req.Tools[0].DeferLoading)
+		}
+	})
+}
+
+// TestToolSearchBetaHeaderPerProvider pins that GitHub Copilot serves tool search but answers
+// 400 "unsupported beta header(s): tool-search-tool-2025-10-19" to the header, whether Bifrost
+// derives it from defer_loading or the client (Claude Code) sends it.
+func TestToolSearchBetaHeaderPerProvider(t *testing.T) {
+	for provider, want := range map[schemas.ModelProvider]bool{
+		schemas.Anthropic:     true,
+		schemas.Vertex:        true,
+		schemas.GithubCopilot: false,
+	} {
+		t.Run(string(provider), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(nil, time.Time{})
+			AddMissingBetaHeadersToContext(ctx, &AnthropicMessageRequest{
+				Tools: []AnthropicTool{{Name: "search", DeferLoading: schemas.Ptr(true)}},
+			}, provider)
+			var derived []string
+			if extraHeaders, ok := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string); ok {
+				derived = extraHeaders[AnthropicBetaHeader]
+			}
+			if got := slices.Contains(derived, AnthropicToolSearchBetaHeader); got != want {
+				t.Errorf("derived from defer_loading = %v, want %v (headers %v)", got, want, derived)
+			}
+
+			forwarded := FilterBetaHeadersForProvider([]string{AnthropicToolSearchBetaHeader, AnthropicAdvancedToolUseBetaHeader}, provider)
+			if got := slices.Contains(forwarded, AnthropicToolSearchBetaHeader); got != want {
+				t.Errorf("client header forwarded = %v, want %v (got %v)", got, want, forwarded)
+			}
+			// Copilot serves tool search under advanced-tool-use, so that header must survive.
+			if provider == schemas.GithubCopilot && !slices.Contains(forwarded, AnthropicAdvancedToolUseBetaHeader) {
+				t.Errorf("advanced-tool-use must still be forwarded, got %v", forwarded)
+			}
+		})
+	}
 }
 
 // TestStripUnsupportedAnthropicFields_StrictGating covers the typed path for
@@ -2594,8 +2829,13 @@ func TestSupportsAdaptiveThinking(t *testing.T) {
 		{"claude-mythos-5", true},
 		{"claude-mythos-preview", true},
 		{"global.anthropic.claude-fable-5", true},
+		// Haiku 5+: adaptive is the only thinking-on mode.
+		{"claude-haiku-5-5", true},
+		{"anthropic.claude-haiku-5-5", true},
+		{"claude-haiku-5-5@default", true},
 		{"claude-opus-4-5-20241022", false},
 		{"claude-sonnet-4-5-20241022", false},
+		{"claude-haiku-4-5-20251001", false},
 		{"claude-haiku-4-6-20250514", false}, // haiku does not support adaptive
 		{"claude-haiku-4-7-20260401", false}, // haiku, not opus
 		{"claude-haiku-4-8-20260601", false}, // haiku, not opus
@@ -2678,6 +2918,41 @@ func TestIsSonnet5Plus(t *testing.T) {
 	}
 }
 
+// TestIsHaiku5Plus pins the Haiku 5 predicate. Haiku 5.5 shares the Sonnet 5+
+// request surface (adaptive-only thinking, temperature/top_p/top_k removed). The
+// "haiku-5" substring must NOT match "haiku-4-5" or "3-5-haiku".
+func TestIsHaiku5Plus(t *testing.T) {
+	tests := []struct {
+		model    string
+		expected bool
+	}{
+		{"claude-haiku-5-5", true},
+		{"Claude-Haiku-5-5", true},
+		{"claude-haiku-5.5", true},
+		{"anthropic.claude-haiku-5-5", true},
+		{"global.anthropic.claude-haiku-5-5", true},
+		{"claude-haiku-5-5@default", true},
+		{"databricks-claude-haiku-5-5", true},
+		// Must NOT match older Haikus or other families.
+		{"claude-haiku-4-5", false},
+		{"claude-haiku-4-5-20251001", false},
+		{"anthropic.claude-haiku-4-5-20251001-v1:0", false},
+		{"claude-3-5-haiku-20241022", false},
+		{"claude-sonnet-5-5", false},
+		{"claude-opus-5", false},
+		{"", false},
+		{"some-non-claude-model", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.model, func(t *testing.T) {
+			if got := IsHaiku5Plus(tt.model); got != tt.expected {
+				t.Errorf("IsHaiku5Plus(%q) = %v, want %v", tt.model, got, tt.expected)
+			}
+		})
+	}
+}
+
 // TestIsOpus5Plus pins the Opus 5 predicate. Opus 5 shares Opus 4.8's request
 // surface (adaptive-only thinking, temperature/top_p/top_k removed, fast mode,
 // effort, mid-conversation system). The "opus-5" substring must NOT match
@@ -2736,6 +3011,9 @@ func TestIsAdaptiveOnlyThinkingModel(t *testing.T) {
 		{"claude-fable-5", true},
 		{"claude-mythos-5", true},
 		{"claude-mythos-preview", true},
+		// Haiku 5+.
+		{"claude-haiku-5-5", true},
+		{"global.anthropic.claude-haiku-5-5", true},
 		// Adaptive-capable but NOT adaptive-only (budget_tokens still accepted).
 		{"claude-opus-4-6", false},
 		{"claude-sonnet-4-6", false},
@@ -2758,8 +3036,8 @@ func TestIsAdaptiveOnlyThinkingModel(t *testing.T) {
 }
 
 // TestSupportsFastMode pins the helper against Anthropic's fast-mode docs.
-// TestSupportsMidConversationSystem pins the helper against Anthropic docs:
-// available on the Anthropic API only, Opus 4.8+ only, no beta header required.
+// TestSupportsMidConversationSystem pins the helper: Anthropic API from Opus 4.8,
+// cloud hosts from Claude 5 (verified live), no beta header required.
 func TestSupportsMidConversationSystem(t *testing.T) {
 	tests := []struct {
 		provider schemas.ModelProvider
@@ -2772,11 +3050,16 @@ func TestSupportsMidConversationSystem(t *testing.T) {
 		{schemas.Anthropic, "claude-opus-4-8-20260601", true},
 		{schemas.Anthropic, "claude-opus-5", true},
 		{schemas.Anthropic, "claude-opus-5-20260601", true},
-		// Not supported: Bedrock and Vertex even with Opus 4.8 / Opus 5.
+		// Cloud hosts: Claude 5 only, not Opus 4.8.
 		{schemas.Bedrock, "global.anthropic.claude-opus-4-8", false},
 		{schemas.Vertex, "claude-opus-4-8", false},
-		{schemas.Bedrock, "global.anthropic.claude-opus-5", false},
-		{schemas.Vertex, "claude-opus-5", false},
+		{schemas.Bedrock, "global.anthropic.claude-opus-5", true},
+		{schemas.Vertex, "claude-opus-5", true},
+		{schemas.Azure, "claude-opus-5-5", true},
+		{schemas.BedrockMantle, "anthropic.claude-haiku-5-5", true},
+		{schemas.Vertex, "claude-sonnet-5", false},
+		{schemas.Bedrock, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", false},
+		{schemas.OpenRouter, "anthropic/claude-opus-5-5", false},
 		// Not supported: Anthropic but Opus 4.7 (feature is 4.8+ only).
 		{schemas.Anthropic, "claude-opus-4-7", false},
 		{schemas.Anthropic, "claude-opus-4.7-20260401", false},
@@ -2787,9 +3070,10 @@ func TestSupportsMidConversationSystem(t *testing.T) {
 		// Opus 4.8 and supports mid-conversation system messages.
 		{schemas.Anthropic, "claude-fable-5", true},
 		{schemas.Anthropic, "claude-mythos-5", true},
-		// Not supported off the Anthropic provider, even for Fable.
-		{schemas.Bedrock, "claude-fable-5", false},
-		{schemas.Vertex, "claude-fable-5", false},
+		// Fable on cloud hosts; Mythos stays Anthropic-only.
+		{schemas.Bedrock, "claude-fable-5", true},
+		{schemas.Vertex, "claude-fable-5", true},
+		{schemas.Vertex, "claude-mythos-5", false},
 		// Defensive cases.
 		{schemas.Anthropic, "", false},
 		{"", "claude-opus-4-8", false},
@@ -2843,11 +3127,103 @@ func TestSupportsFastMode(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.model, func(t *testing.T) {
-			got := schemas.ResolveModelCaps(schemas.Anthropic, tt.model).SupportsFastMode(DefaultSupportsFastMode(tt.model))
+			got := schemas.ResolveModelCaps(schemas.Anthropic, tt.model).SupportsFastMode(DefaultSupportsFastMode(schemas.Anthropic, tt.model))
 			if got != tt.expected {
 				t.Errorf("SupportsFastMode(schemas.Anthropic, %q) = %v, want %v", tt.model, got, tt.expected)
 			}
 		})
+	}
+}
+
+// TestDefaultSupportsFastModePerProvider pins the per-host model lists: the
+// Claude API serves Opus 4.6 / 4.7+, Vertex serves Claude Fable 5.2 only.
+// Source: https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/fast-mode
+func TestDefaultSupportsFastModePerProvider(t *testing.T) {
+	tests := []struct {
+		provider schemas.ModelProvider
+		model    string
+		want     bool
+	}{
+		{schemas.Vertex, "claude-fable-5-2", true},
+		{schemas.Vertex, "claude-fable-5-2@20261001", true},
+		{schemas.Vertex, "claude-fable-5.2", true},
+		{schemas.Vertex, "claude-fable-5-1", false},
+		{schemas.Vertex, "claude-fable-5", false},
+		{schemas.Vertex, "claude-opus-4-6", false},
+		{schemas.Vertex, "claude-opus-5", false},
+		{schemas.Anthropic, "claude-fable-5-2", false},
+		{schemas.Anthropic, "claude-opus-4-6", true},
+		{schemas.Bedrock, "claude-opus-4-7", true}, // model gate only; Bedrock's FastMode flag still strips it
+	}
+	for _, tt := range tests {
+		t.Run(string(tt.provider)+"/"+tt.model, func(t *testing.T) {
+			if got := DefaultSupportsFastMode(tt.provider, tt.model); got != tt.want {
+				t.Errorf("DefaultSupportsFastMode(%s, %q) = %v, want %v", tt.provider, tt.model, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestVertexFastMode drives speed:"fast" through the Vertex request builder on
+// both the typed and the raw-body path. Vertex keeps the field for Fable 5.2,
+// strips it for every other model, and never carries the fast-mode-* beta,
+// which Vertex does not use, even when the client sends it.
+func TestVertexFastMode(t *testing.T) {
+	betas := func(body []byte) []string {
+		var out []string
+		for _, v := range providerUtils.GetJSONField(body, "anthropic_beta").Array() {
+			out = append(out, v.String())
+		}
+		return out
+	}
+	build := func(t *testing.T, model string, raw bool) []byte {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{
+			AnthropicBetaHeader: {AnthropicFastModeBetaHeader},
+		})
+		req := &schemas.BifrostResponsesRequest{
+			Provider: schemas.Vertex,
+			Model:    model,
+			Input:    makeSimpleInput("hi"),
+			Params:   &schemas.ResponsesParameters{ExtraParams: map[string]interface{}{"speed": "fast"}},
+		}
+		if raw {
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+			req.RawRequestBody = []byte(`{"model":"` + model + `","speed":"fast","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
+		}
+		body, err := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{Provider: schemas.Vertex, Model: model})
+		if err != nil {
+			t.Fatalf("build: %v", err.Error.Message)
+		}
+		return body
+	}
+	for _, raw := range []bool{false, true} {
+		path := "typed"
+		if raw {
+			path = "raw"
+		}
+		t.Run(path+"/fable-5-2 keeps speed", func(t *testing.T) {
+			body := build(t, "claude-fable-5-2", raw)
+			if got := providerUtils.GetJSONField(body, "speed").String(); got != "fast" {
+				t.Fatalf("speed = %q, want fast; body=%s", got, body)
+			}
+			if slices.Contains(betas(body), AnthropicFastModeBetaHeader) {
+				t.Fatalf("fast-mode beta must not reach Vertex; body=%s", body)
+			}
+		})
+		t.Run(path+"/opus-4-6 strips speed", func(t *testing.T) {
+			body := build(t, "claude-opus-4-6", raw)
+			if providerUtils.JSONFieldExists(body, "speed") {
+				t.Fatalf("speed must be stripped for a model Vertex does not serve fast; body=%s", body)
+			}
+		})
+	}
+	if slices.Contains(FilterBetaHeadersForProvider([]string{AnthropicFastModeBetaHeader}, schemas.Vertex), AnthropicFastModeBetaHeader) {
+		t.Fatal("FilterBetaHeadersForProvider kept fast-mode beta for Vertex")
+	}
+	if !slices.Contains(FilterBetaHeadersForProvider([]string{AnthropicFastModeBetaHeader}, schemas.Anthropic), AnthropicFastModeBetaHeader) {
+		t.Fatal("FilterBetaHeadersForProvider dropped fast-mode beta for Anthropic")
 	}
 }
 
@@ -2881,6 +3257,9 @@ func TestSupportsEffortParameter(t *testing.T) {
 		{"claude-opus-4-5", true},
 		{"claude-opus-4.5-20251101", true},
 		{"claude-opus-4-5-20251101", true},
+		{"claude-haiku-5-5", true},
+		{"anthropic.claude-haiku-5-5", true},
+		{"claude-haiku-5-5@default", true},
 		// Bedrock + Vertex IDs for supported models keep the substring shape.
 		{"anthropic.claude-opus-4-8-v1", true},
 		{"anthropic.claude-opus-4-7-v1", true},
@@ -3107,6 +3486,385 @@ func TestStripUnsupportedFieldsFromRawBody_EffortGating(t *testing.T) {
 	}
 }
 
+// A kept output_config.effort snaps onto the model's ladder: Opus 4.5 takes
+// low/medium/high, Opus/Sonnet 4.6 add max, Opus 4.7+ add xhigh. Claude Code
+// defaults to xhigh, which a retargeted request carries onto older models.
+func TestStripUnsupportedFields_EffortLevelClamp(t *testing.T) {
+	tests := []struct {
+		model, effort, want string
+	}{
+		{"claude-opus-4-5", "xhigh", "high"},
+		{"claude-opus-4-5", "max", "high"},
+		{"claude-opus-4-5-20251101", "medium", "medium"},
+		{"claude-opus-4-6", "xhigh", "max"},
+		{"claude-sonnet-4-6", "max", "max"},
+		{"claude-opus-4-7", "xhigh", "xhigh"},
+		{"claude-opus-5-5", "max", "max"},
+		{"claude-haiku-5-5", "low", "low"},
+		{"claude-haiku-5-5", "xhigh", "xhigh"},
+		{"claude-haiku-5-5", "max", "max"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.model+"/"+tt.effort+"/raw", func(t *testing.T) {
+			body := []byte(`{"model":"` + tt.model + `","output_config":{"effort":"` + tt.effort + `"}}`)
+			out, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, tt.model)
+			if err != nil {
+				t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
+			}
+			if got := providerUtils.GetJSONField(out, "output_config.effort").String(); got != tt.want {
+				t.Errorf("output_config.effort = %q, want %q; body=%s", got, tt.want, out)
+			}
+		})
+		t.Run(tt.model+"/"+tt.effort+"/typed", func(t *testing.T) {
+			req := &AnthropicMessageRequest{Model: tt.model, OutputConfig: &AnthropicOutputConfig{Effort: new(tt.effort)}}
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, tt.model)
+			if req.OutputConfig == nil || req.OutputConfig.Effort == nil || *req.OutputConfig.Effort != tt.want {
+				t.Errorf("OutputConfig = %+v, want effort %q", req.OutputConfig, tt.want)
+			}
+		})
+	}
+
+	t.Run("datasheet_ladder_wins", func(t *testing.T) {
+		model := "claude-opus-4-5-ladder-override"
+		setOverride(t, model, schemas.ModelCapabilities{ReasoningEffortLevels: []string{"low", "medium", "high", "xhigh"}})
+		body := []byte(`{"model":"` + model + `","output_config":{"effort":"xhigh"}}`)
+		out, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+		if err != nil {
+			t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
+		}
+		if got := providerUtils.GetJSONField(out, "output_config.effort").String(); got != "xhigh" {
+			t.Errorf("output_config.effort = %q, want \"xhigh\" from the row's ladder; body=%s", got, out)
+		}
+	})
+}
+
+// TestStripUnsupportedFieldsFromRawBody_PerMessageOutputConfig pins the raw-passthrough
+// gate for per-message effort (messages[].output_config, beta
+// mid-conversation-output-config-2026-07-01). Claude Code 2.1.285 sends it on a
+// text-bearing role:"system" message alongside the top-level output_config; Vertex
+// rejects the nested field with "messages.1.output_config: Extra inputs are not
+// permitted". Off Anthropic direct (or on a model without per-turn effort) the nested
+// field is stripped, the message text and top-level effort survive, and an effort-only
+// system message (no content) is dropped whole because it carries nothing else.
+func TestStripUnsupportedFieldsFromRawBody_PerMessageOutputConfig(t *testing.T) {
+	claudeCodeBody := func(model string) string {
+		return `{"model":"` + model + `","max_tokens":1024,"output_config":{"effort":"medium"},"messages":[` +
+			`{"role":"user","content":[{"type":"text","text":"hi"}]},` +
+			`{"role":"system","content":[{"type":"text","text":"reminder"}],"output_config":{"effort":"medium"}},` +
+			`{"role":"user","content":[{"type":"text","text":"go on"}]}]}`
+	}
+	effortOnlyBody := func(model string) string {
+		return `{"model":"` + model + `","max_tokens":1024,"output_config":{"effort":"high"},"messages":[` +
+			`{"role":"user","content":[{"type":"text","text":"hi"}]},` +
+			`{"role":"system","content":[],"output_config":{"effort":"low"}},` +
+			`{"role":"assistant","content":[{"type":"text","text":"ok"}]},` +
+			`{"role":"system","content":"","output_config":{"effort":"low"}},` +
+			`{"role":"user","content":[{"type":"text","text":"go on"}]}]}`
+	}
+
+	tests := []struct {
+		name         string
+		provider     schemas.ModelProvider
+		model        string
+		body         string
+		wantKept     bool   // messages[].output_config forwarded verbatim
+		wantMessages string // expected messages array when stripped
+	}{
+		{
+			name: "vertex opus 5.5 claude code shape", provider: schemas.Vertex, model: "claude-opus-5-5", body: claudeCodeBody("claude-opus-5-5"),
+			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":[{"type":"text","text":"reminder"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
+		},
+		{
+			name: "vertex fable 5.1 claude code shape", provider: schemas.Vertex, model: "claude-fable-5-1", body: claudeCodeBody("claude-fable-5-1"),
+			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":[{"type":"text","text":"reminder"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
+		},
+		{
+			name: "vertex sonnet 5.5 claude code shape", provider: schemas.Vertex, model: "claude-sonnet-5-5", body: claudeCodeBody("claude-sonnet-5-5"),
+			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":[{"type":"text","text":"reminder"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
+		},
+		{
+			name: "bedrock opus 5.5 claude code shape", provider: schemas.Bedrock, model: "claude-opus-5-5", body: claudeCodeBody("claude-opus-5-5"),
+			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":[{"type":"text","text":"reminder"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
+		},
+		{
+			name: "vertex effort-only system messages dropped whole", provider: schemas.Vertex, model: "claude-opus-5-5", body: effortOnlyBody("claude-opus-5-5"),
+			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"assistant","content":[{"type":"text","text":"ok"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
+		},
+		{
+			name: "anthropic opus 4.8 lacks per-turn effort", provider: schemas.Anthropic, model: "claude-opus-4-8", body: claudeCodeBody("claude-opus-4-8"),
+			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":[{"type":"text","text":"reminder"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
+		},
+		{name: "anthropic opus 5.5 keeps per-message effort", provider: schemas.Anthropic, model: "claude-opus-5-5", body: claudeCodeBody("claude-opus-5-5"), wantKept: true},
+		{name: "anthropic opus 5.5 keeps effort-only system message", provider: schemas.Anthropic, model: "claude-opus-5-5", body: effortOnlyBody("claude-opus-5-5"), wantKept: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := StripUnsupportedFieldsFromRawBody([]byte(tt.body), tt.provider, tt.model)
+			if err != nil {
+				t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
+			}
+			wantTop := providerUtils.GetJSONField([]byte(tt.body), "output_config.effort").String()
+			if got := providerUtils.GetJSONField(out, "output_config.effort").String(); got != wantTop {
+				t.Errorf("top-level output_config.effort = %q, want %q; body=%s", got, wantTop, out)
+			}
+			gotMessages := providerUtils.GetJSONField(out, "messages").Raw
+			if tt.wantKept {
+				if want := providerUtils.GetJSONField([]byte(tt.body), "messages").Raw; gotMessages != want {
+					t.Errorf("messages changed on a supported pair:\n got %s\nwant %s", gotMessages, want)
+				}
+				return
+			}
+			if gotMessages != tt.wantMessages {
+				t.Errorf("messages:\n got %s\nwant %s", gotMessages, tt.wantMessages)
+			}
+		})
+	}
+}
+
+// TestStripUnsupportedFieldsFromRawBody_NoPerMessageWorkWithoutCandidates pins the hot
+// path: a long Claude Code conversation on a surface that strips per-message effort and
+// server-side fallback blocks (Vertex), where no message carries either. Both message
+// walks are skipped by byte prefilters, so the strip's allocation must not grow with the
+// number of messages. Before the prefilters each walk materialised every message
+// (gjson Array) on every request.
+func TestStripUnsupportedFieldsFromRawBody_NoPerMessageWorkWithoutCandidates(t *testing.T) {
+	build := func(turns int) []byte {
+		var b bytes.Buffer
+		b.WriteString(`{"model":"claude-opus-5-5","max_tokens":64,"output_config":{"effort":"medium"},"messages":[`)
+		for i := range turns {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`{"role":"user","content":[{"type":"text","text":"` + strings.Repeat("x", 200) + `"}]}`)
+		}
+		b.WriteString(`]}`)
+		return b.Bytes()
+	}
+	strip := func(body []byte) func() {
+		return func() {
+			if _, err := StripUnsupportedFieldsFromRawBody(body, schemas.Vertex, "claude-opus-5-5"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		}
+	}
+	small := memtest.AllocBytesPerOp(strip(build(50)))
+	large := memtest.AllocBytesPerOp(strip(build(400)))
+	t.Logf("strip allocation: %d B at 50 messages, %d B at 400", small, large)
+	if large > small+small/2 {
+		t.Fatalf("strip allocation grew with message count on a body with nothing to strip: %d B at 50 messages, %d B at 400", small, large)
+	}
+}
+
+// TestMayCarryPerMessageOutputConfig pins the byte prefilter as conservative: it may only
+// say "no" when no message can carry output_config. False positives are allowed (they fall
+// through to the gjson walk); a false negative would forward the field to Vertex.
+func TestMayCarryPerMessageOutputConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"no output_config anywhere", `{"messages":[{"role":"user","content":"hi"}]}`, false},
+		{"top-level only", `{"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`, false},
+		{"top-level only, whitespace", `{ "output_config" : {"effort":"high"}, "messages":[]}`, false},
+		{"mentioned inside a string value", `{"output_config":{"effort":"high"},"messages":[{"role":"user","content":"set \"output_config\" please"}]}`, false},
+		{"per-message, no top-level", `{"messages":[{"role":"system","content":[],"output_config":{"effort":"low"}}]}`, true},
+		{"per-message plus top-level", `{"output_config":{"effort":"high"},"messages":[{"role":"system","content":[],"output_config":{"effort":"low"}}]}`, true},
+		{"value exactly output_config (false positive)", `{"output_config":{},"messages":[{"role":"user","content":"output_config"}]}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mayCarryPerMessageOutputConfig([]byte(tc.body)); got != tc.want {
+				t.Fatalf("mayCarryPerMessageOutputConfig = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestStripUnsupportedFieldsFromRawBody_ToolChangeBlocks: tool_addition / tool_removal
+// blocks (and a replayed compaction block's tool_changes) belong to the mid-conversation
+// tool-changes beta. A surface without it (Vertex rejects "Input tag 'tool_addition' found
+// using 'type' does not match any of the expected tags") must not receive them, while the
+// surfaces that ship the beta get the messages byte-identical.
+func TestStripUnsupportedFieldsFromRawBody_ToolChangeBlocks(t *testing.T) {
+	const (
+		toolAddition = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"Skill","description":"d","input_schema":{"type":"object"}}}}`
+		toolRemoval  = `{"type":"tool_removal","tool":{"type":"tool_reference","name":"Old"}}`
+		userHi       = `{"role":"user","content":[{"type":"text","text":"hi"}]}`
+		userGoOn     = `{"role":"user","content":[{"type":"text","text":"go on"}]}`
+		assistantOk  = `{"role":"assistant","content":[{"type":"text","text":"ok"}]}`
+		reminder     = `{"type":"text","text":"reminder"}`
+	)
+	build := func(messages ...string) string {
+		return `{"model":"claude-opus-5-5","max_tokens":1024,"messages":[` + strings.Join(messages, ",") + `]}`
+	}
+	systemMsg := func(blocks ...string) string {
+		return `{"role":"system","content":[` + strings.Join(blocks, ",") + `]}`
+	}
+	compaction := func(withChanges bool) string {
+		changes := ""
+		if withChanges {
+			changes = `,"tool_changes":[` + toolAddition + `,` + toolRemoval + `]`
+		}
+		return `{"role":"assistant","content":[{"type":"compaction","content":"summary"` + changes + `}]}`
+	}
+
+	tests := []struct {
+		name     string
+		body     string
+		wantKept bool // messages forwarded byte-identical on a surface that ships the beta
+		want     string
+	}{
+		{
+			name: "claude code shape: text plus tool_addition",
+			body: build(userHi, systemMsg(reminder, toolAddition), userGoOn),
+			want: `[` + userHi + `,` + systemMsg(reminder) + `,` + userGoOn + `]`,
+		},
+		{
+			name: "tool_removal next to text",
+			body: build(userHi, systemMsg(toolRemoval, reminder), userGoOn),
+			want: `[` + userHi + `,` + systemMsg(reminder) + `,` + userGoOn + `]`,
+		},
+		{
+			name: "tool-change-only system messages are dropped whole",
+			body: build(userHi, systemMsg(toolAddition), assistantOk, systemMsg(toolRemoval, toolAddition), userGoOn),
+			want: `[` + userHi + `,` + assistantOk + `,` + userGoOn + `]`,
+		},
+		{
+			name: "compaction tool_changes removed, summary kept",
+			body: build(userHi, compaction(true), userGoOn),
+			want: `[` + userHi + `,` + compaction(false) + `,` + userGoOn + `]`,
+		},
+		{
+			name:     "plain system message untouched",
+			body:     build(userHi, systemMsg(reminder), userGoOn),
+			wantKept: true,
+		},
+		{
+			name:     "string-content system message untouched",
+			body:     build(userHi, `{"role":"system","content":"reminder"}`, userGoOn),
+			wantKept: true,
+		},
+		{
+			name:     "no tool-change blocks at all",
+			body:     build(userHi, assistantOk, userGoOn),
+			wantKept: true,
+		},
+	}
+
+	for _, p := range []struct {
+		provider schemas.ModelProvider
+		ships    bool
+	}{
+		{schemas.DeepSeek, false},
+		{schemas.Fireworks, false},
+		{schemas.Vertex, true},
+		{schemas.Bedrock, true},
+		{schemas.Azure, true},
+		{schemas.Anthropic, true},
+		{schemas.BedrockMantle, true},
+	} {
+		for _, tt := range tests {
+			t.Run(string(p.provider)+"/"+tt.name, func(t *testing.T) {
+				out, err := StripUnsupportedFieldsFromRawBody([]byte(tt.body), p.provider, "claude-opus-5-5")
+				if err != nil {
+					t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
+				}
+				got := providerUtils.GetJSONField(out, "messages").Raw
+				if p.ships || tt.wantKept {
+					if want := providerUtils.GetJSONField([]byte(tt.body), "messages").Raw; got != want {
+						t.Fatalf("messages changed:\n got %s\nwant %s", got, want)
+					}
+					return
+				}
+				if got != tt.want {
+					t.Fatalf("messages:\n got %s\nwant %s", got, tt.want)
+				}
+			})
+		}
+	}
+}
+
+// BenchmarkStripUnsupportedFieldsFromRawBody_ToolChangeBlocks measures the strip on a
+// 400-turn Claude Code body for a provider without the beta (DeepSeek): the common case (nothing to strip, which pays only
+// the byte prefilter) and one carrying a system message with a tool_addition block.
+func BenchmarkStripUnsupportedFieldsFromRawBody_ToolChangeBlocks(b *testing.B) {
+	build := func(withToolChange bool) []byte {
+		var buf bytes.Buffer
+		buf.WriteString(`{"model":"claude-opus-5-5","max_tokens":64,"messages":[`)
+		for i := range 400 {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if withToolChange && i == 200 {
+				buf.WriteString(`{"role":"system","content":[{"type":"text","text":"reminder"},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"Skill","input_schema":{"type":"object"}}}}]},`)
+			}
+			buf.WriteString(`{"role":"user","content":[{"type":"text","text":"` + strings.Repeat("x", 200) + `"}]}`)
+		}
+		buf.WriteString(`]}`)
+		return buf.Bytes()
+	}
+	for _, bc := range []struct {
+		name string
+		body []byte
+	}{
+		{"no tool-change blocks", build(false)},
+		{"one tool_addition block", build(true)},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := StripUnsupportedFieldsFromRawBody(bc.body, schemas.DeepSeek, "claude-opus-5-5"); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// TestMayCarryToolChangeBlocks pins the byte prefilter as conservative: it may only say
+// "no" when no message can carry a tool_addition / tool_removal block. False positives fall
+// through to the gjson walk; a false negative would forward the block to Vertex.
+func TestMayCarryToolChangeBlocks(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"plain conversation", `{"messages":[{"role":"user","content":"hi"}]}`, false},
+		{"tool_addition block", `{"messages":[{"role":"system","content":[{"type":"tool_addition"}]}]}`, true},
+		{"tool_removal block, whitespace", `{"messages":[{"role":"system","content":[{"type": "tool_removal"}]}]}`, true},
+		{"compaction tool_changes entry", `{"messages":[{"role":"assistant","content":[{"type":"compaction","tool_changes":[{"type":"tool_addition"}]}]}]}`, true},
+		{"mentioned inside a string value", `{"messages":[{"role":"user","content":"explain \"tool_addition\" blocks"}]}`, false},
+		{"tool_changes key without a change type", `{"messages":[{"role":"assistant","content":[{"type":"compaction","tool_changes":[]}]}]}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mayCarryToolChangeBlocks([]byte(tc.body)); got != tc.want {
+				t.Fatalf("mayCarryToolChangeBlocks = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestStripUnsupportedFieldsFromRawBody_ScopeTokenWithoutCacheControlScope: a "scope" key
+// elsewhere (here a tool input property) passes the byte prefilter but no block carries
+// cache_control.scope, so the detection pass must leave messages byte-identical.
+func TestStripUnsupportedFieldsFromRawBody_ScopeTokenWithoutCacheControlScope(t *testing.T) {
+	body := `{"model":"claude-opus-5-5","max_tokens":64,"messages":[` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"auth","input":{"scope":"repo"}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok","cache_control":{"type":"ephemeral"}}]}]}`
+	out, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Vertex, "claude-opus-5-5")
+	if err != nil {
+		t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
+	}
+	want := providerUtils.GetJSONField([]byte(body), "messages").Raw
+	if got := providerUtils.GetJSONField(out, "messages").Raw; got != want {
+		t.Fatalf("messages changed:\n got %s\nwant %s", got, want)
+	}
+}
+
 func TestAddMissingBetaHeadersToContext_TaskBudgets(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -3320,6 +4078,47 @@ func TestDiagnostics_ResponseRoundTrip(t *testing.T) {
 	}
 }
 
+// input_transformations (thinking-binding-controls-2026-08-01) lists the thinking blocks the
+// API dropped or let through. It survives the typed round trip: entries as sent, an empty
+// array as an empty array (the API's "nothing dropped", which clients check for), and an
+// absent field stays absent.
+func TestInputTransformations_ResponseRoundTrip(t *testing.T) {
+	cases := map[string]string{
+		"entries": `[{"type":"thinking_dropped","path":"messages.3.content.0","reason":"prefix_binding_mismatch"}]`,
+		"empty":   `[]`,
+		"absent":  ``,
+	}
+	for name, field := range cases {
+		t.Run(name, func(t *testing.T) {
+			raw := `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"hi"}]`
+			if field != "" {
+				raw += `,"input_transformations":` + field
+			}
+			raw += `}`
+			var resp AnthropicMessageResponse
+			if err := sonic.Unmarshal([]byte(raw), &resp); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			back := ToAnthropicResponsesResponse(ctx, resp.ToBifrostResponsesResponse(ctx))
+			out, err := sonic.Marshal(back)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			got := gjson.GetBytes(out, "input_transformations")
+			if field == "" {
+				if got.Exists() {
+					t.Fatalf("input_transformations = %s, want it absent; body=%s", got.Raw, out)
+				}
+				return
+			}
+			if got.Raw != field {
+				t.Fatalf("input_transformations = %q, want %q; body=%s", got.Raw, field, out)
+			}
+		})
+	}
+}
+
 func TestDiagnostics_ChatResponseRoundTrip(t *testing.T) {
 	// Chat path promotes the diagnostics opt-in on the request, so the response
 	// payload must round-trip too rather than be silently dropped.
@@ -3395,6 +4194,11 @@ func TestComputerUseGeneration(t *testing.T) {
 		{"global.anthropic.claude-opus-4-7", ComputerUseGen20251124},
 		{"global.anthropic.claude-sonnet-4-6", ComputerUseGen20251124},
 		{"global.anthropic.claude-haiku-4-5-20251001-v1:0", ComputerUseGen20250124},
+		// Opus 5.5 rejects every dated computer_* tool, so it resolves to the toolset.
+		{"claude-opus-5-5", ComputerUseGenToolset20260801},
+		{"claude-opus-5.5", ComputerUseGenToolset20260801},
+		{"claude-opus-5-5-20260901", ComputerUseGenToolset20260801},
+		{"global.anthropic.claude-opus-5-5", ComputerUseGenToolset20260801},
 	}
 	for _, tc := range cases {
 		t.Run(tc.model, func(t *testing.T) {
@@ -3403,6 +4207,23 @@ func TestComputerUseGeneration(t *testing.T) {
 				t.Errorf("ComputerUseGeneration(schemas.Anthropic, %q) = %q, want %q", tc.model, got, tc.want)
 			}
 		})
+	}
+}
+
+// The toolset replaced the dated computer_* tools on the Claude API and Google
+// Cloud only; AWS and Microsoft Foundry still serve computer_20251124 for the
+// same model, so the generation is scoped to the surface as well as the model.
+func TestComputerUseGeneration_ToolsetIsProviderScoped(t *testing.T) {
+	const model = "claude-opus-5-5"
+	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Vertex} {
+		if got := ComputerUseGeneration(schemas.ResolveModelCaps(provider, model)); got != ComputerUseGenToolset20260801 {
+			t.Errorf("%s: got %q, want the toolset — the dated tools are rejected there", provider, got)
+		}
+	}
+	for _, provider := range []schemas.ModelProvider{schemas.Bedrock, schemas.BedrockMantle, schemas.Azure} {
+		if got := ComputerUseGeneration(schemas.ResolveModelCaps(provider, model)); got != ComputerUseGen20251124 {
+			t.Errorf("%s: got %q, want computer_20251124 — that surface still serves it", provider, got)
+		}
 	}
 }
 
@@ -3421,6 +4242,10 @@ func TestNormalizedToolSpec(t *testing.T) {
 		{ComputerUseGen20250124, "computer", "computer_20250124", "computer"},
 		{ComputerUseGen20250124, "text_editor", "text_editor_20250124", "str_replace_editor"},
 		{ComputerUseGen20250124, "bash", "bash_20250124", "bash"},
+		// A toolset is named by its type alone; a name on the entry is a 400.
+		{ComputerUseGenToolset20260801, "computer", "computer_toolset_20260801", ""},
+		// Toolsets have no text_editor/bash members, so those stay on their own generation.
+		{ComputerUseGenToolset20260801, "bash", "bash_20250124", "bash"},
 		{ComputerUseGen20251124, "web_search", "", ""},
 		{ComputerUseGen20250124, "", "", ""},
 	}
@@ -3735,6 +4560,7 @@ func TestStripEmptyThinkingBlocks(t *testing.T) {
 	tests := []struct {
 		name          string
 		input         string
+		keepUnsigned  bool
 		wantUnchanged bool
 		wantMsgConts  []int // expected content-array length per message; -1 = string content, skip
 	}{
@@ -3754,10 +4580,56 @@ func TestStripEmptyThinkingBlocks(t *testing.T) {
 			wantMsgConts: []int{1},
 		},
 		{
-			// Blocks where thinking="" are also stripped — Anthropic rejects them with
-			// "each thinking block must contain thinking", even if the signature is valid.
-			name:         "strips block with empty thinking even if signature is non-empty",
-			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"abc123"}]}]}`,
+			// thinking.display "omitted" (default on Opus 4.7+ and Claude 5.x) returns signed blocks with empty text.
+			name:          "keeps signed block with empty thinking (display omitted)",
+			input:         `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"abc123"}]}]}`,
+			wantUnchanged: true,
+			wantMsgConts:  []int{1},
+		},
+		{
+			name: "keeps signed omitted block across a multi-turn replay",
+			input: `{"messages":[` +
+				`{"role":"user","content":"What is 27 * 453?"},` +
+				`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EpYBCkYIBxgCKkD..."},{"type":"text","text":"12231"}]},` +
+				`{"role":"user","content":"Now divide that by 9."}]}`,
+			wantUnchanged: true,
+			wantMsgConts:  []int{-1, 2, -1},
+		},
+		{
+			// Anthropic never omits the field; a signed block without it is a converter artifact (Gemini thought signature).
+			name:         "strips signed block with no thinking field",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"gemini-thought-sig"},{"type":"text","text":"hi"}]}]}`,
+			wantMsgConts: []int{1},
+		},
+		{
+			name:         "strips signed block with null thinking",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":null,"signature":"abc123"}]}]}`,
+			wantMsgConts: []int{0},
+		},
+		{
+			name:         "keepUnsigned: strips signed block with no thinking field",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"gemini-thought-sig"}]}]}`,
+			keepUnsigned: true,
+			wantMsgConts: []int{0},
+		},
+		{
+			name:          "keepUnsigned: keeps signed block with empty thinking",
+			input:         `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"abc123"}]}]}`,
+			keepUnsigned:  true,
+			wantUnchanged: true,
+			wantMsgConts:  []int{1},
+		},
+		{
+			name:          "keepUnsigned: keeps unsigned block with thinking text",
+			input:         `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"reasoning","signature":""}]}]}`,
+			keepUnsigned:  true,
+			wantUnchanged: true,
+			wantMsgConts:  []int{1},
+		},
+		{
+			name:         "keepUnsigned: still strips unsigned block with empty thinking",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":""}]}]}`,
+			keepUnsigned: true,
 			wantMsgConts: []int{0},
 		},
 		{
@@ -3799,7 +4671,7 @@ func TestStripEmptyThinkingBlocks(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, err := StripEmptyThinkingBlocks([]byte(tt.input))
+			out, err := StripEmptyThinkingBlocks([]byte(tt.input), tt.keepUnsigned)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -3835,6 +4707,329 @@ func TestStripEmptyThinkingBlocks(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkStripEmptyThinkingBlocks(b *testing.B) {
+	for _, bc := range []struct {
+		name string
+		body []byte
+	}{
+		{"no thinking", []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`)},
+		{"signed omitted thinking", []byte(`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"abc123"},{"type":"text","text":"hi"}]}]}`)},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := StripEmptyThinkingBlocks(bc.body, false); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// TestStripEmptyThinkingBlocks_AllocationScaling pins the allocation SHAPE of the
+// strip, not a byte count.
+//
+// The original implementation called sjson Delete once per stripped block, and each
+// of those reserialises the whole request body, so stripping N blocks from an S-byte
+// body allocated N*S. A production heap profile attributed 23.6% of every byte the
+// gateway had ever allocated to this one loop, all of it garbage: long agentic
+// conversations carry hundreds of unsigned thinking blocks in a multi-megabyte body.
+//
+// memtest compares allocation growth against input growth, so it fails on the
+// complexity class rather than on an absolute threshold that would encode this
+// machine and today's Go version. Measured on the real before/after: 13.6x vs 3.9x.
+func TestStripEmptyThinkingBlocks_AllocationScaling(t *testing.T) {
+	memtest.AssertAllocScaling(t, func(turns int) []byte {
+		var b bytes.Buffer
+		b.WriteString(`{"model":"claude-opus-4-8","messages":[`)
+		for i := range turns {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			// One unsigned thinking block (stripped) plus one text block carrying
+			// the bulk of the bytes (kept), so both N and the payload size scale.
+			b.WriteString(`{"role":"assistant","content":[`)
+			b.WriteString(`{"type":"thinking","thinking":"cross-provider reasoning","signature":""},`)
+			b.WriteString(`{"type":"text","text":"` + strings.Repeat("x", 500) + `"}]}`)
+		}
+		b.WriteString(`]}`)
+		return b.Bytes()
+	}, func(body []byte) {
+		if _, err := StripEmptyThinkingBlocks(body, false); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+// TestStripAutoInjectableTools_AllocationScaling covers the same rewrite shape on the
+// tools array: the loop deletes one code_execution tool per iteration, and N grows with
+// however many the client sent.
+func TestStripAutoInjectableTools_AllocationScaling(t *testing.T) {
+	memtest.AssertAllocScaling(t, func(tools int) []byte {
+		var b bytes.Buffer
+		// A web_search tool is what makes Anthropic auto-inject code_execution, which
+		// is the precondition for this function doing anything at all. It also keeps
+		// at least one tool un-stripped, avoiding the delete-the-whole-array fast path.
+		b.WriteString(`{"model":"claude-opus-4-8","tools":[{"type":"web_search_20260209","name":"web_search"}`)
+		for range tools {
+			b.WriteString(`,{"type":"code_execution_20250522","name":"code_execution","description":"`)
+			b.WriteString(strings.Repeat("d", 400))
+			b.WriteString(`"}`)
+		}
+		b.WriteString(`],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`)
+		return b.Bytes()
+	}, func(body []byte) {
+		if _, err := StripAutoInjectableTools(body); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+// TestRemapRawToolVersionsForProvider_AllocationScaling covers the tool-version remap,
+// which writes tools.N.type and tools.N.name one tool at a time.
+func TestRemapRawToolVersionsForProvider_AllocationScaling(t *testing.T) {
+	memtest.AssertAllocScaling(t, func(tools int) []byte {
+		var b bytes.Buffer
+		b.WriteString(`{"model":"claude-opus-4-8","tools":[`)
+		for i := range tools {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			// An outdated bash version, which NormalizedToolSpec remaps to
+			// bash_20250124, so every tool in the array triggers a write.
+			b.WriteString(`{"type":"bash_20241022","name":"wrong_name","description":"`)
+			b.WriteString(strings.Repeat("d", 400))
+			b.WriteString(`"}`)
+		}
+		b.WriteString(`],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`)
+		return b.Bytes()
+	}, func(body []byte) {
+		if _, err := RemapRawToolVersionsForProvider(body, schemas.Anthropic, "claude-opus-4-8"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+// TestApplyDefaultEagerInputStreamingToRawBody_AllocationScaling covers the
+// passthrough eager_input_streaming default, which marks every custom tool in
+// the request. Claude Code sends 50+ of them on Vertex and Bedrock.
+func TestApplyDefaultEagerInputStreamingToRawBody_AllocationScaling(t *testing.T) {
+	memtest.AssertAllocScaling(t, func(tools int) []byte {
+		var b bytes.Buffer
+		b.WriteString(`{"model":"claude-opus-4-8","tools":[`)
+		for i := range tools {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			// A custom tool with no eager_input_streaming, so every tool in the
+			// array triggers a write.
+			fmt.Fprintf(&b, `{"name":"tool_%d","input_schema":{"type":"object"},"description":"`, i)
+			b.WriteString(strings.Repeat("d", 400))
+			b.WriteString(`"}`)
+		}
+		b.WriteString(`],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`)
+		return b.Bytes()
+	}, func(body []byte) {
+		if _, err := ApplyDefaultEagerInputStreamingToRawBody(body, schemas.Vertex, "claude-opus-4-8"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+// TestStripUnsupportedFieldsFromRawBody_AllocationScaling covers the system-block
+// cache_control scope strip, whose loop walks every system block in the request.
+func TestStripUnsupportedFieldsFromRawBody_AllocationScaling(t *testing.T) {
+	memtest.AssertAllocScaling(t, func(blocks int) []byte {
+		var b bytes.Buffer
+		b.WriteString(`{"model":"claude-sonnet-4-5","system":[`)
+		for i := range blocks {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`{"type":"text","text":"`)
+			b.WriteString(strings.Repeat("s", 400))
+			b.WriteString(`","cache_control":{"type":"ephemeral","scope":"organization"}}`)
+		}
+		b.WriteString(`],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`)
+		return b.Bytes()
+	}, func(body []byte) {
+		// Bedrock gates PromptCachingScope off, which is what makes the strip run.
+		if _, err := StripUnsupportedFieldsFromRawBody(body, schemas.Bedrock, "claude-sonnet-4-5"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+// betaHeaderTestProviders is every provider the beta-header gating knows about, derived
+// from ProviderFeatures rather than hardcoded.
+//
+// A hardcoded list silently goes stale: a provider added to ProviderFeatures would not be
+// exercised, and a header only that provider allows through FilterBetaHeadersForProvider
+// would look uncovered and get wrongly excused in notEmittedByRequestGating. Reading the
+// map means a new provider is covered the day it is added.
+func betaHeaderTestProviders() []schemas.ModelProvider {
+	out := make([]schemas.ModelProvider, 0, len(ProviderFeatures))
+	for provider := range ProviderFeatures {
+		out = append(out, provider)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// betaHeaderCorpus is the shared set of request bodies exercising every beta-header
+// signal. Shared so TestEveryBetaHeaderIsCoveredByTheCorpus can assert it reaches every
+// declared header, which is what keeps a newly added header from going unasserted.
+func betaHeaderCorpus() map[string]string {
+	const model = "claude-opus-4-8"
+	return map[string]string{
+		"bare request": `{"model":"` + model + `","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+
+		// --- the two messages-derived signals, which are the ones the gjson scan recovers ---
+		"scoped cache_control in message block":                      `{"model":"` + model + `","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","scope":"organization"}}]}]}`,
+		"unscoped cache_control in message block (must NOT trigger)": `{"model":"` + model + `","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]}`,
+		// gjson's Exists() is `Type != Null || len(Raw) != 0`, so an explicit null is
+		// present-but-null and reports true, while a missing key reports false. Typed
+		// decoding puts nil in *string for both. Without an explicit null check the raw
+		// path injects a prompt-caching-scope beta header the typed path never would.
+		"explicit null scope in message block (must NOT trigger)": `{"model":"` + model + `","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","scope":null}}]}]}`,
+		// Same present-but-null shape on the other signal. These already agree (gjson
+		// .String() and a Go string field both yield ""), so this pins that agreement.
+		"explicit null source type in message block (must NOT trigger)": `{"model":"` + model + `","messages":[{"role":"user","content":[{"type":"document","source":{"type":null}}]}]}`,
+		"file source in message block":                                  `{"model":"` + model + `","messages":[{"role":"user","content":[{"type":"document","source":{"type":"file","file_id":"file_123"}}]}]}`,
+		"base64 source in message block (must NOT trigger)":             `{"model":"` + model + `","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}}]}]}`,
+		"both message signals at once":                                  `{"model":"` + model + `","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","scope":"organization"}},{"type":"document","source":{"type":"file","file_id":"file_123"}}]}]}`,
+		"signals on a later message, not the first":                     `{"model":"` + model + `","messages":[{"role":"user","content":[{"type":"text","text":"one"}]},{"role":"assistant","content":[{"type":"text","text":"two"}]},{"role":"user","content":[{"type":"document","source":{"type":"file","file_id":"file_9"}}]}]}`,
+		"string content messages are skipped":                           `{"model":"` + model + `","messages":[{"role":"user","content":"plain string"}]}`,
+		// Per-message effort is a sibling of content on the message itself, not a block
+		// field, so it is read before the content-array gate; the effort-only form has an
+		// empty content array and a string-content system message may carry it too.
+		"per-message output_config.effort on an effort-only system message":   `{"model":"claude-opus-5-5","output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"},{"role":"system","content":[],"output_config":{"effort":"low"}}]}`,
+		"per-message output_config.effort on a string-content system message": `{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"},{"role":"system","content":"be brief","output_config":{"effort":"low"}}]}`,
+		// Mid-conversation tool changes (#8207): a by-reference block needs the tool-changes
+		// beta; a by-value tool_definition (on the block, or recorded in a compaction block's
+		// tool_changes) additionally needs inline-tools.
+		"tool_removal by reference on a system message":                 `{"model":"claude-sonnet-5-5","tools":[{"name":"t","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"t"}}]}]}`,
+		"tool_addition with an inline tool_definition":                  `{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"t","input_schema":{"type":"object"}}}}]}]}`,
+		"compaction tool_changes with an inline tool_definition":        `{"model":"claude-sonnet-5-5","messages":[{"role":"assistant","content":[{"type":"compaction","content":"summary","tool_changes":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"t","input_schema":{"type":"object"}}}}]}]},{"role":"user","content":"hi"}]}`,
+		"compaction tool_changes by reference only (no inline beta)":    `{"model":"claude-sonnet-5-5","tools":[{"name":"t","input_schema":{"type":"object"}}],"messages":[{"role":"assistant","content":[{"type":"compaction","content":"summary","tool_changes":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"t"}}]}]},{"role":"user","content":"hi"}]}`,
+		"tool_addition inline definition with strict and defer_loading": `{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"t","input_schema":{"type":"object"},"strict":true,"defer_loading":true}}}]}]}`,
+		"compaction tool_changes inline definition with strict":         `{"model":"claude-sonnet-5-5","messages":[{"role":"assistant","content":[{"type":"compaction","content":"summary","tool_changes":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"t","input_schema":{"type":"object"},"strict":true}}}]}]},{"role":"user","content":"hi"}]}`,
+		"tool_addition inline mcp_toolset definition":                   `{"model":"claude-sonnet-5-5","mcp_servers":[{"type":"url","url":"https://mcp.example.com","name":"calendar"}],"messages":[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"mcp_toolset","mcp_server_name":"calendar"}}}]}]}`,
+		"per-message output_config without effort (must NOT trigger)":   `{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"},{"role":"system","content":[],"output_config":{"effort":null}}]}`,
+		"no messages field at all":                                      `{"model":"` + model + `","max_tokens":64}`,
+
+		// --- scope found elsewhere; the messages branch must not double-add or mask it ---
+		"scoped cache_control in system": `{"model":"` + model + `","system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral","scope":"organization"}}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"scoped cache_control on a tool": `{"model":"` + model + `","tools":[{"name":"t","description":"d","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","scope":"organization"}}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"scope in system AND messages":   `{"model":"` + model + `","system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral","scope":"organization"}}],"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","scope":"organization"}}]}]}`,
+
+		// --- top-level signals: these still go through the decode, so they guard the
+		//     "drop messages before decoding" half of the change ---
+		"computer use tool":                    `{"model":"` + model + `","tools":[{"type":"computer_20250124","name":"computer"}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"computer use tool (newer generation)": `{"model":"` + model + `","tools":[{"type":"computer_20251124","name":"computer"}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"advisor tool":                         `{"model":"` + model + `","tools":[{"type":"advisor_20260301","name":"advisor"}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"safeguards (dangerous tool use)":      `{"model":"claude-sonnet-5","safeguards":[{"type":"opaque","payload":"x"}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"native server-side fallbacks":         `{"model":"` + model + `","fallbacks":[{"model":"claude-haiku-4-5"}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"default fallback routing":             `{"model":"claude-opus-5","fallbacks":"default","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"strict tool":                          `{"model":"` + model + `","tools":[{"name":"t","input_schema":{"type":"object"},"strict":true}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"defer_loading tool":                   `{"model":"` + model + `","tools":[{"name":"t","input_schema":{"type":"object"},"defer_loading":true}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"input_examples tool":                  `{"model":"` + model + `","tools":[{"name":"t","input_schema":{"type":"object"},"input_examples":[{"a":1}]}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"allowed_callers tool":                 `{"model":"` + model + `","tools":[{"name":"t","input_schema":{"type":"object"},"allowed_callers":["assistant"]}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"eager_input_streaming":                `{"model":"` + model + `","tools":[{"name":"t","input_schema":{"type":"object"},"eager_input_streaming":true}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"context_management compact":           `{"model":"` + model + `","context_management":{"edits":[{"type":"compact_20260112"}]},"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"context_management clear":             `{"model":"` + model + `","context_management":{"edits":[{"type":"clear_tool_uses_20250919"}]},"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"mcp_servers":                          `{"model":"` + model + `","mcp_servers":[{"type":"url","url":"https://example.com","name":"s"}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"thinking enabled":                     `{"model":"` + model + `","thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"speed":                                `{"model":"` + model + `","speed":"fast","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"output_config task_budget":            `{"model":"` + model + `","output_config":{"task_budget":{"type":"tokens","value":100}},"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"output_format":                        `{"model":"` + model + `","output_format":{"type":"json_schema","schema":{"type":"object"}},"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"diagnostics":                          `{"model":"` + model + `","diagnostics":{"cache":true},"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+		"fallback_credit_token":                `{"model":"` + model + `","fallback_credit_token":"tok_1","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
+
+		// thinking.display:"updates" is read off the decoded top-level thinking object, so it
+		// agrees across both paths by construction; the corpus pins that and its negatives.
+		"thinking display updates":                         `{"model":"claude-opus-5-5","thinking":{"type":"adaptive","display":"updates"},"messages":[{"role":"user","content":"hi"}]}`,
+		"thinking display updates on enabled":              `{"model":"claude-opus-4-6","thinking":{"type":"enabled","budget_tokens":1024,"display":"updates"},"messages":[{"role":"user","content":"hi"}]}`,
+		"thinking display summarized (must NOT trigger)":   `{"model":"claude-opus-5-5","thinking":{"type":"adaptive","display":"summarized"},"messages":[{"role":"user","content":"hi"}]}`,
+		"thinking display updates but disabled (must NOT)": `{"model":"claude-opus-4-6","thinking":{"type":"disabled","display":"updates"},"messages":[{"role":"user","content":"hi"}]}`,
+
+		// thinking.block_binding is read off the same decoded thinking object.
+		"thinking block binding":                         `{"model":"claude-opus-5-5","thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}},"messages":[{"role":"user","content":"hi"}]}`,
+		"thinking block binding but disabled (must NOT)": `{"model":"claude-opus-4-6","thinking":{"type":"disabled","block_binding":{"prefix_mismatch_behavior":"drop_block"}},"messages":[{"role":"user","content":"hi"}]}`,
+
+		// --- everything at once, to catch ordering/dedup divergence ---
+		"kitchen sink": `{"model":"` + model + `","thinking":{"type":"enabled","budget_tokens":1024},` +
+			`"tools":[{"type":"computer_20250124","name":"computer"},{"name":"t","input_schema":{"type":"object"},"strict":true,"defer_loading":true,"input_examples":[{"a":1}],"allowed_callers":["assistant"],"eager_input_streaming":true}],` +
+			`"context_management":{"edits":[{"type":"compact_20260112"},{"type":"clear_thinking_20251015"}]},` +
+			`"mcp_servers":[{"type":"url","url":"https://example.com","name":"s"}],` +
+			`"output_format":{"type":"json_schema","schema":{"type":"object"}},"diagnostics":{"cache":true},` +
+			`"system":[{"type":"text","text":"sys"}],` +
+			`"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","scope":"organization"}},{"type":"document","source":{"type":"file","file_id":"file_1"}}]}]}`,
+	}
+}
+
+// TestAddMissingBetaHeadersFromRawBody_MatchesTypedPath is the safety net for replacing
+// the raw-body probe-unmarshal with a gjson scan.
+//
+// BuildAnthropicResponsesRequestBody used to decode the entire request into an
+// AnthropicMessageRequest purely to decide which anthropic-beta headers to inject, then
+// throw the struct away. On a long agentic conversation that decode expands the messages
+// array several-fold into structs; a production heap profile had it holding ~526 MB live.
+// AddMissingBetaHeadersToContextFromRawBody drops the messages array before decoding and
+// recovers the two signals the gating actually reads from it via gjson.
+//
+// Getting that wrong is not a performance bug, it is a hard 400 from Anthropic (either a
+// header for an unsupported feature, or a missing header for a used one). So this asserts
+// the two paths agree exactly, header-for-header, across every signal and several
+// providers — rather than asserting that the new scan looks correct.
+func TestAddMissingBetaHeadersFromRawBody_MatchesTypedPath(t *testing.T) {
+	bodies := betaHeaderCorpus()
+
+	providers := betaHeaderTestProviders()
+
+	// headersVia runs one path and returns the anthropic-beta headers it put on a fresh context.
+	headersVia := func(t *testing.T, apply func(ctx *schemas.BifrostContext) error) []string {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(nil, time.Time{})
+		if err := apply(ctx); err != nil {
+			t.Fatalf("applying beta headers failed: %v", err)
+		}
+		extraHeaders, ok := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+		if !ok {
+			return nil
+		}
+		got := append([]string(nil), extraHeaders[AnthropicBetaHeader]...)
+		sort.Strings(got)
+		return got
+	}
+
+	for name, body := range bodies {
+		for _, provider := range providers {
+			t.Run(fmt.Sprintf("%s/%s", name, provider), func(t *testing.T) {
+				raw := []byte(body)
+
+				// The pre-change behaviour: full decode, then the typed entry point.
+				want := headersVia(t, func(ctx *schemas.BifrostContext) error {
+					var req AnthropicMessageRequest
+					if err := sonic.Unmarshal(raw, &req); err != nil {
+						t.Fatalf("corpus body is not a decodable AnthropicMessageRequest: %v", err)
+					}
+					return AddMissingBetaHeadersToContext(ctx, &req, provider)
+				})
+
+				got := headersVia(t, func(ctx *schemas.BifrostContext) error {
+					return AddMissingBetaHeadersToContextFromRawBody(ctx, raw, provider)
+				})
+
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("raw-body path disagrees with the typed path.\nraw:   %v\ntyped: %v\nbody:  %s",
+						got, want, body)
+				}
+			})
+		}
 	}
 }
 
@@ -3889,7 +5084,7 @@ func TestFastMode_StreamingForwardsSpeed(t *testing.T) {
 func TestAccumulateResponsesUsage_BillsWebSearch(t *testing.T) {
 	usage := &schemas.ResponsesResponseUsage{}
 	billed := &schemas.BifrostLLMUsage{}
-	accumulateAnthropicResponsesUsage(usage, billed, &AnthropicUsage{
+	accumulateResponsesUsageFromStruct(usage, billed, &AnthropicUsage{
 		InputTokens:   105,
 		OutputTokens:  6039,
 		ServerToolUse: &AnthropicServerToolUseUsage{WebSearchRequests: 2},
@@ -3906,6 +5101,12 @@ func TestAccumulateResponsesUsage_BillsWebSearch(t *testing.T) {
 	}
 	if got := *billed.CompletionTokensDetails.NumSearchQueries; got != 2 {
 		t.Fatalf("billed usage NumSearchQueries = %d, want 2", got)
+	}
+	if got := usage.ToolUsage.WebSearch.NumRequests; got != 2 {
+		t.Fatalf("response usage ToolUsage web search = %d, want 2", got)
+	}
+	if got := billed.ToolUsage.WebSearch.NumRequests; got != 2 {
+		t.Fatalf("billed usage ToolUsage web search = %d, want 2", got)
 	}
 }
 
@@ -3943,6 +5144,9 @@ func TestToBifrostChatResponse_ForwardsWebSearchAndInferenceGeo(t *testing.T) {
 	}
 	if got := *result.Usage.CompletionTokensDetails.NumSearchQueries; got != 3 {
 		t.Fatalf("chat usage NumSearchQueries = %d, want 3", got)
+	}
+	if result.Usage.ToolUsage == nil || result.Usage.ToolUsage.WebSearch == nil || result.Usage.ToolUsage.WebSearch.NumRequests != 3 {
+		t.Fatalf("chat usage ToolUsage = %+v, want web_search.num_requests 3", result.Usage.ToolUsage)
 	}
 	if result.InferenceGeo == nil || *result.InferenceGeo != "us" {
 		t.Fatalf("inference_geo not forwarded; got %v", result.InferenceGeo)
@@ -4024,7 +5228,7 @@ func TestResponsesStream_TerminalChunkCarriesServedModifiers(t *testing.T) {
 			usageToProcess = event.Message.Usage
 		}
 		if usageToProcess != nil {
-			accumulateAnthropicResponsesUsage(usage, billed, usageToProcess)
+			accumulateResponsesUsageFromStruct(usage, billed, usageToProcess)
 			if usageToProcess.Speed != nil {
 				servedSpeed = usageToProcess.Speed
 			}
@@ -4142,9 +5346,11 @@ func TestMidConversationToolChangesBetaHeaderRouting(t *testing.T) {
 	}{
 		{schemas.Anthropic, true},
 		{schemas.BedrockMantle, true},
-		{schemas.Bedrock, false},
-		{schemas.Vertex, false},
-		{schemas.Azure, false},
+		{schemas.Bedrock, true},
+		{schemas.Vertex, true},
+		{schemas.Azure, true},
+		{schemas.DeepSeek, false},
+		{schemas.Fireworks, false},
 	} {
 		t.Run(string(tc.provider), func(t *testing.T) {
 			t.Parallel()
@@ -4244,7 +5450,7 @@ func TestHandleAnthropicResponsesStream_PreservesEncodedPath(t *testing.T) {
 	}
 	requestURL := server.URL + "/model/" + url.PathEscape(encodedARNModel) + "/invoke-with-response-stream"
 
-	stream, bifrostErr := HandleAnthropicResponsesStream(ctx, &fasthttp.Client{DisablePathNormalizing: true}, requestURL, jsonData,
+	stream, bifrostErr := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{DisablePathNormalizing: true}), requestURL, jsonData,
 		map[string]string{}, nil, 30, nil, false, false, schemas.Bedrock,
 		truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
 	if bifrostErr != nil {
@@ -4273,7 +5479,7 @@ func TestHandleAnthropicChatCompletionStreaming_PreservesEncodedPath(t *testing.
 	}
 	requestURL := server.URL + "/model/" + url.PathEscape(encodedARNModel) + "/invoke-with-response-stream"
 
-	stream, bifrostErr := HandleAnthropicChatCompletionStreaming(ctx, &fasthttp.Client{DisablePathNormalizing: true}, requestURL, jsonData,
+	stream, bifrostErr := HandleAnthropicChatCompletionStreaming(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{DisablePathNormalizing: true}), requestURL, jsonData,
 		map[string]string{}, nil, 30, nil, false, false, schemas.Bedrock,
 		truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
 	if bifrostErr != nil {
@@ -4281,4 +5487,1283 @@ func TestHandleAnthropicChatCompletionStreaming_PreservesEncodedPath(t *testing.
 	}
 	collectTruncationChunks(t, stream)
 	assertEncodedPathPreserved(t, rec.get())
+}
+
+// Automatic beta injection follows the strip gate and existing header policies.
+func TestSafeguardsBetaGatesAndOverrides(t *testing.T) {
+	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Bedrock, schemas.BedrockMantle, schemas.Vertex, schemas.Azure, schemas.DeepSeek} {
+		for _, model := range []string{"claude-opus-4-8", "claude-haiku-4-5"} {
+			for _, present := range []bool{false, true} {
+				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+				req := &AnthropicMessageRequest{Model: model}
+				if present {
+					req.Safeguards = json.RawMessage(`{}`)
+				}
+				stripUnsupportedAnthropicFields(req, provider, model)
+				if err := AddMissingBetaHeadersToContext(ctx, req, provider); err != nil {
+					t.Fatal(err)
+				}
+				got := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), provider)
+				want := present && model == "claude-opus-4-8" && provider != schemas.DeepSeek
+				if slices.Contains(got, AnthropicDangerousToolUseBetaHeader) != want {
+					t.Fatalf("%s/%s present=%v: %v", provider, model, present, got)
+				}
+			}
+		}
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{AnthropicBetaHeader: {AnthropicDangerousToolUseBetaHeader, AnthropicCompactionBetaHeader}})
+	req := &AnthropicMessageRequest{Model: "claude-opus-4-8", Safeguards: json.RawMessage(`{}`)}
+	for range 2 {
+		if err := AddMissingBetaHeadersToContext(ctx, req, schemas.Bedrock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), schemas.Bedrock)
+	if len(got) != 2 {
+		t.Fatalf("beta deduplication lost existing headers: %v", got)
+	}
+	got = FilterBetaHeadersForProvider(got, schemas.Bedrock, map[string]bool{AnthropicDangerousToolUseBetaHeaderPrefix: false})
+	if slices.Contains(got, AnthropicDangerousToolUseBetaHeader) || !slices.Contains(got, AnthropicCompactionBetaHeader) {
+		t.Fatalf("explicit override not respected: %v", got)
+	}
+}
+
+func TestSafeguardsStreamHandler(t *testing.T) {
+	const update = `{"type":"safeguards_update","safeguard_results":[{"id":"sg_1","verdict":"allow"}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(AnthropicBetaHeader) != AnthropicDangerousToolUseBetaHeader {
+			t.Errorf("missing beta on wire: %q", r.Header.Get(AnthropicBetaHeader))
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, frame := range []string{ptMsgStart(), update, `{"type":"future_unknown_event","safeguard_results":[]}`, ptMsgEnd()[0], ptMsgEnd()[1]} {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", gjson.Get(frame, "type").String(), frame)
+		}
+	}))
+	defer server.Close()
+	for _, raw := range []bool{false, true} {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		body, buildErr := BuildAnthropicResponsesRequestBody(ctx, &schemas.BifrostResponsesRequest{
+			Provider: schemas.Anthropic, Model: "claude-opus-4-8", Input: makeSimpleInput("hi"),
+			Params: &schemas.ResponsesParameters{ExtraParams: map[string]interface{}{"safeguards": json.RawMessage(`{}`)}},
+		}, AnthropicRequestBuildConfig{Provider: schemas.Anthropic, IsStreaming: true})
+		if buildErr != nil {
+			t.Fatal(buildErr)
+		}
+		stream, err := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{}), server.URL, body, nil, nil, 30, nil, false, raw, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updates := 0
+		for _, chunk := range collectTruncationChunks(t, stream) {
+			if chunk.BifrostError != nil {
+				t.Fatal(chunk.BifrostError)
+			}
+			response := chunk.BifrostResponsesStreamResponse
+			if response == nil {
+				continue
+			}
+			if response.Type == schemas.ResponsesStreamResponseTypeProviderRawEvent {
+				t.Fatal("unknown event forwarded")
+			}
+			if response.Type == schemas.ResponsesStreamResponseTypeSafeguardsUpdate {
+				updates++
+				if raw && response.ExtraFields.RawResponse != update {
+					t.Fatalf("raw frame lost: %v", response.ExtraFields.RawResponse)
+				}
+				out := ToAnthropicResponsesStreamResponse(ctx, response)
+				if len(out) != 1 || string(out[0].SafeguardResults) != `[{"id":"sg_1","verdict":"allow"}]` {
+					t.Fatalf("typed update lost: %#v", out)
+				}
+			}
+		}
+		if updates != 1 {
+			t.Fatalf("raw=%v: got %d updates", raw, updates)
+		}
+	}
+}
+
+// TestResponsesStreamRawKeepsEveryUpstreamEvent: with raw capture on, the raw record (each chunk's
+// raw in chunk order, a blank line apart, as the stream accumulator joins it for the log) holds every
+// upstream event. Off the Anthropic routes message_delta makes no chunk of its own, so its frame,
+// which carries stop_reason, usage and safeguard_results, rides ahead of message_stop; every held
+// frame here comes right before message_stop, so this record is in upstream order
+// (TestResponsesStreamRawHeldFrameOrder covers a held frame followed by a chunk with its own). On them
+// a chunk's raw is echoed to the client as one SSE event, so every chunk keeps exactly one frame and a
+// frame that makes no chunk (an event Bifrost does not know) stays out of the record.
+func TestResponsesStreamRawKeepsEveryUpstreamEvent(t *testing.T) {
+	const unknown = `{"type":"future_unknown_event"}`
+	frames := []string{
+		`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":4,"output_tokens":1}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		unknown,
+		`{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"safeguard_results":[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"toolu_1":{"type":"evaluated","outcome":"not_flagged"}}}}]},"usage":{"output_tokens":20}}`,
+		`{"type":"message_stop"}`,
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, frame := range frames {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", gjson.Get(frame, "type").String(), frame)
+		}
+	}))
+	defer server.Close()
+	body := []byte(`{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+
+	for _, tc := range []struct {
+		name, integration string
+		raw               bool
+	}{
+		{"go sdk", "", true},
+		{"bedrock route", "bedrock", true},
+		{"anthropic route", "anthropic", true},
+		{"capture off", "bedrock", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if tc.integration != "" {
+				ctx.SetValue(schemas.BifrostContextKeyIntegrationType, tc.integration)
+			}
+			stream, err := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{}), server.URL, body, nil, nil, 30, nil, false, tc.raw, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record []string
+			for _, chunk := range collectTruncationChunks(t, stream) {
+				if chunk.BifrostError != nil {
+					t.Fatal(chunk.BifrostError)
+				}
+				response := chunk.BifrostResponsesStreamResponse
+				if response == nil || response.ExtraFields.RawResponse == nil {
+					continue
+				}
+				raw, ok := response.ExtraFields.RawResponse.(string)
+				if !ok {
+					t.Fatalf("raw is %T, want string", response.ExtraFields.RawResponse)
+				}
+				// A single event declares its format; several in one chunk declare none.
+				several := strings.Contains(raw, "\n\n")
+				if several == (response.ExtraFields.RawResponseFormat != "") {
+					t.Fatalf("format %q on raw %s", response.ExtraFields.RawResponseFormat, raw)
+				}
+				if several && tc.integration == "anthropic" {
+					t.Fatalf("an Anthropic route chunk carries several frames: %s", raw)
+				}
+				record = append(record, raw)
+			}
+			if !tc.raw {
+				if len(record) != 0 {
+					t.Fatalf("raw captured with capture off: %v", record)
+				}
+				return
+			}
+			want := frames
+			if tc.integration == "anthropic" {
+				want = slices.DeleteFunc(slices.Clone(frames), func(f string) bool { return f == unknown })
+			}
+			if got, wantRecord := strings.Join(record, "\n\n"), strings.Join(want, "\n\n"); got != wantRecord {
+				t.Fatalf("raw record:\n%s\nwant:\n%s", got, wantRecord)
+			}
+		})
+	}
+}
+
+// TestResponsesStreamRawHeldFrameOrder pins where a held frame goes when a chunk with its own frame
+// arrives first. A chunk keeps exactly its own frame so raw text plugins can edit it, so off the
+// Anthropic routes an event Bifrost does not know is held past the ping that follows it and goes
+// out on the closing chunk. On the Anthropic routes nothing is held and the event stays out.
+func TestResponsesStreamRawHeldFrameOrder(t *testing.T) {
+	const (
+		start   = `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":4,"output_tokens":1}}}`
+		unknown = `{"type":"future_unknown_event"}`
+		ping    = `{"type":"ping"}`
+		delta   = `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}`
+		stop    = `{"type":"message_stop"}`
+	)
+	frames := []string{start, unknown, ping, delta, stop}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, frame := range frames {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", gjson.Get(frame, "type").String(), frame)
+		}
+	}))
+	defer server.Close()
+	body := []byte(`{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+
+	for _, tc := range []struct {
+		name, integration string
+		want              []string
+	}{
+		{"go sdk", "", []string{start, ping, unknown, delta, stop}},
+		{"bedrock route", "bedrock", []string{start, ping, unknown, delta, stop}},
+		{"anthropic route", "anthropic", []string{start, ping, delta, stop}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if tc.integration != "" {
+				ctx.SetValue(schemas.BifrostContextKeyIntegrationType, tc.integration)
+			}
+			stream, err := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{}), server.URL, body, nil, nil, 30, nil, false, true, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record []string
+			for _, chunk := range collectTruncationChunks(t, stream) {
+				if chunk.BifrostError != nil {
+					t.Fatal(chunk.BifrostError)
+				}
+				response := chunk.BifrostResponsesStreamResponse
+				if response == nil || response.ExtraFields.RawResponse == nil {
+					continue
+				}
+				raw := response.ExtraFields.RawResponse.(string)
+				// A chunk with its own frame keeps exactly that frame, so raw text plugins can edit it.
+				if raw == ping && response.ExtraFields.RawResponseFormat == "" {
+					t.Fatalf("the ping chunk lost its single-frame format")
+				}
+				record = append(record, raw)
+			}
+			if got, want := strings.Join(record, "\n\n"), strings.Join(tc.want, "\n\n"); got != want {
+				t.Fatalf("raw record:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+}
+
+func TestStripUnsupportedAnthropicFieldsSafeguards(t *testing.T) {
+	mk := func(model string) *AnthropicMessageRequest {
+		var req AnthropicMessageRequest
+		if err := sonic.Unmarshal([]byte(`{"model":"`+model+`","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"safeguards":{"check":"auto_mode"}}`), &req); err != nil {
+			t.Fatalf("unmarshal request: %v", err)
+		}
+		return &req
+	}
+
+	req := mk("claude-opus-4-8")
+	stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-8")
+	out, err := sonic.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	if !gjson.GetBytes(out, "safeguards").Exists() {
+		t.Errorf("expected safeguards to be kept for Anthropic, got: %s", string(out))
+	}
+
+	// Anthropic direct is still model-gated: Haiku is outside the auto-mode model
+	// set, so the field is stripped rather than sent to a model that refuses it.
+	req = mk("claude-haiku-4-5")
+	stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-haiku-4-5")
+	out, err = sonic.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	if gjson.GetBytes(out, "safeguards").Exists() {
+		t.Errorf("expected safeguards to be stripped for Anthropic on haiku, got: %s", string(out))
+	}
+
+	for _, provider := range []schemas.ModelProvider{schemas.Azure, schemas.Bedrock, schemas.BedrockMantle, schemas.Vertex} {
+		for _, model := range []string{"claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5"} {
+			req := mk(model)
+			stripUnsupportedAnthropicFields(req, provider, model)
+			out, err := sonic.Marshal(req)
+			if err != nil {
+				t.Fatalf("marshal request for %s/%s: %v", provider, model, err)
+			}
+			if gjson.GetBytes(out, "safeguards").Exists() != (model != "claude-haiku-4-5") {
+				t.Errorf("unexpected safeguards model gate on %s/%s, got: %s", provider, model, string(out))
+			}
+		}
+	}
+}
+
+// notEmittedByRequestGating records beta headers that AddMissingBetaHeadersToContext
+// cannot produce from a request body, with the reason. Everything else must be exercised
+// by the corpus in TestAddMissingBetaHeadersFromRawBody_MatchesTypedPath.
+var notEmittedByRequestGating = map[string]string{
+	"AnthropicMCPClientBetaHeaderDeprecated": "superseded version constant kept for inbound matching; " +
+		"gating emits AnthropicMCPClientBetaHeader",
+	"AnthropicContext1MBetaHeader":      "opted into via network config or passthrough headers, not derived from the request body",
+	"AnthropicRedactThinkingBetaHeader": "opted into via network config or passthrough headers, not derived from the request body",
+	"AnthropicSkillsBetaHeader":         "opted into via network config or passthrough headers, not derived from the request body",
+	"AnthropicOAuthBetaHeader":          "added by setKeyAuth for a workload identity bearer, not derived from the request body",
+}
+
+// TestEveryBetaHeaderIsCoveredByTheCorpus makes a newly added beta header loud.
+//
+// The equivalence corpus is only as good as its coverage: a header added next quarter with
+// no corpus entry would be asserted by nothing, and the raw-body path could stop emitting
+// it silently. This enumerates every Anthropic*BetaHeader constant in the package and
+// requires each to be either produced by the corpus or explicitly recorded as
+// not-gating-emitted with a reason.
+//
+// Prefix constants are excluded: they are matching helpers for FilterBetaHeadersForProvider,
+// not values that gating emits.
+func TestEveryBetaHeaderIsCoveredByTheCorpus(t *testing.T) {
+	// 1. Every header value the corpus puts ON THE WIRE, across every provider.
+	//
+	// Deliberately measured after MergeBetaHeaders + FilterBetaHeadersForProvider rather
+	// than off the context. The gating computing a header is not the same as the request
+	// carrying it: the filter can drop a value the provider does not support. Stopping at the context
+	// would pass for a header that is computed correctly and then silently discarded
+	// before req.Header.Set(AnthropicBetaHeader, ...) in anthropic.go.
+	providers := betaHeaderTestProviders()
+	emitted := map[string]bool{}
+	for _, body := range betaHeaderCorpus() {
+		for _, provider := range providers {
+			ctx := schemas.NewBifrostContext(nil, time.Time{})
+			if err := AddMissingBetaHeadersToContextFromRawBody(ctx, []byte(body), provider); err != nil {
+				continue
+			}
+			// The exact pipeline anthropic.go runs before setting the header.
+			for _, h := range FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), provider) {
+				emitted[h] = true
+			}
+		}
+	}
+	if len(emitted) == 0 {
+		t.Fatal("the corpus put no beta headers on the wire at all, so this test is measuring nothing")
+	}
+
+	// 2. Every beta-header constant declared in the package.
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, ".", func(fi os.FileInfo) bool {
+		return !strings.HasSuffix(fi.Name(), "_test.go")
+	}, 0)
+	if err != nil {
+		t.Fatalf("parsing package: %v", err)
+	}
+	constRe := regexp.MustCompile(`^Anthropic[A-Za-z0-9]*BetaHeader[A-Za-z0-9]*$`)
+	declared := map[string]string{} // ident -> value
+	for _, pkg := range pkgs {
+		for _, file := range pkg.Files {
+			for _, decl := range file.Decls {
+				gen, ok := decl.(*ast.GenDecl)
+				if !ok || gen.Tok != token.CONST {
+					continue
+				}
+				for _, spec := range gen.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, name := range vs.Names {
+						if !constRe.MatchString(name.Name) || i >= len(vs.Values) {
+							continue
+						}
+						lit, ok := vs.Values[i].(*ast.BasicLit)
+						if !ok || lit.Kind != token.STRING {
+							continue
+						}
+						declared[name.Name] = strings.Trim(lit.Value, `"`)
+					}
+				}
+			}
+		}
+	}
+	if len(declared) == 0 {
+		t.Fatal("found no Anthropic*BetaHeader constants; the scan has broken")
+	}
+
+	var uncovered []string
+	for ident, value := range declared {
+		switch {
+		case ident == "AnthropicBetaHeader":
+			continue // the HTTP header name, not a beta value
+		case strings.HasSuffix(ident, "Prefix"):
+			continue // matcher for FilterBetaHeadersForProvider, never emitted
+		case emitted[value]:
+			continue
+		}
+		if _, excused := notEmittedByRequestGating[ident]; excused {
+			continue
+		}
+		uncovered = append(uncovered, fmt.Sprintf("  %s = %q", ident, value))
+	}
+	sort.Strings(uncovered)
+
+	if len(uncovered) > 0 {
+		t.Errorf("%d beta header(s) never reach the wire from any corpus entry:\n%s\n\n"+
+			"Either add a request body to betaHeaderCorpus() that triggers it (which also puts it "+
+			"under the raw-vs-typed equivalence assertion), or record it in "+
+			"notEmittedByRequestGating with the reason it cannot come from a request body.\n\n"+
+			"A header that IS gated but never survives FilterBetaHeadersForProvider for any "+
+			"provider is dead code on the request path, and shows up here the same way.",
+			len(uncovered), strings.Join(uncovered, "\n"))
+	}
+}
+
+// TestBetaGatingNeverReadsDroppedFields makes dropping messages and tools safe by
+// construction instead of by vigilance.
+//
+// AddMissingBetaHeadersToContextFromRawBody deletes betaProbeDroppedFields from the body
+// before decoding, so on that path req.Messages is nil, and every tool has had its bulk
+// fields (input_schema, description) stripped. Everything the
+// gating needs from them arrives as anthropicMessageBetaSignals. If someone adds a beta
+// header gated on a new tool or message field and reads it off req directly, the typed
+// path emits the header and the raw path silently does not — a passthrough request quietly
+// loses it.
+//
+// The equivalence test catches that only when the corpus happens to contain a triggering
+// body, and TestEveryBetaHeaderIsCoveredByTheCorpus can be silenced by an entry in
+// notEmittedByRequestGating. This closes that gap at the source: the gating simply may not
+// reference the dropped fields, so forgetting a signal is a compile-time-shaped failure
+// rather than a behavioural one nobody notices.
+func TestBetaGatingNeverReadsDroppedFields(t *testing.T) {
+	// json field name -> Go struct field on AnthropicMessageRequest.
+	// Checked on the source slice, not on `forbidden`: the tool bulk fields below are
+	// added unconditionally, so a length check after them can never fire and an emptied
+	// betaProbeDroppedFields would silently stop being covered.
+	if len(betaProbeDroppedFields) == 0 {
+		t.Fatal("betaProbeDroppedFields is empty; this guard would stop covering the dropped message fields")
+	}
+	forbidden := map[string]string{}
+	for _, field := range betaProbeDroppedFields {
+		forbidden[strings.ToUpper(field[:1])+field[1:]] = field
+	}
+	// Tool bulk fields are stripped from every tool before the probe decode, so the
+	// gating must not read them either. Go field names for the json keys.
+	for goName, jsonName := range map[string]string{"InputSchema": "input_schema", "Description": "description"} {
+		forbidden[goName] = jsonName
+	}
+
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, ".", func(fi os.FileInfo) bool {
+		return !strings.HasSuffix(fi.Name(), "_test.go")
+	}, 0)
+	if err != nil {
+		t.Fatalf("parsing package: %v", err)
+	}
+
+	var violations []string
+	found := false
+	for _, pkg := range pkgs {
+		for _, file := range pkg.Files {
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Name.Name != "addMissingBetaHeadersToContext" || fn.Body == nil {
+					continue
+				}
+				found = true
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					sel, ok := n.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					recv, ok := sel.X.(*ast.Ident)
+					if !ok || (recv.Name != "req" && recv.Name != "tool") {
+						return true
+					}
+					if jsonName, bad := forbidden[sel.Sel.Name]; bad {
+						violations = append(violations, fmt.Sprintf(
+							"  %s reads %s.%s at %s (%q is removed on the raw-body path)",
+							fn.Name.Name, recv.Name, sel.Sel.Name, fset.Position(sel.Pos()), jsonName))
+					}
+					return true
+				})
+			}
+		}
+	}
+	if !found {
+		t.Fatal("addMissingBetaHeadersToContext not found; this guard has broken and is asserting nothing")
+	}
+
+	sort.Strings(violations)
+	if len(violations) > 0 {
+		t.Errorf("the beta-header gating reads a field that the raw-body path removes before "+
+			"decoding, so the raw and typed paths will disagree:\n%s\n\n"+
+			"For a messages field: add it to anthropicMessageBetaSignals and compute it in BOTH "+
+			"scanMessagesForBetaSignals (typed) and scanRawMessagesForBetaSignals (gjson).\n"+
+			"For a tool field: remove it from betaProbeStrippedToolFields so the probe keeps it.",
+			strings.Join(violations, "\n"))
+	}
+}
+
+// signalFieldsAssignedIn returns the anthropicMessageBetaSignals fields a function sets.
+func signalFieldsAssignedIn(t *testing.T, fnName string) map[string]bool {
+	t.Helper()
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, ".", func(fi os.FileInfo) bool {
+		return !strings.HasSuffix(fi.Name(), "_test.go")
+	}, 0)
+	if err != nil {
+		t.Fatalf("parsing package: %v", err)
+	}
+	assigned := map[string]bool{}
+	found := false
+	for _, pkg := range pkgs {
+		for _, file := range pkg.Files {
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Name.Name != fnName || fn.Body == nil {
+					continue
+				}
+				found = true
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					assign, ok := n.(*ast.AssignStmt)
+					if !ok {
+						return true
+					}
+					for _, lhs := range assign.Lhs {
+						sel, ok := lhs.(*ast.SelectorExpr)
+						if !ok {
+							continue
+						}
+						if recv, ok := sel.X.(*ast.Ident); ok && recv.Name == "signals" {
+							assigned[sel.Sel.Name] = true
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("%s not found; this guard has broken and is asserting nothing", fnName)
+	}
+	return assigned
+}
+
+// TestTypedAndRawSignalScansStayInLockstep closes the last way a stale signal list can
+// silently lose a beta header.
+//
+// TestBetaGatingNeverReadsDroppedFields stops the gating reading req.Tools/req.Messages
+// directly, so every value must arrive as a signal. That leaves one gap: adding a signal
+// to the TYPED scan and forgetting the RAW one. The typed path would then emit the header
+// and the raw path would not, which is invisible unless the corpus happens to contain a
+// body that triggers it — and TestEveryBetaHeaderIsCoveredByTheCorpus can be silenced via
+// notEmittedByRequestGating.
+//
+// Requiring both scans to populate the identical field set makes that impossible to miss,
+// independent of any corpus.
+//
+// Tools are deliberately absent here: they are no longer reduced to signals at all. The
+// raw path keeps the tools array and strips only input_schema and description from each
+// tool, so there is no list of needed tool fields that can go stale.
+func TestTypedAndRawSignalScansStayInLockstep(t *testing.T) {
+	for _, pair := range []struct{ typed, raw string }{
+		{"scanMessagesForBetaSignals", "scanRawMessagesForBetaSignals"},
+	} {
+		typed := signalFieldsAssignedIn(t, pair.typed)
+		raw := signalFieldsAssignedIn(t, pair.raw)
+		if len(typed) == 0 {
+			t.Errorf("%s sets no signals at all; the guard is measuring nothing", pair.typed)
+			continue
+		}
+		for field := range typed {
+			if !raw[field] {
+				t.Errorf("%s sets signals.%s but %s does not: the typed path would emit the "+
+					"beta header and the raw (passthrough) path would silently not. Add the "+
+					"equivalent gjson check to %s.", pair.typed, field, pair.raw, pair.raw)
+			}
+		}
+		for field := range raw {
+			if !typed[field] {
+				t.Errorf("%s sets signals.%s but %s does not: the raw path would emit the beta "+
+					"header and the typed path would silently not. Add the equivalent check to %s.",
+					pair.raw, field, pair.typed, pair.typed)
+			}
+		}
+	}
+}
+
+// TestEveryOutboundPathSetsBetaHeadersIdentically stops the streaming and unary request
+// builders drifting apart on beta headers.
+//
+// anthropic.go builds outbound requests in several places — unary chat, streaming chat,
+// unary responses, streaming responses — and each sets anthropic-beta with its own copy of
+// the same three lines. Copies drift: a fix applied to the unary path and not the streaming
+// one means streaming requests silently go out with a different beta set, which surfaces as
+// a feature working on one call shape and not the other.
+//
+// Rather than trust that they match, this extracts every block that sets the header and
+// requires them to be textually identical.
+func TestEveryOutboundPathSetsBetaHeadersIdentically(t *testing.T) {
+	source, err := os.ReadFile("anthropic.go")
+	if err != nil {
+		t.Fatalf("reading anthropic.go: %v", err)
+	}
+	lines := strings.Split(string(source), "\n")
+
+	// Each site is the `if betaHeaders := ...` guard plus its Set/else/Del body.
+	var blocks []string
+	var at []int
+	for i, line := range lines {
+		if !strings.Contains(line, "FilterBetaHeadersForProvider(MergeBetaHeaders(") {
+			continue
+		}
+		end := i
+		// end+1, not end: the body reads lines[end] AFTER incrementing, so a matching
+		// call inside the final few lines of the file would index one past the slice.
+		for end+1 < len(lines) && end < i+6 {
+			end++
+			if strings.TrimSpace(lines[end]) == "}" {
+				break
+			}
+		}
+		var b strings.Builder
+		for _, l := range lines[i : end+1] {
+			b.WriteString(strings.TrimSpace(l))
+			b.WriteByte('\n')
+		}
+		blocks = append(blocks, b.String())
+		at = append(at, i+1)
+	}
+
+	if len(blocks) < 2 {
+		t.Fatalf("found %d beta-header blocks in anthropic.go; expected several (unary and "+
+			"streaming, chat and responses). The guard has broken, or the call was renamed.", len(blocks))
+	}
+
+	for i := 1; i < len(blocks); i++ {
+		if blocks[i] != blocks[0] {
+			t.Errorf("the beta-header block at anthropic.go:%d differs from the one at "+
+				"anthropic.go:%d, so these request paths can send different anthropic-beta "+
+				"values for the same request.\n\nfirst:\n%s\ndiffering:\n%s",
+				at[i], at[0], blocks[0], blocks[i])
+		}
+	}
+	t.Logf("%d outbound beta-header blocks, all identical (lines %v)", len(blocks), at)
+}
+
+// TestRawPathWithCallerBetaHeadersMatchesTypedPath covers prefix suppression.
+//
+// When the caller supplies its own anthropic-beta, betaHeaderPrefixExists suppresses every
+// derived header sharing a prefix with it. Both paths must reach the same answer: the raw
+// path decodes a body whose tools have been stripped of input_schema and description, the
+// typed path decodes them whole, and neither difference may change which headers survive.
+// Checked for every corpus body and provider.
+//
+// A divergence here means the bet is wrong: some tool-derived header whose prefix the
+// caller did not claim is emitted by the typed path and lost by the raw one.
+func TestRawPathWithCallerBetaHeadersMatchesTypedPath(t *testing.T) {
+	// A caller header that claims one unrelated prefix, so most derived headers are still
+	// eligible. This is the adversarial case: if dropping tools loses anything, it shows here.
+	callerBeta := []string{AnthropicContext1MBetaHeader}
+
+	for name, body := range betaHeaderCorpus() {
+		for _, provider := range betaHeaderTestProviders() {
+			t.Run(fmt.Sprintf("%s/%s", name, provider), func(t *testing.T) {
+				raw := []byte(body)
+
+				headersOf := func(apply func(ctx *schemas.BifrostContext) error) []string {
+					ctx := schemas.NewBifrostContext(nil, time.Time{})
+					ctx.SetValue(schemas.BifrostContextKeyExtraHeaders,
+						map[string][]string{AnthropicBetaHeader: callerBeta})
+					if err := apply(ctx); err != nil {
+						t.Fatalf("applying beta headers: %v", err)
+					}
+					extra, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+					got := append([]string(nil), extra[AnthropicBetaHeader]...)
+					sort.Strings(got)
+					return got
+				}
+
+				want := headersOf(func(ctx *schemas.BifrostContext) error {
+					var req AnthropicMessageRequest
+					if err := sonic.Unmarshal(raw, &req); err != nil {
+						t.Fatalf("corpus body is not decodable: %v", err)
+					}
+					return AddMissingBetaHeadersToContext(ctx, &req, provider)
+				})
+				got := headersOf(func(ctx *schemas.BifrostContext) error {
+					return AddMissingBetaHeadersToContextFromRawBody(ctx, raw, provider)
+				})
+
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("with a caller-supplied anthropic-beta the raw path drops tools and "+
+						"disagrees with the typed path.\nraw:   %v\ntyped: %v\nbody:  %s",
+						got, want, body)
+				}
+			})
+		}
+	}
+}
+
+// TestBetaProbeNeverMutatesTheOutboundBody is the blast-radius check on stripping
+// input_schema and description.
+//
+// Those fields are removed only from a local copy used for the probe decode. If the strip
+// ever reached the body that goes upstream, every tool would arrive at Anthropic with no
+// schema and no description: tool calling would break outright, on every request, for
+// every passthrough client. That is a far worse failure than the memory it saves, so it is
+// asserted rather than assumed.
+func TestBetaProbeNeverMutatesTheOutboundBody(t *testing.T) {
+	body := []byte(`{"model":"claude-opus-4-8","tools":[` +
+		`{"type":"custom","name":"lookup","description":"Look something up",` +
+		`"input_schema":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}},` +
+		`{"type":"computer_20250124","name":"computer","description":"Use the computer",` +
+		`"input_schema":{"type":"object"}}` +
+		`],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`)
+
+	// Byte-for-byte snapshot: aliasing bugs show up as in-place edits, not just as a
+	// different length.
+	original := append([]byte(nil), body...)
+
+	for _, provider := range betaHeaderTestProviders() {
+		ctx := schemas.NewBifrostContext(nil, time.Time{})
+		if err := AddMissingBetaHeadersToContextFromRawBody(ctx, body, provider); err != nil {
+			t.Fatalf("%s: %v", provider, err)
+		}
+		if !bytes.Equal(body, original) {
+			t.Fatalf("%s: the probe mutated the caller's body in place.\ngot:  %s\nwant: %s",
+				provider, body, original)
+		}
+	}
+
+	// Belt and braces: the fields the probe strips are still present and intact.
+	for i, want := range []string{"Look something up", "Use the computer"} {
+		if got := providerUtils.GetJSONField(body, fmt.Sprintf("tools.%d.description", i)).String(); got != want {
+			t.Errorf("tools.%d.description = %q, want %q", i, got, want)
+		}
+		if !providerUtils.JSONFieldExists(body, fmt.Sprintf("tools.%d.input_schema", i)) {
+			t.Errorf("tools.%d.input_schema was removed from the outbound body", i)
+		}
+	}
+	if got := providerUtils.GetJSONField(body, "tools.0.input_schema.properties.q.type").String(); got != "string" {
+		t.Errorf("the nested schema was altered: tools.0.input_schema.properties.q.type = %q, want \"string\"", got)
+	}
+}
+
+// TestAddMissingBetaHeaders_PerMessageEffortInjectsMidConversationOutputConfig: a
+// per-message output_config.effort (Pi's mid-conversation effort override) is gated by
+// beta mid-conversation-output-config-2026-07-01. Bifrost derives beta headers from the
+// request body on both the typed and the raw-body path, so the header must be injected
+// on both, and only when the per-message field is present.
+func TestAddMissingBetaHeaders_PerMessageEffortInjectsMidConversationOutputConfig(t *testing.T) {
+	const want = "mid-conversation-output-config-2026-07-01"
+	withoutOverride := `{"model":"claude-opus-5-5","max_tokens":128,"output_config":{"effort":"high"},` +
+		`"messages":[{"role":"user","content":"Say hello."}]}`
+
+	t.Run("typed path", func(t *testing.T) {
+		var req AnthropicMessageRequest
+		if err := schemas.Unmarshal([]byte(perMessageEffortPiBody), &req); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if err := AddMissingBetaHeadersToContext(ctx, &req, schemas.Anthropic); err != nil {
+			t.Fatalf("AddMissingBetaHeadersToContext: %v", err)
+		}
+		merged := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), schemas.Anthropic)
+		if !slices.Contains(merged, want) {
+			t.Fatalf("typed path did not inject %q for a per-message output_config.effort; got %v", want, merged)
+		}
+	})
+
+	t.Run("raw-body path", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if err := AddMissingBetaHeadersToContextFromRawBody(ctx, []byte(perMessageEffortPiBody), schemas.Anthropic); err != nil {
+			t.Fatalf("AddMissingBetaHeadersToContextFromRawBody: %v", err)
+		}
+		merged := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), schemas.Anthropic)
+		if !slices.Contains(merged, want) {
+			t.Fatalf("raw-body path did not inject %q for a per-message output_config.effort; got %v", want, merged)
+		}
+	})
+
+	t.Run("not injected without the per-message field", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if err := AddMissingBetaHeadersToContextFromRawBody(ctx, []byte(withoutOverride), schemas.Anthropic); err != nil {
+			t.Fatalf("AddMissingBetaHeadersToContextFromRawBody: %v", err)
+		}
+		merged := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), schemas.Anthropic)
+		if slices.Contains(merged, want) {
+			t.Fatalf("%q injected although no message carries output_config: %v", want, merged)
+		}
+	})
+}
+
+// TestAddMissingBetaHeaders_ToolChangesInjectBetas (#8207): tool_addition / tool_removal
+// blocks derive mid-conversation-tool-changes-2026-07-01 from the body; a by-value
+// tool_definition (on the block or inside a compaction block's tool_changes) additionally
+// derives inline-tools-2026-09-15. Both paths (typed and raw body) must agree, and the
+// headers must not appear for a body without the blocks.
+func TestAddMissingBetaHeaders_ToolChangesInjectBetas(t *testing.T) {
+	corpus := betaHeaderCorpus()
+	cases := []struct {
+		name       string
+		body       string
+		wantChange bool
+		wantInline bool
+	}{
+		{"by-reference removal", corpus["tool_removal by reference on a system message"], true, false},
+		{"inline definition", corpus["tool_addition with an inline tool_definition"], true, true},
+		{"compaction tool_changes inline definition", corpus["compaction tool_changes with an inline tool_definition"], true, true},
+		{"compaction tool_changes by reference", corpus["compaction tool_changes by reference only (no inline beta)"], true, false},
+		{"no tool changes", corpus["bare request"], false, false},
+	}
+	check := func(t *testing.T, merged []string, wantChange, wantInline bool) {
+		t.Helper()
+		if got := slices.Contains(merged, AnthropicMidConversationToolChangesBetaHeader); got != wantChange {
+			t.Errorf("%s present=%v, want %v; got %v", AnthropicMidConversationToolChangesBetaHeader, got, wantChange, merged)
+		}
+		if got := slices.Contains(merged, AnthropicInlineToolsBetaHeader); got != wantInline {
+			t.Errorf("%s present=%v, want %v; got %v", AnthropicInlineToolsBetaHeader, got, wantInline, merged)
+		}
+	}
+	for _, tc := range cases {
+		if tc.body == "" {
+			t.Fatalf("corpus entry for %q missing", tc.name)
+		}
+		t.Run(tc.name+"/typed", func(t *testing.T) {
+			var req AnthropicMessageRequest
+			if err := schemas.Unmarshal([]byte(tc.body), &req); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if err := AddMissingBetaHeadersToContext(ctx, &req, schemas.Anthropic); err != nil {
+				t.Fatalf("AddMissingBetaHeadersToContext: %v", err)
+			}
+			check(t, FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), schemas.Anthropic), tc.wantChange, tc.wantInline)
+		})
+		t.Run(tc.name+"/raw", func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if err := AddMissingBetaHeadersToContextFromRawBody(ctx, []byte(tc.body), schemas.Anthropic); err != nil {
+				t.Fatalf("AddMissingBetaHeadersToContextFromRawBody: %v", err)
+			}
+			check(t, FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), schemas.Anthropic), tc.wantChange, tc.wantInline)
+		})
+	}
+	t.Run("dropped where the provider lacks the feature", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if err := AddMissingBetaHeadersToContextFromRawBody(ctx, []byte(corpus["tool_addition with an inline tool_definition"]), schemas.DeepSeek); err != nil {
+			t.Fatalf("AddMissingBetaHeadersToContextFromRawBody: %v", err)
+		}
+		check(t, FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), schemas.DeepSeek), false, false)
+	})
+	for _, provider := range []schemas.ModelProvider{schemas.Vertex, schemas.Bedrock, schemas.Azure} {
+		t.Run("kept on "+string(provider), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if err := AddMissingBetaHeadersToContextFromRawBody(ctx, []byte(corpus["tool_addition with an inline tool_definition"]), provider); err != nil {
+				t.Fatalf("AddMissingBetaHeadersToContextFromRawBody: %v", err)
+			}
+			check(t, FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), provider), true, true)
+		})
+	}
+}
+
+// TestDefaultSupportsMidConversationSystem_ModelList pins the documented model list for
+// mid-conversation system messages: Opus 4.8+, Sonnet 5.5 (not Sonnet 5), Fable/Mythos.
+// Source: https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
+func TestDefaultSupportsMidConversationSystem_ModelList(t *testing.T) {
+	for _, tc := range []struct {
+		model string
+		want  bool
+	}{
+		{"claude-opus-4-8", true},
+		{"claude-opus-5", true},
+		{"claude-opus-5-5", true},
+		{"claude-sonnet-5-5", true},
+		{"claude-fable-5-1", true},
+		{"claude-haiku-5-5", true},
+		{"claude-haiku-5-5-20261101", true},
+		{"claude-sonnet-5", false},
+		{"claude-opus-4-7", false},
+		{"claude-haiku-4-5", false},
+	} {
+		if got := DefaultSupportsMidConversationSystem(schemas.Anthropic, tc.model); got != tc.want {
+			t.Errorf("DefaultSupportsMidConversationSystem(anthropic, %q) = %v, want %v", tc.model, got, tc.want)
+		}
+	}
+	if !DefaultSupportsMidConversationSystem(schemas.Vertex, "claude-sonnet-5-5") {
+		t.Error("Vertex Sonnet 5.5 must report mid-conversation system support")
+	}
+	if DefaultSupportsMidConversationSystem(schemas.Vertex, "claude-sonnet-5") {
+		t.Error("Vertex Sonnet 5 must not report mid-conversation system support")
+	}
+	// Per-message effort is the narrower gate: Opus 4.8 has system messages but no per-turn effort.
+	if DefaultSupportsMidConversationOutputConfig(schemas.Anthropic, "claude-opus-4-8") {
+		t.Error("Opus 4.8 must not report per-message effort support")
+	}
+	if !DefaultSupportsMidConversationOutputConfig(schemas.Anthropic, "claude-sonnet-5-5") {
+		t.Error("Sonnet 5.5 must report per-message effort support")
+	}
+}
+
+// TestHandleAnthropicResponsesRequest_KeepsBedrockInvokeGuardrailOutcome: Bedrock's native
+// InvokeModel reports the guardrail outcome as top-level amazon-bedrock-* fields that
+// AnthropicMessageResponse has no member for; the handler must keep them on the response.
+func TestHandleAnthropicResponsesRequest_KeepsBedrockInvokeGuardrailOutcome(t *testing.T) {
+	const trace = `{"guardrail":{"input":{"gr-1":[{"topicPolicy":{"topics":[{"name":"x","action":"BLOCKED"}]}}]},"outputs":[]}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1},"amazon-bedrock-guardrailAction":"INTERVENED","amazon-bedrock-trace":` + trace + `}`))
+	}))
+	defer server.Close()
+
+	run := func(provider schemas.ModelProvider) *schemas.BifrostResponsesResponse {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		request := &schemas.BifrostResponsesRequest{Provider: provider, Model: "claude-sonnet-4-6", Input: makeSimpleInput("Hello!")}
+		resp, bifrostErr := HandleAnthropicResponsesRequest(ctx, &fasthttp.Client{}, server.URL+"/model/m/invoke", request,
+			AnthropicRequestBuildConfig{Provider: provider, Model: "claude-sonnet-4-6"},
+			map[string]string{}, nil, nil, truncationTestLogger{})
+		if bifrostErr != nil {
+			t.Fatalf("unexpected error: %s", bifrostErr.Error.Message)
+		}
+		return resp
+	}
+
+	resp := run(schemas.Bedrock)
+	if got := resp.ProviderExtraFields[BedrockInvokeGuardrailActionKey]; got != "INTERVENED" {
+		t.Errorf("guardrail action = %v, want INTERVENED", got)
+	}
+	raw, _ := resp.ProviderExtraFields[BedrockInvokeGuardrailTraceKey].(json.RawMessage)
+	if string(raw) != trace {
+		t.Errorf("guardrail trace = %s, want %s", raw, trace)
+	}
+
+	if extra := run(schemas.Anthropic).ProviderExtraFields; len(extra) != 0 {
+		t.Errorf("a non-Bedrock response must not grow guardrail fields: %v", extra)
+	}
+}
+
+// TestHandleAnthropicResponsesStream_KeepsBedrockInvokeGuardrailOutcome: on a native
+// InvokeModelWithResponseStream the guardrail outcome arrives as top-level amazon-bedrock-*
+// fields of the final event, which AnthropicStreamEvent has no member for; the terminal
+// response chunk must carry them, verbatim.
+func TestHandleAnthropicResponsesStream_KeepsBedrockInvokeGuardrailOutcome(t *testing.T) {
+	const trace = `{"guardrail":{"input":{"gr-1":[{"topicPolicy":{"topics":[{"name":"x","action":"BLOCKED"}]}}]},"outputs":[]}}`
+	body := anthropicMessageStart + anthropicTextDelta +
+		"event: content_block_stop\n" + `data: {"type":"content_block_stop","index":0}` + "\n\n" +
+		"event: message_delta\n" + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}` + "\n\n" +
+		"event: message_stop\n" + `data: {"type":"message_stop","amazon-bedrock-invocationMetrics":{"inputTokenCount":5},"amazon-bedrock-guardrailAction":"INTERVENED","amazon-bedrock-trace":` + trace + `}` + "\n\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+
+	run := func(plain string) []*schemas.BifrostStreamChunk {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		request := &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: "claude-sonnet-4-6", Input: makeSimpleInput("Hello!")}
+		jsonData, bifrostErr := BuildAnthropicResponsesRequestBody(ctx, request, AnthropicRequestBuildConfig{Provider: schemas.Bedrock, Model: "claude-sonnet-4-6", IsStreaming: true})
+		if bifrostErr != nil {
+			t.Fatalf("build: %s", bifrostErr.Error.Message)
+		}
+		stream, bifrostErr := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{}), server.URL+"/model/m/invoke-with-response-stream"+plain, jsonData,
+			map[string]string{}, nil, 30, nil, false, false, schemas.Bedrock,
+			truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+		if bifrostErr != nil {
+			t.Fatalf("unexpected error: %s", bifrostErr.Error.Message)
+		}
+		return collectTruncationChunks(t, stream)
+	}
+
+	chunks := run("")
+	var carrying int
+	for _, chunk := range chunks {
+		if chunk.BifrostResponsesStreamResponse == nil || chunk.BifrostResponsesStreamResponse.Response == nil {
+			continue
+		}
+		extra := chunk.BifrostResponsesStreamResponse.Response.ProviderExtraFields
+		if extra[BedrockInvokeGuardrailActionKey] == nil && extra[BedrockInvokeGuardrailTraceKey] == nil {
+			continue
+		}
+		carrying++
+		if chunk.BifrostResponsesStreamResponse.Type != schemas.ResponsesStreamResponseTypeCompleted {
+			t.Errorf("guardrail outcome rode on %s, want the terminal completed chunk", chunk.BifrostResponsesStreamResponse.Type)
+		}
+		if got := extra[BedrockInvokeGuardrailActionKey]; got != "INTERVENED" {
+			t.Errorf("guardrail action = %v, want INTERVENED", got)
+		}
+		raw, _ := extra[BedrockInvokeGuardrailTraceKey].(json.RawMessage)
+		if string(raw) != trace {
+			t.Errorf("guardrail trace = %s, want %s", raw, trace)
+		}
+	}
+	if carrying != 1 {
+		t.Fatalf("%d chunks carried the guardrail outcome, want exactly 1", carrying)
+	}
+}
+
+// TestResolveAnthropicProgrammaticCaller pins the version rule. allowed_callers must
+// name the code execution version the request declares: Anthropic auto-injects a
+// code_execution tool for the caller, which 400s ("Auto-injecting tools would
+// conflict with existing tool names: ['code_execution']") when the versions differ.
+func TestResolveAnthropicProgrammaticCaller(t *testing.T) {
+	tests := []struct {
+		name            string
+		declaredVersion string
+		hasCodeExec     bool
+		wantCaller      string
+		wantEmitVersion string
+	}{
+		{
+			name:        "no code execution tool: Anthropic auto-injects the named version",
+			hasCodeExec: false,
+			wantCaller:  "code_execution_20260120",
+		},
+		{
+			name:            "version-less code_interpreter is raised to reach programmatic tool calling",
+			declaredVersion: "",
+			hasCodeExec:     true,
+			wantCaller:      "code_execution_20260120",
+			wantEmitVersion: "code_execution_20260120",
+		},
+		{
+			name:            "explicit 20250825 is matched verbatim",
+			declaredVersion: "code_execution_20250825",
+			hasCodeExec:     true,
+			wantCaller:      "code_execution_20250825",
+		},
+		{
+			name:            "explicit 20260120 is matched verbatim",
+			declaredVersion: "code_execution_20260120",
+			hasCodeExec:     true,
+			wantCaller:      "code_execution_20260120",
+		},
+		{
+			name:            "explicit 20260521 is matched verbatim",
+			declaredVersion: "code_execution_20260521",
+			hasCodeExec:     true,
+			wantCaller:      "code_execution_20260521",
+		},
+		{
+			name:            "unrecognized version is named as declared and left alone",
+			declaredVersion: "code_execution_20270101",
+			hasCodeExec:     true,
+			wantCaller:      "code_execution_20270101",
+		},
+		{
+			name:            "legacy 20250522 has no caller value",
+			declaredVersion: "code_execution_20250522",
+			hasCodeExec:     true,
+			wantCaller:      "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			caller, emitVersion := resolveAnthropicProgrammaticCaller(tt.declaredVersion, tt.hasCodeExec)
+			if caller != tt.wantCaller {
+				t.Errorf("caller = %q, want %q", caller, tt.wantCaller)
+			}
+			if emitVersion != tt.wantEmitVersion {
+				t.Errorf("emitVersion = %q, want %q", emitVersion, tt.wantEmitVersion)
+			}
+		})
+	}
+}
+
+// TestAnthropicAllowedCallers covers the value rewrite itself.
+func TestAnthropicAllowedCallers(t *testing.T) {
+	tests := []struct {
+		name               string
+		in                 []string
+		programmaticCaller string
+		want               []string
+	}{
+		{name: "direct is shared", in: []string{"direct"}, programmaticCaller: "code_execution_20260120", want: []string{"direct"}},
+		{name: "programmatic is renamed", in: []string{"programmatic"}, programmaticCaller: "code_execution_20260120", want: []string{"code_execution_20260120"}},
+		{name: "renamed to the declared version", in: []string{"programmatic"}, programmaticCaller: "code_execution_20250825", want: []string{"code_execution_20250825"}},
+		{name: "mixed list", in: []string{"direct", "programmatic"}, programmaticCaller: "code_execution_20260521", want: []string{"direct", "code_execution_20260521"}},
+		{name: "anthropic values pass through", in: []string{"code_execution_20260120"}, programmaticCaller: "code_execution_20260120", want: []string{"code_execution_20260120"}},
+		{name: "collapses duplicates after rename", in: []string{"programmatic", "code_execution_20260120"}, programmaticCaller: "code_execution_20260120", want: []string{"code_execution_20260120"}},
+		{name: "unexpressible caller is dropped", in: []string{"programmatic"}, programmaticCaller: "", want: nil},
+		{name: "unexpressible caller leaves direct alone", in: []string{"direct", "programmatic"}, programmaticCaller: "", want: []string{"direct"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := anthropicAllowedCallers(tt.in, tt.programmaticCaller)
+			if len(got) != len(tt.want) {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Fatalf("got %v, want %v", got, tt.want)
+				}
+			}
+		})
+	}
+}
+
+// TestAddMissingBetaHeaders_InlineDefinitionCarriesItsOwnBetas: a tool defined by value inside
+// a tool_addition block needs the same beta headers its tools[] twin would get (strict ->
+// structured outputs, defer_loading -> tool search), on both the typed and the raw path, and
+// inside compaction tool_changes too. An inline mcp_toolset needs the MCP client beta.
+func TestAddMissingBetaHeaders_InlineDefinitionCarriesItsOwnBetas(t *testing.T) {
+	corpus := betaHeaderCorpus()
+	cases := []struct {
+		name string
+		body string
+		want []string
+	}{
+		{
+			"inline strict + defer_loading", corpus["tool_addition inline definition with strict and defer_loading"],
+			[]string{AnthropicStructuredOutputsBetaHeader, AnthropicToolSearchBetaHeader, AnthropicInlineToolsBetaHeader},
+		},
+		{
+			"compaction inline strict", corpus["compaction tool_changes inline definition with strict"],
+			[]string{AnthropicStructuredOutputsBetaHeader, AnthropicInlineToolsBetaHeader},
+		},
+		{
+			"inline mcp_toolset", corpus["tool_addition inline mcp_toolset definition"],
+			[]string{AnthropicMCPClientInlineToolsBetaHeader, AnthropicInlineToolsBetaHeader},
+		},
+	}
+	for _, tc := range cases {
+		if tc.body == "" {
+			t.Fatalf("corpus entry for %q missing", tc.name)
+		}
+		check := func(t *testing.T, merged []string) {
+			t.Helper()
+			for _, want := range tc.want {
+				if !slices.Contains(merged, want) {
+					t.Errorf("beta %s missing; got %v", want, merged)
+				}
+			}
+		}
+		t.Run(tc.name+"/typed", func(t *testing.T) {
+			var req AnthropicMessageRequest
+			if err := schemas.Unmarshal([]byte(tc.body), &req); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if err := AddMissingBetaHeadersToContext(ctx, &req, schemas.Anthropic); err != nil {
+				t.Fatalf("AddMissingBetaHeadersToContext: %v", err)
+			}
+			check(t, FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), schemas.Anthropic))
+		})
+		t.Run(tc.name+"/raw", func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if err := AddMissingBetaHeadersToContextFromRawBody(ctx, []byte(tc.body), schemas.Anthropic); err != nil {
+				t.Fatalf("AddMissingBetaHeadersToContextFromRawBody: %v", err)
+			}
+			check(t, FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), schemas.Anthropic))
+		})
+	}
+}
+
+// TestAddMissingBetaHeaders_SingleMCPClientDate: mcp_servers and an inline mcp_toolset must
+// not produce two mcp-client-* betas. With an inline toolset present the inline-era date is
+// the one sent; without it the regular one stays.
+func TestAddMissingBetaHeaders_SingleMCPClientDate(t *testing.T) {
+	corpus := betaHeaderCorpus()
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"mcp_servers + inline toolset", corpus["tool_addition inline mcp_toolset definition"], AnthropicMCPClientInlineToolsBetaHeader},
+		{"mcp_servers only", `{"model":"claude-sonnet-5-5","mcp_servers":[{"type":"url","url":"https://mcp.example.com","name":"calendar"}],"messages":[{"role":"user","content":"hi"}]}`, AnthropicMCPClientBetaHeader},
+	}
+	for _, tc := range cases {
+		check := func(t *testing.T, merged []string) {
+			t.Helper()
+			var mcp []string
+			for _, h := range merged {
+				if strings.HasPrefix(h, AnthropicMCPClientBetaHeaderPrefix) {
+					mcp = append(mcp, h)
+				}
+			}
+			if len(mcp) != 1 || mcp[0] != tc.want {
+				t.Errorf("mcp-client betas = %v, want exactly [%s]", mcp, tc.want)
+			}
+		}
+		t.Run(tc.name+"/typed", func(t *testing.T) {
+			var req AnthropicMessageRequest
+			if err := schemas.Unmarshal([]byte(tc.body), &req); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if err := AddMissingBetaHeadersToContext(ctx, &req, schemas.Anthropic); err != nil {
+				t.Fatalf("AddMissingBetaHeadersToContext: %v", err)
+			}
+			check(t, FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), schemas.Anthropic))
+		})
+		t.Run(tc.name+"/raw", func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if err := AddMissingBetaHeadersToContextFromRawBody(ctx, []byte(tc.body), schemas.Anthropic); err != nil {
+				t.Fatalf("AddMissingBetaHeadersToContextFromRawBody: %v", err)
+			}
+			check(t, FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), schemas.Anthropic))
+		})
+	}
+}
+
+// parseJSONInput backs every /v1/responses tool_use site (function_call,
+// mcp_call, mcp_approval_request). Invalid arguments must come back as {}:
+// the raw bytes would fail the request marshal with a 500.
+func TestParseJSONInput(t *testing.T) {
+	cases := map[string]struct{ in, want string }{
+		"empty":            {``, `{}`},
+		"empty object":     {`{}`, `{}`},
+		"valid keeps keys": {`{"z": 1, "a": {"b": true}}`, `{"z":1,"a":{"b":true}}`},
+	}
+	for name, arguments := range invalidToolArgumentCases {
+		cases[name] = struct{ in, want string }{arguments, `{}`}
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := string(parseJSONInput(tc.in)); got != tc.want {
+				t.Errorf("parseJSONInput(%q) = %s, want %s", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// ConvertBifrostFinishReasonToAnthropic is the shared egress mapping for Anthropic-shaped
+// responses. Only reasons Anthropic defines may leave it: a policy block (content_filter,
+// Bedrock's guardrail_intervened) is refusal, any other unknown reason is end_turn.
+func TestConvertBifrostFinishReasonToAnthropic(t *testing.T) {
+	tests := []struct {
+		name     string
+		reason   string
+		expected AnthropicStopReason
+	}{
+		{"stop", "stop", AnthropicStopReasonEndTurn},
+		{"length", "length", AnthropicStopReasonMaxTokens},
+		{"tool_calls", "tool_calls", AnthropicStopReasonToolUse},
+		{"content_filter", "content_filter", AnthropicStopReasonRefusal},
+		{"refusal passes through", "refusal", AnthropicStopReasonRefusal},
+		{"model_context_window_exceeded passes through", "model_context_window_exceeded", AnthropicStopReasonModelContextWindowExceeded},
+		{"guardrail_intervened becomes refusal", "guardrail_intervened", AnthropicStopReasonRefusal},
+		{"malformed_model_output becomes end_turn", "malformed_model_output", AnthropicStopReasonEndTurn},
+		{"unset stays empty", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ConvertBifrostFinishReasonToAnthropic(tt.reason); got != tt.expected {
+				t.Errorf("ConvertBifrostFinishReasonToAnthropic(%q) = %q, want %q", tt.reason, got, tt.expected)
+			}
+		})
+	}
+}
+
+// A Bedrock guardrail block reaching /anthropic/v1/messages has no guardrail header to carry
+// the signal, so it must surface as refusal rather than an ordinary end_turn.
+func TestToAnthropicResponsesResponse_GuardrailInterventionIsRefusal(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	resp := ToAnthropicResponsesResponse(ctx, &schemas.BifrostResponsesResponse{
+		ID:         schemas.Ptr("resp_1"),
+		Model:      "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+		StopReason: schemas.Ptr("guardrail_intervened"),
+		IncompleteDetails: &schemas.ResponsesResponseIncompleteDetails{
+			Reason: schemas.ResponsesResponseIncompleteReasonContentFilter,
+		},
+		Output: []schemas.ResponsesMessage{{
+			Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Sorry, the model cannot answer this question.")},
+		}},
+	})
+	if resp == nil {
+		t.Fatal("ToAnthropicResponsesResponse returned nil")
+	}
+	if resp.StopReason != AnthropicStopReasonRefusal {
+		t.Errorf("stop_reason = %q, want %q", resp.StopReason, AnthropicStopReasonRefusal)
+	}
+}
+
+func BenchmarkConvertBifrostFinishReasonToAnthropic(b *testing.B) {
+	for _, reason := range []string{"stop", "refusal", "guardrail_intervened", "malformed_model_output"} {
+		b.Run(reason, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = ConvertBifrostFinishReasonToAnthropic(reason)
+			}
+		})
+	}
 }
