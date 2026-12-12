@@ -1608,6 +1608,20 @@ func TestStreamWithDefaultsStripsCodeExecutionCarry(t *testing.T) {
 	}
 }
 
+func TestStreamWithDefaultsPreservesSearchSources(t *testing.T) {
+	const url = "https://example.org/source"
+	event := &BifrostResponsesStreamResponse{
+		Type:          ResponsesStreamResponseTypeOutputTextDelta,
+		Delta:         new("Answer [1]"),
+		Citations:     []string{url},
+		SearchResults: []SearchResult{{Title: "Source", URL: url}},
+	}
+	wire, err := Marshal(event.WithDefaults())
+	require.NoError(t, err)
+	assert.Equal(t, url, gjson.GetBytes(wire, "citations.0").String())
+	assert.Equal(t, url, gjson.GetBytes(wire, "search_results.0.url").String())
+}
+
 // TestStreamWithDefaultsPreservesExtraFields pins parity with the non-streaming
 // WithDefaults: provider-format stream routes must not zero the chunk's extra_fields.
 func TestStreamWithDefaultsPreservesExtraFields(t *testing.T) {

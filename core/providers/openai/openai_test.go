@@ -748,3 +748,43 @@ func TestSpeechStreamUnsupportedModelIsBadRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestChatStreamFinishWithCitationsIsForwardedOnce(t *testing.T) {
+	const source = "https://example.org/source"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: [DONE]\n\n",
+			`{"id":"chat1","choices":[{"index":0,"delta":{"content":"hello"}}]}`,
+			`{"id":"chat1","citations":["`+source+`"],"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+	provider := newOAuthProvider(t, server.URL)
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	hooks := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return r, e
+	}
+	stream, err := provider.ChatCompletionStream(ctx, hooks, nil, schemas.Key{}, &schemas.BifrostChatRequest{
+		Provider: "acme", Model: "perplexity/sonar",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hello")}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reasons, citations []string
+	for chunk := range stream {
+		if chunk.BifrostError != nil {
+			t.Fatal(chunk.BifrostError)
+		}
+		response := chunk.BifrostChatResponse
+		citations = append(citations, response.Citations...)
+		for _, choice := range response.Choices {
+			if choice.FinishReason != nil {
+				reasons = append(reasons, *choice.FinishReason)
+			}
+		}
+	}
+	if len(reasons) != 1 || reasons[0] != "stop" || len(citations) != 1 || citations[0] != source {
+		t.Fatalf("finish reasons %v, citations %v", reasons, citations)
+	}
+}
