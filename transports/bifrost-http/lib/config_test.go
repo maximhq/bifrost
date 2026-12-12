@@ -9891,6 +9891,72 @@ func TestSQLite_Provider_NewProviderFromFile(t *testing.T) {
 	}
 }
 
+// TestLoadConfig_ProviderBaseURLEnvReference pins that network_config.base_url accepts
+// "env.VAR_NAME" in config.json, resolved from the environment when the file is loaded.
+// The resolution lives on this load path, not in schemas.NetworkConfig's decoder, which
+// the provider API and the config store also use (see the handler test that rejects an
+// env. reference sent through POST /api/providers).
+func TestLoadConfig_ProviderBaseURLEnvReference(t *testing.T) {
+	loadOpenAIBaseURL := func(t *testing.T, baseURL string) (string, error) {
+		t.Helper()
+		initTestLogger()
+		tempDir := createTempDir(t)
+		providers := map[string]providerFileEntry{
+			"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", baseURL),
+		}
+		createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(providers, tempDir))
+		ctx := context.Background()
+		config, err := LoadConfig(ctx, tempDir)
+		if err != nil {
+			return "", err
+		}
+		defer config.Close(ctx)
+		return providersOf(config)[schemas.OpenAI].NetworkConfig.BaseURL, nil
+	}
+
+	t.Run("set variable is resolved", func(t *testing.T) {
+		t.Setenv("TEST_BIFROST_BASE_URL", "https://custom.internal/v1")
+		got, err := loadOpenAIBaseURL(t, "env.TEST_BIFROST_BASE_URL")
+		require.NoError(t, err)
+		require.Equal(t, "https://custom.internal/v1", got)
+	})
+
+	t.Run("unset variable fails the load", func(t *testing.T) {
+		_, err := loadOpenAIBaseURL(t, "env.TEST_BIFROST_BASE_URL_DOES_NOT_EXIST")
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "TEST_BIFROST_BASE_URL_DOES_NOT_EXIST")
+		require.Contains(t, err.Error(), "openai")
+	})
+
+	t.Run("plain URL is left untouched", func(t *testing.T) {
+		got, err := loadOpenAIBaseURL(t, "https://example.com/v1")
+		require.NoError(t, err)
+		require.Equal(t, "https://example.com/v1", got)
+	})
+
+	t.Run("URL that only contains env. is left untouched", func(t *testing.T) {
+		got, err := loadOpenAIBaseURL(t, "https://example.com/env.not-a-var")
+		require.NoError(t, err)
+		require.Equal(t, "https://example.com/env.not-a-var", got)
+	})
+
+	for name, ref := range map[string]string{
+		"empty name":             "env.",
+		"whitespace in name":     "env. TEST_BIFROST_BASE_URL",
+		"hyphen in name":         "env.TEST-BIFROST-BASE-URL",
+		"dot in name":            "env.TEST.BIFROST",
+		"name starts with digit": "env.1TEST",
+		"trailing whitespace":    "env.TEST_BIFROST_BASE_URL ",
+	} {
+		t.Run("malformed reference fails the load: "+name, func(t *testing.T) {
+			t.Setenv("TEST_BIFROST_BASE_URL", "https://custom.internal/v1")
+			_, err := loadOpenAIBaseURL(t, ref)
+			require.Error(t, err, "expected %q to be rejected", ref)
+			require.Contains(t, err.Error(), "invalid environment variable name")
+		})
+	}
+}
+
 // TestSQLite_Provider_HashMatch_DBPreserved tests that DB config is preserved when hashes match
 func TestSQLite_Provider_HashMatch_DBPreserved(t *testing.T) {
 	initTestLogger()
