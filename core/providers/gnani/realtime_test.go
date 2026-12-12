@@ -214,7 +214,20 @@ func TestPrismaReplaysNegotiatedSettings(t *testing.T) {
 	ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
 	defer cancel()
 	p := providerFor(t, "https://example.org")
-	frames := [][]byte{[]byte(`{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":8000}}}}}`), []byte(`{"type":"input_audio_buffer.append","audio":"AQI="}`), prismaUpdate("prisma-v3.0", "en", 16000)}
+	rate := []byte(`{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":8000}}}}}`)
+	audio := []byte(`{"type":"input_audio_buffer.append","audio":"AQI="}`)
+	update := prismaUpdate("prisma-v3.0", "en", 16000)
+	_, failure := p.ConnectRealtimeWithBootstrap(ctx, schemas.Key{}, "prisma-v3.0", "transcription", [][]byte{rate, audio, update},
+		func(*schemas.BifrostContext, string, map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+			t.Fatal("must reject a rate change after buffered audio before dialing")
+			return nil, nil
+		})
+	require.NotNil(t, failure)
+	require.Equal(t, 400, *failure.StatusCode)
+	require.Contains(t, failure.Error.Message, "sample rate")
+
+	// The rate can change until the first append. Later updates must keep it.
+	frames := [][]byte{rate, update, audio, update}
 	socket := &prismaSocket{make(chan prismaWrite, 1)}
 	w, err := p.ConnectRealtimeWithBootstrap(ctx, schemas.Key{}, "prisma-v3.0", "transcription", frames, func(_ *schemas.BifrostContext, _ string, h map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
 		require.Equal(t, "16000", h["x-sample-rate"])
@@ -230,7 +243,7 @@ func TestPrismaReplaysNegotiatedSettings(t *testing.T) {
 		require.NoError(t, err)
 		out, err := tr.ToProvider(e)
 		require.NoError(t, err)
-		if i == 1 {
+		if i == 2 {
 			require.Len(t, out.Provider, 1)
 			require.Equal(t, []byte{1, 2}, []byte(out.Provider[0]))
 		} else {
