@@ -58,6 +58,9 @@ func NewIntegrationHandler(client *bifrost.Bifrost, handlerStore lib.HandlerStor
 		integrations.NewBedrockPassthroughRouter(client, handlerStore, accessResolver, logger),
 		integrations.NewSageMakerPassthroughRouter(client, handlerStore, accessResolver, logger),
 		integrations.NewRunwarePassthroughRouter(client, handlerStore, accessResolver, logger),
+		integrations.NewPassthroughRouter(client, handlerStore, accessResolver, logger, &integrations.PassthroughConfig{
+			Provider: schemas.Gnani, StripPrefix: []string{"/gnani_passthrough"},
+		}),
 		integrations.NewElevenlabsPassthroughRouter(client, handlerStore, accessResolver, logger),
 		integrations.NewCursorRouter(client, handlerStore, accessResolver, logger),
 	}

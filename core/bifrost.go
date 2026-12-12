@@ -3417,6 +3417,13 @@ func (bifrost *Bifrost) Passthrough(
 		}
 	}
 
+	if provider == schemas.Gnani {
+		model, err := gnani.PassthroughModel(req)
+		if err != nil {
+			return nil, providerUtils.NewBifrostBadRequestError(err.Error())
+		}
+		req.Model = model
+	}
 	req.Provider = provider
 
 	bifrostReq := bifrost.getBifrostRequest()
