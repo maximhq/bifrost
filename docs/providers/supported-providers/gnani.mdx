@@ -92,3 +92,20 @@ Connect to `/v1/realtime?intent=transcription` and send the model and input form
 Send base64 mono 16-bit PCM in `input_audio_buffer.append` and send `input_audio_buffer.commit` to finish an utterance. Bifrost repacks and paces the audio for Prisma. Supported sample rates are 8000, 16000, 44100 and 48000 Hz. Set the rate before the first audio append. To change it after sending audio, open a new connection. Read the final text from `conversation.item.input_audio_transcription.completed`. Prisma uses voice activity detection and returns final transcripts. Update the transcription language with another `session.update`. Prisma v2.5 requires an explicit language, and v3.0 defaults to automatic detection.
 
 For recorded audio, send chunks at roughly their playback rate. While Prisma catches up, Bifrost can queue up to 4096 incoming messages per session, with up to 1 MiB of encoded payloads in memory and 64 MiB in temporary files. Exceeding a backlog limit closes the WebSocket with code 1009. Bifrost removes the files as it consumes them and clears the session directory when the session ends.
+
+## Timbre WebSocket speech
+
+Connect to `/v1/audio/speech/stream`. The first message selects the voice and audio format. Timbre v2.5 and v3.0 have separate [voice catalogs](https://docs.gnani.ai/api/TTS/available-voices).
+
+```json
+{"type":"speech.config","model":"gnani/timbre-v3.0","voice":"Avinash","language_code":"en-IN","response_format":"pcm","audio_config":{"sample_rate":16000}}
+```
+
+After `speech.session.created`, send text and flush it when the segment is ready to speak.
+
+```json
+{"type":"speech.text","text":"Welcome home."}
+{"type":"speech.flush"}
+```
+
+Decode `audio` from each `speech.audio.delta`. Each `speech.segment.done` ends an independently encoded segment. A segment also ends when it reaches 2,048 Unicode characters. Use raw PCM for continuous playback. `speech.end` flushes the last segment and returns `speech.audio.done`. `speech.cancel` drops pending text and audio. After `speech.cancelled`, new text starts a fresh segment.

@@ -1,5 +1,6 @@
 - [feat]: support Gnani Prisma realtime transcription with paced PCM frames and language updates [@ANAMASGARD](https://github.com/ANAMASGARD)
 - [feat]: transcribe short audio files with Gnani Prisma v2.5 and v3.0
+- [feat]: support incremental Gnani Timbre speech over WebSocket [@ANAMASGARD](https://github.com/ANAMASGARD)
 - [feat]: add Gnani Evon chat completions and a stateless Responses bridge [@ANAMASGARD](https://github.com/ANAMASGARD)
 - fix: agent - the A2A get-push-config operation reads push configuration metadata only, without callback secrets
 - fix: agent - the push relay never sends callback secrets the store suspended or that are gateway env or vault references; the delivery dead-letters at once with a reason that carries no secret. An explicit push registration whose secrets cannot be stored is refused before the upstream agent is called, as invalid params naming the encryption key

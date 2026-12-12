@@ -41,7 +41,7 @@ const DEFAULT_OUT = join(HERE, "..", "collections", "bifrost-model-catalog-wirin
 // base_url is omitted — the base provider type's default applies.
 const GNANI = {
   type: "gnani", keyEnv: "GNANI_API_KEY", modelA: "evon-v3.5", inferenceModel: "evon-v3.5",
-  catalogSiblings: ["prisma-v2.5", "prisma-v3.0"],
+  catalogSiblings: ["prisma-v2.5", "prisma-v3.0", "timbre-v2.5", "timbre-v3.0"],
   standardOnly: true, requiredVars: ["gnaniConfigured"], hasBaseModel: false,
 };
 const PROVIDERS = [

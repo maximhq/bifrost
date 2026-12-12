@@ -8,7 +8,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-var advertisedModels = []string{"evon-v3.5", "prisma-v2.5", "prisma-v3.0"}
+var advertisedModels = []string{"evon-v3.5", "prisma-v2.5", "prisma-v3.0", "timbre-v2.5", "timbre-v3.0"}
 
 // Gnani has no models endpoint. Advertise the models supported by this adapter.
 func (provider *GnaniProvider) ListModels(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
