@@ -421,14 +421,20 @@ func (t *upstreamHealthTracker) makeRoomLocked(now time.Time) {
 
 // removeProvider drops every tracked pair of provider and starts its next generation, so a
 // provider that is removed (and maybe added again under the same name) reports no state from
-// before, and a stream it started earlier cannot record for it again.
+// before, and a stream it started earlier cannot record for it again. The pairs it drops free
+// room, so a full tracker that had put off its next scan admits a new pair right away.
 func (t *upstreamHealthTracker) removeProvider(provider schemas.ModelProvider) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	removed := false
 	for key := range t.entries {
 		if key.provider == provider {
 			delete(t.entries, key)
+			removed = true
 		}
+	}
+	if removed {
+		t.nextPruneAt.Store(0)
 	}
 	if t.generations == nil {
 		t.generations = make(map[schemas.ModelProvider]uint64)

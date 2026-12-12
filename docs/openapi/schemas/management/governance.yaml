@@ -1165,13 +1165,15 @@ VirtualKeyQuotaResponse:
         every configured provider it names no config for). A pair appears once a request
         to it failed upstream; a pair that has only succeeded is absent and available. Only requests
         served from the provider's shared key pool are recorded: one pinned to a key by ID or name,
-        one bringing its own credential, or one limited to some of the provider's keys is not. A
+        one bringing its own credential, or one whose access names the provider keys it may use
+        (even when it names every key) is not. A
         streamed request is recorded when its stream ends. A refusal saying the model does not
         exist or is not served (model access, retired model) starts tracking a pair only for a
         model the model catalog knows. The gateway tracks at most 4096 pairs: a new pair beyond that
-        replaces the pair not cooling down whose last failure is oldest, and is not tracked while
-        every tracked pair is cooling down. An absent pair therefore has no reported observation:
-        it has only succeeded, or its failure was not tracked or was evicted.
+        first removes every pair not cooling down that saw no failure in the last hour; when there
+        is none, it replaces the pair not cooling down whose last failure is oldest. It is not
+        tracked while every tracked pair is cooling down. An absent pair therefore has no reported
+        observation: it has only succeeded, or its failure was not tracked or was evicted.
         State is in memory per gateway process and starts empty on restart.
       items:
         $ref: '#/VirtualKeyUpstreamHealth'
@@ -1219,7 +1221,8 @@ VirtualKeyUpstreamHealth:
         0 while cooling down; otherwise the smallest remaining fraction of this key's static
         budgets and rate limits on the provider, on the model under it and on the model across all
         providers (1 when none). A budget or counter whose reset window has closed is left out
-        until the reset sweep clears its usage, as inference skips it.
+        until its usage is reset, by the periodic reset sweep or by the next request charged
+        against it, as inference skips it.
     failure_class:
       type: string
       description: Failure class of the most recent recorded failure.

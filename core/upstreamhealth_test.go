@@ -808,6 +808,34 @@ func TestUpstreamHealthFullTrackerEvictsOldestPairNotCoolingDown(t *testing.T) {
 	}
 }
 
+// Removing a provider frees room in a full tracker whose pairs were all cooling down. A pair
+// that takes a freed slot without a cooldown can be evicted, so the next new pair replaces it
+// rather than waiting for the cooldown end the last scan recorded.
+func TestUpstreamHealthRemoveProviderReopensAFullTracker(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var tracker upstreamHealthTracker
+	tracker.recordFailure(schemas.Anthropic, "claude-x", schemas.FailureClassRateLimit, schemas.Ptr(429), 60_000, cooldownStart, t0)
+	for i := range upstreamHealthMaxEntries - 1 {
+		tracker.recordFailure(schemas.OpenAI, fmt.Sprintf("model-%d", i), schemas.FailureClassRateLimit, schemas.Ptr(429), 60_000, cooldownStart, t0)
+	}
+	tracker.recordFailure(schemas.OpenAI, "late-a", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(time.Second))
+	if _, ok := tracker.entries[upstreamHealthKey{schemas.OpenAI, "late-a"}]; ok {
+		t.Fatal("expected the new pair dropped while every pair cools down")
+	}
+	tracker.removeProvider(schemas.Anthropic)
+	tracker.recordFailure(schemas.OpenAI, "late-b", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(2*time.Second))
+	if _, ok := tracker.entries[upstreamHealthKey{schemas.OpenAI, "late-b"}]; !ok {
+		t.Fatal("expected a new pair admitted into the slot the removed provider freed")
+	}
+	tracker.recordFailure(schemas.OpenAI, "late-c", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(3*time.Second))
+	if _, ok := tracker.entries[upstreamHealthKey{schemas.OpenAI, "late-c"}]; !ok {
+		t.Fatal("expected the next new pair to replace the pair not cooling down, not wait for the recorded cooldown end")
+	}
+	if _, ok := tracker.entries[upstreamHealthKey{schemas.OpenAI, "late-b"}]; ok {
+		t.Fatal("expected the pair not cooling down evicted for the new one")
+	}
+}
+
 // A refusal saying the model does not exist or is not served starts tracking a pair only for a
 // model the catalog knows: the model is the name the client sent, so made-up names must not fill
 // the tracker and push out real pairs. A pair already tracked still records such a refusal.
