@@ -1325,6 +1325,48 @@ func TestPacedRealtimeInputBacklogLimits(t *testing.T) {
 	require.ErrorIs(t, err, errPacedInputLimit, "pending spool bytes")
 }
 
+// BenchmarkPacedRealtimeInput includes the WebSocket read and the handoff to the
+// processor. Playback and the upstream connection are outside the measurement.
+func BenchmarkPacedRealtimeInput(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"inline", 1024},
+		{"spooled", 64 << 10},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			side, client, cleanup := dialRealtimeTestConn(b)
+			defer cleanup()
+			conn := newRealtimeClientConn(side)
+			conn.pacedInput = &pacedRealtimeInput{dir: b.TempDir(), frames: make(chan *pacedRealtimeFrame, pacedPendingFrames)}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = conn.readPacedInput()
+				_ = conn.Close()
+			}()
+			defer func() {
+				_ = client.Close()
+				<-done
+			}()
+
+			payload := bytes.Repeat([]byte("a"), tc.size)
+			b.SetBytes(int64(len(payload)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := client.WriteMessage(ws.TextMessage, payload); err != nil {
+					b.Fatal(err)
+				}
+				_, data, err := conn.readRelayMessage()
+				if err != nil || len(data) != len(payload) {
+					b.Fatalf("read %d bytes, expected %d: %v", len(data), len(payload), err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkRealtimeRelayProviderToClient measures the per-frame cost of the provider-to-client relay for a
 // provider whose frames are relayed as they are, the path every OpenAI, Azure and xAI connection takes.
 func BenchmarkRealtimeRelayProviderToClient(b *testing.B) {
