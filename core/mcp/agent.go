@@ -246,25 +246,19 @@ func (a *AgentModeExecutor) executeAgent(
 							scriptServers[extractedToolCall.serverName] = true
 						}
 						allClientNames, allowedAutoExecutionTools := buildAllowedAutoExecutionTools(ctx, clientManager, scriptServers)
-						// If there are tool calls, we need allowedAutoExecutionTools to validate them
-						if len(allowedAutoExecutionTools) == 0 {
-							a.logger.Debug("%s Validation failed: no allowed auto-execution tools configured", CodeModeLogPrefix)
-							canAutoExecute = false
-						} else {
-							a.logger.Debug("%s Validating %d tool call(s) against %d allowed server(s)", CodeModeLogPrefix, len(extractedToolCalls), len(allowedAutoExecutionTools))
-
-							// Validate each tool call
-							for _, extractedToolCall := range extractedToolCalls {
-								isAllowed := isToolCallAllowedForCodeMode(extractedToolCall.serverName, extractedToolCall.toolName, allClientNames, allowedAutoExecutionTools)
-								if !isAllowed {
-									a.logger.Debug("%s Validation failed: tool call %s.%s not in auto-execute list", CodeModeLogPrefix, extractedToolCall.serverName, extractedToolCall.toolName)
-									canAutoExecute = false
-									break
-								}
+						// No empty-map short-circuit: a script whose only dotted calls are on built-ins
+						// (x.append) builds no bindings, and isToolCallAllowedForCodeMode already rejects
+						// a known server missing from the map.
+						a.logger.Debug("%s Validating %d tool call(s) against %d allowed server(s)", CodeModeLogPrefix, len(extractedToolCalls), len(allowedAutoExecutionTools))
+						for _, extractedToolCall := range extractedToolCalls {
+							if !isToolCallAllowedForCodeMode(extractedToolCall.serverName, extractedToolCall.toolName, allClientNames, allowedAutoExecutionTools) {
+								a.logger.Debug("%s Validation failed: tool call %s.%s not in auto-execute list", CodeModeLogPrefix, extractedToolCall.serverName, extractedToolCall.toolName)
+								canAutoExecute = false
+								break
 							}
-							if canAutoExecute {
-								a.logger.Debug("%s All tool calls validated successfully", CodeModeLogPrefix)
-							}
+						}
+						if canAutoExecute {
+							a.logger.Debug("%s All tool calls validated successfully", CodeModeLogPrefix)
 						}
 					} else {
 						a.logger.Debug("%s No tool calls found in code, skipping validation", CodeModeLogPrefix)
