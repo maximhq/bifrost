@@ -274178,6 +274178,207 @@
               ]
             }
           }
+        },
+        {
+          "name": "232.38 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none sends native none, keeps the tools, no function_call (parallel tool use)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('232.38 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('232.38 native none reaches Converse and the tools stay', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
+                  "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
+                  "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
+                  "});",
+                  "var calls = (body.output || []).filter(function (o) { return o && o.type === 'function_call'; }).length;",
+                  "var text = (body.output || []).filter(function (o) { return o && o.type === 'message'; }).map(function (m) {",
+                  "  return (m.content || []).map(function (c) { return c.text || ''; }).join('');",
+                  "}).join('');",
+                  "pm.test('232.38 answer is text and no function_call comes back', function () {",
+                  "  pm.expect(calls, 'tool call despite tool_choice none: ' + pm.response.text().slice(0, 1500)).to.equal(0);",
+                  "  pm.expect(text.length, 'empty text: ' + pm.response.text().slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":\"What is 2 + 2? Answer with the number only.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for one city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"tool_choice\":\"none\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "232.39 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses stream tool_choice=none sends native none, keeps the tools, no function_call (parallel tool use)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('232.39 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var text = pm.response.text();",
+                  "var frames = [];",
+                  "text.split(/\\r?\\n/).forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { frames.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var rr = null;",
+                  "frames.forEach(function (f) {",
+                  "  var ef = f.extra_fields || (f.response || {}).extra_fields || {};",
+                  "  if (ef.raw_request) { rr = ef.raw_request; }",
+                  "});",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('232.39 native none reaches Converse and the tools stay', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
+                  "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
+                  "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
+                  "});",
+                  "var calls = frames.filter(function (f) { return f.type === 'response.output_item.done' && (f.item || {}).type === 'function_call'; }).length;",
+                  "var textOut = frames.filter(function (f) { return f.type === 'response.output_text.delta'; }).map(function (f) { return f.delta || ''; }).join('');",
+                  "pm.test('232.39 stream reaches response.completed', function () {",
+                  "  pm.expect(frames.some(function (f) { return f.type === 'response.completed'; }), 'missing response.completed: ' + text.slice(-800)).to.equal(true);",
+                  "});",
+                  "pm.test('232.39 answer is text and no function_call streams back', function () {",
+                  "  pm.expect(calls, 'tool call despite tool_choice none: ' + text.slice(0, 1500)).to.equal(0);",
+                  "  pm.expect(textOut.length, 'empty text: ' + text.slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":\"What is 2 + 2? Answer with the number only.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for one city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"tool_choice\":\"none\",\"stream\":true}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "232.40 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none after a tool turn keeps the rebuilt tools, no function_call (parallel tool use)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('232.40 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('232.40 replayed tool history reaches Converse', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "  pm.expect(wire.indexOf('toolResult') !== -1, 'no toolResult in the replayed messages: ' + wire.slice(0, 1500)).to.equal(true);",
+                  "});",
+                  "pm.test('232.40 native none survives the replay and the rebuilt tools stay', function () {",
+                  "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
+                  "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
+                  "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
+                  "});",
+                  "var calls = (body.output || []).filter(function (o) { return o && o.type === 'function_call'; }).length;",
+                  "var text = (body.output || []).filter(function (o) { return o && o.type === 'message'; }).map(function (m) {",
+                  "  return (m.content || []).map(function (c) { return c.text || ''; }).join('');",
+                  "}).join('');",
+                  "pm.test('232.40 answer is text and no function_call comes back', function () {",
+                  "  pm.expect(calls, 'tool call despite tool_choice none: ' + pm.response.text().slice(0, 1500)).to.equal(0);",
+                  "  pm.expect(text.length, 'empty text: ' + pm.response.text().slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"What is the weather in Paris? Answer with the temperature only.\"},{\"type\":\"function_call\",\"call_id\":\"call_replay_23240\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_replay_23240\",\"output\":\"{\\\"temperature\\\":\\\"18\\\",\\\"unit\\\":\\\"celsius\\\"}\"}],\"tool_choice\":\"none\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
         }
       ]
     },
@@ -392356,6 +392557,77 @@
               }
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "452. Bedrock Responses tool_choice none reaches Claude with the tools kept (bedrock tool choice none mock) - #11064",
+      "description": "Bedrock Converse has no typed toolChoice \"none\", so a Responses request that asks for tool_choice none used to keep its tools and lose the instruction, leaving Claude on the default auto and free to call a tool again on a turn meant to summarize earlier results. The fix carries {\"type\":\"none\"} through additionalModelRequestFields for Anthropic models and leaves toolConfig.tools in place, since replaying earlier toolUse/toolResult blocks needs those definitions. The typed toolConfig.toolChoice has no \"none\" member and must stay unset. Local fixture only: run tests/e2e/api/runners/bedrock-endpoint-fixture.mjs --app-dir <dir>, start Bifrost against that directory, and set bedrockEndpointFixture=1; every case is skipped otherwise. The cases read the Converse body the gateway built from extra_fields.raw_request, so they need no live AWS call. Case 452.1 pins a plain tools plus tool_choice none request; case 452.2 pins the replay shape with an earlier function_call and function_call_output in the history.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('bedrockEndpointFixture') !== '1') { pm.execution.skipRequest(); }",
+              "pm.request.headers.upsert({key: 'Content-Type', value: 'application/json'});"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var txt = pm.response.text();",
+              "var sent = JSON.parse(pm.request.body.raw);",
+              "var response = pm.response.json();",
+              "var rr = (response.extra_fields || {}).raw_request;",
+              "if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+              "pm.test('Converse carries tool_choice none and keeps the tools', function () {",
+              "  pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200);",
+              "  pm.expect(rr, 'missing raw_request: ' + txt).to.be.an('object');",
+              "  var fields = rr.additionalModelRequestFields || {};",
+              "  var choice = fields.tool_choice;",
+              "  if (typeof choice === 'string') { choice = JSON.parse(choice); }",
+              "  pm.expect(choice, 'tool_choice not forwarded, outbound request: ' + JSON.stringify(rr)).to.be.an('object');",
+              "  pm.expect(choice.type, 'tool_choice not forwarded, outbound request: ' + JSON.stringify(rr)).to.equal('none');",
+              "  var tools = (rr.toolConfig || {}).tools || [];",
+              "  pm.expect(tools.some(function (t) { return t.toolSpec && t.toolSpec.name === 'get_weather'; }), 'tools dropped from toolConfig: ' + JSON.stringify(rr)).to.equal(true);",
+              "  pm.expect(rr.toolConfig || {}, 'typed toolChoice must stay unset: ' + JSON.stringify(rr)).not.to.have.property('toolChoice');",
+              "});",
+              "pm.test('mock completion returns through Bifrost', function () {",
+              "  var answered = (response.output || []).some(function (item) {",
+              "    return (item.content || []).some(function (block) { return block.text === 'OK'; });",
+              "  });",
+              "  pm.expect(answered, 'missing mock completion: ' + txt).to.equal(true);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "452.1 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice none keeps the tool spec - #11064",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/v1/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"input\":\"What is 2+2? Answer in one word.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":false}],\"tool_choice\":\"none\",\"max_output_tokens\":64}"
+            }
+          }
+        },
+        {
+          "name": "452.2 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool history replay with tool_choice none - #11064",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/v1/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What is the weather in Paris?\"}]},{\"type\":\"function_call\",\"call_id\":\"call_weather_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_weather_1\",\"output\":\"{\\\"temperature_c\\\":18,\\\"sky\\\":\\\"clear\\\"}\"},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Summarize that result in one sentence. Do not call any tool.\"}]}],\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":false}],\"tool_choice\":\"none\",\"max_output_tokens\":256}"
+            }
+          }
         }
       ]
     }

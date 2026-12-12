@@ -1384,7 +1384,9 @@ func TestToBedrockResponsesRequest_ParallelToolCalls(t *testing.T) {
 	}{
 		{"false with no tool choice adds typed auto", "global.anthropic.claude-sonnet-4-6", nil, schemas.Ptr(false), "auto", map[string]any{"disable_parallel_tool_use": true}},
 		{"false with required keeps typed any", "global.anthropic.claude-sonnet-4-6", str(schemas.ResponsesToolChoiceTypeRequired), schemas.Ptr(false), "any", map[string]any{"disable_parallel_tool_use": true}},
-		{"false with none sends nothing", "global.anthropic.claude-sonnet-4-6", str(schemas.ResponsesToolChoiceTypeNone), schemas.Ptr(false), "", nil},
+		{"false with none sends native none", "global.anthropic.claude-sonnet-4-6", str(schemas.ResponsesToolChoiceTypeNone), schemas.Ptr(false), "", map[string]any{"type": "none"}},
+		{"true with none sends native none", "global.anthropic.claude-sonnet-4-6", str(schemas.ResponsesToolChoiceTypeNone), schemas.Ptr(true), "", map[string]any{"type": "none"}},
+		{"non-Anthropic none sends nothing", "amazon.nova-pro-v1:0", str(schemas.ResponsesToolChoiceTypeNone), schemas.Ptr(false), "", nil},
 		{"true sends nothing", "global.anthropic.claude-sonnet-4-6", nil, schemas.Ptr(true), "", nil},
 		{"non-Anthropic model sends nothing", "amazon.nova-pro-v1:0", nil, schemas.Ptr(false), "", nil},
 	}
@@ -1413,6 +1415,153 @@ func TestToBedrockResponsesRequest_ParallelToolCalls(t *testing.T) {
 			}
 			assertConverseParallelToolUse(t, out, tt.wantTyped, tt.wantField)
 		})
+	}
+}
+
+// TestToBedrockResponsesRequest_ToolChoiceNoneKeepsTools: tool_choice "none" must reach
+// Claude as a native instruction while the tool definitions stay in the Converse request,
+// so replaying earlier toolUse/toolResult blocks still validates. Converse has no typed
+// "none", and dropping toolConfig would drop the tools the replay needs. Non-Claude models
+// keep the previous behavior and receive no instruction.
+func TestToBedrockResponsesRequest_ToolChoiceNoneKeepsTools(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		model     string
+		choice    *schemas.ResponsesToolChoice
+		wantField map[string]any
+	}{
+		{"Claude carries native none from the string form", "global.anthropic.claude-haiku-5-5",
+			&schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
+			map[string]any{"type": "none"}},
+		{"Claude carries native none from the struct form", "global.anthropic.claude-haiku-5-5",
+			&schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{Type: schemas.ResponsesToolChoiceTypeNone}},
+			map[string]any{"type": "none"}},
+		{"Nova sends nothing", "amazon.nova-pro-v1:0",
+			&schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
+			nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Bedrock,
+				Model:    tt.model,
+				Input: []schemas.ResponsesMessage{{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Answer from the earlier lookup result.")},
+				}},
+				Params: &schemas.ResponsesParameters{
+					Tools: []schemas.ResponsesTool{{
+						Type:                  schemas.ResponsesToolTypeFunction,
+						Name:                  schemas.Ptr("lookup"),
+						ResponsesToolFunction: &schemas.ResponsesToolFunction{},
+					}},
+					ToolChoice: tt.choice,
+				},
+			}
+			out, err := ToBedrockResponsesRequest(ctx, req)
+			if err != nil {
+				t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+			}
+			if out.ToolConfig == nil || len(out.ToolConfig.Tools) != 1 {
+				t.Fatalf("tool definitions must survive tool_choice none, got %+v", out.ToolConfig)
+			}
+			if out.ToolConfig.ToolChoice != nil {
+				t.Errorf("typed toolConfig.toolChoice must stay unset for none, got %+v", out.ToolConfig.ToolChoice)
+			}
+			gotField := converseToolChoiceField(t, out)
+			if (gotField == nil) != (tt.wantField == nil) || fmt.Sprint(gotField) != fmt.Sprint(tt.wantField) {
+				t.Errorf("additionalModelRequestFields.tool_choice = %v, want %v", gotField, tt.wantField)
+			}
+		})
+	}
+}
+
+// With no tool definitions anywhere, Anthropic rejects tool_choice outright, so an
+// explicit "none" from a client that always sends it must not become a native field.
+func TestToBedrockResponsesRequest_ToolChoiceNoneWithoutTools(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Bedrock,
+		Model:    "global.anthropic.claude-sonnet-4-6",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Say hello.")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
+		},
+	}
+	out, err := ToBedrockResponsesRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+	}
+	if out.ToolConfig != nil && len(out.ToolConfig.Tools) > 0 {
+		t.Fatalf("expected no tool config, got %d tools", len(out.ToolConfig.Tools))
+	}
+	if got := converseToolChoiceField(t, out); got != nil {
+		t.Errorf("tool_choice = %v on a request with no tools, want the field absent", got)
+	}
+}
+
+// An empty tunneled tools list carries no definition, so the field must stay absent: the
+// tunneled key existing is not enough for Converse to accept tool_choice next to it.
+func TestToBedrockResponsesRequest_ToolChoiceNoneSkipsEmptyTunneledTools(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Bedrock,
+		Model:    "global.anthropic.claude-sonnet-4-6",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Say hello.")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
+			ExtraParams: map[string]any{
+				"additionalModelRequestFieldPaths": map[string]any{"tools": []any{}},
+			},
+		},
+	}
+	out, err := ToBedrockResponsesRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+	}
+	if out.ToolConfig != nil && len(out.ToolConfig.Tools) > 0 {
+		t.Fatalf("expected no tool config, got %d tools", len(out.ToolConfig.Tools))
+	}
+	if got := converseToolChoiceField(t, out); got != nil {
+		t.Errorf("tool_choice = %v on a request whose only tools list is empty, want the field absent", got)
+	}
+}
+
+// A tool_choice the caller forwarded through additionalModelRequestFieldPaths wins over
+// the synthesized one, the same way applyBedrockParallelToolUse leaves it alone.
+func TestToBedrockResponsesRequest_ToolChoiceNoneLeavesCallerField(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Bedrock,
+		Model:    "global.anthropic.claude-sonnet-4-6",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Say hello.")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{{
+				Type:                  schemas.ResponsesToolTypeFunction,
+				Name:                  schemas.Ptr("lookup"),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{},
+			}},
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
+			ExtraParams: map[string]any{
+				"additionalModelRequestFieldPaths": map[string]any{"tool_choice": map[string]any{"type": "any"}},
+			},
+		},
+	}
+	out, err := ToBedrockResponsesRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+	}
+	if got := converseToolChoiceField(t, out); fmt.Sprint(got) != "map[type:any]" {
+		t.Errorf("additionalModelRequestFields.tool_choice = %v, want the caller value", got)
 	}
 }
 
