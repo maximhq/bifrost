@@ -37,9 +37,9 @@ type Key struct {
 
 // Entry is a single cached response.
 type Entry struct {
-	CanonicalSlugs map[string]string // provider-reported canonical ID by advertised model name
-	Models         []string
-	Created        map[string]int64 // provider-reported creation time in Unix seconds; untimed models are absent
+	Pricing map[string]schemas.ListingPricing // pricing identities for this key’s listing
+	Models  []string
+	Created map[string]int64 // provider-reported creation time in Unix seconds; untimed models are absent
 }
 
 // Store keeps the cached /v1/models responses and each provider's invalidation generation in
@@ -270,33 +270,26 @@ func (s *Store) Providers() []schemas.ModelProvider {
 	return out
 }
 
-// CanonicalSlugs returns live alias targets for the selected listing. Names with conflicting
-// targets across these keys are absent, allowing the caller to use its usual fallback.
-func (s *Store) CanonicalSlugs(provider schemas.ModelProvider, unfiltered bool, keys []string) map[string]string {
+// ListingPricing combines only the selected keys that actually published each
+// name. A present, empty entry is authoritative: use the advertised name.
+func (s *Store) ListingPricing(provider schemas.ModelProvider, unfiltered bool, keys []string) map[string]schemas.ListingPricing {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var entries []Entry
-	targets := make(map[string]string)
+	out := make(map[string]schemas.ListingPricing)
 	s.entries.Range(func(k Key, entry Entry) bool {
-		if k.Provider == provider && k.Unfiltered == unfiltered && (len(keys) == 0 || slices.Contains(keys, k.KeyID)) {
-			entries = append(entries, entry)
-			for name, target := range entry.CanonicalSlugs {
-				targets[name] = target
+		if k.Provider != provider || k.Unfiltered != unfiltered || (len(keys) > 0 && !slices.Contains(keys, k.KeyID)) {
+			return true
+		}
+		for _, name := range entry.Models {
+			p := entry.Pricing[name]
+			if prior, found := out[name]; found {
+				p = prior.Common(p)
 			}
+			out[name] = p
 		}
 		return true
 	})
-	// A name may be an alias on one key and a regular model on another.
-	if len(entries) > 1 && len(targets) > 0 {
-		for _, entry := range entries {
-			for _, name := range entry.Models {
-				if target, ok := targets[name]; ok && target != entry.CanonicalSlugs[name] {
-					delete(targets, name)
-				}
-			}
-		}
-	}
-	return targets
+	return out
 }
 
 // CreatedForProvider returns the provider creation time of each model across

@@ -5170,7 +5170,17 @@ func aggregateListModelsResponses(responses []*schemas.BifrostListModelsResponse
 				// A native name and a key alias can advertise the same ID
 				// with different targets. Leave ambiguous metadata unset.
 				prior := &aggregated.Data[i]
-				if prior.CanonicalSlug != nil && (model.CanonicalSlug == nil || *prior.CanonicalSlug != *model.CanonicalSlug) {
+				if strings.HasPrefix(model.ID, string(schemas.Nace)+"/") {
+					common := prior.ListingPricing().Common(model.ListingPricing())
+					prior.ConfiguredPricingName = common.ConfiguredName
+					prior.ListingPriceConflict = common.Conflicting
+					if common.WireAlias == "" {
+						prior.Alias = nil
+					}
+					if common.CanonicalSlug == "" {
+						prior.CanonicalSlug = nil
+					}
+				} else if prior.CanonicalSlug != nil && (model.CanonicalSlug == nil || *prior.CanonicalSlug != *model.CanonicalSlug) {
 					prior.CanonicalSlug = nil
 				}
 				continue

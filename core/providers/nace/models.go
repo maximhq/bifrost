@@ -60,21 +60,26 @@ func (provider *NaceProvider) listModelsByKey(ctx *schemas.BifrostContext, key s
 	included := make(map[string]bool, len(native.Models))
 	for _, model := range native.Models {
 		for _, result := range pipeline.FilterModel(model.Name) {
-			entry := ToBifrostModel(model, provider.GetProviderKey())
-			if result.AliasValue != "" {
-				entry.Alias = schemas.Ptr(result.AliasValue)
-			} else if wire := key.Aliases.Resolve(result.ResolvedID); wire != model.Name {
-				// This native name is shadowed by a key alias. Its upstream
-				// metadata does not describe the model the key will call.
-				served, ok := nativeByName[wire]
-				if !ok {
-					served = NaceModel{Name: wire}
+			served := model
+			wire := result.AliasValue
+			if alias := key.Aliases.ResolveConfig(result.ResolvedID); alias != nil {
+				wire = alias.ModelID
+				if wire != model.Name {
+					var ok bool
+					if served, ok = nativeByName[wire]; !ok {
+						served = NaceModel{Name: wire}
+					}
 				}
-				entry = ToBifrostModel(served, provider.GetProviderKey())
-				if entry.CanonicalSlug != nil && (model.AliasFor == nil || *model.AliasFor != *entry.CanonicalSlug) {
+			}
+			entry := ToBifrostModel(served, provider.GetProviderKey())
+			if wire != "" {
+				entry.Alias = schemas.Ptr(wire)
+				// Both rows of a shadowed native name describe the same wire
+				// alias; only retain a canonical slug the native rows agree on.
+				if raw, ok := nativeByName[result.ResolvedID]; ok && raw.Name != served.Name && entry.CanonicalSlug != nil &&
+					(raw.AliasFor == nil || *raw.AliasFor != *entry.CanonicalSlug) {
 					entry.CanonicalSlug = nil
 				}
-				entry.Alias = schemas.Ptr(wire)
 			}
 			entry.ID = string(provider.GetProviderKey()) + "/" + result.ResolvedID
 			response.Data = append(response.Data, entry)
@@ -89,6 +94,17 @@ func (provider *NaceProvider) listModelsByKey(ctx *schemas.BifrostContext, key s
 		entry := ToBifrostModel(NaceModel{Name: modelID}, provider.GetProviderKey())
 		entry.ID, entry.Name, entry.Alias = backfilled.ID, backfilled.Name, backfilled.Alias
 		response.Data = append(response.Data, entry)
+	}
+	// Capture the pricing name before merging keys. A provider-wide alias
+	// index cannot tell which key actually contributed a filtered row.
+	for i := range response.Data {
+		row := &response.Data[i]
+		name := strings.TrimPrefix(row.ID, string(provider.GetProviderKey())+"/")
+		if key.Models.IsAllowed(name) && !key.BlacklistedModels.IsBlocked(name) {
+			if alias := key.Aliases.ResolveConfig(name); alias != nil && alias.ModelName != nil {
+				row.ConfiguredPricingName = *alias.ModelName
+			}
+		}
 	}
 	response.ExtraFields.Latency = latency.Milliseconds()
 	response.ExtraFields.ProviderResponseHeaders = headers

@@ -2728,7 +2728,7 @@ func TestListModelDetails_NativeAliasPricing(t *testing.T) {
 			}`))
 			catalog.SetKeyConfigForProvider(schemas.Nace, []schemas.Key{key})
 			live := &schemas.BifrostListModelsResponse{Data: []schemas.Model{
-				{ID: "nace/my-drex", Alias: schemas.Ptr("drex-latest"), CanonicalSlug: schemas.Ptr("drex-max-v2")},
+				{ID: "nace/my-drex", Alias: schemas.Ptr("drex-latest"), CanonicalSlug: schemas.Ptr("drex-max-v2"), ConfiguredPricingName: tt.pricingName},
 			}}
 			catalog.UpsertLiveFromResponse(schemas.Nace, key.ID, false, live)
 			h := providerHandlerForTest(t, schemas.Nace, []schemas.Key{key}, []string{"my-drex"}, []string{"my-drex"})

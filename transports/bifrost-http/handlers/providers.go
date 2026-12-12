@@ -1283,9 +1283,8 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 
 	responseModels := make([]ModelDetailsResponse, 0, len(allModels))
 	overrideIndex := map[string]ModelPricingOverrideSummary{}
-	// Take one snapshot per provider for this page. A live canonical slug is
-	// metadata for the advertised name, not a replacement for its routing ID.
-	canonicalByProvider := make(map[schemas.ModelProvider]map[string]string)
+	// Resolve live Nace metadata using the same keys that contributed the page.
+	var nacePricing map[string]schemas.ListingPricing
 	for _, model := range allModels {
 		details := ModelDetailsResponse{
 			Name:     model.Name,
@@ -1294,16 +1293,13 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		if len(model.AccessibleByKeys) > 0 {
 			details.AccessibleByKeys = model.AccessibleByKeys
 		}
-		targets, ok := canonicalByProvider[model.Provider]
-		if !ok {
-			targets = modelCatalog.LiveCanonicalSlugs(model.Provider, query.Unfiltered, model.listingKeyIDs)
-			canonicalByProvider[model.Provider] = targets
+		if model.Provider == schemas.Nace && nacePricing == nil {
+			nacePricing = modelCatalog.LiveListingPricing(model.Provider, query.Unfiltered, model.listingKeyIDs)
 		}
 		var capabilities *modelcatalog.PricingEntry
-		if target := targets[model.Name]; target != "" {
-			capabilities = modelCatalog.GetLiveAliasPricing(model.Name, model.Provider, target)
-		}
-		if capabilities == nil {
+		if sources, listed := nacePricing[model.Name]; model.Provider == schemas.Nace && listed {
+			capabilities = modelCatalog.GetListedModelPricing(model.Name, model.Provider, sources)
+		} else {
 			capabilities = modelCatalog.GetModelCapabilityEntryForModel(model.Name, model.Provider)
 		}
 		if capabilities != nil {
