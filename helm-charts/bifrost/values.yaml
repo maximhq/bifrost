@@ -740,6 +740,15 @@ bifrost:
   #       weight: 1
   #       cloudflare_key_config:
   #         account_id: "env.CLOUDFLARE_ACCOUNT_ID"   # Required
+  #
+  # # CoreWeave Forge example (optional coreweave_forge_key_config)
+  # coreweave_forge:
+  #   keys:
+  #     - name: "coreweave-forge-key"
+  #       value: "env.COREWEAVE_FORGE_API_KEY"
+  #       weight: 1
+  #       coreweave_forge_key_config:
+  #         project: "my-team/my-project"             # Optional, sent as OpenAI-Project header
 
   # Provider secrets - use existing Kubernetes secrets for provider API keys
   # These will be injected as environment variables that can be referenced in providers config
