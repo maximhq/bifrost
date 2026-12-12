@@ -4968,30 +4968,52 @@ func BenchmarkBuildAnthropicThinkingRequestBody(b *testing.B) {
 }
 
 func TestBuildAnthropicResponsesRequestBody_CustomBaseProviderRawPassthrough(t *testing.T) {
-	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
-	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.Anthropic)
-	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	for _, tc := range []struct {
+		name   string
+		stream bool
+		raw    string
+	}{
+		{
+			name:   "unary",
+			stream: false,
+			raw:    `{"model":"glm-5","max_tokens":32000,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hello"}]}`,
+		},
+		{
+			name:   "streaming",
+			stream: true,
+			raw:    `{"model":"glm-5","max_tokens":32000,"stream":true,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hello"}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.Anthropic)
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
 
-	raw := []byte(`{"model":"glm-5","max_tokens":32000,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hello"}]}`)
-	req := &schemas.BifrostResponsesRequest{
-		Provider:       "my-anthropic-proxy",
-		Model:          "glm-5",
-		RawRequestBody: raw,
-		Input:          makeSimpleInput("hello"),
-	}
-	// Production passes base provider (schemas.Anthropic) to BuildAnthropicResponsesRequestBody.
-	out, bifrostErr := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{
-		Provider: schemas.Anthropic,
-		Model:    "glm-5",
-	})
-	if bifrostErr != nil {
-		t.Fatalf("unexpected error: %+v", bifrostErr)
-	}
-	if got := gjson.GetBytes(out, "thinking.type").String(); got != "adaptive" {
-		t.Fatalf("thinking.type = %q, want adaptive", got)
-	}
-	if got := gjson.GetBytes(out, "output_config.effort").String(); got != "high" {
-		t.Fatalf("output_config.effort = %q, want high", got)
+			req := &schemas.BifrostResponsesRequest{
+				Provider:       "my-anthropic-proxy",
+				Model:          "glm-5",
+				RawRequestBody: []byte(tc.raw),
+				Input:          makeSimpleInput("hello"),
+			}
+			// Production passes base provider (schemas.Anthropic) to BuildAnthropicResponsesRequestBody.
+			out, bifrostErr := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{
+				Provider:    schemas.Anthropic,
+				Model:       "glm-5",
+				IsStreaming: tc.stream,
+			})
+			if bifrostErr != nil {
+				t.Fatalf("unexpected error: %+v", bifrostErr)
+			}
+			if got := gjson.GetBytes(out, "thinking.type").String(); got != "adaptive" {
+				t.Fatalf("thinking.type = %q, want adaptive", got)
+			}
+			if got := gjson.GetBytes(out, "output_config.effort").String(); got != "high" {
+				t.Fatalf("output_config.effort = %q, want high", got)
+			}
+			if tc.stream && !gjson.GetBytes(out, "stream").Bool() {
+				t.Fatalf("expected stream=true in outbound body, got %s", string(out))
+			}
+		})
 	}
 }
 
