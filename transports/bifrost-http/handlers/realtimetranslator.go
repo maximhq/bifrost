@@ -1,7 +1,14 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"sync/atomic"
+	"time"
 
 	ws "github.com/fasthttp/websocket"
 	openaiProvider "github.com/maximhq/bifrost/core/providers/openai"
@@ -46,6 +53,143 @@ func newRealtimeTranslator(ctx *schemas.BifrostContext, provider schemas.Realtim
 		return nil, newRealtimeWireBifrostError(500, "server_error", "provider returned no realtime translator")
 	}
 	return translator, bifrostErr
+}
+
+// Keep short appends in memory. If playback falls behind, the reader spools
+// larger frames so it can continue handling WebSocket pings, pongs and closes.
+const (
+	pacedInlineFrameBytes = 32 << 10
+	pacedInlineBytes      = 1 << 20
+	pacedSpoolBytes       = 64 << 20
+	pacedPendingFrames    = 4096
+)
+
+var errPacedInputLimit = errors.New("realtime input backlog exceeds the session limit")
+
+type pacedRealtimeFrame struct {
+	realtimeWebSocketFrame
+	path string // nonempty when the frame was spooled
+	size int64
+}
+
+type pacedRealtimeInput struct {
+	frames chan *pacedRealtimeFrame
+	// The socket reader creates the directory lazily. Only it writes new
+	// frames; the processor releases their budgets in FIFO order.
+	dir         string
+	inlineBytes atomic.Int64
+	spoolBytes  atomic.Int64
+}
+
+func (c *realtimeClientConn) runRelays(translator schemas.RealtimeTranslator, toProvider, toClient func() error, closeBoth func()) error {
+	paced, ok := translator.(schemas.RealtimePacedInputTranslator)
+	if !ok || !paced.PacesRealtimeInput() {
+		return runRealtimeRelays(c.conn, toProvider, toClient, closeBoth)
+	}
+	input := &pacedRealtimeInput{frames: make(chan *pacedRealtimeFrame, pacedPendingFrames)}
+	c.pacedInput = input
+	// All workers have exited when runRealtimeRelayWorkers returns. This also
+	// removes an unfinished frame or pending frames on disconnect or I/O error.
+	defer func() {
+		if input.dir != "" {
+			_ = os.RemoveAll(input.dir)
+		}
+	}()
+	return runRealtimeRelayWorkers(c.conn, c.readPacedInput, toClient, toProvider, closeBoth)
+}
+
+func (input *pacedRealtimeInput) store(kind int, reader io.Reader) (*pacedRealtimeFrame, error) {
+	if len(input.frames) == cap(input.frames) {
+		return nil, errPacedInputLimit
+	}
+	available := min(int64(pacedInlineFrameBytes), pacedInlineBytes-input.inlineBytes.Load())
+	prefix, err := io.ReadAll(io.LimitReader(reader, available+1))
+	if err != nil {
+		return nil, err
+	}
+	frame := &pacedRealtimeFrame{realtimeWebSocketFrame: realtimeWebSocketFrame{messageType: kind}}
+	if int64(len(prefix)) <= available {
+		frame.data = prefix
+		input.inlineBytes.Add(int64(len(prefix)))
+		return frame, nil
+	}
+
+	if input.dir == "" {
+		input.dir, err = os.MkdirTemp("", "bifrost-realtime-*")
+		if err != nil {
+			return nil, err
+		}
+	}
+	file, err := os.CreateTemp(input.dir, "frame-*")
+	if err != nil {
+		return nil, err
+	}
+	frame.path = file.Name()
+	available = pacedSpoolBytes - input.spoolBytes.Load()
+	frame.size, err = io.Copy(file, io.LimitReader(io.MultiReader(bytes.NewReader(prefix), reader), available+1))
+	closeErr := file.Close()
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if frame.size > available {
+		return nil, errPacedInputLimit
+	}
+	input.spoolBytes.Add(frame.size)
+	return frame, nil
+}
+
+func (c *realtimeClientConn) readPacedInput() error {
+	input := c.pacedInput
+	for {
+		if c.closing() {
+			return net.ErrClosed
+		}
+		kind, reader, err := c.conn.NextReader()
+		if err != nil {
+			return err
+		}
+		frame, err := input.store(kind, reader)
+		if err != nil {
+			if errors.Is(err, errPacedInputLimit) {
+				_ = c.conn.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(ws.CloseMessageTooBig, err.Error()), time.Now().Add(realtimeWSWriteTimeout))
+			}
+			return err
+		}
+		if err := c.refreshReadDeadline(); err != nil {
+			return err
+		}
+		// store checked the slot before consuming the message. This is the
+		// sole producer, so the send cannot wait for the paced processor.
+		input.frames <- frame
+	}
+}
+
+func (c *realtimeClientConn) readRelayMessage() (int, []byte, error) {
+	input := c.pacedInput
+	if input == nil {
+		return c.ReadMessage()
+	}
+	select {
+	case <-c.done:
+		return 0, nil, net.ErrClosed
+	case frame := <-input.frames:
+		if frame.path == "" {
+			input.inlineBytes.Add(-int64(len(frame.data)))
+			return frame.messageType, frame.data, nil
+		}
+		data, err := os.ReadFile(frame.path)
+		if err != nil {
+			return 0, nil, err
+		}
+		if err := os.Remove(frame.path); err != nil {
+			return 0, nil, err
+		}
+		input.spoolBytes.Add(-frame.size)
+		return frame.messageType, data, nil
+	}
 }
 
 // writeRealtimeProviderFrames sends a translation's provider frames, in order, as text unless the

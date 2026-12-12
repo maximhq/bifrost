@@ -1,0 +1,154 @@
+---
+title: "Gnani AI"
+description: "Use Evon for chat, Prisma for transcription and Timbre for speech."
+icon: "g"
+---
+
+Use `gnani/evon-v3.5` for multilingual chat. Set `GNANI_API_KEY` in the gateway environment.
+
+The URLs below assume Bifrost is served at the root. If you set `server.base_path`, include that prefix after the host in every gateway URL.
+
+| Model | Operations | Limits |
+| --- | --- | --- |
+| `evon-v3.5` | Chat, streaming, tools and Responses | Stateless Responses |
+| `prisma-v2.5`, `prisma-v3.0` | File transcription and realtime WebSocket | 30 seconds per file, mono PCM for realtime |
+| `timbre-v2.5`, `timbre-v3.0` | WebSocket speech | 2,048 characters per segment |
+
+## Configure a key
+
+<Tabs>
+<Tab title="Web UI">
+
+Open **Models → Model Providers**, select **Gnani AI** under **Add New Provider** if needed, then choose **Add Key**. Give the key a name, enter `env.GNANI_API_KEY`, select the allowed models and save.
+
+</Tab>
+<Tab title="API">
+
+If Gnani is missing from the gateway’s provider list, register it first.
+
+```bash
+curl -X POST http://localhost:8080/api/providers \
+  -H 'Content-Type: application/json' \
+  -d '{"provider":"gnani"}'
+```
+
+Then add the key through the management API. [Create a key for a provider](/api-reference/providers/create-a-key-for-a-provider)
+
+```bash
+curl -X POST http://localhost:8080/api/providers/gnani/keys \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Gnani","value":"env.GNANI_API_KEY","models":["*"],"weight":1}'
+```
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "gnani": {
+      "keys": [
+        { "name": "Gnani", "value": "env.GNANI_API_KEY", "models": ["*"], "weight": 1 }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+Bifrost sends the selected key in `X-API-Key-ID`. Set `use_openai_endpoints` to `true` on a key to use Bearer authentication for Evon.
+
+For a gateway that requires [virtual keys](/features/governance/virtual-keys), grant access to Gnani and the models you plan to use. Set `BIFROST_VIRTUAL_KEY` in the client environment. Include the authorization header below on HTTP requests and WebSocket upgrades. The provider key stays on the gateway.
+
+## Send a chat request
+
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer $BIFROST_VIRTUAL_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gnani/evon-v3.5","messages":[{"role":"user","content":"Explain photosynthesis in Hindi."}]}'
+```
+
+Evon supports streaming, function calls, structured output and the built-in `{"type":"web_search"}` tool. A completed search exposes its URLs in `citations` and its titles and snippets in `search_results`. Numbered citations in the completed chat text carry character offsets. Bifrost lists Evon locally and applies the key’s model restrictions. Gnani validates model IDs at inference time. [Evon chat API](https://docs.gnani.ai/api/LLM/chat-completions)
+
+The standard chat response omits native search queries and the remaining daily quota.
+
+### Go SDK
+
+With a [configured client](/quickstart/go-sdk/setting-up), use the model ID without the provider prefix.
+
+```go
+ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+defer cancel()
+reply, err := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+    Provider: schemas.Gnani,
+    Model: "evon-v3.5",
+    Input: []schemas.ChatMessage{{
+        Role: schemas.ChatMessageRoleUser,
+        Content: &schemas.ChatMessageContent{ContentStr: new("Say hello in Hindi.")},
+    }},
+})
+if err != nil {
+    return err
+}
+fmt.Println(*reply.Choices[0].Message.Content.ContentStr)
+```
+
+## Reasoning and stateless Responses
+
+To disable thinking, send `"reasoning_effort":"none"` to `/v1/chat/completions` or `"reasoning":{"effort":"none"}` to `/v1/responses`. With `x-bf-passthrough-extra-params: true`, send native fields such as `enable_thinking` and `reasoning_budget` at the top level on `/v1/...` routes. Under `/openai/v1/...`, put those fields inside `extra_params`. For example, the Python SDK on that base URL accepts `extra_body={"extra_params":{"reasoning_budget":64}}`. [Evon thinking controls](https://docs.gnani.ai/api/LLM/thinking)
+
+The Responses bridge takes the full conversation history in `input`. It returns HTTP 400 for `previous_response_id`, `conversation`, `store: true`, `background: true` or `background_options`. The built-in search tool accepts only its type and supports `tool_choice` values `auto` and `none`.
+
+## File transcription
+
+Post up to 30 seconds of WAV, MP3, OGG, FLAC, AAC or M4A audio to `/v1/audio/transcriptions`. Use `gnani/prisma-v3.0` for automatic language detection or up to four comma-separated language hints. With `gnani/prisma-v2.5`, provide one language. For example, `hi` and `hi-IN` both select Hindi.
+
+```bash
+curl http://localhost:8080/v1/audio/transcriptions \
+  -H "Authorization: Bearer $BIFROST_VIRTUAL_KEY" \
+  -F model=gnani/prisma-v3.0 -F file=@question.wav -F language=hi,en
+```
+
+Prisma v3.0 accepts `keyterms`, `topic`, `previous_text`, `speaker_names` and the styles `codemix` and `transliterate`. Use `bias_list` and `bias_score` for v2.5 word boosting. Both models support `format=transcribe`, `enable_substitution` and `substitution_map`. If Prisma reaches its output limit, JSON includes the partial transcript and `"truncated": true`. Plain-text requests return an error so consumers can retry with shorter audio. [Prisma file transcription](https://docs.gnani.ai/api/STT/speech-to-text)
+
+With v2.5 formatting enabled, the standard response contains the formatted transcript. Enable raw provider responses to read the original `output.literal` when available.
+
+### Realtime transcription
+
+Connect to `/v1/realtime?intent=transcription` and send the model and input format in the first frame.
+
+```json
+{"type":"session.update","session":{"type":"transcription","audio":{"input":{"transcription":{"model":"gnani/prisma-v3.0","language":"hi"},"format":{"type":"audio/pcm","rate":16000}}}}}
+```
+
+Send base64 mono 16-bit PCM in `input_audio_buffer.append` and send `input_audio_buffer.commit` to finish an utterance. Bifrost repacks and paces the audio for Prisma. Supported sample rates are 8000, 16000, 44100 and 48000 Hz. Set the rate before the first audio append. To change it after sending audio, open a new connection. Read the final text from `conversation.item.input_audio_transcription.completed`. Prisma uses voice activity detection and returns final transcripts. Update the transcription language with another `session.update`. Prisma v2.5 requires an explicit language, and v3.0 defaults to automatic detection.
+
+Set `audio.input.turn_detection` to `{"type":"server_vad","threshold":0.6,"silence_duration_ms":600}` to tune speech detection. The same object accepts `min_speech_ms`, `min_segment_ms` and `max_speech_s`. These settings and v3.0 context (`topic`, `prompt` or `previous_text`, and `speaker_names`) require a new connection to change.
+
+In `audio.input.transcription`, set `format`, `enable_substitution` or `substitution_map` at connection time or in a later update. For example, send the following frame to replace v3.0 keyterms for the next utterance. Use `bias_list` and `bias_score` for v2.5. [Prisma session options](https://docs.gnani.ai/api/STT/stt-websocket)
+
+```json
+{"type":"session.update","session":{"audio":{"input":{"transcription":{"keyterms":["Pune"],"format":"transcribe"}}}}}
+```
+
+For recorded audio, send chunks at roughly their playback rate. While Prisma catches up, Bifrost can queue up to 4096 incoming messages per session, with up to 1 MiB of encoded payloads in memory and 64 MiB in temporary files. Exceeding a backlog limit closes the WebSocket with code 1009. Bifrost removes the files as it consumes them and clears the session directory when the session ends.
+
+## Timbre WebSocket speech
+
+Connect to `/v1/audio/speech/stream`. The first message selects the voice and audio format. Timbre v2.5 and v3.0 have separate [voice catalogs](https://docs.gnani.ai/api/TTS/available-voices).
+
+```json
+{"type":"speech.config","model":"gnani/timbre-v3.0","voice":"Avinash","language_code":"en-IN","response_format":"pcm","audio_config":{"sample_rate":16000}}
+```
+
+After `speech.session.created`, send text and flush it when the segment is ready to speak.
+
+```json
+{"type":"speech.text","text":"Welcome home."}
+{"type":"speech.flush"}
+```
+
+Decode `audio` from each `speech.audio.delta`. Each `speech.segment.done` ends an independently encoded segment. A segment also ends when it reaches 2,048 Unicode characters. Use raw PCM for continuous playback. `speech.end` flushes the last segment and returns `speech.audio.done`. `speech.cancel` drops pending text and audio. After `speech.cancelled`, new text starts a fresh segment.

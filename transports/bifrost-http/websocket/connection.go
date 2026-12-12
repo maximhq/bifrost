@@ -4,10 +4,12 @@
 package websocket
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -119,6 +121,13 @@ func (c *UpstreamConn) LastUsed() time.Time {
 // Age returns how long this connection has been alive.
 func (c *UpstreamConn) Age() time.Duration {
 	return time.Since(c.createdAt)
+}
+
+// SetReadLimit bounds a complete upstream message, including its continuation frames.
+func (c *UpstreamConn) SetReadLimit(limit int64) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	c.conn.SetReadLimit(limit)
 }
 
 // SetReadDeadline sets the read deadline on the underlying connection.
@@ -265,12 +274,50 @@ func DialUpstream(url string, headers http.Header, provider schemas.ModelProvide
 // Dial creates a new WebSocket connection to the given URL with the provided headers,
 // routed through proxyConfig if set (nil/NoProxy dials directly).
 func Dial(url string, headers http.Header, proxyConfig *schemas.ProxyConfig) (*ws.Conn, *http.Response, error) {
+	return dialContext(context.Background(), url, headers, DialConfig{Proxy: proxyConfig})
+}
+
+// DialConfig carries the provider settings for a new upstream handshake.
+type DialConfig struct {
+	Proxy   *schemas.ProxyConfig
+	Network *schemas.NetworkConfig
+	Logger  schemas.Logger
+}
+
+func dialContext(ctx context.Context, url string, headers http.Header, config DialConfig) (*ws.Conn, *http.Response, error) {
 	dialer := &ws.Dialer{
 		HandshakeTimeout: 10 * time.Second,
 	}
-	dialer, err := providerUtils.ConfigureWebSocketProxy(dialer, proxyConfig)
+	dialer, err := providerUtils.ConfigureWebSocketDialer(dialer, config.Proxy, config.Network, config.Logger)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid proxy configuration: %w", err)
+		return nil, nil, fmt.Errorf("invalid websocket configuration: %w", err)
 	}
-	return dialer.Dial(url, headers)
+	if ctx.Done() == nil {
+		return dialer.DialContext(ctx, url, headers)
+	}
+	// DialContext applies the deadline, but cancelling it does not interrupt
+	// the HTTP upgrade read on an already connected socket.
+	var stop func() bool
+	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+		stop = context.AfterFunc(ctx, func() { _ = info.Conn.Close() })
+	}}
+	conn, resp, err := dialer.DialContext(httptrace.WithClientTrace(ctx, trace), url, headers)
+	if stop != nil {
+		stop()
+	}
+	// A provider refusal already received is independent of a client
+	// cancellation that interrupted reading its response body.
+	if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols && err != nil {
+		return nil, resp, err
+	}
+	if ctx.Err() != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, nil, ctx.Err()
+	}
+	return conn, resp, err
 }
