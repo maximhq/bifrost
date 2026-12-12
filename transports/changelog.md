@@ -25,6 +25,7 @@
 
 ## ✨ Features
 
+- **Server Tool Names on `/mcp/<slug>`** - `x-bf-mcp-tool-names: server` on a single MCP client's `/mcp/<slug>` lists its tools by the names their own server gave them, so a client that already namespaces by server entry (Claude Code's `mcp__<entry>__<tool>`) does not show the client name twice. Every listed name is callable; a name that is another tool's full name keeps its full name. `prefixed` (the default) is unchanged; `server` on `/mcp` or a Virtual MCP is refused with 400 [@aminbaa](https://github.com/aminbaa)
 - **Bedrock S3 locations for virtual keys** - Bedrock reads and writes S3 with the key's own AWS credentials, so a request made with a virtual key may now name only the S3 locations a key allows: file operations, batch input, output and inline records, batch results and job counts, and `s3://` media in Converse, Nova embeddings, rerank and passthrough bodies. Maps keyed by names the caller picks (request metadata, prompt variables, agent session attributes) are not read as locations. Bifrost picks only among the keys that allow the request's locations. A key that lists buckets in `batch_s3_config.buckets` accepts only those buckets (inside their prefix). A key that lists none refuses them with a 403 unless it sets the new `batch_s3_config.allow_any_bucket`, and Bifrost logs one warning per provider at startup, naming such keys. Requests without a virtual key are unchanged
   <Warning>
   Breaking for Bedrock keys that list no buckets and serve virtual-key file, batch or `s3://` media requests. To keep the old behavior on a key, set:
@@ -206,4 +207,5 @@ All new migrations add tables, nullable columns or indexes and never rewrite exi
 - [#9788](https://github.com/maximhq/bifrost/issues/9788) - [Bug]: ElevenLabs speech with_timestamps returns null char_start_times_ms / char_end_times_ms
 - [#9846](https://github.com/maximhq/bifrost/issues/9846) - [Feature]: Add option to show stop reason as a column.
 - [#10026](https://github.com/maximhq/bifrost/issues/10026) - [Bug]: prompt_cache auto_inject checks r.Model, not the canonical model
+- [#10113](https://github.com/maximhq/bifrost/issues/10113) - [Feature]: list a server's tools by their own names on `/mcp/<slug>`
 - [#10132](https://github.com/maximhq/bifrost/issues/10132) - [Bug]: Updating the budget of a config.json virtual key fails with "invalid reset duration format: "
