@@ -971,3 +971,47 @@ func TestUpstreamHealthStreamEndingAfterRemoveProviderRecordsNothing(t *testing.
 		t.Fatalf("expected no pairs of a removed provider, got %+v", snap)
 	}
 }
+
+// A model refusal on a custom provider is admitted by the catalog row of the provider it is built
+// on, so my-openai's refusal of gpt-4o is tracked (the catalog keys gpt-4o by openai) under
+// my-openai, while a model the catalog does not know still starts no entry.
+func TestUpstreamHealthModelRefusalOnCustomProviderUsesBaseCatalog(t *testing.T) {
+	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		if provider == schemas.OpenAI && model == "gpt-4o" {
+			return &schemas.ModelCapabilities{}
+		}
+		return nil
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"error":{"message":"The model does not exist or you do not have access to it.","type":"invalid_request_error","code":"model_not_found"}}`)
+	}))
+	t.Cleanup(server.Close)
+	const custom = schemas.ModelProvider("my-openai")
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(custom, 1, 4, server.URL)
+	account.configs[custom].NetworkConfig.MaxRetries = 0
+	account.SetCustomProviderConfig(custom, &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI})
+	account.SetKeysForProvider(custom, []schemas.Key{{ID: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 100}})
+	client := newStreamTestClient(t, account)
+
+	for _, model := range []string{"gpt-4o", "made-up-model"} {
+		request := upstreamHealthChatRequest()
+		request.Provider, request.Model = custom, model
+		if _, bifrostErr := client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second)), request); bifrostErr == nil {
+			t.Fatalf("%s: expected the upstream refusal to fail the request", model)
+		}
+	}
+	snap := client.UpstreamHealthSnapshot(time.Now(), nil)
+	if h := findUpstreamHealth(t, snap, custom, "gpt-4o"); h.FailureClass != schemas.FailureClassModelAccess {
+		t.Fatalf("expected my-openai/gpt-4o tracked as a model refusal, got %+v", h)
+	}
+	for _, h := range snap {
+		if h.Model == "made-up-model" {
+			t.Fatalf("a model the catalog does not know must not be tracked, got %+v", h)
+		}
+	}
+}

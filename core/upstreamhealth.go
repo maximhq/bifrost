@@ -83,6 +83,10 @@ type upstreamHealthTracker struct {
 	// generations counts each provider's removals. A stream outlives the worker that started it,
 	// so it records only while its provider is still in the generation the stream started in.
 	generations map[schemas.ModelProvider]uint64
+	// baseProvider returns the built-in provider a custom provider is built on, or the provider
+	// itself; nil treats every provider as built-in. The catalog keys its rows by the built-in
+	// provider, so a pair is admitted by its base provider while its entry keeps the custom name.
+	baseProvider func(schemas.ModelProvider) schemas.ModelProvider
 }
 
 // upstreamCooldownEffect is what a recorded failure does to the pair's cooldown.
@@ -290,7 +294,7 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 		t.mu.RUnlock()
 	} else {
 		t.mu.RUnlock()
-		if !admitsNewPair(provider, model, class) {
+		if !t.admitsNewPair(provider, model, class) {
 			return
 		}
 		t.mu.Lock()
@@ -365,11 +369,14 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 // admitsNewPair reports whether a failure may start tracking a pair not tracked yet. The model is
 // the name the client sent, so a refusal that says the model does not exist or is not served
 // (model access, retired model) would let any caller fill the tracker with names it made up. Such
-// a refusal starts tracking only a model the model catalog knows; one already tracked is updated
-// whatever its class.
-func admitsNewPair(provider schemas.ModelProvider, model string, class schemas.FailureClass) bool {
+// a refusal starts tracking only a model the model catalog knows for the provider's base provider
+// (a custom my-openai is looked up as openai); one already tracked is updated whatever its class.
+func (t *upstreamHealthTracker) admitsNewPair(provider schemas.ModelProvider, model string, class schemas.FailureClass) bool {
 	if class != schemas.FailureClassModelAccess && class != schemas.FailureClassModelGone {
 		return true
+	}
+	if t.baseProvider != nil {
+		provider = t.baseProvider(provider)
 	}
 	return schemas.CapabilitiesFor(provider, model) != nil
 }
