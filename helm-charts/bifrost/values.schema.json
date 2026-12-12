@@ -1915,7 +1915,8 @@
                         "databricks",
                         "cloudflare",
                         "byteplus",
-                        "baseten"
+                        "baseten",
+                        "coreweave_forge"
                       ]
                     },
                     "embedding_model": {
@@ -9610,6 +9611,17 @@
             }
           },
           "required": ["account_id"],
+          "additionalProperties": false
+        },
+        "coreweave_forge_key_config": {
+          "type": "object",
+          "description": "Optional CoreWeave Forge key configuration.",
+          "properties": {
+            "project": {
+              "type": "string",
+              "description": "CoreWeave Forge billing project in <team>/<project> format sent as the OpenAI-Project header (optional)"
+            }
+          },
           "additionalProperties": false
         },
         "oauth_key_config": {
