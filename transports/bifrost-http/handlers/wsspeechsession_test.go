@@ -268,6 +268,17 @@ func TestSpeechSessionSetupRetainsAbnormalRead(t *testing.T) {
 	require.Equal(t, failure, run.failure.Load())
 }
 
+func TestSpeechSessionCreatedWriteFailure(t *testing.T) {
+	writeErr := errors.New("client write failed")
+	frames := make(chan speechSessionFrame, 1)
+	require.ErrorIs(t, speechSessionCreatedFailure(frames, writeErr).Error.Error, writeErr)
+	readErr := &ws.CloseError{Code: ws.CloseAbnormalClosure}
+	frames <- speechSessionFrame{err: readErr}
+	require.ErrorIs(t, speechSessionCreatedFailure(frames, writeErr).Error.Error, readErr)
+	frames <- speechSessionFrame{err: &ws.CloseError{Code: ws.CloseNormalClosure}}
+	require.ErrorIs(t, speechSessionCreatedFailure(frames, writeErr).Error.Error, writeErr)
+}
+
 func TestSpeechSessionReaderStopsAfterPongRefresh(t *testing.T) {
 	server, app, cleanup := dialRealtimeTestConn(t)
 	defer cleanup()
