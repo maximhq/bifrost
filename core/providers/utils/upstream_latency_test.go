@@ -408,6 +408,19 @@ func TestHTTPExchangeObserverSkipsRoundTripperClients(t *testing.T) {
 	}
 }
 
+// A context that cannot be cancelled and excludes observation with a typed nil
+// factory, as token exchanges do, binds nothing: the typed nil is a non-nil any.
+func TestBindRequestContextSkipsExcludedUncancellableContext(t *testing.T) {
+	req := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(req)
+	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyHTTPExchangeObserver, schemas.HTTPExchangeObserverFactory(nil))
+	unbind := bindRequestContext(req, ctx)
+	defer unbind()
+	if _, bound := requestContexts.Load(req); bound {
+		t.Fatal("excluded uncancellable context was bound")
+	}
+}
+
 type exchangeTestTransport func(*http.Request) (*http.Response, error)
 
 func (f exchangeTestTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }

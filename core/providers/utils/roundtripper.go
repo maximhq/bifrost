@@ -64,7 +64,11 @@ var requestContexts sync.Map // *fasthttp.Request -> context.Context
 // is idempotent and must run after client.Do has returned. Context values also
 // carry optional HTTP exchange observers, even without a cancellation deadline.
 func bindRequestContext(req *fasthttp.Request, ctx context.Context) (unbind func()) {
-	if req == nil || ctx == nil || (ctx.Done() == nil && ctx.Value(schemas.BifrostContextKeyHTTPExchangeObserver) == nil) {
+	if req == nil || ctx == nil {
+		return func() {}
+	}
+	// A typed nil factory, which excludes a call from observation, is a non-nil any.
+	if factory, _ := ctx.Value(schemas.BifrostContextKeyHTTPExchangeObserver).(schemas.HTTPExchangeObserverFactory); ctx.Done() == nil && factory == nil {
 		return func() {}
 	}
 	requestContexts.Store(req, ctx)
@@ -276,16 +280,9 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 	// releases), so it is re-checked lazily like fasthttp's default transport
 	// does, since a consumer may mark the connection unusable mid-body.
 	closeConn := resetConnection || req.ConnectionClose() || resp.ConnectionClose()
-	if observer != nil {
-		observer.Response(resp.StatusCode(), string(resp.Header.ContentType()), string(resp.Header.Peek("Content-Encoding")), nil)
-	}
 	body := &streamBody{
-		reader:          newStreamBodyReader(resp, br),
-		observer:        observer,
-		status:          resp.StatusCode(),
-		contentType:     string(resp.Header.ContentType()),
-		contentEncoding: string(resp.Header.Peek("Content-Encoding")),
-		conn:            conn,
+		reader: newStreamBodyReader(resp, br),
+		conn:   conn,
 		release: func(discard bool) {
 			hc.ReleaseReader(br)
 			if discard || closeConn || resp.ConnectionClose() {
@@ -294,6 +291,16 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 				hc.ReleaseConn(cc)
 			}
 		},
+	}
+	if observer != nil {
+		// Filled only when observed, so an unobserved stream copies no headers.
+		body.observed = &streamObservation{
+			observer:        observer,
+			status:          resp.StatusCode(),
+			contentType:     string(resp.Header.ContentType()),
+			contentEncoding: string(resp.Header.Peek("Content-Encoding")),
+		}
+		observer.Response(body.observed.status, body.observed.contentType, body.observed.contentEncoding, nil)
 	}
 	resp.SetBodyStream(body, resp.Header.ContentLength())
 	handedOver = true
@@ -426,17 +433,22 @@ func (c *chunkedBody) Read(p []byte) (int, error) {
 // read is running. Only CloseWithError is implemented, never io.Closer, because
 // fasthttp's closeBodyStreamReader would call both.
 type streamBody struct {
+	observed  *streamObservation // nil unless an HTTP exchange observer is installed
+	reader    io.Reader
+	conn      net.Conn
+	release   func(discard bool)
+	closed    atomic.Bool
+	fullyRead bool
+	readLock  sync.Mutex
+	closeOnce sync.Once
+}
+
+// streamObservation is what a streamed body reports to its observer on each read.
+type streamObservation struct {
 	observer                     schemas.HTTPExchangeObserver
 	status                       int
 	contentType, contentEncoding string
-	readErr                      error
-	reader                       io.Reader
-	conn                         net.Conn
-	release                      func(discard bool)
-	closed                       atomic.Bool
-	fullyRead                    bool
-	readLock                     sync.Mutex
-	closeOnce                    sync.Once
+	readErr                      error // the last read's error, for Done
 }
 
 func (s *streamBody) Read(p []byte) (int, error) {
@@ -449,10 +461,10 @@ func (s *streamBody) Read(p []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	}
 	n, err := s.reader.Read(p)
-	if s.observer != nil {
-		s.observer.Response(s.status, s.contentType, s.contentEncoding, p[:n])
+	if o := s.observed; o != nil {
+		o.observer.Response(o.status, o.contentType, o.contentEncoding, p[:n])
+		o.readErr = err
 	}
-	s.readErr = err
 	if errors.Is(err, io.EOF) {
 		s.fullyRead = true
 	} else if errors.Is(err, io.ErrUnexpectedEOF) {
@@ -489,14 +501,14 @@ func (s *streamBody) CloseWithError(err error) error {
 		}
 		defer s.readLock.Unlock()
 		s.release(discard)
-		if s.observer != nil {
+		if s.observed != nil {
 			if err == nil && !s.fullyRead {
-				err = s.readErr
+				err = s.observed.readErr
 			}
 			if errors.Is(err, io.EOF) || errors.Is(err, errStreamParkedAfterFinish) {
 				err = nil
 			}
-			s.observer.Done(err)
+			s.observed.observer.Done(err)
 		}
 	})
 	return nil

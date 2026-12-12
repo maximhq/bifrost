@@ -2,6 +2,8 @@ package schemas
 
 // BifrostContextKeyHTTPExchangeObserver enables observation at the provider HTTP
 // boundary, before parsing or conversion. Its value is HTTPExchangeObserverFactory.
+// Only exchanges through Bifrost's fasthttp transport and DoHTTPRequest are
+// observed: WebSocket sessions (realtime, live and speech sessions) are not.
 const BifrostContextKeyHTTPExchangeObserver BifrostContextKey = "bifrost-http-exchange-observer"
 
 // HTTPExchangeObserverFactory creates an observer for one HTTP attempt. It may
