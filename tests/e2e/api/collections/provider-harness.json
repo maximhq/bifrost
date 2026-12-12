@@ -392360,7 +392360,7 @@
       ]
     },
     {
-      "name": "418. IteraCompute provider (iteracompute provider)",
+      "name": "451. IteraCompute provider (iteracompute provider)",
       "description": "IteraCompute is reached through its OpenAI-compatible API for chat completions, Responses, and model listing. These cases pin unary and streaming chat completions, unary and streaming Responses, and /v1/models listing for the iteracompute provider.",
       "item": [
         {
