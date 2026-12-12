@@ -174,30 +174,31 @@ func serverOfCall(name string, server codeModeServer) (string, bool) {
 }
 
 // toolOfServer returns the callable name of server's tool called name; "" when it has none. A raw
-// tool name wins, so crm-get-user names get_user_2 when crm also has get_user; then a callable
-// name, then either ignoring case or as normalized, as a model's spelling of a name it read in
-// prose often is.
+// tool name wins, so crm-get-user names get_user_2 when crm also has get_user; then an identifier
+// executeToolCode binds (a callable name, an exact raw identifier or a hyphen alias such as
+// Get_User for Get-User), so the hint names the tool that spelling runs; then the name normalized,
+// then either ignoring case, as a model's spelling of a name it read in prose often is.
 func toolOfServer(name string, server codeModeServer) string {
-	names := callableNames(server)
-	parsed := parseToolName(name)
-	var exact, folded string
-	for _, tool := range server.tools {
-		callable, ok := names[tool.Function.Name]
-		if !ok {
-			continue // not model-visible
-		}
-		if StripClientPrefix(tool.Function.Name, server.name) == name {
+	names, bindings := CodeModeToolNames(server.name, modelVisibleRawNames(server))
+	for raw, callable := range names {
+		if StripClientPrefix(raw, server.name) == name {
 			return callable
 		}
-		if exact == "" && (callable == name || callable == parsed) {
-			exact = callable
-		}
-		if folded == "" && (strings.EqualFold(name, callable) || strings.EqualFold(parsed, callable)) {
-			folded = callable
-		}
 	}
-	if exact != "" {
-		return exact
+	if raw, bound := bindings[name]; bound {
+		return names[raw]
+	}
+	parsed := parseToolName(name)
+	if raw, bound := bindings[parsed]; bound {
+		return names[raw]
+	}
+	var folded string
+	for _, tool := range server.tools {
+		if callable, ok := names[tool.Function.Name]; ok && (strings.EqualFold(name, callable) || strings.EqualFold(parsed, callable)) {
+			if folded == "" || callable < folded {
+				folded = callable
+			}
+		}
 	}
 	return folded
 }
@@ -233,13 +234,18 @@ func firstModelVisibleTool(server codeModeServer) string {
 // callableNames maps the raw name of each of server's model-visible tools, the tools the sandbox
 // binds, to the name code mode calls it by (see CodeModeCallableNames).
 func callableNames(server codeModeServer) map[string]string {
+	return CodeModeCallableNames(server.name, modelVisibleRawNames(server))
+}
+
+// modelVisibleRawNames lists the raw names of server's model-visible tools.
+func modelVisibleRawNames(server codeModeServer) []string {
 	rawNames := make([]string, 0, len(server.tools))
 	for _, tool := range server.tools {
 		if tool.MCP.ModelVisible() {
 			rawNames = append(rawNames, tool.Function.Name)
 		}
 	}
-	return CodeModeCallableNames(server.name, rawNames)
+	return rawNames
 }
 
 // aggregateWithCodeModePointer renders the instruction blocks and the code mode pointer within one
