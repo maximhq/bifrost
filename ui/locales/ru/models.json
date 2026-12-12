@@ -588,7 +588,9 @@
 		"openaiForm": {
 			"disableStore": "Отключить Store",
 			"disableStoreHelp": "В Responses API store по умолчанию true; при включении сгенерированный ответ сохраняется для последующего получения через API. OpenAI предоставляет endpoint для получения и удаления сохранённых ответов, поэтому ID ответов становятся постоянными серверными объектами, а не одноразовыми ID.",
-			"disableStoreHelpFireworks": "В Responses API параметр store по умолчанию равен true, и когда он включён, сгенерированный ответ сохраняется для последующего получения через API. Отключите store для fireworks."
+			"disableStoreHelpFireworks": "В Responses API параметр store по умолчанию равен true, и когда он включён, сгенерированный ответ сохраняется для последующего получения через API. Отключите store для fireworks.",
+			"disableStoreHelpBedrock": "В Bedrock Responses API по умолчанию сохраняет ответы, если режим хранения данных не равен none. Включите, чтобы отправлять store=false в запросах Responses, которые идут через OpenAI-совместимые эндпоинты (Mantle или bedrock-runtime с use_openai_endpoints).",
+			"disableStoreHelpVertex": "В Vertex AI модели GPT-6 и Meta Muse обслуживаются через Responses API издателя, который по умолчанию сохраняет ответы. Включите, чтобы отправлять store=false в этих запросах Responses."
 		},
 		"governanceForm": {
 			"budgetLimitNumber": "Лимит бюджета должен быть числом",

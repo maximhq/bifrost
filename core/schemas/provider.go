@@ -733,9 +733,9 @@ type InjectedTool struct {
 // InjectedToolNameWebSearch is the injected tool name that replaces native web search.
 const InjectedToolNameWebSearch = "web_search"
 
-// OpenAIConfig holds OpenAI Responses API configuration, honoured by the OpenAI and Fireworks providers.
+// OpenAIConfig holds OpenAI Responses API configuration, honoured by the OpenAI, Fireworks, Bedrock, Bedrock Mantle and Vertex providers.
 type OpenAIConfig struct {
-	DisableStore bool `json:"disable_store"` // When true, forces store=false on outgoing OpenAI and Fireworks Responses requests (default: false)
+	DisableStore bool `json:"disable_store"` // When true, forces store=false on outgoing OpenAI-compatible Responses requests (default: false)
 }
 
 func (config *ProviderConfig) CheckAndSetDefaults() {

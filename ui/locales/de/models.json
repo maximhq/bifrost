@@ -568,7 +568,9 @@
 		"openaiForm": {
 			"disableStore": "Store deaktivieren",
 			"disableStoreHelp": "Bei der Responses-API ist „store“ standardmäßig auf „true“ gesetzt. Wenn diese Option aktiv ist, wird die generierte Antwort für den späteren Abruf per API gespeichert. OpenAI stellt Endpunkte zum Abrufen und Löschen gespeicherter Antworten bereit, sodass deine Response-IDs zu dauerhaften serverseitigen Objekten statt zu Einmal-IDs werden.",
-			"disableStoreHelpFireworks": "Bei der Responses API ist store standardmäßig true, und wenn es aktiv ist, wird die generierte Antwort zum späteren Abruf über die API gespeichert. Deaktiviere store für Fireworks."
+			"disableStoreHelpFireworks": "Bei der Responses API ist store standardmäßig true, und wenn es aktiv ist, wird die generierte Antwort zum späteren Abruf über die API gespeichert. Deaktiviere store für Fireworks.",
+			"disableStoreHelpBedrock": "Auf Bedrock speichert die Responses API Antworten standardmäßig, sofern der Datenaufbewahrungsmodus nicht none ist. Aktivieren Sie dies, um store=false bei Responses-Anfragen über die OpenAI-kompatiblen Endpunkte zu senden (Mantle oder bedrock-runtime mit use_openai_endpoints).",
+			"disableStoreHelpVertex": "Auf Vertex AI werden GPT-6- und Meta-Muse-Modelle über die Publisher-Responses-API bereitgestellt, die Antworten standardmäßig speichert. Aktivieren Sie diese Option, um bei diesen Responses-Anfragen store=false zu senden."
 		},
 		"governanceForm": {
 			"budgetLimitNumber": "Budgetgrenze muss eine Zahl sein",

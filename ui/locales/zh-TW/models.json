@@ -568,7 +568,9 @@
 		"openaiForm": {
 			"disableStore": "停用 Store",
 			"disableStoreHelp": "使用 Responses API 時，store 預設為 true；開啟後生成的響應會儲存以便稍後透過 API 檢索。OpenAI 提供檢索和刪除已儲存響應的端點，因此響應 ID 會成為持久的服務端物件，而不是一次性 ID。",
-			"disableStoreHelpFireworks": "使用 Responses API 時，store 預設為 true，開啟後產生的回應會被儲存，之後可透過 API 擷取。請為 fireworks 關閉 store。"
+			"disableStoreHelpFireworks": "使用 Responses API 時，store 預設為 true，開啟後產生的回應會被儲存，之後可透過 API 擷取。請為 fireworks 關閉 store。",
+			"disableStoreHelpBedrock": "在 Bedrock 上，除非資料保留模式為 none，否則 Responses API 預設會儲存回應。開啟後，經由 OpenAI 相容端點（Mantle，或啟用 use_openai_endpoints 的 bedrock-runtime）送出的 Responses 請求會帶上 store=false。",
+			"disableStoreHelpVertex": "在 Vertex AI 上，GPT-6 與 Meta Muse 模型由發布者的 Responses API 提供，該 API 預設會儲存回應。開啟後，這些 Responses 請求會傳送 store=false。"
 		},
 		"governanceForm": {
 			"budgetLimitNumber": "預算上限必須是數字",
