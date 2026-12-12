@@ -6059,6 +6059,53 @@ const LOG10 = folder("LOG-10 Code mode inside agent mode", `Setup: ${AGENT_TEXT(
   agentTeardown("LOG-10"),
 ]);
 
+// INF-89: listToolFiles(query=...) returns a ranked shortlist of the code-mode tool files the caller can see, instead
+// of the complete listing.
+const INF89_DSA = [
+  { name: "send_message", description: "Post a message to a chat channel" },
+  { name: "search_messages", description: "Search past chat messages" },
+  { name: "create_issue", description: "Open an issue in the tracker" },
+];
+const listQuery = (id, title, args, asserts, headers = []) => execBody(id, title, toolCall("listToolFiles", args), [A.status(200), ...asserts], { headers });
+// shortlist reads the listing's file lines (path only) as `files` (ES5).
+const SHORTLIST = "var text = pm.response.json().content; var files = text.split('\\n').filter(function (l) { return l.indexOf('servers/') === 0; }).map(function (l) { return l.split('  #')[0]; });";
+const shortlistIs = (header, files) => A.custom(`the shortlist starts ${lit(header)} and lists exactly ${lit(files)}`, [
+  SHORTLIST,
+  `pm.expect(text.indexOf(${lit(header)}), 'body: ' + pm.response.text()).to.equal(0);`,
+  `pm.expect(files).to.eql(${lit(files)});`,
+]);
+const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_message "Post a message to a chat channel", search_messages "Search past chat messages", create_issue "Open an issue in the tracker") and dsb (send_message "Send a message") registered as code-mode clients dsa and dsb, auth none, per call, tools_to_execute ["*"]; mcp_code_mode_binding_level "tool", then "server".`, [
+  ...serveTools("INF-89", "dsa", INF89_DSA, "send_message, search_messages and create_issue"),
+  ...serveTools("INF-89", "dsb", [{ name: "send_message", description: "Send a message" }], "send_message"),
+  createClient("INF-89", httpClient("inf-89-dsa", "dsa", "dsa", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register dsa as a code-mode client"),
+  createClient("INF-89", httpClient("inf-89-dsb", "dsb", "dsb", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register dsb as a code-mode client"),
+  readConfig("INF-89"),
+  putConfig("INF-89", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
+  listQuery("INF-89", "a query ranks the matching tools first, at most limit files", { query: "post a message to a chat channel", limit: 2 }, [A.custom("a lexical shortlist of exactly dsa's then dsb's send_message", [
+    SHORTLIST,
+    "pm.expect(text, 'body: ' + pm.response.text()).to.match(/^# Ranked shortlist for this query \\(lexical match\\): \\d+ of \\d+ tools visible to this caller matched\\./);",
+    "pm.expect(text).to.include('# Not exhaustive: call listToolFiles without query for the complete listing.');",
+    "pm.expect(files).to.eql(['servers/dsa/send_message.pyi', 'servers/dsb/send_message.pyi']);",
+  ])]),
+  listQuery("INF-89", "the shortlist covers only the clients the caller may see", { query: "send a message" }, [shortlistIs("# Ranked shortlist for this query (lexical match): 1 of 1 tools visible to this caller matched.", ["servers/dsb/send_message.pyi"])], [inc("clients", "dsb")]),
+  listQuery("INF-89", "a query that is exactly a tool reference returns that tool", { query: "dsa.create_issue" }, [A.custom("one exact match", [
+    SHORTLIST,
+    "pm.expect(text, 'body: ' + pm.response.text()).to.match(/^# Exact match for this query: 1 of \\d+ tools visible to this caller\\./);",
+    "pm.expect(files).to.eql(['servers/dsa/create_issue.pyi']);",
+  ])]),
+  listQuery("INF-89", "a query nothing matches says so", { query: "zzqx" }, [contentHas("No tool names or descriptions matched this query among the")]),
+  listQuery("INF-89", "an empty query returns the complete listing", { query: "  " }, [contentHas("servers/\n  dsa/\n    create_issue.pyi\n    search_messages.pyi\n    send_message.pyi")], [inc("clients", "dsa")]),
+  execBody("INF-89", "limit 0 is refused", toolCall("listToolFiles", { query: "message", limit: 0 }), [A.status(400), A.msgContains("limit must be an integer from 1 to 20")]),
+  putConfig("INF-89", "setup: set mcp_code_mode_binding_level \"server\"", ["cc.mcp_code_mode_binding_level = 'server';"], [A.status(200)]),
+  listQuery("INF-89", "at server binding each server file is listed once with its matching tools", { query: "search past chat messages" }, [A.custom("exactly servers/dsa.pyi, naming search_messages then send_message", [
+    "var lines = pm.response.json().content.split('\\n').filter(function (l) { return l.indexOf('servers/') === 0; });",
+    "pm.expect(lines, 'body: ' + pm.response.text()).to.eql(['servers/dsa.pyi  # tools: search_messages, send_message']);",
+  ])]),
+  restoreConfig("INF-89"),
+  deleteClient("INF-89", "inf-89-dsa"),
+  deleteClient("INF-89", "inf-89-dsb"),
+]);
+
 // ================================================================ provider-injected tools on the mock LLM
 
 // A provider's injected_tools expose one MCP tool to the model under a name of the provider's choosing, and Bifrost
@@ -14085,6 +14132,84 @@ const INF85 = folder("INF-85 Code mode catalogue follows x-bf-mcp-include-tools 
   ...cmNarrowTeardown("INF-85"),
 ]);
 
+// INF-86: crm's raw tool names get-user and get_user normalize to one identifier. get_user keeps it and
+// get-user is called as get_user_2 on every surface, and tools_to_auto_execute ["get-user"] lets a script run
+// get_user_2 without approval but not get_user. The mock answers a call with "<raw name>:<arguments>", so a
+// result names the upstream tool that ran.
+const INF86_TOOLS = [{ name: "get-user", description: "Fetch a user by email" }, { name: "get_user", description: "Look up a user record" }];
+const INF86_RUNS = (raw) => contentHas(`${raw}:`);
+const INF86_RESP_DONE = A.custom("the output is the final message \"done\" and no function_call", [
+  "var out = pm.response.json().output || [];",
+  "pm.expect(out.map(function (o) { return o.type; }), 'body: ' + pm.response.text()).to.eql(['message']);",
+  "pm.expect(out[0].content[0].text).to.equal('done');",
+]);
+// INF86_RESP_OUT asserts turn 2's input carries the function_call_output for callId, including text.
+const INF86_RESP_OUT = (callId, text) => A.custom(`the function_call_output for ${callId} includes ${displayLit(text)}`, [REQS,
+  `var outs = (reqs[1].json.input || []).filter(function (i) { return i.type === 'function_call_output' && i.call_id === ${lit(callId)}; });`,
+  "pm.expect(outs.length, JSON.stringify(reqs[1].json.input)).to.equal(1);",
+  `pm.expect(typeof outs[0].output === 'string' ? outs[0].output : JSON.stringify(outs[0].output)).to.include(${lit(text)});`,
+]);
+const INF86 = folder("INF-86 Colliding tool names get distinct callable names", `Setup: ${LLM_TEXT}; crm serves get-user ("Fetch a user by email") and get_user ("Look up a user record"), registered as a code-mode client, auth none, per call, tools_to_execute ["*"], tools_to_auto_execute ["get-user"]. listToolFiles, readToolFile and getToolDocs, then executeToolCode calls; then chats where the model runs executeToolCode with crm.get_user_2(), crm.get_user() and a built-in-only script, and one where it calls crm.get-user as a plain tool; then the same calls on /v1/responses.`, [
+  ...serveTools("INF-86", "crm", INF86_TOOLS, "get-user and get_user"),
+  createClient("INF-86", httpClient("inf-86-crm", "crm", "crm", { tools_to_execute: ["*"], tools_to_auto_execute: ["get-user"], is_code_mode_client: true }), "setup: register crm as a code-mode client"),
+  readConfig("INF-86"),
+  putConfig("INF-86", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
+  meta("INF-86", "tool binding: listToolFiles", "listToolFiles", "{}", [A.status(200), A.custom("lists servers/crm/get_user.pyi and servers/crm/get_user_2.pyi, and no other file", [
+    "var c = pm.response.json().content;",
+    "pm.expect(c.split('\\n').filter(function (l) { return /\\.pyi$/.test(l); }), 'body: ' + pm.response.text()).to.eql(['    get_user.pyi', '    get_user_2.pyi']);",
+  ])]),
+  meta("INF-86", "tool binding: readToolFile servers/crm/get_user_2.pyi", "readToolFile", { fileName: "servers/crm/get_user_2.pyi" }, [A.status(200), noIsError(), contentHas("def get_user_2("), contentHas("Fetch a user by email")]),
+  meta("INF-86", "tool binding: readToolFile servers/crm/get_user.pyi", "readToolFile", { fileName: "servers/crm/get_user.pyi" }, [A.status(200), noIsError(), contentHas("def get_user("), contentHas("Look up a user record")]),
+  restoreConfig("INF-86"),
+  meta("INF-86", "readToolFile servers/crm.pyi", "readToolFile", { fileName: "servers/crm.pyi" }, [A.status(200), noIsError(), contentHas("def get_user("), contentHas("def get_user_2(")]),
+  meta("INF-86", "getToolDocs crm/get_user_2", "getToolDocs", { server: "crm", tool: "get_user_2" }, [A.status(200), noIsError(), contentHas("# Documentation for crm.get_user_2 tool"), contentHas("Fetch a user by email")]),
+  meta("INF-86", "getToolDocs crm/get_user", "getToolDocs", { server: "crm", tool: "get_user" }, [A.status(200), noIsError(), contentHas("# Documentation for crm.get_user tool"), contentHas("Look up a user record")]),
+  code("INF-86", "executeToolCode crm.get_user_2() runs get-user", "result = crm.get_user_2()", [A.status(200), noIsError(), INF86_RUNS("get-user")]),
+  code("INF-86", "executeToolCode crm.get_user() runs get_user", "result = crm.get_user()", [A.status(200), noIsError(), INF86_RUNS("get_user")]),
+  mockCalls("INF-86", "crm", "get-user", 1),
+  mockCalls("INF-86", "crm", "get_user", 1),
+  resetCounters("INF-86", "crm"),
+  llmScript("INF-86", "inf86-get-user", { turns: [{ tool_calls: [llmCall("c1", "executeToolCode", { code: "result = crm.get_user_2()" })] }, { text: "done" }] }),
+  infPost("INF-86", "chat: crm.get_user_2() (get-user, auto-executable) runs without approval", "/v1/chat/completions", chatBody("inf86-get-user"), [A.status(200), chatContent("done")]),
+  mockCalls("INF-86", "crm", "get-user", 1),
+  llmScript("INF-86", "inf86-get_user", { then: { tool_calls: [llmCall("c2", "executeToolCode", { code: "result = crm.get_user()" })] } }),
+  infPost("INF-86", "chat: crm.get_user() (get_user, not auto-executable) comes back for approval", "/v1/chat/completions", chatBody("inf86-get_user"), [A.status(200), finishIs("tool_calls"), toolCallNames(["executeToolCode"])]),
+  llmCaptured("INF-86", "one model request for the get_user chat", "inf86-get_user", [reqCount(1)]),
+  mockCalls("INF-86", "crm", "get_user", 0),
+  llmScript("INF-86", "inf86-builtin", { turns: [{ tool_calls: [llmCall("c3", "executeToolCode", { code: "x = []\nx.append(1)\nresult = x" })] }, { text: "done" }] }),
+  infPost("INF-86", "chat: a script calling only built-ins (x.append) runs without approval", "/v1/chat/completions", chatBody("inf86-builtin"), [A.status(200), chatContent("done")]),
+  llmCaptured("INF-86", "turn 2 has c3's script result", "inf86-builtin", [reqCount(2), A.custom("the tool message for c3 has a return value", [REQS, TOOL_MSGS(1),
+    "pm.expect(tm.c3, JSON.stringify(reqs[1].json.messages)).to.include('Return value:');",
+  ])]),
+  llmScript("INF-86", "inf86-hint", { turns: [{ tool_calls: [llmCall("h1", "crm.get-user", {})] }, { text: "done" }] }),
+  infPost("INF-86", "chat: the model calls crm.get-user as a plain tool", "/v1/chat/completions", chatBody("inf86-hint"), [A.status(200), chatContent("done")]),
+  llmCaptured("INF-86", "turn 2's hint names crm.get_user_2, the callable name of get-user", "inf86-hint", [reqCount(2), A.custom("the tool message for h1 shows result = crm.get_user_2(...)", [REQS, TOOL_MSGS(1),
+    "pm.expect(tm.h1, JSON.stringify(reqs[1].json.messages)).to.include('result = crm.get_user_2(...)');",
+  ])]),
+  mockCalls("INF-86", "crm", "get_user", 0),
+  // The same calls on /v1/responses, which runs the same agent loop.
+  resetCounters("INF-86", "crm"),
+  llmScript("INF-86", "inf86-r-get-user", { turns: [{ tool_calls: [llmCall("r1", "executeToolCode", { code: "result = crm.get_user_2()" })] }, { text: "done" }] }),
+  infResponses("INF-86", "Responses: crm.get_user_2() (get-user, auto-executable) runs without approval", "inf86-r-get-user", [A.status(200), INF86_RESP_DONE]),
+  llmCaptured("INF-86", "Responses: turn 2 has r1's result from get-user", "inf86-r-get-user", [reqCount(2), INF86_RESP_OUT("r1", "get-user:")]),
+  mockCalls("INF-86", "crm", "get-user", 1),
+  llmScript("INF-86", "inf86-r-get_user", { then: { tool_calls: [llmCall("r2", "executeToolCode", { code: "result = crm.get_user()" })] } }),
+  infResponses("INF-86", "Responses: crm.get_user() (get_user, not auto-executable) comes back for approval", "inf86-r-get_user", [A.status(200), A.custom("the output carries a function_call for executeToolCode", [
+    "var calls = (pm.response.json().output || []).filter(function (o) { return o.type === 'function_call'; });",
+    "pm.expect(calls.map(function (o) { return o.name; }), 'body: ' + pm.response.text()).to.eql(['executeToolCode']);",
+  ])]),
+  llmCaptured("INF-86", "Responses: one model request for the get_user call", "inf86-r-get_user", [reqCount(1)]),
+  mockCalls("INF-86", "crm", "get_user", 0),
+  llmScript("INF-86", "inf86-r-builtin", { turns: [{ tool_calls: [llmCall("r3", "executeToolCode", { code: "x = []\nx.append(1)\nresult = x" })] }, { text: "done" }] }),
+  infResponses("INF-86", "Responses: a script calling only built-ins (x.append) runs without approval", "inf86-r-builtin", [A.status(200), INF86_RESP_DONE]),
+  llmCaptured("INF-86", "Responses: turn 2 has r3's script result", "inf86-r-builtin", [reqCount(2), INF86_RESP_OUT("r3", "Return value:")]),
+  llmScript("INF-86", "inf86-r-hint", { turns: [{ tool_calls: [llmCall("r4", "crm.get-user", {})] }, { text: "done" }] }),
+  infResponses("INF-86", "Responses: the model calls crm.get-user as a plain tool", "inf86-r-hint", [A.status(200), INF86_RESP_DONE]),
+  llmCaptured("INF-86", "Responses: turn 2's hint names crm.get_user_2", "inf86-r-hint", [reqCount(2), INF86_RESP_OUT("r4", "result = crm.get_user_2(...)")]),
+  mockCalls("INF-86", "crm", "get_user", 0),
+  deleteClient("INF-86", "inf-86-crm"),
+]);
+
 const EP88_DESC = "Notes for the EP-88 team";
 const EP88 = folder("EP-88 Code mode catalogue follows x-bf-mcp-include-tools on /mcp", `Setup: ${CM_NARROW_TEXT(EP88_DESC)}; an anonymous caller (enforce_auth_on_inference off). initialize and tools/list on /mcp with x-bf-mcp-include-tools cm-echo, cm-echo,cm-greet, cm-*,cm2-echo and alpha-echo. A server with no description is counted by the tools the request keeps.`, [
   ...cmNarrowFleet("EP-88", EP88_DESC),
@@ -15256,7 +15381,7 @@ const collection = {
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
-    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85]),
+    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86, INF89]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
