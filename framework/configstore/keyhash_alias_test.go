@@ -115,11 +115,16 @@ func TestGenerateKeyHash_ForceFixedBudgetThinking(t *testing.T) {
 	}
 	legacy := schemas.Key{Name: "k", Value: *schemas.NewSecretVar("sk"), Weight: 1.0, Aliases: schemas.KeyAliases{"x": {ModelID: "y"}}}
 
+	// The hash this key had before force_fixed_budget_thinking existed, taken from dev
+	// without the field. An alias that leaves it unset must keep it, or an upgrade would
+	// read every stored key with an alias as edited in config.json.
+	const hashBeforeForceFixedBudgetThinking = "2501b20f49612477c48060d016ec02059a96e8282e44ede7a3e94941c8609c42"
 	legacyHash, err := GenerateKeyHash(legacy)
 	require.NoError(t, err)
+	assert.Equal(t, hashBeforeForceFixedBudgetThinking, legacyHash, "an alias without force_fixed_budget_thinking must keep the hash it had before the field existed")
 	unsetHash, err := GenerateKeyHash(keyWith(nil))
 	require.NoError(t, err)
-	assert.Equal(t, legacyHash, unsetHash, "an unset force_fixed_budget_thinking must keep the existing hash")
+	assert.Equal(t, hashBeforeForceFixedBudgetThinking, unsetHash, "an unset force_fixed_budget_thinking must keep the existing hash")
 
 	trueHash, err := GenerateKeyHash(keyWith(schemas.Ptr(true)))
 	require.NoError(t, err)
