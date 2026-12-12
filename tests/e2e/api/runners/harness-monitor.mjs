@@ -59,6 +59,8 @@ import {
   makeMatchProvider,
   providerOfItem,
   providerOfLogLine,
+  providerOfFolderTag,
+  providerOfRowTag,
 } from "./lib/provider-attribution.mjs";
 import {
   parseManifest,
@@ -648,6 +650,8 @@ function handleLine(line, h) {
       // so the first row under it is attributed even before its URL line.
       const fromFolder = providerOfLogLine("", h.seqFolder, matchProvider);
       if (fromFolder) h.seqProvider = fromFolder;
+      // A folder tagged for an untracked provider must not inherit the previous folder's provider.
+      else if (providerOfFolderTag(h.seqFolder, matchProvider) === null) h.seqProvider = null;
       return;
     }
     // A "↳ name" line names the request but not the backend - plenty of rows are
@@ -661,7 +665,19 @@ function handleLine(line, h) {
       return;
     }
     if (RE_METHOD_URL.test(t)) {
+      // A row's own [PROVIDER:x] tag outranks its folder and URL, as it does for the denominator.
+      const rowTag = h.seqPendingName ? providerOfRowTag(h.seqPendingName, matchProvider) : undefined;
+      // The row's tag wins; without one, the folder's tag decides. Either naming an untracked provider skips the row.
+      const tag = rowTag !== undefined ? rowTag : providerOfFolderTag(h.seqFolder, matchProvider);
+      if (tag === null) {
+        // Tagged for a provider this run does not track: the denominator skips it, so the log does too.
+        if (h.seqProvider) finalizeRequest(h, state.providers[h.seqProvider]);
+        h.seqProvider = null;
+        h.seqPendingName = null;
+        return;
+      }
       const inferred =
+        (tag !== undefined ? tag : null) ||
         inferProviderFromLine(t, h) ||
         (h.seqPendingName ? inferProviderFromLine(h.seqPendingName, h) : null);
       if (inferred && inferred !== h.seqProvider) {

@@ -187,4 +187,116 @@ test("Gemini-first refusals with an openai fallback stay in the gemini partition
   }
 });
 
+// A [PROVIDER:x] tag pins a sequence to x even when its names, URLs and models carry another provider's
+// keywords: a fireworks openai_config setup row mentions "openai" but must never run in the openai
+// partition. Checked on a fixture and on every tagged folder in the real collection, so a new tagged
+// sequence is covered without a row here.
+const taggedFixture = {
+  item: [
+    {
+      name: "tagged fixture (disable store) [SERIAL] [PROVIDER:fireworks]",
+      item: [
+        { name: "fireworks setup: turn on openai_config.disable_store", request: { method: "PUT", url: { raw: "{{baseUrl}}/api/providers/fireworks" } } },
+        { name: "fireworks/gpt-oss-120b responses", request: { method: "POST", url: { raw: "{{baseUrl}}/v1/responses" }, body: { mode: "raw", raw: "{\"model\": \"fireworks/gpt-oss-120b\"}" } } },
+      ],
+    },
+    { name: "untagged openai row", request: { method: "POST", url: { raw: "{{baseUrl}}/v1/responses" }, body: { mode: "raw", raw: "{\"model\": \"openai/gpt-5.4-mini\"}" } } },
+  ],
+};
+const tagged = {};
+const taggedReal = {};
+const taggedFolders = [];
+const taggedRows = [];
+const rowPartitions = {};
+const taggedScratch = mkdtempSync(join(tmpdir(), "filter-collection-tagged-"));
+try {
+  const source = join(taggedScratch, "fixture.json");
+  writeFileSync(source, JSON.stringify(taggedFixture));
+  for (const provider of ["openai", "fireworks"]) {
+    const out = join(taggedScratch, `${provider}.json`);
+    execFileSync("node", [FILTER, "--source", source, "--out", out, "--provider", provider], { stdio: "pipe" });
+    tagged[provider] = rowNames(JSON.parse(readFileSync(out, "utf8"))).map((n) => n.split(" / ")[1]);
+  }
+  const augmented = join(taggedScratch, "augmented.json");
+  execFileSync("node", [AUGMENT, "--source", SOURCE, "--out", augmented], { stdio: "pipe" });
+  const walk = (items) => {
+    for (const it of items) {
+      if (!Array.isArray(it.item)) continue;
+      const m = it.name.match(/\[PROVIDER:([a-z0-9_-]+)\]/i);
+      if (m) taggedFolders.push({ name: it.name, provider: m[1].toLowerCase(), rows: rowNames({ item: it.item }).map((n) => n.split(" / ")[1]) });
+      else {
+        for (const row of it.item) {
+          const r = !Array.isArray(row.item) && row.name.match(/\[PROVIDER:([a-z0-9_-]+)\]/i);
+          if (r) taggedRows.push({ name: row.name, provider: r[1].toLowerCase() });
+        }
+        walk(it.item);
+      }
+    }
+  };
+  walk(JSON.parse(readFileSync(SOURCE, "utf8")).item || []);
+  for (const provider of new Set(taggedFolders.map((f) => f.provider))) {
+    const out = join(taggedScratch, `real-${provider}.json`);
+    execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", provider, "--only-serial"], { stdio: "pipe" });
+    taggedReal[provider] = rowNames(JSON.parse(readFileSync(out, "utf8"))).map((n) => n.split(" / ")[1]);
+  }
+  // Row tags apply outside the serial pass too, and must beat a keyword in the parent folder's name.
+  for (const provider of new Set([...taggedRows.map((r) => r.provider), "openai", "anthropic", "bedrock", "bedrock_mantle", "vertex", "gemini", "fireworks"])) {
+    const out = join(taggedScratch, `rows-${provider}.json`);
+    execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", provider], { stdio: "pipe" });
+    rowPartitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8"))).map((n) => n.split(" / ").pop());
+  }
+} finally {
+  rmSync(taggedScratch, { recursive: true, force: true });
+}
+
+test("every tagged row in the harness is selected by its own provider and by no other", () => {
+  assert.ok(taggedRows.length > 0, "the harness has no [PROVIDER:x] rows");
+  for (const row of taggedRows) {
+    assert.ok(rowPartitions[row.provider].includes(row.name), `${row.name} missing from the ${row.provider} partition`);
+    for (const [provider, rows] of Object.entries(rowPartitions)) {
+      if (provider !== row.provider) assert.ok(!rows.includes(row.name), `${row.name} leaked into the ${provider} partition`);
+    }
+  }
+});
+
+test("a [PROVIDER:x] folder runs only in x's partition", () => {
+  assert.deepEqual(tagged.fireworks, ["fireworks setup: turn on openai_config.disable_store", "fireworks/gpt-oss-120b responses"]);
+  assert.deepEqual(tagged.openai, ["untagged openai row"], "the openai keyword must not claim a fireworks-tagged row");
+});
+
+test("every tagged folder in the harness is selected whole by its own provider and by no other", () => {
+  assert.ok(taggedFolders.length > 0, "the harness has no [PROVIDER:x] folders");
+  for (const folder of taggedFolders) {
+    for (const row of folder.rows) {
+      assert.ok(taggedReal[folder.provider].includes(row), `${row} missing from the ${folder.provider} partition`);
+      for (const [provider, rows] of Object.entries(taggedReal)) {
+        if (provider !== folder.provider) assert.ok(!rows.includes(row), `${row} (${folder.name}) leaked into the ${provider} partition`);
+      }
+    }
+  }
+});
+
+// RERUN_FAILED replays rows that failed. A row tagged [EXPECT-<status>] that got that status passed, so it
+// stays out; the same row with another status, an untagged 4xx, an assertion failure, and a script error
+// newman lists only in run.failures come back.
+const rerunNames = ["expected 404 that got it [EXPECT-404]", "expected 404 that got 500 [EXPECT-404]", "untagged row that got 404", "200 with a failed assertion", "plain pass", "expected 404 with a script error [EXPECT-404]"];
+let rerunSelected;
+const rerunScratch = mkdtempSync(join(tmpdir(), "filter-collection-rerun-"));
+try {
+  const source = join(rerunScratch, "fixture.json");
+  const report = join(rerunScratch, "report.json");
+  const out = join(rerunScratch, "out.json");
+  writeFileSync(source, JSON.stringify({ item: rerunNames.map((name) => ({ name, request: { method: "GET", url: { raw: "{{baseUrl}}/health" } } })) }));
+  const exec = (name, code, error) => ({ item: { name }, response: { code }, assertions: error ? [{ assertion: "x", error: { message: "boom" } }] : [{ assertion: "x" }] });
+  writeFileSync(report, JSON.stringify({ run: { executions: [exec(rerunNames[0], 404), exec(rerunNames[1], 500), exec(rerunNames[2], 404), exec(rerunNames[3], 200, true), exec(rerunNames[4], 200), exec(rerunNames[5], 404)], failures: [{ source: { name: rerunNames[5] }, error: { name: "JSONError", message: "Unexpected token 'N'" }, at: "test-script" }] } }));
+  execFileSync("node", [FILTER, "--source", source, "--out", out, "--rerun-failed", "--report", report], { stdio: "pipe" });
+  rerunSelected = rowNames(JSON.parse(readFileSync(out, "utf8"))).map((n) => n.split(" / ")[1]);
+} finally {
+  rmSync(rerunScratch, { recursive: true, force: true });
+}
+
+test("a rerun skips rows that got their [EXPECT-<status>] and replays real failures", () => {
+  assert.deepEqual(rerunSelected, ["expected 404 that got 500 [EXPECT-404]", "untagged row that got 404", "200 with a failed assertion", "expected 404 with a script error [EXPECT-404]"]);
+});
+
 console.log(`${passed} passed`);
