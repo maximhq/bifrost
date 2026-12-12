@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -180,7 +181,7 @@ func configEntryToTableFiles(ctx context.Context, entry *SkillsRegistryEntry) []
 		case configstoreTables.SkillSourceTypeURL:
 			file.SourceURL = &cf.URL
 			if mimeType, err := inferConfigLiveURLMimeType(ctx, cf.URL); err != nil {
-				logger.Warn("skills_registry: skill %q file %q: could not infer MIME from URL %q: %v; using application/octet-stream", entry.Name, cf.Path, cf.URL, err)
+				logger.Warn("skills_registry: skill %q file %q: could not infer MIME from URL source %s; using application/octet-stream", entry.Name, cf.Path, SkillSourceOrigin(cf.URL))
 				file.MimeType = "application/octet-stream"
 			} else {
 				file.MimeType = mimeType
@@ -194,6 +195,15 @@ func configEntryToTableFiles(ctx context.Context, entry *SkillsRegistryEntry) []
 		files = append(files, file)
 	}
 	return files
+}
+
+// SkillSourceOrigin returns only the HTTP origin for operational and audit logs.
+func SkillSourceOrigin(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "<invalid-url>"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }
 
 func inferConfigLiveURLMimeType(ctx context.Context, rawURL string) (string, error) {

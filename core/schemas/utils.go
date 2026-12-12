@@ -1,15 +1,18 @@
 package schemas
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 // Ptr creates a pointer to any value.
@@ -44,6 +47,18 @@ func SecretVarAsString(e *SecretVar) string {
 		return e.ref
 	}
 	return e.GetValue()
+}
+
+// NewSecretVarMap wraps each value of a string map in a SecretVar via NewSecretVar.
+func NewSecretVarMap(values map[string]string) map[string]SecretVar {
+	if values == nil {
+		return nil
+	}
+	out := make(map[string]SecretVar, len(values))
+	for name, value := range values {
+		out[name] = *NewSecretVar(value)
+	}
+	return out
 }
 
 // knownProvidersMu protects concurrent access to knownProviders.
@@ -781,6 +796,9 @@ func DeepCopyChatMessage(original ChatMessage) ChatMessage {
 			copyRefusal := *original.ChatAssistantMessage.Refusal
 			copy.ChatAssistantMessage.Refusal = &copyRefusal
 		}
+		if len(original.ChatAssistantMessage.Context) > 0 {
+			copy.ChatAssistantMessage.Context = append(json.RawMessage(nil), original.ChatAssistantMessage.Context...)
+		}
 
 		// Deep copy Annotations
 		if original.ChatAssistantMessage.Annotations != nil {
@@ -835,6 +853,13 @@ func DeepCopyChatMessage(original ChatMessage) ChatMessage {
 				if toolCall.Function.Name != nil {
 					copyName := *toolCall.Function.Name
 					copyToolCall.Function.Name = &copyName
+				}
+				if toolCall.Custom != nil {
+					copyCustom := *toolCall.Custom
+					if toolCall.Custom.Name != nil {
+						copyCustom.Name = Ptr(*toolCall.Custom.Name)
+					}
+					copyToolCall.Custom = &copyCustom
 				}
 				if len(toolCall.ExtraContent) > 0 {
 					copyToolCall.ExtraContent = append(json.RawMessage(nil), toolCall.ExtraContent...)
@@ -891,6 +916,7 @@ func deepCopyChatContentBlock(original ChatContentBlock) ChatContentBlock {
 
 	if original.File != nil {
 		copyFile := ChatInputFile{}
+		copyFile.FileContent = bytes.Clone(original.File.FileContent)
 		if original.File.FileData != nil {
 			copyFileData := *original.File.FileData
 			copyFile.FileData = &copyFileData
@@ -904,6 +930,64 @@ func deepCopyChatContentBlock(original ChatContentBlock) ChatContentBlock {
 			copyFile.Filename = &copyFilename
 		}
 		copy.File = &copyFile
+	}
+
+	// The guard marker is replayed to Bedrock verbatim; copy the qualifiers slice so the
+	// two blocks never share backing storage.
+	if original.GuardContent != nil {
+		copyGuardContent := &GuardContent{}
+		if original.GuardContent.Qualifiers != nil {
+			copyGuardContent.Qualifiers = append([]string(nil), original.GuardContent.Qualifiers...)
+		}
+		copy.GuardContent = copyGuardContent
+	}
+
+	// Deep copy CacheControl if present
+	if original.CacheControl != nil {
+		copyCacheControl := &CacheControl{Type: original.CacheControl.Type}
+		if original.CacheControl.TTL != nil {
+			copyTTL := *original.CacheControl.TTL
+			copyCacheControl.TTL = &copyTTL
+		}
+		if original.CacheControl.Scope != nil {
+			copyScope := *original.CacheControl.Scope
+			copyCacheControl.Scope = &copyScope
+		}
+		copy.CacheControl = copyCacheControl
+	}
+
+	// Deep copy Citations.
+	if original.Citations != nil {
+		copyCitations := &Citations{}
+		if original.Citations.Enabled != nil {
+			copyEnabled := *original.Citations.Enabled
+			copyCitations.Enabled = &copyEnabled
+		}
+		copy.Citations = copyCitations
+	}
+
+	// Deep copy PromptCacheBreakpoint.
+	if original.PromptCacheBreakpoint != nil {
+		copyPromptCacheBreakpoint := &PromptCacheBreakpoint{}
+		if original.PromptCacheBreakpoint.Mode != nil {
+			copyMode := *original.PromptCacheBreakpoint.Mode
+			copyPromptCacheBreakpoint.Mode = &copyMode
+		}
+		if original.PromptCacheBreakpoint.TTL != nil {
+			copyTTL := *original.PromptCacheBreakpoint.TTL
+			copyPromptCacheBreakpoint.TTL = &copyTTL
+		}
+		copy.PromptCacheBreakpoint = copyPromptCacheBreakpoint
+	}
+
+	// Deep copy CachePoint.
+	if original.CachePoint != nil {
+		copyCachePoint := &CachePoint{Type: original.CachePoint.Type}
+		if original.CachePoint.TTL != nil {
+			copyTTL := *original.CachePoint.TTL
+			copyCachePoint.TTL = &copyTTL
+		}
+		copy.CachePoint = copyCachePoint
 	}
 
 	return copy
@@ -967,9 +1051,16 @@ func DeepCopyChatTool(original ChatTool) ChatTool {
 		copyTool.Annotations = copyAnnotations
 	}
 
+	if original.MCP != nil {
+		copyTool.MCP = original.MCP.Clone()
+	}
+
 	// Deep copy Custom if present
 	if original.Custom != nil {
-		copyTool.Custom = &ChatToolCustom{}
+		copyTool.Custom = &ChatToolCustom{Name: original.Custom.Name}
+		if original.Custom.Description != nil {
+			copyTool.Custom.Description = Ptr(*original.Custom.Description)
+		}
 
 		if original.Custom.Format != nil {
 			copyFormat := &ChatToolCustomFormat{
@@ -1158,7 +1249,7 @@ func DeepCopyToolFunctionParameters(original *ToolFunctionParameters) *ToolFunct
 		copyParams.Description = &copyParamDesc
 	}
 	if original.Required != nil {
-		copyParams.Required = append([]string(nil), original.Required...)
+		copyParams.Required = append(make([]string, 0, len(original.Required)), original.Required...)
 	}
 	if original.Properties != nil {
 		copyParams.Properties = deepCopyOrderedMap(original.Properties)
@@ -1286,6 +1377,35 @@ func deepCopySchemaValue(original interface{}) interface{} {
 	}
 }
 
+// deepCopyComputerToolCallAction copies a computer action, including its pointers and slices.
+func deepCopyComputerToolCallAction(original ResponsesComputerToolCallAction) ResponsesComputerToolCallAction {
+	copied := original
+	copied.X = clonePtr(original.X)
+	copied.Y = clonePtr(original.Y)
+	copied.Button = clonePtr(original.Button)
+	copied.ScrollX = clonePtr(original.ScrollX)
+	copied.ScrollY = clonePtr(original.ScrollY)
+	copied.Text = clonePtr(original.Text)
+	if original.Path != nil {
+		copied.Path = append([]ResponsesComputerToolCallActionPath(nil), original.Path...)
+	}
+	if original.Keys != nil {
+		copied.Keys = append([]string(nil), original.Keys...)
+	}
+	if original.Region != nil {
+		copied.Region = append([]int(nil), original.Region...)
+	}
+	return copied
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 // DeepCopyResponsesMessage creates a deep copy of a ResponsesMessage
 // to prevent shared data mutation between different plugin accumulators
 func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
@@ -1315,6 +1435,18 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 		copyRole := *original.Role
 		copy.Role = &copyRole
 	}
+	if original.CacheControl != nil {
+		copyCacheControl := &CacheControl{Type: original.CacheControl.Type}
+		if original.CacheControl.TTL != nil {
+			copyTTL := *original.CacheControl.TTL
+			copyCacheControl.TTL = &copyTTL
+		}
+		if original.CacheControl.Scope != nil {
+			copyScope := *original.CacheControl.Scope
+			copyCacheControl.Scope = &copyScope
+		}
+		copy.CacheControl = copyCacheControl
+	}
 
 	// Deep copy Author and Recipient (multi-agent collab_tool_call items).
 	// json.RawMessage is a []byte slice; copy the bytes so callers don't share
@@ -1330,6 +1462,10 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 	}
 	if original.AdditionalTools != nil {
 		copy.AdditionalTools = append(json.RawMessage(nil), original.AdditionalTools...)
+	}
+	// Deep copy ProviderNativeParts.
+	if original.ProviderNativeParts != nil {
+		copy.ProviderNativeParts = append(json.RawMessage(nil), original.ProviderNativeParts...)
 	}
 	// Raw-preserved items re-marshal from these bytes; without them the copy
 	// falls back to a field-by-field encode and loses the item's payload.
@@ -1383,13 +1519,38 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 			copy.ResponsesToolMessage.Namespace = &copyNamespace
 		}
 
+		if original.ResponsesToolMessage.EncryptedFunctionArgs != nil {
+			copy.ResponsesToolMessage.EncryptedFunctionArgs = new(slices.Clone(*original.ResponsesToolMessage.EncryptedFunctionArgs))
+		}
+
 		if original.ResponsesToolMessage.Execution != nil {
 			copyExecution := *original.ResponsesToolMessage.Execution
 			copy.ResponsesToolMessage.Execution = &copyExecution
 		}
 
+		if original.ResponsesToolMessage.Async != nil {
+			copy.ResponsesToolMessage.Async = new(*original.ResponsesToolMessage.Async)
+		}
+
 		if original.ResponsesToolMessage.Error != nil {
-			copyError := *original.ResponsesToolMessage.Error
+			copyError := ResponsesToolMessageError{}
+			if original.ResponsesToolMessage.Error.ResponsesToolMessageErrorStr != nil {
+				copyErrorStr := *original.ResponsesToolMessage.Error.ResponsesToolMessageErrorStr
+				copyError.ResponsesToolMessageErrorStr = &copyErrorStr
+			}
+			if original.ResponsesToolMessage.Error.ResponsesToolMessageErrorStruct != nil {
+				copyErrorStruct := *original.ResponsesToolMessage.Error.ResponsesToolMessageErrorStruct
+				if copyErrorStruct.Code != nil {
+					copyCode := *copyErrorStruct.Code
+					copyErrorStruct.Code = &copyCode
+				}
+				if copyErrorStruct.Message != nil {
+					copyMessage := *copyErrorStruct.Message
+					copyErrorStruct.Message = &copyMessage
+				}
+				copyErrorStruct.Content = append(json.RawMessage(nil), copyErrorStruct.Content...)
+				copyError.ResponsesToolMessageErrorStruct = &copyErrorStruct
+			}
 			copy.ResponsesToolMessage.Error = &copyError
 		}
 
@@ -1409,6 +1570,10 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 				}
 			}
 
+			if original.ResponsesToolMessage.Output.ResponsesShellCallOutput != nil {
+				copy.ResponsesToolMessage.Output.ResponsesShellCallOutput = deepCopyShellCallOutput(original.ResponsesToolMessage.Output.ResponsesShellCallOutput)
+			}
+
 			if original.ResponsesToolMessage.Output.ResponsesComputerToolCallOutput != nil {
 				copyOutput := *original.ResponsesToolMessage.Output.ResponsesComputerToolCallOutput
 				copy.ResponsesToolMessage.Output.ResponsesComputerToolCallOutput = &copyOutput
@@ -1418,23 +1583,14 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 		// Deep copy Action
 		if original.ResponsesToolMessage.Action != nil {
 			copy.ResponsesToolMessage.Action = &ResponsesToolMessageActionStruct{}
+			// Deep copy bare-string action.
+			if original.ResponsesToolMessage.Action.ResponsesToolCallActionStr != nil {
+				copyActionString := *original.ResponsesToolMessage.Action.ResponsesToolCallActionStr
+				copy.ResponsesToolMessage.Action.ResponsesToolCallActionStr = &copyActionString
+			}
 
 			if original.ResponsesToolMessage.Action.ResponsesComputerToolCallAction != nil {
-				copyAction := *original.ResponsesToolMessage.Action.ResponsesComputerToolCallAction
-				// Deep copy Path slice
-				if copyAction.Path != nil {
-					copyAction.Path = make([]ResponsesComputerToolCallActionPath, len(copyAction.Path))
-					for i, path := range original.ResponsesToolMessage.Action.ResponsesComputerToolCallAction.Path {
-						copyAction.Path[i] = path // struct copy is fine for simple structs
-					}
-				}
-				// Deep copy Keys slice
-				if copyAction.Keys != nil {
-					copyAction.Keys = make([]string, len(copyAction.Keys))
-					for i, key := range original.ResponsesToolMessage.Action.ResponsesComputerToolCallAction.Keys {
-						copyAction.Keys[i] = key
-					}
-				}
+				copyAction := deepCopyComputerToolCallAction(*original.ResponsesToolMessage.Action.ResponsesComputerToolCallAction)
 				copy.ResponsesToolMessage.Action.ResponsesComputerToolCallAction = &copyAction
 			}
 
@@ -1453,6 +1609,20 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 				copy.ResponsesToolMessage.Action.ResponsesLocalShellToolCallAction = &copyAction
 			}
 
+			if original.ResponsesToolMessage.Action.ResponsesShellToolCallAction != nil {
+				copyAction := *original.ResponsesToolMessage.Action.ResponsesShellToolCallAction
+				copyAction.Commands = append([]string(nil), copyAction.Commands...)
+				if copyAction.TimeoutMS != nil {
+					timeoutMS := *copyAction.TimeoutMS
+					copyAction.TimeoutMS = &timeoutMS
+				}
+				if copyAction.MaxOutputLength != nil {
+					maxOutputLength := *copyAction.MaxOutputLength
+					copyAction.MaxOutputLength = &maxOutputLength
+				}
+				copy.ResponsesToolMessage.Action.ResponsesShellToolCallAction = &copyAction
+			}
+
 			if original.ResponsesToolMessage.Action.ResponsesMCPApprovalRequestAction != nil {
 				copyAction := *original.ResponsesToolMessage.Action.ResponsesMCPApprovalRequestAction
 				copy.ResponsesToolMessage.Action.ResponsesMCPApprovalRequestAction = &copyAction
@@ -1466,6 +1636,28 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 				copyCaller.ToolID = &copyToolID
 			}
 			copy.ResponsesToolMessage.Caller = &copyCaller
+		}
+
+		if original.ResponsesToolMessage.ItemCaller != nil {
+			itemCaller := *original.ResponsesToolMessage.ItemCaller
+			if original.ResponsesToolMessage.ItemCaller.CallerID != nil {
+				callerID := *original.ResponsesToolMessage.ItemCaller.CallerID
+				itemCaller.CallerID = &callerID
+			}
+			copy.ResponsesToolMessage.ItemCaller = &itemCaller
+		}
+
+		if original.ResponsesToolMessage.CreatedBy != nil {
+			createdBy := *original.ResponsesToolMessage.CreatedBy
+			copy.ResponsesToolMessage.CreatedBy = &createdBy
+		}
+
+		if original.ResponsesToolMessage.ResponsesShellCall != nil {
+			copy.ResponsesToolMessage.ResponsesShellCall = deepCopyShellCall(original.ResponsesToolMessage.ResponsesShellCall)
+		}
+
+		if original.ResponsesToolMessage.ResponsesApplyPatchCall != nil {
+			copy.ResponsesToolMessage.ResponsesApplyPatchCall = deepCopyApplyPatchCall(original.ResponsesToolMessage.ResponsesApplyPatchCall)
 		}
 
 		// Deep copy embedded tool call structs (simplified version - add more as needed)
@@ -1498,6 +1690,253 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 			copy.ResponsesToolMessage.ResponsesWebFetchCall = &copyCall
 		}
 
+		// Deep copy ResponsesComputerToolCall.
+		if original.ResponsesToolMessage.ResponsesComputerToolCall != nil {
+			copyToolCall := *original.ResponsesToolMessage.ResponsesComputerToolCall
+			if original.ResponsesToolMessage.ResponsesComputerToolCall.PendingSafetyChecks != nil {
+				copyToolCall.PendingSafetyChecks = append([]ResponsesComputerToolCallPendingSafetyCheck(nil), original.ResponsesToolMessage.ResponsesComputerToolCall.PendingSafetyChecks...)
+			}
+			if actions := original.ResponsesToolMessage.ResponsesComputerToolCall.Actions; actions != nil {
+				copyToolCall.Actions = make([]ResponsesComputerToolCallAction, len(actions))
+				for i := range actions {
+					copyToolCall.Actions[i] = deepCopyComputerToolCallAction(actions[i])
+				}
+			}
+			copy.ResponsesToolMessage.ResponsesComputerToolCall = &copyToolCall
+		}
+
+		// Deep copy ResponsesComputerToolCallOutput.
+		if original.ResponsesToolMessage.ResponsesComputerToolCallOutput != nil {
+			copyToolCallOutput := *original.ResponsesToolMessage.ResponsesComputerToolCallOutput
+			if original.ResponsesToolMessage.ResponsesComputerToolCallOutput.AcknowledgedSafetyChecks != nil {
+				copyToolCallOutput.AcknowledgedSafetyChecks = make([]ResponsesComputerToolCallAcknowledgedSafetyCheck, len(original.ResponsesToolMessage.ResponsesComputerToolCallOutput.AcknowledgedSafetyChecks))
+				for i, safetyCheck := range original.ResponsesToolMessage.ResponsesComputerToolCallOutput.AcknowledgedSafetyChecks {
+					copySafetyCheck := ResponsesComputerToolCallAcknowledgedSafetyCheck{ID: safetyCheck.ID}
+					if safetyCheck.Code != nil {
+						copyCode := *safetyCheck.Code
+						copySafetyCheck.Code = &copyCode
+					}
+					if safetyCheck.Message != nil {
+						copyMessage := *safetyCheck.Message
+						copySafetyCheck.Message = &copyMessage
+					}
+					copyToolCallOutput.AcknowledgedSafetyChecks[i] = copySafetyCheck
+				}
+			}
+			copy.ResponsesToolMessage.ResponsesComputerToolCallOutput = &copyToolCallOutput
+		}
+
+		// Deep copy ResponsesCodeInterpreterToolCall.
+		if original.ResponsesToolMessage.ResponsesCodeInterpreterToolCall != nil {
+			copyToolCall := *original.ResponsesToolMessage.ResponsesCodeInterpreterToolCall
+			if original.ResponsesToolMessage.ResponsesCodeInterpreterToolCall.Code != nil {
+				copyCode := *original.ResponsesToolMessage.ResponsesCodeInterpreterToolCall.Code
+				copyToolCall.Code = &copyCode
+			}
+			if original.ResponsesToolMessage.ResponsesCodeInterpreterToolCall.Outputs != nil {
+				copyToolCall.Outputs = make([]ResponsesCodeInterpreterOutput, len(original.ResponsesToolMessage.ResponsesCodeInterpreterToolCall.Outputs))
+				for i, output := range original.ResponsesToolMessage.ResponsesCodeInterpreterToolCall.Outputs {
+					copyOutput := ResponsesCodeInterpreterOutput{}
+					if output.ResponsesCodeInterpreterOutputLogs != nil {
+						copyLogs := *output.ResponsesCodeInterpreterOutputLogs
+						copyOutput.ResponsesCodeInterpreterOutputLogs = &copyLogs
+					}
+					if output.ResponsesCodeInterpreterOutputImage != nil {
+						copyImage := *output.ResponsesCodeInterpreterOutputImage
+						copyOutput.ResponsesCodeInterpreterOutputImage = &copyImage
+					}
+					copyToolCall.Outputs[i] = copyOutput
+				}
+			}
+			copy.ResponsesToolMessage.ResponsesCodeInterpreterToolCall = &copyToolCall
+		}
+
+		// Deep copy ServerLabel (shared by the MCP items).
+		if original.ResponsesToolMessage.ServerLabel != nil {
+			serverLabel := *original.ResponsesToolMessage.ServerLabel
+			copy.ResponsesToolMessage.ServerLabel = &serverLabel
+		}
+
+		// Deep copy ResponsesImageGenerationCall.
+		if original.ResponsesToolMessage.ResponsesImageGenerationCall != nil {
+			copyToolCall := *original.ResponsesToolMessage.ResponsesImageGenerationCall
+			if original.ResponsesToolMessage.ResponsesImageGenerationCall.Background != nil {
+				copyBackground := *original.ResponsesToolMessage.ResponsesImageGenerationCall.Background
+				copyToolCall.Background = &copyBackground
+			}
+			if original.ResponsesToolMessage.ResponsesImageGenerationCall.OutputFormat != nil {
+				copyOutputFormat := *original.ResponsesToolMessage.ResponsesImageGenerationCall.OutputFormat
+				copyToolCall.OutputFormat = &copyOutputFormat
+			}
+			if original.ResponsesToolMessage.ResponsesImageGenerationCall.Quality != nil {
+				copyQuality := *original.ResponsesToolMessage.ResponsesImageGenerationCall.Quality
+				copyToolCall.Quality = &copyQuality
+			}
+			if original.ResponsesToolMessage.ResponsesImageGenerationCall.RevisedPrompt != nil {
+				copyRevisedPrompt := *original.ResponsesToolMessage.ResponsesImageGenerationCall.RevisedPrompt
+				copyToolCall.RevisedPrompt = &copyRevisedPrompt
+			}
+			if original.ResponsesToolMessage.ResponsesImageGenerationCall.Size != nil {
+				copySize := *original.ResponsesToolMessage.ResponsesImageGenerationCall.Size
+				copyToolCall.Size = &copySize
+			}
+			copy.ResponsesToolMessage.ResponsesImageGenerationCall = &copyToolCall
+		}
+
+		// Deep copy ResponsesMCPListTools.
+		if original.ResponsesToolMessage.ResponsesMCPListTools != nil {
+			copyToolList := *original.ResponsesToolMessage.ResponsesMCPListTools
+			if original.ResponsesToolMessage.ResponsesMCPListTools.Tools != nil {
+				copyToolList.Tools = make([]ResponsesMCPTool, len(original.ResponsesToolMessage.ResponsesMCPListTools.Tools))
+				for i, tool := range original.ResponsesToolMessage.ResponsesMCPListTools.Tools {
+					copyTool := tool
+					if tool.InputSchema != nil {
+						copyTool.InputSchema = DeepCopy(tool.InputSchema).(map[string]any)
+					}
+					if tool.Description != nil {
+						copyDescription := *tool.Description
+						copyTool.Description = &copyDescription
+					}
+					if tool.Annotations != nil {
+						var copyAnnotations map[string]any
+						if *tool.Annotations != nil {
+							copyAnnotations = DeepCopy(*tool.Annotations).(map[string]any)
+						}
+						copyTool.Annotations = &copyAnnotations
+					}
+					copyToolList.Tools[i] = copyTool
+				}
+			}
+			copy.ResponsesToolMessage.ResponsesMCPListTools = &copyToolList
+		}
+
+		// Deep copy ResponsesMCPApprovalResponse.
+		if original.ResponsesToolMessage.ResponsesMCPApprovalResponse != nil {
+			copyApprovalResponse := *original.ResponsesToolMessage.ResponsesMCPApprovalResponse
+			if original.ResponsesToolMessage.ResponsesMCPApprovalResponse.Reason != nil {
+				copyReason := *original.ResponsesToolMessage.ResponsesMCPApprovalResponse.Reason
+				copyApprovalResponse.Reason = &copyReason
+			}
+			copy.ResponsesToolMessage.ResponsesMCPApprovalResponse = &copyApprovalResponse
+		}
+
+		// Deep copy ResponsesAdvisorCall.
+		if original.ResponsesToolMessage.ResponsesAdvisorCall != nil {
+			copyAdvisorCall := *original.ResponsesToolMessage.ResponsesAdvisorCall
+			if original.ResponsesToolMessage.ResponsesAdvisorCall.Text != nil {
+				copyText := *original.ResponsesToolMessage.ResponsesAdvisorCall.Text
+				copyAdvisorCall.Text = &copyText
+			}
+			if original.ResponsesToolMessage.ResponsesAdvisorCall.EncryptedContent != nil {
+				copyEncryptedContent := *original.ResponsesToolMessage.ResponsesAdvisorCall.EncryptedContent
+				copyAdvisorCall.EncryptedContent = &copyEncryptedContent
+			}
+			if original.ResponsesToolMessage.ResponsesAdvisorCall.ErrorCode != nil {
+				copyErrorCode := *original.ResponsesToolMessage.ResponsesAdvisorCall.ErrorCode
+				copyAdvisorCall.ErrorCode = &copyErrorCode
+			}
+			if original.ResponsesToolMessage.ResponsesAdvisorCall.StopReason != nil {
+				copyStopReason := *original.ResponsesToolMessage.ResponsesAdvisorCall.StopReason
+				copyAdvisorCall.StopReason = &copyStopReason
+			}
+			copy.ResponsesToolMessage.ResponsesAdvisorCall = &copyAdvisorCall
+		}
+
+		// Deep copy ResponsesToolSearchCall.
+		if original.ResponsesToolMessage.ResponsesToolSearchCall != nil {
+			copyToolSearchCall := *original.ResponsesToolMessage.ResponsesToolSearchCall
+			copyToolSearchCall.ToolReferences = append([]string(nil), original.ResponsesToolMessage.ResponsesToolSearchCall.ToolReferences...)
+			copy.ResponsesToolMessage.ResponsesToolSearchCall = &copyToolSearchCall
+		}
+
+		// Deep copy ResponsesCodeExecutionCall.
+		if original.ResponsesToolMessage.ResponsesCodeExecutionCall != nil {
+			copyCodeExecutionCall := *original.ResponsesToolMessage.ResponsesCodeExecutionCall
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.Input != nil {
+				copyInput := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.Input
+				copyCodeExecutionCall.Input = &copyInput
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.Stdout != nil {
+				copyStdout := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.Stdout
+				copyCodeExecutionCall.Stdout = &copyStdout
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.Stderr != nil {
+				copyStderr := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.Stderr
+				copyCodeExecutionCall.Stderr = &copyStderr
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.ReturnCode != nil {
+				copyReturnCode := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.ReturnCode
+				copyCodeExecutionCall.ReturnCode = &copyReturnCode
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.EncryptedStdout != nil {
+				copyEncryptedStdout := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.EncryptedStdout
+				copyCodeExecutionCall.EncryptedStdout = &copyEncryptedStdout
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.FileType != nil {
+				copyFileType := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.FileType
+				copyCodeExecutionCall.FileType = &copyFileType
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.FileContent != nil {
+				copyFileContent := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.FileContent
+				copyCodeExecutionCall.FileContent = &copyFileContent
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.StartLine != nil {
+				copyStartLine := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.StartLine
+				copyCodeExecutionCall.StartLine = &copyStartLine
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.NumLines != nil {
+				copyNumLines := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.NumLines
+				copyCodeExecutionCall.NumLines = &copyNumLines
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.TotalLines != nil {
+				copyTotalLines := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.TotalLines
+				copyCodeExecutionCall.TotalLines = &copyTotalLines
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.IsFileUpdate != nil {
+				copyIsFileUpdate := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.IsFileUpdate
+				copyCodeExecutionCall.IsFileUpdate = &copyIsFileUpdate
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.OldStart != nil {
+				copyOldStart := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.OldStart
+				copyCodeExecutionCall.OldStart = &copyOldStart
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.OldLines != nil {
+				copyOldLines := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.OldLines
+				copyCodeExecutionCall.OldLines = &copyOldLines
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.NewStart != nil {
+				copyNewStart := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.NewStart
+				copyCodeExecutionCall.NewStart = &copyNewStart
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.NewLines != nil {
+				copyNewLines := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.NewLines
+				copyCodeExecutionCall.NewLines = &copyNewLines
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.Lines != nil {
+				copyCodeExecutionCall.Lines = append([]string(nil), original.ResponsesToolMessage.ResponsesCodeExecutionCall.Lines...)
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.ErrorCode != nil {
+				copyErrorCode := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.ErrorCode
+				copyCodeExecutionCall.ErrorCode = &copyErrorCode
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.Files != nil {
+				copyCodeExecutionCall.Files = append([]ResponsesCodeExecutionFileOutput(nil), original.ResponsesToolMessage.ResponsesCodeExecutionCall.Files...)
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.ContainerExpiresAt != nil {
+				copyContainerExpiresAt := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.ContainerExpiresAt
+				copyCodeExecutionCall.ContainerExpiresAt = &copyContainerExpiresAt
+			}
+			if original.ResponsesToolMessage.ResponsesCodeExecutionCall.Caller != nil {
+				copyCaller := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.Caller
+				if original.ResponsesToolMessage.ResponsesCodeExecutionCall.Caller.ToolID != nil {
+					copyToolID := *original.ResponsesToolMessage.ResponsesCodeExecutionCall.Caller.ToolID
+					copyCaller.ToolID = &copyToolID
+				}
+				copyCodeExecutionCall.Caller = &copyCaller
+			}
+			copy.ResponsesToolMessage.ResponsesCodeExecutionCall = &copyCodeExecutionCall
+		}
+
 		// Add other embedded tool calls as needed...
 	}
 
@@ -1510,10 +1949,174 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 	return copy
 }
 
+// deepCopyShellCallOutput copies a shell_call_output "output" array, pointers included.
+func deepCopyShellCallOutput(original []ResponsesShellCallOutputContent) []ResponsesShellCallOutputContent {
+	copied := make([]ResponsesShellCallOutputContent, len(original))
+	for i, content := range original {
+		copied[i] = content
+		if content.Outcome.ExitCode != nil {
+			exitCode := *content.Outcome.ExitCode
+			copied[i].Outcome.ExitCode = &exitCode
+		}
+		if content.CreatedBy != nil {
+			createdBy := *content.CreatedBy
+			copied[i].CreatedBy = &createdBy
+		}
+	}
+	return copied
+}
+
+// deepCopyShellCall copies the shell_call / shell_call_output fields.
+func deepCopyShellCall(original *ResponsesShellCall) *ResponsesShellCall {
+	copied := *original
+	if original.Environment != nil {
+		environment := *original.Environment
+		if original.Environment.ContainerID != nil {
+			containerID := *original.Environment.ContainerID
+			environment.ContainerID = &containerID
+		}
+		copied.Environment = &environment
+	}
+	if original.MaxOutputLength != nil {
+		maxOutputLength := *original.MaxOutputLength
+		copied.MaxOutputLength = &maxOutputLength
+	}
+	return &copied
+}
+
+// deepCopyApplyPatchCall copies the apply_patch_call operation.
+func deepCopyApplyPatchCall(original *ResponsesApplyPatchCall) *ResponsesApplyPatchCall {
+	copied := *original
+	if original.Operation != nil {
+		operation := *original.Operation
+		if original.Operation.Diff != nil {
+			diff := *original.Operation.Diff
+			operation.Diff = &diff
+		}
+		copied.Operation = &operation
+	}
+	return &copied
+}
+
+// DeepCopyResponsesOutputMessageContentTextAnnotation returns an annotation that shares no
+// pointer or slice with the original.
+func DeepCopyResponsesOutputMessageContentTextAnnotation(annotation ResponsesOutputMessageContentTextAnnotation) ResponsesOutputMessageContentTextAnnotation {
+	copyAnnotation := ResponsesOutputMessageContentTextAnnotation{
+		Type:          annotation.Type,
+		SourceContent: append([]string(nil), annotation.SourceContent...),
+	}
+	if annotation.Index != nil {
+		copyIndex := *annotation.Index
+		copyAnnotation.Index = &copyIndex
+	}
+	if annotation.FileID != nil {
+		copyFileID := *annotation.FileID
+		copyAnnotation.FileID = &copyFileID
+	}
+	if annotation.Text != nil {
+		copyText := *annotation.Text
+		copyAnnotation.Text = &copyText
+	}
+	if annotation.StartIndex != nil {
+		copyStartIndex := *annotation.StartIndex
+		copyAnnotation.StartIndex = &copyStartIndex
+	}
+	if annotation.EndIndex != nil {
+		copyEndIndex := *annotation.EndIndex
+		copyAnnotation.EndIndex = &copyEndIndex
+	}
+	if annotation.Filename != nil {
+		copyFilename := *annotation.Filename
+		copyAnnotation.Filename = &copyFilename
+	}
+	if annotation.Title != nil {
+		copyTitle := *annotation.Title
+		copyAnnotation.Title = &copyTitle
+	}
+	if annotation.URL != nil {
+		copyURL := *annotation.URL
+		copyAnnotation.URL = &copyURL
+	}
+	if annotation.ContainerID != nil {
+		copyContainerID := *annotation.ContainerID
+		copyAnnotation.ContainerID = &copyContainerID
+	}
+	// Deep copy Anthropic-specific annotation fields.
+	if annotation.StartCharIndex != nil {
+		copyStartCharIndex := *annotation.StartCharIndex
+		copyAnnotation.StartCharIndex = &copyStartCharIndex
+	}
+	if annotation.EndCharIndex != nil {
+		copyEndCharIndex := *annotation.EndCharIndex
+		copyAnnotation.EndCharIndex = &copyEndCharIndex
+	}
+	if annotation.StartPageNumber != nil {
+		copyStartPageNumber := *annotation.StartPageNumber
+		copyAnnotation.StartPageNumber = &copyStartPageNumber
+	}
+	if annotation.EndPageNumber != nil {
+		copyEndPageNumber := *annotation.EndPageNumber
+		copyAnnotation.EndPageNumber = &copyEndPageNumber
+	}
+	if annotation.StartBlockIndex != nil {
+		copyStartBlockIndex := *annotation.StartBlockIndex
+		copyAnnotation.StartBlockIndex = &copyStartBlockIndex
+	}
+	if annotation.EndBlockIndex != nil {
+		copyEndBlockIndex := *annotation.EndBlockIndex
+		copyAnnotation.EndBlockIndex = &copyEndBlockIndex
+	}
+	if annotation.Source != nil {
+		copySource := *annotation.Source
+		copyAnnotation.Source = &copySource
+	}
+	if annotation.EncryptedIndex != nil {
+		copyEncryptedIndex := *annotation.EncryptedIndex
+		copyAnnotation.EncryptedIndex = &copyEncryptedIndex
+	}
+	return copyAnnotation
+}
+
 // deepCopyResponsesMessageContentBlock creates a deep copy of a ResponsesMessageContentBlock
 func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock) ResponsesMessageContentBlock {
 	copy := ResponsesMessageContentBlock{
 		Type: original.Type,
+	}
+
+	// Deep copy CacheControl if present
+	if original.CacheControl != nil {
+		copyCacheControl := &CacheControl{Type: original.CacheControl.Type}
+		if original.CacheControl.TTL != nil {
+			copyTTL := *original.CacheControl.TTL
+			copyCacheControl.TTL = &copyTTL
+		}
+		if original.CacheControl.Scope != nil {
+			copyScope := *original.CacheControl.Scope
+			copyCacheControl.Scope = &copyScope
+		}
+		copy.CacheControl = copyCacheControl
+	}
+	// Deep copy Citations.
+	if original.Citations != nil {
+		copyCitations := &Citations{}
+		if original.Citations.Enabled != nil {
+			copyEnabled := *original.Citations.Enabled
+			copyCitations.Enabled = &copyEnabled
+		}
+		copy.Citations = copyCitations
+	}
+	// Deep copy PromptCacheBreakpoint.
+	if original.PromptCacheBreakpoint != nil {
+		copyPromptCacheBreakpoint := &PromptCacheBreakpoint{}
+		if original.PromptCacheBreakpoint.Mode != nil {
+			copyMode := *original.PromptCacheBreakpoint.Mode
+			copyPromptCacheBreakpoint.Mode = &copyMode
+		}
+		if original.PromptCacheBreakpoint.TTL != nil {
+			copyTTL := *original.PromptCacheBreakpoint.TTL
+			copyPromptCacheBreakpoint.TTL = &copyTTL
+		}
+		copy.PromptCacheBreakpoint = copyPromptCacheBreakpoint
 	}
 
 	// Copy FileID if present
@@ -1525,6 +2128,10 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 	if original.Text != nil {
 		copyText := *original.Text
 		copy.Text = &copyText
+	}
+
+	if original.ToolName != nil {
+		copy.ToolName = new(*original.ToolName)
 	}
 
 	// Reasoning replay fields: Signature and EncryptedContent are echoed back
@@ -1548,6 +2155,30 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 		copy.MediaResolution = copyMediaResolution
 	}
 
+	if vm := original.VideoMetadata; vm != nil {
+		copyVideoMetadata := &VideoMetadata{}
+		if vm.FPS != nil {
+			copyVideoMetadata.FPS = new(*vm.FPS)
+		}
+		if vm.StartOffset != nil {
+			copyVideoMetadata.StartOffset = new(*vm.StartOffset)
+		}
+		if vm.EndOffset != nil {
+			copyVideoMetadata.EndOffset = new(*vm.EndOffset)
+		}
+		copy.VideoMetadata = copyVideoMetadata
+	}
+
+	// The guard marker is replayed to Bedrock verbatim; copy the qualifiers slice so the
+	// two blocks never share backing storage.
+	if original.GuardContent != nil {
+		copyGuardContent := &GuardContent{}
+		if original.GuardContent.Qualifiers != nil {
+			copyGuardContent.Qualifiers = append([]string(nil), original.GuardContent.Qualifiers...)
+		}
+		copy.GuardContent = copyGuardContent
+	}
+
 	// Deep copy ResponsesInputMessageContentBlockImage
 	if original.ResponsesInputMessageContentBlockImage != nil {
 		copyImage := &ResponsesInputMessageContentBlockImage{}
@@ -1565,6 +2196,7 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 	// Deep copy ResponsesInputMessageContentBlockFile
 	if original.ResponsesInputMessageContentBlockFile != nil {
 		copyFile := &ResponsesInputMessageContentBlockFile{}
+		copyFile.FileContent = bytes.Clone(original.ResponsesInputMessageContentBlockFile.FileContent)
 		if original.ResponsesInputMessageContentBlockFile.FileData != nil {
 			copyFileData := *original.ResponsesInputMessageContentBlockFile.FileData
 			copyFile.FileData = &copyFileData
@@ -1576,6 +2208,11 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 		if original.ResponsesInputMessageContentBlockFile.Filename != nil {
 			copyFilename := *original.ResponsesInputMessageContentBlockFile.Filename
 			copyFile.Filename = &copyFilename
+		}
+		// Deep copy FileType.
+		if original.ResponsesInputMessageContentBlockFile.FileType != nil {
+			copyFileType := *original.ResponsesInputMessageContentBlockFile.FileType
+			copyFile.FileType = &copyFileType
 		}
 		copy.ResponsesInputMessageContentBlockFile = copyFile
 	}
@@ -1597,46 +2234,7 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 		if original.ResponsesOutputMessageContentText.Annotations != nil {
 			copyText.Annotations = make([]ResponsesOutputMessageContentTextAnnotation, len(original.ResponsesOutputMessageContentText.Annotations))
 			for i, annotation := range original.ResponsesOutputMessageContentText.Annotations {
-				copyAnnotation := ResponsesOutputMessageContentTextAnnotation{
-					Type: annotation.Type,
-				}
-				if annotation.Index != nil {
-					copyIndex := *annotation.Index
-					copyAnnotation.Index = &copyIndex
-				}
-				if annotation.FileID != nil {
-					copyFileID := *annotation.FileID
-					copyAnnotation.FileID = &copyFileID
-				}
-				if annotation.Text != nil {
-					copyText := *annotation.Text
-					copyAnnotation.Text = &copyText
-				}
-				if annotation.StartIndex != nil {
-					copyStartIndex := *annotation.StartIndex
-					copyAnnotation.StartIndex = &copyStartIndex
-				}
-				if annotation.EndIndex != nil {
-					copyEndIndex := *annotation.EndIndex
-					copyAnnotation.EndIndex = &copyEndIndex
-				}
-				if annotation.Filename != nil {
-					copyFilename := *annotation.Filename
-					copyAnnotation.Filename = &copyFilename
-				}
-				if annotation.Title != nil {
-					copyTitle := *annotation.Title
-					copyAnnotation.Title = &copyTitle
-				}
-				if annotation.URL != nil {
-					copyURL := *annotation.URL
-					copyAnnotation.URL = &copyURL
-				}
-				if annotation.ContainerID != nil {
-					copyContainerID := *annotation.ContainerID
-					copyAnnotation.ContainerID = &copyContainerID
-				}
-				copyText.Annotations[i] = copyAnnotation
+				copyText.Annotations[i] = DeepCopyResponsesOutputMessageContentTextAnnotation(annotation)
 			}
 		}
 
@@ -1687,6 +2285,54 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 		}
 		copy.ResponsesOutputMessageContentRefusal = copyRefusal
 	}
+	// Deep copy extended output content variants.
+	if original.ResponsesOutputMessageContentRenderedContent != nil {
+		copy.ResponsesOutputMessageContentRenderedContent = &ResponsesOutputMessageContentRenderedContent{
+			RenderedContent: original.ResponsesOutputMessageContentRenderedContent.RenderedContent,
+		}
+	}
+	if original.ResponsesOutputMessageContentCompaction != nil {
+		copyCompaction := &ResponsesOutputMessageContentCompaction{
+			Summary: original.ResponsesOutputMessageContentCompaction.Summary,
+		}
+		// tool_changes are replayed to the provider verbatim, so they must survive the copy.
+		if changes := original.ResponsesOutputMessageContentCompaction.ToolChanges; changes != nil {
+			copyCompaction.ToolChanges = make([]ResponsesMessageContentBlock, len(changes))
+			for i, change := range changes {
+				copyCompaction.ToolChanges[i] = deepCopyResponsesMessageContentBlock(change)
+			}
+		}
+		copy.ResponsesOutputMessageContentCompaction = copyCompaction
+	}
+	// The tool target of a tool_addition / tool_removal block is what the provider acts on;
+	// without it the block is dropped on egress. The definition is copied by value (its nested
+	// schema pointers are shared, as no transform mutates a tool definition in place).
+	if original.ToolChange != nil {
+		copyTarget := &ResponsesToolChangeTarget{Type: original.ToolChange.Type}
+		if original.ToolChange.Name != nil {
+			copyTarget.Name = new(*original.ToolChange.Name)
+		}
+		if original.ToolChange.ServerName != nil {
+			copyTarget.ServerName = new(*original.ToolChange.ServerName)
+		}
+		if original.ToolChange.Definition != nil {
+			copyDefinition := *original.ToolChange.Definition
+			copyTarget.Definition = &copyDefinition
+		}
+		copy.ToolChange = copyTarget
+	}
+	if original.ResponsesOutputMessageContentFallback != nil {
+		copyFallback := &ResponsesOutputMessageContentFallback{
+			FromModel:   original.ResponsesOutputMessageContentFallback.FromModel,
+			ToModel:     original.ResponsesOutputMessageContentFallback.ToModel,
+			TriggerType: original.ResponsesOutputMessageContentFallback.TriggerType,
+		}
+		if original.ResponsesOutputMessageContentFallback.TriggerCategory != nil {
+			copyTriggerCategory := *original.ResponsesOutputMessageContentFallback.TriggerCategory
+			copyFallback.TriggerCategory = &copyTriggerCategory
+		}
+		copy.ResponsesOutputMessageContentFallback = copyFallback
+	}
 
 	return copy
 }
@@ -1709,6 +2355,38 @@ func IsGLMModel(model string) bool {
 // case-sensitive on some providers (Azure ships "DeepSeek-V3.1"), so match case-insensitively.
 func IsDeepSeekModel(model string) bool {
 	return strings.Contains(strings.ToLower(model), "deepseek")
+}
+
+// IsMoonshotModel reports whether the model is a Moonshot (Kimi) model, under
+// any of the ids it is reached by: "moonshotai.kimi-k3" on Bedrock (with or
+// without an inference-profile prefix), "moonshotai/kimi-k2-instruct" on Groq,
+// or a bare "kimi-k3" behind an OpenAI-compatible gateway.
+//
+// Matching is boundary-aware: a "moonshotai" path segment, or a segment that
+// starts with "kimi-", the prefix every model on Moonshot's own list carries.
+// A bare substring match would also claim unrelated ids such as
+// "kimina-prover", and this predicate gates a lossy schema rewrite, so a false
+// positive quietly degrades a model that was fine.
+func IsMoonshotModel(model string) bool {
+	for start := 0; start < len(model); {
+		for start < len(model) && (model[start] == '/' || model[start] == '.' || model[start] == ':') {
+			start++
+		}
+		if start >= len(model) {
+			break
+		}
+		end := start
+		for end < len(model) && model[end] != '/' && model[end] != '.' && model[end] != ':' {
+			end++
+		}
+		segment := model[start:end]
+		if (len(segment) == len("moonshotai") && strings.EqualFold(segment, "moonshotai")) ||
+			(len(segment) >= len("kimi-") && strings.EqualFold(segment[:len("kimi-")], "kimi-")) {
+			return true
+		}
+		start = end
+	}
+	return false
 }
 
 // IsGPT56Model reports whether the model belongs to the gpt-5.6 family, which is the
@@ -1737,6 +2415,35 @@ func IsGPT56Model(model string) bool {
 		// A digit here means a longer dot-revision; keep scanning, since a
 		// namespaced id may carry the real match further along.
 		start = end
+	}
+	return false
+}
+
+// ModelSupportsPromptCacheBreakpoint is the name-based fallback for
+// ModelCaps.SupportsPromptCacheBreakpoint: the gpt-5.6 and gpt-6 families.
+func ModelSupportsPromptCacheBreakpoint(model string) bool {
+	return IsGPT56Model(model) || strings.Contains(strings.ToLower(model), "gpt-6")
+}
+
+// ModelSupportsRootSchemaComposition is the name-based fallback for
+// ModelCaps.SupportsRootSchemaComposition: OpenAI gpt-5 and later accept a root
+// oneOf/anyOf/allOf in function parameters; gpt-4.x, gpt-4o, gpt-3.5 and the o-series
+// reject it with a 400. Any other model reports false, so its root composition is
+// flattened. The major version is one digit, so Azure's "gpt-35-turbo" (gpt-3.5) is not
+// read as 35.
+func ModelSupportsRootSchemaComposition(model string) bool {
+	lower := strings.ToLower(model)
+	for start := 0; start < len(lower); {
+		idx := strings.Index(lower[start:], "gpt-")
+		if idx < 0 {
+			return false
+		}
+		i := start + idx + len("gpt-")
+		start = i
+		if i < len(lower) && lower[i] >= '5' && lower[i] <= '9' &&
+			(i+1 == len(lower) || lower[i+1] < '0' || lower[i+1] > '9') {
+			return true
+		}
 	}
 	return false
 }
@@ -1804,6 +2511,95 @@ func IsElevenlabsSoundModel(model string) bool {
 	return strings.Contains(model, "eleven_text_to_sound")
 }
 
+// IsTypesafeModel checks if the model targets a TypeSafe System One decisions
+// endpoint (e.g. "typesafe/jev-1.13", "~typesafe/jev-latest") rather than chat.
+func IsTypesafeModel(model string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(strings.ToLower(model), "~"), "typesafe/")
+}
+
+// IsClefModel checks if the model is a Clef decision model on Cloudflare Workers AI,
+// by its bare name ("clef-flash") or Cloudflare's full ID ("@cf/cloudflare/clef-flash").
+// Any "clef" name matches, so new Clef variants work without a code change.
+func IsClefModel(model string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(model, "@cf/cloudflare/"), "clef")
+}
+
+// IsPerplexityDeciderModel checks if the model is one of Perplexity's decider models
+// ("pplx-decider-v1.1-27b"), served on its decisions endpoint rather than chat. Dated
+// snapshots share the prefix.
+func IsPerplexityDeciderModel(model string) bool {
+	return strings.HasPrefix(strings.ToLower(model), "pplx-decider")
+}
+
+// IsFireworksDecisionModel checks if the model is one of Fireworks' decision models
+// ("accounts/fireworks/models/rune"), served on its systemone endpoint rather than
+// chat. Fireworks also accepts the short forms "rune" and "fireworks/rune". Later
+// variants share the name ("rune-...").
+func IsFireworksDecisionModel(model string) bool {
+	model = strings.ToLower(model)
+	model = strings.TrimPrefix(model, "accounts/fireworks/models/")
+	model = strings.TrimPrefix(model, "fireworks/")
+	return model == "rune" || strings.HasPrefix(model, "rune-")
+}
+
+// IsBasetenDecisionModel checks if the model is one of Baseten's decision models
+// ("decision-models/baseten-joey-2b-latest"), served on Model APIs' /v1/systemone
+// rather than chat. Baseten namespaces all of them under decision-models/.
+func IsBasetenDecisionModel(model string) bool {
+	return strings.HasPrefix(strings.ToLower(model), "decision-models/")
+}
+
+// IsGeminiDecisionModel checks if the model is a Gemini Decision model
+// ("gemini-decision-1"), served on the Gemini API's /v1beta/decisions rather
+// than generateContent. The API's "models/" resource prefix is accepted.
+func IsGeminiDecisionModel(model string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(strings.ToLower(model), "models/"), "gemini-decision-")
+}
+
+// ollamaDecisionModelPrefixes are the System One model families in Ollama's
+// library, served on its /v1/systemone endpoint rather than chat.
+var ollamaDecisionModelPrefixes = []string{"nimble", "tev1", "clef", "laya"}
+
+// IsOllamaDecisionModel checks if the model is one of Ollama's System One
+// models ("nimble", "clef-flash", "tev1:0.8b"). Any name in a System One family
+// matches, so new variants work without a code change.
+func IsOllamaDecisionModel(model string) bool {
+	model = strings.ToLower(model)
+	for _, prefix := range ollamaDecisionModelPrefixes {
+		if strings.HasPrefix(model, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsMicrosoftDecisionModel checks if the model is one of Microsoft's decision models
+// on Azure ("Microsoft-Decision-1"), served on the resource's systemone endpoint rather
+// than chat. The match is on the model name, so a deployment named otherwise is
+// recognized only when its key's deployments map it from that name. Later versions
+// share the prefix.
+func IsMicrosoftDecisionModel(model string) bool {
+	return strings.HasPrefix(strings.ToLower(model), "microsoft-decision")
+}
+
+// IsDatabricksDecisionModel checks if the model answers decisions natively on Databricks:
+// the ai_decide AI Function, served on the workspace's AI Functions endpoint and matched
+// on its exact name, or a System One model (see IsDatabricksSystemOneModel).
+func IsDatabricksDecisionModel(model string) bool {
+	return strings.EqualFold(model, "ai_decide") || IsDatabricksSystemOneModel(model)
+}
+
+// IsDatabricksSystemOneModel checks if the model is a System One model service that a
+// workspace's Unity Gateway serves on its systemone endpoint: an OpenJev or TypeSafe AI
+// Jev model, by its Unity Catalog name ("system.ai.openjev-qwen35-4b",
+// "system.ai.typesafeai-jev-1-14-0"). The endpoint takes only Unity Catalog names, so
+// their serving endpoint names ("databricks-openjev-qwen35-4b") do not match. Later
+// versions share the prefixes.
+func IsDatabricksSystemOneModel(model string) bool {
+	name, ok := strings.CutPrefix(strings.ToLower(model), "system.ai.")
+	return ok && (strings.HasPrefix(name, "openjev") || strings.HasPrefix(name, "typesafeai-jev"))
+}
+
 // BedrockModelSupportsCachePoints reports whether the Bedrock model supports
 // explicit prompt-caching cache points in the Converse API request.
 func BedrockModelSupportsCachePoints(model string) bool {
@@ -1853,13 +2649,13 @@ func ModelSupportsPromptCaching(provider ModelProvider, model string) bool {
 	case Anthropic, OpenRouter:
 		return IsAnthropicModel(model)
 	case Bedrock, BedrockMantle:
-		return BedrockModelSupportsCachePoints(model) || IsGPT56Model(model)
+		return BedrockModelSupportsCachePoints(model) || ModelSupportsPromptCacheBreakpoint(model)
 	case Vertex:
 		// Vertex serves Claude (cache_control) and Gemini (cachedContent) side by
 		// side; only the former is markable.
 		return IsAnthropicModel(model)
 	case Azure, OpenAI:
-		return IsGPT56Model(model)
+		return ModelSupportsPromptCacheBreakpoint(model)
 	default:
 		return false
 	}
@@ -1922,10 +2718,49 @@ func IsFable51(model string) bool {
 	return strings.Contains(m, "5-1") || strings.Contains(m, "5.1")
 }
 
+// IsOpus55Plus checks if the model is Claude Opus 5.5 or later, which dropped
+// forced tool use and made thinking always-on: tool_choice "any"/"tool" and
+// thinking:{"type":"disabled"} each return a 400 at every effort level. Matches
+// the Bedrock/Vertex/date-suffixed forms.
+//
+// Only the versions known to have dropped them are matched here; a later model
+// that also drops them is carried by the datasheet rather than this fallback.
+// The sibling thinking:{"type":"enabled"} rejection is already covered by the
+// adaptive-only gate these models share with Opus 4.7+.
+//
+// Source: https://platform.claude.com/docs/en/models/opus-5-5/whats-new-opus-5-5
+func IsOpus55Plus(model string) bool {
+	m := strings.ToLower(model)
+	if !strings.Contains(m, "opus") {
+		return false
+	}
+	return strings.Contains(m, "5-5") || strings.Contains(m, "5.5")
+}
+
+// openAIDecisionModelPrefixes are the model families OpenAI serves on its
+// POST /v1/decisions endpoint. They back DefaultSupportsDecisions for
+// deployments without the datasheet; with it, the supports_decisions row
+// decides.
+var openAIDecisionModelPrefixes = []string{"gpt-6-luna"}
+
+// DefaultSupportsDecisions is the name-based fallback for
+// ModelCaps.SupportsDecisions, used when the datasheet says nothing: true for
+// a model family OpenAI serves on its decisions endpoint. Dated snapshots
+// share their family's prefix.
+func DefaultSupportsDecisions(model string) bool {
+	model = strings.TrimPrefix(strings.ToLower(model), "openai/")
+	for _, prefix := range openAIDecisionModelPrefixes {
+		if strings.HasPrefix(model, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // DefaultSupportsForcedToolChoice is the name-based fallback for
 // ModelCaps.SupportsForcedToolChoice, used when the datasheet says nothing.
 func DefaultSupportsForcedToolChoice(model string) bool {
-	return !IsFable51(model)
+	return !IsFable51(model) && !IsOpus55Plus(model)
 }
 
 // IsLlamaModel checks if the model is a Meta Llama model.
@@ -1941,6 +2776,36 @@ func IsLlamaModel(model string) bool {
 
 func IsGeminiModel(model string) bool {
 	return strings.Contains(model, "gemini")
+}
+
+// IsGemini3PlusModel reports whether model names Gemini 3 or later.
+func IsGemini3PlusModel(model string) bool {
+	model = strings.ToLower(model)
+	idx := strings.Index(model, "gemini-")
+	if idx == -1 {
+		return false
+	}
+	afterPrefix := model[idx+7:] // len("gemini-") = 7
+	if len(afterPrefix) == 0 {
+		return false
+	}
+	firstChar := afterPrefix[0]
+	if firstChar < '0' || firstChar > '9' {
+		return false
+	}
+	return firstChar >= '3'
+}
+
+// GeminiSearchUnits is how many search units queries Google Search queries bill as: Gemini 3 and
+// later bill each query, an older model bills one unit however many ran.
+func GeminiSearchUnits(queries int, model string) int {
+	if queries <= 0 {
+		return 0
+	}
+	if !IsGemini3PlusModel(model) {
+		return 1
+	}
+	return queries
 }
 
 func IsVeoModel(model string) bool {
@@ -1967,6 +2832,11 @@ func IsCohereModel(model string) bool {
 // Bedrock identifier prefix ("amazon.titan-*").
 func IsTitanModel(model string) bool {
 	return strings.Contains(model, "titan")
+}
+
+// IsTitanMultimodalEmbeddingModel checks if the model is Titan's multimodal embedding model.
+func IsTitanMultimodalEmbeddingModel(model string) bool {
+	return strings.Contains(strings.ToLower(model), "titan-embed-image")
 }
 
 // IsGrokModel checks if the model is an xAI Grok model.
@@ -2041,6 +2911,7 @@ func SupportsGrokReasoningEffort(model string) bool {
 // while keeping the request honest about what it asked for.
 var grokModelsWithXHighReasoningEffort = map[string]struct{}{
 	"grok-4.6":              {},
+	"grok-4.7":              {},
 	"grok-4.20-multi-agent": {},
 }
 
@@ -2219,4 +3090,53 @@ func SameBaseModel(a, b string) bool {
 
 	// Compare normalized base names.
 	return BaseModelName(a) == BaseModelName(b)
+}
+
+// ProviderModel identifies a model on a configured provider. Model is the full upstream ID.
+type ProviderModel struct {
+	Provider ModelProvider `json:"provider"`
+	Model    string        `json:"model"`
+}
+
+// ParseQualifiedModel reads a provider/model header.
+func ParseQualifiedModel(value string) ProviderModel {
+	provider, model, _ := strings.Cut(value, "/")
+	return ProviderModel{Provider: ModelProvider(provider), Model: model}
+}
+
+// Valid matches the config schema: no whitespace anywhere and no slash in the provider.
+func (m ProviderModel) Valid() bool {
+	return m.Provider != "" && m.Model != "" && !strings.Contains(string(m.Provider), "/") &&
+		!strings.ContainsFunc(string(m.Provider), unicode.IsSpace) && !strings.ContainsFunc(m.Model, unicode.IsSpace)
+}
+
+func (m ProviderModel) QualifiedName() string {
+	return string(m.Provider) + "/" + m.Model
+}
+
+// SafeguardsClassifier configures both roles of gateway tool-use review.
+type SafeguardsClassifier struct {
+	Classifier ProviderModel `json:"classifier"`
+	Reviewer   ProviderModel `json:"reviewer"`
+}
+
+func (c *SafeguardsClassifier) Valid() bool {
+	return c == nil || c.Classifier.Valid() && c.Reviewer.Valid()
+}
+
+// UnmarshalJSON requires a complete model selection for both roles.
+func (c *SafeguardsClassifier) UnmarshalJSON(data []byte) error {
+	type fields SafeguardsClassifier
+	var decoded fields
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	pair := SafeguardsClassifier(decoded)
+	if !pair.Valid() {
+		return fmt.Errorf("classifier and reviewer each require a provider and model")
+	}
+	*c = pair
+	return nil
 }

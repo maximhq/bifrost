@@ -5,7 +5,8 @@
 // a real upstream (OpenAI, Anthropic, or Gemini), drives provider/key mutations
 // through the management API, and asserts the catalog read endpoints reflect
 // each mutation. The live-model cache is populated asynchronously by the key
-// hooks, so every post-mutation read polls with exponential backoff. Output is
+// hooks, so every post-mutation catalog read polls with exponential backoff; an
+// inference request is sent once, after a read has seen the catalog ready. Output is
 // machine-generated — edit this script and re-run it; do not hand-edit the JSON.
 //
 //   node build-model-catalog-wiring.mjs [--out path.json]
@@ -20,6 +21,7 @@ import {
   folderPrerequest,
   pollPrerequest,
   pollTest,
+  singleTest,
   mutationTest,
   cleanupTest,
   buildCollection,
@@ -30,7 +32,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_OUT = join(HERE, "..", "collections", "bifrost-model-catalog-wiring.postman_collection.json");
 
-// Each entry generates the full six-scenario suite against a custom provider
+// Each entry generates every per-provider scenario against a custom provider
 // whose base_provider_type is `type`. Key values use Bifrost's `env.<NAME>`
 // resolution: the credential is read from the Bifrost process env at request
 // time, so the collection carries no secret and the runner injects nothing.
@@ -108,23 +110,16 @@ function listModelsAssertLines(sid, { subset = [], superset = [], absent = [], a
   ];
 }
 
-// Capture the first live model whose name starts with `prefix` into a
-// collection variable, so later steps can mutate and assert against whatever
-// the upstream actually reported (some upstreams only list dated ids, e.g.
-// claude-sonnet-4-5-20250929, so static names can't be relied on here).
-function captureModelAssertLines(sid, prefix, varName) {
+// Use a discovered model so the blacklist check survives upstream model retirements.
+function captureModelAssertLines(sid, varName) {
   return [
     `var providerName = ${jsProviderName(sid)};`,
-    `var prefix = ${JSON.stringify(prefix)};`,
     "if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
     "var body = pm.response.json();",
     "var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
     "  .map(function (m) { return m.name; });",
-    "var hit = null;",
-    "for (var i = 0; i < names.length; i++) {",
-    "  if (names[i].indexOf(prefix) === 0) { hit = names[i]; break; }",
-    "}",
-    "if (!hit) { throw new Error('no live model with prefix ' + prefix + ' in ' + JSON.stringify(names.slice(0, 20))); }",
+    "var hit = names.find(function (name) { return typeof name === 'string' && name.length > 0 && name !== '*'; });",
+    "if (!hit) { throw new Error('no live model in ' + JSON.stringify(names.slice(0, 20))); }",
     `pm.collectionVariables.set(${JSON.stringify(varName)}, hit);`,
   ];
 }
@@ -232,7 +227,7 @@ function expandScenario(sc) {
         const name = uniq(step.label);
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "2000" }];
         items.push(item(nextId("capture-model"), name, request("GET", url(["api", "models"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, captureModelAssertLines(sid, step.prefix, step.varName), cleanupName))));
+          events(pollPrerequest(step.waitSeconds), pollTest(name, captureModelAssertLines(sid, step.varName), cleanupName))));
         break;
       }
       case "assertModelDetails": {
@@ -262,8 +257,10 @@ function expandScenario(sc) {
           messages: [{ role: "user", content: "Reply with the single word: ok." }],
           max_tokens: 5,
         };
+        // Sent once: the catalog read before it already waited for the alias to be listed, and a
+        // poll that re-sent the request would only prove the alias resolved once in several tries.
         items.push(item(nextId("assert-inference"), name, request("POST", url(["v1", "chat", "completions"]), body),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, inferenceAssertLines(step.expectResolved), cleanupName))));
+          events(null, singleTest(name, inferenceAssertLines(step.expectResolved), cleanupName))));
         break;
       }
       case "cleanup":
@@ -371,7 +368,7 @@ function scenariosFor(provider) {
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [ALIAS, INFERENCE_MODEL], aliases: { [ALIAS]: INFERENCE_MODEL } })] },
         { type: "assertModels", subset: [INFERENCE_MODEL], waitSeconds: 2, label: "aliased key model present" },
-        { type: "assertInference", requestModel: ALIAS, expectResolved: INFERENCE_MODEL, waitSeconds: 2, label: "alias resolves to underlying model" },
+        { type: "assertInference", requestModel: ALIAS, expectResolved: INFERENCE_MODEL, label: "alias resolves to underlying model" },
         { type: "cleanup" },
       ],
     },
@@ -384,7 +381,7 @@ function scenariosFor(provider) {
         "from the live list at run time because some upstreams only report dated ids.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: ["*"] })] },
-        { type: "captureModel", prefix: MODEL_A, varName: BL_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" },
+        { type: "captureModel", varName: BL_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" },
         { type: "updateKey", key: key({ id: "k1", models: ["*"], blacklisted: [`{{${BL_VAR}}}`] }) },
         { type: "assertModels", absentVars: [BL_VAR], nonEmpty: true, waitSeconds: 2, label: "blacklisted model gated out, catalog still populated" },
         { type: "cleanup" },
@@ -502,6 +499,8 @@ const collection = buildCollection({
     "depend on the asynchronously populated live-model cache poll with exponential backoff. " +
     "Machine-generated by runners/build-model-catalog-wiring.mjs — do not hand-edit.",
   expandedScenarios: SCENARIOS.map(expandScenario),
+  // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
+  setupToken: true,
 });
 
 writeCollection(resolveOutPath(DEFAULT_OUT), collection, SCENARIOS.map((s) => s.id));

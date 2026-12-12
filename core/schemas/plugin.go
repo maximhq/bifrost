@@ -3,6 +3,7 @@ package schemas
 
 import (
 	"context"
+	"net/textproto"
 	"strings"
 	"sync"
 	"time"
@@ -33,19 +34,46 @@ type PluginType string
 const (
 	PluginTypeLLM  PluginType = "llm"
 	PluginTypeMCP  PluginType = "mcp"
+	PluginTypeA2A  PluginType = "a2a"
 	PluginTypeHTTP PluginType = "http"
+
+	PluginTypeRelay PluginType = "relay"
 )
 
 // HTTPRequest is a serializable representation of an HTTP request.
 // Used for plugin HTTP transport interception (supports both native .so and WASM plugins).
 // This type is pooled for allocation control - use AcquireHTTPRequest and ReleaseHTTPRequest.
+//
+// Body holds a copy of the request body. For a multipart/form-data request (a file upload)
+// the transport does not copy the body: Body is nil and BodySource streams the form instead,
+// valid only during the hook call. A plugin that replaces the body sets Body, which the
+// transport then writes over the original request body.
 type HTTPRequest struct {
-	Method     string            `json:"method"`
-	Path       string            `json:"path"`
-	Headers    map[string]string `json:"headers"`
-	Query      map[string]string `json:"query"`
-	Body       []byte            `json:"body"`
-	PathParams map[string]string `json:"path_params"` // Path variables extracted from the URL pattern (e.g., {model})
+	Method          string            `json:"method"`
+	Path            string            `json:"path"`
+	Headers         map[string]string `json:"headers"`
+	Query           map[string]string `json:"query"`
+	Body            []byte            `json:"body"`
+	BodySource      BodySource        `json:"-"`           // Read-only body handle, set instead of Body for bodies too large to copy
+	PathParams      map[string]string `json:"path_params"` // Path variables extracted from the URL pattern (e.g., {model})
+	combinedHeaders map[string]struct{}
+}
+
+// MarkHeaderCombined records that multiple wire values were combined into one Headers value.
+func (req *HTTPRequest) MarkHeaderCombined(key string) {
+	if req.combinedHeaders == nil {
+		req.combinedHeaders = make(map[string]struct{})
+	}
+	req.combinedHeaders[textproto.CanonicalMIMEHeaderKey(key)] = struct{}{}
+}
+
+// HeaderWasCombined reports whether a Headers value represents multiple wire values.
+func (req *HTTPRequest) HeaderWasCombined(key string) bool {
+	if len(req.combinedHeaders) == 0 {
+		return false
+	}
+	_, ok := req.combinedHeaders[textproto.CanonicalMIMEHeaderKey(key)]
+	return ok
 }
 
 // CaseInsensitiveHeaderLookup looks up a header key in a case-insensitive manner
@@ -96,6 +124,73 @@ type HTTPResponse struct {
 	Body       []byte            `json:"body"`
 }
 
+// HTTPResponseMetadata is the body-free portion of an HTTP response exposed to
+// response-header plugins immediately before the transport commits the headers.
+// StatusCode is informational; HTTPTransportResponseHeadersHook implementations
+// may add, replace, or delete entries in Headers.
+type HTTPResponseMetadata struct {
+	StatusCode int               `json:"status_code"`
+	Headers    map[string]string `json:"headers"`
+}
+
+// Header returns a response header value using a case-insensitive lookup.
+func (resp *HTTPResponseMetadata) Header(key string) string {
+	if resp == nil {
+		return ""
+	}
+	return caseInsensitiveLookup(resp.Headers, key)
+}
+
+// SetHeader sets a response header without leaving a duplicate key with different casing.
+func (resp *HTTPResponseMetadata) SetHeader(key, value string) {
+	if resp == nil || key == "" {
+		return
+	}
+	if resp.Headers == nil {
+		resp.Headers = make(map[string]string)
+	}
+	resp.DeleteHeader(key)
+	resp.Headers[key] = value
+}
+
+// DeleteHeader removes a response header using a case-insensitive match.
+func (resp *HTTPResponseMetadata) DeleteHeader(key string) {
+	if resp == nil || key == "" {
+		return
+	}
+	for existingKey := range resp.Headers {
+		if strings.EqualFold(existingKey, key) {
+			delete(resp.Headers, existingKey)
+		}
+	}
+}
+
+var httpResponseMetadataPool = sync.Pool{
+	New: func() any {
+		return &HTTPResponseMetadata{Headers: make(map[string]string, 8)}
+	},
+}
+
+// AcquireHTTPResponseMetadata gets reusable response metadata for a pre-commit hook.
+func AcquireHTTPResponseMetadata() *HTTPResponseMetadata {
+	return httpResponseMetadataPool.Get().(*HTTPResponseMetadata)
+}
+
+// ReleaseHTTPResponseMetadata resets and returns response metadata to its pool.
+// Do not use resp after calling this function.
+func ReleaseHTTPResponseMetadata(resp *HTTPResponseMetadata) {
+	if resp == nil {
+		return
+	}
+	resp.StatusCode = 0
+	if resp.Headers == nil {
+		resp.Headers = make(map[string]string, 8)
+	} else {
+		clear(resp.Headers)
+	}
+	httpResponseMetadataPool.Put(resp)
+}
+
 // httpRequestPool is the pool for HTTPRequest objects to reduce allocations.
 var httpRequestPool = sync.Pool{
 	New: func() any {
@@ -125,10 +220,12 @@ func ReleaseHTTPRequest(req *HTTPRequest) {
 	clear(req.Headers)
 	clear(req.Query)
 	clear(req.PathParams)
+	clear(req.combinedHeaders)
 	// Reset fields
 	req.Method = ""
 	req.Path = ""
 	req.Body = nil
+	req.BodySource = nil
 	httpRequestPool.Put(req)
 }
 
@@ -180,7 +277,9 @@ func ReleaseHTTPResponse(resp *HTTPResponse) {
 // 4. Provider call
 // 5. PostLLMHook (executed in reverse order of PreHooks, runs on each fallback attempt)
 // 6. HTTPTransportPostHook (HTTP transport only, once per request, executed in reverse order)
-// 6a. HTTPTransportStreamChunkHook (for streaming responses, called per-chunk in reverse order)
+// 6a. HTTPTransportResponseHeadersHook (HTTP transport only, once immediately before headers commit,
+//     executed in reverse order)
+// 6b. HTTPTransportStreamChunkHook (for streaming responses, called per-chunk in reverse order)
 //
 // Per-request vs per-attempt phases:
 // - HTTPTransportPreAuthHook, HTTPTransportPreHook, PreRequestHook, HTTPTransportPostHook run
@@ -273,7 +372,9 @@ type HTTPTransportPlugin interface {
 	// It receives a serializable HTTPRequest and HTTPResponse and allows plugins to modify it in-place.
 	// Only invoked when using HTTP transport (bifrost-http), not when using Bifrost as a Go SDK directly.
 	// Works with both native .so plugins and WASM plugins due to serializable types.
-	// NOTE: This hook is NOT called for streaming responses. Use HTTPTransportStreamChunkHook instead.
+	// NOTE: Do not use this hook to modify streaming response headers. Streaming post-processing
+	// may run after the headers are committed, so mutations cannot reach the client. Use
+	// HTTPTransportResponseHeadersHook for headers and HTTPTransportStreamChunkHook for payloads.
 	// NOTE: For large streamed responses (non-streaming APIs that switch to body streaming for memory safety),
 	// resp.Body may be nil by design while StatusCode and Headers remain populated.
 	//
@@ -283,6 +384,22 @@ type HTTPTransportPlugin interface {
 	//
 	// Return nil if the plugin doesn't need HTTP transport interception.
 	HTTPTransportPostHook(ctx *BifrostContext, req *HTTPRequest, resp *HTTPResponse) error
+
+	// HTTPTransportResponseHeadersHook is called once for both streaming and non-streaming
+	// responses at the last safe point before response headers are committed. For a buffered
+	// response it runs after the handler and transport post-hooks finalize the response. For a
+	// streaming response it runs after stream setup, but before fasthttp writes the response
+	// headers to the client. Hooks execute in reverse plugin registration order.
+	//
+	// StatusCode is read-only. Plugins may mutate Headers in place. Adding or replacing a map
+	// entry sets the corresponding response header; deleting an entry removes it. Framing headers
+	// controlled by the transport (Content-Length, Transfer-Encoding, and Connection) cannot be
+	// changed by this hook. The metadata is pooled and must not be retained after the hook returns.
+	//
+	// Return values:
+	// - nil: Continue to the next plugin and apply the header mutations
+	// - error: Log a warning, keep mutations already made, and skip remaining header hooks
+	HTTPTransportResponseHeadersHook(ctx *BifrostContext, req *HTTPRequest, resp *HTTPResponseMetadata) error
 
 	// HTTPTransportStreamChunkHook is called for each chunk during streaming responses.
 	// It receives the BifrostStreamChunk BEFORE they are written to the client.
@@ -343,6 +460,36 @@ type MCPPlugin interface {
 
 	PreMCPHook(ctx *BifrostContext, req *BifrostMCPRequest) (*BifrostMCPRequest, *MCPPluginShortCircuit, error)
 	PostMCPHook(ctx *BifrostContext, resp *BifrostMCPResponse, bifrostErr *BifrostError) (*BifrostMCPResponse, *BifrostError, error)
+}
+
+// A2APlugin is the typed hook surface for Agent Gateway (A2A) traffic. It
+// mirrors MCPPlugin exactly: PreA2AHook runs in registration order and may
+// mutate the envelope or short-circuit it, PostA2AHook runs in reverse order for
+// the plugins whose pre-hook ran, and a returned Go error is non-blocking (it is
+// logged and execution continues).
+//
+// The Agent Gateway is where agent authorization is decided: PreA2AHook is the
+// phase in which a plugin (governance) denies an ungranted (virtual key, agent)
+// pair by returning a short-circuit Error, before any upstream effect.
+type A2APlugin interface {
+	BasePlugin
+
+	PreA2AHook(ctx *BifrostContext, req *BifrostA2ARequest) (*BifrostA2ARequest, *A2APluginShortCircuit, error)
+	PostA2AHook(ctx *BifrostContext, resp *BifrostA2AResponse, bifrostErr *BifrostError) (*BifrostA2AResponse, *BifrostError, error)
+}
+
+// RelayPlugin is the internal hook surface for Relays traffic
+// (/passthrough/{endpoint}/{path}); it is not a plugin users configure. It mirrors A2APlugin:
+// PreRelayHook runs in registration order and may mutate the envelope or short-circuit
+// it (governance denies an ungranted endpoint or an exhausted budget here, before any upstream
+// effect), PostRelayHook runs in reverse order for the plugins whose pre-hook ran, and
+// a returned Go error is non-blocking. For a streamed call the post-hook runs once the stream has
+// ended, with the final usage.
+type RelayPlugin interface {
+	BasePlugin
+
+	PreRelayHook(ctx *BifrostContext, req *BifrostRelayRequest) (*BifrostRelayRequest, *RelayPluginShortCircuit, error)
+	PostRelayHook(ctx *BifrostContext, resp *BifrostRelayResponse, bifrostErr *BifrostError) (*BifrostRelayResponse, *BifrostError, error)
 }
 
 // MCPConnectionPlugin is an optional, typed extension interface for handling MCP
@@ -500,4 +647,9 @@ type ObservabilityLimits struct {
 // change is required of existing plugins.
 type OverheadSpanConsumer interface {
 	ConsumesOverheadSpans() bool
+}
+
+// RawPayloadConsumer opts a connector into raw provider bodies. Unimplemented means no.
+type RawPayloadConsumer interface {
+	ConsumesRawPayloads() bool
 }

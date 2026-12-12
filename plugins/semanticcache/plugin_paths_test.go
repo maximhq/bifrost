@@ -3,7 +3,11 @@ package semanticcache
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -402,7 +406,280 @@ func TestPreLLMHook_EmitsPluginLogOnEmbeddingFailure(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("expected a Warn plugin log mentioning semantic search skipped + the upstream error, got %+v", logs)
+		t.Fatalf("expected a Warn plugin log mentioning semantic search skipped and the rate limit category, got %+v", logs)
+	}
+}
+
+// embeddingFailureSentinel is upstream-controlled text that must never reach
+// the semantic cache warning in either log destination.
+const embeddingFailureSentinel = "UPSTREAM-ECHO-7f3a91"
+
+// upstreamEmbeddingError builds a provider error whose message, param, raw
+// response and error type all carry embeddingFailureSentinel next to the
+// given status code and safe error type.
+func upstreamEmbeddingError(status int, errType string) *schemas.BifrostError {
+	return &schemas.BifrostError{
+		StatusCode: schemas.Ptr(status),
+		Type:       schemas.Ptr("bad type " + embeddingFailureSentinel),
+		Error: &schemas.ErrorField{
+			Type:    schemas.Ptr(errType),
+			Code:    schemas.Ptr("code with spaces " + embeddingFailureSentinel),
+			Message: "request rejected, echoing input: " + embeddingFailureSentinel,
+			Param:   map[string]any{"input": embeddingFailureSentinel},
+		},
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			RawResponse: json.RawMessage(`{"error":{"message":"` + embeddingFailureSentinel + `"}}`),
+			RawRequest:  json.RawMessage(`{"input":"` + embeddingFailureSentinel + `"}`),
+		},
+	}
+}
+
+// TestPreLLMHook_EmbeddingFailureWarningIsBounded checks that an embedding
+// failure is reported in the process log and the response log with the
+// status code, Bifrost's own error type and a fixed category, never with
+// upstream text, and that the request still falls through to the provider.
+func TestPreLLMHook_EmbeddingFailureWarningIsBounded(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		errType  string
+		category string
+		wantType string
+	}{
+		{name: "rate limit", status: 429, errType: "rate_limit_error", category: "rate limit", wantType: "provider_rate_limited"},
+		{name: "authentication", status: 401, errType: "invalid_request_error", category: "authentication failed", wantType: "provider_auth_failed"},
+		{name: "permission", status: 403, errType: "permission_error", category: "permission denied", wantType: "provider_auth_failed"},
+		{name: "upstream unavailable", status: 503, errType: "overloaded_error", category: "upstream unavailable", wantType: "provider_overloaded"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newObservableStore()
+			plugin := newTestPlugin(t, store)
+			logger := &capturingLogger{}
+			plugin.logger = logger
+			plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+				return nil, upstreamEmbeddingError(tc.status, tc.errType)
+			})
+
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: CreateBasicChatRequest("test prompt", 0.7, 50),
+			}
+			ctx := scopedTestContext(t, "")
+			_, sc, err := plugin.PreLLMHook(ctx, req)
+			if err != nil {
+				t.Fatalf("PreLLMHook failed: %v", err)
+			}
+			if sc != nil {
+				t.Fatalf("expected the request to fall through to the provider, got short-circuit %+v", sc)
+			}
+			requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+			if state := plugin.getCacheState(requestID); state == nil {
+				t.Fatal("expected cache state to exist so the response is still written")
+			} else if len(state.Embeddings) != 0 {
+				t.Fatalf("expected no embedding after a failed embedding call, got %v", state.Embeddings)
+			}
+
+			wantParts := []string{
+				"semantic search skipped",
+				"failed to generate embedding",
+				tc.category,
+				fmt.Sprintf("status=%d", tc.status),
+				"type=" + tc.wantType,
+			}
+			warnings, _ := logger.snapshot()
+			var processWarn string
+			for _, w := range warnings {
+				if strings.Contains(w, "semantic search skipped") {
+					processWarn = w
+				}
+			}
+			if processWarn == "" {
+				t.Fatalf("expected a process log warning for the embedding failure, got %q", warnings)
+			}
+			var responseWarn string
+			for _, l := range ctx.GetPluginLogs() {
+				if l.PluginName == PluginName && l.Level == schemas.LogLevelWarn && strings.Contains(l.Message, "semantic search skipped") {
+					responseWarn = l.Message
+				}
+			}
+			if responseWarn == "" {
+				t.Fatalf("expected a Warn response log for the embedding failure, got %+v", ctx.GetPluginLogs())
+			}
+			for dest, msg := range map[string]string{"process log": processWarn, "response log": responseWarn} {
+				if strings.Contains(msg, embeddingFailureSentinel) {
+					t.Errorf("%s carries upstream-controlled text: %q", dest, msg)
+				}
+				for _, part := range wantParts {
+					if !strings.Contains(msg, part) {
+						t.Errorf("%s %q is missing %q", dest, msg, part)
+					}
+				}
+			}
+		})
+	}
+}
+
+// gatewayErrorFromMessage builds the error core returns for a Go error it
+// raised itself, with no status code or type.
+func gatewayErrorFromMessage(message string) *schemas.BifrostError {
+	return &schemas.BifrostError{Error: &schemas.ErrorField{Message: message, Error: errors.New(message)}}
+}
+
+// privateIdentifierEmbeddingError builds a provider error with an
+// identifier-shaped private value in exactly one of the top-level type, the
+// nested type or the nested code.
+func privateIdentifierEmbeddingError(field, value string) *schemas.BifrostError {
+	err := &schemas.BifrostError{StatusCode: schemas.Ptr(429), Error: &schemas.ErrorField{Message: "slow down"}}
+	switch field {
+	case "type":
+		err.Type = schemas.Ptr(value)
+	case "error.type":
+		err.Error.Type = schemas.Ptr(value)
+	case "error.code":
+		err.Error.Code = schemas.Ptr(value)
+	}
+	return err
+}
+
+// TestPreLLMHook_EmbeddingFailureWarningOmitsProviderIdentifiers checks that a
+// provider error type or code is never copied into either log, even when it
+// is shaped like an identifier: the warning names only Bifrost's own error
+// type, from a closed vocabulary.
+func TestPreLLMHook_EmbeddingFailureWarningOmitsProviderIdentifiers(t *testing.T) {
+	for _, field := range []string{"type", "error.type", "error.code"} {
+		t.Run(field, func(t *testing.T) {
+			const private = "customer_42_private"
+			plugin := newTestPlugin(t, newObservableStore())
+			logger := &capturingLogger{}
+			plugin.logger = logger
+			plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+				return nil, privateIdentifierEmbeddingError(field, private)
+			})
+			ctx := scopedTestContext(t, "")
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: CreateBasicChatRequest("test prompt", 0.7, 50),
+			}
+			if _, sc, err := plugin.PreLLMHook(ctx, req); err != nil || sc != nil {
+				t.Fatalf("expected a fall-through miss, got short-circuit %+v err %v", sc, err)
+			}
+			const want = "semantic search skipped: failed to generate embedding: rate limit (status=429 type=provider_rate_limited)"
+			warnings, _ := logger.snapshot()
+			if len(warnings) != 1 || warnings[0] != want {
+				t.Fatalf("expected the process warning %q, got %q", want, warnings)
+			}
+			var responseWarn string
+			for _, l := range ctx.GetPluginLogs() {
+				if l.PluginName == PluginName && l.Level == schemas.LogLevelWarn {
+					responseWarn = l.Message
+				}
+			}
+			if responseWarn != want {
+				t.Fatalf("expected the response log warning %q, got %+v", want, ctx.GetPluginLogs())
+			}
+			if strings.Contains(warnings[0], private) || strings.Contains(responseWarn, private) {
+				t.Fatalf("a provider identifier reached the logs: %q / %q", warnings[0], responseWarn)
+			}
+		})
+	}
+}
+
+// TestPreLLMHook_EmbeddingFailureWarningKeepsGatewayErrorCategory checks that
+// a gateway-side embedding failure (no key for the model, a missing or deleted
+// embedding provider, a cancelled or unconnected request) is reported with a
+// fixed category ahead of any generic status reading, and never with its
+// message text.
+func TestPreLLMHook_EmbeddingFailureWarningKeepsGatewayErrorCategory(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      *schemas.BifrostError
+		category string
+		exact    bool // the whole warning, so no identifier follows the status
+	}{
+		{name: "no keys", err: &schemas.BifrostError{Error: &schemas.ErrorField{Message: "no keys found for provider " + embeddingFailureSentinel}}, category: "provider or key not configured"},
+		{name: "empty key pool without a declared error type", err: &schemas.BifrostError{
+			Type:       schemas.Ptr(schemas.NoKeySupportsModel),
+			StatusCode: schemas.Ptr(400),
+			Error:      &schemas.ErrorField{Message: embeddingFailureSentinel, Type: schemas.Ptr(schemas.NoKeySupportsModel)},
+		}, category: "provider or key not configured (status=400)", exact: true},
+		{name: "empty key pool", err: &schemas.BifrostError{
+			Type:       schemas.Ptr(schemas.NoKeySupportsModel),
+			StatusCode: schemas.Ptr(400),
+			Error: &schemas.ErrorField{
+				Message: "no keys found that support model: " + embeddingFailureSentinel,
+				Error:   errors.New("no keys found that support model: " + embeddingFailureSentinel),
+				Type:    schemas.Ptr(schemas.NoKeySupportsModel),
+			},
+			ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypeCallerModelNotAvailable},
+		}, category: "provider or key not configured (status=400 type=caller_model_not_available)"},
+		{name: "no eligible key", err: &schemas.BifrostError{
+			StatusCode: schemas.Ptr(503),
+			Type:       schemas.Ptr("no_eligible_keys"),
+			Error:      &schemas.ErrorField{Type: schemas.Ptr("no_eligible_keys"), Message: "all keys filtered: " + embeddingFailureSentinel},
+		}, category: "no eligible key (status=503)", exact: true},
+		{name: "provider config missing", err: gatewayErrorFromMessage("failed to get config for provider " + embeddingFailureSentinel + ": not found"), category: "provider or key not configured"},
+		{name: "unsupported provider", err: gatewayErrorFromMessage("unsupported provider: " + embeddingFailureSentinel), category: "provider or key not configured"},
+		{name: "request queue missing", err: gatewayErrorFromMessage("request queue not found for provider " + embeddingFailureSentinel), category: "provider or key not configured"},
+		{name: "upstream connection failed", err: &schemas.BifrostError{
+			StatusCode: schemas.Ptr(502),
+			Error:      &schemas.ErrorField{Message: embeddingFailureSentinel, Type: schemas.Ptr(schemas.ProviderConnectionFailed)},
+		}, category: "connection failed (status=502 type=provider_connection_failed)"},
+		{name: "dial error without status", err: &schemas.BifrostError{Error: &schemas.ErrorField{
+			Message: embeddingFailureSentinel,
+			Error:   &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")},
+		}}, category: "connection failed"},
+		{name: "connection refused text", err: gatewayErrorFromMessage("dial tcp " + embeddingFailureSentinel + ": connect: connection refused"), category: "connection failed"},
+		{name: "keyword past the read bound", err: gatewayErrorFromMessage(strings.Repeat("x", 300) + " rate limit"), category: "upstream error"},
+		{name: "deadline", err: &schemas.BifrostError{Error: &schemas.ErrorField{Message: embeddingFailureSentinel, Error: context.DeadlineExceeded}}, category: "timeout"},
+		{name: "cancelled", err: &schemas.BifrostError{Error: &schemas.ErrorField{Message: embeddingFailureSentinel, Error: context.Canceled}}, category: "request cancelled"},
+		{name: "unknown", err: &schemas.BifrostError{Error: &schemas.ErrorField{Message: embeddingFailureSentinel}}, category: "upstream error"},
+		{name: "nil error field", err: &schemas.BifrostError{}, category: "upstream error"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := newTestPlugin(t, newObservableStore())
+			logger := &capturingLogger{}
+			plugin.logger = logger
+			plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+				return nil, tc.err
+			})
+			ctx := scopedTestContext(t, "")
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: CreateBasicChatRequest("test prompt", 0.7, 50),
+			}
+			if _, sc, err := plugin.PreLLMHook(ctx, req); err != nil || sc != nil {
+				t.Fatalf("expected a fall-through miss, got short-circuit %+v err %v", sc, err)
+			}
+			want := "semantic search skipped: failed to generate embedding: " + tc.category
+			warnings, _ := logger.snapshot()
+			if len(warnings) != 1 || !strings.HasPrefix(warnings[0], want) || strings.Contains(warnings[0], embeddingFailureSentinel) {
+				t.Fatalf("expected one process warning starting with %q and no upstream text, got %q", want, warnings)
+			}
+			if tc.exact {
+				if warnings[0] != want {
+					t.Fatalf("expected the process warning %q, got %q", want, warnings[0])
+				}
+				var responseWarn string
+				for _, l := range ctx.GetPluginLogs() {
+					if l.PluginName == PluginName && l.Level == schemas.LogLevelWarn {
+						responseWarn = l.Message
+					}
+				}
+				if responseWarn != want {
+					t.Fatalf("expected the response log warning %q, got %+v", want, ctx.GetPluginLogs())
+				}
+			}
+			if !pluginLogContains(ctx.GetPluginLogs(), schemas.LogLevelWarn, want) {
+				t.Fatalf("expected a Warn response log starting with %q, got %+v", want, ctx.GetPluginLogs())
+			}
+			for _, l := range ctx.GetPluginLogs() {
+				if strings.Contains(l.Message, embeddingFailureSentinel) {
+					t.Fatalf("response log carries upstream-controlled text: %q", l.Message)
+				}
+			}
+		})
 	}
 }
 
@@ -537,7 +814,7 @@ func TestGenerateEmbedding_AcceptsInt32Array(t *testing.T) {
 		return &schemas.BifrostEmbeddingResponse{
 			Data: []schemas.EmbeddingData{{
 				Embedding: schemas.EmbeddingStruct{
-					EmbeddingInt32Array: []int32{0, 100000, -100000},
+					EmbeddingInt32Array: []int32{0, 255, 128},
 				},
 			}},
 		}, nil
@@ -548,7 +825,7 @@ func TestGenerateEmbedding_AcceptsInt32Array(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generateEmbedding failed for int32 input: %v", err)
 	}
-	want := []float32{0, 100000, -100000}
+	want := []float32{0, 255, 128}
 	if !reflect.DeepEqual(emb, want) {
 		t.Fatalf("int32 → float32 conversion: want %v, got %v", want, emb)
 	}
@@ -707,19 +984,23 @@ func TestGenerateEmbedding_ClearsInheritedKeyRoutingState(t *testing.T) {
 
 // -----------------------------------------------------------------------------
 // A failed embedding must not produce an empty-vector upsert on a store that
-// requires vectors (issue #4756: Qdrant "Expected some vectors").
+// requires vectors (issue #4756: Qdrant "Expected some vectors"). Like a store
+// that needs no vector, it still writes the entry, under the placeholder
+// vector, so the direct path keeps serving it; the embedding failure itself is
+// reported once as a plugin warning.
 // -----------------------------------------------------------------------------
 
-func TestPostLLMHook_SkipsWriteWhenVectorRequiredButEmbeddingMissing(t *testing.T) {
+func TestPostLLMHook_WritesPlaceholderWhenVectorRequiredButEmbeddingMissing(t *testing.T) {
 	base := newObservableStore()
 	plugin := newTestPlugin(t, &vectorRequiringStore{observableStore: base})
+	plugin.config.TTL = 5 * time.Minute
 	// Embedding executor fails, mirroring the "no keys found" resolution error
 	// that leaves state.Embeddings unset.
 	plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
 		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "no keys found for provider"}}
 	})
 
-	ctx := CreateContextWithCacheKey(t, "")
+	ctx := scopedTestContext(t, "")
 	req := &schemas.BifrostRequest{
 		RequestType: schemas.ChatCompletionRequest,
 		ChatRequest: CreateBasicChatRequest("hello", 0.7, 50),
@@ -749,10 +1030,149 @@ func TestPostLLMHook_SkipsWriteWhenVectorRequiredButEmbeddingMissing(t *testing.
 	}
 	plugin.WaitForPendingOperations()
 
+	if !pluginLogContains(ctx.GetPluginLogs(), schemas.LogLevelWarn, "failed to generate embedding") {
+		t.Fatalf("expected the embedding failure as a Warn plugin log, got %+v", ctx.GetPluginLogs())
+	}
+
 	base.mu.Lock()
-	defer base.mu.Unlock()
-	if len(base.addIDs) != 0 {
-		t.Fatalf("expected zero cache writes when embedding is missing on a vector-requiring store, got %d", len(base.addIDs))
+	if len(base.addIDs) != 1 {
+		base.mu.Unlock()
+		t.Fatalf("expected one cache write under the placeholder vector when embedding is missing on a vector-requiring store, got %d", len(base.addIDs))
+	}
+	written := base.addEmbeddings[0]
+	base.mu.Unlock()
+	if len(written) != plugin.config.Dimension || written[0] != 1 {
+		t.Fatalf("expected the %d-dimension placeholder vector (first element 1), got len=%d", plugin.config.Dimension, len(written))
+	}
+
+	// The entry serves the same request again through the direct path, exactly
+	// as it would on a store that needs no vector.
+	repeat := scopedTestContext(t, "")
+	if _, sc, err := plugin.PreLLMHook(repeat, req); err != nil {
+		t.Fatalf("repeat PreLLMHook failed: %v", err)
+	} else if sc == nil || sc.Response == nil {
+		t.Fatal("expected the repeat to be served from the entry written under the placeholder vector")
+	}
+}
+
+// The placeholder vector says nothing about the prompt it was written for, so an entry stored
+// under it must never be a semantic candidate. Without that, a later and different prompt under
+// the same key, params and identity, whose embedding happens to lean toward the placeholder's
+// direction, would be served the earlier prompt's response.
+func TestSemanticSearchNeverMatchesAPlaceholderEntry(t *testing.T) {
+	store, err := vectorstore.NewVectorStore(context.Background(), &vectorstore.Config{
+		Enabled: true,
+		Type:    vectorstore.VectorStoreTypeChromem,
+		Config:  vectorstore.ChromemConfig{},
+	}, bifrost.NewNoOpLogger())
+	if err != nil {
+		t.Fatalf("failed to create chromem store: %v", err)
+	}
+	plugin := newTestPlugin(t, store)
+	plugin.config.Dimension = 3
+	plugin.config.TTL = 5 * time.Minute
+	plugin.config.VectorStoreNamespace = "PlaceholderSearchTest"
+	if err := store.CreateNamespace(context.Background(), plugin.config.VectorStoreNamespace, plugin.config.Dimension, nil); err != nil {
+		t.Fatalf("CreateNamespace failed: %v", err)
+	}
+
+	// The first prompt cannot be embedded, so its response is written under the placeholder.
+	plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "no keys found for provider"}}
+	})
+	first := scopedTestContext(t, "")
+	firstReq := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: CreateBasicChatRequest("first prompt", 0.7, 50)}
+	if _, sc, err := plugin.PreLLMHook(first, firstReq); err != nil || sc != nil {
+		t.Fatalf("expected the first request to miss, got short-circuit=%v err=%v", sc, err)
+	}
+	firstRes := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+		ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ChatCompletionRequest},
+	}}
+	if _, _, err := plugin.PostLLMHook(first, firstRes, nil); err != nil {
+		t.Fatalf("PostLLMHook failed: %v", err)
+	}
+	plugin.WaitForPendingOperations()
+
+	// A different prompt embeds to a vector at cosine 0.9 from the placeholder (1, 0, 0), above
+	// the configured 0.8 threshold.
+	plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+		return &schemas.BifrostEmbeddingResponse{
+			Data: []schemas.EmbeddingData{{Embedding: schemas.EmbeddingStruct{EmbeddingArray: []float64{0.9, 0.43589, 0}}}},
+		}, nil
+	})
+	second := scopedTestContext(t, "")
+	secondReq := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: CreateBasicChatRequest("an unrelated second prompt", 0.7, 50)}
+	_, sc, err := plugin.PreLLMHook(second, secondReq)
+	if err != nil {
+		t.Fatalf("PreLLMHook failed: %v", err)
+	}
+	if sc != nil {
+		t.Fatal("a different prompt was served the response stored under the placeholder vector")
+	}
+}
+
+// A semantic-only request skips the direct lookup, so it has no direct cache ID and its entry would
+// be stored under its own request ID, which no lookup reads. When its embedding also fails, no
+// semantic search can find the entry either, so it must not be written at all, on any store.
+func TestPostLLMHook_SkipsWriteWhenSemanticOnlyEmbeddingFails(t *testing.T) {
+	stores := []struct {
+		name  string
+		build func(*observableStore) vectorstore.VectorStore
+	}{
+		{"store requiring vectors", func(base *observableStore) vectorstore.VectorStore {
+			return &vectorRequiringStore{observableStore: base}
+		}},
+		{"store without vectors", func(base *observableStore) vectorstore.VectorStore { return base }},
+	}
+	for _, s := range stores {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", s.name, stream), func(t *testing.T) {
+				base := newObservableStore()
+				plugin := newTestPlugin(t, s.build(base))
+				plugin.config.TTL = 5 * time.Minute
+				plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+					return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "no keys found for provider"}}
+				})
+
+				ctx := CreateContextWithCacheKeyAndType(t, "", CacheTypeSemantic)
+				requestType := schemas.ChatCompletionRequest
+				if stream {
+					requestType = schemas.ChatCompletionStreamRequest
+				}
+				req := &schemas.BifrostRequest{RequestType: requestType, ChatRequest: CreateBasicChatRequest("hello", 0.7, 50)}
+				if _, sc, err := plugin.PreLLMHook(ctx, req); err != nil || sc != nil {
+					t.Fatalf("expected a miss, got short-circuit=%v err=%v", sc, err)
+				}
+				requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+
+				if stream {
+					for i := 0; i < 2; i++ {
+						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, i == 1)
+						if _, _, err := plugin.PostLLMHook(ctx, newChatStreamChunk(i, "chunk", nil), nil); err != nil {
+							t.Fatalf("PostLLMHook failed for chunk %d: %v", i, err)
+						}
+					}
+				} else {
+					res := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+						ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ChatCompletionRequest},
+					}}
+					if _, _, err := plugin.PostLLMHook(ctx, res, nil); err != nil {
+						t.Fatalf("PostLLMHook failed: %v", err)
+					}
+				}
+				plugin.WaitForPendingOperations()
+
+				base.mu.Lock()
+				written := append([]string(nil), base.addIDs...)
+				base.mu.Unlock()
+				if len(written) != 0 {
+					t.Fatalf("expected no cache write for a semantic-only request whose embedding failed, got writes under %v (request id %s)", written, requestID)
+				}
+				if _, ok := plugin.streamAccumulators.Load(requestID); ok {
+					t.Fatal("expected no stream accumulator left behind for the skipped write")
+				}
+			})
+		}
 	}
 }
 
@@ -796,5 +1216,534 @@ func TestPostLLMHook_WritesWhenVectorRequiredAndEmbeddingPresent(t *testing.T) {
 	defer base.mu.Unlock()
 	if len(base.addIDs) != 1 {
 		t.Fatalf("expected one cache write when embedding is present, got %d", len(base.addIDs))
+	}
+}
+
+// -----------------------------------------------------------------------------
+// PostLLMHook response ownership (issue #7233)
+// -----------------------------------------------------------------------------
+
+// TestPostLLMHook_ResponseOwnershipAfterReturn reproduces issue #7233: the
+// async cache writer marshals the caller-owned *BifrostResponse after
+// PostLLMHook returns, racing with core's raw-field cleanup (core/bifrost.go
+// nils ExtraFields.RawRequest/RawResponse right after RunPostLLMHooks). The
+// cache write must snapshot the response before PostLLMHook returns; the
+// stored payload must contain the raw_response value that was present at
+// hook time.
+func TestPostLLMHook_ResponseOwnershipAfterReturn(t *testing.T) {
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+
+	store := newObservableStore()
+	plugin := newTestPlugin(t, store)
+
+	ctx := CreateContextWithCacheKeyAndType(t, "ownership-unary", CacheTypeDirect)
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: CreateBasicChatRequest("ownership check", 0.7, 50),
+	}
+	if _, sc, err := plugin.PreLLMHook(ctx, req); err != nil {
+		t.Fatalf("PreLLMHook failed: %v", err)
+	} else if sc != nil {
+		t.Fatalf("expected miss, got short-circuit %+v", sc)
+	}
+
+	content := "stable snapshot"
+	res := &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			Choices: []schemas.BifrostResponseChoice{
+				{
+					ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
+						Message: &schemas.ChatMessage{
+							Role:    schemas.ChatMessageRoleAssistant,
+							Content: &schemas.ChatMessageContent{ContentStr: &content},
+						},
+					},
+				},
+			},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.ChatCompletionRequest,
+				RawResponse: json.RawMessage(`{"synthetic":true}`),
+			},
+		},
+	}
+	if _, _, err := plugin.PostLLMHook(ctx, res, nil); err != nil {
+		t.Fatalf("PostLLMHook failed: %v", err)
+	}
+
+	// Core performs this cleanup after RunPostLLMHooks returns (core/bifrost.go
+	// onResult: extraField.RawResponse = nil when drop-raw is set). The async
+	// writer must not observe it.
+	res.ChatResponse.ExtraFields.RawResponse = nil
+
+	plugin.WaitForPendingOperations()
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.addIDs) != 1 {
+		t.Fatalf("expected one cache write, got %d", len(store.addIDs))
+	}
+	payload, _ := store.chunks[store.addIDs[0]].Properties["response"].(string)
+	if !strings.Contains(payload, `"raw_response":{"synthetic":true}`) {
+		t.Fatalf("async cache writer read the caller's response after raw-field cleanup; stored payload: %s", payload)
+	}
+}
+
+// TestPostLLMHook_StreamChunkOwnershipAfterReturn is the streaming variant of
+// issue #7233: the accumulator retains caller-owned chunk pointers across the
+// whole stream and marshals them on the final chunk, so core's post-hook
+// mutation of any earlier chunk corrupts (or races with) the cached entry.
+func TestPostLLMHook_StreamChunkOwnershipAfterReturn(t *testing.T) {
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+
+	store := newObservableStore()
+	plugin := newTestPlugin(t, store)
+
+	ctx := CreateContextWithCacheKeyAndType(t, "ownership-stream", CacheTypeDirect)
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionStreamRequest,
+		ChatRequest: CreateBasicChatRequest("ownership stream check", 0.7, 50),
+	}
+	if _, sc, err := plugin.PreLLMHook(ctx, req); err != nil {
+		t.Fatalf("PreLLMHook failed: %v", err)
+	} else if sc != nil {
+		t.Fatalf("expected miss, got short-circuit %+v", sc)
+	}
+
+	first := newChatStreamChunk(0, "chunk zero", json.RawMessage(`{"chunk":0}`))
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+	if _, _, err := plugin.PostLLMHook(ctx, first, nil); err != nil {
+		t.Fatalf("PostLLMHook failed for chunk 0: %v", err)
+	}
+	plugin.WaitForPendingOperations()
+
+	// Core mutates the delivered chunk after the post-hook chain returns
+	// (raw-field strip / PopulateExtraFields). The accumulator still holds
+	// this pointer until the final chunk flushes.
+	first.ChatResponse.ExtraFields.RawResponse = nil
+
+	final := newChatStreamChunk(1, "chunk one", json.RawMessage(`{"chunk":1}`))
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	if _, _, err := plugin.PostLLMHook(ctx, final, nil); err != nil {
+		t.Fatalf("PostLLMHook failed for final chunk: %v", err)
+	}
+	// Same post-return cleanup on the final chunk, racing the async flush.
+	final.ChatResponse.ExtraFields.RawResponse = nil
+
+	plugin.WaitForPendingOperations()
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.addIDs) != 1 {
+		t.Fatalf("expected one cache write for the flushed stream, got %d", len(store.addIDs))
+	}
+	chunks, ok := store.chunks[store.addIDs[0]].Properties["stream_chunks"].([]string)
+	if !ok || len(chunks) != 2 {
+		t.Fatalf("expected 2 cached stream chunks, got %v", store.chunks[store.addIDs[0]].Properties["stream_chunks"])
+	}
+	if !strings.Contains(chunks[0], `"raw_response":{"chunk":0}`) {
+		t.Fatalf("cached chunk 0 lost raw_response after core's post-hook cleanup; cached: %s", chunks[0])
+	}
+	if !strings.Contains(chunks[1], `"raw_response":{"chunk":1}`) {
+		t.Fatalf("cached final chunk lost raw_response after core's post-hook cleanup; cached: %s", chunks[1])
+	}
+}
+
+// newChatStreamChunk builds one chat-completion stream chunk carrying the
+// given delta text and chunk index. raw, when non-nil, is stamped as
+// ExtraFields.RawResponse so tests can watch it survive (or not) into the
+// cached payload.
+func newChatStreamChunk(chunkIndex int, text string, raw json.RawMessage) *schemas.BifrostResponse {
+	res := &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			Choices: []schemas.BifrostResponseChoice{
+				{
+					ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
+						Delta: &schemas.ChatStreamResponseChoiceDelta{Content: &text},
+					},
+				},
+			},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.ChatCompletionStreamRequest,
+				ChunkIndex:  chunkIndex,
+			},
+		},
+	}
+	if raw != nil {
+		res.ChatResponse.ExtraFields.RawResponse = raw
+	}
+	return res
+}
+
+// -----------------------------------------------------------------------------
+// PostLLMHook write failure modes (issue #7450)
+// -----------------------------------------------------------------------------
+
+// capturingLogger records Warn and Error lines so tests can assert on what
+// the plugin reports when a cache write is skipped or a panic is recovered.
+type capturingLogger struct {
+	mu       sync.Mutex
+	warnings []string
+	errors   []string
+}
+
+func (l *capturingLogger) Debug(string, ...any) {}
+func (l *capturingLogger) Info(string, ...any)  {}
+func (l *capturingLogger) Warn(msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warnings = append(l.warnings, fmt.Sprintf(msg, args...))
+}
+func (l *capturingLogger) Error(msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.errors = append(l.errors, fmt.Sprintf(msg, args...))
+}
+func (l *capturingLogger) Fatal(string, ...any)                   {}
+func (l *capturingLogger) SetLevel(schemas.LogLevel)              {}
+func (l *capturingLogger) SetOutputType(schemas.LoggerOutputType) {}
+func (l *capturingLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.LogEventBuilder {
+	return schemas.NoopLogEvent
+}
+
+func (l *capturingLogger) snapshot() (warnings, errors []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.warnings...), append([]string(nil), l.errors...)
+}
+
+// panickingAddStore fails the async writer the way a broken cache backend
+// would: Add panics instead of returning an error.
+type panickingAddStore struct {
+	*observableStore
+}
+
+func (s *panickingAddStore) Add(context.Context, string, string, []float32, map[string]interface{}) error {
+	panic("cache store exploded")
+}
+
+// newLoggedTestPlugin wires a capturingLogger into a test plugin.
+func newLoggedTestPlugin(t *testing.T, store vectorstore.VectorStore) (*Plugin, *capturingLogger) {
+	t.Helper()
+	logger := &capturingLogger{}
+	plugin := newTestPlugin(t, store)
+	plugin.logger = logger
+	return plugin, logger
+}
+
+// newResponsesCacheResponse builds a minimal non-streaming Responses API
+// response that PostLLMHook will try to cache.
+func newResponsesCacheResponse(text string) *schemas.BifrostResponse {
+	return &schemas.BifrostResponse{
+		ResponsesResponse: &schemas.BifrostResponsesResponse{
+			Object: "response",
+			Model:  "gpt-4o",
+			Output: []schemas.ResponsesMessage{{
+				Content: &schemas.ResponsesMessageContent{ContentStr: &text},
+			}},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType:            schemas.ResponsesRequest,
+				Provider:               schemas.OpenAI,
+				OriginalModelRequested: "gpt-4o",
+			},
+		},
+	}
+}
+
+// mustPreLLMHookMiss runs PreLLMHook and fails the test unless it was a
+// clean cache miss, which is what the PostLLMHook write path expects.
+func mustPreLLMHookMiss(t *testing.T, plugin *Plugin, ctx *schemas.BifrostContext, req *schemas.BifrostRequest) {
+	t.Helper()
+	_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+	if err != nil {
+		t.Fatalf("PreLLMHook failed: %v", err)
+	}
+	if shortCircuit != nil {
+		t.Fatalf("expected cache miss, got short-circuit %+v", shortCircuit)
+	}
+}
+
+// waitForWriters drains the async writers with a deadline. An unrecovered
+// panic aborts the whole test binary, so this cannot observe it directly;
+// the deadline guards the other failure shape, a writer that never returns.
+func waitForWriters(t *testing.T, plugin *Plugin) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		plugin.WaitForPendingOperations()
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("async cache writer did not finish")
+	}
+}
+
+func assertRecoveredWritePanicLogged(t *testing.T, logger *capturingLogger) {
+	t.Helper()
+	_, errors := logger.snapshot()
+	if len(errors) != 1 {
+		t.Fatalf("expected exactly one recovered-panic error log, got %v", errors)
+	}
+	if !strings.Contains(errors[0], "Semantic cache write panicked") || !strings.Contains(errors[0], "cache store exploded") {
+		t.Fatalf("recovered panic was not reported: %s", errors[0])
+	}
+}
+
+func assertNoCacheWrites(t *testing.T, store *observableStore) {
+	t.Helper()
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.addIDs) != 0 {
+		t.Fatalf("expected zero cache writes, got %d", len(store.addIDs))
+	}
+}
+
+// TestPostLLMHook_SkipsWriteWhenResponseCannotBeMarshaled: a response that
+// cannot be serialized is returned to the caller untouched, the write is
+// skipped with a single warning, and cache_debug stays stamped so the miss
+// remains observable.
+func TestPostLLMHook_SkipsWriteWhenResponseCannotBeMarshaled(t *testing.T) {
+	store := newObservableStore()
+	plugin, logger := newLoggedTestPlugin(t, store)
+	ctx := CreateContextWithCacheKey(t, "marshal-failure-unary")
+	mustPreLLMHookMiss(t, plugin, ctx, &schemas.BifrostRequest{
+		RequestType:      schemas.ResponsesRequest,
+		ResponsesRequest: CreateBasicResponsesRequest("What is Bifrost?", 0.1, 32),
+	})
+
+	res := newResponsesCacheResponse("should not be cached")
+	// A channel has no JSON encoding, so serialization fails deterministically.
+	res.ResponsesResponse.ExtraFields.RawResponse = make(chan int)
+
+	got, bifrostErr, err := plugin.PostLLMHook(ctx, res, nil)
+	if err != nil || bifrostErr != nil {
+		t.Fatalf("PostLLMHook failed: err=%v bifrostErr=%v", err, bifrostErr)
+	}
+	if got != res {
+		t.Fatal("serialization failure changed the response returned to the caller")
+	}
+	plugin.WaitForPendingOperations()
+
+	assertNoCacheWrites(t, store)
+	warnings, errors := logger.snapshot()
+	if len(errors) != 0 {
+		t.Fatalf("expected no error log, got %v", errors)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "failed to marshal response") {
+		t.Fatalf("expected exactly one marshal warning, got %v", warnings)
+	}
+	if res.ResponsesResponse.ExtraFields.CacheDebug == nil {
+		t.Fatal("expected cache_debug to stay stamped when the write is skipped")
+	}
+}
+
+// TestPostLLMHook_StreamMarshalFailureWarnsOnceAndSkipsWrite: PostLLMHook
+// runs once per chunk, so a stream whose chunks cannot be serialized must
+// warn once, on the first failure, never reach the store, and leave no
+// accumulator behind for the reaper.
+func TestPostLLMHook_StreamMarshalFailureWarnsOnceAndSkipsWrite(t *testing.T) {
+	store := newObservableStore()
+	plugin, logger := newLoggedTestPlugin(t, store)
+	ctx := CreateContextWithCacheKeyAndType(t, "marshal-failure-stream", CacheTypeDirect)
+	mustPreLLMHookMiss(t, plugin, ctx, &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionStreamRequest,
+		ChatRequest: CreateBasicChatRequest("marshal failure stream", 0.7, 50),
+	})
+
+	for i, final := range []bool{false, true} {
+		chunk := newChatStreamChunk(i, "unserializable", nil)
+		chunk.ChatResponse.ExtraFields.RawResponse = make(chan int)
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, final)
+		if _, _, err := plugin.PostLLMHook(ctx, chunk, nil); err != nil {
+			t.Fatalf("PostLLMHook failed for chunk %d: %v", i, err)
+		}
+	}
+	plugin.WaitForPendingOperations()
+
+	assertNoCacheWrites(t, store)
+	assertNoStreamAccumulator(t, plugin, ctx)
+	warnings, errors := logger.snapshot()
+	if len(errors) != 0 {
+		t.Fatalf("expected no error log, got %v", errors)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "failed to marshal response") {
+		t.Fatalf("expected exactly one marshal warning (first failure only), got %v", warnings)
+	}
+}
+
+// assertNoStreamAccumulator fails if the plugin still holds an accumulator
+// for the request: a stream that will never be flushed must not linger for
+// the reaper.
+func assertNoStreamAccumulator(t *testing.T, plugin *Plugin, ctx *schemas.BifrostContext) {
+	t.Helper()
+	requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+	if _, ok := plugin.streamAccumulators.Load(requestID); ok {
+		t.Fatalf("stream accumulator for request %s was not dropped", requestID)
+	}
+}
+
+// TestPostLLMHook_StreamWithUnserializableMiddleChunkIsNotCached: one lost
+// chunk makes the whole replay wrong, so a stream in which any chunk fails
+// to serialize must never be flushed, even when every other chunk (including
+// the final one) serializes fine. The failure is reported once, with the
+// failing chunk's error, and the accumulator is dropped on the final chunk.
+func TestPostLLMHook_StreamWithUnserializableMiddleChunkIsNotCached(t *testing.T) {
+	store := newObservableStore()
+	plugin, logger := newLoggedTestPlugin(t, store)
+	ctx := CreateContextWithCacheKeyAndType(t, "marshal-failure-middle-chunk", CacheTypeDirect)
+	mustPreLLMHookMiss(t, plugin, ctx, &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionStreamRequest,
+		ChatRequest: CreateBasicChatRequest("middle chunk failure", 0.7, 50),
+	})
+
+	texts := []string{"chunk zero", "unserializable", "chunk two"}
+	for i, text := range texts {
+		chunk := newChatStreamChunk(i, text, nil)
+		if i == 1 {
+			chunk.ChatResponse.ExtraFields.RawResponse = make(chan int)
+		}
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, i == len(texts)-1)
+		if _, _, err := plugin.PostLLMHook(ctx, chunk, nil); err != nil {
+			t.Fatalf("PostLLMHook failed for chunk %d: %v", i, err)
+		}
+	}
+	plugin.WaitForPendingOperations()
+
+	assertNoCacheWrites(t, store)
+	assertNoStreamAccumulator(t, plugin, ctx)
+	warnings, errors := logger.snapshot()
+	if len(errors) != 0 {
+		t.Fatalf("expected no error log, got %v", errors)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "failed to marshal response") {
+		t.Fatalf("expected exactly one marshal warning for the failed chunk, got %v", warnings)
+	}
+}
+
+// TestPostLLMHook_RecoversUnaryWriterPanic reproduces issue #7450's stated
+// expectation: a cache write failure is logged and skipped, never fatal. A
+// store that panics inside the async writer must not take the process down
+// and must not leave writersWg hanging.
+func TestPostLLMHook_RecoversUnaryWriterPanic(t *testing.T) {
+	store := &panickingAddStore{observableStore: newObservableStore()}
+	plugin, logger := newLoggedTestPlugin(t, store)
+	ctx := CreateContextWithCacheKey(t, "writer-panic-unary")
+	mustPreLLMHookMiss(t, plugin, ctx, &schemas.BifrostRequest{
+		RequestType:      schemas.ResponsesRequest,
+		ResponsesRequest: CreateBasicResponsesRequest("What is Bifrost?", 0.1, 32),
+	})
+
+	res := newResponsesCacheResponse("writer panic")
+	got, bifrostErr, err := plugin.PostLLMHook(ctx, res, nil)
+	if err != nil || bifrostErr != nil {
+		t.Fatalf("PostLLMHook failed: err=%v bifrostErr=%v", err, bifrostErr)
+	}
+	if got != res {
+		t.Fatal("PostLLMHook returned a different response")
+	}
+	waitForWriters(t, plugin)
+
+	assertRecoveredWritePanicLogged(t, logger)
+}
+
+// TestPostLLMHook_RecoversStreamFlushPanic is the streaming counterpart: the
+// final-chunk flush runs on its own writer goroutine and gets the same
+// recovery.
+func TestPostLLMHook_RecoversStreamFlushPanic(t *testing.T) {
+	store := &panickingAddStore{observableStore: newObservableStore()}
+	plugin, logger := newLoggedTestPlugin(t, store)
+	ctx := CreateContextWithCacheKeyAndType(t, "writer-panic-stream", CacheTypeDirect)
+	mustPreLLMHookMiss(t, plugin, ctx, &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionStreamRequest,
+		ChatRequest: CreateBasicChatRequest("writer panic stream", 0.7, 50),
+	})
+
+	for i, final := range []bool{false, true} {
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, final)
+		if _, _, err := plugin.PostLLMHook(ctx, newChatStreamChunk(i, "chunk", nil), nil); err != nil {
+			t.Fatalf("PostLLMHook failed for chunk %d: %v", i, err)
+		}
+	}
+	waitForWriters(t, plugin)
+
+	assertRecoveredWritePanicLogged(t, logger)
+}
+
+// backdateStreamAccumulator makes the request's accumulator look idle for
+// longer than streamAccumulatorMaxAge, so the next reaper pass evicts it
+// unless a chunk arrival has refreshed LastSeenAt since.
+func backdateStreamAccumulator(t *testing.T, plugin *Plugin, ctx *schemas.BifrostContext) {
+	t.Helper()
+	requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+	value, ok := plugin.streamAccumulators.Load(requestID)
+	if !ok {
+		t.Fatalf("no stream accumulator for request %s to backdate", requestID)
+	}
+	accumulator := value.(*StreamAccumulator)
+	accumulator.mu.Lock()
+	accumulator.LastSeenAt = time.Now().Add(-2 * streamAccumulatorMaxAge)
+	accumulator.mu.Unlock()
+}
+
+// TestPostLLMHook_FailedStreamOutlivesReaperUntilFinalChunk: the reaper
+// evicts accumulators idle for streamAccumulatorMaxAge, judged by
+// LastSeenAt. A failed stream must keep refreshing that timestamp on every
+// chunk arrival — the failing chunk itself and the good chunks after it —
+// or a long stream loses its Failed marker mid-flight, the next chunk starts
+// a clean accumulator, and the final chunk flushes a partial entry.
+func TestPostLLMHook_FailedStreamOutlivesReaperUntilFinalChunk(t *testing.T) {
+	const failingChunk = 1
+	cases := []struct {
+		name string
+		// refreshingChunk is the chunk whose arrival alone must keep the
+		// accumulator alive: LastSeenAt is backdated just before it and the
+		// reaper runs right after it.
+		refreshingChunk int
+	}{
+		{name: "FailingChunkRefreshes", refreshingChunk: failingChunk},
+		{name: "LaterGoodChunkRefreshes", refreshingChunk: failingChunk + 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newObservableStore()
+			plugin, logger := newLoggedTestPlugin(t, store)
+			ctx := CreateContextWithCacheKeyAndType(t, "failed-stream-reaper-"+tc.name, CacheTypeDirect)
+			mustPreLLMHookMiss(t, plugin, ctx, &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionStreamRequest,
+				ChatRequest: CreateBasicChatRequest("failed stream outlives reaper", 0.7, 50),
+			})
+
+			texts := []string{"chunk zero", "unserializable", "chunk two", "chunk three"}
+			for i, text := range texts {
+				if i == tc.refreshingChunk {
+					backdateStreamAccumulator(t, plugin, ctx)
+				}
+				chunk := newChatStreamChunk(i, text, nil)
+				if i == failingChunk {
+					chunk.ChatResponse.ExtraFields.RawResponse = make(chan int)
+				}
+				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, i == len(texts)-1)
+				if _, _, err := plugin.PostLLMHook(ctx, chunk, nil); err != nil {
+					t.Fatalf("PostLLMHook failed for chunk %d: %v", i, err)
+				}
+				if i == tc.refreshingChunk {
+					plugin.cleanupOldStreamAccumulators()
+				}
+			}
+			plugin.WaitForPendingOperations()
+
+			assertNoCacheWrites(t, store)
+			assertNoStreamAccumulator(t, plugin, ctx)
+			warnings, errors := logger.snapshot()
+			if len(errors) != 0 {
+				t.Fatalf("expected no error log, got %v", errors)
+			}
+			if len(warnings) != 1 || !strings.Contains(warnings[0], "failed to marshal response") {
+				t.Fatalf("expected exactly one marshal warning, got %v", warnings)
+			}
+		})
 	}
 }

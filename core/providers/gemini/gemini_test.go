@@ -38,18 +38,21 @@ func TestGemini(t *testing.T) {
 		Fallbacks: []schemas.Fallback{
 			{Provider: schemas.Gemini, Model: "gemini-3.1-flash-lite"},
 		},
-		VisionModel:          "gemini-2.5-flash",
-		EmbeddingModel:       "gemini-embedding-001",
-		TranscriptionModel:   "gemini-2.5-flash",
-		SpeechSynthesisModel: "gemini-2.5-flash-preview-tts",
-		ImageGenerationModel: "gemini-2.5-flash-image",
-		ImageEditModel:       "gemini-3-pro-image-preview",
+		VisionModel:              "gemini-2.5-flash",
+		EmbeddingModel:           "gemini-embedding-001",
+		MultimodalEmbeddingModel: "gemini-embedding-2",
+		TranscriptionModel:       "gemini-2.5-flash",
+		SpeechSynthesisModel:     "gemini-2.5-flash-preview-tts",
+		ImageGenerationModel:     "gemini-2.5-flash-image",
+		ImageEditModel:           "gemini-3-pro-image-preview",
 		SpeechSynthesisFallbacks: []schemas.Fallback{
 			{Provider: schemas.Gemini, Model: "gemini-2.5-pro-preview-tts"},
 		},
 		ReasoningModel:       "gemini-3.1-pro-preview",
 		VideoGenerationModel: "veo-3.1-generate-preview",
 		PassthroughModel:     "gemini-2.5-flash",
+		RealtimeModel:        "gemini-3.8-live",
+		DecisionModel:        "gemini-decision-1",
 		Scenarios: llmtests.TestScenarios{
 			TextCompletion:             false, // Not supported
 			SimpleChat:                 true,
@@ -75,6 +78,7 @@ func TestGemini(t *testing.T) {
 			FileURL:                    false, // supported files via gemini files api
 			CompleteEnd2End:            true,
 			Embedding:                  true,
+			MultimodalEmbedding:        true,
 			Transcription:              false,
 			TranscriptionStream:        false,
 			SpeechSynthesis:            true,
@@ -95,6 +99,8 @@ func TestGemini(t *testing.T) {
 			CountTokens:                true,
 			StructuredOutputs:          true, // Structured outputs with nullable enum support
 			PassthroughAPI:             true,
+			Realtime:                   true,
+			Decision:                   true, // native on /v1beta/decisions for gemini-decision-*
 		},
 	}
 
@@ -139,6 +145,25 @@ func TestEmptyCandidatesRegression(t *testing.T) {
 			},
 			isStream:     true,
 			expectFinish: "stop",
+		},
+		{
+			// A prompt Gemini refuses outright has no candidate; promptFeedback is the only signal.
+			name: "PromptBlocked_NonStream",
+			response: &gemini.GenerateContentResponse{
+				ModelVersion:   "gemini-4-argon",
+				PromptFeedback: &gemini.GenerateContentResponsePromptFeedback{BlockReason: "SAFETY", BlockReasonMessage: "The prompt is blocked due to safety"},
+			},
+			isStream:     false,
+			expectFinish: "content_filter",
+		},
+		{
+			name: "PromptBlocked_Stream",
+			response: &gemini.GenerateContentResponse{
+				ModelVersion:   "gemini-4-argon",
+				PromptFeedback: &gemini.GenerateContentResponsePromptFeedback{BlockReason: "PROHIBITED_CONTENT"},
+			},
+			isStream:     true,
+			expectFinish: "content_filter",
 		},
 		{
 			name: "SafetyFilter_NonStream",
@@ -222,6 +247,94 @@ func TestToBifrostEmbeddingResponsePreservesPrecision(t *testing.T) {
 	got := resp.Data[0].Embedding.EmbeddingArray[0]
 	assert.Equal(t, want, got)
 	assert.NotEqual(t, float64(float32(want)), got)
+}
+
+func TestToBifrostEmbeddingResponseUsage(t *testing.T) {
+	// Vertex :embedContent reports usage here and omits Statistics entirely.
+	t.Run("usageMetadata is surfaced", func(t *testing.T) {
+		resp := gemini.ToBifrostEmbeddingResponse(&gemini.GeminiEmbeddingResponse{
+			Embedding: &gemini.GeminiEmbedding{Values: []float64{0.1, 0.2}},
+			UsageMetadata: &gemini.GenerateContentResponseUsageMetadata{
+				PromptTokenCount: 9,
+				TotalTokenCount:  9,
+			},
+		}, "gemini-embedding-2-preview")
+
+		require.NotNil(t, resp.Usage)
+		assert.Equal(t, 9, resp.Usage.PromptTokens)
+		assert.Equal(t, 9, resp.Usage.TotalTokens)
+	})
+
+	t.Run("usageMetadata without a total falls back to the prompt count", func(t *testing.T) {
+		resp := gemini.ToBifrostEmbeddingResponse(&gemini.GeminiEmbeddingResponse{
+			Embedding:     &gemini.GeminiEmbedding{Values: []float64{0.1}},
+			UsageMetadata: &gemini.GenerateContentResponseUsageMetadata{PromptTokenCount: 4},
+		}, "gemini-embedding-2-preview")
+
+		require.NotNil(t, resp.Usage)
+		assert.Equal(t, 4, resp.Usage.PromptTokens)
+		assert.Equal(t, 4, resp.Usage.TotalTokens)
+	})
+
+	// Defensive: no observed Vertex or Gemini response omits promptTokenCount, but a total
+	// with a zero prompt would otherwise bill the request as free.
+	t.Run("usageMetadata with only a total fills the prompt count from it", func(t *testing.T) {
+		resp := gemini.ToBifrostEmbeddingResponse(&gemini.GeminiEmbeddingResponse{
+			Embedding:     &gemini.GeminiEmbedding{Values: []float64{0.1}},
+			UsageMetadata: &gemini.GenerateContentResponseUsageMetadata{TotalTokenCount: 7},
+		}, "gemini-embedding-2-preview")
+
+		require.NotNil(t, resp.Usage)
+		assert.Equal(t, 7, resp.Usage.PromptTokens)
+		assert.Equal(t, 7, resp.Usage.TotalTokens)
+	})
+
+	t.Run("a total-only usageMetadata prefers per-embedding statistics", func(t *testing.T) {
+		resp := gemini.ToBifrostEmbeddingResponse(&gemini.GeminiEmbeddingResponse{
+			Embeddings: []gemini.GeminiEmbedding{
+				{Values: []float64{0.1}, Statistics: &gemini.ContentEmbeddingStatistics{TokenCount: 2}},
+				{Values: []float64{0.2}, Statistics: &gemini.ContentEmbeddingStatistics{TokenCount: 3}},
+			},
+			UsageMetadata: &gemini.GenerateContentResponseUsageMetadata{TotalTokenCount: 5},
+		}, "gemini-embedding-2-preview")
+
+		require.NotNil(t, resp.Usage)
+		assert.Equal(t, 5, resp.Usage.PromptTokens)
+		assert.Equal(t, 5, resp.Usage.TotalTokens)
+	})
+
+	t.Run("usageMetadata wins over per-embedding statistics", func(t *testing.T) {
+		resp := gemini.ToBifrostEmbeddingResponse(&gemini.GeminiEmbeddingResponse{
+			Embedding: &gemini.GeminiEmbedding{
+				Values:     []float64{0.1},
+				Statistics: &gemini.ContentEmbeddingStatistics{TokenCount: 2},
+			},
+			UsageMetadata: &gemini.GenerateContentResponseUsageMetadata{PromptTokenCount: 9, TotalTokenCount: 9},
+		}, "gemini-embedding-2-preview")
+
+		require.NotNil(t, resp.Usage)
+		assert.Equal(t, 9, resp.Usage.PromptTokens)
+	})
+
+	t.Run("statistics still drive usage when usageMetadata is absent", func(t *testing.T) {
+		resp := gemini.ToBifrostEmbeddingResponse(&gemini.GeminiEmbeddingResponse{
+			Embeddings: []gemini.GeminiEmbedding{
+				{Values: []float64{0.1}, Statistics: &gemini.ContentEmbeddingStatistics{TokenCount: 2}},
+				{Values: []float64{0.2}, Statistics: &gemini.ContentEmbeddingStatistics{TokenCount: 3}},
+			},
+		}, "gemini-embedding-001")
+
+		require.NotNil(t, resp.Usage)
+		assert.Equal(t, 5, resp.Usage.PromptTokens)
+	})
+
+	t.Run("no usage reported leaves usage unset", func(t *testing.T) {
+		resp := gemini.ToBifrostEmbeddingResponse(&gemini.GeminiEmbeddingResponse{
+			Embedding: &gemini.GeminiEmbedding{Values: []float64{0.1}},
+		}, "gemini-embedding-001")
+
+		assert.Nil(t, resp.Usage)
+	})
 }
 
 // TestThoughtSignatureInToolCalls tests that thought signatures are properly embedded in tool call IDs
@@ -1755,6 +1868,79 @@ func TestStructuredOutputWithToolsConflict(t *testing.T) {
 	}
 }
 
+// TestResponsesStructuredOutputWithToolsConflict is the Responses-path twin of
+// TestStructuredOutputWithToolsConflict: /v1/responses (and the /genai and Vertex
+// routes that reuse ToGeminiResponsesRequest) must not send responseMimeType
+// "application/json" next to function tools to a pre-Gemini-3 model, which Google
+// rejects with "Function calling with a response mime type: 'application/json' is
+// unsupported".
+func TestResponsesStructuredOutputWithToolsConflict(t *testing.T) {
+	functionTool := func() []schemas.ResponsesTool {
+		return []schemas.ResponsesTool{{
+			Type: schemas.ResponsesToolTypeFunction,
+			Name: schemas.Ptr("get_weather"),
+			ResponsesToolFunction: &schemas.ResponsesToolFunction{
+				Parameters: &schemas.ToolFunctionParameters{Type: "object"},
+			},
+		}}
+	}
+	jsonSchemaText := func() *schemas.ResponsesTextConfig {
+		return &schemas.ResponsesTextConfig{
+			Format: &schemas.ResponsesTextConfigFormat{
+				Type: "json_schema",
+				JSONSchema: &schemas.ResponsesTextConfigFormatJSONSchema{
+					Name:       schemas.Ptr("Result"),
+					Type:       schemas.Ptr("object"),
+					Properties: schemas.NewOrderedMapFromPairs(schemas.KV("answer", map[string]interface{}{"type": "string"})),
+				},
+			},
+		}
+	}
+	jsonObjectText := func() *schemas.ResponsesTextConfig {
+		return &schemas.ResponsesTextConfig{Format: &schemas.ResponsesTextConfigFormat{Type: "json_object"}}
+	}
+	input := []schemas.ResponsesMessage{{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("What's the weather?")},
+	}}
+
+	tests := []struct {
+		name         string
+		model        string
+		tools        []schemas.ResponsesTool
+		text         *schemas.ResponsesTextConfig
+		wantMIMEType string
+		wantSchema   bool
+	}{
+		{name: "Gemini2.5_ToolsWithJSONSchema_DropsResponseMimeType", model: "gemini-2.5-flash", tools: functionTool(), text: jsonSchemaText()},
+		{name: "Gemini2.5_ToolsWithJSONObject_DropsResponseMimeType", model: "gemini-2.5-flash", tools: functionTool(), text: jsonObjectText()},
+		{name: "Gemini3_ToolsWithJSONSchema_KeepsResponseFormat", model: "gemini-3.5-flash", tools: functionTool(), text: jsonSchemaText(), wantMIMEType: "application/json", wantSchema: true},
+		{name: "Gemini2.5_JSONSchemaWithoutTools_KeepsResponseFormat", model: "gemini-2.5-flash", text: jsonSchemaText(), wantMIMEType: "application/json", wantSchema: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := gemini.ToGeminiResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+				Provider: schemas.Gemini,
+				Model:    tt.model,
+				Input:    input,
+				Params:   &schemas.ResponsesParameters{Tools: tt.tools, Text: tt.text},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.Equal(t, tt.wantMIMEType, result.GenerationConfig.ResponseMIMEType)
+			if tt.wantSchema {
+				assert.NotNil(t, result.GenerationConfig.ResponseJSONSchema)
+			} else {
+				assert.Nil(t, result.GenerationConfig.ResponseJSONSchema)
+			}
+			if len(tt.tools) > 0 {
+				assert.NotEmpty(t, result.Tools, "function tools must be retained")
+			}
+		})
+	}
+}
+
 // TestResponsesStructuredOutputConversion tests that Responses API text config with union types is properly handled
 
 // asPlainMap normalizes schema objects that may be either plain maps or
@@ -2797,10 +2983,12 @@ func TestResponsesAPIParallelFunctionCalling(t *testing.T) {
 					}
 				}
 				require.NotNil(t, fr, "Should have a functionResponse")
-				// Text is still preserved, but the image is dropped (older models reject
-				// multimodal function responses with a hard 400), so no parts are emitted.
+				// Text is kept; the image is dropped (older models reject multimodal function
+				// responses with a 400) and named in the text output instead.
 				assert.Contains(t, string(fr.Response), "result:", "Text output should be preserved")
 				assert.Empty(t, fr.Parts, "Media must be dropped for non-Gemini-3 models (no 400)")
+				assert.Contains(t, string(fr.Response), "image/png", "the dropped image is named in the output, not lost silently")
+				assert.Contains(t, string(fr.Response), "returned by the tool, not shown")
 			},
 		},
 		{
@@ -3488,6 +3676,39 @@ func TestConvertGeminiUsageMetadataToResponsesUsage(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGeminiImageUsage_ThoughtsTokenCountRoundTrip(t *testing.T) {
+	// Gemini reports thinking in thoughtsTokenCount, separate from candidatesTokenCount
+	resp := &gemini.GenerateContentResponse{
+		Candidates: []*gemini.Candidate{{Content: &gemini.Content{Parts: []*gemini.Part{
+			{InlineData: &gemini.Blob{MIMEType: "image/png", Data: "aW1n"}},
+		}}}},
+		UsageMetadata: &gemini.GenerateContentResponseUsageMetadata{
+			PromptTokenCount:     8,
+			CandidatesTokenCount: 1120,
+			ThoughtsTokenCount:   283,
+			TotalTokenCount:      1411,
+			CandidatesTokensDetails: []*gemini.ModalityTokenCount{
+				{Modality: gemini.ModalityImage, TokenCount: 1120},
+			},
+		},
+	}
+
+	bifrostResp, bifrostErr := resp.ToBifrostImageGenerationResponse()
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, bifrostResp.Usage)
+	assert.Equal(t, 1403, bifrostResp.Usage.OutputTokens)
+	require.NotNil(t, bifrostResp.Usage.OutputTokensDetails)
+	assert.Equal(t, 1120, bifrostResp.Usage.OutputTokensDetails.ImageTokens)
+	assert.Equal(t, 283, bifrostResp.Usage.OutputTokensDetails.ReasoningTokens)
+
+	geminiResp, err := gemini.ToGeminiImageGenerationResponse(context.Background(), bifrostResp)
+	require.NoError(t, err)
+	require.NotNil(t, geminiResp.UsageMetadata)
+	assert.Equal(t, int32(1120), geminiResp.UsageMetadata.CandidatesTokenCount)
+	assert.Equal(t, int32(283), geminiResp.UsageMetadata.ThoughtsTokenCount)
+	assert.Equal(t, int32(1411), geminiResp.UsageMetadata.TotalTokenCount)
 }
 
 // TestGeminiToolInputKeyOrderPreservation verifies that multiple parallel tool calls
@@ -4303,6 +4524,142 @@ func TestGenAIPartMediaResolution_AcceptsSnakeCaseKey(t *testing.T) {
 	})
 }
 
+// Regression: videoMetadata offsets are protobuf Durations, sent as "60s" by Google's SDKs and as
+// {"seconds":60} in the Vertex REST reference. Typed as time.Duration they failed to decode (/genai
+// answered 400 "Invalid JSON") and would have re-encoded as nanosecond integers.
+func TestGenAIPartVideoMetadata_OffsetsPassThroughInBothForms(t *testing.T) {
+	t.Run("string form from the reported request", func(t *testing.T) {
+		var req gemini.GeminiGenerationRequest
+		require.NoError(t, sonic.Unmarshal([]byte(`{"contents":[{"role":"user","parts":[`+
+			`{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc","mimeType":"video/*"},`+
+			`"videoMetadata":{"startOffset":"60s","endOffset":"120s"}},`+
+			`{"text":"Transcribe this clip verbatim."}]}],"generationConfig":{"maxOutputTokens":2000}}`), &req))
+
+		encoded, err := sonic.Marshal(req.Contents)
+		require.NoError(t, err)
+		assert.Contains(t, string(encoded), `"startOffset":"60s"`)
+		assert.Contains(t, string(encoded), `"endOffset":"120s"`)
+	})
+
+	t.Run("fractional seconds and fps are kept verbatim", func(t *testing.T) {
+		var part gemini.Part
+		require.NoError(t, sonic.Unmarshal([]byte(
+			`{"fileData":{"fileUri":"gs://b/clip.mp4","mimeType":"video/mp4"},`+
+				`"videoMetadata":{"startOffset":"1.5s","endOffset":"10.25s","fps":2.5}}`), &part))
+
+		encoded, err := sonic.Marshal(part)
+		require.NoError(t, err)
+		assert.Contains(t, string(encoded), `"startOffset":"1.5s"`)
+		assert.Contains(t, string(encoded), `"endOffset":"10.25s"`)
+		assert.Contains(t, string(encoded), `"fps":2.5`)
+	})
+
+	t.Run("object form from the Vertex reference", func(t *testing.T) {
+		var part gemini.Part
+		require.NoError(t, sonic.Unmarshal([]byte(
+			`{"fileData":{"fileUri":"gs://b/clip.mp4","mimeType":"video/mp4"},`+
+				`"videoMetadata":{"startOffset":{"seconds":60},"endOffset":{"seconds":70,"nanos":500000000}}}`), &part))
+
+		encoded, err := sonic.Marshal(part)
+		require.NoError(t, err)
+		assert.Contains(t, string(encoded), `"startOffset":{"seconds":60}`)
+		assert.Contains(t, string(encoded), `"endOffset":{"seconds":70,"nanos":500000000}`)
+	})
+
+	// The decoder reuses the offset for a repeated key, so an earlier object must not outlive a later string.
+	t.Run("a repeated offset key keeps the last value", func(t *testing.T) {
+		const youtube = `{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc","mimeType":"video/*"},`
+		for _, c := range []struct{ offsets, want string }{
+			{`"startOffset":{"seconds":1},"startOffset":"5s"`, `"startOffset":"5s"`},
+			{`"startOffset":"5s","startOffset":{"seconds":1}`, `"startOffset":{"seconds":1}`},
+		} {
+			var part gemini.Part
+			require.NoError(t, sonic.Unmarshal([]byte(youtube+`"videoMetadata":{`+c.offsets+`}}`), &part))
+			encoded, err := sonic.Marshal(part)
+			require.NoError(t, err)
+			assert.Contains(t, string(encoded), c.want, "re-emitted for %s", c.offsets)
+
+			out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+youtube+`"videoMetadata":{`+c.offsets+`}}]}]}`)
+			want := `"startOffset":"5s"`
+			if strings.Contains(c.want, "seconds") {
+				want = `"startOffset":"1s"`
+			}
+			assert.Contains(t, out, want, "through Bifrost for %s", c.offsets)
+		}
+	})
+}
+
+// roundTripGeminiJSON runs a raw /genai body through Gemini → Bifrost → Gemini and returns the
+// outgoing contents as JSON.
+func roundTripGeminiJSON(t *testing.T, body string) string {
+	t.Helper()
+	var req gemini.GeminiGenerationRequest
+	require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+	encoded, err := sonic.Marshal(roundTripGeminiRequest(t, &req).Contents)
+	require.NoError(t, err)
+	return string(encoded)
+}
+
+// Regression: a /genai YouTube fileData sent without mimeType reached Vertex typeless, and Vertex
+// rejects that ("empty mimeType parameter in fileData") while the Gemini API infers it.
+func TestGenAIYouTubeFileDataWithoutMimeType_GetsVideoMIME(t *testing.T) {
+	out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+
+		`{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc"}},{"text":"describe"}]}]}`)
+	assert.Contains(t, out, `"mimeType":"video/mp4"`)
+}
+
+// Regression: videoMetadata decoded on /genai but had no carrier on the Bifrost block, so the
+// clip range and frame rate were dropped and Google billed and answered on the whole video.
+func TestGenAIPartVideoMetadata_PreservedThroughBifrostRoundTrip(t *testing.T) {
+	const youtube = `{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc","mimeType":"video/*"},`
+
+	t.Run("string offsets and fps on a fileData part", func(t *testing.T) {
+		out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+youtube+
+			`"videoMetadata":{"startOffset":"2s","endOffset":"12s","fps":2}},{"text":"describe"}]}]}`)
+		assert.Contains(t, out, `"startOffset":"2s"`)
+		assert.Contains(t, out, `"endOffset":"12s"`)
+		assert.Contains(t, out, `"fps":2`)
+		assert.Equal(t, 1, strings.Count(out, "videoMetadata"), "only the video part may carry videoMetadata: %s", out)
+	})
+
+	t.Run("object offsets arrive as the equivalent string", func(t *testing.T) {
+		out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+youtube+
+			`"videoMetadata":{"startOffset":{"seconds":2,"nanos":500000000},"endOffset":{"seconds":12}}}]}]}`)
+		assert.Contains(t, out, `"startOffset":"2.5s"`)
+		assert.Contains(t, out, `"endOffset":"12s"`)
+	})
+
+	t.Run("inline video part", func(t *testing.T) {
+		out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+
+			`{"inlineData":{"mimeType":"video/mp4","data":"AAAAIGZ0eXBpc29t"},"videoMetadata":{"startOffset":"1.5s"}}]}]}`)
+		assert.Contains(t, out, `"startOffset":"1.5s"`)
+	})
+
+	t.Run("omitted stays omitted", func(t *testing.T) {
+		out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+youtube[:len(youtube)-1]+`}]}]}`)
+		assert.NotContains(t, out, "videoMetadata")
+	})
+}
+
+// /v1/responses and the Go SDK enter at the Bifrost block, so video_metadata sent there must
+// reach Gemini as Part.videoMetadata.
+func TestResponsesVideoMetadata_ReachesGeminiPart(t *testing.T) {
+	var input []schemas.ResponsesMessage
+	require.NoError(t, sonic.Unmarshal([]byte(`[{"role":"user","content":[`+
+		`{"type":"input_file","file_url":"https://www.youtube.com/watch?v=abc","file_type":"video/mp4",`+
+		`"video_metadata":{"fps":1.5,"start_offset":"2s","end_offset":"12s"}},`+
+		`{"type":"input_text","text":"describe","video_metadata":{"start_offset":"2s"}}]}]`), &input))
+
+	out, err := gemini.ToGeminiResponsesRequest(nil, &schemas.BifrostResponsesRequest{Model: "gemini-2.5-flash", Input: input})
+	require.NoError(t, err)
+	encoded, err := sonic.Marshal(out.Contents)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"startOffset":"2s"`)
+	assert.Contains(t, string(encoded), `"endOffset":"12s"`)
+	assert.Contains(t, string(encoded), `"fps":1.5`)
+	assert.Equal(t, 1, strings.Count(string(encoded), "videoMetadata"), "a text part must not carry videoMetadata: %s", encoded)
+}
+
 // Per-part media resolution applies to PDFs and file URIs too, not just inline images. Those take
 // different branches of the Gemini↔Bifrost part conversion (File block rather than Image block),
 // so each needs its own coverage.
@@ -4437,6 +4794,82 @@ func TestGenAISafetyRatingsAvgLogprobsResponseID_PersistThroughBifrostRoundTrip(
 	assert.Equal(t, "LOW", out.Candidates[0].SafetyRatings[1].Probability)
 }
 
+// Regression: a /genai generateContent call with candidateCount=2 and responseLogprobs
+// must come back with both candidates and the logprobsResult. The Responses schema has
+// one output and no logprobsResult field, so the extra candidates and the first
+// candidate's logprobsResult ride on ProviderExtraFields and are restored verbatim on the
+// GenAI egress, instead of the second candidate's text being merged into the first.
+func TestGenAIMultipleCandidatesAndLogprobsResult_PersistThroughBifrostRoundTrip(t *testing.T) {
+	logprobs := &gemini.LogprobsResult{
+		ChosenCandidates: []*gemini.LogprobsResultCandidate{{Token: "Red", LogProbability: -0.5}},
+	}
+	geminiResp := &gemini.GenerateContentResponse{
+		ModelVersion: "gemini-2.5-flash",
+		Candidates: []*gemini.Candidate{
+			{
+				Index:          0,
+				FinishReason:   gemini.FinishReasonStop,
+				LogprobsResult: logprobs,
+				Content:        &gemini.Content{Role: "model", Parts: []*gemini.Part{{Text: "Red"}}},
+			},
+			{
+				Index:        1,
+				FinishReason: gemini.FinishReasonStop,
+				Content:      &gemini.Content{Role: "model", Parts: []*gemini.Part{{Text: "Blue"}}},
+			},
+		},
+	}
+
+	bifrostResp := geminiResp.ToResponsesBifrostResponsesResponse()
+	require.NotNil(t, bifrostResp)
+	// The neutral output describes the first candidate only.
+	require.Len(t, bifrostResp.Output, 1)
+
+	out := gemini.ToGeminiResponsesResponse(bifrostResp)
+	require.NotNil(t, out)
+	require.Len(t, out.Candidates, 2, "both candidates must reach the GenAI client")
+	require.Len(t, out.Candidates[0].Content.Parts, 1)
+	assert.Equal(t, "Red", out.Candidates[0].Content.Parts[0].Text)
+	assert.Equal(t, int32(0), out.Candidates[0].Index)
+	require.NotNil(t, out.Candidates[0].LogprobsResult)
+	assert.Equal(t, "Red", out.Candidates[0].LogprobsResult.ChosenCandidates[0].Token)
+	require.Len(t, out.Candidates[1].Content.Parts, 1)
+	assert.Equal(t, "Blue", out.Candidates[1].Content.Parts[0].Text)
+	assert.Equal(t, int32(1), out.Candidates[1].Index)
+}
+
+// Regression: when the first candidate stops on an error finish reason (SAFETY) the
+// Responses conversion fails the response early, and the further candidates must still
+// ride along so the GenAI egress returns them; a blocked first candidate does not mean
+// the others were blocked.
+func TestGenAIAdditionalCandidatesSurviveFailedFirstCandidate(t *testing.T) {
+	geminiResp := &gemini.GenerateContentResponse{
+		ModelVersion: "gemini-2.5-flash",
+		Candidates: []*gemini.Candidate{
+			{Index: 0, FinishReason: gemini.FinishReasonSafety},
+			{
+				Index:        1,
+				FinishReason: gemini.FinishReasonStop,
+				Content:      &gemini.Content{Role: "model", Parts: []*gemini.Part{{Text: "Blue"}}},
+			},
+		},
+	}
+
+	bifrostResp := geminiResp.ToResponsesBifrostResponsesResponse()
+	require.NotNil(t, bifrostResp)
+	require.NotNil(t, bifrostResp.Status)
+	assert.Equal(t, "failed", *bifrostResp.Status)
+
+	out := gemini.ToGeminiResponsesResponse(bifrostResp)
+	require.NotNil(t, out)
+	require.Len(t, out.Candidates, 2, "the candidate after a SAFETY-blocked first candidate must reach the GenAI client")
+	assert.Equal(t, gemini.FinishReasonSafety, out.Candidates[0].FinishReason)
+	require.NotNil(t, out.Candidates[1].Content)
+	require.Len(t, out.Candidates[1].Content.Parts, 1)
+	assert.Equal(t, "Blue", out.Candidates[1].Content.Parts[0].Text)
+	assert.Equal(t, int32(1), out.Candidates[1].Index)
+}
+
 // Regression: GenAI usageMetadata modality details must include tokenCount even when zero.
 // Some clients (e.g. @ai-sdk/google) validate tokenCount as required and reject missing fields.
 func TestGenAIUsageMetadata_IncludesZeroTokenCountInModalityDetails(t *testing.T) {
@@ -4541,13 +4974,15 @@ func TestNormalizeRawGenerateContentRequestForCompatibility(t *testing.T) {
 			},
 		},
 		{
-			name:  "StripsGenerationConfigCompatFields",
+			// Logprobs reach Google as sent, as they do on the typed path: Google validates the
+			// range and answers with logprobsResult, so stripping them hid both the 400 and the result.
+			name:  "KeepsLogprobsAndStripsPenalties",
 			input: `{"contents":[{"parts":[{"text":"Hi"}]}],"generationConfig":{"temperature":0.7,"responseLogprobs":true,"logprobs":5,"presencePenalty":0.5,"frequencyPenalty":0.3}}`,
 			validate: func(t *testing.T, m map[string]interface{}) {
 				gc := genConfig(m)
 				require.NotNil(t, gc)
-				assert.NotContains(t, gc, "responseLogprobs")
-				assert.NotContains(t, gc, "logprobs")
+				assert.Equal(t, true, gc["responseLogprobs"], "responseLogprobs must reach Google")
+				assert.Equal(t, float64(5), gc["logprobs"], "logprobs must reach Google unclamped")
 				assert.NotContains(t, gc, "presencePenalty")
 				assert.NotContains(t, gc, "frequencyPenalty")
 				assert.Contains(t, gc, "temperature", "valid fields must be preserved")
@@ -4586,15 +5021,15 @@ func TestNormalizeRawGenerateContentRequestForCompatibility(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := gemini.NormalizeRawGenerateContentRequestForCompatibility([]byte(tt.input))
+			result := gemini.NormalizeRawGenerateContentRequestForCompatibility(nil, []byte(tt.input), schemas.Gemini, "")
 			require.NotEmpty(t, result)
 			tt.validate(t, parseBody(t, result))
 		})
 	}
 
 	t.Run("EmptyBodyReturnsEmpty", func(t *testing.T) {
-		assert.Empty(t, gemini.NormalizeRawGenerateContentRequestForCompatibility(nil))
-		assert.Empty(t, gemini.NormalizeRawGenerateContentRequestForCompatibility([]byte{}))
+		assert.Empty(t, gemini.NormalizeRawGenerateContentRequestForCompatibility(nil, nil, schemas.Gemini, ""))
+		assert.Empty(t, gemini.NormalizeRawGenerateContentRequestForCompatibility(nil, []byte{}, schemas.Gemini, ""))
 	})
 }
 
@@ -5723,17 +6158,17 @@ func TestGoogleSearchBillingUnits(t *testing.T) {
 
 	chatQueries := func(r *gemini.GenerateContentResponse) *int {
 		u := r.ToBifrostChatResponse().Usage
-		if u == nil || u.CompletionTokensDetails == nil {
+		if u == nil || u.ToolUsage == nil {
 			return nil
 		}
-		return u.CompletionTokensDetails.NumSearchQueries
+		return schemas.Ptr(u.ToolUsage.WebSearch.NumRequests)
 	}
 	responsesQueries := func(r *gemini.GenerateContentResponse) *int {
 		u := r.ToResponsesBifrostResponsesResponse().Usage
-		if u == nil || u.OutputTokensDetails == nil {
+		if u == nil || u.ToolUsage == nil {
 			return nil
 		}
-		return u.OutputTokensDetails.NumSearchQueries
+		return schemas.Ptr(u.ToolUsage.WebSearch.NumRequests)
 	}
 
 	t.Run("gemini 3 bills per search query executed", func(t *testing.T) {
@@ -5782,9 +6217,8 @@ func TestGoogleSearchBillingUnits(t *testing.T) {
 			resps, bifrostErr, _ := chunk.ToBifrostChatCompletionStream(state)
 			require.Nil(t, bifrostErr)
 			for _, resp := range resps {
-				if resp.Usage != nil && resp.Usage.CompletionTokensDetails != nil &&
-					resp.Usage.CompletionTokensDetails.NumSearchQueries != nil {
-					billed = resp.Usage.CompletionTokensDetails.NumSearchQueries
+				if resp.Usage != nil && resp.Usage.ToolUsage != nil {
+					billed = schemas.Ptr(resp.Usage.ToolUsage.WebSearch.NumRequests)
 				}
 			}
 		}
@@ -5881,4 +6315,33 @@ func TestGenAIPartMediaResolution_SurvivesBatchConversion(t *testing.T) {
 	got := batchReq.Contents[0].Parts[0].MediaResolution
 	require.NotNil(t, got, "batch conversion must preserve per-part media resolution")
 	assert.Equal(t, "MEDIA_RESOLUTION_ULTRA_HIGH", got.Level)
+}
+
+// BenchmarkGenAIVideoPartRoundTrip measures a /genai video part through decode, Gemini → Bifrost →
+// Gemini and encode, without and with videoMetadata (the second case 400'd before it was carried).
+func BenchmarkGenAIVideoPartRoundTrip(b *testing.B) {
+	const part = `{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc","mimeType":"video/mp4"}`
+	for _, c := range []struct{ name, body string }{
+		{"no_video_metadata", `{"contents":[{"role":"user","parts":[` + part + `},{"text":"describe"}]}]}`},
+		{"video_metadata", `{"contents":[{"role":"user","parts":[` + part + `,"videoMetadata":{"startOffset":"2s","endOffset":"12s","fps":2}},{"text":"describe"}]}]}`},
+	} {
+		body := []byte(c.body)
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var req gemini.GeminiGenerationRequest
+				if err := sonic.Unmarshal(body, &req); err != nil {
+					b.Fatal(err)
+				}
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				out, err := gemini.ToGeminiResponsesRequest(nil, req.ToBifrostResponsesRequest(ctx))
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err := sonic.Marshal(out); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
