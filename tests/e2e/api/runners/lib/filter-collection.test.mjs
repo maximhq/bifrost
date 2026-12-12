@@ -44,11 +44,14 @@ const rowNames = (collection) => {
 const scratch = mkdtempSync(join(tmpdir(), "filter-collection-"));
 const partitions = {};
 let machgenRows;
+let iteracomputeRows;
 try {
   const augmented = join(scratch, "augmented.json");
   execFileSync("node", [AUGMENT, "--source", SOURCE, "--out", augmented], { stdio: "pipe" });
-  machgenRows = rowNames(JSON.parse(readFileSync(augmented, "utf8"))).filter((n) => n.includes("MachGen Provider Coverage"));
-  for (const provider of ["machgen", "minimax", "replicate", "runware", "gemini", "openai"]) {
+  const allRows = rowNames(JSON.parse(readFileSync(augmented, "utf8")));
+  machgenRows = allRows.filter((n) => n.includes("MachGen Provider Coverage"));
+  iteracomputeRows = allRows.filter((n) => n.includes("IteraCompute provider"));
+  for (const provider of ["machgen", "iteracompute", "minimax", "replicate", "runware", "gemini", "openai", "anthropic"]) {
     const out = join(scratch, `${provider}.json`);
     execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", provider], { stdio: "pipe" });
     partitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8")));
@@ -76,6 +79,55 @@ test("MachGen rows stay out of the partitions their model ids name", () => {
   for (const provider of ["minimax", "replicate", "runware"]) {
     const leaked = machgenRows.filter((n) => partitions[provider].includes(n));
     assert.deepEqual(leaked, [], `MachGen rows claimed by the ${provider} partition`);
+  }
+});
+
+test("the harness has IteraCompute rows to route", () => {
+  assert.ok(iteracomputeRows.length > 0, "no rows found in the IteraCompute provider folder");
+});
+
+test("the iteracompute partition selects every IteraCompute row", () => {
+  const missing = iteracomputeRows.filter((n) => !partitions.iteracompute.includes(n));
+  assert.deepEqual(missing, [], "IteraCompute rows dropped from the iteracompute partition");
+});
+
+test("IteraCompute rows stay out of other provider partitions", () => {
+  for (const provider of ["openai", "anthropic", "gemini"]) {
+    const leaked = iteracomputeRows.filter((n) => partitions[provider].includes(n));
+    assert.deepEqual(leaked, [], `IteraCompute rows claimed by the ${provider} partition`);
+  }
+});
+
+test("OpenAI prompt prose mentioning iteracompute stays in the openai partition", () => {
+  const scratchProse = mkdtempSync(join(tmpdir(), "filter-collection-iteracompute-prose-"));
+  try {
+    const raw = JSON.parse(readFileSync(SOURCE, "utf8"));
+    raw.item = [
+      {
+        name: "openai chat with unrelated prompt prose",
+        request: {
+          method: "POST",
+          url: { raw: "{{base_url}}/v1/chat/completions" },
+          body: {
+            mode: "raw",
+            raw: JSON.stringify({
+              model: "openai/gpt-4o-mini",
+              messages: [{ role: "user", content: "Compare OpenAI with iteracompute routing." }],
+            }),
+          },
+        },
+      },
+    ];
+    const srcPath = join(scratchProse, "source.json");
+    const openaiOut = join(scratchProse, "openai.json");
+    const iteraOut = join(scratchProse, "iteracompute.json");
+    writeFileSync(srcPath, JSON.stringify(raw));
+    execFileSync("node", [FILTER, "--source", srcPath, "--out", openaiOut, "--provider", "openai"], { stdio: "pipe" });
+    execFileSync("node", [FILTER, "--source", srcPath, "--out", iteraOut, "--provider", "iteracompute"], { stdio: "pipe" });
+    assert.deepEqual(rowNames(JSON.parse(readFileSync(openaiOut, "utf8"))), [" / openai chat with unrelated prompt prose"]);
+    assert.deepEqual(rowNames(JSON.parse(readFileSync(iteraOut, "utf8"))), []);
+  } finally {
+    rmSync(scratchProse, { recursive: true, force: true });
   }
 });
 
