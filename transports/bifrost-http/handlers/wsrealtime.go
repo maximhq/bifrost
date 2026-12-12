@@ -45,6 +45,7 @@ type WSRealtimeHandler struct {
 	handlerStore lib.HandlerStore
 	pool         *bfws.Pool
 	sessions     *bfws.SessionManager
+	calls        *realtimeCallPassthrough
 }
 
 // NewWSRealtimeHandler creates a new Realtime WebSocket handler.
@@ -57,6 +58,7 @@ func NewWSRealtimeHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfw
 		handlerStore: config,
 		pool:         pool,
 		sessions:     bfws.NewSessionManager(maxConns),
+		calls:        newRealtimeCallPassthrough(client, config),
 	}
 }
 
@@ -91,6 +93,11 @@ func (h *WSRealtimeHandler) Close() {
 
 // handleUpgrade authenticates a realtime connection before opening its provider session.
 func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
+	// The sideband of a call its provider signaled itself is relayed verbatim.
+	if h.calls.isCallSideband(ctx) {
+		h.calls.handleSideband(ctx, h.websocketUpgrader(""))
+		return
+	}
 	path := string(ctx.Path())
 	modelParam := string(ctx.QueryArgs().Peek("model"))
 	deploymentParam := string(ctx.QueryArgs().Peek("deployment"))

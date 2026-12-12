@@ -1,0 +1,1 @@
+[feat]: custom providers can opt in to realtime call passthrough (`custom_provider_config.realtime_call_passthrough`): `/v1/realtime/calls` signaling and the `call_id` sideband go to the provider verbatim [@Xytronix](https://github.com/Xytronix)
