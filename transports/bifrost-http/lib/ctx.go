@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -194,15 +195,16 @@ func ResolveSessionIDFromHeaders(headers map[string]string) string {
 }
 
 // ApplySessionTTLHeader applies an x-bf-session-ttl value to ctx: a Go
-// duration or a whole number of seconds. A value that is neither, or is not
-// positive, is ignored so the default session TTL applies. HTTP requests and
-// WebSocket session setup both read the header through this function.
+// duration or a whole number of seconds. A value that is neither, is not
+// positive, or is more seconds than a duration holds is ignored so the default
+// session TTL applies. HTTP requests and WebSocket session setup both read the
+// header through this function.
 func ApplySessionTTLHeader(ctx *schemas.BifrostContext, value string) {
 	value = strings.TrimSpace(value)
 	ttl, err := time.ParseDuration(value)
 	if err != nil {
-		seconds, parseErr := strconv.Atoi(value)
-		if parseErr != nil || seconds <= 0 {
+		seconds, parseErr := strconv.ParseInt(value, 10, 64)
+		if parseErr != nil || seconds <= 0 || seconds > int64(math.MaxInt64/time.Second) {
 			return
 		}
 		ttl = time.Duration(seconds) * time.Second
