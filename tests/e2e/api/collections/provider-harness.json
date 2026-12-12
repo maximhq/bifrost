@@ -392561,8 +392561,8 @@
       ]
     },
     {
-      "name": "451. Bedrock Responses tool_choice none reaches Claude with the tools kept (bedrock tool choice none mock) - #11064",
-      "description": "Bedrock Converse has no typed toolChoice \"none\", so a Responses request that asks for tool_choice none used to keep its tools and lose the instruction, leaving Claude on the default auto and free to call a tool again on a turn meant to summarize earlier results. The fix carries {\"type\":\"none\"} through additionalModelRequestFields for Anthropic models and leaves toolConfig.tools in place, since replaying earlier toolUse/toolResult blocks needs those definitions. The typed toolConfig.toolChoice has no \"none\" member and must stay unset. Local fixture only: run tests/e2e/api/runners/bedrock-endpoint-fixture.mjs --app-dir <dir>, start Bifrost against that directory, and set bedrockEndpointFixture=1; every case is skipped otherwise. The cases read the Converse body the gateway built from extra_fields.raw_request, so they need no live AWS call. Case 451.1 pins a plain tools plus tool_choice none request; case 451.2 pins the replay shape with an earlier function_call and function_call_output in the history.",
+      "name": "452. Bedrock Responses tool_choice none reaches Claude with the tools kept (bedrock tool choice none mock) - #11064",
+      "description": "Bedrock Converse has no typed toolChoice \"none\", so a Responses request that asks for tool_choice none used to keep its tools and lose the instruction, leaving Claude on the default auto and free to call a tool again on a turn meant to summarize earlier results. The fix carries {\"type\":\"none\"} through additionalModelRequestFields for Anthropic models and leaves toolConfig.tools in place, since replaying earlier toolUse/toolResult blocks needs those definitions. The typed toolConfig.toolChoice has no \"none\" member and must stay unset. Local fixture only: run tests/e2e/api/runners/bedrock-endpoint-fixture.mjs --app-dir <dir>, start Bifrost against that directory, and set bedrockEndpointFixture=1; every case is skipped otherwise. The cases read the Converse body the gateway built from extra_fields.raw_request, so they need no live AWS call. Case 452.1 pins a plain tools plus tool_choice none request; case 452.2 pins the replay shape with an earlier function_call and function_call_output in the history.",
       "event": [
         {
           "listen": "prerequest",
@@ -392608,7 +392608,7 @@
       ],
       "item": [
         {
-          "name": "451.1 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice none keeps the tool spec - #11064",
+          "name": "452.1 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice none keeps the tool spec - #11064",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/v1/responses",
@@ -392619,7 +392619,7 @@
           }
         },
         {
-          "name": "451.2 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool history replay with tool_choice none - #11064",
+          "name": "452.2 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool history replay with tool_choice none - #11064",
           "request": {
             "method": "POST",
             "url": "{{baseUrl}}/v1/responses",
