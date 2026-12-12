@@ -298,6 +298,21 @@ func TestSpeechSessionReaderStopsAfterPongRefresh(t *testing.T) {
 	}
 }
 
+func TestSpeechSessionOpenFailureOnDisconnect(t *testing.T) {
+	ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+	cancel()
+	pool := bfws.NewPool(&schemas.WSPoolConfig{})
+	defer pool.Close()
+	handler := &WSSpeechSessionHandler{config: libtest.FileOnly(t, &lib.Config{}, nil, nil), pool: pool}
+	_, interrupted := handler.dialer(schemas.Gnani, schemas.Key{})(ctx, "wss://example.invalid", nil)
+	require.NotNil(t, interrupted)
+	require.Nil(t, speechSessionOpenFailure(ctx, interrupted))
+
+	invalid := newRealtimeWireBifrostError(400, "invalid_request_error", "a Timbre voice is required")
+	require.Same(t, invalid, speechSessionOpenFailure(ctx, invalid))
+	require.Nil(t, speechSessionOpenFailure(ctx, nil))
+}
+
 func TestSpeechSessionOpenErrorRouting(t *testing.T) {
 	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}),
 		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Gnani: {}},

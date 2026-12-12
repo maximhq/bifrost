@@ -186,14 +186,16 @@ func (h *WSSpeechSessionHandler) serve(clientConn *realtimeClientConn, preReqCtx
 		clientConn.writeRealtimeError(failure)
 		return
 	}
-	if ctx.Err() != nil {
-		return // The client disconnected during the upgrade.
-	}
 	routing := schemas.BuildRoutingInfo(ctx, req.Provider, req.Model, key)
-	if bifrostErr != nil {
-		bifrostErr.ExtraFields.RequestType = schemas.SpeechStreamRequest
-		bifrostErr.PopulateRoutingInfo(routing)
-		failure = bifrostErr
+	failure = speechSessionOpenFailure(ctx, bifrostErr)
+	if failure != nil {
+		failure.ExtraFields.RequestType = schemas.SpeechStreamRequest
+		failure.PopulateRoutingInfo(routing)
+	}
+	if ctx.Err() != nil {
+		return // Settle any independent provider error without writing to a closed client.
+	}
+	if failure != nil {
 		clientConn.writeRealtimeError(failure)
 		return
 	}
@@ -258,6 +260,15 @@ func (h *WSSpeechSessionHandler) noIncrementalSpeechMessage(providerKey schemas.
 	return message + "; it is available for " + strings.Join(capable, ", ")
 }
 
+// A client disconnect interrupts the handshake. Ignore only the error caused
+// by that cancellation, even if a provider validation error raced the close.
+func speechSessionOpenFailure(ctx context.Context, failure *schemas.BifrostError) *schemas.BifrostError {
+	if ctx.Err() != nil && failure != nil && failure.Error != nil && errors.Is(failure.Error.Error, ctx.Err()) {
+		return nil
+	}
+	return failure
+}
+
 // dialer opens a provider connection through the pool, which counts it and applies the provider's proxy.
 func (h *WSSpeechSessionHandler) dialer(providerKey schemas.ModelProvider, key schemas.Key) schemas.SpeechSessionDialer {
 	var proxyConfig *schemas.ProxyConfig
@@ -271,7 +282,11 @@ func (h *WSSpeechSessionHandler) dialer(providerKey schemas.ModelProvider, key s
 			if ctx.Err() == nil {
 				logger.Warn("speech session dial failed: %v", err)
 			}
-			return nil, newRealtimeWireBifrostError(502, "server_error", "failed to open the speech session at the provider")
+			failure := newRealtimeWireBifrostError(502, "server_error", "failed to open the speech session at the provider")
+			if errors.Is(err, context.Canceled) {
+				failure.Error.Error = context.Canceled
+			}
+			return nil, failure
 		}
 		return &speechSessionUpstream{UpstreamConn: upstream, pool: h.pool}, nil
 	}
