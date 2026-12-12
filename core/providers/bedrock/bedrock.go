@@ -4017,11 +4017,7 @@ func (provider *BedrockProvider) BatchRetrieve(ctx *schemas.BifrostContext, keys
 			// Fetch manifest to get record counts (only available after job starts processing)
 			manifest := provider.fetchBatchManifest(ctx, key, region, outputURI)
 			if manifest != nil {
-				result.RequestCounts = schemas.BatchRequestCounts{
-					Total:     manifest.TotalRecordCount,
-					Completed: manifest.ProcessedRecordCount - manifest.ErrorRecordCount,
-					Failed:    manifest.ErrorRecordCount,
-				}
+				result.RequestCounts = toBifrostBatchRequestCounts(bedrockResp.Status, manifest)
 			}
 		}
 
