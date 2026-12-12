@@ -379,10 +379,6 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 		if p.event != nil || writing != nil {
 			reads = nil
 		}
-		commands := s.commands
-		if afterEvent != nil {
-			commands = nil
-		}
 		select {
 		case <-s.ctx.Done():
 			return
@@ -436,7 +432,7 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 				s.failure.Store(providerUtils.NewBifrostOperationError(err.Error(), err))
 				return
 			}
-		case cmd := <-commands:
+		case cmd := <-s.commands:
 			var err error
 			switch {
 			case cmd.kind == schemas.SpeechSessionEventCancel:
@@ -451,6 +447,8 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 				p.queue, p.text = nil, nil
 				cancelled := &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventCancelled, Segment: last}
 				if p.event != nil && (p.event.Type == schemas.SpeechSessionEventSegmentDone || p.event.Type == schemas.SpeechSessionEventCancelled) {
+					// One pending notification covers all segments dropped through
+					// the latest cancel, even if the reader is still draining a completion.
 					afterEvent = cancelled
 				} else {
 					p.event = cancelled

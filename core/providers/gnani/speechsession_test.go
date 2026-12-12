@@ -136,26 +136,29 @@ func TestTimbreSessionSegments(t *testing.T) {
 	require.Nil(t, s.Err())
 }
 func TestTimbreSessionCancelAndRedial(t *testing.T) {
-	old, next := newTimbreSocket(), newTimbreSocket()
-	s := timbreSessionFor(t, old, next)
-	require.NoError(t, s.SendText("old"))
-	require.NoError(t, s.Flush())
-	old.written(t)
-	old.complete() // hold the old audio by not reading Events
-	require.NoError(t, s.Cancel())
-	require.Equal(t, 1, timbreNext(t, s, schemas.SpeechSessionEventCancelled).Segment)
-	require.NoError(t, s.SendText("new"))
-	require.NoError(t, s.Flush())
-	require.Equal(t, "new", next.written(t).Get("text").Str)
-	next.complete()
-	require.Equal(t, 2, timbreNext(t, s, schemas.SpeechSessionEventAudioDelta).Segment)
-	require.Equal(t, 2, timbreNext(t, s, schemas.SpeechSessionEventSegmentDone).Segment)
-	require.NoError(t, s.End())
-	timbreNext(t, s, schemas.SpeechSessionEventAudioDone)
-	for _, socket := range []*timbreSocket{old, next} {
-		// Both readers have already delivered audio by this point.
-		require.EqualValues(t, (2<<20)+(16<<10), <-socket.firstRead)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		old, next := newTimbreSocket(), newTimbreSocket()
+		s := timbreSessionFor(t, old, next)
+		require.NoError(t, s.SendText("old"))
+		require.NoError(t, s.Flush())
+		old.written(t)
+		old.complete()
+		synctest.Wait() // The worker holds the old delta until Events is read.
+		require.NoError(t, s.Cancel())
+		require.Equal(t, 1, timbreNext(t, s, schemas.SpeechSessionEventCancelled).Segment)
+		require.NoError(t, s.SendText("new"))
+		require.NoError(t, s.Flush())
+		require.Equal(t, "new", next.written(t).Get("text").Str)
+		next.complete()
+		require.Equal(t, 2, timbreNext(t, s, schemas.SpeechSessionEventAudioDelta).Segment)
+		require.Equal(t, 2, timbreNext(t, s, schemas.SpeechSessionEventSegmentDone).Segment)
+		require.NoError(t, s.End())
+		timbreNext(t, s, schemas.SpeechSessionEventAudioDone)
+		for _, socket := range []*timbreSocket{old, next} {
+			// Both readers have already delivered audio by this point.
+			require.EqualValues(t, (2<<20)+(16<<10), <-socket.firstRead)
+		}
+	})
 }
 func TestTimbreSessionCancelBeforeFlush(t *testing.T) {
 	socket := newTimbreSocket()
@@ -290,8 +293,23 @@ func TestTimbreCancelPreservesCompletedSegment(t *testing.T) {
 		timbreNext(t, s, schemas.SpeechSessionEventAudioDelta)
 		synctest.Wait() // The completion is waiting for the client.
 		require.NoError(t, s.Cancel())
+		// Cancels must take effect even while nobody is draining Events.
+		done := make(chan error, 1)
+		go func() {
+			if err := s.SendText("discard this too"); err != nil {
+				done <- err
+				return
+			}
+			done <- s.Cancel()
+		}()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("cancel blocked behind the unread segment completion")
+		}
 		require.Equal(t, 1, timbreNext(t, s, schemas.SpeechSessionEventSegmentDone).Segment)
-		require.Equal(t, 2, timbreNext(t, s, schemas.SpeechSessionEventCancelled).Segment)
+		require.Equal(t, 3, timbreNext(t, s, schemas.SpeechSessionEventCancelled).Segment)
 		require.NoError(t, s.End())
 		timbreNext(t, s, schemas.SpeechSessionEventAudioDone)
 	})
