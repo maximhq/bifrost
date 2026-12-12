@@ -1,3 +1,4 @@
+[fix]: adapt MCP structured results to the caller's version [@Sachin-nsk](https://github.com/Sachin-nsk)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security

@@ -8740,6 +8740,53 @@ const EP65 = folder("EP-65 Rich results unchanged through /mcp", `Setup: ${MEDIA
   deleteClient("EP-65", "ep65-c"),
 ]);
 
+// Before 2026-07-28 structuredContent is an object and an output schema has type "object"; from 2026-07-28 on both can
+// be anything. alpha's tools cover an object, an array beside the same JSON as text, and an array with no text.
+const BRANCHES = [{ name: "main" }, { name: "dev" }];
+const NULLABLE_LIST = { type: ["null", "array"] };
+const SHAPE_TOOLS = [
+  { name: "get_me", outputSchema: { type: "object" }, reply: { content: [{ type: "text", text: "{\"login\":\"octo\"}" }], structuredContent: { login: "octo" } } },
+  { name: "list_branches", outputSchema: NULLABLE_LIST, reply: { content: [{ type: "text", text: JSON.stringify(BRANCHES) }], structuredContent: BRANCHES } },
+  { name: "list_tags", outputSchema: NULLABLE_LIST, reply: { content: [], structuredContent: ["v1"] } },
+];
+// schemaTypesAre checks each tool's output schema type, null for a tool listed with no output schema.
+const schemaTypesAre = (want) => A.custom(`output schema types are ${displayLit(want)}`, [LISTED,
+  "var tools = pm.response.json().result.tools;",
+  `var got = ${lit(SHAPE_TOOLS.map((t) => t.name))}.map(function (name) { var t = listed(tools, 'alpha-' + name) || {}; return t.outputSchema === undefined ? null : t.outputSchema.type; });`,
+  `pm.expect(got, 'body: ' + pm.response.text()).to.eql(${lit(want)});`,
+]);
+// shapedResult checks the text blocks and structuredContent exactly; structured undefined means the field is absent.
+const shapedResult = (texts, structured) => A.custom(`text ${displayLit(texts)}, ${structured === undefined ? "no structuredContent" : `structuredContent ${displayLit(structured)}`}`, [
+  "var r = pm.response.json().result;",
+  `pm.expect(r.content, 'body: ' + pm.response.text()).to.eql(${lit(texts.map((text) => ({ type: "text", text })))});`,
+  structured === undefined ? "pm.expect(r, 'body: ' + pm.response.text()).to.not.have.property('structuredContent');" : `pm.expect(r.structuredContent).to.eql(${lit(structured)});`,
+  "pm.expect(r.isError || false).to.equal(false);",
+]);
+const EP90 = folder("EP-90 structuredContent and output schemas fit the caller's protocol version", `Setup: alpha, speaking 2026-07-28, serves get_me (output schema type object, structuredContent {login}), list_branches (type ["null","array"], an array beside the same JSON as text) and list_tags (the same type, an array and no text); client ep90-c on alpha, tools_to_execute ["*"], no version cap; anonymous callers on 2025-06-18, 2025-11-25 and then 2026-07-28, on /mcp and on alpha's own slug.`, [
+  ...metaServer("EP-90", SHAPE_TOOLS),
+  setVersions("EP-90", "alpha", ALL_VERSIONS),
+  createClient("EP-90", stickyOn("ep90-c", "alpha", "alpha", { endpoint_slug: "ep90" }), "setup: create the client"),
+  ...["/mcp", "/mcp/ep90"].flatMap((path) => [
+    ...["2025-06-18", "2025-11-25"].flatMap((version) => {
+      const opts = (asserts) => ({ path, headers: [MCP_ACCEPT, { key: "MCP-Protocol-Version", value: version }], asserts: [A.status(200), ...asserts] });
+      return [
+        rpc("EP-90", `${path}: initialize on ${version}`, init(version), opts([A.custom(`protocolVersion is ${version}`, [`pm.expect(pm.response.json().result.protocolVersion, 'body: ' + pm.response.text()).to.equal(${lit(version)});`])])),
+        rpc("EP-90", `${path}: tools/list on ${version} keeps only the object output schema`, listMsg, opts([schemaTypesAre(["object", null, null])])),
+        rpc("EP-90", `${path}: tools/call alpha-get_me on ${version} keeps its object`, call("alpha-get_me"), opts([shapedResult(["{\"login\":\"octo\"}"], { login: "octo" })])),
+        rpc("EP-90", `${path}: tools/call alpha-list_branches on ${version} is its text alone`, call("alpha-list_branches"), opts([shapedResult([JSON.stringify(BRANCHES)])])),
+        rpc("EP-90", `${path}: tools/call alpha-list_tags on ${version} gets the array as text`, call("alpha-list_tags"), opts([shapedResult(["[\"v1\"]"])])),
+      ];
+    }),
+    ...[
+      ["tools/list keeps every output schema", "tools/list", {}, schemaTypesAre(["object", NULLABLE_LIST.type, NULLABLE_LIST.type])],
+      ["tools/call alpha-list_branches is unchanged", "tools/call", { name: "alpha-list_branches", arguments: {} }, shapedResult([JSON.stringify(BRANCHES)], BRANCHES)],
+      ["tools/call alpha-list_tags is unchanged", "tools/call", { name: "alpha-list_tags", arguments: {} }, shapedResult([], ["v1"])],
+    ].map(([title, method, params, assert]) => rpc("EP-90", `${path}: ${title} on 2026-07-28`, modernMsg(method, params), { path, headers: modernHeaders(method, params.name), asserts: [A.status(200), assert] })),
+  ]),
+  execTool("EP-90", "execute alpha-list_branches answers its text", "alpha-list_branches", [A.status(200), contentIs(JSON.stringify(BRANCHES))]),
+  deleteClient("EP-90", "ep90-c"),
+]);
+
 const MEDIA_FLAT = ["see attached", placeholder("image/png"), placeholder("audio/mp3"), "the notes", placeholder("image/png"), placeholder("application/pdf report.pdf"), LINK_TEXT].join("\n");
 const MEDIA_ANTHROPIC = [
   { type: "text", text: "see attached" },
@@ -15252,7 +15299,7 @@ const collection = {
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
-    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
+    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, EP90, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),

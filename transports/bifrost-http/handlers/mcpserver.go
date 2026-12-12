@@ -5,6 +5,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -424,6 +425,7 @@ func (h *MCPServerHandler) setInstructions(ctx context.Context, field *string) {
 func (h *MCPServerHandler) buildServer() *server.MCPServer {
 	hooks := &server.Hooks{}
 	hooks.AddAfterListTools(h.narrowListedTools)
+	hooks.AddAfterListTools(dropNonObjectOutputSchemas)
 	hooks.AddBeforeCallTool(h.resolveCallToolName)
 	hooks.AddAfterInitialize(h.forwardServerInstructions)
 	hooks.AddAfterInitialize(h.capInitializeVersion)
@@ -458,7 +460,7 @@ func (h *MCPServerHandler) serverTools(availableTools []schemas.ChatTool) ([]ser
 
 		// Capture tool name for closure
 		toolName := tool.Function.Name
-		declaresOutputSchema := tool.MCP != nil && len(tool.MCP.OutputSchema) > 0
+		outputSchema := declaredOutputSchema(tool)
 
 		handler := func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			index, perCaller := h.toolIndex.Load(), h.perCaller.Load()
@@ -469,7 +471,7 @@ func (h *MCPServerHandler) serverTools(availableTools []schemas.ChatTool) ([]ser
 				// This tool holds the name the caller's placeholder would; check the caller as it does.
 				return h.perCallerToolHandler(toolName, false)(ctx, request)
 			}
-			return h.runTool(ctx, toolName, declaresOutputSchema, request), nil
+			return h.runTool(ctx, toolName, outputSchema, request), nil
 		}
 		_, aggregateMeta := toolMeta(tool)
 		index = indexTool(index, tool, aggregateMeta)
@@ -478,9 +480,10 @@ func (h *MCPServerHandler) serverTools(availableTools []schemas.ChatTool) ([]ser
 	return tools, index
 }
 
-// runTool executes toolName through Bifrost as the caller on ctx and answers with its result. A
+// runTool executes toolName through Bifrost as the caller on ctx and answers with its result, in the
+// form the caller's protocol version allows. outputSchema is the one the tool declares, if any. A
 // failure is a tool result too, the sign-in prompt included.
-func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, declaresOutputSchema bool, request mcp.CallToolRequest) *mcp.CallToolResult {
+func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, outputSchema json.RawMessage, request mcp.CallToolRequest) *mcp.CallToolResult {
 	logger.Debug("[mcp-server] tool handler start tool=%q arg_count=%d", toolName, len(request.GetArguments()))
 	// Convert to Bifrost tool call format
 	toolCallType := "function"
@@ -511,7 +514,7 @@ func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, declare
 	}
 	logger.Debug("[mcp-server] tool handler success tool=%q", toolName)
 
-	result := gatewayToolResult(toolMessage, declaresOutputSchema)
+	result := gatewayToolResult(toolMessage, outputSchema, anyStructuredContentAllowed(ctx))
 	if result.NeedsInput() {
 		// The caller's retry names this call, so its rounds share one id in the MCP logs.
 		result.RequestState = coremcp.WrapRoundTripState(coremcp.CallRoundTripID(ctx), result.RequestState)
@@ -579,9 +582,73 @@ func gatewayTool(tool schemas.ChatTool) mcp.Tool {
 	return serverTool
 }
 
+// anyStructuredContentAllowed reports whether the caller's protocol version lets structuredContent be any
+// JSON value and an output schema have any type. Before 2026-07-28 both are objects only. A request that
+// names no version comes from an older caller: the gateway keeps no session, and every 2026-07-28 request
+// names its own.
+func anyStructuredContentAllowed(ctx context.Context) bool {
+	return mcp.IsModernProtocol(server.RequestProtocolVersion(ctx))
+}
+
+// declaredOutputSchema is the output schema tool declares, nil when it declares none.
+func declaredOutputSchema(tool schemas.ChatTool) json.RawMessage {
+	if tool.MCP == nil {
+		return nil
+	}
+	return tool.MCP.OutputSchema
+}
+
+// isObjectSchema reports whether schema has type "object", the only output schema type before 2026-07-28.
+func isObjectSchema(schema json.RawMessage) bool {
+	return gjson.GetBytes(schema, "type").Str == "object"
+}
+
+// dropNonObjectOutputSchemas leaves the output schemas a caller before 2026-07-28 cannot accept out of its
+// tools/list answer. It runs after narrowListedTools, so it covers the caller's own tools too, and edits
+// mcp-go's per-request copy.
+func dropNonObjectOutputSchemas(ctx context.Context, _ any, _ *mcp.ListToolsRequest, result *mcp.ListToolsResult) {
+	if result == nil || anyStructuredContentAllowed(ctx) {
+		return
+	}
+	for i := range result.Tools {
+		if schema := result.Tools[i].RawOutputSchema; len(schema) > 0 && !isObjectSchema(schema) {
+			result.Tools[i].RawOutputSchema = nil
+		}
+	}
+}
+
+// dropNonObjectStructuredContent leaves structuredContent out of result unless it is a JSON object. MCP
+// asks servers to send the same JSON as text; when the result has no text, it is added here, so the
+// caller still gets the data. The content slice is the upstream's, so it is never appended to in place.
+func dropNonObjectStructuredContent(result *mcp.CallToolResult) {
+	structured := bytes.TrimSpace(result.RawStructuredContent)
+	if len(structured) == 0 {
+		switch result.StructuredContent.(type) {
+		case nil, map[string]any:
+			return
+		}
+		var err error
+		if structured, err = schemas.MarshalSorted(result.StructuredContent); err != nil {
+			return
+		}
+	}
+	if bytes.HasPrefix(structured, []byte("{")) {
+		return
+	}
+	result.StructuredContent, result.RawStructuredContent = nil, nil
+	hasText := slices.ContainsFunc(result.Content, func(item mcp.Content) bool {
+		text, ok := coremcp.ContentValue(item).(mcp.TextContent)
+		return ok && text.Text != ""
+	})
+	if !hasText {
+		result.Content = append(slices.Clip(result.Content), mcp.NewTextContent(string(structured)))
+	}
+}
+
 // gatewayToolResult is what /mcp answers for a tool message: the upstream's own result while no plugin
 // has rewritten the message, else a result rebuilt from it. isError always follows the message.
-func gatewayToolResult(message *schemas.ChatMessage, declaresOutputSchema bool) *mcp.CallToolResult {
+// structuredContent other than an object is sent only when anyStructured is set.
+func gatewayToolResult(message *schemas.ChatMessage, outputSchema json.RawMessage, anyStructured bool) *mcp.CallToolResult {
 	if message == nil {
 		return mcp.NewToolResultText("")
 	}
@@ -589,6 +656,9 @@ func gatewayToolResult(message *schemas.ChatMessage, declaresOutputSchema bool) 
 	if upstream := message.ChatToolMessage.MCPResult(message.Content); upstream != nil {
 		result := *upstream
 		result.IsError = isError
+		if !anyStructured {
+			dropNonObjectStructuredContent(&result)
+		}
 		return &result
 	}
 	result := &mcp.CallToolResult{IsError: isError, Content: []mcp.Content{}}
@@ -605,17 +675,26 @@ func gatewayToolResult(message *schemas.ChatMessage, declaresOutputSchema bool) 
 	}
 	// A tool declaring an output schema must return structured content; a rebuilt result carries it
 	// in its JSON text (the form MCP asks servers to mirror it in).
-	if declaresOutputSchema && !isError {
+	if len(outputSchema) > 0 && !isError {
 		var text strings.Builder
 		for _, content := range result.Content {
 			if textContent, ok := content.(mcp.TextContent); ok {
 				text.WriteString(textContent.Text)
 			}
 		}
-		var structured map[string]any
-		if sonic.UnmarshalString(text.String(), &structured) == nil && structured != nil {
+		var structured any
+		isJSON := sonic.UnmarshalString(text.String(), &structured) == nil
+		_, isObject := structured.(map[string]any)
+		objectOnly := isObjectSchema(outputSchema)
+		switch {
+		case isJSON && (isObject || anyStructured && !objectOnly):
 			result.StructuredContent = structured
-		} else {
+			if structured == nil {
+				result.RawStructuredContent = json.RawMessage("null") // a nil StructuredContent alone is not sent
+			}
+		case !anyStructured && !objectOnly:
+			// tools/list gave this caller no output schema, so the text alone is a valid result.
+		default:
 			// A success must carry what the schema promises; the upstream's own would undo the rewrite.
 			result.IsError = true
 			result.Content = append(result.Content, mcp.NewTextContent("This result was changed after the tool ran and no longer matches the tool's output schema."))

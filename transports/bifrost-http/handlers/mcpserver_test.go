@@ -1459,6 +1459,182 @@ func TestMCPGateway_ToolMetadataAndResultFidelity(t *testing.T) {
 	}
 }
 
+// structuredTool is a tool of structuredToolManager: the output schema it declares and the result its
+// server sent, both as JSON.
+type structuredTool struct{ schema, result string }
+
+// structuredToolManager serves structuredTools by name. With {"rewrite": "<text>"} a plugin is taken to
+// have replaced the answer's text.
+type structuredToolManager struct {
+	fakeInstructionsToolManager
+	tools   map[string]structuredTool
+	results map[string]*mcp.CallToolResult // parsed once, so callers on every version share them
+}
+
+func newStructuredToolManager(t testing.TB, tools map[string]structuredTool) *structuredToolManager {
+	t.Helper()
+	s := &structuredToolManager{tools: tools, results: map[string]*mcp.CallToolResult{}}
+	for name, tool := range tools {
+		s.results[name] = &mcp.CallToolResult{}
+		require.NoError(t, json.Unmarshal([]byte(tool.result), s.results[name]))
+	}
+	return s
+}
+
+func (s *structuredToolManager) GetAvailableMCPTools(context.Context) []schemas.ChatTool {
+	tools := make([]schemas.ChatTool, 0, len(s.tools))
+	for name, tool := range s.tools {
+		tools = append(tools, schemas.ChatTool{
+			Type:     schemas.ChatToolTypeFunction,
+			Function: &schemas.ChatToolFunction{Name: name},
+			MCP:      &schemas.MCPToolMetadata{OutputSchema: json.RawMessage(tool.schema)},
+		})
+	}
+	return tools
+}
+
+func (s *structuredToolManager) ExecuteChatMCPTool(_ context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+	upstream := s.results[*call.Function.Name]
+	text := "upstream text"
+	content := &schemas.ChatMessageContent{ContentStr: &text}
+	toolMessage := &schemas.ChatToolMessage{ToolCallID: call.ID, IsError: &upstream.IsError}
+	toolMessage.SetMCPResult(upstream, content)
+	if rewrite := gjson.Get(call.Function.Arguments, "rewrite"); rewrite.Exists() {
+		content.ContentStr = schemas.Ptr(rewrite.Str)
+	}
+	return &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: content, ChatToolMessage: toolMessage}, nil
+}
+
+// gatewayClient connects to the gateway at baseURL on version.
+func gatewayClient(t testing.TB, baseURL, version string) *client.Client {
+	t.Helper()
+	tr, err := transport.NewStreamableHTTP(baseURL + "/mcp")
+	require.NoError(t, err)
+	c := client.NewClient(tr, client.WithProtocolVersion(version))
+	require.NoError(t, c.Start(context.Background()))
+	t.Cleanup(func() { _ = c.Close() })
+	init := mcp.InitializeRequest{}
+	init.Params.ProtocolVersion = version
+	_, err = c.Initialize(context.Background(), init)
+	require.NoError(t, err)
+	return c
+}
+
+// Before 2026-07-28 structuredContent is an object and an output schema has type "object", so callers on
+// those versions get any other value as text only, and no other schema. 2026-07-28 callers get both as the
+// upstream sent them, including after an older caller was served the same result.
+func TestMCPGateway_StructuredContentFitsCallersVersion(t *testing.T) {
+	const object, list, nullableList = `{"type":"object"}`, `{"type":"array"}`, `{"type":["null","array"]}`
+	const mismatch = "This result was changed after the tool ran and no longer matches the tool's output schema."
+	cases := []struct {
+		name                 string
+		tool                 structuredTool
+		rewrite              string   // the text a plugin replaced the answer with
+		legacy, modern       string   // structuredContent as sent; "" when there is none
+		legacyText           []string // the text blocks legacy callers get
+		modernText           []string // nil when the same
+		legacyErr, modernErr bool     // isError for legacy and for modern callers
+	}{
+		{name: "object", tool: structuredTool{object, `{"content":[{"type":"text","text":"t"}],"structuredContent":{"v":1}}`}, legacy: `{"v":1}`, modern: `{"v":1}`, legacyText: []string{"t"}},
+		{name: "none", tool: structuredTool{object, `{"content":[{"type":"text","text":"t"}]}`}, legacyText: []string{"t"}},
+		{name: "array", tool: structuredTool{nullableList, `{"content":[{"type":"text","text":"[1]"}],"structuredContent":[1]}`}, modern: `[1]`, legacyText: []string{"[1]"}},
+		{name: "number", tool: structuredTool{`{"type":"number"}`, `{"content":[{"type":"text","text":"3"}],"structuredContent":3}`}, modern: `3`, legacyText: []string{"3"}},
+		{name: "string", tool: structuredTool{`{"type":"string"}`, `{"content":[{"type":"text","text":"s"}],"structuredContent":"s"}`}, modern: `"s"`, legacyText: []string{"s"}},
+		{name: "null", tool: structuredTool{nullableList, `{"content":[{"type":"text","text":"null"}],"structuredContent":null}`}, modern: `null`, legacyText: []string{"null"}},
+		{name: "failed", tool: structuredTool{list, `{"content":[{"type":"text","text":"t"}],"structuredContent":["e"],"isError":true}`}, modern: `["e"]`, legacyText: []string{"t"}, legacyErr: true, modernErr: true},
+		{name: "array_without_text", tool: structuredTool{list, `{"content":[],"structuredContent":[9007199254740993]}`}, modern: `[9007199254740993]`, legacyText: []string{"[9007199254740993]"}, modernText: []string{}},
+		{name: "array_beside_image", tool: structuredTool{list, `{"content":[{"type":"image","data":"QUJD","mimeType":"image/png"}],"structuredContent":[1]}`}, modern: `[1]`, legacyText: []string{"[1]"}, modernText: []string{}},
+
+		// A rewritten result is rebuilt from its text.
+		{name: "rewritten_object", tool: structuredTool{object, `{"content":[],"structuredContent":{"v":1}}`}, rewrite: `{"v":2}`, legacy: `{"v":2}`, modern: `{"v":2}`, legacyText: []string{`{"v":2}`}},
+		{name: "rewritten_array", tool: structuredTool{list, `{"content":[],"structuredContent":[1]}`}, rewrite: `[2]`, modern: `[2]`, legacyText: []string{`[2]`}},
+		{name: "rewritten_null", tool: structuredTool{nullableList, `{"content":[],"structuredContent":[1]}`}, rewrite: `null`, modern: `null`, legacyText: []string{`null`}},
+		// An array does not fit an object schema on any version.
+		{name: "rewritten_object_to_array", tool: structuredTool{object, `{"content":[],"structuredContent":{"v":1}}`}, rewrite: `[2]`, legacyText: []string{`[2]`, mismatch}, legacyErr: true, modernErr: true},
+		// Text that is not JSON breaks the schema 2026-07-28 callers were listed; older ones were listed none.
+		{name: "rewritten_array_to_plain", tool: structuredTool{list, `{"content":[],"structuredContent":[1]}`}, rewrite: "[redacted]", legacyText: []string{"[redacted]"}, modernText: []string{"[redacted]", mismatch}, modernErr: true},
+	}
+	tools := make(map[string]structuredTool, len(cases))
+	for _, tc := range cases {
+		tools[tc.name] = tc.tool
+	}
+	h, err := NewMCPServerHandler(context.Background(), libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}), newStructuredToolManager(t, tools), nil, nil)
+	require.NoError(t, err)
+	baseURL := startGateway(t, h)
+	for _, version := range []string{mcp.ProtocolVersion20250618, mcp.ProtocolVersion20251125, mcp.ProtocolVersion20260728} {
+		t.Run(version, func(t *testing.T) {
+			c, modern := gatewayClient(t, baseURL, version), mcp.IsModernProtocol(version)
+			listed, err := c.ListTools(context.Background(), mcp.ListToolsRequest{})
+			require.NoError(t, err)
+			require.Len(t, listed.Tools, len(cases))
+			schema := make(map[string]mcp.ToolOutputSchema, len(listed.Tools))
+			for _, tool := range listed.Tools {
+				schema[tool.Name] = tool.OutputSchema
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					if modern || tc.tool.schema == object {
+						var want mcp.ToolOutputSchema
+						require.NoError(t, json.Unmarshal([]byte(tc.tool.schema), &want))
+						assert.Equal(t, want, schema[tc.name], "output schema")
+					} else {
+						assert.Zero(t, schema[tc.name], "no output schema")
+					}
+
+					call := mcp.CallToolRequest{}
+					call.Params.Name = tc.name
+					if tc.rewrite != "" {
+						call.Params.Arguments = map[string]any{"rewrite": tc.rewrite}
+					}
+					result, err := c.CallTool(context.Background(), call)
+					require.NoError(t, err)
+					structured, texts, isError := tc.legacy, tc.legacyText, tc.legacyErr
+					if modern {
+						structured, isError = tc.modern, tc.modernErr
+						if tc.modernText != nil {
+							texts = tc.modernText
+						}
+					}
+					assert.Equal(t, structured, string(result.RawStructuredContent), "structuredContent")
+					assert.Equal(t, isError, result.IsError, "isError")
+					got := []string{}
+					for _, item := range result.Content {
+						if text, ok := item.(mcp.TextContent); ok {
+							got = append(got, text.Text)
+						}
+					}
+					assert.Equal(t, texts, got, "text blocks")
+				})
+			}
+		})
+	}
+}
+
+// A caller's own tool is listed by the same rule as a shared one: its output schema reaches a caller
+// before 2026-07-28 only when its type is "object".
+func TestMCPGateway_CallersOwnOutputSchemaFitsVersion(t *testing.T) {
+	h, _, _ := newPerCallerGatewayHandler(t)
+	modern := map[string]any{"_meta": map[string]any{
+		mcp.MetaKeyProtocolVersion: mcp.ProtocolVersion20260728, mcp.MetaKeyClientCapabilities: map[string]any{},
+	}}
+	for _, tc := range []struct {
+		caller, legacy, modern string
+	}{
+		{"alice", `{"type":"object"}`, `{"type":"object"}`},
+		{"hugo", "", `{"type":"array"}`},
+	} {
+		for name, params := range map[string]map[string]any{"legacy": {}, "modern": modern} {
+			want := tc.legacy
+			if name == "modern" {
+				want = tc.modern
+			}
+			listed, rpcErr := gatewayRequest(t, h, callerContext(tc.caller), "tools/list", params)
+			require.Nil(t, rpcErr)
+			assert.Equal(t, want, gjson.GetBytes(listed, `tools.#(name=="notes-search").outputSchema`).Raw, "%s on %s", tc.caller, name)
+		}
+	}
+}
+
 // BenchmarkMCPGateway drives the /mcp handler in process: admission, transport and the server,
 // tools only and with upstream prompts and resources served.
 func BenchmarkMCPGateway(b *testing.B) {
@@ -1519,6 +1695,19 @@ func BenchmarkMCPGateway(b *testing.B) {
 	benchmarkGatewayRequest(b, apps, "apps/tools-call-exact/aggregate/2026-07-28", "", modern("tools/call", "apps-view"), callView("apps-view"))
 	benchmarkGatewayRequest(b, apps, "apps/tools-call-alias/aggregate/2026-07-28", "", modern("tools/call", "view"), callView("view"))
 	benchmarkGatewayRequest(b, apps, "apps/tools-call-alias/slug/2026-07-28", "apps", modern("tools/call", "view"), callView("view"))
+
+	// Structured results: an object passes as is on every version, an array is adapted for an older caller.
+	structured, err := NewMCPServerHandler(context.Background(), libtest.WithSettings(b, &lib.Config{LiveStore: liveStoreForTest(b)}, libtest.Settings{Client: &configstore.ClientConfig{}}), newStructuredToolManager(b, map[string]structuredTool{
+		"object": {`{"type":"object"}`, `{"content":[{"type":"text","text":"{\"n\":1}"}],"structuredContent":{"n":1}}`},
+		"array":  {`{"type":"array"}`, `{"content":[{"type":"text","text":"[1]"}],"structuredContent":[1]}`},
+	}), nil, nil)
+	require.NoError(b, err)
+	benchmarkGatewayRequest(b, structured, "structured/tools-list/2025-11-25", "", legacy, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	benchmarkGatewayRequest(b, structured, "structured/tools-list/2026-07-28", "", modern("tools/list", ""), `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{`+modernMeta+`}}`)
+	for _, name := range []string{"object", "array"} {
+		benchmarkGatewayRequest(b, structured, "structured/tools-call-"+name+"/2025-11-25", "", legacy, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+name+`","arguments":{}}}`)
+		benchmarkGatewayRequest(b, structured, "structured/tools-call-"+name+"/2026-07-28", "", modern("tools/call", name), `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+name+`","arguments":{},`+modernMeta+`}}`)
+	}
 }
 
 func benchmarkGatewayRequest(b *testing.B, h *MCPServerHandler, name, slug string, headers map[string]string, body string) {
@@ -1588,7 +1777,7 @@ func TestGatewayToolResult_RebuiltFileIsBareBase64(t *testing.T) {
 		{Type: schemas.ChatContentBlockTypeFile, File: &schemas.ChatInputFile{FileData: schemas.Ptr("data:text/plain;base64,SGVsbG8="), Filename: schemas.Ptr("hello.txt"), FileType: schemas.Ptr("text/plain")}},
 		{Type: schemas.ChatContentBlockTypeFile, File: &schemas.ChatInputFile{FileData: schemas.Ptr("data:application/pdf;base64,JVBERi0xLjQK"), Filename: schemas.Ptr("report.pdf")}},
 	}}}
-	result := gatewayToolResult(message, false)
+	result := gatewayToolResult(message, nil, true)
 	require.Len(t, result.Content, 3)
 	for i, want := range []mcp.BlobResourceContents{
 		{URI: "file:///hello.txt", MIMEType: "text/plain", Blob: "SGVsbG8="},
@@ -1603,17 +1792,57 @@ func TestGatewayToolResult_RebuiltFileIsBareBase64(t *testing.T) {
 // A result the gateway rebuilds for a tool that declares an output schema carries structured content
 // parsed from its JSON text, as MCP requires; other results carry none.
 func TestGatewayToolResult_StructuredContentForDeclaredSchema(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object"}`)
 	jsonText := &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr(`{"total":3}`)}}
-	assert.Equal(t, map[string]any{"total": float64(3)}, gatewayToolResult(jsonText, true).StructuredContent)
-	assert.Nil(t, gatewayToolResult(jsonText, false).StructuredContent, "no schema, no structured content")
+	assert.Equal(t, map[string]any{"total": float64(3)}, gatewayToolResult(jsonText, schema, true).StructuredContent)
+	assert.Nil(t, gatewayToolResult(jsonText, nil, true).StructuredContent, "no schema, no structured content")
 	plain := &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("[redacted]")}}
-	rewritten := gatewayToolResult(plain, true)
+	rewritten := gatewayToolResult(plain, schema, true)
 	assert.Nil(t, rewritten.StructuredContent, "text that is not a JSON object is not invented into one")
 	// A success without the structured content its schema promises is not valid MCP; an error needs none.
 	assert.True(t, rewritten.IsError, "a rewritten result that no longer fits the output schema is an error")
 	require.NotEmpty(t, rewritten.Content)
 	assert.Equal(t, "[redacted]", rewritten.Content[0].(mcp.TextContent).Text, "the rewritten text is kept")
-	assert.False(t, gatewayToolResult(plain, false).IsError, "without a schema, plain text is a normal success")
+	assert.False(t, gatewayToolResult(plain, nil, true).IsError, "without a schema, plain text is a normal success")
+}
+
+// A result built in process holds Go values and no raw JSON: what matters is the JSON they become. The
+// upstream's own result, which other callers share, is left as it was.
+func TestGatewayToolResult_StructuredContentFromGoValues(t *testing.T) {
+	type report struct {
+		Total int `json:"total"`
+	}
+	for _, tc := range []struct {
+		name       string
+		structured any
+		object     bool
+		text       string
+	}{
+		{"struct", report{Total: 3}, true, ""},
+		{"typed_map", map[string]int{"total": 3}, true, ""},
+		{"slice", []report{{Total: 3}}, false, `[{"total":3}]`},
+		{"nil_pointer", (*report)(nil), false, "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			image := mcp.NewImageContent("QUJD", "image/png")
+			shared := append(make([]mcp.Content, 0, 2), image)
+			upstream := &mcp.CallToolResult{Content: shared, StructuredContent: tc.structured}
+			message := &schemas.ChatMessage{Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("t")}, ChatToolMessage: &schemas.ChatToolMessage{}}
+			message.ChatToolMessage.SetMCPResult(upstream, message.Content)
+
+			result := gatewayToolResult(message, nil, false)
+			if tc.object {
+				assert.Equal(t, tc.structured, result.StructuredContent)
+				assert.Equal(t, []mcp.Content{image}, result.Content)
+			} else {
+				assert.Nil(t, result.StructuredContent)
+				assert.Equal(t, []mcp.Content{image, mcp.NewTextContent(tc.text)}, result.Content)
+			}
+			assert.Equal(t, tc.structured, upstream.StructuredContent)
+			assert.Nil(t, shared[:2][1], "the upstream's content slice is not written to")
+			assert.Equal(t, tc.structured, gatewayToolResult(message, nil, true).StructuredContent)
+		})
+	}
 }
 
 // A rebuilt result sends audio as MCP asks, bare base64, even when the tool message carries a data URL.
@@ -1622,7 +1851,7 @@ func TestGatewayToolResult_RebuiltAudioIsBareBase64(t *testing.T) {
 		{Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{Data: "data:audio/mpeg;base64,SUQz"}},
 		{Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{Data: "UklGRg==", Format: schemas.Ptr("wav")}},
 	}}}
-	result := gatewayToolResult(message, false)
+	result := gatewayToolResult(message, nil, true)
 	require.Len(t, result.Content, 2)
 	assert.Equal(t, mcp.NewAudioContent("SUQz", "audio/mpeg"), result.Content[0])
 	assert.Equal(t, mcp.NewAudioContent("UklGRg==", "audio/wav"), result.Content[1])
@@ -1686,6 +1915,9 @@ func (p *perCallerToolManager) GetAvailableMCPTools(ctx context.Context) []schem
 	case "dave":
 		add("listToolFiles", "List dave's tool files", false)
 		add("executeToolCode", "Run code against dave's tools", false)
+	case "hugo":
+		add("notes-search", "Search hugo's notes", true)
+		tools[len(tools)-1].MCP.OutputSchema = json.RawMessage(`{"type":"array"}`)
 	case "gina":
 		// MCP Apps, as core serves them: board's UI, and refresh only for callers AppToolsAllowed admits.
 		add("notes-board", "Show gina's board", false)
