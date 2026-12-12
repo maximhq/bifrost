@@ -789,6 +789,8 @@
 			"sessionRouting": "Sitzungsrouting",
 			"sessionRoutingHelp": "Sendet den prompt_cache_key jeder Anfrage als session_id an Gemini-Modelle. Vertex leitet Anfragen mit derselben Sitzungs-ID an dieselbe Replik weiter, damit deren impliziter Cache wiederverwendet wird. Aktiviere diese Option nur, wenn Google das Sitzungsrouting für das Projekt dieses Schlüssels aktiviert hat.",
 			"cloudflareAccountIdHelp": "Das Cloudflare-Konto, in dem Workers AI ausgeführt wird.",
+			"coreweaveForgeProject": "Projekt",
+			"coreweaveForgeProjectHelp": "CoreWeave-Abrechnungsprojekt im Format <team>/<project> (wird als OpenAI-Project-Header gesendet). Leer lassen, um das Projekt \"inference\" Ihres Standardteams abzurechnen.",
 			"oauthTab": "OAuth (ausgestelltes Token)",
 			"oauthHelp": "Bifrost fordert beim Token-Endpunkt ein Zugriffstoken an, sendet es als Bearer-Token, speichert es pro Anmeldedatensatz zwischen und erneuert es vor Ablauf. Verwende diese Option für Upstreams, die kurzlebige Tokens statt eines statischen Schlüssels ausstellen.",
 			"oauthGrantType": "Grant-Typ",
