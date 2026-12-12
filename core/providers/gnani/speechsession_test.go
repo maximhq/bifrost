@@ -261,6 +261,24 @@ func TestTimbreSynthesisIdleTimeout(t *testing.T) {
 	})
 }
 
+func TestTimbreCompletionPrecedesNextWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sock := newTimbreSocket()
+		s := timbreSessionFor(t, sock)
+		require.NoError(t, s.SendText("one"))
+		require.NoError(t, s.Flush())
+		sock.written(t)
+		require.NoError(t, s.SendText("two"))
+		require.NoError(t, s.End())
+		sock.complete()
+		timbreNext(t, s, schemas.SpeechSessionEventAudioDelta)
+		synctest.Wait()
+		require.Empty(t, sock.writes)
+		require.Equal(t, 1, timbreNext(t, s, schemas.SpeechSessionEventSegmentDone).Segment)
+		require.Equal(t, "two", sock.written(t).Get("text").String())
+	})
+}
+
 func TestTimbreCancelPreservesCompletedSegment(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sock := newTimbreSocket()

@@ -565,7 +565,7 @@ func TestGnaniTimbreSpeechSession(t *testing.T) {
 				require.Greater(t, audioBytes, 3200)
 				require.Zero(t, audioBytes%2)
 			}
-			done := c.until("speech.audio.done")
+			done := c.expect("speech.audio.done")
 			require.EqualValues(t, len("Good morning.Welcome home."), done[0].Get("usage.input_chars").Int())
 		})
 	}

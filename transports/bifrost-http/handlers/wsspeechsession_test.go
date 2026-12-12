@@ -12,6 +12,10 @@ import (
 	ws "github.com/fasthttp/websocket"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
+	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -254,6 +258,14 @@ func TestSpeechSessionSetupRetainsAbnormalRead(t *testing.T) {
 	_, failure := finish()
 	require.NotNil(t, failure)
 	require.ErrorIs(t, failure.Error.Error, readErr)
+
+	// If the dial finishes first, the very same frame is delivered to the relay.
+	side, _, cleanup := dialRealtimeTestConn(t)
+	defer cleanup()
+	run := &speechSessionRun{clientConn: newRealtimeClientConn(side), idleTimeout: time.Minute}
+	frames <- speechSessionFrame{err: readErr}
+	require.ErrorIs(t, run.relayClient(nil, frames), readErr)
+	require.Equal(t, failure, run.failure.Load())
 }
 
 func TestSpeechSessionReaderStopsAfterPongRefresh(t *testing.T) {
@@ -287,14 +299,28 @@ func TestSpeechSessionReaderStopsAfterPongRefresh(t *testing.T) {
 }
 
 func TestSpeechSessionOpenErrorRouting(t *testing.T) {
-	bErr := newRealtimeWireBifrostError(400, "invalid_request_error", "a Timbre voice is required")
-	bErr.ExtraFields.RequestType = schemas.SpeechStreamRequest
-	bErr.PopulateRoutingInfo(schemas.RoutingInfo{Provider: schemas.Gnani, Model: "my-timbre", ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "timbre-v3.0"}})
+	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}),
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Gnani: {}},
+		map[schemas.ModelProvider][]schemas.Key{schemas.Gnani: {{
+			ID: "key", Name: "gnani", Value: *schemas.NewSecretVar("test"), Weight: 1,
+			Models: []string{"my-timbre"}, Aliases: schemas.KeyAliases{"my-timbre": {ModelID: "timbre-v3.0"}},
+		}}})
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: lib.NewBaseAccount(config), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	handler := &WSSpeechSessionHandler{client: client, config: config, sessions: bfws.NewSessionManager(1)}
+	side, app, cleanup := dialRealtimeTestConn(t)
+	defer cleanup()
+	// Missing voice fails in the provider after alias resolution, before any upstream dial.
+	sendFrame(t, app, `{"type":"speech.config","model":"gnani/my-timbre"}`)
+	preReqCtx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	handler.serve(newRealtimeClientConn(side), preReqCtx, &sessionHeaders{}, nil)
+
 	var event schemas.BifrostRealtimeEvent
-	require.NoError(t, json.Unmarshal(newRealtimeTurnErrorEventPayload(bErr), &event))
+	require.NoError(t, json.Unmarshal([]byte(readFrame(t, app)), &event))
 	require.Equal(t, schemas.RTEventError, event.Type)
 	require.Equal(t, "invalid_request_error", event.Error.Type)
-	require.Equal(t, bErr.Error.Message, event.Error.Message)
+	require.Equal(t, "a Timbre voice is required", event.Error.Message)
 	require.Equal(t, schemas.Gnani, event.Error.Provider)
 	require.Equal(t, "timbre-v3.0", event.Error.Model)
 	require.Equal(t, schemas.SpeechStreamRequest, event.Error.RequestType)
