@@ -380280,11 +380280,11 @@
       ]
     },
     {
-      "name": "439. Retrieval grounding citations and file search forwarding (retrieval grounding)",
+      "name": "497. Retrieval grounding citations and file search forwarding (retrieval grounding)",
       "description": "PR #9732 forwards the native Gemini fileSearch tool on /genai and keeps retrieval grounding (retrievedContext chunks and retrievalQueries) intact on every route.\n\n439.1 sends a fileSearch tool naming a store that does not exist: before the fix the tool was dropped and the call answered 200 ungrounded, now Google rejects the store with a 4xx. 439.2-439.4 are [PREVIEW] cases that need a real Vertex RAG corpus in the vertexRagCorpus collection variable (the same fixture as 155.11) and run only with include_preview=1. 439.2 pins url_citation annotations on /v1/chat/completions, 439.3 pins url_citation annotations on /v1/responses whose index is the position in the web_search_call sources, 439.4 pins retrievedContext.text and retrievalQueries on /genai. The native tool reaches the chat and responses routes through the top-level gemini_native_tools field, which the gateway collects as an extra param.",
       "item": [
         {
-          "name": "439.1 [EXPECT-4XX] gemini/gemini-2.5-flash fileSearch store that does not exist reaches Google (file search) - PR #9732",
+          "name": "497.1 [EXPECT-4XX] gemini/gemini-2.5-flash fileSearch store that does not exist reaches Google (file search) - PR #9732",
           "request": {
             "method": "POST",
             "header": [
@@ -380323,7 +380323,7 @@
           ]
         },
         {
-          "name": "439.2 [PREVIEW] vertex/gemini-2.5-flash chat completions vertexRagStore over a real corpus returns url_citation annotations (rag corpora) - PR #9732",
+          "name": "497.2 [PREVIEW] vertex/gemini-2.5-flash chat completions vertexRagStore over a real corpus returns url_citation annotations (rag corpora) - PR #9732",
           "request": {
             "method": "POST",
             "header": [
@@ -380372,7 +380372,7 @@
           ]
         },
         {
-          "name": "439.3 [PREVIEW] vertex/gemini-2.5-flash responses vertexRagStore over a real corpus returns url_citation annotations indexed into the web_search_call sources (rag corpora) - PR #9732",
+          "name": "497.3 [PREVIEW] vertex/gemini-2.5-flash responses vertexRagStore over a real corpus returns url_citation annotations indexed into the web_search_call sources (rag corpora) - PR #9732",
           "request": {
             "method": "POST",
             "header": [
@@ -380427,7 +380427,7 @@
           ]
         },
         {
-          "name": "439.4 [PREVIEW] vertex/gemini-2.5-flash genai vertexRagStore over a real corpus returns retrievedContext text and retrievalQueries (rag corpora) - PR #9732",
+          "name": "497.4 [PREVIEW] vertex/gemini-2.5-flash genai vertexRagStore over a real corpus returns retrievedContext text and retrievalQueries (rag corpora) - PR #9732",
           "request": {
             "method": "POST",
             "header": [
