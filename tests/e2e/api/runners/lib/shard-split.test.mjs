@@ -715,6 +715,10 @@ test("Azure live session rows run only in the azure partition", () => {
           item: [
             live("azure-live-native", "http://localhost:8080/v1/live/sessions", "azure/gpt-live-1"),
             live("azure-live-openai-route", "http://localhost:8080/openai/v1/live/sessions", "azure/gpt-live-1"),
+            { name: "live-content", request: { method: "GET", url: "{{baseUrl}}/openai/v1/live/sessions/{{id}}/content?provider=azure" } },
+            { name: "live-attach", request: { method: "GET", url: {
+              raw: "{{baseUrl}}/v1/live/sessions/{{id}}/attach?provider=azure", query: [{ key: "provider", value: "azure" }],
+            } } },
             live("openai-live", "http://localhost:8080/v1/live/sessions", "openai/gpt-live-1"),
             { ...live("azure-sdk-live", "http://localhost:8080/openai/v1/live/sessions", "gpt-live-1"), request: { ...live("", "http://localhost:8080/openai/v1/live/sessions", "gpt-live-1").request, header: [{ key: "User-Agent", value: "AzureOpenAI/Python 1.109.1" }] } },
             { ...live("azure-sdk-bare-ua-live", "http://localhost:8080/openai/v1/live/sessions", "gpt-live-1"), request: { ...live("", "http://localhost:8080/openai/v1/live/sessions", "gpt-live-1").request, header: [{ key: "User-Agent", value: "AzureOpenAI" }] } },
@@ -728,7 +732,7 @@ test("Azure live session rows run only in the azure partition", () => {
     }),
   );
   assert.deepEqual(runFilter(["--provider", "openai"], { source }), ["openai-live", "azure-chat-openai-route"]);
-  assert.deepEqual(runFilter(["--provider", "azure"], { source }), ["azure-live-native", "azure-live-openai-route", "azure-sdk-live", "azure-sdk-bare-ua-live", "azure-chat-openai-route"]);
+  assert.deepEqual(runFilter(["--provider", "azure"], { source }), ["azure-live-native", "azure-live-openai-route", "live-content", "live-attach", "azure-sdk-live", "azure-sdk-bare-ua-live", "azure-chat-openai-route"]);
 });
 
 // A Baseten model sent through the Anthropic Messages ingress names "anthropic" only in its route,

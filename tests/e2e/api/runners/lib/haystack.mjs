@@ -48,6 +48,17 @@ export function buildHaystack(item, ancestorNames) {
   ).toLowerCase();
 }
 
+// Inference requests select their provider from the model. A provider query
+// overrides the route only for resources whose handlers actually read it.
+function usesProviderQuery(method, path) {
+  if (/\/(?:models|files|batches|containers)(?:\/|$)/.test(path)) return true;
+  if (/\/live\/sessions\/[^/]+\/(?:content|attach)\/?$/.test(path)) return method === "GET";
+  if (/\/(?:responses|interactions)\/[^/]+(?:\/(?:input_items|cancel))?\/?$/.test(path)) {
+    return method !== "POST" || /\/cancel\/?$/.test(path);
+  }
+  return method === "GET" ? /\/videos\/?$/.test(path) : method === "POST" && /\/videos\/edits\/?$/.test(path);
+}
+
 // declaredProviderOf returns the provider a request names in a "provider" form field (multipart or
 // urlencoded) or "provider" query parameter, lowercased, or undefined. Files API calls on
 // /openai/v1/files carry their real provider there ("azure", "gemini"), while their URL matches the
@@ -60,19 +71,14 @@ export function declaredProviderOf(item) {
   let value = named(fields);
   if (value === undefined) {
     const url = request?.url;
-    // The inference endpoints select their provider from the model. Only resource
-    // routes that read the provider query may use it to choose a partition.
     const raw = typeof url === "string" ? url : url?.raw;
     const path = typeof raw === "string" ? raw.split(/[?#]/, 1)[0] :
       "/" + (Array.isArray(url?.path) ? url.path.join("/") : url?.path || "");
-    if (!/\/(?:models|files|batches|containers)(?:\/|$)|\/responses\/[^/]+|\/videos(?:\/edits)?\/?$/.test(path)) return undefined;
-    if (request.method === "POST" && /\/videos\/?$/.test(path)) return undefined;
+    if (!usesProviderQuery(request?.method ?? "GET", path)) return undefined;
     if (Array.isArray(url?.query)) {
       value = named(url.query);
-    } else {
-      if (typeof raw === "string" && raw.includes("?")) {
-        value = new URLSearchParams(raw.slice(raw.indexOf("?") + 1)).get("provider") ?? undefined;
-      }
+    } else if (typeof raw === "string" && raw.includes("?")) {
+      value = new URLSearchParams(raw.slice(raw.indexOf("?") + 1)).get("provider") ?? undefined;
     }
   }
   return value ? value.trim().toLowerCase() : undefined;
