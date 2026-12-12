@@ -168,9 +168,9 @@ type Key struct {
 	// when no peer says true. It is stamped when core selects the key.
 	DisableContentLogging *bool               `json:"disable_content_logging,omitempty"`
 	ServiceTier           *BifrostServiceTier `json:"service_tier,omitempty"` // Tier enforced on chat and responses requests over the request's own; an alias's service_tier wins
-	ConfigHash             string                  `json:"config_hash,omitempty"`               // Hash of config.json version, used for change detection
-	Status                 KeyStatusType           `json:"status,omitempty"`                    // Status of key
-	Description            string                  `json:"description,omitempty"`               // Description of key
+	ConfigHash            string              `json:"config_hash,omitempty"`  // Hash of config.json version, used for change detection
+	Status                KeyStatusType       `json:"status,omitempty"`       // Status of key
+	Description           string              `json:"description,omitempty"`  // Description of key
 }
 
 // ModelFamily is a typed enum identifying the underlying model family of an alias target.
@@ -340,7 +340,8 @@ type AliasConfig struct {
 	UseAnthropicEndpoints *bool      `json:"use_anthropic_endpoints,omitempty"` // Whether to use anthropic endpoints for this alias
 	UseOpenAIEndpoints    *bool      `json:"use_openai_endpoints,omitempty"`    // Whether to use OpenAI-compatible endpoints for this alias
 
-	ServiceTier *BifrostServiceTier `json:"service_tier,omitempty"` // Overrides the key's service_tier for this alias
+	ForceFixedBudgetThinking *bool               `json:"force_fixed_budget_thinking,omitempty"` // Keeps budget_tokens thinking on adaptive-capable models; see ShouldUseAdaptiveThinking
+	ServiceTier              *BifrostServiceTier `json:"service_tier,omitempty"`                // Overrides the key's service_tier for this alias
 
 	*AzureAliasCfg
 	*VertexAliasCfg
@@ -395,6 +396,7 @@ func (ac AliasConfig) isLegacyShape() bool {
 		ac.ProjectID == nil &&
 		ac.UseAnthropicEndpoints == nil &&
 		ac.UseOpenAIEndpoints == nil &&
+		ac.ForceFixedBudgetThinking == nil &&
 		ac.ServiceTier == nil &&
 		ac.AzureAliasCfg == nil &&
 		ac.VertexAliasCfg == nil &&
@@ -660,6 +662,42 @@ func ResolveCanonicalModel(ctx *BifrostContext, fallbackModel string) string {
 		}
 	}
 	return fallbackModel
+}
+
+// ShouldUseAdaptiveThinking reports whether reasoning requests for the current
+// attempt should use Anthropic's adaptive-thinking wire shape
+// (thinking:{type:"adaptive"}) instead of the classic budget_tokens shape.
+//
+// Callers first determine model capability via
+// anthropic.SupportsAdaptiveThinking(capModel) and
+// anthropic.IsAdaptiveOnlyThinkingModel(capModel) (capModel from
+// ResolveCanonicalModel) and pass the results in here — this package cannot
+// import the anthropic package directly (would create an import cycle), so it
+// only adds the per-alias ForceFixedBudgetThinking override on top of the
+// capability check the caller already computed.
+//
+// adaptiveOnly must be true for models where budget_tokens is rejected
+// outright (Opus 4.7+, Sonnet 5+, Fable/Mythos); the override never applies to
+// those regardless of alias config.
+//
+// AliasConfig.ForceFixedBudgetThinking lets an alias set ModelName/ModelID for
+// another reason (pricing, or Bedrock cachePoint via
+// BedrockModelSupportsCachePoints, which needs the canonical model) without
+// also switching to adaptive thinking. Adaptive thinking has no budget_tokens
+// cap, so it changes latency and token usage for callers tuned against a
+// fixed budget.
+func ShouldUseAdaptiveThinking(ctx *BifrostContext, supportsAdaptive bool, adaptiveOnly bool) bool {
+	if !supportsAdaptive {
+		return false
+	}
+	if adaptiveOnly {
+		return true
+	}
+	if ra := GetResolvedAlias(ctx); ra != nil && ra.Config != nil &&
+		ra.Config.ForceFixedBudgetThinking != nil && *ra.Config.ForceFixedBudgetThinking {
+		return false
+	}
+	return true
 }
 
 // ResolveBaseProvider returns the built-in provider that actually served this
