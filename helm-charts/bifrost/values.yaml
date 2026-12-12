@@ -268,14 +268,16 @@ podDisruptionBudget:
 # - the bundled PostgreSQL, Redis, Qdrant and Weaviate accept connections only from the Bifrost pods
 #   (and the Redis exporter port from the same sources as the Bifrost API);
 # - in cluster mode the Bifrost pods accept gossip and gRPC only from each other;
-# - the Bifrost API port accepts connections from any source unless allowExternal is false.
-#   NetworkPolicy cannot filter by path, so to keep /metrics to Prometheus (see
-#   bifrost.client.whitelistedRoutes), set allowExternal: false and list the ingress controller and
-#   Prometheus in ingressFrom.
+# - the Bifrost API port (and the A2A gRPC port, when configured) accepts connections from any source
+#   unless allowExternal is false.
+#   NetworkPolicy cannot filter by path: every source in ingressFrom reaches every path on that port, and
+#   the ingress controller forwards whatever its rules route (the default ingress routes every path,
+#   /metrics included). To keep /metrics to Prometheus, set allowExternal: false, list the ingress
+#   controller and Prometheus in ingressFrom, and leave /metrics out of the public ingress paths.
 # Egress stays open unless egress.enabled is true, because providers, MCP servers and plugins can be on
 # any host and port. When it is enabled, Bifrost can reach DNS, the bundled stores, cluster peers, the
-# ports of the external stores configured above (PostgreSQL, ClickHouse, Redis, Qdrant, Weaviate) on any
-# host, and egress.ports. NetworkPolicy is only enforced by network plugins that support it (on EKS,
+# ports of the external stores configured above (PostgreSQL, ClickHouse, Redis, Qdrant, Weaviate) and of a
+# cluster broker on any host, and egress.ports. NetworkPolicy is only enforced by network plugins that support it (on EKS,
 # enable network policy in the Amazon VPC CNI).
 networkPolicy:
   enabled: false
@@ -294,7 +296,8 @@ networkPolicy:
     # Additional ports the Bifrost pods can connect to. 443 covers most providers, Pinecone and object
     # storage; add self-hosted models, MCP servers, telemetry collectors (e.g. OTLP 4317), a secret
     # manager such as Vault (8200), external store ports set as env.VAR references and, for cluster
-    # discovery, the Kubernetes API.
+    # discovery or a cluster-bound Enterprise license (rbac.licenseCheck), the Kubernetes API server's
+    # port (often 6443, the port behind the kubernetes Service).
     ports:
       - port: 443
         protocol: TCP

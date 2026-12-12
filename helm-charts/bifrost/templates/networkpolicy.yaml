@@ -1,5 +1,10 @@
-{{- if .Values.networkPolicy.enabled }}
-{{- $np := .Values.networkPolicy }}
+{{- /* A release upgraded with --reuse-values from an older chart has no networkPolicy values, or only the keys
+       set in that upgrade, so a missing key takes its values.yaml default here. */}}
+{{- $npValues := .Values.networkPolicy | default dict }}
+{{- $egressValues := dig "egress" dict $npValues | default dict }}
+{{- $np := dict "enabled" (dig "enabled" false $npValues) "allowExternal" (dig "allowExternal" true $npValues) "ingressFrom" (dig "ingressFrom" (list) $npValues) }}
+{{- $_ := set $np "egress" (dict "enabled" (dig "enabled" false $egressValues) "ports" (dig "ports" (list (dict "port" 443 "protocol" "TCP")) $egressValues) "to" (dig "to" (list) $egressValues)) }}
+{{- if $np.enabled }}
 {{- if and $np.allowExternal $np.ingressFrom }}
 {{- fail "ERROR: networkPolicy.ingressFrom is set while networkPolicy.allowExternal is true, so it would be ignored and the Bifrost API port would accept every source. Set allowExternal to false to admit only ingressFrom, or remove ingressFrom." }}
 {{- end }}
@@ -10,6 +15,10 @@
 {{- $qdrant := and $vs.enabled (eq $vs.type "qdrant") $vs.qdrant.enabled (not $vs.qdrant.external.enabled) }}
 {{- $weaviate := and $vs.enabled (eq $vs.type "weaviate") $vs.weaviate.enabled (not $vs.weaviate.external.enabled) }}
 {{- $cluster := .Values.bifrost.cluster }}
+{{- /* The A2A gRPC listener runs only when both values are set, on a2aGrpcPort unless the
+       BIFROST_A2A_GRPC_LISTEN_PORT environment variable overrides it (then add that port by hand). */}}
+{{- $server := .Values.bifrost.server | default dict }}
+{{- $a2aGrpcPort := and (dig "a2aGrpcBaseDomain" "" $server) (dig "a2aGrpcPort" 0 $server) }}
 {{- /* allowExternal: false with an empty ingressFrom admits nobody: an empty "from" would mean every source. */}}
 {{- $openToClients := or $np.allowExternal (not (empty $np.ingressFrom)) }}
 {{- $stores := list }}
@@ -30,7 +39,8 @@
 {{- if eq (toString $logs.type) "clickhouse" }}
 {{- $ch := $logs.clickhouse | default dict }}
 {{- $http := eq (toString (dig "protocol" "native" $ch)) "http" }}
-{{- $external = append $external (dig "port" (ternary (ternary 8443 9440 $http) (ternary 8123 9000 $http) (dig "secure" false $ch)) $ch) }}
+{{- /* The config omits an empty port and the client then uses its protocol default, so the policy does too. */}}
+{{- $external = append $external (dig "port" "" $ch | default (ternary (ternary 8443 9440 $http) (ternary 8123 9000 $http) (dig "secure" false $ch))) }}
 {{- end }}
 {{- if and $vs.enabled (eq $vs.type "redis") $vs.redis.external.enabled }}{{ $external = append $external $vs.redis.external.port }}{{ end }}
 {{- if and $vs.enabled (eq $vs.type "qdrant") $vs.qdrant.external.enabled }}{{ $external = append $external $vs.qdrant.external.port }}{{ end }}
@@ -40,10 +50,11 @@
 {{- $w := $vs.weaviate.external }}
 {{- $external = append $external (regexFind ":[0-9]+$" (toString $w.host) | trimPrefix ":" | default (ternary 443 80 (eq $w.scheme "https"))) }}
 {{- /* The Weaviate client adds :443 (grpcSecured) or :80 to a gRPC host without a colon and passes any other
-       host unchanged to grpc-go, which reads a target such as dns:///host:port and dials an endpoint without
-       a port (a bare or bracketed IPv6 address, or a target's host) on 443. */}}
+       host unchanged to grpc-go, which reads a dns: or passthrough: target such as dns:///host:port or
+       dns:host:port and dials an endpoint without a port (a bare or bracketed IPv6 address, or a target's host)
+       on 443. Other names before a colon are hosts, not schemes. */}}
 {{- with $w.grpcHost }}
-{{- $g := regexReplaceAll "^[a-zA-Z][a-zA-Z0-9+.-]*://[^/]*/" (toString .) "" }}
+{{- $g := regexReplaceAll "^(dns|passthrough):(//[^/]*/)?" (toString .) "" }}
 {{- if regexMatch "^([^:]+|\\[[^]]+\\]):[0-9]+$" $g }}
 {{- $external = append $external (regexFind "[0-9]+$" $g) }}
 {{- else if contains ":" (toString .) }}
@@ -52,6 +63,10 @@
 {{- $external = append $external (ternary 443 80 (dig "grpcSecured" false $w)) }}
 {{- end }}
 {{- end }}
+{{- end }}
+{{- /* Broker cluster transport dials bifrost.cluster.broker.address (host:port). */}}
+{{- if and $cluster.enabled (eq (toString (default "mesh" $cluster.type)) "broker") }}
+{{- $external = append $external (regexFind ":[0-9]+$" (toString (dig "broker" "address" "" $cluster)) | trimPrefix ":") }}
 {{- end }}
 {{- $externalPorts := list }}
 {{- range $external }}{{ if regexMatch "^[0-9]+$" (toString .) }}{{ $externalPorts = append $externalPorts (toString . | atoi) }}{{ end }}{{ end }}
@@ -78,6 +93,10 @@ spec:
     - ports:
         - port: {{ .Values.bifrost.port }}
           protocol: TCP
+        {{- with $a2aGrpcPort }}
+        - port: {{ . | int }}
+          protocol: TCP
+        {{- end }}
       {{- if not $np.allowExternal }}
       from:
         {{- toYaml $np.ingressFrom | nindent 8 }}
@@ -105,6 +124,16 @@ spec:
         - port: 53
           protocol: UDP
         - port: 53
+          protocol: TCP
+    {{- /* OpenShift's DNS pods listen on 5353 behind the dns-default Service, and NetworkPolicy matches the pod port. */}}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshift-dns
+      ports:
+        - port: 5353
+          protocol: UDP
+        - port: 5353
           protocol: TCP
     {{- /* An empty ports list would allow every port, so the rule is left out. */}}
     {{- with $np.egress.ports }}
