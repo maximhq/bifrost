@@ -90,3 +90,5 @@ Connect to `/v1/realtime?intent=transcription` and send the model and input form
 ```
 
 Send base64 mono 16-bit PCM in `input_audio_buffer.append` and send `input_audio_buffer.commit` to finish an utterance. Bifrost repacks and paces the audio for Prisma. Supported sample rates are 8000, 16000, 44100 and 48000 Hz. Read the final text from `conversation.item.input_audio_transcription.completed`. Prisma uses voice activity detection and returns final transcripts. Update the transcription language with another `session.update`. Prisma v2.5 requires an explicit language, and v3.0 defaults to automatic detection.
+
+For recorded audio, send chunks at roughly their playback rate. While Prisma catches up, Bifrost can queue up to 4096 incoming messages per session, with up to 1 MiB of encoded payloads in memory and 64 MiB in temporary files. Exceeding a backlog limit closes the WebSocket with code 1009. Bifrost removes the files as it consumes them and clears the session directory when the session ends.

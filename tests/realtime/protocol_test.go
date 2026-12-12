@@ -135,7 +135,9 @@ func TestGnaniPrismaRealtime(t *testing.T) {
 			text := strings.ToLower(final.Get("transcript").String())
 			require.Contains(t, text, "weather")
 			require.Contains(t, text, "paris")
-			require.Equal(t, findType(frames, "input_audio_buffer.committed").Get("item_id").String(), final.Get("item_id").String())
+			committedID := findType(frames, "input_audio_buffer.committed").Get("item_id").Str
+			require.NotEmpty(t, committedID)
+			require.Equal(t, committedID, final.Get("item_id").Str)
 			require.False(t, findType(frames, "conversation.item.input_audio_transcription.delta").Exists())
 		})
 	}

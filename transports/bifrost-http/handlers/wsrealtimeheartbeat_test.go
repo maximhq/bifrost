@@ -1251,6 +1251,8 @@ func TestPrismaPacedInputKeepsHeartbeatAndTranscriptsLive(t *testing.T) {
 		upstream.unblock()
 		select {
 		case err := <-done:
+			require.NotEmpty(t, conn.pacedInput.dir, "the large appends should exercise the spool")
+			require.NoDirExists(t, conn.pacedInput.dir)
 			if err != nil {
 				t.Errorf("closing the realtime session: %v", err)
 			}
@@ -1268,6 +1270,11 @@ func TestPrismaPacedInputKeepsHeartbeatAndTranscriptsLive(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("audio never reached the provider write")
 	}
+	// Send another large append and the commit before the ping, while the
+	// first append is still stalled. The socket reader must reach the ping.
+	secondPCM := bytes.Repeat([]byte{2, 3}, 60000)
+	secondAppend := []byte(`{"type":"input_audio_buffer.append","audio":"` + base64.StdEncoding.EncodeToString(secondPCM) + `"}`)
+	require.NoError(t, client.WriteMessage(ws.TextMessage, secondAppend))
 	require.NoError(t, client.WriteMessage(ws.TextMessage, []byte(`{"type":"input_audio_buffer.commit"}`)))
 	require.NoError(t, client.WriteControl(ws.PingMessage, []byte("still here"), time.Now().Add(time.Second)))
 	require.NoError(t, peer.WriteMessage(ws.TextMessage, []byte(`{"type":"transcript","text":"early","segment_index":1,"is_final":true}`)))
@@ -1288,8 +1295,34 @@ func TestPrismaPacedInputKeepsHeartbeatAndTranscriptsLive(t *testing.T) {
 	kind, data, err := peer.ReadMessage()
 	require.NoError(t, err)
 	require.Equal(t, ws.BinaryMessage, kind)
-	require.True(t, bytes.Equal(pcm, data), "audio was modified or dropped")
+	require.True(t, bytes.Equal(pcm, data), "first append was modified or dropped")
+	kind, data, err = peer.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, ws.BinaryMessage, kind)
+	require.True(t, bytes.Equal(secondPCM, data), "second append was modified or reordered")
 	require.JSONEq(t, `{"type":"commit"}`, readRealtimeTestFrame(t, peer))
+}
+
+func TestPacedRealtimeInputBacklogLimits(t *testing.T) {
+	input := &pacedRealtimeInput{dir: t.TempDir(), frames: make(chan *pacedRealtimeFrame, 1)}
+	input.inlineBytes.Store(pacedInlineBytes)
+	input.spoolBytes.Store(pacedSpoolBytes - 4)
+	frame, err := input.store(ws.TextMessage, strings.NewReader("1234"))
+	require.NoError(t, err)
+	require.NotEmpty(t, frame.path)
+	input.frames <- frame
+	_, err = input.store(ws.TextMessage, strings.NewReader("more"))
+	require.ErrorIs(t, err, errPacedInputLimit, "pending frame count")
+
+	conn := &realtimeClientConn{pacedInput: input, done: make(chan struct{})}
+	kind, data, err := conn.readRelayMessage()
+	require.NoError(t, err)
+	require.Equal(t, ws.TextMessage, kind)
+	require.Equal(t, "1234", string(data))
+	require.NoFileExists(t, frame.path)
+	require.Equal(t, int64(pacedSpoolBytes-4), input.spoolBytes.Load())
+	_, err = input.store(ws.TextMessage, strings.NewReader("12345"))
+	require.ErrorIs(t, err, errPacedInputLimit, "pending spool bytes")
 }
 
 // BenchmarkRealtimeRelayProviderToClient measures the per-frame cost of the provider-to-client relay for a

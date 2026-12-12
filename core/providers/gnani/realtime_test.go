@@ -240,6 +240,26 @@ func TestPrismaReplaysNegotiatedSettings(t *testing.T) {
 	connected, parseErr := tr.ToClient([]byte(`{"type":"connected"}`))
 	require.NoError(t, parseErr)
 	require.Len(t, connected.Client, 2)
+	for _, tc := range []struct {
+		model string
+		same  bool
+	}{
+		{"prisma-v3.0", true},
+		{"gnani/prisma-v3.0", true},
+		{"prisma-v2.5", false},
+		{"openai/prisma-v3.0", false},
+	} {
+		event, err := schemas.ParseRealtimeEvent(fmt.Appendf(nil, `{"type":"session.update","session":{"input_audio_transcription":{"model":%q}}}`, tc.model))
+		require.NoError(t, err)
+		out, err := tr.ToProvider(event)
+		if tc.same {
+			require.NoError(t, err, tc.model)
+			require.Len(t, out.Client, 1)
+			require.Equal(t, "session.updated", gjson.GetBytes(out.Client[0], "type").Str)
+		} else {
+			require.EqualError(t, err, "open a new Prisma session to change the model")
+		}
+	}
 }
 
 func TestPrismaUnsupportedWebRTC(t *testing.T) {

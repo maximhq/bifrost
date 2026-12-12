@@ -74,10 +74,12 @@ func (s *prismaSettings) apply(frame []byte) (bool, error) {
 		options = &session.Transcription
 	}
 	if options.Model != "" {
-		if s.requestedModel != "" && options.Model != s.requestedModel {
+		// The translator sees the original JSON even after the gateway pins the routing model.
+		model := strings.TrimPrefix(options.Model, string(schemas.Gnani)+"/")
+		if s.requestedModel != "" && model != s.requestedModel {
 			return false, errors.New("open a new Prisma session to change the model")
 		}
-		s.requestedModel = options.Model
+		s.requestedModel = model
 	}
 	if options.Language != nil {
 		s.language = *options.Language
