@@ -4352,6 +4352,10 @@ func TestRecitationCandidateKeepsGroundingAndCitations(t *testing.T) {
 	assert.Contains(t, b.ProviderExtraFields, "groundingMetadata")
 	assert.Contains(t, b.ProviderExtraFields, "citationMetadata")
 	assert.Contains(t, b.ProviderExtraFields, "additionalCandidates")
+
+	web := &GroundingMetadata{WebSearchQueries: []string{"q"}, SearchEntryPoint: &SearchEntryPoint{RenderedContent: "<div>entry</div>"}}
+	blocked := groundedResponse(FinishReasonRecitation, web).ToResponsesBifrostResponsesResponse()
+	assert.Equal(t, web, ToGeminiResponsesResponse(blocked).Candidates[0].GroundingMetadata)
 }
 
 func TestBuildGroundingMetadataIgnoresForeignAnnotationIndex(t *testing.T) {
@@ -4381,4 +4385,103 @@ func TestBuildGroundingMetadataIgnoresForeignAnnotationIndex(t *testing.T) {
 	require.NotNil(t, gm)
 	require.Len(t, gm.GroundingSupports, 1)
 	assert.Equal(t, []int32{1}, gm.GroundingSupports[0].GroundingChunkIndices)
+
+	annotations[0].URL = nil
+	gm = buildGroundingMetadataFromWebSearch(call, annotations, nil)
+	require.Len(t, gm.GroundingSupports, 1)
+	assert.Empty(t, gm.GroundingSupports[0].GroundingChunkIndices)
+}
+
+func TestGeminiNativeGroundingRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		metadata *GroundingMetadata
+	}{
+		{"domain", &GroundingMetadata{GroundingChunks: []*GroundingChunk{{
+			Web: &GroundingChunkWeb{URI: "https://a.example", Title: "A", Domain: "a.example"},
+		}}}},
+		{"domain without a URL", &GroundingMetadata{GroundingChunks: []*GroundingChunk{{
+			Web: &GroundingChunkWeb{Domain: "a.example"},
+		}}}},
+		{"confidence", &GroundingMetadata{
+			GroundingChunks: []*GroundingChunk{{Web: &GroundingChunkWeb{URI: "https://a.example", Title: "A"}}},
+			GroundingSupports: []*GroundingSupport{{
+				Segment:               &Segment{Text: "answer", EndIndex: 6},
+				GroundingChunkIndices: []int32{0},
+				ConfidenceScores:      []float32{0.85},
+			}},
+		}},
+		{"sdk blob", &GroundingMetadata{
+			RetrievalQueries: []string{"q"},
+			SearchEntryPoint: &SearchEntryPoint{SDKBlob: []byte("blob"), RenderedContent: "<div>entry</div>"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := groundedResponse(FinishReasonStop, tc.metadata).ToResponsesBifrostResponsesResponse()
+			if tc.metadata.SearchEntryPoint != nil {
+				stored := extractGeminiGroundingMetadata(b.ProviderExtraFields["groundingMetadata"])
+				require.NotNil(t, stored)
+				require.NotNil(t, stored.SearchEntryPoint)
+				assert.Empty(t, stored.SearchEntryPoint.RenderedContent)
+				assert.Equal(t, "<div>entry</div>", tc.metadata.SearchEntryPoint.RenderedContent)
+			}
+			assert.Equal(t, tc.metadata, ToGeminiResponsesResponse(b).Candidates[0].GroundingMetadata)
+		})
+	}
+}
+
+func TestGeminiGroundingWithoutContent(t *testing.T) {
+	web := &GroundingMetadata{WebSearchQueries: []string{"q"}, SearchEntryPoint: &SearchEntryPoint{RenderedContent: "<div>entry</div>"}}
+	response := groundedResponse(FinishReasonStop, web)
+	response.Candidates[0].Content = nil
+	b := response.ToResponsesBifrostResponsesResponse()
+	assert.Equal(t, web, ToGeminiResponsesResponse(b).Candidates[0].GroundingMetadata)
+}
+
+func TestGeminiGroundingBeforeStreamEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		eof  bool
+		blob []byte
+	}{
+		{"stop only", false, nil},
+		{"stop with blob", false, []byte("blob")},
+		{"EOF", true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gm := &GroundingMetadata{
+				WebSearchQueries: []string{"q"},
+				GroundingChunks:  []*GroundingChunk{{Web: &GroundingChunkWeb{URI: "https://a.example", Title: "A"}}},
+				SearchEntryPoint: &SearchEntryPoint{RenderedContent: "<div>x</div>", SDKBlob: tc.blob},
+			}
+			forward := &GeminiResponsesStreamState{}
+			forward.flush()
+			events, err := groundedResponse("", gm).ToBifrostResponsesStream(0, forward)
+			require.Nil(t, err)
+			if tc.eof {
+				events = append(events, FinalizeGeminiResponsesStream(forward, nil, len(events))...)
+			} else {
+				stop := &GenerateContentResponse{Candidates: []*Candidate{{FinishReason: FinishReasonStop}}}
+				end, err := stop.ToBifrostResponsesStream(len(events), forward)
+				require.Nil(t, err)
+				require.True(t, forward.HasEmittedWebSearch)
+				if tc.blob == nil {
+					assert.NotContains(t, end[len(end)-1].Response.ProviderExtraFields, "groundingMetadata")
+				}
+				events = append(events, end...)
+			}
+			reverse := NewBifrostToGeminiStreamState()
+			var got *GroundingMetadata
+			for _, event := range events {
+				if out := ToGeminiResponsesStreamResponse(event, reverse); out != nil {
+					for _, candidate := range out.Candidates {
+						if candidate.GroundingMetadata != nil {
+							got = candidate.GroundingMetadata
+						}
+					}
+				}
+			}
+			assert.Equal(t, gm, got)
+		})
+	}
 }

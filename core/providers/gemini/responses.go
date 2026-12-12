@@ -355,7 +355,8 @@ func (response *GenerateContentResponse) ToResponsesBifrostResponsesResponse() *
 				// A blocked first candidate says nothing about the others; carry them so
 				// ToGeminiResponsesResponse still returns every candidate.
 				blockedExtra := map[string]interface{}{}
-				if grounding := groundingMetadataForExtraFields(candidate.GroundingMetadata); grounding != nil {
+				// Failed responses have no search output to rebuild grounding from.
+				if grounding := candidate.GroundingMetadata; grounding != nil {
 					blockedExtra["groundingMetadata"] = grounding
 				}
 				if candidate.CitationMetadata != nil {
@@ -410,7 +411,7 @@ func (response *GenerateContentResponse) ToResponsesBifrostResponsesResponse() *
 		if candidate.URLContextMetadata != nil {
 			extraFields["urlContextMetadata"] = candidate.URLContextMetadata
 		}
-		if grounding := groundingMetadataForExtraFields(candidate.GroundingMetadata); grounding != nil {
+		if grounding := groundingMetadataForExtraFields(candidate.GroundingMetadata, len(outputMessages) > 0); grounding != nil {
 			extraFields["groundingMetadata"] = grounding
 		}
 		if candidate.CitationMetadata != nil {
@@ -963,39 +964,62 @@ func buildGeminiTerminalCandidate(
 	return candidate
 }
 
-// groundingMetadataForExtraFields returns the part of groundingMetadata that the neutral
-// web_search_call item and url_citation annotations cannot rebuild, or nil when
-// buildGroundingMetadataFromWebSearch reproduces it. Metadata made only of web and image
-// chunks is rebuildable. Anything else (retrieved-context or maps chunks, retrieval
-// metadata or queries) is kept as a shallow copy without searchEntryPoint, which is
-// restored from the rendered_content message. retrievedContext.text stays because the
-// neutral source has no field for it.
-func groundingMetadataForExtraFields(m *GroundingMetadata) *GroundingMetadata {
-	if m == nil {
+// groundingMetadataForExtraFields keeps native metadata only when the search
+// output cannot reproduce it. The rendered_content item already carries the HTML.
+func groundingMetadataForExtraFields(m *GroundingMetadata, hasSearchOutput bool) *GroundingMetadata {
+	if m == nil || !hasSearchOutput {
+		return m
+	}
+	if canRebuildGrounding(m) {
 		return nil
 	}
-	rebuildable := m.GoogleMapsWidgetContextToken == "" && m.RetrievalMetadata == nil &&
-		len(m.RetrievalQueries) == 0 && len(m.SourceFlaggingUris) == 0
-	for _, chunk := range m.GroundingChunks {
-		if chunk == nil || chunk.Maps != nil || chunk.RetrievedContext != nil || (chunk.Web == nil && chunk.Image == nil) {
-			rebuildable = false
-			break
-		}
-	}
-	if rebuildable {
-		return nil
+	if m.SearchEntryPoint == nil || m.SearchEntryPoint.RenderedContent == "" {
+		return m
 	}
 	slim := *m
 	slim.SearchEntryPoint = nil
+	if len(m.SearchEntryPoint.SDKBlob) > 0 {
+		slim.SearchEntryPoint = &SearchEntryPoint{SDKBlob: m.SearchEntryPoint.SDKBlob}
+	}
 	return &slim
 }
 
+func canRebuildGrounding(m *GroundingMetadata) bool {
+	if m.GoogleMapsWidgetContextToken != "" || m.RetrievalMetadata != nil ||
+		len(m.RetrievalQueries) > 0 || len(m.SourceFlaggingUris) > 0 ||
+		(m.SearchEntryPoint != nil && len(m.SearchEntryPoint.SDKBlob) > 0) {
+		return false
+	}
+	for _, chunk := range m.GroundingChunks {
+		if chunk == nil || chunk.Maps != nil || chunk.RetrievedContext != nil {
+			return false
+		}
+		if (chunk.Web == nil || chunk.Web.URI == "") && (chunk.Image == nil || chunk.Image.SourceURI == "" || chunk.Image.ImageURI == "") {
+			return false
+		}
+	}
+	for _, support := range m.GroundingSupports {
+		if support != nil && len(support.ConfidenceScores) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func withSearchEntryPoint(m *GroundingMetadata, renderedContent *string) *GroundingMetadata {
-	if m == nil || m.SearchEntryPoint != nil || renderedContent == nil || *renderedContent == "" {
+	if m == nil || renderedContent == nil || *renderedContent == "" {
 		return m
 	}
+	var entry SearchEntryPoint
+	if m.SearchEntryPoint != nil {
+		if m.SearchEntryPoint.RenderedContent != "" {
+			return m
+		}
+		entry = *m.SearchEntryPoint
+	}
+	entry.RenderedContent = *renderedContent
 	restored := *m
-	restored.SearchEntryPoint = &SearchEntryPoint{RenderedContent: *renderedContent}
+	restored.SearchEntryPoint = &entry
 	return &restored
 }
 
@@ -1987,10 +2011,10 @@ func (response *GenerateContentResponse) toBifrostResponsesStream(sequenceNumber
 		if candidate.FinishReason != "" && len(state.ItemIDs) > 0 {
 			// Check for grounding metadata (web search results), or a server-side search the
 			// model reported itself via toolCall parts.
-			if (candidate.GroundingMetadata != nil || len(state.ServerSearchRounds) > 0) && !state.HasEmittedWebSearch {
+			if (state.GroundingMetadata != nil || len(state.ServerSearchRounds) > 0) && !state.HasEmittedWebSearch {
 				// Emit web search events before closing
 				webSearchResponses := emitWebSearchFromGroundingMetadata(
-					candidate.GroundingMetadata,
+					state.GroundingMetadata,
 					state,
 					sequenceNumber+len(responses),
 				)
@@ -2001,7 +2025,7 @@ func (response *GenerateContentResponse) toBifrostResponsesStream(sequenceNumber
 			recordGeminiOutputItems(state, responses)
 
 			// Close any open items
-			closeResponses := closeGeminiOpenItems(state, candidate.GroundingMetadata, response.UsageMetadata, sequenceNumber+len(responses), candidate.FinishReason, candidate.FinishMessage)
+			closeResponses := closeGeminiOpenItems(state, state.GroundingMetadata, response.UsageMetadata, sequenceNumber+len(responses), candidate.FinishReason, candidate.FinishMessage)
 			responses = append(responses, closeResponses...)
 		}
 	}
@@ -3178,12 +3202,8 @@ func closeGeminiOpenItems(state *GeminiResponsesStreamState, groundingMetadata *
 	if state.URLContextMetadata != nil {
 		extraFields["urlContextMetadata"] = state.URLContextMetadata
 	}
-	if grounding := groundingMetadataForExtraFields(groundingMetadata); grounding != nil {
+	if grounding := groundingMetadataForExtraFields(state.GroundingMetadata, state.HasEmittedWebSearch); grounding != nil {
 		extraFields["groundingMetadata"] = grounding
-	} else if groundingMetadata == nil {
-		if grounding := groundingMetadataForExtraFields(state.GroundingMetadata); grounding != nil {
-			extraFields["groundingMetadata"] = grounding
-		}
 	}
 	if state.CitationMetadata != nil {
 		extraFields["citationMetadata"] = state.CitationMetadata
@@ -4419,6 +4439,9 @@ func groundingChunkSource(chunk *GroundingChunk) (schemas.ResponsesWebSearchTool
 	switch {
 	case chunk.Web != nil && chunk.Web.URI != "":
 		source.URL = chunk.Web.URI
+		if chunk.Web.Domain != "" {
+			source.Domain = schemas.Ptr(chunk.Web.Domain)
+		}
 		if chunk.Web.Title != "" {
 			source.Title = schemas.Ptr(chunk.Web.Title)
 		}
@@ -6450,6 +6473,9 @@ func buildGroundingMetadataFromWebSearch(webSearchCall *schemas.ResponsesMessage
 				URI:   source.URL,
 				Title: title,
 			}
+			if source.Domain != nil {
+				chunk.Web.Domain = *source.Domain
+			}
 		}
 		groundingChunks = append(groundingChunks, chunk)
 		sourceToChunkIdx[i] = int32(len(groundingChunks) - 1)
@@ -6487,7 +6513,7 @@ func buildGroundingMetadataFromWebSearch(webSearchCall *schemas.ResponsesMessage
 		// Map annotation to chunk indices, preferring explicit source index, then (URL, Title), then URL.
 		var candidateIndices []int32
 		if annotation.Index != nil && *annotation.Index >= 0 && *annotation.Index < len(sourceToChunkIdx) && sourceToChunkIdx[*annotation.Index] >= 0 &&
-			(annotation.URL == nil || action.Sources[*annotation.Index].URL == *annotation.URL) {
+			annotation.URL != nil && action.Sources[*annotation.Index].URL == *annotation.URL {
 			candidateIndices = []int32{sourceToChunkIdx[*annotation.Index]}
 		} else if annotation.URL != nil {
 			candidateIndices = urlToIndexMap[*annotation.URL]
