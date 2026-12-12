@@ -2211,6 +2211,13 @@ func resolveProviderBaseURLEnvRefs(configData *ConfigData) error {
 		if err != nil {
 			return fmt.Errorf("provider %s: network_config.base_url: %w", providerName, err)
 		}
+		// A variable that is set but empty is as unusable as an unset one: an empty
+		// base_url means "use the provider's default endpoint", so accepting it would
+		// send traffic, and the provider's keys, to the default host without saying so.
+		// The error names the variable, never its value.
+		if strings.TrimSpace(resolved) == "" {
+			return fmt.Errorf("provider %s: network_config.base_url: environment variable %s is set but empty", providerName, name)
+		}
 		nc.BaseURL = resolved
 	}
 	return nil

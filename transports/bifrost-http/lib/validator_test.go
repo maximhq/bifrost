@@ -774,7 +774,7 @@ func TestValidateConfigSchema_ProviderKey_MissingWeight(t *testing.T) {
 
 func TestValidateConfigSchema_NetworkConfig_BaseURL_EnvReference(t *testing.T) {
 	// "env.VAR_NAME" must pass schema validation so the config.json load path
-	// gets a chance to resolve it. See github.com/maximhq/bifrost#6119.
+	// gets a chance to resolve it.
 	validConfig := `{
 		"providers": {
 			"openai": {

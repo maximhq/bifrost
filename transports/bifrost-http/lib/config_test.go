@@ -9928,6 +9928,19 @@ func TestLoadConfig_ProviderBaseURLEnvReference(t *testing.T) {
 		require.Contains(t, err.Error(), "openai")
 	})
 
+	// An empty base_url means "use the provider's default endpoint", so a variable that
+	// is set but empty must fail the load instead of silently redirecting traffic.
+	for name, value := range map[string]string{"empty": "", "whitespace only": "  \t "} {
+		t.Run("set but "+name+" variable fails the load", func(t *testing.T) {
+			t.Setenv("TEST_BIFROST_EMPTY_URL", value)
+			_, err := loadOpenAIBaseURL(t, "env.TEST_BIFROST_EMPTY_URL")
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "TEST_BIFROST_EMPTY_URL")
+			require.Contains(t, err.Error(), "set but empty")
+			require.Contains(t, err.Error(), "openai")
+		})
+	}
+
 	t.Run("plain URL is left untouched", func(t *testing.T) {
 		got, err := loadOpenAIBaseURL(t, "https://example.com/v1")
 		require.NoError(t, err)
