@@ -591,3 +591,54 @@ func TestOpenAIDecisionUsageKeepsTokenDetails(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"input_tokens":3,"output_tokens":0,"total_tokens":3}`, string(plain), "absent details are left out")
 }
+
+func TestOpenAIDecisionPromptPreservesPreviousSortedInput(t *testing.T) {
+	var input schemas.DecisionInput
+	require.NoError(t, input.UnmarshalJSON([]byte(`{ "z": 9007199254740993, "a": "two  spaces" }`)))
+	request, err := ToOpenAIDecisionRequest(&schemas.BifrostDecisionRequest{
+		Input: input,
+		Questions: []schemas.DecisionQuestion{{
+			Type: schemas.DecisionTypePredicate, Instructions: schemas.NewDecisionText("Check the state."),
+		}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, request.Input.Text)
+	require.Equal(t, `{"a":"two  spaces","z":9007199254740992}`, *request.Input.Text)
+}
+
+func TestOpenAIDecisionPreservesExplicitRawInput(t *testing.T) {
+	input := schemas.DecisionInput{Structured: json.RawMessage(`{"z":1,"a":2}`)}
+	request, err := ToOpenAIDecisionRequest(&schemas.BifrostDecisionRequest{
+		Input: input,
+		Questions: []schemas.DecisionQuestion{{
+			Type: schemas.DecisionTypePredicate, Instructions: schemas.NewDecisionText("Check the state."),
+		}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, request.Input.Text)
+	require.Equal(t, `{"z":1,"a":2}`, *request.Input.Text)
+}
+
+func TestOpenAIDecisionTypeSafeMapKeepsWireOrderAndRestoresAnswerOrder(t *testing.T) {
+	request := &schemas.BifrostDecisionRequest{
+		Input: schemas.DecisionInput{Text: schemas.Ptr("state")},
+		Questions: []schemas.DecisionQuestion{
+			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("z"), FromTypeSafeMap: true},
+			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("a"), FromTypeSafeMap: true},
+		},
+	}
+	wire, err := ToOpenAIDecisionRequest(request)
+	require.NoError(t, err)
+	require.Equal(t, "a", *wire.Questions[0].Name)
+	require.Equal(t, "z", *wire.Questions[1].Name)
+
+	var response OpenAIDecisionResponse
+	require.NoError(t, json.Unmarshal([]byte(`{"answers":[{"type":"predicate","name":"a","probability":0.1},{"type":"predicate","name":"z","probability":0.9}]}`), &response))
+	result, err := response.ToBifrostDecisionResponse(request)
+	require.NoError(t, err)
+	require.Equal(t, "z", *result.Answers[0].Name)
+	require.Equal(t, 0.9, *result.Answers[0].Probability)
+	require.Equal(t, "a", *result.Answers[1].Name)
+	require.Equal(t, 0.1, *result.Answers[1].Probability)
+	require.Equal(t, "z", *request.Questions[0].Name)
+}

@@ -1714,8 +1714,8 @@ func newDatabricksDecisionRequest(input schemas.DecisionInput) *schemas.BifrostD
 				Name:         schemas.Ptr("team"),
 				Instructions: schemas.NewDecisionText("Which team should handle this ticket?"),
 				Choices: []schemas.DecisionChoice{
-					{Value: schemas.DecisionScalar{Str: schemas.Ptr("billing")}, Description: schemas.NewDecisionText("Charges and refunds")},
 					{Value: schemas.DecisionScalar{Str: schemas.Ptr("engineering")}, Description: schemas.NewDecisionText("Bugs and outages")},
+					{Value: schemas.DecisionScalar{Str: schemas.Ptr("billing")}, Description: schemas.NewDecisionText("Charges and refunds")},
 				},
 			},
 			{
@@ -1763,7 +1763,9 @@ func TestDatabricksDecisionSendsAIDecideBody(t *testing.T) {
 	})
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	resp, bErr := provider.Decision(ctx, newDatabricksDecisionKey(t, server), newDatabricksDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("Checkout is down for every customer.")}))
+	request := newDatabricksDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("Checkout is down for every customer.")})
+	slices.Reverse(request.Questions[1].Choices)
+	resp, bErr := provider.Decision(ctx, newDatabricksDecisionKey(t, server), request)
 	if bErr != nil {
 		t.Fatalf("Decision returned an error: %v", bErr.Error)
 	}
@@ -1792,6 +1794,23 @@ func TestDatabricksDecisionSendsAIDecideBody(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotBody, wantBody) {
 		t.Errorf("sent body = %s, want no model and the pinned version", sent.body)
+	}
+	keys := func(object gjson.Result) []string {
+		var names []string
+		object.ForEach(func(key, _ gjson.Result) bool {
+			names = append(names, key.String())
+			return true
+		})
+		return names
+	}
+	// ai_decide keeps its pre-existing sorted wire order even when the caller's
+	// questions and choices are not alphabetically ordered.
+	questions := gjson.GetBytes(sent.body, "questions")
+	if got := keys(questions); !slices.Equal(got, []string{"escalate", "severity", "team"}) {
+		t.Errorf("question order = %q, want escalate, severity, team", got)
+	}
+	if got := keys(questions.Get("team.criteria")); !slices.Equal(got, []string{"billing", "engineering"}) {
+		t.Errorf("choice order = %q, want billing, engineering", got)
 	}
 
 	if resp.Model != "ai_decide" {

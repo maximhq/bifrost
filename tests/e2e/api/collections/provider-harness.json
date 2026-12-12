@@ -245299,6 +245299,100 @@
       "description": "Pins OpenAI's decisions endpoint behind /v1/decisions (PR #8191): openai/gpt-6-luna, gated by the supports_decisions capability, answers the normalized body and the deprecated map form natively, reads image input, and serves as the fallback for an image a Typesafe model rejects. A chat model on the same provider (gpt-4o-mini) answers through emulation once opted in with x-bf-compat: [\"convert_decision_to_responses\"]; folder 184 pins that, and folder 195 pins the opt-in.",
       "item": [
         {
+          "name": "/v1/decisions - structured prompt in existing sorted order - normalized - openai/gpt-6-luna",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"model\": \"openai/gpt-6-luna\", \"input\": { \"z\": 12345, \"a\": \"two  spaces\" }, \"questions\": [{\"type\":\"predicate\",\"name\":\"q\",\"instructions\":\"Is a number present?\"}] }"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OpenAI receives a existing sorted JSON prompt', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
+                  "  var wire = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  if (typeof wire === 'string') wire = JSON.parse(wire);",
+                  "  pm.expect(wire, pm.response.text()).to.be.an('object');",
+                  "  pm.expect(wire.input).to.eql('{\"a\":\"two  spaces\",\"z\":12345}');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "/v1/decisions - structured prompt in existing sorted order - legacy - openai/gpt-6-luna",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"model\": \"openai/gpt-6-luna\", \"state\": { \"z\": 12345, \"a\": \"two  spaces\" }, \"questions\": {\"q\":{\"kind\":\"noul\",\"instructions\":\"Is a number present?\"}} }"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OpenAI receives a existing sorted JSON prompt', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
+                  "  var wire = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  if (typeof wire === 'string') wire = JSON.parse(wire);",
+                  "  pm.expect(wire, pm.response.text()).to.be.an('object');",
+                  "  pm.expect(wire.input).to.eql('{\"a\":\"two  spaces\",\"z\":12345}');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "/v1/decisions - normalized body, every question type answered in order - openai/gpt-6-luna",
           "event": [
             {
@@ -392058,6 +392152,95 @@
             "body": {
               "mode": "raw",
               "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"What is the weather in Paris?\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"functionDeclarations\": [\n        {\n          \"name\": \"get_weather\",\n          \"description\": \"Get the current weather for a city\",\n          \"parameters\": {\n            \"type\": \"OBJECT\",\n            \"properties\": {\n              \"city\": {\n                \"type\": \"STRING\"\n              }\n            },\n            \"required\": [\n              \"city\"\n            ]\n          }\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"functionCallingConfig\": {\n      \"mode\": \"ANY\",\n      \"allowedFunctionNames\": [\n        \"get_weather\"\n      ]\n    }\n  },\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "480. TypeSafe System One request order",
+      "description": "Verify the TypeSafe wire request preserves question, choice, and nested state key order on both unified decision formats, including spaces inside string values.",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('System One request order: request succeeds', function () {",
+              "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
+              "});",
+              "pm.test('System One request order: upstream receives question, choice, and state keys in order', function () {",
+              "  var wire = (pm.response.json().extra_fields || {}).raw_request;",
+              "  if (typeof wire === 'string') wire = JSON.parse(wire);",
+              "  pm.expect(wire, pm.response.text()).to.be.an('object');",
+              "  pm.expect(Object.keys(wire.questions)).to.eql(['z_step', 'a_confirm']);",
+              "  pm.expect(Object.keys(wire.questions.z_step.criteria)).to.eql(['proceed', 'change_same_topic', 'change_new_topic']);",
+              "  pm.expect(Object.keys(wire.state)).to.eql(['zulu', 'alpha']);",
+              "  pm.expect(Object.keys(wire.state.zulu)).to.eql(['z_message', 'a_message']);",
+              "  pm.expect(wire.state.alpha).to.eql('Current  topic');",
+              "});"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "/v1/decisions - System One request order - normalized list - typesafe jev-1.13.0",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"typesafe/jev-1.13.0\",\n  \"input\": {\n    \"zulu\": {\n      \"z_message\": \"The user wants to continue the discussion.\",\n      \"a_message\": \"They confirmed the plan.\"\n    },\n    \"alpha\": \"Current  topic\"\n  },\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"z_step\",\n      \"instructions\": \"Choose the next action.\",\n      \"choices\": [\n        {\n          \"value\": \"proceed\",\n          \"description\": \"Continue\"\n        },\n        {\n          \"value\": \"change_same_topic\",\n          \"description\": \"Change plans within the topic\"\n        },\n        {\n          \"value\": \"change_new_topic\",\n          \"description\": \"Switch topics\"\n        }\n      ]\n    },\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a_confirm\",\n      \"instructions\": \"Did the user confirm the plan?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/decisions - System One request order - legacy map - typesafe jev-1.13.0",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"typesafe/jev-1.13.0\",\n  \"state\": {\n    \"zulu\": {\n      \"z_message\": \"The user wants to continue the discussion.\",\n      \"a_message\": \"They confirmed the plan.\"\n    },\n    \"alpha\": \"Current  topic\"\n  },\n  \"questions\": {\n    \"z_step\": {\n      \"kind\": \"choice\",\n      \"instructions\": \"Choose the next action.\",\n      \"criteria\": {\n        \"proceed\": \"Continue\",\n        \"change_same_topic\": \"Change plans within the topic\",\n        \"change_new_topic\": \"Switch topics\"\n      }\n    },\n    \"a_confirm\": {\n      \"kind\": \"noul\",\n      \"instructions\": \"Did the user confirm the plan?\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
             }
           }
         }

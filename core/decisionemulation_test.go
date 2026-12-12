@@ -119,6 +119,25 @@ func questionDescription(t *testing.T, req *schemas.BifrostResponsesRequest, que
 	return desc
 }
 
+func TestEmulateDecisionTypeSafeMapRestoresAnswerOrder(t *testing.T) {
+	provider := &decisionEmulationProvider{response: emulationFunctionCallResponse(`{"a":{"value":0.1},"z":{"value":0.9}}`)}
+	req := &schemas.BifrostDecisionRequest{
+		Provider: schemas.OpenAI, Model: "gpt-4o-mini", Input: schemas.DecisionInput{Text: schemas.Ptr("state")},
+		Questions: []schemas.DecisionQuestion{
+			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("z"), FromTypeSafeMap: true},
+			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("a"), FromTypeSafeMap: true},
+		},
+	}
+	var b Bifrost
+	resp, err := b.emulateDecisionViaResponses(nil, provider, schemas.Key{}, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(resp.Answers) != 2 || *resp.Answers[0].Name != "z" || *resp.Answers[0].Probability != 0.9 || *resp.Answers[1].Name != "a" || *resp.Answers[1].Probability != 0.1 {
+		t.Fatalf("answers do not follow original questions: %+v", resp.Answers)
+	}
+}
+
 func TestEmulateDecisionForwardsStructuredCriteria(t *testing.T) {
 	args := `{
 		"approve":  {"value": 0.9, "confidence": 0.8},
@@ -460,5 +479,38 @@ func TestSafeguardLargeResponseThreshold(t *testing.T) {
 		if got := ctx.Value(schemas.BifrostContextKeyLargeResponseThreshold); got != int64(128) {
 			t.Errorf("review=%v: threshold %v, want 128", enabled, got)
 		}
+	}
+}
+
+func TestDecisionStateTextPreservesPreviousSortedInput(t *testing.T) {
+	var input schemas.DecisionInput
+	if err := input.UnmarshalJSON([]byte(`{ "z": 9007199254740993, "a": "two  spaces" }`)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := decisionStateText(input)
+	want := `{"a":"two  spaces","z":9007199254740992}`
+	if err != nil || got != want {
+		t.Fatalf("decision prompt = %q, err = %v, want %q", got, err, want)
+	}
+}
+
+func TestDecisionStateTextPreservesPreviousStateWithAssets(t *testing.T) {
+	ordered := schemas.OrderedDecisionJSON(`{"z":1,"a":2}`)
+	input := schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{
+		Role: "user",
+		Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{{
+			Type: schemas.DecisionInputPartTypeText,
+			Text: &schemas.DecisionText{Structured: ordered},
+		}}},
+	}}}
+	got, err := decisionStateText(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, `"a":2`) || !strings.Contains(got, `"z":1`) {
+		t.Fatalf("state missing from decision prompt: %s", got)
+	}
+	if _, ok := input.Messages[0].Content.Parts[0].Text.Structured.(schemas.OrderedDecisionJSON); !ok {
+		t.Fatal("rendering modified the original input")
 	}
 }
