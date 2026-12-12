@@ -11,7 +11,7 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 ### Upcoming
 
 - Added `rbac.licenseCheck.create` (default `true`): a ClusterRole and ClusterRoleBinding (`<release>-license-check-<hash>`, unique per namespace and release) that let the pod `get` the `kube-system` namespace and the OpenShift `ClusterVersion` `version`. Bifrost Enterprise licenses bound to a Kubernetes or OpenShift cluster need them. **Upgrade note:** these are the chart's first cluster-scoped objects, so `helm upgrade` now needs rights to create ClusterRoles. If the deploying account cannot, set `rbac.licenseCheck.create=false`; a cluster-bound license then needs the same rule applied by hand, or it reports a mismatch.
-- Added `networkPolicy.enabled` (default `false`): NetworkPolicies for the Bifrost pods and the stores this chart deploys, so the bundled stores accept connections only from Bifrost. `networkPolicy.allowExternal` and `networkPolicy.ingressFrom` limit who reaches the API port; `networkPolicy.egress.enabled` restricts egress to DNS, the bundled stores, cluster peers, the ports of configured external stores and `networkPolicy.egress.ports` (default TCP 443) to `networkPolicy.egress.to`.
+- Added `networkPolicy.enabled` (default `false`): NetworkPolicies for the Bifrost pods and the stores this chart deploys, so the bundled stores accept connections only from Bifrost. `networkPolicy.allowExternal` and `networkPolicy.ingressFrom` limit who reaches the API port; `networkPolicy.egress.enabled` restricts egress to DNS, the bundled stores, cluster peers, the ports of configured external stores (to any destination) and `networkPolicy.egress.ports` (default TCP 443), which `networkPolicy.egress.to` can limit to given destinations.
 
 ### 2.1.53
 
