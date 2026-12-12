@@ -822,6 +822,18 @@ func setAnthropicNativeRequestSurface(ctx *schemas.BifrostContext, req *Anthropi
 	ctx.SetValue(anthropicNativeRequestSurfaceKey, surface)
 }
 
+// neutralThinkingBlockBinding copies a caller's thinking.block_binding onto the neutral
+// reasoning, sharing no pointer with the (possibly pooled) inbound request. Nil when unset.
+func neutralThinkingBlockBinding(in *AnthropicThinkingBlockBinding) *schemas.ReasoningBlockBinding {
+	return (*schemas.ReasoningBlockBinding)(copyThinkingBlockBinding(in))
+}
+
+// anthropicThinkingBlockBinding copies the neutral reasoning.block_binding into the
+// Anthropic thinking object. Nil when unset.
+func anthropicThinkingBlockBinding(in *schemas.ReasoningBlockBinding) *AnthropicThinkingBlockBinding {
+	return copyThinkingBlockBinding((*AnthropicThinkingBlockBinding)(in))
+}
+
 // copyThinkingBlockBinding deep-copies a thinking.block_binding so the recorded
 // witness shares no pointer with the (possibly pooled) inbound request.
 func copyThinkingBlockBinding(in *AnthropicThinkingBlockBinding) *AnthropicThinkingBlockBinding {
@@ -857,6 +869,7 @@ func copyResponsesReasoning(in *schemas.ResponsesParametersReasoning) *schemas.R
 	if in.MaxTokens != nil {
 		out.MaxTokens = schemas.Ptr(*in.MaxTokens)
 	}
+	out.BlockBinding = neutralThinkingBlockBinding((*AnthropicThinkingBlockBinding)(in.BlockBinding))
 	return &out
 }
 
@@ -883,7 +896,9 @@ func neutralReasoningUnchanged(recorded, current *schemas.ResponsesParametersRea
 		eqPtr(recorded.Mode, current.Mode) &&
 		eqPtr(recorded.Summary, current.Summary) &&
 		eqPtr(recorded.Type, current.Type) &&
-		eqPtr(recorded.MaxTokens, current.MaxTokens)
+		eqPtr(recorded.MaxTokens, current.MaxTokens) &&
+		(recorded.BlockBinding == nil) == (current.BlockBinding == nil) &&
+		(recorded.BlockBinding == nil || eqPtr(recorded.BlockBinding.PrefixMismatchBehavior, current.BlockBinding.PrefixMismatchBehavior))
 }
 
 // eqPtr compares two optional values: equal when both are absent, or both are
@@ -4854,6 +4869,7 @@ func (req *AnthropicMessageRequest) ToBifrostResponsesRequest(ctx *schemas.Bifro
 					Summary: summary,
 				}
 			}
+			params.Reasoning.BlockBinding = neutralThinkingBlockBinding(req.Thinking.BlockBinding)
 		} else if req.Thinking.Type == "between_tools" {
 			params.Reasoning = &schemas.ResponsesParametersReasoning{
 				Type: schemas.Ptr("between_tools"),
@@ -5535,6 +5551,13 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 		if bifrostReq.Provider == schemas.DeepSeek && anthropicReq.ToolChoice != nil &&
 			anthropicReq.ToolChoice.Type == "tool" {
 			anthropicReq.Thinking = &AnthropicThinking{Type: "disabled"}
+		}
+
+		// Attached once the thinking mode is final; stripUnsupportedAnthropicFields drops it on a
+		// host without the beta.
+		if bifrostReq.Params.Reasoning != nil && bifrostReq.Params.Reasoning.BlockBinding != nil &&
+			anthropicReq.Thinking != nil && thinkingTypeTakesBlockBinding(anthropicReq.Thinking.Type) {
+			anthropicReq.Thinking.BlockBinding = anthropicThinkingBlockBinding(bifrostReq.Params.Reasoning.BlockBinding)
 		}
 	}
 
