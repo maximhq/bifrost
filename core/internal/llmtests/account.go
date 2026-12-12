@@ -526,10 +526,9 @@ func (account *ComprehensiveTestAccount) GetKeysForProvider(ctx context.Context,
 	case schemas.LLMGateway:
 		return []schemas.Key{
 			{
-				Value:          *schemas.NewSecretVar("env.LLMGATEWAY_API_KEY"),
-				Models:         []string{"*"},
-				Weight:         1.0,
-				UseForBatchAPI: bifrost.Ptr(true),
+				Value:  *schemas.NewSecretVar("env.LLMGATEWAY_API_KEY"),
+				Models: []string{"*"},
+				Weight: 1.0,
 			},
 		}, nil
 	case schemas.Sarvam:

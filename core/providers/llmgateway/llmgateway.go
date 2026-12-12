@@ -137,6 +137,7 @@ func (provider *LLMGatewayProvider) ChatCompletionStream(ctx *schemas.BifrostCon
 	)
 }
 
+// Responses performs a responses request by converting it to a chat completion request and the result back.
 func (provider *LLMGatewayProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 	chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
 	if err != nil {
@@ -375,6 +376,7 @@ func (provider *LLMGatewayProvider) Passthrough(_ *schemas.BifrostContext, _ sch
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.PassthroughRequest, provider.GetProviderKey())
 }
 
+// PassthroughStream is not supported by the LLM Gateway provider.
 func (provider *LLMGatewayProvider) PassthroughStream(_ *schemas.BifrostContext, _ schemas.PostHookRunner, _ func(context.Context), _ schemas.Key, _ *schemas.BifrostPassthroughRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.PassthroughStreamRequest, provider.GetProviderKey())
 }
