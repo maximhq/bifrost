@@ -845,11 +845,17 @@ func TestAutoExecuteAllowListResolvesCollidingCallableNames(t *testing.T) {
 	}
 
 	// Through the agent loop: an executeToolCode call to the allowed tool runs
-	// without approval, and one to the other tool is returned for approval.
+	// without approval, and one to the other tool is returned for approval. A
+	// script whose only dotted calls are on built-ins (x.append) builds no
+	// bindings and still runs without approval, as it did before.
 	for _, tc := range []struct {
 		code string
 		runs bool
-	}{{code: "result = crm.get_user_2()", runs: true}, {code: "result = crm.get_user()", runs: false}} {
+	}{
+		{code: "result = crm.get_user_2()", runs: true},
+		{code: "result = crm.get_user()", runs: false},
+		{code: "x = []\nx.append(1)\nresult = x", runs: true},
+	} {
 		executed := false
 		executeTool := func(_ *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
 			executed = true

@@ -70,7 +70,7 @@ func codeModeCatalogue(servers []codeModeServer) string {
 			b.WriteString(description)
 			continue
 		}
-		// No description: the tool names say what the server does. They are the canonical names
+		// No description: the tool names say what the server does. They are the callable names
 		// listToolFiles shows, which also keeps an upstream's name from starting a line of its own.
 		count := modelVisibleTools(server.tools)
 		if count == 1 {
@@ -79,6 +79,7 @@ func codeModeCatalogue(servers []codeModeServer) string {
 			fmt.Fprintf(&b, " (%d tools: ", count)
 		}
 		written := 0
+		names := callableNames(server)
 		for _, tool := range server.tools {
 			if !tool.MCP.ModelVisible() {
 				continue
@@ -90,7 +91,7 @@ func codeModeCatalogue(servers []codeModeServer) string {
 			if written > 0 {
 				b.WriteString(", ")
 			}
-			b.WriteString(parseToolName(StripClientPrefix(tool.Function.Name, server.name)))
+			b.WriteString(names[tool.Function.Name])
 			written++
 		}
 		b.WriteString(")")
@@ -172,18 +173,33 @@ func serverOfCall(name string, server codeModeServer) (string, bool) {
 	return "", false
 }
 
-// toolOfServer returns the code mode name of server's tool called name, ignoring case; "" when it
-// has none.
+// toolOfServer returns the callable name of server's tool called name; "" when it has none. A raw
+// tool name wins, so crm-get-user names get_user_2 when crm also has get_user; then a callable
+// name, then either ignoring case or as normalized, as a model's spelling of a name it read in
+// prose often is.
 func toolOfServer(name string, server codeModeServer) string {
+	names := callableNames(server)
+	parsed := parseToolName(name)
+	var exact, folded string
 	for _, tool := range server.tools {
-		if !tool.MCP.ModelVisible() {
-			continue
+		callable, ok := names[tool.Function.Name]
+		if !ok {
+			continue // not model-visible
 		}
-		if canonical := parseToolName(StripClientPrefix(tool.Function.Name, server.name)); strings.EqualFold(name, canonical) || strings.EqualFold(parseToolName(name), canonical) {
-			return canonical
+		if StripClientPrefix(tool.Function.Name, server.name) == name {
+			return callable
+		}
+		if exact == "" && (callable == name || callable == parsed) {
+			exact = callable
+		}
+		if folded == "" && (strings.EqualFold(name, callable) || strings.EqualFold(parsed, callable)) {
+			folded = callable
 		}
 	}
-	return ""
+	if exact != "" {
+		return exact
+	}
+	return folded
 }
 
 // codeModeServersFor lists the code mode servers the caller on ctx reaches, sorted by name, the
@@ -203,15 +219,27 @@ func codeModeServersFor(ctx context.Context, clientManager ClientManager) []code
 	return servers
 }
 
-// firstModelVisibleTool is the first tool code mode can call on server, by its code mode name, or
+// firstModelVisibleTool is the first tool code mode can call on server, by its callable name, or
 // "tool_name" when there is none to show.
 func firstModelVisibleTool(server codeModeServer) string {
 	for _, tool := range server.tools {
 		if tool.MCP.ModelVisible() {
-			return parseToolName(StripClientPrefix(tool.Function.Name, server.name))
+			return callableNames(server)[tool.Function.Name]
 		}
 	}
 	return "tool_name"
+}
+
+// callableNames maps the raw name of each of server's model-visible tools, the tools the sandbox
+// binds, to the name code mode calls it by (see CodeModeCallableNames).
+func callableNames(server codeModeServer) map[string]string {
+	rawNames := make([]string, 0, len(server.tools))
+	for _, tool := range server.tools {
+		if tool.MCP.ModelVisible() {
+			rawNames = append(rawNames, tool.Function.Name)
+		}
+	}
+	return CodeModeCallableNames(server.name, rawNames)
 }
 
 // aggregateWithCodeModePointer renders the instruction blocks and the code mode pointer within one

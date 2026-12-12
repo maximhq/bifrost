@@ -2512,6 +2512,10 @@ func codeModeCallableNames(clientName string, rawNames []string) (names, claimed
 		}
 	}
 	var taken map[string]bool // every canonical name, built on the first collision
+	// next holds, per canonical name, the suffix to try first. Names are only ever claimed, never
+	// released, so a suffix found unavailable stays unavailable and the search resumes there: the
+	// smallest free suffix is still chosen, and k tools sharing a name cost O(k), not O(k^2).
+	var next map[string]int
 	for i, raw := range sorted {
 		if _, done := names[raw]; done {
 			continue
@@ -2523,14 +2527,18 @@ func codeModeCallableNames(clientName string, rawNames []string) (names, claimed
 				for _, c := range canonical {
 					taken[c] = true
 				}
+				next = make(map[string]int)
 			}
-			for n := 2; ; n++ {
+			n := max(next[name], 2)
+			for {
 				candidate := canonical[i] + "_" + strconv.Itoa(n)
+				n++
 				if _, held := claimed[candidate]; !held && !taken[candidate] {
 					name = candidate
 					break
 				}
 			}
+			next[canonical[i]] = n
 		}
 		names[raw] = name
 		claimed[name] = raw
