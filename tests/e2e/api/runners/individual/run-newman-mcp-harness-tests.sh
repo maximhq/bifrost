@@ -382,7 +382,7 @@ write_config() {
     { "client_id": "auth75-s", "name": "auth75s", "connection_type": "sse", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth75/sse", "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1" }, "tools_to_execute": [] },
     { "client_id": "auth75-o", "name": "auth75o", "connection_type": "openapi", "openapi_config": { "spec_file": "auth75-pets.json", "base_url": "http://127.0.0.1:$CHAOS_PORT/s/auth75o/rest" }, "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1", "service": "execute-api" }, "tools_to_execute": [] },
     { "client_id": "auth80-p", "name": "auth80_p", "connection_type": "http", "connection_string": "https://127.0.0.1:$CHAOS_TLS_PORT/s/auth80/mcp", "auth_type": "oauth", "tls_config": { "ca_cert_pem": "$chaos_tls_ca_escaped" }, "tools_to_execute": ["*"] },
-    { "client_id": "auth83-b", "name": "auth83_b", "connection_type": "http", "connection_string": "https://127.0.0.1:$CHAOS_TLS_PORT/s/auth83/mcp", "auth_type": "client_credentials", "client_credentials": { "client_id": "B1", "client_secret": "SB1" }, "tls_config": { "ca_cert_pem": "$chaos_tls_ca_escaped" }, "tools_to_execute": ["*"] },
+    { "client_id": "auth83-b", "name": "auth83_b", "connection_type": "http", "connection_string": "https://127.0.0.1:$CHAOS_TLS_PORT/s/auth83/mcp", "auth_type": "client_credentials", "client_credentials": { "client_id": "B1", "client_secret": "SB1" }, "tls_config": { "ca_cert_pem": "$chaos_tls_ca_escaped" }, "tools_to_execute": [] },
     { "client_id": "auth81-b", "name": "auth81_b", "connection_type": "http", "connection_string": "https://127.0.0.1:$CHAOS_TLS_PORT/s/auth81/mcp", "auth_type": "client_credentials", "client_credentials": { "client_id": "B1", "client_secret": "SB1", "token_url": "https://127.0.0.1:$CHAOS_TLS_PORT/s/auth81/as/token" }, "tls_config": { "ca_cert_pem": "$chaos_tls_ca_escaped" }, "tools_to_execute": ["*"] }
   ] },
   "providers": {
@@ -412,6 +412,8 @@ start_bifrost() {
         write_config "$SERVER_DIR"
     fi
     local log="$SERVER_DIR/server.log"
+    # Clear any previous readiness line before the background process gets scheduled.
+    : > "$log"
     # The setup token is what lets enable_dashboard_auth create the first admin account.
     # SET-23 reads a header value from this variable; MCP_E2E_UNSET_KEY stays unset.
     # The admin password and setup token are well-known test values, so the server must not
@@ -458,7 +460,7 @@ start_bifrost
 enable_dashboard_auth
 # AUTH-83 needs an existing SQLite row, with TLS omitted from the next file config.
 # Keep the fleet and its certificate alive across the two Bifrost processes.
-if [ -z "${TESTS:-}" ] || [[ ",${TESTS}," == *",AUTH-83,"* ]]; then
+if [ -z "${TESTS:-}" ] || [[ ",${TESTS}," =~ ,[[:space:]]*AUTH-83[[:space:]]*, ]]; then
     node --input-type=module - "$PORT" "$ADMIN_USERNAME" "$ADMIN_PASSWORD" <<'WAIT'
 const port = process.argv[2];
 let ready = false;

@@ -13427,7 +13427,7 @@ const AUTH82 = folder("AUTH-82 insecure OAuth trust stays on the MCP host", `Set
   restoreConfig("AUTH-82"),
 ]);
 
-const AUTH83 = folder("AUTH-83 existing TLS client preserves its CA through config.json reconciliation and boot discovery", `Setup: the runner first boots auth83-b from config.json with a custom CA and no token_url; it waits for healthy, stops Bifrost, removes tls_config and edits description in that same file, and restarts on the same SQLite store. The fleet remains alive, preserving its certificate and OAuth logs. The client must discover the token endpoint again, keep its stored CA and execute after expiry.`, [
+const AUTH83 = folder("AUTH-83 existing TLS client preserves its CA through config.json reconciliation and boot discovery", `Setup: the runner first boots auth83-b from config.json with a custom CA, no token_url and no exposed tools; it waits for healthy, stops Bifrost, removes tls_config and edits description in that same file, and restarts on the same SQLite store. The fleet remains alive, preserving its certificate and OAuth logs. The client must discover the token endpoint again, keep its stored CA and expose no tools until this case enables echo_tool. It must still execute after expiry.`, [
   ...allowlistOn("AUTH-83"),
   tlsSetup("AUTH-83", "auth83"),
   getClient("AUTH-83", "auth83-b", "the reloaded client is healthy with the description from the edited file", [clientState("healthy"), A.custom("the file edit applied while its omitted CA survived", [
@@ -13436,8 +13436,14 @@ const AUTH83 = folder("AUTH-83 existing TLS client preserves its CA through conf
     "pm.expect(c.client_credentials.token_url).to.equal(pm.collectionVariables.get('auth83_tls') + '/s/auth83/as/token');",
     "pm.expect((c.tls_config.ca_cert_pem || {}).value).to.not.equal('');",
   ])], { pre: waitForClient("auth83-b", "c.state === 'healthy'", 80) }),
+  list("AUTH-83", "anonymous tools/list excludes the boot client", "/mcp", [], [A.status(200), A.custom("no auth83_b tools are visible", [
+    "var names = pm.response.json().result.tools.map(function (t) { return t.name; });",
+    "pm.expect(names.filter(function (n) { return n.indexOf('auth83_b-') === 0; })).to.eql([]);",
+  ])]),
+  mockGet("AUTH-83", "auth83", "the client discovered metadata on both boots and minted over TLS", [tlsCcTokens("B1", "auth83_tls", "/s/auth83/mcp"), A.custom("metadata was discovered on both boots", ["pm.expect(pm.response.json().oauth.counters.metadata, 'body: ' + pm.response.text()).to.be.at.least(2);"])]),
+  clientPut("AUTH-83", "setup: allow only echo_tool on the reloaded client", "auth83-b", { tools_to_execute: ["echo_tool"] }, [A.status(200)]),
   execTool("AUTH-83", "the reloaded client calls through its stored CA", "auth83_b-echo_tool", [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
-  mockGet("AUTH-83", "auth83", "both boots performed metadata discovery and TLS token minting", [tlsCcTokens("B1", "auth83_tls", "/s/auth83/mcp"), A.custom("metadata was discovered on both boots", ["pm.expect(pm.response.json().oauth.counters.metadata, 'body: ' + pm.response.text()).to.be.at.least(2);"])], [`pm.collectionVariables.set('auth83_tokens', ${ccTokenCount("B1")});`]),
+  mockGet("AUTH-83", "auth83", "the first call ran as B1", [identityCalls("B1", 1)], [`pm.collectionVariables.set('auth83_tokens', ${ccTokenCount("B1")});`]),
   mockPost("AUTH-83", "auth83", "oauth/expire", "setup: expire the reloaded client's token", { identity: "B1" }),
   execTool("AUTH-83", "the reloaded client refreshes over TLS and executes", "auth83_b-echo_tool", [A.status(200)]),
   mockGet("AUTH-83", "auth83", "a fresh token was minted using the preserved CA", [tlsCcTokens("B1", "auth83_tls", "/s/auth83/mcp"), ccTokensGrewByOne("B1", "auth83_tokens"), identityCalls("B1", 2)]),
