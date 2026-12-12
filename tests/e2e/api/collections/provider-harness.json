@@ -385556,7 +385556,7 @@
     }
   ,
     {
-      "name": "436. Chat message role validation (#9298) (chat-message-role-validation)",
+      "name": "465. Chat message role validation (#9298) (chat-message-role-validation)",
       "description": "Parsed native chat submissions and OpenAI-compatible routes reject missing, null and empty message roles before provider dispatch, SSE or async job submission. Each case checks the indexed field and error type.",
       "event": [
         {
@@ -385580,7 +385580,7 @@
       ],
       "item": [
         {
-          "name": "436.1 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions missing messages[0].role - #9298",
+          "name": "465.1 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions missing messages[0].role - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385603,7 +385603,7 @@
           "response": []
         },
         {
-          "name": "436.2 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions empty messages[0].role streaming - #9298",
+          "name": "465.2 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions empty messages[0].role streaming - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385626,7 +385626,7 @@
           "response": []
         },
         {
-          "name": "436.3 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions null messages[0].role - #9298",
+          "name": "465.3 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions null messages[0].role - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385649,7 +385649,7 @@
           "response": []
         },
         {
-          "name": "436.4 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions later message messages[1].role streaming - #9298",
+          "name": "465.4 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions later message messages[1].role streaming - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385672,7 +385672,7 @@
           "response": []
         },
         {
-          "name": "436.5 [EXPECT-400] openai/gpt-4o-mini /openai/v1/chat/completions missing messages[0].role - #9298",
+          "name": "465.5 [EXPECT-400] openai/gpt-4o-mini /openai/v1/chat/completions missing messages[0].role - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385695,7 +385695,7 @@
           "response": []
         },
         {
-          "name": "436.6 [EXPECT-400] openai/gpt-4o-mini /openai/v1/chat/completions later message messages[1].role streaming - #9298",
+          "name": "465.6 [EXPECT-400] openai/gpt-4o-mini /openai/v1/chat/completions later message messages[1].role streaming - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385718,7 +385718,7 @@
           "response": []
         },
         {
-          "name": "436.7 [EXPECT-400] openai/gpt-4o-mini /openai/chat/completions null messages[0].role - #9298",
+          "name": "465.7 [EXPECT-400] openai/gpt-4o-mini /openai/chat/completions null messages[0].role - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385741,7 +385741,7 @@
           "response": []
         },
         {
-          "name": "436.8 [EXPECT-400] openai/gpt-4o-mini /langchain/v1/chat/completions missing messages[0].role - #9298",
+          "name": "465.8 [EXPECT-400] openai/gpt-4o-mini /langchain/v1/chat/completions missing messages[0].role - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385764,7 +385764,7 @@
           "response": []
         },
         {
-          "name": "436.9 [EXPECT-400] openai/gpt-4o-mini /langchain/chat/completions empty messages[0].role streaming - #9298",
+          "name": "465.9 [EXPECT-400] openai/gpt-4o-mini /langchain/chat/completions empty messages[0].role streaming - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385787,7 +385787,7 @@
           "response": []
         },
         {
-          "name": "436.10 [EXPECT-400] openai/gpt-4o-mini /litellm/v1/chat/completions missing messages[0].role - #9298",
+          "name": "465.10 [EXPECT-400] openai/gpt-4o-mini /litellm/v1/chat/completions missing messages[0].role - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385810,7 +385810,7 @@
           "response": []
         },
         {
-          "name": "436.11 [EXPECT-400] openai/gpt-4o-mini /litellm/chat/completions empty messages[0].role streaming - #9298",
+          "name": "465.11 [EXPECT-400] openai/gpt-4o-mini /litellm/chat/completions empty messages[0].role streaming - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385833,7 +385833,7 @@
           "response": []
         },
         {
-          "name": "436.12 [EXPECT-400] openai/gpt-4o-mini /pydanticai/v1/chat/completions missing messages[0].role - #9298",
+          "name": "465.12 [EXPECT-400] openai/gpt-4o-mini /pydanticai/v1/chat/completions missing messages[0].role - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385856,7 +385856,7 @@
           "response": []
         },
         {
-          "name": "436.13 [EXPECT-400] openai/gpt-4o-mini /pydanticai/chat/completions empty messages[0].role streaming - #9298",
+          "name": "465.13 [EXPECT-400] openai/gpt-4o-mini /pydanticai/chat/completions empty messages[0].role streaming - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385879,7 +385879,7 @@
           "response": []
         },
         {
-          "name": "436.14 [EXPECT-400] azure/gpt-4o-mini /openai/openai/deployments/gpt-4o-mini/chat/completions missing messages[0].role - #9298",
+          "name": "465.14 [EXPECT-400] azure/gpt-4o-mini /openai/openai/deployments/gpt-4o-mini/chat/completions missing messages[0].role - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385902,7 +385902,7 @@
           "response": []
         },
         {
-          "name": "436.15 [EXPECT-400] azure/gpt-4o-mini /azure/openai/deployments/gpt-4o-mini/chat/completions null messages[0].role streaming - #9298",
+          "name": "465.15 [EXPECT-400] azure/gpt-4o-mini /azure/openai/deployments/gpt-4o-mini/chat/completions null messages[0].role streaming - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385925,7 +385925,7 @@
           "response": []
         },
         {
-          "name": "436.16 [EXPECT-400] openai/gpt-4o-mini /v1/async/chat/completions later message messages[1].role - #9298",
+          "name": "465.16 [EXPECT-400] openai/gpt-4o-mini /v1/async/chat/completions later message messages[1].role - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385950,7 +385950,7 @@
       ]
     },
     {
-      "name": "437. Native chat preparation error compatibility (#9298) (chat-message-role-validation)",
+      "name": "466. Native chat preparation error compatibility (#9298) (chat-message-role-validation)",
       "description": "Empty messages and malformed JSON keep their original JSON 400 response without error.type. The synchronous cases exercise both stream settings. The asynchronous case checks that an empty message list keeps the same response on job submission.",
       "event": [
         {
@@ -385974,7 +385974,7 @@
       ],
       "item": [
         {
-          "name": "437.1 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions empty messages stream=false - #9298",
+          "name": "466.1 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions empty messages stream=false - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -385997,7 +385997,7 @@
           "response": []
         },
         {
-          "name": "437.2 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions empty messages stream=true - #9298",
+          "name": "466.2 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions empty messages stream=true - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -386020,7 +386020,7 @@
           "response": []
         },
         {
-          "name": "437.3 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions malformed JSON stream=false - #9298",
+          "name": "466.3 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions malformed JSON stream=false - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -386043,7 +386043,7 @@
           "response": []
         },
         {
-          "name": "437.4 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions malformed JSON stream=true - #9298",
+          "name": "466.4 [EXPECT-400] openai/gpt-4o-mini /v1/chat/completions malformed JSON stream=true - #9298",
           "request": {
             "method": "POST",
             "header": [
@@ -386066,7 +386066,7 @@
           "response": []
         },
         {
-          "name": "437.5 [EXPECT-400] openai/gpt-4o-mini /v1/async/chat/completions empty messages - #9298",
+          "name": "466.5 [EXPECT-400] openai/gpt-4o-mini /v1/async/chat/completions empty messages - #9298",
           "request": {
             "method": "POST",
             "header": [
