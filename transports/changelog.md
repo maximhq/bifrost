@@ -1,3 +1,4 @@
+[feat]: accept a speaker embedding in place of a named voice for Gnani Vachana [@ANAMASGARD](https://github.com/ANAMASGARD)
 [feat]: register the Gnani passthrough route for batch transcription [@ANAMASGARD](https://github.com/ANAMASGARD)
 - [feat]: pass initial transcription settings to providers that configure their WebSocket handshake from the client session [@ANAMASGARD](https://github.com/ANAMASGARD)
 - [feat]: make Gnani AI available in gateway configuration and the dashboard [@ANAMASGARD](https://github.com/ANAMASGARD)

@@ -23,6 +23,11 @@ var batchAction = regexp.MustCompile(`^/stt/v3/batch/jobs/[A-Za-z0-9_-]+/(start|
 // account-scoped and requires explicit passthrough access for virtual keys.
 func PassthroughModel(r *schemas.BifrostPassthroughRequest) (string, error) {
 	switch {
+	case r.Method == http.MethodPost && r.Path == "/api/v1/tts/voice-clone/embeddings":
+		if r.Form == nil || len(r.Form.File["audio_file"]) != 1 {
+			return "", fmt.Errorf("expected one audio_file recording")
+		}
+		return "vachana-vc-v1", nil
 	case r.Method == http.MethodGet && batchRead.MatchString(r.Path),
 		r.Method == http.MethodPost && batchAction.MatchString(r.Path):
 		return "", nil

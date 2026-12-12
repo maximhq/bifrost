@@ -426,3 +426,25 @@ func TestTimbreRetiresPendingReconnect(t *testing.T) {
 		})
 	}
 }
+
+func TestVachanaSession(t *testing.T) {
+	socket := newTimbreSocket()
+	ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+	defer cancel()
+	embedding := map[string]any{"embedding": "opaque", "shape": []int{1, 768}, "dtype": "torch.bfloat16"}
+	req := &schemas.BifrostSpeechRequest{Model: "vachana-vc-v1", Params: &schemas.SpeechParameters{ExtraParams: map[string]any{"speaker_embedding": embedding}}}
+	session, bErr := providerFor(t, "https://example.org").OpenSpeechSession(ctx, schemas.Key{}, req, func(_ *schemas.BifrostContext, _ string, _ map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+		return socket, nil
+	})
+	require.Nil(t, bErr)
+	defer session.Close()
+	require.NoError(t, session.SendText("Hello"))
+	require.NoError(t, session.End())
+	request := socket.written(t)
+	require.Equal(t, "opaque", request.Get("speaker_embedding.embedding").Str)
+	require.False(t, request.Get("voice").Exists())
+	require.False(t, request.Get("language").Exists())
+	socket.complete()
+	timbreNext(t, session, schemas.SpeechSessionEventAudioDelta)
+	timbreNext(t, session, schemas.SpeechSessionEventSegmentDone)
+}

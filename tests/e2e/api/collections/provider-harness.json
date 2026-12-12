@@ -392580,6 +392580,124 @@
               }
             }
           ]
+        },
+        {
+          "name": "[EXPECT-400] Vachana requires a recording via Gnani passthrough",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/gnani_passthrough/api/v1/tts/voice-clone/embeddings",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "gnani_passthrough",
+                "api",
+                "v1",
+                "tts",
+                "voice-clone",
+                "embeddings"
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Missing audio rejected', () => pm.response.to.have.status(400));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[EXPECT-400] Vachana rejects incomplete embeddings via v1/audio/speech",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/vachana-vc-v1\",\n  \"input\": \"Hello\",\n  \"speaker_embedding\": {}\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Invalid speaker embedding rejected', () => pm.response.to.have.status(400));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[EXPECT-400] Vachana rejects incomplete embeddings via openai/v1/audio/speech",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/vachana-vc-v1\",\n  \"input\": \"Hello\",\n  \"extra_params\": {\n    \"speaker_embedding\": {}\n  }\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Invalid speaker embedding rejected', () => pm.response.to.have.status(400));"
+                ]
+              }
+            }
+          ]
         }
       ],
       "item": [
