@@ -1,6 +1,7 @@
 package modelcatalog
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -40,26 +41,76 @@ func (mc *ModelCatalog) GetModelCapabilityEntryForModel(model string, provider s
 	return mc.datasheet.GetCapabilityEntry(model, provider)
 }
 
-// GetListedModelPricing uses only the pricing identities contributed by
-// the selected live listings. The advertised model name is the final fallback.
-func (mc *ModelCatalog) GetListedModelPricing(model string, provider schemas.ModelProvider, sources schemas.ListingPricing) *PricingEntry {
-	if sources.ConfiguredName != "" {
-		if entry := mc.GetPricingEntryForModel(sources.ConfiguredName, provider); entry != nil {
-			return entry
+// naceListingPrice publishes a price only when every contributing key would
+// use the same datasheet row. Different serving targets may still share an
+// explicit contract, but cannot fall back to the same ambiguous alias name.
+func (mc *ModelCatalog) naceListingPrice(model string, sources schemas.ListingSources) *PricingEntry {
+	var price *PricingEntry
+	var firstName, firstTarget string
+	allExplicit := true
+	differentTargets := false
+	for i, source := range sources {
+		target := cmp.Or(source.CanonicalSlug, source.WireAlias, model)
+		if i == 0 {
+			firstTarget = target
 		}
+		differentTargets = differentTargets || target != firstTarget
+		var resolved string
+		for _, name := range [...]string{source.ConfiguredName, source.CanonicalSlug, source.WireAlias, model} {
+			if name == "" {
+				continue
+			}
+			if entry := mc.GetPricingEntryForModel(name, schemas.Nace); entry != nil {
+				resolved, price = name, entry
+				break
+			}
+		}
+		if resolved == "" || (i > 0 && !strings.EqualFold(resolved, firstName)) {
+			return nil
+		}
+		firstName = resolved
+		allExplicit = allExplicit && resolved == source.ConfiguredName
 	}
-	if sources.Conflicting {
-		// No key-independent price can be inferred for this row.
+	if differentTargets && !allExplicit {
 		return nil
 	}
-	for _, name := range [...]string{sources.CanonicalSlug, sources.WireAlias, model} {
-		if name != "" {
-			if entry := mc.GetPricingEntryForModel(name, provider); entry != nil {
-				return entry
+	return price
+}
+
+// NaceModelDetailsPricing uses the selected keys' listings first, then their
+// configured aliases for management rows without live discovery metadata.
+func (mc *ModelCatalog) NaceModelDetailsPricing(model string, unfiltered bool, keys []string) *PricingEntry {
+	sources := mc.live.ListingPricing(schemas.Nace, unfiltered, keys, model)
+	if len(sources) > 0 {
+		return mc.naceListingPrice(model, sources)
+	}
+	if len(keys) == 0 {
+		if owner, ok := mc.ResolveAlias(schemas.Nace, model); ok {
+			sources = schemas.ListingSources{naceAliasPrice(&owner.Config)}
+		}
+	} else {
+		for _, id := range keys {
+			key, ok := mc.keyconf.EntryFor(schemas.Nace, id)
+			if ok && key.Enabled && key.Allowed.IsAllowed(model) && !key.Blacklisted.IsBlocked(model) {
+				sources = sources.With(schemas.ListingSources{naceAliasPrice(key.Aliases.ResolveConfig(model))})
 			}
 		}
 	}
-	return nil
+	if len(sources) == 0 {
+		return mc.GetPricingEntryForModel(model, schemas.Nace)
+	}
+	return mc.naceListingPrice(model, sources)
+}
+
+func naceAliasPrice(alias *schemas.AliasConfig) schemas.ListingPricing {
+	var source schemas.ListingPricing
+	if alias != nil {
+		source.WireAlias = alias.ModelID
+		if alias.ModelName != nil {
+			source.ConfiguredName = *alias.ModelName
+		}
+	}
+	return source
 }
 
 // GetMaxOutputTokens returns the datasheet max_output_tokens for a

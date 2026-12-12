@@ -17,7 +17,7 @@ import (
 // mode), then the capability entry, which additionally resolves through the
 // canonical base model and the wider model family. That ordering keeps dated
 // model IDs like "gpt-4o-2024-08-06" resolvable even when only the family row
-// carries capability data.
+// carries capability data. Native Nace uses its decision pricing row.
 //
 // The returned *schemas.Model is freshly allocated and owned by the caller.
 func (mc *ModelCatalog) GetModelInfo(provider schemas.ModelProvider, model string) *schemas.Model {
@@ -26,7 +26,7 @@ func (mc *ModelCatalog) GetModelInfo(provider schemas.ModelProvider, model strin
 	}
 
 	entry := mc.datasheet.GetPricingEntryForModel(model, provider)
-	if entry == nil {
+	if entry == nil && provider != schemas.Nace {
 		entry = mc.datasheet.GetCapabilityEntry(model, provider)
 	}
 	if entry == nil {
@@ -70,7 +70,7 @@ func (mc *ModelCatalog) enrichModel(model *schemas.Model) {
 	// alias may add another name in front of it; retain both names for routing.
 	var entry *PricingEntry
 	if provider == schemas.Nace {
-		entry = mc.GetListedModelPricing(modelName, provider, model.ListingPricing())
+		entry = mc.naceListingPrice(modelName, model.PricingSources())
 	} else {
 		if model.CanonicalSlug != nil {
 			entry = mc.GetPricingEntryForModel(*model.CanonicalSlug, provider)

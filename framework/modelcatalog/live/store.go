@@ -37,7 +37,7 @@ type Key struct {
 
 // Entry is a single cached response.
 type Entry struct {
-	Pricing map[string]schemas.ListingPricing // pricing identities for this key’s listing
+	Pricing map[string]schemas.ListingSources // pricing identities for this key’s listing
 	Models  []string
 	Created map[string]int64 // provider-reported creation time in Unix seconds; untimed models are absent
 }
@@ -270,26 +270,26 @@ func (s *Store) Providers() []schemas.ModelProvider {
 	return out
 }
 
-// ListingPricing combines only the selected keys that actually published each
-// name. A present, empty entry is authoritative: use the advertised name.
-func (s *Store) ListingPricing(provider schemas.ModelProvider, unfiltered bool, keys []string) map[string]schemas.ListingPricing {
+// ListingPricing reads only the requested name from each selected key's index.
+func (s *Store) ListingPricing(provider schemas.ModelProvider, unfiltered bool, keys []string, model string) schemas.ListingSources {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make(map[string]schemas.ListingPricing)
-	s.entries.Range(func(k Key, entry Entry) bool {
-		if k.Provider != provider || k.Unfiltered != unfiltered || (len(keys) > 0 && !slices.Contains(keys, k.KeyID)) {
-			return true
-		}
-		for _, name := range entry.Models {
-			p := entry.Pricing[name]
-			if prior, found := out[name]; found {
-				p = prior.Common(p)
+	var sources schemas.ListingSources
+	if len(keys) > 0 {
+		for _, id := range keys {
+			if entry, ok := s.entries.Get(Key{Provider: provider, KeyID: id, Unfiltered: unfiltered}); ok {
+				sources = sources.With(entry.Pricing[model])
 			}
-			out[name] = p
+		}
+		return sources
+	}
+	s.entries.Range(func(k Key, entry Entry) bool {
+		if k.Provider == provider && k.Unfiltered == unfiltered {
+			sources = sources.With(entry.Pricing[model])
 		}
 		return true
 	})
-	return out
+	return sources
 }
 
 // CreatedForProvider returns the provider creation time of each model across

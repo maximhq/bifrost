@@ -1471,7 +1471,7 @@ func TestProviderResponse_ExtraHeadersSecretVars(t *testing.T) {
 	}
 }
 
-func modelCatalogForPricingJSON(t *testing.T, pricingJSON []byte) *modelcatalog.ModelCatalog {
+func modelCatalogForPricingJSON(t testing.TB, pricingJSON []byte) *modelcatalog.ModelCatalog {
 	t.Helper()
 	pricingPath := filepath.Join(t.TempDir(), "pricing.json")
 	if err := os.WriteFile(pricingPath, pricingJSON, 0o600); err != nil {
@@ -2705,6 +2705,39 @@ func TestListModelDetails_IncludesPricing(t *testing.T) {
 	}
 }
 
+func BenchmarkListModelDetailsNaceOneRow(b *testing.B) {
+	SetLogger(&mockLogger{})
+	keys := make([]schemas.Key, 4)
+	models := make([]string, 256)
+	var listing schemas.BifrostListModelsResponse
+	for i := range models {
+		models[i] = fmt.Sprintf("alias-%03d", i)
+		listing.Data = append(listing.Data, schemas.Model{ID: "nace/" + models[i], Alias: schemas.Ptr("drex-max-v2")})
+	}
+	for i := range keys {
+		keys[i] = schemas.Key{ID: fmt.Sprintf("key-%d", i), Models: schemas.WhiteList{"*"}}
+	}
+	h := providerHandlerForTest(b, schemas.Nace, keys, models, models)
+	catalog := modelCatalogForPricingJSON(b, []byte(`{"drex-max-v2":{"provider":"nace","mode":"decisions","input_cost_per_token":0.000004}}`))
+	h.config.ModelCatalog = catalog
+	catalog.SetKeyConfigForProvider(schemas.Nace, keys)
+	for _, key := range keys {
+		catalog.UpsertLiveFromResponse(schemas.Nace, key.ID, false, &listing)
+	}
+	ctx := newBareRequestCtx()
+	ctx.Request.SetRequestURI("/api/models/details?provider=nace&keys=key-0,key-1&query=alias-000&limit=1")
+	h.listModelDetails(ctx)
+	var page ListModelDetailsResponse
+	require.NoError(b, json.Unmarshal(ctx.Response.Body(), &page))
+	require.Len(b, page.Models, 1)
+	require.Equal(b, schemas.Ptr(0.000004), page.Models[0].InputCostPerToken)
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx.Response.Reset()
+		h.listModelDetails(ctx)
+	}
+}
+
 func TestListModelDetails_NativeAliasPricing(t *testing.T) {
 	SetLogger(&mockLogger{})
 	for _, tt := range []struct {
@@ -2738,6 +2771,27 @@ func TestListModelDetails_NativeAliasPricing(t *testing.T) {
 				t.Fatalf("details = %+v, want my-drex with input price %g", resp.Models, tt.want)
 			}
 		})
+	}
+}
+
+func TestListModelDetails_NaceFallbackScopesConfiguredAliases(t *testing.T) {
+	SetLogger(&mockLogger{})
+	keys := []schemas.Key{
+		{ID: "a", Models: schemas.WhiteList{"*"}},
+		{ID: "b", Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{"my-drex": {ModelID: "wire", ModelName: schemas.Ptr("contract")}}},
+	}
+	h := providerHandlerForTest(t, schemas.Nace, keys, []string{"my-drex"}, nil)
+	catalog := modelCatalogForPricingJSON(t, []byte(`{"contract":{"provider":"nace","mode":"decisions","input_cost_per_token_decisions":3}}`))
+	h.config.ModelCatalog = catalog
+	catalog.SetKeyConfigForProvider(schemas.Nace, keys)
+	for _, filter := range []string{"a", "b", ""} {
+		resp, _ := listModelDetailsForTest(t, h, "/api/models/details?provider=nace&keys="+filter)
+		require.Len(t, resp.Models, 1)
+		if filter == "a" {
+			require.Nil(t, resp.Models[0].InputCostPerToken)
+		} else {
+			require.Equal(t, schemas.Ptr(3.0), resp.Models[0].InputCostPerToken)
+		}
 	}
 }
 

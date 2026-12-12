@@ -74,6 +74,10 @@ func (provider *NaceProvider) listModelsByKey(ctx *schemas.BifrostContext, key s
 			entry := ToBifrostModel(served, provider.GetProviderKey())
 			if wire != "" {
 				entry.Alias = schemas.Ptr(wire)
+				if raw := nativeByName[result.ResolvedID]; raw.AliasFor != nil && *raw.AliasFor == wire && served.AliasFor == nil {
+					// The configured alias reaches the canonical row directly.
+					entry.CanonicalSlug = schemas.Ptr(wire)
+				}
 				// Both rows of a shadowed native name describe the same wire
 				// alias; only retain a canonical slug the native rows agree on.
 				if raw, ok := nativeByName[result.ResolvedID]; ok && raw.Name != served.Name && entry.CanonicalSlug != nil &&

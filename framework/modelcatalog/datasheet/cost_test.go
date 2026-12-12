@@ -7018,19 +7018,22 @@ func lunaDecisionCost(s *Store, prompt, completion int) float64 {
 // that row, while an explicit decisions row takes precedence over it.
 func TestNaceDecisionPricingMatchesModelList(t *testing.T) {
 	const model = "drex-example"
-	rows := map[string]configstoreTables.TableModelPricing{}
+	rows := map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(model, "nace", "chat"): {Provider: "nace", Model: model, Mode: "chat", InputCostPerToken: schemas.Ptr(0.1)},
+	}
 	for _, mode := range []string{"evaluation", "decisions"} {
 		rate := 0.000001
 		if mode == "decisions" {
 			rate = 0.000002
 		}
 		rows[makeKeyNormalized(model, "nace", mode)] = configstoreTables.TableModelPricing{
-			Provider: "nace", Model: model, Mode: mode, InputCostPerToken: &rate,
+			Provider: "nace", Model: model, Mode: mode, InputCostPerToken: schemas.Ptr(0.2), InputCostPerTokenDecisions: &rate, OutputCostPerTokenDecisions: schemas.Ptr(0.0),
 		}
 		store := testStoreWithPricing(t, rows)
 		entry := store.GetPricingEntryForModel(model, schemas.Nace)
 		require.NotNil(t, entry, mode)
 		require.Equal(t, rate, *entry.InputCostPerToken)
+		require.Equal(t, schemas.Ptr(0.0), entry.OutputCostPerToken)
 		resp := makeDecisionResponse(schemas.Nace, model, &schemas.BifrostLLMUsage{PromptTokens: 100, TotalTokens: 100})
 		require.InDelta(t, rate*100, store.CalculateCost(resp, nil), 1e-12)
 	}
