@@ -246,6 +246,7 @@ write_chaos_seed() {
 {"servers": {
   "alpha": {"tools": [{"name": "echo_tool"}, {"name": "add_tool"}]},
   "beta": {"tools": [{"name": "echo_tool"}, {"name": "add_tool"}]},
+  "auth83": {"tools": [{"name": "echo_tool"}, {"name": "add_tool"}], "auth": {"oauth": {"client_credentials": true, "clients": [{"client_id": "B1", "client_secret": "SB1"}]}}},
   "auth75": {"tools": [{"name": "echo_tool"}], "auth": {"sigv4": {"region": "us-west-1", "service": "bedrock-agentcore"}}},
   "auth75o": {"tools": [{"name": "echo_tool"}], "auth": {"sigv4": {"region": "us-west-1", "service": "execute-api"}}},
   "library": {"tools": [], "routes": [{"method": "GET", "path": "/catalog.json", "json": {"servers": [
@@ -338,6 +339,8 @@ start_wellknown_as() {
 
 write_config() {
     local dir="$1"
+    local chaos_tls_ca_escaped=""
+    chaos_tls_ca_escaped="$(node -e 'fetch("http://127.0.0.1:" + process.argv[1] + "/control").then(r => r.json()).then(b => process.stdout.write(JSON.stringify(b.tls_cert_pem || "").slice(1, -1)))' "$CHAOS_PORT")"
     cat > "$dir/config.json" <<EOF
 {
   "\$schema": "https://www.getbifrost.ai/schema",
@@ -348,6 +351,7 @@ write_config() {
     "enable_logging": true,
     "enforce_auth_on_inference": false,
     "max_request_body_size_mb": 100,
+    "mcp_oauth_private_allowlist": ["127.0.0.1"],
     "bifrost_url": "http://127.0.0.1:$PORT"
   },
   "config_store": { "enabled": true, "type": "sqlite", "config": { "path": "$dir/config.db" } },
@@ -376,7 +380,10 @@ write_config() {
     { "client_id": "pud68-o", "name": "pud68_o", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud68/mcp", "auth_type": "per_user_oauth", "per_user_discovery": true, "tools_to_execute": ["*"] },
     { "client_id": "auth75-h", "name": "auth75h", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth75/mcp", "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1" }, "tools_to_execute": [] },
     { "client_id": "auth75-s", "name": "auth75s", "connection_type": "sse", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth75/sse", "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1" }, "tools_to_execute": [] },
-    { "client_id": "auth75-o", "name": "auth75o", "connection_type": "openapi", "openapi_config": { "spec_file": "auth75-pets.json", "base_url": "http://127.0.0.1:$CHAOS_PORT/s/auth75o/rest" }, "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1", "service": "execute-api" }, "tools_to_execute": [] }
+    { "client_id": "auth75-o", "name": "auth75o", "connection_type": "openapi", "openapi_config": { "spec_file": "auth75-pets.json", "base_url": "http://127.0.0.1:$CHAOS_PORT/s/auth75o/rest" }, "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1", "service": "execute-api" }, "tools_to_execute": [] },
+    { "client_id": "auth80-p", "name": "auth80_p", "connection_type": "http", "connection_string": "https://127.0.0.1:$CHAOS_TLS_PORT/s/auth80/mcp", "auth_type": "oauth", "tls_config": { "ca_cert_pem": "$chaos_tls_ca_escaped" }, "tools_to_execute": ["*"] },
+    { "client_id": "auth83-b", "name": "auth83_b", "connection_type": "http", "connection_string": "https://127.0.0.1:$CHAOS_TLS_PORT/s/auth83/mcp", "auth_type": "client_credentials", "client_credentials": { "client_id": "B1", "client_secret": "SB1" }, "tls_config": { "ca_cert_pem": "$chaos_tls_ca_escaped" }, "tools_to_execute": ["*"] },
+    { "client_id": "auth81-b", "name": "auth81_b", "connection_type": "http", "connection_string": "https://127.0.0.1:$CHAOS_TLS_PORT/s/auth81/mcp", "auth_type": "client_credentials", "client_credentials": { "client_id": "B1", "client_secret": "SB1", "token_url": "https://127.0.0.1:$CHAOS_TLS_PORT/s/auth81/as/token" }, "tls_config": { "ca_cert_pem": "$chaos_tls_ca_escaped" }, "tools_to_execute": ["*"] }
   ] },
   "providers": {
     "openai": { "keys": [{ "name": "openai-mock", "value": "sk-mock", "models": ["*"], "weight": 1 }],
@@ -400,8 +407,10 @@ PETS
 }
 
 start_bifrost() {
-    SERVER_DIR="$(mktemp -d)"
-    write_config "$SERVER_DIR"
+    if [ -z "$SERVER_DIR" ]; then
+        SERVER_DIR="$(mktemp -d)"
+        write_config "$SERVER_DIR"
+    fi
     local log="$SERVER_DIR/server.log"
     # The setup token is what lets enable_dashboard_auth create the first admin account.
     # SET-23 reads a header value from this variable; MCP_E2E_UNSET_KEY stays unset.
@@ -447,6 +456,46 @@ APPS_PID=$(start_example_server apps-server "$APPS_PORT") || exit 1
 WELLKNOWN_AS_PID=$(start_wellknown_as) || exit 1
 start_bifrost
 enable_dashboard_auth
+# AUTH-83 needs an existing SQLite row, with TLS omitted from the next file config.
+# Keep the fleet and its certificate alive across the two Bifrost processes.
+if [ -z "${TESTS:-}" ] || [[ ",${TESTS}," == *",AUTH-83,"* ]]; then
+    node --input-type=module - "$PORT" "$ADMIN_USERNAME" "$ADMIN_PASSWORD" <<'WAIT'
+const port = process.argv[2];
+let ready = false;
+for (let i = 0; i < 80; i++) {
+    const response = await fetch(`http://127.0.0.1:${port}/api/mcp/clients?server=auth83-b`, {headers: {Authorization: "Basic " + Buffer.from(process.argv[3] + ":" + process.argv[4]).toString("base64")}});
+    if (!response.ok) throw new Error(`AUTH-83 initial read: ${response.status}`);
+    const data = await response.json();
+    if (data.clients?.some(c => c.config.client_id === "auth83-b" && c.state === "healthy")) { ready = true; break; }
+    await new Promise(resolve => setTimeout(resolve, 250));
+}
+if (!ready) throw new Error("AUTH-83 initial TLS client never became healthy");
+WAIT
+    kill "$SERVER_PID"
+    wait "$SERVER_PID" || true
+    cp "$SERVER_DIR/server.log" "$API_DIR/$REPORT_DIR/auth83-first-boot.log"
+    node --input-type=module - "$SERVER_DIR/config.json" <<'RELOAD'
+import fs from "node:fs";
+const file = process.argv[2], config = JSON.parse(fs.readFileSync(file, "utf8"));
+const client = config.mcp.client_configs.find(c => c.client_id === "auth83-b");
+if (!client?.tls_config || client.client_credentials.token_url) throw new Error("AUTH-83 requires a CA and boot discovery");
+delete client.tls_config;
+client.description = "reloaded without tls_config";
+fs.writeFileSync(file, JSON.stringify(config));
+RELOAD
+    start_bifrost
+fi
+node --input-type=module - "$PORT" "$ADMIN_USERNAME" "$ADMIN_PASSWORD" <<'POLICY'
+const origin = "http://127.0.0.1:" + process.argv[2];
+const headers = {Authorization: "Basic " + Buffer.from(process.argv[3] + ":" + process.argv[4]).toString("base64"), "Content-Type": "application/json"};
+const response = await fetch(origin + "/api/config", {headers});
+if (!response.ok) throw new Error(`read policy: ${response.status}`);
+const data = await response.json();
+const config = data.client_config || data;
+config.mcp_oauth_private_allowlist = [];
+const update = await fetch(origin + "/api/config", {method: "PUT", headers, body: JSON.stringify({client_config: config})});
+if (!update.ok) throw new Error(`restore policy: ${update.status}: ${await update.text()}`);
+POLICY
 
 ADMIN_AUTH_HEADER="Basic $(printf '%s:%s' "$ADMIN_USERNAME" "$ADMIN_PASSWORD" | base64 | tr -d '\n')"
 

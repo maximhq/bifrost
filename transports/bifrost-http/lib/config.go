@@ -2818,11 +2818,14 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 			if stored == nil && matchByID && c.ID != "" {
 				stored = storedByID[c.ID]
 			}
-			effectiveAuth, serverURL, requirePublic := c.AuthType, c.ConnectionString, c.RequirePublicTarget
+			effectiveAuth, serverURL, requirePublic, tlsConfig := c.AuthType, c.ConnectionString, c.RequirePublicTarget, c.TLSConfig
 			if stored != nil {
 				effectiveAuth = cmp.Or(stored.AuthType, schemas.MCPAuthTypeHeaders)
 				serverURL = stored.ConnectionString
 				requirePublic = requirePublic || stored.RequirePublicTarget
+				if tlsConfig == nil {
+					tlsConfig = stored.TLSConfig
+				}
 			}
 			keepsStoredBlock := c.ClientCredentials == nil && stored != nil && stored.ClientCredentials != nil
 			// A declared credential whose reference resolves to nothing would replace a
@@ -2834,7 +2837,7 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 			}
 			if effectiveAuth == schemas.MCPAuthTypeClientCredentials && !keepsStoredBlock {
 				resolveCtx, cancel := context.WithTimeout(ctx, mcpClientCredentialsLoadTimeout)
-				resolved, err := oauth2.PrepareClientCredentials(resolveCtx, strings.TrimSpace(serverURL.GetValue()), requirePublic, c.ClientCredentials)
+				resolved, err := oauth2.PrepareClientCredentials(resolveCtx, strings.TrimSpace(serverURL.GetValue()), requirePublic, c.ClientCredentials, tlsConfig)
 				cancel()
 				if err != nil {
 					logger.Error("skipping MCP client config %q from config file: %v; an existing client keeps its stored configuration", c.Name, err)
@@ -3118,6 +3121,12 @@ func pinMCPClientImmutableFields(fileClient, existing *schemas.MCPClientConfig) 
 		fileClient.ResourcesToExpose = existing.ResourcesToExpose
 	}
 
+	// A stored TLS configuration (set via the API, UI, or an earlier boot) stays
+	// when a file entry omits tls_config; an explicit file tls_config block overrides it.
+	if fileClient.TLSConfig == nil {
+		fileClient.TLSConfig = existing.TLSConfig
+	}
+
 	// A stored require_public_target records that the client was registered
 	// with no credential check; a file entry that omits it must not lift the
 	// dial-time restriction. Declaring it true in the file is honored.
@@ -3375,6 +3384,7 @@ func applyMCPClientPinnedStateToRow(row *configstoreTables.TableMCPClient, clien
 	row.ConnectionType = string(clientConfig.ConnectionType)
 	row.ConnectionString = clientConfig.ConnectionString
 	row.StdioConfig = clientConfig.StdioConfig
+	row.TLSConfig = clientConfig.TLSConfig
 	row.EndpointSlug = clientConfig.EndpointSlug
 	row.PerUserHeaderKeys = mcputils.CanonicalizeHeaderKeys(clientConfig.PerUserHeaderKeys)
 	row.TokenExchange = clientConfig.TokenExchange
@@ -3447,7 +3457,7 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 			logger.Warn("invalid MCP client config for %q: %v", newClientConfig.Name, err)
 			continue
 		}
-		fileHash, err := configstore.GenerateMCPClientHash(fileClientRow)
+		fileHash, err := configstore.GenerateMCPClientCheckpointHash(fileClientRow)
 		if err != nil {
 			logger.Warn("failed to generate MCP client hash for %q: %v", newClientConfig.Name, err)
 			continue
@@ -3463,7 +3473,7 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 			if newClientConfig.Name != "" && existingClientConfig.Name == newClientConfig.Name {
 				found = true
 				if existingClientConfig.ConfigHash != fileHash {
-					if legacy, err := configstore.MCPClientHashMatchesLegacy(fileClientRow, existingClientConfig.ConfigHash, existingClientConfig.IsCodeModeClient); err == nil && legacy {
+					if legacy, err := configstore.MCPClientHashMatchesLegacy(fileClientRow, existingClientConfig.ConfigHash, existingClientConfig.IsCodeModeClient, existingClientConfig.TLSConfig != nil); err == nil && (legacy || existingClientConfig.ConfigHash == strings.TrimPrefix(fileHash, "mcp-tls-v1:")) {
 						// Same file client, hashed by an older build: keep the stored edits and move the stored
 						// hash to the current form so this runs once. That build never stored the file's prices,
 						// so when the file prices a tool the stored row does not, the stored row with those
@@ -3782,6 +3792,7 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 		ConnectionType:         string(clientConfig.ConnectionType),
 		ConnectionString:       clientConfig.ConnectionString,
 		StdioConfig:            clientConfig.StdioConfig,
+		TLSConfig:              clientConfig.TLSConfig,
 		AuthType:               authType,
 		OauthConfigID:          clientConfig.OauthConfigID,
 		ToolsToExecute:         clientConfig.ToolsToExecute,
@@ -3906,7 +3917,7 @@ func syncMCPConfigFromFile(ctx context.Context, config *Config, configData *Conf
 			}
 			continue
 		}
-		fileHash, err := configstore.GenerateMCPClientHash(fileRow)
+		fileHash, err := configstore.GenerateMCPClientCheckpointHash(fileRow)
 		if err != nil {
 			logger.Warn("failed to generate MCP client hash for %q: %v", fileClient.Name, err)
 			if existing != nil {

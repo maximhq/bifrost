@@ -13204,6 +13204,247 @@ const AUTH70 = folder("AUTH-70 authorize_url must be an http(s) URL", `Setup: ${
   restoreConfig("AUTH-70"),
 ]);
 
+// tlsSetup reads the fleet's self-signed TLS listener URL, Host header and escaped PEM certificate into <p>_tls, <p>_host and <p>_ca.
+const tlsSetup = (id, p) => request(id, "setup: read the fleet's TLS listener and its certificate", "GET", "/control", {
+  base: CHAOS, noAuth: true,
+  asserts: [A.status(200), A.custom("the fleet has a TLS listener", ["pm.expect(String(pm.response.json().tls_url || '').indexOf('https://'), 'body: ' + pm.response.text()).to.equal(0);"])],
+  extraTests: [
+    "var b = pm.response.json();",
+    `pm.collectionVariables.set(${lit(p + "_tls")}, b.tls_url);`,
+    `pm.collectionVariables.set(${lit(p + "_host")}, String(b.tls_url).replace('https://', ''));`,
+    `pm.collectionVariables.set(${lit(p + "_ca")}, JSON.stringify(b.tls_cert_pem).slice(1, -1));`,
+  ],
+});
+// tlsConsent consents on the fleet's HTTP loopback socket with the TLS listener's Host header so Newman need not trust the self-signed cert while Bifrost speaks HTTPS end-to-end.
+const tlsConsent = (id, title, p, tlsVar, hostVar, identity) => request(id, title, "GET", "", {
+  base: `{{${p}_au_local}}${identity ? "&login_hint=" + identity : ""}`, noAuth: true, noRedirect: true, noCookies: true,
+  headers: [{ key: "Host", value: `{{${hostVar}}}` }],
+  pre: [`pm.collectionVariables.set(${lit(p + "_au_local")}, String(pm.collectionVariables.get(${lit(p + "_au")})).replace(pm.collectionVariables.get(${lit(tlsVar)}), pm.variables.get('chaos_url')));`],
+  asserts: [A.status(302)],
+  extraTests: [`pm.collectionVariables.set(${lit(p + "_cb")}, pm.response.headers.get('Location'));`],
+});
+// refreshAtLeast tolerates an additional proactive sweep from the 5-minute lookahead worker while still failing if no refresh ran.
+const refreshAtLeast = (p, n) => `pm.expect(pm.response.json().oauth.counters.token_refresh, 'body: ' + pm.response.text()).to.be.at.least(Number(pm.collectionVariables.get('${p}_rf')) + ${n});`;
+const tlsCcTokens = (clientId, tlsVar, resourcePath, method = "client_secret_basic") => A.custom(`client_credentials token requests for ${clientId} over TLS matched ${resourcePath}`, [
+  `var want = pm.collectionVariables.get(${lit(tlsVar)}) + ${lit(resourcePath)};`,
+  `var r = pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)} && e.client_auth === ${lit(method)} && (e.resource || '') === want; });`,
+  "pm.expect(r.length, 'log: ' + pm.response.text()).to.be.at.least(1);",
+  "r.forEach(function (e) { pm.expect(e.status, JSON.stringify(e)).to.equal(200); });",
+]);
+
+const AUTH78 = folder("AUTH-78 Shared OAuth over TLS with a custom CA across HTTP and SSE", `Setup: ${ALLOWLIST_TEXT}; fleet servers auth78 and auth78s as OAuth protected resources with dynamic registration reached on the fleet's self-signed TLS listener; shared OAuth clients over HTTP and SSE with tls_config.ca_cert_pem. STDIO carries no OAuth URL.`, [
+  ...allowlistOn("AUTH-78"),
+  tlsSetup("AUTH-78", "auth78"),
+  ...asServer("AUTH-78", "auth78", { access_ttl: "5s" }),
+  ...asServer("AUTH-78", "auth78s", { access_ttl: "5s" }),
+  createExpect("AUTH-78", "HTTP OAuth discovery without the custom CA fails with unknown authority", oauthBody("auth78-noca", "auth78_noca", "auth78", { connection_string: "{{auth78_tls}}/s/auth78/mcp" }), [A.status(400), A.msgContains("certificate signed by unknown authority")]),
+  createExpect("AUTH-78", "SSE OAuth discovery without the custom CA fails with unknown authority", oauthBody("auth78s-noca", "auth78s_noca", "auth78s", { connection_type: "sse", needs_session_stickiness: true, connection_string: "{{auth78_tls}}/s/auth78s/sse" }), [A.status(400), A.msgContains("certificate signed by unknown authority")]),
+  createOAuth("AUTH-78", "create the HTTP OAuth client with ca_cert_pem", oauthBody("auth78-c", "auth78", "auth78", { connection_string: "{{auth78_tls}}/s/auth78/mcp", tls_config: { ca_cert_pem: "{{auth78_ca}}" } }), "auth78", [statusIs("pending_oauth")]),
+  tlsConsent("AUTH-78", "consent for the HTTP client as id1", "auth78", "auth78_tls", "auth78_host", "id1"),
+  followCallback("AUTH-78", "callback disables redirects and returns 302 with status=success", "auth78", callbackSuccess()),
+  completeOAuth("AUTH-78", "complete the HTTP OAuth client", "auth78", [A.status(200)]),
+  getClient("AUTH-78", "auth78-c", "the HTTP client is healthy and masks ca_cert_pem", [clientState("healthy"), credStatus("active")]),
+  execTool("AUTH-78", "execute on the HTTP OAuth client", "auth78-echo_tool", [A.status(200)]),
+  saveOAuthCounts("AUTH-78", "auth78", "auth78"),
+  mockPost("AUTH-78", "auth78", "oauth/expire", "setup: expire id1's HTTP access token", {}),
+  execTool("AUTH-78", "execute refreshes the HTTP OAuth token over TLS", "auth78-echo_tool", [A.status(200)]),
+  mockGet("AUTH-78", "auth78", "HTTP client refreshed over TLS", [A.custom("token_refresh >= +1", [refreshAtLeast("auth78", 1)]), identityCallsAre({ id1: 2 })]),
+  saveOAuthCounts("AUTH-78", "auth78", "auth78"),
+  execAfterWait("AUTH-78", "execute after stored HTTP token expiry, 6s later", "auth78-echo_tool", [A.status(200)], 6000),
+  mockGet("AUTH-78", "auth78", "HTTP client refreshed again over TLS after stored expiry", [A.custom("token_refresh >= +1", [refreshAtLeast("auth78", 1)]), identityCallsAre({ id1: 3 })]),
+  createOAuth("AUTH-78", "create the SSE OAuth client with ca_cert_pem", oauthBody("auth78s-c", "auth78s", "auth78s", { connection_type: "sse", needs_session_stickiness: true, connection_string: "{{auth78_tls}}/s/auth78s/sse", tls_config: { ca_cert_pem: "{{auth78_ca}}" } }), "auth78s", [statusIs("pending_oauth")]),
+  tlsConsent("AUTH-78", "consent for the SSE client as id2", "auth78s", "auth78_tls", "auth78_host", "id2"),
+  followCallback("AUTH-78", "SSE callback disables redirects and returns 302 with status=success", "auth78s", callbackSuccess()),
+  completeOAuth("AUTH-78", "complete the SSE OAuth client", "auth78s", [A.status(200)]),
+  getClient("AUTH-78", "auth78s-c", "the SSE client is healthy", [clientState("healthy"), credStatus("active")]),
+  execTool("AUTH-78", "execute on the SSE OAuth client", "auth78s-echo_tool", [A.status(200)]),
+  saveOAuthCounts("AUTH-78", "auth78s", "auth78s"),
+  request("AUTH-78", "reconnect the SSE OAuth client after stored token expiry, 6s later", "POST", "/api/mcp/client/auth78s-c/reconnect", {
+    pre: ["setTimeout(function () {}, 6000);"],
+    asserts: [A.status(200), A.jsonMessage("MCP client reconnected successfully")],
+  }),
+  execTool("AUTH-78", "execute on the SSE OAuth client after TLS token refresh", "auth78s-echo_tool", [A.status(200)]),
+  mockGet("AUTH-78", "auth78s", "SSE client refreshed over TLS after stored expiry", [A.custom("token_refresh >= +1", [refreshAtLeast("auth78s", 1)]), identityCallsAre({ id2: 2 })]),
+  request("AUTH-78", "reauthorize the SSE OAuth client over TLS", "POST", "/api/mcp/client/auth78s-c/reauthorize", {
+    asserts: [A.status(200), statusIs("pending_oauth")],
+    extraTests: ["pm.collectionVariables.set('auth78s_au', pm.response.json().authorize_url);"],
+  }),
+  tlsConsent("AUTH-78", "consent for the reauthorized SSE client as id3", "auth78s", "auth78_tls", "auth78_host", "id3"),
+  followCallback("AUTH-78", "reauthorized SSE callback returns 302 with status=success", "auth78s", callbackSuccess()),
+  completeOAuth("AUTH-78", "complete the reauthorized SSE OAuth client", "auth78s", [A.status(200)]),
+  execTool("AUTH-78", "execute on the reauthorized SSE OAuth client", "auth78s-echo_tool", [A.status(200)]),
+  mockGet("AUTH-78", "auth78s", "SSE calls ran under id2 then id3 over TLS", [identityCallsAre({ id2: 2, id3: 1 })]),
+  deleteClient("AUTH-78", "auth78s-c"),
+  deleteClient("AUTH-78", "auth78-c"),
+  restoreConfig("AUTH-78"),
+]);
+
+const AUTH79 = folder("AUTH-79 Per-user OAuth over TLS with a custom CA, completion and refresh", `Setup: ${PU_TEXT(false)}; fleet server auth79 on the self-signed TLS listener; a per_user_oauth HTTP client with tls_config.ca_cert_pem verified as admin, completed by alice, and refreshed after token expiry. Per-user OAuth over SSE is unsupported.`, [
+  ...puConfig("AUTH-79", false),
+  tlsSetup("AUTH-79", "auth79"),
+  ...asServer("AUTH-79", "auth79", { access_ttl: "5s" }),
+  createExpect("AUTH-79", "per_user_oauth discovery without the custom CA fails with unknown authority", { ...puBody("auth79"), client_id: "auth79-noca", name: "auth79_noca", connection_string: "{{auth79_tls}}/s/auth79/mcp" }, [A.status(400), A.msgContains("certificate signed by unknown authority")]),
+  createOAuth("AUTH-79", "create the per_user_oauth client with ca_cert_pem", { ...puBody("auth79"), connection_string: "{{auth79_tls}}/s/auth79/mcp", tls_config: { ca_cert_pem: "{{auth79_ca}}" } }, "auth79", [statusIs("pending_oauth")]),
+  tlsConsent("AUTH-79", "consent as admin", "auth79", "auth79_tls", "auth79_host", "admin"),
+  followCallback("AUTH-79", "admin callback disables redirects and returns 302 with status=success", "auth79", callbackSuccess()),
+  completeOAuth("AUTH-79", "complete the per_user_oauth client", "auth79", [A.status(200)]),
+  execTool("AUTH-79", "setup: execute as auth79-sess1 opens a per-user flow", "auth79-echo_tool", [A.status(400), keepFlow("auth79_f1")], { session: "auth79-sess1" }),
+  flowStart("AUTH-79", "start auth79-sess1's per-user flow", "auth79_f1"),
+  tlsConsent("AUTH-79", "consent for auth79-sess1 as alice", "auth79_f1", "auth79_tls", "auth79_host", "alice"),
+  followCallback("AUTH-79", "per-user callback disables redirects and lands on auth-success", "auth79_f1", [A.status(302), locationEnds(PU_SUCCESS)]),
+  execTool("AUTH-79", "execute as auth79-sess1 runs as alice", "auth79-echo_tool", [A.status(200)], { session: "auth79-sess1" }),
+  saveOAuthCounts("AUTH-79", "auth79", "auth79"),
+  mockPost("AUTH-79", "auth79", "oauth/expire", "setup: expire alice's access token", { identity: "alice" }),
+  execTool("AUTH-79", "execute refreshes alice's token over TLS", "auth79-echo_tool", [A.status(200)], { session: "auth79-sess1" }),
+  mockGet("AUTH-79", "auth79", "alice's two calls ran and refreshed over TLS", [A.custom("token_refresh >= +1", [refreshAtLeast("auth79", 1)]), identityCallsAre({ alice: 2 })]),
+  saveOAuthCounts("AUTH-79", "auth79", "auth79"),
+  execAfterS("AUTH-79", "execute as auth79-sess1 after stored token expiry, 6s later", "auth79-echo_tool", "auth79-sess1", 6000, [A.status(200)]),
+  mockGet("AUTH-79", "auth79", "alice's token refreshed again over TLS after stored expiry", [A.custom("token_refresh >= +1", [refreshAtLeast("auth79", 1)]), identityCallsAre({ alice: 3 })]),
+  mockPost("AUTH-79", "auth79", "oauth/revoke", "setup: revoke alice's access and refresh grant over TLS", { identity: "alice" }),
+  execTool("AUTH-79", "a refused TLS refresh asks alice to sign in again", "auth79-echo_tool", [A.status(400), keepFlow("auth79_f2", "auth79_f1")], { session: "auth79-sess1" }),
+  mockGet("AUTH-79", "auth79", "the TLS refresh grant was refused and no tool ran under it", [A.custom("invalid_grant from the TLS refresh endpoint", [
+    "var refused = pm.response.json().oauth.log.filter(function (e) { return e.grant_type === 'refresh_token' && e.status === 400 && e.error === 'invalid_grant'; });",
+    "pm.expect(refused.length, 'body: ' + pm.response.text()).to.be.at.least(1);",
+  ]), identityCallsAre({ alice: 3 })]),
+  sessionsHas("AUTH-79", "alice's session needs reauth", "auth79-u", `${sessionPred("auth79-sess1")} && s.status === 'needs_reauth'`, "alice's TLS session needs_reauth"),
+  flowStart("AUTH-79", "start alice's replacement flow", "auth79_f2"),
+  tlsConsent("AUTH-79", "alice signs in again over TLS", "auth79_f2", "auth79_tls", "auth79_host", "alice"),
+  followCallback("AUTH-79", "recovery callback lands on auth-success", "auth79_f2", [A.status(302), locationEnds(PU_SUCCESS)]),
+  execTool("AUTH-79", "alice's recovered TLS session executes", "auth79-echo_tool", [A.status(200)], { session: "auth79-sess1" }),
+  sessionsHas("AUTH-79", "alice's session is active again", "auth79-u", `${sessionPred("auth79-sess1")} && s.status === 'active'`, "alice's TLS session active"),
+  mockGet("AUTH-79", "auth79", "alice's fourth call ran after recovery", [identityCallsAre({ alice: 4 })]),
+  deleteClient("AUTH-79", "auth79-u"),
+  restoreConfig("AUTH-79"),
+]);
+
+const AUTH80 = folder("AUTH-80 config.json OAuth client over TLS with a custom CA", `Setup: ${ALLOWLIST_TEXT}; fleet server auth80 on the self-signed TLS listener; ${BOOT_TEXT("auth80-p", "an oauth", "auth80")} carrying tls_config.ca_cert_pem from config.json.`, [
+  ...allowlistOn("AUTH-80"),
+  tlsSetup("AUTH-80", "auth80"),
+  ...asServer("AUTH-80", "auth80", { access_ttl: "5s" }),
+  getClient("AUTH-80", "auth80-p", "auth80-p booted pending_verification with ca_cert_pem masked", [clientState("pending_verification"), A.custom("ca_cert_pem is masked", [
+    "var t = pm.response.json().clients[0].config.tls_config || {};",
+    "var v = (t.ca_cert_pem || {}).value || '';",
+    "pm.expect(v, 'tls_config: ' + JSON.stringify(t)).to.not.equal('');",
+    "pm.expect(v).to.not.include('BEGIN CERTIFICATE');",
+  ])]),
+  clientPost("AUTH-80", "initiate-verification on auth80-p discovers over TLS with the config.json CA", "auth80-p", "initiate-verification", [A.status(200), initiateSaves("auth80_oc")], {
+    extraTests: ["pm.collectionVariables.set('auth80_au', pm.response.json().authorize_url);"],
+  }),
+  tlsConsent("AUTH-80", "consent for auth80-p as id1", "auth80", "auth80_tls", "auth80_host", "id1"),
+  followCallback("AUTH-80", "callback disables redirects and returns 302 with status=success", "auth80", callbackSuccess()),
+  completeOAuth("AUTH-80", "complete auth80-p", "auth80", [A.status(200)]),
+  getClient("AUTH-80", "auth80-p", "auth80-p is healthy", [clientState("healthy"), credStatus("active")]),
+  execTool("AUTH-80", "execute on auth80_p-echo_tool", "auth80_p-echo_tool", [A.status(200)]),
+  saveOAuthCounts("AUTH-80", "auth80", "auth80"),
+  mockPost("AUTH-80", "auth80", "oauth/expire", "setup: expire id1's access token", {}),
+  execTool("AUTH-80", "execute refreshes auth80-p's token over TLS", "auth80_p-echo_tool", [A.status(200)]),
+  mockGet("AUTH-80", "auth80", "auth80-p refreshed over TLS", [A.custom("token_refresh >= +1", [refreshAtLeast("auth80", 1)]), identityCallsAre({ id1: 2 })]),
+  saveOAuthCounts("AUTH-80", "auth80", "auth80"),
+  execAfterWait("AUTH-80", "execute on auth80_p-echo_tool after stored token expiry, 6s later", "auth80_p-echo_tool", [A.status(200)], 6000),
+  mockGet("AUTH-80", "auth80", "auth80-p refreshed again over TLS after stored expiry", [A.custom("token_refresh >= +1", [refreshAtLeast("auth80", 1)]), identityCallsAre({ id1: 3 })]),
+  deleteClient("AUTH-80", "auth80-p"),
+  restoreConfig("AUTH-80"),
+]);
+
+const AUTH81 = folder("AUTH-81 OAuth client credentials over TLS with a custom CA across HTTP, SSE and config.json", `Setup: ${ALLOWLIST_TEXT}; fleet servers auth81 and auth81s on the self-signed TLS listener accepting the client_credentials grant (C1/S1, B1/SB1, 4s access_ttl on auth81s); HTTP and SSE client_credentials clients created over the API without token_url (discovery + token minting over TLS) and config.json client auth81-b.`, [
+  ...allowlistOn("AUTH-81"),
+  tlsSetup("AUTH-81", "auth81"),
+  ...asServer("AUTH-81", "auth81", { client_credentials: true, clients: [{ client_id: "C1", client_secret: "S1" }, { client_id: "B1", client_secret: "SB1" }, { client_id: "K1", public_key_pem: AUTH66_PUB }] }),
+  ...asServer("AUTH-81", "auth81s", { client_credentials: true, access_ttl: "4s", clients: [{ client_id: "C1", client_secret: "S1" }, { client_id: "K1", public_key_pem: AUTH66_PUB }] }),
+  createExpect("AUTH-81", "HTTP client_credentials discovery without the custom CA fails with unknown authority", { ...ccBody("auth81-noca", "auth81_noca", "auth81", { client_id: "C1", client_secret: "S1" }), connection_string: "{{auth81_tls}}/s/auth81/mcp" }, [A.status(400), A.msgContains("certificate signed by unknown authority")]),
+  createExpect("AUTH-81", "SSE client_credentials discovery without the custom CA fails with unknown authority", { ...sseClient("auth81s-noca", "auth81s_noca", "auth81s", { auth_type: "client_credentials", client_credentials: { client_id: "C1", client_secret: "S1" }, tools_to_execute: ["*"] }), connection_string: "{{auth81_tls}}/s/auth81s/sse" }, [A.status(400), A.msgContains("certificate signed by unknown authority")]),
+  createExpect("AUTH-81", "create HTTP client_credentials client with ca_cert_pem", { ...ccBody("auth81-h", "auth81h", "auth81", { client_id: "C1", client_secret: "S1" }), connection_string: "{{auth81_tls}}/s/auth81/mcp", tls_config: { ca_cert_pem: "{{auth81_ca}}" } }, [A.status(200)]),
+  execTool("AUTH-81", "execute auth81h-echo_tool over HTTP TLS", "auth81h-echo_tool", [A.status(200)]),
+  mockGet("AUTH-81", "auth81", "HTTP client minted a C1 token over TLS", [tlsCcTokens("C1", "auth81_tls", "/s/auth81/mcp")], [
+    `pm.collectionVariables.set('auth81h_tokens', ${ccTokenCount("C1")});`,
+  ]),
+  mockPost("AUTH-81", "auth81", "oauth/expire", "setup: expire C1's HTTP token", { identity: "C1" }),
+  execTool("AUTH-81", "execute auth81h-echo_tool refreshes C1 over TLS", "auth81h-echo_tool", [A.status(200)]),
+  mockGet("AUTH-81", "auth81", "HTTP client minted a fresh C1 token after expiry", [tlsCcTokens("C1", "auth81_tls", "/s/auth81/mcp"), ccTokensGrewByOne("C1", "auth81h_tokens")]),
+  deleteClient("AUTH-81", "auth81-h"),
+  createExpect("AUTH-81", "create SSE client_credentials client with ca_cert_pem", { ...sseClient("auth81-s", "auth81s", "auth81s", { auth_type: "client_credentials", client_credentials: { client_id: "C1", client_secret: "S1" }, tools_to_execute: ["*"] }), connection_string: "{{auth81_tls}}/s/auth81s/sse", tls_config: { ca_cert_pem: "{{auth81_ca}}" } }, [A.status(200)]),
+  execTool("AUTH-81", "execute auth81s-echo_tool over SSE TLS", "auth81s-echo_tool", [A.status(200)]),
+  mockGet("AUTH-81", "auth81s", "SSE client minted a C1 token over TLS", [identityCalls("C1", 1), tlsCcTokens("C1", "auth81_tls", "/s/auth81s/sse")], [
+    `pm.collectionVariables.set('auth81s_tokens', ${ccTokenCount("C1")});`,
+  ]),
+  mockPost("AUTH-81", "auth81s", "streams/drop", "setup: drop auth81s's SSE streams"),
+  request("AUTH-81", "reconnect the SSE client_credentials client after 4s token expiry", "POST", "/api/mcp/client/auth81-s/reconnect", { pre: ["setTimeout(function () {}, 4500);"], asserts: [A.status(200)] }),
+  execTool("AUTH-81", "execute auth81s-echo_tool on reopened TLS SSE stream", "auth81s-echo_tool", [A.status(200)]),
+  mockGet("AUTH-81", "auth81s", "reopened SSE stream minted a fresh C1 token over TLS", [identityCalls("C1", 2), tlsCcTokens("C1", "auth81_tls", "/s/auth81s/sse"), ccTokensGrewByOne("C1", "auth81s_tokens")]),
+  deleteClient("AUTH-81", "auth81-s"),
+  ...["http", "sse"].flatMap((type) => ["client_secret_post", "private_key_jwt"].flatMap((method) => {
+    const suffix = type + (method === "client_secret_post" ? "p" : "k");
+    const server = type === "sse" ? "auth81s" : "auth81";
+    const path = `/s/${server}/${type === "sse" ? "sse" : "mcp"}`;
+    const cid = method === "private_key_jwt" ? "K1" : "C1";
+    const credentials = method === "private_key_jwt" ? { client_id: cid, private_key: AUTH66_KEY } : { client_id: cid, client_secret: "S1", auth_method: method };
+    return [
+      createExpect("AUTH-81", `create ${type} ${method} with custom CA and discovered token URL`, { ...ccBody("auth81-" + suffix, "auth81" + suffix, server, credentials), connection_type: type, needs_session_stickiness: type === "sse", connection_string: "{{auth81_tls}}" + path, tls_config: { ca_cert_pem: "{{auth81_ca}}" } }, [A.status(200)]),
+      execTool("AUTH-81", `execute over ${type} with ${method}`, "auth81" + suffix + "-echo_tool", [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
+      mockGet("AUTH-81", server, `${method} reached the TLS token endpoint with the MCP resource`, [tlsCcTokens(cid, "auth81_tls", path, method)]),
+      deleteClient("AUTH-81", "auth81-" + suffix),
+    ];
+  })),
+  getClient("AUTH-81", "auth81-b", "config.json client_credentials client over TLS becomes healthy", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool"])], { pre: waitForClient("auth81-b", "c.state === 'healthy' && (c.tools || []).length === 2", 80) }),
+  execTool("AUTH-81", "execute auth81_b-echo_tool on boot-loaded TLS client", "auth81_b-echo_tool", [A.status(200)]),
+  mockGet("AUTH-81", "auth81", "boot-loaded client minted B1 over TLS", [identityCalls("B1", 1), tlsCcTokens("B1", "auth81_tls", "/s/auth81/mcp")], [
+    `pm.collectionVariables.set('auth81b_tokens', ${ccTokenCount("B1")});`,
+  ]),
+  mockPost("AUTH-81", "auth81", "oauth/expire", "setup: expire B1's token on boot-loaded TLS client", { identity: "B1" }),
+  execTool("AUTH-81", "execute auth81_b-echo_tool after expiry on boot-loaded TLS client", "auth81_b-echo_tool", [A.status(200)]),
+  mockGet("AUTH-81", "auth81", "boot-loaded client minted a fresh B1 token over TLS", [identityCalls("B1", 2), tlsCcTokens("B1", "auth81_tls", "/s/auth81/mcp"), ccTokensGrewByOne("B1", "auth81b_tokens")]),
+  deleteClient("AUTH-81", "auth81-b"),
+  restoreConfig("AUTH-81"),
+]);
+
+const AUTH82 = folder("AUTH-82 insecure OAuth trust stays on the MCP host", `Setup: ${ALLOWLIST_TEXT}; self-signed TLS OAuth on 127.0.0.1 succeeds with insecure_skip_verify. A second client uses an authorization server on localhost, the same listener under a different hostname: its code exchange must verify and refuse the certificate.`, [
+  ...allowlistOn("AUTH-82"),
+  putConfig("AUTH-82", "setup: allow the two loopback hostnames", ["cc.mcp_oauth_private_allowlist = ['127.0.0.1', 'localhost'];"], [A.status(200)]),
+  tlsSetup("AUTH-82", "auth82"),
+  ...asServer("AUTH-82", "auth82"),
+  createOAuth("AUTH-82", "same-host discovery succeeds with insecure_skip_verify", oauthBody("auth82-s", "auth82s", "auth82", { connection_string: "{{auth82_tls}}/s/auth82/mcp", tls_config: { insecure_skip_verify: true } }), "auth82s", [statusIs("pending_oauth")]),
+  tlsConsent("AUTH-82", "consent on the same host", "auth82s", "auth82_tls", "auth82_host", "id1"),
+  followCallback("AUTH-82", "same-host code exchange succeeds", "auth82s", callbackSuccess()),
+  completeOAuth("AUTH-82", "complete same-host client", "auth82s", [A.status(200)]),
+  execTool("AUTH-82", "same-host insecure OAuth tool call succeeds", "auth82s-echo_tool", [A.status(200)]),
+  ...asServer("AUTH-82", "auth82x", { clients: [{ client_id: "C1", client_secret: "S1" }] }),
+  request("AUTH-82", "setup: name the authorization server through a different hostname", "GET", "/control", { base: CHAOS, noAuth: true, asserts: [A.status(200)], extraTests: [
+    "var alt = pm.collectionVariables.get('auth82_tls').replace('127.0.0.1', 'localhost');",
+    "pm.collectionVariables.set('auth82_alt', alt); pm.collectionVariables.set('auth82_alt_host', alt.replace('https://', ''));",
+  ] }),
+  createOAuth("AUTH-82", "prepare OAuth with an explicitly different-host authorization server", oauthBody("auth82-x", "auth82x", "auth82x", { connection_string: "{{auth82_tls}}/s/auth82x/mcp", tls_config: { insecure_skip_verify: true }, oauth_config: { client_id: "C1", client_secret: "S1", authorize_url: "{{auth82_alt}}/s/auth82x/as/authorize", token_url: "{{auth82_alt}}/s/auth82x/as/token", scopes: ["a"] } }), "auth82x", [statusIs("pending_oauth")]),
+  tlsConsent("AUTH-82", "consent at the different-host authorization server", "auth82x", "auth82_alt", "auth82_alt_host", "id2"),
+  followCallback("AUTH-82", "different-host code exchange is refused", "auth82x", [A.status(302), locationHas("status=failed")]),
+  mockGet("AUTH-82", "auth82x", "TLS verification refused before any token request arrived", [A.custom("no token endpoint request", ["pm.expect(pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token'; }), 'body: ' + pm.response.text()).to.eql([]);"])]),
+  createOAuth("AUTH-82", "the same different-host server is reachable with an explicit CA", oauthBody("auth82-ca", "auth82ca", "auth82x", { connection_string: "{{auth82_tls}}/s/auth82x/mcp", tls_config: { insecure_skip_verify: true, ca_cert_pem: "{{auth82_ca}}" }, oauth_config: { client_id: "C1", client_secret: "S1", authorize_url: "{{auth82_alt}}/s/auth82x/as/authorize", token_url: "{{auth82_alt}}/s/auth82x/as/token", scopes: ["a"] } }), "auth82ca", [statusIs("pending_oauth")]),
+  tlsConsent("AUTH-82", "consent on the different host with the CA control", "auth82ca", "auth82_alt", "auth82_alt_host", "id2"),
+  followCallback("AUTH-82", "the explicit CA permits the different-host exchange", "auth82ca", callbackSuccess()),
+  completeOAuth("AUTH-82", "complete the different-host CA control", "auth82ca", [A.status(200)]),
+  execTool("AUTH-82", "the different-host CA control executes", "auth82ca-echo_tool", [A.status(200)]),
+  mockGet("AUTH-82", "auth82x", "the CA control reached the token endpoint and tool", [identityCallsAre({ id2: 1 }), A.custom("one successful code exchange after the refused TLS handshake", ["pm.expect(pm.response.json().oauth.counters.token_code).to.equal(1);"])]),
+  deleteClient("AUTH-82", "auth82-ca"),
+  deleteClient("AUTH-82", "auth82-s"),
+  restoreConfig("AUTH-82"),
+]);
+
+const AUTH83 = folder("AUTH-83 existing TLS client preserves its CA through config.json reconciliation and boot discovery", `Setup: the runner first boots auth83-b from config.json with a custom CA and no token_url; it waits for healthy, stops Bifrost, removes tls_config and edits description in that same file, and restarts on the same SQLite store. The fleet remains alive, preserving its certificate and OAuth logs. The client must discover the token endpoint again, keep its stored CA and execute after expiry.`, [
+  ...allowlistOn("AUTH-83"),
+  tlsSetup("AUTH-83", "auth83"),
+  getClient("AUTH-83", "auth83-b", "the reloaded client is healthy with the description from the edited file", [clientState("healthy"), A.custom("the file edit applied while its omitted CA survived", [
+    "var c = pm.response.json().clients[0].config;",
+    "pm.expect(c.description, 'body: ' + pm.response.text()).to.equal('reloaded without tls_config');",
+    "pm.expect(c.client_credentials.token_url).to.equal(pm.collectionVariables.get('auth83_tls') + '/s/auth83/as/token');",
+    "pm.expect((c.tls_config.ca_cert_pem || {}).value).to.not.equal('');",
+  ])], { pre: waitForClient("auth83-b", "c.state === 'healthy'", 80) }),
+  execTool("AUTH-83", "the reloaded client calls through its stored CA", "auth83_b-echo_tool", [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
+  mockGet("AUTH-83", "auth83", "both boots performed metadata discovery and TLS token minting", [tlsCcTokens("B1", "auth83_tls", "/s/auth83/mcp"), A.custom("metadata was discovered on both boots", ["pm.expect(pm.response.json().oauth.counters.metadata, 'body: ' + pm.response.text()).to.be.at.least(2);"])], [`pm.collectionVariables.set('auth83_tokens', ${ccTokenCount("B1")});`]),
+  mockPost("AUTH-83", "auth83", "oauth/expire", "setup: expire the reloaded client's token", { identity: "B1" }),
+  execTool("AUTH-83", "the reloaded client refreshes over TLS and executes", "auth83_b-echo_tool", [A.status(200)]),
+  mockGet("AUTH-83", "auth83", "a fresh token was minted using the preserved CA", [tlsCcTokens("B1", "auth83_tls", "/s/auth83/mcp"), ccTokensGrewByOne("B1", "auth83_tokens"), identityCalls("B1", 2)]),
+  deleteClient("AUTH-83", "auth83-b"),
+  restoreConfig("AUTH-83"),
+]);
+
 // ================================================================ PUD on 2026-07-28, upstream failures, Bifrost tokens and injected tools
 
 // waitAcked polls driven clients, 250ms apart for up to 10s each, until each has its subscriptions/acknowledged.
@@ -15236,6 +15477,44 @@ const NET17 = folder("NET-17 Plain http OAuth through an https proxy that refuse
   ...netTeardown("NET-17"),
 ]);
 
+const NET18 = folder("NET-18 OAuth exchange and refresh trust the client CA through TLS inspection and no_proxy", `Setup: the TLS-inspecting proxy CA is supplied only by the MCP client's tls_config, never proxy_config. A proxied OAuth client discovers, exchanges and refreshes through it. A no_proxy loopback control then uses the fleet's own CA directly; it must exchange and refresh without reaching the proxy.`, [
+  netSetup("NET-18"),
+  ...allowlistOn("NET-18"),
+  tlsSetup("NET-18", "net18"),
+  ...asServer("NET-18", "net18", { access_ttl: "5s" }),
+  ...asServer("NET-18", "net18d", { access_ttl: "5s" }),
+  proxyMode("NET-18", "setup: enable TLS inspection and clear the proxy log", { intercept: true }),
+  proxyOn("NET-18", "setup: proxy has no global CA"),
+  request("NET-18", "setup: save the proxy-only TLS origin", "GET", "/control", { base: CHAOS, noAuth: true, asserts: [A.status(200)], extraTests: [
+    "pm.collectionVariables.set('net18_proxied_tls', 'https://' + pm.collectionVariables.get('net_proxied_host'));",
+  ] }),
+  createOAuth("NET-18", "discover the proxied OAuth client using its own CA", oauthBody("net18-c", "net18", "net18", { connection_string: `${PROXIED_TLS}/s/net18/mcp`, tls_config: { ca_cert_pem: "{{net_proxy_ca_json}}" } }), "net18p", [statusIs("pending_oauth")]),
+  tlsConsent("NET-18", "consent for the proxied client", "net18p", "net18_proxied_tls", "net_proxied_host", "id1"),
+  followCallback("NET-18", "exchange trusts the client's proxy CA", "net18p", callbackSuccess()),
+  completeOAuth("NET-18", "complete the proxied client", "net18p", [A.status(200)]),
+  execTool("NET-18", "execute through TLS inspection", "net18-echo_tool", [A.status(200)]),
+  execAfterWait("NET-18", "execute after expiry refreshes through TLS inspection", "net18-echo_tool", [A.status(200)], 6000),
+  proxyLog("NET-18", "both the code exchange and refresh traversed the inspecting proxy", [allProxied,
+    "pm.expect(log.filter(function (e) { return e.path === '/s/net18/as/token' && e.status === 200; }).length, JSON.stringify(log)).to.be.at.least(2);",
+  ]),
+  deleteClient("NET-18", "net18-c"),
+  proxyMode("NET-18", "setup: clear the proxy log for the no_proxy control", { intercept: true }),
+  proxyOn("NET-18", "setup: loopback is in no_proxy, no global CA", { no_proxy: "127.0.0.1" }),
+  createOAuth("NET-18", "discover the no_proxy client using the fleet CA", oauthBody("net18-d", "net18d", "net18d", { connection_string: "{{net18_tls}}/s/net18d/mcp", tls_config: { ca_cert_pem: "{{net18_ca}}" } }), "net18d", [statusIs("pending_oauth")]),
+  tlsConsent("NET-18", "consent for the no_proxy client", "net18d", "net18_tls", "net18_host", "id2"),
+  followCallback("NET-18", "no_proxy exchange trusts only the client CA", "net18d", callbackSuccess()),
+  completeOAuth("NET-18", "complete the no_proxy client", "net18d", [A.status(200)]),
+  execTool("NET-18", "execute directly on the no_proxy client", "net18d-echo_tool", [A.status(200)]),
+  execAfterWait("NET-18", "execute after expiry refreshes directly", "net18d-echo_tool", [A.status(200)], 6000),
+  mockGet("NET-18", "net18d", "the direct client exchanged, refreshed and called as id2", [identityCallsAre({ id2: 2 }), A.custom("one code exchange and a successful refresh", [
+    "var o = pm.response.json().oauth; pm.expect(o.counters.token_code).to.equal(1); pm.expect(o.counters.token_refresh).to.be.at.least(1);",
+  ])]),
+  proxyLog("NET-18", "no_proxy sent no request to the inspecting proxy", ["pm.expect(log, JSON.stringify(log)).to.eql([]);"]),
+  deleteClient("NET-18", "net18-d"),
+  ...netTeardown("NET-18"),
+  restoreConfig("NET-18"),
+]);
+
 const collection = {
   info: {
     _postman_id: "bifrost-mcp-harness",
@@ -15250,7 +15529,7 @@ const collection = {
   ],
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77, AUTH78, AUTH79, AUTH80, AUTH81, AUTH82, AUTH83]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
@@ -15264,7 +15543,7 @@ const collection = {
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
     section("BMC Bifrost MCP on /v1/mcp", "Bifrost's own HTTP API as MCP tools on /v1/mcp: protocol, who may call it, what is served and how it is annotated, tool calls, what a call carries, settings, and the required bifrost_url.", [BMC01, BMC02, BMC03, BMC04, BMC05, BMC06, BMC07, BMC08]),
     section("WMG Warp and the Bifrost MCP", "Warp while it is not coupled to the Bifrost MCP: it offers no management tool and runs no write, whatever its settings allow. The coupled cases (WMG_COUPLED) return here when it is.", [WMG12]),
-    section("NET Network paths", "Bifrost on a restricted network: MCP and OAuth traffic through an outbound proxy, no_proxy, a proxy that is down or asks for credentials, which proxy setting covers MCP, and what firewalls do: dropped traffic, a proxy's block policy, TLS inspection, an upstream that cannot reach Bifrost, a client document host that refuses or hangs, idle cuts, a discovered endpoint that resolves to a private address, the OAuth requests of a client created without a credential, and plain http OAuth through an https proxy that refuses CONNECT.", [NET01, NET02, NET03, NET04, NET05, NET06, NET07, NET08, NET09, NET10, NET11, NET12, NET13, NET14, NET15, NET16, NET17]),
+    section("NET Network paths", "Bifrost on a restricted network: MCP and OAuth traffic through an outbound proxy, no_proxy, a proxy that is down or asks for credentials, which proxy setting covers MCP, and what firewalls do: dropped traffic, a proxy's block policy, TLS inspection, an upstream that cannot reach Bifrost, a client document host that refuses or hangs, idle cuts, a discovered endpoint that resolves to a private address, the OAuth requests of a client created without a credential, and plain http OAuth through an https proxy that refuses CONNECT.", [NET01, NET02, NET03, NET04, NET05, NET06, NET07, NET08, NET09, NET10, NET11, NET12, NET13, NET14, NET15, NET16, NET17, NET18]),
   ],
 };
 
