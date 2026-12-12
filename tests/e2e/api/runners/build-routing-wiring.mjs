@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Generate the governance × model-catalog routing Postman collection.
 //
-// Each scenario stands up an isolated custom provider (backed by real OpenAI),
-// adds gated keys, optionally creates a virtual key (VK) with provider/model/key
-// restrictions, then drives inference and asserts the route taken. Two gates
-// compose, evaluated in order:
+// Each scenario stands up an isolated custom provider (backed by real OpenAI, or
+// offline by the provider-error fixture the runner starts), adds gated keys,
+// optionally creates a virtual key (VK) with provider/model/key restrictions,
+// then drives inference and asserts the route taken. Two gates compose,
+// evaluated in order:
 //   1. governance  — VK provider allowlist, allowed/blacklisted models, key
 //                    restriction. Rejects early (403/402/429).
 //   2. catalog/key — per-key models/blacklist/aliases. Rejects at key selection
@@ -107,6 +108,26 @@ const PROVIDERS = {
     keyConfig: {
       bedrock_key_config: { access_key: "env.AWS_ACCESS_KEY_ID", secret_key: "env.AWS_SECRET_ACCESS_KEY", region: "env.AWS_REGION" },
     },
+  },
+  // Offline providers answered by runners/provider-error-fixture.mjs, which the runner starts at
+  // provider_error_fixture_url. The fixture accepts only its own test key, so these need no credential
+  // and their scenarios cost nothing. "fixture" is an OpenAI-compatible custom provider whose models
+  // are the fixture's behaviours (upstream-ok answers 200). "nadir" is the standard Nadir provider,
+  // whose /v1/decisions the fixture answers with the tier a marker in the latest user turn names; it serves
+  // only decisions, so no catalog wait is made for it.
+  fixture: {
+    base: "openai",
+    model: "upstream-ok",
+    keyConfig: { value: "test-key" },
+    networkConfig: { base_url: "{{provider_error_fixture_url}}" },
+  },
+  nadir: {
+    base: "nadir",
+    standardOnly: true,
+    decisionOnly: true,
+    model: "nadir-complexity",
+    keyConfig: { value: "test-key" },
+    networkConfig: { base_url: "{{provider_error_fixture_url}}" },
   },
 };
 const DEFAULT_PROVIDER = "openai";
@@ -420,8 +441,10 @@ function expandScenario(sc) {
   // skip the VK and leak it.
   const hasVkScenario = sc.steps.some((s) => s.type === "createVK");
   const hasRuleScenario = sc.steps.some((s) => s.type === "createRule");
+  const hasComplexityScenario = sc.steps.some((s) => s.type === "setComplexityConfig");
   const cleanupRule = `cleanup: delete routing rule [${sid}]`;
-  const cleanupTarget = hasRuleScenario ? cleanupRule : hasVkScenario ? cleanupVk : cleanupProvider;
+  const cleanupComplexity = `cleanup: restore the complexity router config [${sid}]`;
+  const cleanupTarget = hasRuleScenario ? cleanupRule : hasComplexityScenario ? cleanupComplexity : hasVkScenario ? cleanupVk : cleanupProvider;
   // A scenario may stand up more than one provider (e.g. governance LB across
   // providers). ref "self" is the scenario's primary provider; any other ref
   // gets its own run-scoped name. All created providers are torn down.
@@ -494,6 +517,9 @@ function expandScenario(sc) {
         if (!isStandard) {
           body.custom_provider_config = { base_provider_type: prov.base, is_key_less: false };
         }
+        if (prov.networkConfig) {
+          body.network_config = { ...prov.networkConfig };
+        }
         const name = uniq("add provider" + plabel);
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
           events(null, mutationTest(name, [200, 201], cleanupTarget))));
@@ -503,7 +529,49 @@ function expandScenario(sc) {
             request("POST", url(["api", "providers", pseg, "keys"]), keyBody(k, keyNameSeg(sid, k.id), prov)),
             events(null, mutationTest(kname, [200, 201], cleanupTarget))));
         }
-        catalogPending.push({ ref: step.ref || "self", keys: step.keys || [] });
+        // A decision-only provider serves no inference, so there is no model listing to wait for.
+        if (!prov.decisionOnly) {
+          catalogPending.push({ ref: step.ref || "self", keys: step.keys || [] });
+        }
+        break;
+      }
+      case "setComplexityConfig": {
+        // The complexity router's config is one global object, and its PUT replaces it whole: read
+        // the current config, then write it back with the classifier and its decision model set.
+        // The text read is kept as read, and the teardown puts it back unchanged.
+        const readName = uniq("read the complexity router config");
+        const readLines = [
+          `pm.collectionVariables.set('cxcfg_${sid}', '');`,
+          "if (pm.response.code !== 200) { throw new Error('complexity config status ' + pm.response.code + ' body ' + pm.response.text()); }",
+          `pm.collectionVariables.set('cxcfg_${sid}', pm.response.text());`,
+        ];
+        items.push(item(nextId("get-complexity-config"), readName, request("GET", url(["api", "routing", "complexity-analyzer-config"]), null),
+          events(null, singleTest(readName, readLines, cleanupTarget))));
+        const name = uniq(step.label);
+        // Every field the PUT takes, in the order the server writes them: the saved values, with the
+        // classifier and the decision model replaced. An absent saved field stays absent.
+        const pre = [
+          `var saved = JSON.parse(pm.collectionVariables.get('cxcfg_${sid}'));`,
+          "var savedDecision = saved.decision || {};",
+          "pm.request.body.update(JSON.stringify({",
+          "  tier_boundaries: saved.tier_boundaries,",
+          "  keywords: saved.keywords,",
+          `  classifier: ${JSON.stringify(step.classifier)},`,
+          "  semantic: saved.semantic,",
+          "  decision: {",
+          `    timeout: ${step.decision.timeout ? JSON.stringify(step.decision.timeout) : "savedDecision.timeout"},`,
+          `    provider: ${JSON.stringify(nameOf(step.decision.providerRef))},`,
+          `    model: ${JSON.stringify(step.decision.model)},`,
+          "    previous_message_count: savedDecision.previous_message_count,",
+          "    min_confidence: savedDecision.min_confidence,",
+          "    criteria: savedDecision.criteria,",
+          "  },",
+          "  llm: saved.llm,",
+          "  session: saved.session,",
+          "}));",
+        ];
+        items.push(item(nextId("set-complexity-config"), name, request("PUT", url(["api", "routing", "complexity-analyzer-config"]), {}),
+          events(pre, mutationTest(name, [200], cleanupTarget))));
         break;
       }
       case "createVK": {
@@ -803,6 +871,19 @@ function expandScenario(sc) {
     cleanupItems.push(item(`rt-${sid}-cleanup-rule`, cleanupRule,
       request("DELETE", url(["api", "governance", "routing-rules", `{{ruleid_${sid}}}`]), null),
       events(null, cleanupTest(cleanupRule))));
+  }
+  if (hasComplexityScenario) {
+    // Put back the config read before the scenario, as the text it was read as, before the providers
+    // it may name are deleted. It is sent whatever the setup PUT answered: the server stores an update
+    // before it reloads it. Nothing was read only when the read failed, and then the setup never ran.
+    // A reset is no fallback: it keeps the classifier and the decision model.
+    const restorePre = [
+      `var saved = pm.collectionVariables.get('cxcfg_${sid}');`,
+      "if (saved) { pm.request.body.update(saved); } else { pm.execution.skipRequest(); }",
+    ];
+    cleanupItems.push(item(`rt-${sid}-cleanup-complexity`, cleanupComplexity,
+      request("PUT", url(["api", "routing", "complexity-analyzer-config"]), {}),
+      events(restorePre, cleanupTest(cleanupComplexity))));
   }
   if (hasVk) {
     cleanupItems.push(item(`rt-${sid}-cleanup-vk`, cleanupVk,
@@ -1448,6 +1529,34 @@ const SCENARIOS = [
       { type: "cleanup" },
     ],
   },
+  {
+    id: "nadir-decision-complexity-tier",
+    title: "Nadir as the complexity router's decision model: its tier picks the route, a timeout falls through",
+    description:
+      "Offline: every upstream is the scripted fixture. The complexity router's decision classifier names the standard " +
+      "nadir provider, whose /v1/decisions answers the tier marked in the user turn. A rule sends this run's alias to " +
+      "B when complexity_tier is COMPLEX; otherwise the catalog serves it from A, the only provider listing it. SIMPLE " +
+      "and MEDIUM stay on A; a decision slower than the 500ms classifier timeout publishes no tier, so the rule does not " +
+      "match and A serves; COMPLEX moves the request to B. Each route checks the key that served it, and the trail of " +
+      "each request names the tier or the timeout and the decision model. The timeout runs before COMPLEX so no earlier " +
+      "tier is held for it. The teardown puts back the complexity router config read before the scenario.",
+    steps: [
+      { type: "addProvider", ref: "nadir", providerType: "nadir", keys: [key({ id: "kn", models: ["*"] })] },
+      { type: "addProvider", ref: "self", providerType: "fixture", keys: [key({ id: "ka", models: ["catwiring-nd01-{{run_id}}"], aliases: { "catwiring-nd01-{{run_id}}": "upstream-ok" } })] },
+      { type: "addProvider", ref: "b", providerType: "fixture", keys: [key({ id: "kb", models: ["catwiring-nd01b-{{run_id}}"], aliases: { "catwiring-nd01b-{{run_id}}": "upstream-ok" } })] },
+      { type: "setComplexityConfig", classifier: "decision", decision: { providerRef: "nadir", model: PROVIDERS.nadir.model, timeout: "500ms" }, label: "complexity router: decision classifier on nadir, 500ms timeout" },
+      { type: "createRule", cel: "model == 'catwiring-nd01-{{run_id}}' && complexity_tier == 'COMPLEX'", targets: [{ providerRef: "b", model: "catwiring-nd01b-{{run_id}}" }], label: "create the rule: COMPLEX goes to B" },
+      { type: "route", model: "catwiring-nd01-{{run_id}}", bareModel: true, useVk: false, requestId: true, content: "[fixture-tier:SIMPLE] Reply with the single word: ok.", expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", label: "Nadir answers SIMPLE: the rule does not match and A serves" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["Decision model complexity: tier=SIMPLE", "model=nadir/nadir-complexity"], waitSeconds: 2, label: "trail: the decision model published SIMPLE" },
+      { type: "route", model: "catwiring-nd01-{{run_id}}", bareModel: true, useVk: false, requestId: true, content: "[fixture-tier:MEDIUM] Reply with the single word: ok.", expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", label: "Nadir answers MEDIUM: the rule does not match and A serves" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["Decision model complexity: tier=MEDIUM", "model=nadir/nadir-complexity"], waitSeconds: 2, label: "trail: the decision model published MEDIUM" },
+      { type: "route", model: "catwiring-nd01-{{run_id}}", bareModel: true, useVk: false, requestId: true, content: "[fixture-tier:slow] Reply with the single word: ok.", expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", label: "Nadir answers after the timeout: no tier, the rule does not match and A serves" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["Decision model complexity classification timed out after 500ms (model=nadir/nadir-complexity)"], expectAbsent: ["Decision model complexity: tier="], waitSeconds: 2, label: "trail: the classification timed out and published no tier" },
+      { type: "route", model: "catwiring-nd01-{{run_id}}", bareModel: true, useVk: false, requestId: true, content: "[fixture-tier:COMPLEX] Reply with the single word: ok.", expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", label: "Nadir answers COMPLEX: the rule routes the request to B" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["Decision model complexity: tier=COMPLEX", "model=nadir/nadir-complexity"], waitSeconds: 2, label: "trail: the decision model published COMPLEX" },
+      { type: "cleanup" },
+    ],
+  },
 ];
 
 const collection = buildCollection({
@@ -1459,7 +1568,11 @@ const collection = buildCollection({
     "and asserts the route via extra_fields.routing_info (success), the error message (rejection), and " +
     "the stored log. Machine-generated by runners/build-routing-wiring.mjs — do not hand-edit.",
   expandedScenarios: SCENARIOS.map(expandScenario),
-  extraVariables: [{ key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
+  extraVariables: [
+    { key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" },
+    // Where the runner's provider-error-fixture listens; the runner passes the port it started it on.
+    { key: "provider_error_fixture_url", value: "http://127.0.0.1:8791", type: "string" },
+  ],
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
 });

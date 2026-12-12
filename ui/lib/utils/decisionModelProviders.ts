@@ -6,6 +6,7 @@ import {
 	DEFAULT_DECISION_MODEL,
 	FIREWORKS_DECISION_MODEL,
 	GEMINI_DECISION_MODEL,
+	NADIR_DECISION_MODEL,
 	OPENAI_DECISION_MODEL,
 	OPENROUTER_DECISION_MODEL,
 	PERPLEXITY_DECISION_MODEL,
@@ -41,6 +42,14 @@ export function clefModelFromProvider(provider: ModelProvider | undefined): stri
 	return url?.match(CLEF_URL_MODEL)?.[1];
 }
 
+// hasFixedDecisionModel reports a provider whose decision model is shown, not
+// chosen: a custom provider's Cloudflare URL fixes its Clef model, and Nadir
+// answers with its own classifier whatever the model is named, so it always runs
+// NADIR_DECISION_MODEL.
+export function hasFixedDecisionModel(provider: ModelProvider | undefined, providerName: string): boolean {
+	return providerName === "nadir" || clefModelFromProvider(provider) !== undefined;
+}
+
 export type SelfHostedModelGroup = (typeof SELF_HOSTED_DECISION_MODELS)[number];
 
 // namedSelfHostedGroup finds the model a self-hosted provider is named after
@@ -66,7 +75,7 @@ export function decisionProviderIconKey(provider: ModelProvider): ProviderIconTy
 
 // isDecisionProvider reports a provider that answers /v1/decisions natively:
 // Typesafe, OpenRouter, Cloudflare (Clef), Perplexity, Ollama, Fireworks (Rune), Azure
-// (Microsoft-Decision-1), Databricks (ai_decide, System One), Baseten (its
+// (Microsoft-Decision-1), Nadir (complexity tiers), Databricks (ai_decide, System One), Baseten (its
 // decision-models/ deployments), vLLM and SGLang (every model they load), OpenAI or
 // a custom provider built on it (their decision models, such as gpt-6-luna), Gemini
 // or a custom provider built on it (gemini-decision-1), or a custom provider built
@@ -89,6 +98,7 @@ export function isDecisionProvider(provider: ModelProvider): boolean {
 		provider.name === "baseten" ||
 		provider.name === "vllm" ||
 		provider.name === "sgl" ||
+		provider.name === "nadir" ||
 		isOpenAIDecisionProvider(provider) ||
 		isGeminiDecisionProvider(provider) ||
 		provider.custom_provider_config?.base_provider_type === "typesafe"
@@ -118,7 +128,7 @@ export function selfHostedModelGroups(providerName: string): SelfHostedModelGrou
 
 // defaultDecisionModel is the model a newly selected provider starts on: Jev's
 // latest alias (named per provider), Clef Flash on Cloudflare, Rune on Fireworks,
-// Azure's and Databricks' decision models, OpenAI's and Gemini's decision
+// Azure's and Databricks' decision models, Nadir's auto, OpenAI's and Gemini's decision
 // models (a custom provider built on either starts empty, as only its listing says
 // what it serves), the Clef model a custom provider's Cloudflare URL serves, or
 // the first checkpoint of the model a self-hosted provider is named after (Laya
@@ -134,6 +144,7 @@ export function defaultDecisionModel(provider: ModelProvider | undefined): strin
 	if (provider?.name === "vllm" || provider?.name === "sgl") return "";
 	if (provider?.name === "azure") return AZURE_DECISION_MODEL;
 	if (provider?.name === "databricks") return DATABRICKS_DECISION_MODEL;
+	if (provider?.name === "nadir") return NADIR_DECISION_MODEL;
 	if (provider?.name === "openai") return OPENAI_DECISION_MODEL;
 	if (provider?.name === "gemini") return GEMINI_DECISION_MODEL;
 	if (isOpenAIDecisionProvider(provider) || isGeminiDecisionProvider(provider)) return "";

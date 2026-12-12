@@ -56,6 +56,7 @@ export const MATCH_ORDER = [
   "mistral",
   "cohere",
   "deepseek",
+  "nadir",
 ];
 
 // Long base64 runs are media payloads, not searchable text; a 2-char keyword like

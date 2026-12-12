@@ -5,9 +5,9 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrig
 import { useGetModelsQuery } from "@/lib/store/apis/providersApi";
 import type { ModelProvider } from "@/lib/types/config";
 import {
-	clefModelFromProvider,
 	decisionProviderIconKey,
 	defaultDecisionModel,
+	hasFixedDecisionModel,
 	isDecisionProvider,
 	listsDecisionModels,
 	selfHostedModelGroups,
@@ -76,9 +76,9 @@ interface DecisionModelSelectorProps {
 // DecisionModelSelector follows the provider: providers whose catalogs mix in
 // chat models (OpenAI, Gemini, OpenRouter, Cloudflare, Perplexity, Ollama, Fireworks, Azure, Databricks)
 // list only the models the datasheet marks as decision models, Typesafe offers Jev
-// releases, a Cloudflare URL on a custom provider fixes its Clef model, and a
-// self-hosted provider offers the models it lists, or the known Laya, Nimble,
-// and Clef checkpoints when it lists none.
+// releases, a Cloudflare URL on a custom provider fixes its Clef model, Nadir
+// always runs auto, and a self-hosted provider offers the models it lists, or the
+// known Laya, Nimble, and Clef checkpoints when it lists none.
 export function DecisionModelSelector({
 	providerName,
 	provider,
@@ -94,7 +94,7 @@ export function DecisionModelSelector({
 	const { t } = useTranslation("models");
 	const listsDecisions = listsDecisionModels(provider, providerName);
 	const servesJev = providerName === "typesafe";
-	const fixedModel = clefModelFromProvider(provider) !== undefined;
+	const fixedModel = hasFixedDecisionModel(provider, providerName);
 	const selfHosted = provider !== undefined && !servesJev && !listsDecisions && !fixedModel;
 
 	// currentData, not data: data keeps the previous provider's list while the new one loads.
@@ -148,6 +148,8 @@ export function DecisionModelSelector({
 	if (fixedModel) {
 		// Cloudflare binds the model to the provider's URL and rejects any other in the
 		// body, so it is shown, not chosen: selecting the provider fills it in.
+		// Nadir answers with its own classifier whatever the model is named, so its
+		// "auto" is shown the same way.
 		return <Input id={inputId} data-testid={fixedModelTestId} value={value} readOnly disabled className="font-mono" />;
 	}
 	if (listedModels.length > 0) {

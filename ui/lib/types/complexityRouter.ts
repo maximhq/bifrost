@@ -392,6 +392,10 @@ export const DATABRICKS_DECISION_MODEL = "ai_decide";
 // The picker lists the Gemini Decision models.
 export const GEMINI_DECISION_MODEL = "gemini-decision-1";
 
+// NADIR_DECISION_MODEL is the model a Nadir provider runs: "auto", Nadir's router. Nadir
+// answers with its complexity classifier whatever the model is named, so there is nothing to pick.
+export const NADIR_DECISION_MODEL = "auto";
+
 // FIREWORKS_DECISION_MODEL is the model a newly selected Fireworks provider starts on.
 // The picker lists the Rune models Fireworks serves.
 export const FIREWORKS_DECISION_MODEL = "accounts/fireworks/models/rune";
