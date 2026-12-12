@@ -14138,7 +14138,18 @@ const INF85 = folder("INF-85 Code mode catalogue follows x-bf-mcp-include-tools 
 // result names the upstream tool that ran.
 const INF86_TOOLS = [{ name: "get-user", description: "Fetch a user by email" }, { name: "get_user", description: "Look up a user record" }];
 const INF86_RUNS = (raw) => contentHas(`${raw}:`);
-const INF86 = folder("INF-86 Colliding tool names get distinct callable names", `Setup: ${LLM_TEXT}; crm serves get-user ("Fetch a user by email") and get_user ("Look up a user record"), registered as a code-mode client, auth none, per call, tools_to_execute ["*"], tools_to_auto_execute ["get-user"]. listToolFiles, readToolFile and getToolDocs, then executeToolCode calls; then chats where the model runs executeToolCode with crm.get_user_2(), crm.get_user() and a built-in-only script, and one where it calls crm.get-user as a plain tool.`, [
+const INF86_RESP_DONE = A.custom("the output is the final message \"done\" and no function_call", [
+  "var out = pm.response.json().output || [];",
+  "pm.expect(out.map(function (o) { return o.type; }), 'body: ' + pm.response.text()).to.eql(['message']);",
+  "pm.expect(out[0].content[0].text).to.equal('done');",
+]);
+// INF86_RESP_OUT asserts turn 2's input carries the function_call_output for callId, including text.
+const INF86_RESP_OUT = (callId, text) => A.custom(`the function_call_output for ${callId} includes ${displayLit(text)}`, [REQS,
+  `var outs = (reqs[1].json.input || []).filter(function (i) { return i.type === 'function_call_output' && i.call_id === ${lit(callId)}; });`,
+  "pm.expect(outs.length, JSON.stringify(reqs[1].json.input)).to.equal(1);",
+  `pm.expect(typeof outs[0].output === 'string' ? outs[0].output : JSON.stringify(outs[0].output)).to.include(${lit(text)});`,
+]);
+const INF86 = folder("INF-86 Colliding tool names get distinct callable names", `Setup: ${LLM_TEXT}; crm serves get-user ("Fetch a user by email") and get_user ("Look up a user record"), registered as a code-mode client, auth none, per call, tools_to_execute ["*"], tools_to_auto_execute ["get-user"]. listToolFiles, readToolFile and getToolDocs, then executeToolCode calls; then chats where the model runs executeToolCode with crm.get_user_2(), crm.get_user() and a built-in-only script, and one where it calls crm.get-user as a plain tool; then the same calls on /v1/responses.`, [
   ...serveTools("INF-86", "crm", INF86_TOOLS, "get-user and get_user"),
   createClient("INF-86", httpClient("inf-86-crm", "crm", "crm", { tools_to_execute: ["*"], tools_to_auto_execute: ["get-user"], is_code_mode_client: true }), "setup: register crm as a code-mode client"),
   readConfig("INF-86"),
@@ -14167,11 +14178,34 @@ const INF86 = folder("INF-86 Colliding tool names get distinct callable names", 
   mockCalls("INF-86", "crm", "get_user", 0),
   llmScript("INF-86", "inf86-builtin", { turns: [{ tool_calls: [llmCall("c3", "executeToolCode", { code: "x = []\nx.append(1)\nresult = x" })] }, { text: "done" }] }),
   infPost("INF-86", "chat: a script calling only built-ins (x.append) runs without approval", "/v1/chat/completions", chatBody("inf86-builtin"), [A.status(200), chatContent("done")]),
+  llmCaptured("INF-86", "turn 2 has c3's script result", "inf86-builtin", [reqCount(2), A.custom("the tool message for c3 has a return value", [REQS, TOOL_MSGS(1),
+    "pm.expect(tm.c3, JSON.stringify(reqs[1].json.messages)).to.include('Return value:');",
+  ])]),
   llmScript("INF-86", "inf86-hint", { turns: [{ tool_calls: [llmCall("h1", "crm.get-user", {})] }, { text: "done" }] }),
   infPost("INF-86", "chat: the model calls crm.get-user as a plain tool", "/v1/chat/completions", chatBody("inf86-hint"), [A.status(200), chatContent("done")]),
   llmCaptured("INF-86", "turn 2's hint names crm.get_user_2, the callable name of get-user", "inf86-hint", [reqCount(2), A.custom("the tool message for h1 shows result = crm.get_user_2(...)", [REQS, TOOL_MSGS(1),
     "pm.expect(tm.h1, JSON.stringify(reqs[1].json.messages)).to.include('result = crm.get_user_2(...)');",
   ])]),
+  mockCalls("INF-86", "crm", "get_user", 0),
+  // The same calls on /v1/responses, which runs the same agent loop.
+  resetCounters("INF-86", "crm"),
+  llmScript("INF-86", "inf86-r-get-user", { turns: [{ tool_calls: [llmCall("r1", "executeToolCode", { code: "result = crm.get_user_2()" })] }, { text: "done" }] }),
+  infResponses("INF-86", "Responses: crm.get_user_2() (get-user, auto-executable) runs without approval", "inf86-r-get-user", [A.status(200), INF86_RESP_DONE]),
+  llmCaptured("INF-86", "Responses: turn 2 has r1's result from get-user", "inf86-r-get-user", [reqCount(2), INF86_RESP_OUT("r1", "get-user:")]),
+  mockCalls("INF-86", "crm", "get-user", 1),
+  llmScript("INF-86", "inf86-r-get_user", { then: { tool_calls: [llmCall("r2", "executeToolCode", { code: "result = crm.get_user()" })] } }),
+  infResponses("INF-86", "Responses: crm.get_user() (get_user, not auto-executable) comes back for approval", "inf86-r-get_user", [A.status(200), A.custom("the output carries a function_call for executeToolCode", [
+    "var calls = (pm.response.json().output || []).filter(function (o) { return o.type === 'function_call'; });",
+    "pm.expect(calls.map(function (o) { return o.name; }), 'body: ' + pm.response.text()).to.eql(['executeToolCode']);",
+  ])]),
+  llmCaptured("INF-86", "Responses: one model request for the get_user call", "inf86-r-get_user", [reqCount(1)]),
+  mockCalls("INF-86", "crm", "get_user", 0),
+  llmScript("INF-86", "inf86-r-builtin", { turns: [{ tool_calls: [llmCall("r3", "executeToolCode", { code: "x = []\nx.append(1)\nresult = x" })] }, { text: "done" }] }),
+  infResponses("INF-86", "Responses: a script calling only built-ins (x.append) runs without approval", "inf86-r-builtin", [A.status(200), INF86_RESP_DONE]),
+  llmCaptured("INF-86", "Responses: turn 2 has r3's script result", "inf86-r-builtin", [reqCount(2), INF86_RESP_OUT("r3", "Return value:")]),
+  llmScript("INF-86", "inf86-r-hint", { turns: [{ tool_calls: [llmCall("r4", "crm.get-user", {})] }, { text: "done" }] }),
+  infResponses("INF-86", "Responses: the model calls crm.get-user as a plain tool", "inf86-r-hint", [A.status(200), INF86_RESP_DONE]),
+  llmCaptured("INF-86", "Responses: turn 2's hint names crm.get_user_2", "inf86-r-hint", [reqCount(2), INF86_RESP_OUT("r4", "result = crm.get_user_2(...)")]),
   mockCalls("INF-86", "crm", "get_user", 0),
   deleteClient("INF-86", "inf-86-crm"),
 ]);

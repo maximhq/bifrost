@@ -846,8 +846,8 @@ func TestAutoExecuteAllowListResolvesCollidingCallableNames(t *testing.T) {
 
 	// Through the agent loop: an executeToolCode call to the allowed tool runs
 	// without approval, and one to the other tool is returned for approval. A
-	// script whose only dotted calls are on built-ins (x.append) builds no
-	// bindings and still runs without approval, as it did before.
+	// script whose only dotted calls are on built-ins (x.append) runs without
+	// approval.
 	for _, tc := range []struct {
 		code string
 		runs bool
