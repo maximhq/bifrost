@@ -1918,6 +1918,20 @@ expect_render_failure "networkPolicy: schema rejects an unknown egress protocol"
 expect_render_failure "networkPolicy: schema rejects endPort with a named port" \
   "/networkPolicy/egress/ports/0" \
   --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[{"port":"https","endPort":8443}]'
+expect_render_failure "networkPolicy: template rejects endPort with a named port when the schema is skipped (as on Helm 3)" \
+  "networkPolicy.egress.ports\[0\] sets endPort without a numeric port" --skip-schema-validation \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[{"port":"https","endPort":8443}]'
+expect_render_failure "networkPolicy: template rejects endPort without a port when the schema is skipped (as on Helm 3)" \
+  "networkPolicy.egress.ports\[0\] sets endPort without a numeric port" --skip-schema-validation \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[{"endPort":8443}]'
+expect_render_failure "networkPolicy: rejects an endPort below port" \
+  "networkPolicy.egress.ports\[1\] has endPort 443 below port 8443" \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[{"port":443},{"port":8443,"endPort":443}]'
+check_workload "networkPolicy: egress.ports accepts an endPort equal to port" \
+  "$NP"'
+rule = [r for r in nps["bifrost"]["spec"]["egress"] if any(p.get("endPort") for p in r["ports"])]
+assert rule and rule[0]["ports"] == [{"port": 8443, "endPort": 8443}], "ports: %r" % rule' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[{"port":8443,"endPort":8443}]'
 expect_render_failure "networkPolicy: schema rejects a misspelled egress port key" \
   "/networkPolicy/egress/ports/0" \
   --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[{"prot":443}]'

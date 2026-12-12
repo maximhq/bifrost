@@ -8,6 +8,19 @@
 {{- if and $np.allowExternal $np.ingressFrom }}
 {{- fail "ERROR: networkPolicy.ingressFrom is set while networkPolicy.allowExternal is true, so it would be ignored and the Bifrost API port would accept every source. Set allowExternal to false to admit only ingressFrom, or remove ingressFrom." }}
 {{- end }}
+{{- /* Kubernetes rejects an endPort without a numeric port or below port when the policy is applied; the
+       schema cannot compare two fields, and Helm 3 ignores its dependentSchemas, so both are checked here. */}}
+{{- if $np.egress.enabled }}
+{{- range $i, $p := $np.egress.ports }}
+{{- if and (kindIs "map" $p) (hasKey $p "endPort") }}
+{{- if or (not (hasKey $p "port")) (kindIs "string" $p.port) }}
+{{- fail (printf "ERROR: networkPolicy.egress.ports[%d] sets endPort without a numeric port; Kubernetes allows endPort only with a numeric port." $i) }}
+{{- else if lt (int $p.endPort) (int $p.port) }}
+{{- fail (printf "ERROR: networkPolicy.egress.ports[%d] has endPort %d below port %d; Kubernetes requires endPort to be at least port." $i (int $p.endPort) (int $p.port)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- $vs := .Values.vectorStore }}
 {{- /* Same conditions as the store Deployments: a policy exists only for a store the chart runs. */}}
 {{- $postgres := and (eq .Values.storage.mode "postgres") .Values.postgresql.enabled (not .Values.postgresql.external.enabled) }}
