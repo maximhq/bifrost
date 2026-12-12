@@ -29958,3 +29958,23 @@ func BenchmarkSafeguardNativeScoreEligibility(b *testing.B) {
 		})
 	}
 }
+
+func TestNativeDecisionModel_Alchemy(t *testing.T) {
+	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		if provider == schemas.Alchemy && model == "org/systemone-v1" {
+			return &schemas.ModelCapabilities{SupportsDecisions: schemas.Ptr(true)}
+		}
+		if provider == schemas.Alchemy && model == "org/systemone-disabled" {
+			return &schemas.ModelCapabilities{SupportsDecisions: schemas.Ptr(false)}
+		}
+		return nil
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	assert.True(t, nativeDecisionModel(schemas.Alchemy, "org/systemone-v1", "org/systemone-v1"),
+		"Alchemy model marked supports_decisions=true in datasheet must be native")
+	assert.False(t, nativeDecisionModel(schemas.Alchemy, "org/systemone-disabled", "org/systemone-disabled"),
+		"Alchemy model marked supports_decisions=false must not be native")
+	assert.False(t, nativeDecisionModel(schemas.Alchemy, "zai-org/GLM-5.3", "zai-org/GLM-5.3"),
+		"Alchemy model without datasheet row must fall back to false (no invented prefix)")
+}
