@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1086,6 +1087,172 @@ func TestListAllModelsLastKnownPassAnswersForTheProviderTheHooksSelect(t *testin
 			shutdown()
 		})
 	}
+}
+
+// A last-known pass a hook routes to a provider whose live poll also succeeded can list a model
+// that live poll returned. The aggregate lists each model ID once, with the live entry's metadata.
+func TestListAllModelsReroutedLastKnownPassDoesNotDuplicateLiveModels(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	hangingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		hangingSrv.Close()
+	})
+	healthySrv := httptest.NewServer(openAIStyleModelsHandler("gpt-4o"))
+	t.Cleanup(healthySrv.Close)
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, hangingSrv.URL)
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, healthySrv.URL)
+	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+	account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
+	tuneProviderForTest(t, account, schemas.Groq)
+	tuneProviderForTest(t, account, schemas.OpenAI)
+
+	oldTimeout := listAllModelsProviderTimeout
+	listAllModelsProviderTimeout = 400 * time.Millisecond
+	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
+
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:      account,
+		Logger:       NewNoOpLogger(),
+		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{schemas.OpenAI: {"gpt-4o", "gpt-4o-catalog"}}},
+		LLMPlugins:   []schemas.LLMPlugin{&passProviderRouter{to: schemas.OpenAI}},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			releaseOnce.Do(func() { close(release) })
+			client.Shutdown()
+		})
+	}
+	t.Cleanup(shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	var listed []schemas.Model
+	for _, m := range resp.Data {
+		if m.ID == "openai/gpt-4o" {
+			listed = append(listed, m)
+		}
+	}
+	if len(listed) != 1 {
+		t.Fatalf("want openai/gpt-4o listed once, got %d times in %v", len(listed), modelIDs(resp))
+	}
+	if listed[0].OwnedBy == nil {
+		t.Fatalf("the listed openai/gpt-4o lost the live poll's metadata: %+v", listed[0])
+	}
+	if !containsModelID(resp, "openai/gpt-4o-catalog") {
+		t.Fatalf("the rerouted pass's catalog-only model is missing; got %v", modelIDs(resp))
+	}
+	shutdown()
+}
+
+// pollProviderRouter is a PreRequestHook that sends every list call naming from to to, the
+// first-page poll included, handing the pipeline a fresh request as routing plugins do.
+type pollProviderRouter struct{ from, to schemas.ModelProvider }
+
+func (p *pollProviderRouter) GetName() string { return "poll-provider-router" }
+func (p *pollProviderRouter) Cleanup() error  { return nil }
+func (p *pollProviderRouter) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	if req.ListModelsRequest != nil && req.ListModelsRequest.Provider == p.from {
+		routed := *req.ListModelsRequest
+		routed.Provider = p.to
+		req.ListModelsRequest = &routed
+	}
+	return nil
+}
+func (p *pollProviderRouter) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *pollProviderRouter) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+// When a hook routes a first-page poll to another provider and that poll times out, the
+// list_models_failed status names the provider the poll was sent to, not the one the aggregate
+// asked for, whose upstream was never called.
+func TestListAllModelsTimedOutPollStatusNamesTheProviderPolled(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	var openAICalls atomic.Int32
+	hangingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		hangingSrv.Close()
+	})
+	healthySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		openAICalls.Add(1)
+		openAIStyleModelsHandler("gpt-4o")(w, r)
+	}))
+	t.Cleanup(healthySrv.Close)
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, hangingSrv.URL)
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, healthySrv.URL)
+	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+	account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
+	tuneProviderForTest(t, account, schemas.Groq)
+	tuneProviderForTest(t, account, schemas.OpenAI)
+
+	oldTimeout := listAllModelsProviderTimeout
+	listAllModelsProviderTimeout = 400 * time.Millisecond
+	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
+
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:      account,
+		Logger:       NewNoOpLogger(),
+		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{schemas.Groq: {"llama-3.3-70b-versatile"}}},
+		LLMPlugins:   []schemas.LLMPlugin{&pollProviderRouter{from: schemas.OpenAI, to: schemas.Groq}},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			releaseOnce.Do(func() { close(release) })
+			client.Shutdown()
+		})
+	}
+	t.Cleanup(shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	if openAICalls.Load() != 0 {
+		t.Fatalf("the openai poll was routed to groq, yet openai's upstream was called %d times", openAICalls.Load())
+	}
+	var failedProviders []schemas.ModelProvider
+	for _, ks := range resp.KeyStatuses {
+		if ks.Status == schemas.KeyStatusListModelsFailed {
+			failedProviders = append(failedProviders, ks.Provider)
+		}
+	}
+	if len(failedProviders) == 0 {
+		t.Fatalf("want list_models_failed statuses for the timed-out polls; got %+v", resp.KeyStatuses)
+	}
+	for _, p := range failedProviders {
+		if p != schemas.Groq {
+			t.Fatalf("want every list_models_failed status to name groq, the provider polled; got %v", failedProviders)
+		}
+	}
+	shutdown()
 }
 
 // errorRetainer keeps the error pointer its post-hook receives, the way the logging plugin keeps

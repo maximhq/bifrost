@@ -803,7 +803,12 @@ func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, pollReq
 	if _, ok := bifrost.getModelCatalog().(providerModelLister); !ok {
 		return nil
 	}
-	pollProvider := req.Provider
+	// The status names the provider the poll was sent to, which the poll's own pre-hooks may have
+	// changed; the timeout error carries it.
+	pollProvider := pollErr.ExtraFields.Provider
+	if pollProvider == "" {
+		pollProvider = req.Provider
+	}
 	passRequestID := uuid.New().String()
 	lastKnownCtx := schemas.NewBifrostContext(ctx, time.Now().Add(listAllModelsProviderTimeout))
 	defer lastKnownCtx.Cancel()
@@ -878,6 +883,7 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 		models      []schemas.Model
 		keyStatuses []schemas.KeyStatus
 		err         *schemas.BifrostError
+		fromCatalog bool // models are a last-known pass's catalog listing, not a live poll's
 	}
 
 	results := make(chan providerResult, len(providerKeys))
@@ -908,6 +914,7 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 			providerModels := make([]schemas.Model, 0)
 			var providerKeyStatuses []schemas.KeyStatus
 			var providerErr *schemas.BifrostError
+			fromCatalog := false
 
 			// Create request for this provider with limit of 1000
 			providerRequest := &schemas.BifrostListModelsRequest{
@@ -953,6 +960,7 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 							if lastKnown := bifrost.listLastKnownModels(ctx, requestID, providerRequest, bifrostErr); lastKnown != nil {
 								providerModels = append(providerModels, lastKnown.Data...)
 								providerKeyStatuses = append(providerKeyStatuses, lastKnown.KeyStatuses...)
+								fromCatalog = true
 								break
 							}
 						}
@@ -991,6 +999,7 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 				models:      providerModels,
 				keyStatuses: providerKeyStatuses,
 				err:         providerErr,
+				fromCatalog: fromCatalog,
 			}
 		}(providerKey)
 	}
@@ -1003,16 +1012,35 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 	allModels := make([]schemas.Model, 0)
 	allKeyStatuses := make([]schemas.KeyStatus, 0)
 	var firstError *schemas.BifrostError
+	var catalogModels []schemas.Model
 
 	for result := range results {
 		if len(result.models) > 0 {
-			allModels = append(allModels, result.models...)
+			if result.fromCatalog {
+				catalogModels = append(catalogModels, result.models...)
+			} else {
+				allModels = append(allModels, result.models...)
+			}
 		}
 		if len(result.keyStatuses) > 0 {
 			allKeyStatuses = append(allKeyStatuses, result.keyStatuses...)
 		}
 		if result.err != nil && firstError == nil {
 			firstError = result.err
+		}
+	}
+	// A last-known pass a hook routed to another provider can list models that provider's live
+	// poll also returned: each ID is listed once, and a live entry keeps its metadata.
+	if len(catalogModels) > 0 {
+		listed := make(map[string]struct{}, len(allModels)+len(catalogModels))
+		for i := range allModels {
+			listed[allModels[i].ID] = struct{}{}
+		}
+		for i := range catalogModels {
+			if _, dup := listed[catalogModels[i].ID]; !dup {
+				listed[catalogModels[i].ID] = struct{}{}
+				allModels = append(allModels, catalogModels[i])
+			}
 		}
 	}
 
@@ -6967,8 +6995,8 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		// Abandoned: the worker now owns the message. It bills the terminal value
 		// when it arrives and returns the message to the pool, so it must not be
 		// touched here (releasing it now would let the next request reuse channels
-		// the worker is still about to write to).
-		provider, model, _ := req.GetRequestFields()
+		// the worker is still about to write to). provider and model are the
+		// post-hook request's, the target the worker was polling, as on its own errors.
 		bifrostErr := newBifrostCtxDoneError(ctx, "waiting for provider response")
 		bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
 		return nil, bifrostErr
