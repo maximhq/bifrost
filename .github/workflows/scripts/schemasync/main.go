@@ -254,7 +254,7 @@ var narrowedEnumPaths = map[string]struct {
 		reason:   "UpstreamAuth reuses MCPAuthType; Agent Gateway accepts only none, headers, and oauth (agent.validateUpstreamAuth)",
 	},
 	"/properties/governance/properties/providers/items/properties/custom_provider_config/properties/base_provider_type": {
-		excluded: []string{"baseten", "byteplus", "gemini_interactions", "kimchi", "machgen", "minimax", "sagemaker", "soniox"},
+		excluded: []string{"alchemy", "baseten", "byteplus", "gemini_interactions", "kimchi", "machgen", "minimax", "sagemaker", "soniox"},
 		reason:   "not in schemas.SupportedBaseProviders; IsSupportedBaseProvider rejects them as a custom provider base at load (gemini_interactions is passthroughparse's wire label, not a provider)",
 	},
 }
