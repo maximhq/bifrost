@@ -138,24 +138,34 @@ func prismaFields(request *schemas.BifrostTranscriptionRequest) (map[string]stri
 		}
 		fields["previous_text"] = *p.Prompt
 	}
-	for name, value := range p.ExtraParams {
+	opts, err := prismaOptionFields(request.Model, p.ExtraParams)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(fields, opts)
+	return fields, nil
+}
+
+func prismaOptionFields(model string, options map[string]any) (map[string]string, error) {
+	fields := make(map[string]string, len(options))
+	for name, value := range options {
 		switch name {
 		case "format":
 			switch value {
 			case "verbatim", "transcribe":
 			case "transliterate", "codemix":
-				if request.Model != "prisma-v3.0" {
+				if model != "prisma-v3.0" {
 					return nil, fmt.Errorf("%v requires prisma-v3.0", value)
 				}
 			default:
 				return nil, fmt.Errorf("unsupported Prisma format %v", value)
 			}
 		case "keyterms", "topic", "previous_text", "speaker_names":
-			if request.Model != "prisma-v3.0" {
+			if model != "prisma-v3.0" {
 				return nil, fmt.Errorf("%s requires prisma-v3.0", name)
 			}
 		case "bias_score":
-			if request.Model != "prisma-v2.5" {
+			if model != "prisma-v2.5" {
 				return nil, fmt.Errorf("bias_score requires prisma-v2.5")
 			}
 		case "bias_list", "enable_substitution", "substitution_map", "itn_native_numerals":

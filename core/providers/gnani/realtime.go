@@ -3,6 +3,7 @@ package gnani
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -21,34 +22,32 @@ type prismaSettings struct {
 	language         string
 	requestedModel   string
 	bootstrapUpdates int
+	options          map[string]any
 }
 
 type prismaHandshakeKey struct{}
 
-type prismaTranscriptionOptions struct {
-	Model    string  `json:"model"`
-	Language *string `json:"language"`
-}
-
 type prismaUpdateFrame struct {
 	Type    schemas.RealtimeEventType `json:"type"`
 	Session struct {
-		InputAudioFormat string                     `json:"input_audio_format"`
-		Transcription    prismaTranscriptionOptions `json:"input_audio_transcription"`
+		Turn             map[string]any `json:"turn_detection"`
+		InputAudioFormat string         `json:"input_audio_format"`
+		Transcription    map[string]any `json:"input_audio_transcription"`
 		Audio            struct {
 			Input struct {
+				Turn   map[string]any `json:"turn_detection"`
 				Format struct {
 					Type string `json:"type"`
 					Rate *int   `json:"rate"`
 				} `json:"format"`
-				Transcription *prismaTranscriptionOptions `json:"transcription"`
+				Transcription map[string]any `json:"transcription"`
 			} `json:"input"`
 		} `json:"audio"`
 	} `json:"session"`
 }
 
 // apply merges GA and legacy settings, including settings that arrive before the frame naming the model.
-func (s *prismaSettings) apply(frame []byte) (schemas.RealtimeEventType, error) {
+func (s *prismaSettings) apply(frame []byte, model string, headers map[string]string) (schemas.RealtimeEventType, error) {
 	var update prismaUpdateFrame
 	if err := schemas.Unmarshal(frame, &update); err != nil {
 		return "", err
@@ -71,18 +70,98 @@ func (s *prismaSettings) apply(frame []byte) (schemas.RealtimeEventType, error) 
 	}
 	options := input.Transcription
 	if options == nil {
-		options = &session.Transcription
+		options = session.Transcription
 	}
-	if options.Model != "" {
-		// The translator sees the original JSON even after the gateway pins the routing model.
-		model := strings.TrimPrefix(options.Model, string(schemas.Gnani)+"/")
-		if s.requestedModel != "" && model != s.requestedModel {
+	turn := input.Turn
+	if turn == nil {
+		turn = session.Turn
+	}
+	s.options = nil
+	for name, value := range turn {
+		if name == "type" {
+			if value != "server_vad" {
+				return "", errors.New("Prisma requires server_vad")
+			}
+			continue
+		}
+		if headers == nil {
+			return "", errors.New("open a new Prisma connection to change voice activity detection")
+		}
+		v, ok := value.(float64)
+		if !ok {
+			return "", fmt.Errorf("invalid Prisma %s", name)
+		}
+		var header string
+		switch {
+		case name == "threshold" && v >= 0 && v <= 1:
+			header = "x-vad-threshold"
+		case name == "silence_duration_ms" && v >= 100 && v <= 2000 && v == float64(int(v)):
+			header = "x-min-silence-ms"
+		case name == "min_speech_ms" && v >= 50 && v <= 2000 && v == float64(int(v)):
+			header = "x-min-speech-ms"
+		case name == "min_segment_ms" && v >= 100 && v <= 1000 && v == float64(int(v)):
+			header = "x-min-segment-ms"
+		case name == "max_speech_s" && v >= 5 && v <= 120:
+			header = "x-max-speech-s"
+		default:
+			return "", fmt.Errorf("invalid Prisma VAD option %s", name)
+		}
+		headers[header] = strconv.FormatFloat(v, 'f', -1, 64)
+	}
+	if raw, ok := options["model"]; ok {
+		name, ok := raw.(string)
+		if !ok {
+			return "", errors.New("invalid Prisma model")
+		}
+		name = strings.TrimPrefix(name, string(schemas.Gnani)+"/")
+		if s.requestedModel != "" && name != s.requestedModel {
 			return "", errors.New("open a new Prisma session to change the model")
 		}
-		s.requestedModel = model
+		s.requestedModel = name
 	}
-	if options.Language != nil {
-		s.language = *options.Language
+	if raw, ok := options["language"]; ok {
+		lang, ok := raw.(string)
+		if !ok {
+			return "", errors.New("invalid Prisma language")
+		}
+		s.language = lang
+	}
+	if prompt, ok := options["prompt"]; ok {
+		if _, both := options["previous_text"]; both {
+			return "", errors.New("set either prompt or previous_text")
+		}
+		options["previous_text"] = prompt
+	}
+	for name, value := range options {
+		switch name {
+		case "model", "language", "prompt":
+			continue
+		case "topic", "previous_text", "speaker_names":
+			if headers == nil {
+				return "", fmt.Errorf("open a new Prisma connection to change %s", name)
+			}
+		case "bias_list", "keyterms", "bias_score", "format", "itn_native_numerals", "enable_substitution", "substitution_map":
+		default:
+			return "", fmt.Errorf("unsupported Prisma option %s", name)
+		}
+		if s.options == nil {
+			s.options = make(map[string]any)
+		}
+		s.options[name] = value
+	}
+	if len(s.options) > 0 {
+		fields, err := prismaOptionFields(model, s.options)
+		if err != nil {
+			return "", err
+		}
+		for name, value := range fields {
+			if strings.ContainsAny(value, "\r\n\x00") {
+				return "", fmt.Errorf("invalid Prisma header %s", name)
+			}
+			if headers != nil {
+				headers[name] = value
+			}
+		}
 	}
 	return update.Type, nil
 }
@@ -114,9 +193,10 @@ func (provider *GnaniProvider) ConnectRealtimeWithBootstrap(ctx *schemas.Bifrost
 		return nil, bErr
 	}
 	settings := prismaSettings{rate: 16000}
+	headers, _ := provider.RealtimeHeaders(ctx, key)
 	var audioRate int
 	for _, frame := range frames {
-		kind, err := settings.apply(frame)
+		kind, err := settings.apply(frame, model, headers)
 		if err != nil {
 			return nil, providerUtils.NewBifrostBadRequestError(err.Error())
 		}
@@ -135,12 +215,12 @@ func (provider *GnaniProvider) ConnectRealtimeWithBootstrap(ctx *schemas.Bifrost
 		return nil, providerUtils.NewBifrostBadRequestError(err.Error())
 	}
 	settings.language = lang
-	headers, _ := provider.RealtimeHeaders(ctx, key)
 	headers["model"], headers["language_code"], headers["x-sample-rate"] = model, settings.language, strconv.Itoa(settings.rate)
 	socket, bErr := dial(ctx, url, headers)
 	if bErr != nil {
 		return nil, bErr
 	}
+	settings.options = nil
 	ctx.SetValue(prismaHandshakeKey{}, settings)
 	return newPrismaAudioWriter(ctx, socket, settings.rate), nil
 }
