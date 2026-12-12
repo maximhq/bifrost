@@ -134,6 +134,9 @@ func extractLiveEntry(resp *schemas.BifrostListModelsResponse, provider schemas.
 	}
 	seen := make(map[string]struct{}, len(resp.Data))
 	entry := live.Entry{Models: make([]string, 0, len(resp.Data))}
+	if provider == schemas.Nace {
+		entry.Pricing = make(map[string]schemas.ListingSources, len(resp.Data))
+	}
 	for _, m := range resp.Data {
 		parsedProvider, parsedModel := schemas.ParseModelString(m.ID, "")
 		if parsedProvider != "" && parsedProvider != provider {
@@ -145,26 +148,17 @@ func extractLiveEntry(resp *schemas.BifrostListModelsResponse, provider schemas.
 			}
 			entry.Created[parsedModel] = *m.Created
 		}
-		pricing := m.ListingPricing()
-		if _, duplicate := seen[parsedModel]; duplicate {
-			pricing = entry.Pricing[parsedModel].Common(pricing)
-		} else {
+		if _, duplicate := seen[parsedModel]; !duplicate {
 			seen[parsedModel] = struct{}{}
 			entry.Models = append(entry.Models, parsedModel)
 		}
-		if pricing != (schemas.ListingPricing{}) {
-			if entry.Pricing == nil {
-				entry.Pricing = make(map[string]schemas.ListingPricing)
+		if provider == schemas.Nace {
+			if prior := entry.Pricing[parsedModel]; prior != nil {
+				entry.Pricing[parsedModel] = prior.With(m.PricingSources())
+			} else {
+				entry.Pricing[parsedModel] = m.PricingSources()
 			}
-			entry.Pricing[parsedModel] = pricing
-		} else {
-			delete(entry.Pricing, parsedModel)
 		}
 	}
 	return entry
-}
-
-// LiveListingPricing returns the pricing identities shared by the selected listings.
-func (mc *ModelCatalog) LiveListingPricing(provider schemas.ModelProvider, unfiltered bool, keys []string) map[string]schemas.ListingPricing {
-	return mc.live.ListingPricing(provider, unfiltered, keys)
 }

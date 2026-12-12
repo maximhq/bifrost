@@ -125,6 +125,34 @@ function test(name, fn) {
 
 const SPA_FALLBACK = "<!doctype html><html><body>bifrost</body></html>";
 
+// A failed attempt to create the fixed-name provider must skip every subsequent
+// request, including fixture setup, inference, and provider teardown.
+for (const [suite, folderName] of [["model-catalog", "nace-decision-catalog"], ["routing", "nace-decision-classifier"]]) {
+  test(folderName + " only runs against a provider created by this attempt", () => {
+    const source = suite === "routing" ? routingWiring : JSON.parse(
+      readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"));
+    const folder = source.item.find(item => item.name === folderName);
+    const [create, ...dependent] = folder.item;
+    const execute = (item, event, pm) => new Function("pm",
+      item.event.find(e => e.listen === event).script.exec.join("\n"))(pm);
+    const { pm, state } = sandbox({ variables: { wiring_fixture_url: "http://fixture.invalid" } });
+    pm.execution.setNextRequest = () => {};
+    // A successful run followed by a collision also exercises stale ownership.
+    for (const status of [201, 409]) {
+      pm.info = { requestName: create.name };
+      pm.response.code = status;
+      execute(create, "prerequest", pm);
+      execute(create, "test", pm);
+      for (const item of dependent) {
+        pm.info.requestName = item.name;
+        state.skipped = false;
+        execute(folder, "prerequest", pm);
+        assert.equal(state.skipped, status === 409, item.name);
+      }
+    }
+  });
+}
+
 // ── Governance - Complexity Analyzer / Update Complexity Analyzer Config ──────
 const complexityPrerequest = scriptFor(
   "Governance - Complexity Analyzer / Update Complexity Analyzer Config",

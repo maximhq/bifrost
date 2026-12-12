@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 )
 
@@ -161,17 +162,14 @@ type BifrostModelRetrieveResponse struct {
 }
 
 // ListingPricing identifies datasheet rows for a model as advertised by one
-// provider key. Keep only agreed sources when several listings share an ID.
+// provider key, before the catalog resolves the effective price.
 type ListingPricing struct {
 	ConfiguredName string
 	CanonicalSlug  string
 	WireAlias      string
-	Conflicting    bool // no single serving or configured price shared by all contributors
 }
 
 func (p ListingPricing) Common(other ListingPricing) ListingPricing {
-	p.Conflicting = p.Conflicting || other.Conflicting || p.ConfiguredName != other.ConfiguredName ||
-		p.CanonicalSlug != other.CanonicalSlug || (p.CanonicalSlug == "" && p.WireAlias != other.WireAlias)
 	if p.ConfiguredName != other.ConfiguredName {
 		p.ConfiguredName = ""
 	}
@@ -185,7 +183,7 @@ func (p ListingPricing) Common(other ListingPricing) ListingPricing {
 }
 
 func (m Model) ListingPricing() ListingPricing {
-	p := ListingPricing{ConfiguredName: m.ConfiguredPricingName, Conflicting: m.ListingPriceConflict}
+	p := ListingPricing{ConfiguredName: m.ConfiguredPricingName}
 	if m.CanonicalSlug != nil {
 		p.CanonicalSlug = *m.CanonicalSlug
 	}
@@ -193,6 +191,33 @@ func (m Model) ListingPricing() ListingPricing {
 		p.WireAlias = *m.Alias
 	}
 	return p
+}
+
+// ListingSources keeps distinct per-key candidate chains until the datasheet
+// can establish whether they resolve to the same effective row.
+type ListingSources []ListingPricing
+
+// With returns a union without modifying either listing's backing array.
+func (sources ListingSources) With(other ListingSources) ListingSources {
+	result := sources
+	cloned := false
+	for _, source := range other {
+		if !slices.Contains(result, source) {
+			if !cloned {
+				result = slices.Clone(sources)
+				cloned = true
+			}
+			result = append(result, source)
+		}
+	}
+	return result
+}
+
+func (m Model) PricingSources() ListingSources {
+	if len(m.ListedPrices) != 0 {
+		return m.ListedPrices
+	}
+	return ListingSources{m.ListingPricing()}
 }
 
 type Model struct {
@@ -230,8 +255,8 @@ type Model struct {
 	ProviderExtra json.RawMessage `json:"-"`
 
 	// Internal inputs to catalog enrichment, collected before provider keys are aggregated.
-	ConfiguredPricingName string `json:"-"`
-	ListingPriceConflict  bool   `json:"-"`
+	ConfiguredPricingName string         `json:"-"`
+	ListedPrices          ListingSources `json:"-"`
 }
 
 type Architecture struct {

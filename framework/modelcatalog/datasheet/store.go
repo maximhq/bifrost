@@ -233,11 +233,26 @@ func (s *Store) Get(model string, provider schemas.ModelProvider, requestType sc
 
 // GetPricingEntryForModel returns the first pricing entry found across known
 // modes. Preserved for callers (inference handler) that want any pricing row
-// for the model without specifying a request type.
+// for the model without specifying a request type. Native Nace serves decisions,
+// so its discovery rows use the same mode and per-token rates as decision billing.
 func (s *Store) GetPricingEntryForModel(model string, provider schemas.ModelProvider) *Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	catalogProvider := normalizeProvider(string(provider))
+	if provider == schemas.Nace {
+		row, ok := s.pricingForMode(model, catalogProvider, normalizeRequestType(schemas.DecisionRequest))
+		if !ok {
+			return nil
+		}
+		entry := convertTablePricingToEntry(&row)
+		if entry.InputCostPerTokenDecisions != nil {
+			entry.InputCostPerToken = entry.InputCostPerTokenDecisions
+		}
+		if entry.OutputCostPerTokenDecisions != nil {
+			entry.OutputCostPerToken = entry.OutputCostPerTokenDecisions
+		}
+		return entry
+	}
 	for _, mode := range []schemas.RequestType{
 		schemas.TextCompletionRequest,
 		schemas.ChatCompletionRequest,

@@ -25,6 +25,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/cespare/xxhash/v2"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
@@ -5118,9 +5119,9 @@ func TestAggregateNacePricingIndependentOfKeyCompletionOrder(t *testing.T) {
 		first, second *schemas.BifrostListModelsResponse
 		want          schemas.ListingPricing
 	}{
-		{"different serving models", native, shadow, schemas.ListingPricing{Conflicting: true}},
-		{"same wire with conflicting native targets", row("latest", "v1", ""), row("latest", "v2", ""), schemas.ListingPricing{Conflicting: true}},
-		{"same target with different contracts", row("v2", "v2", "a"), row("v2", "v2", "b"), schemas.ListingPricing{Conflicting: true, CanonicalSlug: "v2", WireAlias: "v2"}},
+		{"different serving models", native, shadow, schemas.ListingPricing{}},
+		{"same wire with conflicting native targets", row("latest", "v1", ""), row("latest", "v2", ""), schemas.ListingPricing{}},
+		{"same target with different contracts", row("v2", "v2", "a"), row("v2", "v2", "b"), schemas.ListingPricing{CanonicalSlug: "v2", WireAlias: "v2"}},
 		{"matching shadows", shadow, shadow, schemas.ListingPricing{ConfiguredName: "contract", WireAlias: "other"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -5129,6 +5130,8 @@ func TestAggregateNacePricingIndependentOfKeyCompletionOrder(t *testing.T) {
 				if len(result.Data) != 1 || result.Data[0].ListingPricing() != test.want {
 					t.Fatalf("aggregate = %+v, want %+v", result.Data, test.want)
 				}
+				want := schemas.ListingSources{test.first.Data[0].ListingPricing()}.With(test.second.Data[0].PricingSources())
+				require.ElementsMatch(t, want, result.Data[0].PricingSources())
 			}
 		})
 	}

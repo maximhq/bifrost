@@ -1283,8 +1283,6 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 
 	responseModels := make([]ModelDetailsResponse, 0, len(allModels))
 	overrideIndex := map[string]ModelPricingOverrideSummary{}
-	// Resolve live Nace metadata using the same keys that contributed the page.
-	var nacePricing map[string]schemas.ListingPricing
 	for _, model := range allModels {
 		details := ModelDetailsResponse{
 			Name:     model.Name,
@@ -1293,12 +1291,9 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		if len(model.AccessibleByKeys) > 0 {
 			details.AccessibleByKeys = model.AccessibleByKeys
 		}
-		if model.Provider == schemas.Nace && nacePricing == nil {
-			nacePricing = modelCatalog.LiveListingPricing(model.Provider, query.Unfiltered, model.listingKeyIDs)
-		}
 		var capabilities *modelcatalog.PricingEntry
-		if sources, listed := nacePricing[model.Name]; model.Provider == schemas.Nace && listed {
-			capabilities = modelCatalog.GetListedModelPricing(model.Name, model.Provider, sources)
+		if model.Provider == schemas.Nace {
+			capabilities = modelCatalog.NaceModelDetailsPricing(model.Name, query.Unfiltered, model.listingKeyIDs)
 		} else {
 			capabilities = modelCatalog.GetModelCapabilityEntryForModel(model.Name, model.Provider)
 		}

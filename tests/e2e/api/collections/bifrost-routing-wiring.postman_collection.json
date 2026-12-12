@@ -29563,7 +29563,8 @@
               "    pm.execution.skipRequest();",
               "    return;",
               "  }",
-              "}"
+              "}",
+              "if (pm.info.requestName !== 'Configure native Nace' && pm.collectionVariables.get('nace-decision-classifier-owns-provider') !== 'yes') pm.execution.skipRequest();"
             ]
           }
         }
@@ -29574,6 +29575,15 @@
           "name": "Configure native Nace",
           "event": [
             {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('nace-decision-classifier-owns-provider');"
+                ]
+              }
+            },
+            {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
@@ -29583,7 +29593,8 @@
                   "pm.test(\"Configure native Nace\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
-                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "if ([200, 201].includes(pm.response.code)) pm.collectionVariables.set('nace-decision-classifier-owns-provider', 'yes');"
                 ]
               }
             }

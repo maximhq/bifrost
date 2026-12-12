@@ -5171,9 +5171,9 @@ func aggregateListModelsResponses(responses []*schemas.BifrostListModelsResponse
 				// with different targets. Leave ambiguous metadata unset.
 				prior := &aggregated.Data[i]
 				if strings.HasPrefix(model.ID, string(schemas.Nace)+"/") {
+					prior.ListedPrices = prior.PricingSources().With(model.PricingSources())
 					common := prior.ListingPricing().Common(model.ListingPricing())
 					prior.ConfiguredPricingName = common.ConfiguredName
-					prior.ListingPriceConflict = common.Conflicting
 					if common.WireAlias == "" {
 						prior.Alias = nil
 					}

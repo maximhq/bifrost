@@ -30,9 +30,13 @@ export function naceWiring(kind) {
   function create(name, path, body) {
     add(name, "POST", path, body, mutationTest(name, [200, 201], cleanup));
   }
-  create("Configure native Nace", ["api", "providers"], { provider: "nace", network_config: {
+  const configure = "Configure native Nace";
+  const owned = id + "-owns-provider";
+  add(configure, "POST", ["api", "providers"], { provider: "nace", network_config: {
     base_url: "{{wiring_fixture_url}}", allow_private_network: true, max_retries: 0,
-  } });
+  } }, [...mutationTest(configure, [200, 201], cleanup),
+    `if ([200, 201].includes(pm.response.code)) pm.collectionVariables.set('${owned}', 'yes');`],
+    null, [`pm.collectionVariables.unset('${owned}');`]);
   const keyBody = {
     name: "nace-wiring-{{run_id}}", value: catalog ? "nace-catalog-{{run_id}}" : "nace-fixture",
     ...(catalog ? { id: keyID, aliases: {
@@ -97,7 +101,8 @@ export function naceWiring(kind) {
     for (const { name: label, model, price, limit } of pricingRows) {
       const save = "Seed " + label + " Nace datasheet row";
       add(save, "PUT", overrides, { provider: "nace", model, mode: "decisions", is_custom: true,
-        pricing_patch: { input_cost_per_token: price, max_input_tokens: limit } }, [
+        pricing_patch: { input_cost_per_token: price, max_input_tokens: limit,
+          ...(label === "canonical" ? { input_cost_per_token: 0.000001, input_cost_per_token_decisions: price } : {}) } }, [
         ...mutationTest(save, [200], cleanup),
         `if (pm.response.code === 200) pm.collectionVariables.set('nace_${label}_row', pm.response.json().override.id);`,
       ]);
@@ -139,6 +144,30 @@ export function naceWiring(kind) {
       "pm.expect(priced.max_input_tokens).to.equal(4096);",
     ], cleanup), [...managementQuery, { key: "keys", value: "missing-{{run_id}}" }]);
     checkDecision("Send a decision through the configured alias", keyAlias, canonical, cleanup);
+    function checkSharedNativeAlias(label) {
+      for (const [path, data, field, price, filters] of [
+        [["v1", "models"], "data", "id", "Number(row.pricing.prompt)", query],
+        [["api", "models"], "models", "name", null, managementQuery],
+        [["api", "models", "details"], "models", "name", "row.input_cost_per_token", managementQuery],
+      ]) {
+        const name = label + " on /" + path.join("/");
+        const match = (field === "id" ? "nace/" : "") + nativeAlias;
+        const assertions = [
+          "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+          `var row = pm.response.json().${data}.find(r => r.${field} === pm.variables.replaceIn('${match}'));`,
+          "pm.expect(row).to.exist;",
+        ];
+        if (price) assertions.push(`pm.expect(${price}).to.equal(0.000004);`,
+          "pm.expect(row.max_input_tokens).to.equal(64000);");
+        add(name, "GET", path, null, pollTest(name, assertions, cleanup), filters, pollPrerequest(0));
+      }
+    }
+    for (const [label, explicit] of [["direct canonical alias", {}], ["unlisted contract", { model_name: "missing-contract-{{run_id}}" }]]) {
+      const name = "Configure a second wildcard key with a " + label;
+      add(name, "PUT", secondaryPath, { ...secondary, models: ["*"],
+        aliases: { [nativeAlias]: { model_id: canonical, ...explicit } } }, mutationTest(name, [200], cleanup));
+      checkSharedNativeAlias("Both keys resolve the " + label + " to the canonical price");
+    }
     const allow = "Allow the secondary key to serve its own priced alias";
     add(allow, "PUT", secondaryPath, { ...secondary, models: [nativeAlias] }, mutationTest(allow, [200], cleanup));
     for (const [id, price, limit] of [[keyID, 0.000004, 64000], [secondaryID, 0.000007, 32000]]) {
@@ -171,6 +200,8 @@ export function naceWiring(kind) {
     ], cleanup), managementQuery);
     const dropSecondary = "Remove the secondary Nace key";
     add(dropSecondary, "DELETE", secondaryPath, null, mutationTest(dropSecondary, [200], cleanup));
+    checkSharedNativeAlias("Removing the conflicting key restores the primary alias");
+    checkDecision("The restored native alias serves its canonical model", nativeAlias, canonical, cleanup);
     const updatedKey = { ...keyBody, aliases: {
       [keyAlias]: { model_id: alternateWire }, [updatedNames[1]]: { model_id: alternateWire },
       "regex:^pattern-(.+)$": { model_id: "alternate-$1" },
@@ -265,5 +296,6 @@ export function naceWiring(kind) {
     }
   }
   return { name: id, description: "Native Nace discovery and decisions against the local scripted upstream.",
-    event: events(folderPrerequest(["wiring_fixture_url"]), null), item: rows };
+    event: events([...folderPrerequest(["wiring_fixture_url"]),
+      `if (pm.info.requestName !== '${configure}' && pm.collectionVariables.get('${owned}') !== 'yes') pm.execution.skipRequest();`], null), item: rows };
 }
