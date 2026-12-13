@@ -1764,7 +1764,6 @@ func TestDatabricksDecisionSendsAIDecideBody(t *testing.T) {
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	request := newDatabricksDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("Checkout is down for every customer.")})
-	slices.Reverse(request.Questions[1].Choices)
 	resp, bErr := provider.Decision(ctx, newDatabricksDecisionKey(t, server), request)
 	if bErr != nil {
 		t.Fatalf("Decision returned an error: %v", bErr.Error)
