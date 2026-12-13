@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "Clasificador del modo automático",
 		"title": "Proveedores",
 		"configuredProviders": "Proveedores configurados",
 		"selectProvider": "Selecciona un proveedor",
@@ -922,7 +923,8 @@
 			"modeAllDefault": "Todas las rutas (predeterminado)",
 			"modeOff": "Desactivado",
 			"modeAllDescription": "Se reenvían todas las rutas.",
-			"modeCustomDescription": "Solo se reenvían las rutas que coinciden con una regla.",
+			"modeAllDescriptionBuiltIn": "Todas las rutas se reenvían a los llamadores sin clave virtual. Las claves virtuales solo llegan a las rutas de inferencia, salvo que enumeres rutas en Personalizado. Solo las rutas de Codex enviadas con el token de inicio de sesión de ChatGPT del propio llamador no se restringen.",
+			"modeCustomDescription": "Solo se reenvían las rutas que coinciden con una regla. La lista se aplica a todos los llamantes, con o sin clave virtual, así que incluya también las rutas de inferencia que usan sus clientes. Solo las rutas de Codex enviadas con el token de inicio de sesión de ChatGPT del propio llamante no se comprueban con la lista.",
 			"modeOffDescription": "Se rechazan las solicitudes de transferencia directa a este proveedor.",
 			"modeOffDescriptionCustom": "Se rechazan las solicitudes de transferencia directa que indican este proveedor.",
 			"anyMethod": "Cualquier método",
@@ -934,7 +936,8 @@
 			"endpointHint": "Los clientes llaman a <code>{{path}}</code>.",
 			"endpointHintWithHeader": "Los clientes llaman a <code>{{path}}</code> con el encabezado <code>{{header}}</code>.",
 			"allowedRoutes": "Rutas permitidas",
-			"allRoutesWarning": "Se puede acceder a todos los endpoints del proveedor, incluidas las API de administración como archivos, lotes y ajuste fino, con cualquier clave virtual.",
+			"allRoutesWarning": "Los llamadores sin clave virtual llegan a todos los endpoints del proveedor, incluidas las API de administración como archivos, lotes y fine-tuning. Las claves virtuales solo llegan a las rutas de inferencia; para darles otras rutas, elige Personalizado y enuméralas. Solo las rutas de Codex enviadas con el token de inicio de sesión de ChatGPT del propio llamador no se restringen.",
+			"everyRouteRuleWarning": "Una regla para /** sin métodos reenvía todas las rutas a todos los llamadores, incluidas las claves virtuales: los archivos, lotes, ajuste fino y otras API de administración quedan accesibles con las claves del proveedor.",
 			"pathsHelp": "Las rutas se comparan con la parte posterior al prefijo de ruta. <code>*</code> coincide dentro de un segmento y un <code>/**</code> al final coincide con esa ruta y todo lo que contiene. Si no se indican métodos, se acepta cualquiera.",
 			"pathsHelpVersioned": "Las rutas se comparan con la parte posterior al prefijo de ruta, empezando por la versión de la API. <code>*</code> coincide dentro de un segmento y un <code>/**</code> al final coincide con esa ruta y todo lo que contiene. Si no se indican métodos, se acepta cualquiera.",
 			"methods": "Métodos",

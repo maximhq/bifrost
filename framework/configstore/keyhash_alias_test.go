@@ -139,3 +139,62 @@ func TestGenerateKeyHash_VertexBatchGCSConfig(t *testing.T) {
 	assert.NotEqual(t, listedHash, hashOf(newKey(schemas.GCSBucketConfig{BucketName: "team-batch"})), "changing a bucket name must change the hash")
 	assert.NotEqual(t, listedHash, hashOf(newKey(schemas.GCSBucketConfig{BucketName: "team-files", Prefix: "jobs/"})), "changing a prefix must change the hash")
 }
+
+// allow_any_bucket changes which buckets a Bedrock key serves, so flipping it in config.json is an
+// edit: the key hash must change and the redacted key the API returns must keep the flag.
+func TestGenerateKeyHash_BedrockAllowAnyBucket(t *testing.T) {
+	build := func(batch string) schemas.Key {
+		var cfg schemas.BatchS3Config
+		require.NoError(t, sonic.Unmarshal([]byte(batch), &cfg))
+		return schemas.Key{Name: "bedrock", Weight: 1, BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"), SecretKey: *schemas.NewSecretVar("secret"),
+			Region: schemas.NewSecretVar("us-east-1"), BatchS3Config: &cfg,
+		}}
+	}
+	off, err := GenerateKeyHash(build(`{"allow_any_bucket":false}`))
+	require.NoError(t, err)
+	on, err := GenerateKeyHash(build(`{"allow_any_bucket":true}`))
+	require.NoError(t, err)
+	assert.NotEqual(t, off, on, "turning allow_any_bucket on left the key hash unchanged, so a config.json edit would be ignored")
+
+	// An unchanged key keeps its hash: the field's absence and false hash alike.
+	absent, err := GenerateKeyHash(build(`{}`))
+	require.NoError(t, err)
+	assert.Equal(t, off, absent, "allow_any_bucket=false must hash like a key that never set it")
+
+	redacted := RedactedKey(build(`{"allow_any_bucket":true}`))
+	require.NotNil(t, redacted.BedrockKeyConfig)
+	require.NotNil(t, redacted.BedrockKeyConfig.BatchS3Config)
+	data, err := sonic.Marshal(redacted.BedrockKeyConfig.BatchS3Config)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"allow_any_bucket":true`, "the redacted key dropped allow_any_bucket")
+}
+
+// TestGenerateKeyHash_BedrockKeyHashUnchangedOnUpgrade pins the hashes a Bedrock key that never sets
+// allow_any_bucket had before the field existed. Boot compares the stored config_hash with the hash
+// of config.json's key, so a hash that moved on upgrade would rewrite every Bedrock key on the first
+// boot of the new version. The golden values were computed by the release without the field.
+func TestGenerateKeyHash_BedrockKeyHashUnchangedOnUpgrade(t *testing.T) {
+	build := func(batch *schemas.BatchS3Config) schemas.Key {
+		return schemas.Key{ID: "k1", Name: "bedrock", Weight: 1, Models: []string{"*"}, BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"), SecretKey: *schemas.NewSecretVar("secret"),
+			Region: schemas.NewSecretVar("us-east-1"), BatchS3Config: batch,
+		}}
+	}
+	cases := []struct {
+		name  string
+		batch *schemas.BatchS3Config
+		want  string
+	}{
+		{"no batch_s3_config", nil, "9d9d02b1676539d0860c82e505368f74e36d7a2886ac3d9898daae8f5097007c"},
+		{"empty batch_s3_config", &schemas.BatchS3Config{}, "48afa2aba866ca417fa3830fa0e42698b1e4dc587fa190b8fb556b2e052d7b57"},
+		{"listed bucket", &schemas.BatchS3Config{Buckets: []schemas.S3BucketConfig{{BucketName: "team-batch", Prefix: "jobs/", IsDefault: true}}}, "a8363ec29372379eb9f075c5010ae19ba579925837db96905becb6894b7bebfc"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := GenerateKeyHash(build(tc.batch))
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got, "the hash of a Bedrock key that does not set allow_any_bucket changed")
+		})
+	}
+}

@@ -863,6 +863,8 @@ append_dynamic_mcp_clients_insert() {
     append_v250_fixtures "$db_type" "$faker_sql" "$now"
     append_v260_fixtures "$db_type" "$faker_sql" "$now"
     append_v270_fixtures "$db_type" "$faker_sql"
+    append_v280_fixtures "$db_type" "$faker_sql"
+    append_v290_fixtures "$db_type" "$faker_sql" "$now"
   else
     now="datetime('now')"
     future="datetime('now', '+1 hour')"
@@ -894,6 +896,8 @@ append_dynamic_mcp_clients_insert() {
     append_v250_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
     append_v260_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
     append_v270_fixtures "$db_type" "$faker_sql" "$config_db"
+    append_v280_fixtures "$db_type" "$faker_sql" "$config_db"
+    append_v290_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
   fi
 }
 
@@ -1780,6 +1784,69 @@ append_v270_fixtures() {
   fi
 }
 
+# v2.8.0 added the MCP OAuth client identity columns and the Warp virtual key.
+append_v280_fixtures() {
+  local fixture_db_type="$1" fixture_output="$2"
+  local fixture_config_db="${3:-}"
+  local table column value predicate
+  while IFS='|' read -r table column value predicate; do
+    if v200_column_exists "$table" "$column"; then
+      echo "UPDATE $table SET $column = $value WHERE $predicate;" >> "$fixture_output"
+    fi
+  done <<'V280_COLUMNS'
+config_client|mcp_oauth_client_name|'Migration Test MCP Client'|id = 1
+config_client|mcp_oauth_client_uri|'https://example.com/mcp-client'|id = 1
+config_client|mcp_oauth_logo_uri|'https://example.com/mcp-client/logo.png'|id = 1
+warp_config|virtual_key_id|'vk-migration-test-1'|id = 1
+V280_COLUMNS
+}
+
+# v2.9.0 added relay routes as their own table (grants name them by ID), the
+# safeguards classifier, per-store object IDs on the log tables, object storage
+# tags, raw request/response mode and avatar pricing.
+append_v290_fixtures() {
+  local fixture_db_type="$1" fixture_output="$2" now="$3"
+  local fixture_config_db="${4:-}" fixture_logs_db="${5:-}"
+  local table column value predicate
+  local route_id='0b5d3c7e-6f2a-4c1d-9e8b-7a6f5d4c3b2a'
+
+  v200_insert config_relay_routes <<V290_ROW
+relay_name|'migration-test-relay'
+id|'$route_id'
+method|'POST'
+path|'/v1/chat/completions'
+headers|NULL
+enabled|true
+billable|true
+stream|false
+usage|NULL
+job|NULL
+body_overrides|NULL
+inherit_body_overrides|NULL
+created_at|$now
+updated_at|$now
+V290_ROW
+
+  while IFS='|' read -r table column value predicate; do
+    if v200_column_exists "$table" "$column"; then
+      echo "UPDATE $table SET $column = $value WHERE $predicate;" >> "$fixture_output"
+    fi
+  done <<V290_COLUMNS
+config_client|object_storage_tags_json|'{"logs":[{"key":"env","value":"migration-test"}]}'|id = 1
+config_client|safeguards_classifier|'{"classifier":{"provider":"anthropic","model":"claude-haiku-4-5"},"reviewer":{"provider":"anthropic","model":"claude-sonnet-4-5"}}'|id = 1
+config_providers|raw_request_response_mode|'errors_only'|name = 'anthropic'
+config_providers|safeguards_classifier|'{"classifier":{"provider":"anthropic","model":"claude-haiku-4-5"},"reviewer":{"provider":"anthropic","model":"claude-sonnet-4-5"}}'|name = 'anthropic'
+governance_model_pricing|output_cost_per_avatar_second|0.05|id = 1
+governance_model_pricing|output_cost_per_custom_avatar_second|0.08|id = 1
+governance_virtual_key_relay_grants|routes|'["$route_id"]'|virtual_key_id = 'vk-migration-test-1' AND relay_name = 'migration-test-relay'
+logs|safeguards|'{"requested":true,"tool_uses":{"toolu_migration_001":"not_flagged"}}'|id = 'log-migration-test-001'
+logs|object_store_id|NULL|id = 'log-migration-test-001'
+mcp_tool_logs|object_store_id|NULL|id = 'mcp-log-migration-001'
+agent_logs|object_store_id|NULL|id = 'agent-log-migration-001'
+relay_logs|object_store_id|NULL|id = 'relay-log-migration-001'
+V290_COLUMNS
+}
+
 # v2.6.0 introduced these columns and the model router, routing suggestion and
 # datasheet override tables. Same probing scheme as append_v250_fixtures.
 append_v260_fixtures() {
@@ -1839,9 +1906,9 @@ query|NULL
 priority|0
 simple_medium_boundary|NULL
 medium_complex_boundary|NULL
-simple_phrases_json|NULL
-medium_phrases_json|NULL
-complex_phrases_json|NULL
+simple_phrases_json|'["hello"]'
+medium_phrases_json|'["summarize"]'
+complex_phrases_json|'["design a distributed system"]'
 semantic_provider|NULL
 semantic_embedding_model|NULL
 semantic_timeout_ns|NULL

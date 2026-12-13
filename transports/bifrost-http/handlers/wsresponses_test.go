@@ -463,7 +463,11 @@ func TestEndSessionReleasesThePinnedPoolConnection(t *testing.T) {
 
 // wsTwoKeyAccount exposes OpenAI with two equally weighted keys, both served from baseURL, so a
 // turn that rotates keys is visible to the fake upstream by its Authorization header alone.
-type wsTwoKeyAccount struct{ baseURL string }
+// wsTwoKeyAccount serves one OpenAI provider at baseURL, with passthrough as its passthrough policy.
+type wsTwoKeyAccount struct {
+	baseURL     string
+	passthrough *schemas.PassthroughPolicy
+}
 
 func (wsTwoKeyAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
 	return []schemas.ModelProvider{schemas.OpenAI}, nil
@@ -488,6 +492,7 @@ func (a wsTwoKeyAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas
 	return &schemas.ProviderConfig{
 		NetworkConfig:            networkConfig,
 		ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
+		Passthrough:              a.passthrough,
 	}, nil
 }
 

@@ -870,6 +870,76 @@ func TestCustomProviderDoesNotSendDoneMarkerEndsParkedStream(t *testing.T) {
 	}
 }
 
+// A keyless custom provider builds no key pool, and file content walks the key list, so an
+// empty list meant the provider made no call and returned no response and no error; the HTTP
+// handler then dereferenced the nil response and panicked. The provider must make the call
+// with no credential, as inference on a keyless provider does.
+func TestKeylessCustomProviderFileContentReachesUpstream(t *testing.T) {
+	var gotPath, gotAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/jsonl")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+
+	const customProvider = schemas.ModelProvider("keyless-openai")
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(customProvider, 1, 1, server.URL)
+	account.configs[customProvider].NetworkConfig.MaxRetries = 0
+	account.SetCustomProviderConfig(customProvider, &schemas.CustomProviderConfig{
+		BaseProviderType: schemas.OpenAI,
+		IsKeyLess:        true,
+	})
+	account.SetKeysForProvider(customProvider, nil)
+
+	client := newStreamTestClient(t, account)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bifrostErr := client.FileContentRequest(ctx, &schemas.BifrostFileContentRequest{
+		Provider: customProvider,
+		FileID:   "file-abc",
+	})
+	if bifrostErr != nil {
+		t.Fatalf("file content failed: %v", bifrostErr.Error.Message)
+	}
+	if resp == nil {
+		t.Fatal("file content returned no response and no error")
+	}
+	if string(resp.Content) != `{"ok":true}` || resp.ContentType != "application/jsonl" {
+		t.Errorf("got content %q type %q, want the upstream body", resp.Content, resp.ContentType)
+	}
+	if gotPath != "/v1/files/file-abc/content" {
+		t.Errorf("upstream path %q, want /v1/files/file-abc/content", gotPath)
+	}
+	if gotAuth != "" {
+		t.Errorf("a keyless provider sent Authorization %q", gotAuth)
+	}
+}
+
+type nilFileContentProvider struct{ stubProvider }
+
+func (nilFileContentProvider) FileContent(_ *schemas.BifrostContext, _ []schemas.Key, _ *schemas.BifrostFileContentRequest) (*schemas.BifrostFileContentResponse, *schemas.BifrostError) {
+	return nil, nil
+}
+
+// A provider that returns no file content and no error must surface as an error: every caller
+// reads the content fields of a successful response.
+func TestHandleProviderRequest_FileContentNilResponseIsError(t *testing.T) {
+	msg := &ChannelMessage{
+		Context: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
+		BifrostRequest: schemas.BifrostRequest{
+			RequestType:        schemas.FileContentRequest,
+			FileContentRequest: &schemas.BifrostFileContentRequest{Provider: schemas.OpenAI, FileID: "file-abc"},
+		},
+	}
+	provider := nilFileContentProvider{stubProvider{key: schemas.OpenAI}}
+	resp, bifrostErr := (&Bifrost{}).handleProviderRequest(provider, &schemas.ProviderConfig{}, msg, schemas.Key{}, nil)
+	if bifrostErr == nil {
+		t.Fatalf("want an error for a nil file content response, got response %+v", resp)
+	}
+}
+
 // TestExecuteRequestWithRetries_529RetriesSameKeyWithoutRotation pins the behavior behind the
 // transient classification. TestClassifyFailure_StatusOnly only proves 529 is *classified* as
 // transient; this proves executeRequestWithRetries acts on that classification (retry on the
@@ -6172,6 +6242,67 @@ func TestNarrowContinuationKeys(t *testing.T) {
 	narrowContinuationKeys(ctx, provider, request(schemas.Ptr("v1_x")), keys[:1])
 	if provider.calls != 1 {
 		t.Errorf("the provider was asked %d times, want 1", provider.calls)
+	}
+}
+
+// storageKeysProvider is a provider that keeps the keys allowing a request's storage locations.
+type storageKeysProvider struct {
+	schemas.Provider
+	keep  string
+	calls int
+}
+
+func (p *storageKeysProvider) CallerStorageKeys(_ *schemas.BifrostContext, _ *schemas.BifrostRequest, keys []schemas.Key) []schemas.Key {
+	p.calls++
+	var kept []schemas.Key
+	for _, key := range keys {
+		if key.ID == p.keep {
+			kept = append(kept, key)
+		}
+	}
+	return kept
+}
+
+// TestNarrowCallerStorageKeys pins that a restricted caller's pool keeps only the keys that allow
+// every storage location the request names, before a key is picked, so the request does not
+// succeed or fail by the luck of the pick. A single key (a pin) is left for the provider to refuse,
+// an empty answer leaves the pool as it was for the provider to refuse with its 403, and an
+// unrestricted caller or a provider without the hook is never narrowed.
+func TestNarrowCallerStorageKeys(t *testing.T) {
+	restricted := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	restricted.RestrictCallerStorageLocations()
+	open := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	keys := []schemas.Key{{ID: "a"}, {ID: "b"}}
+	req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest}
+
+	provider := &storageKeysProvider{keep: "b"}
+	if got := narrowCallerStorageKeys(restricted, provider, req, keys); len(got) != 1 || got[0].ID != "b" {
+		t.Errorf("got %v, want only the key that allows the request's locations", got)
+	}
+	for name, got := range map[string][]schemas.Key{
+		"unrestricted caller": narrowCallerStorageKeys(open, &storageKeysProvider{keep: "b"}, req, keys),
+		"no key allows":       narrowCallerStorageKeys(restricted, &storageKeysProvider{keep: "none"}, req, keys),
+		"other provider":      narrowCallerStorageKeys(restricted, struct{ schemas.Provider }{}, req, keys),
+	} {
+		if len(got) != 2 {
+			t.Errorf("%s: got %v, want every key", name, got)
+		}
+	}
+	pinned := &storageKeysProvider{keep: "none"}
+	if got := narrowCallerStorageKeys(restricted, pinned, req, keys[:1]); len(got) != 1 || pinned.calls != 0 {
+		t.Errorf("a single key must reach the provider unchanged without asking it, got %v after %d calls", got, pinned.calls)
+	}
+}
+
+// BenchmarkNarrowCallerStorageKeys measures what an unrestricted request pays: one context read.
+func BenchmarkNarrowCallerStorageKeys(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	keys := []schemas.Key{{ID: "a"}, {ID: "b"}}
+	req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest}
+	provider := &storageKeysProvider{keep: "b"}
+	b.ReportAllocs()
+	for b.Loop() {
+		narrowCallerStorageKeys(ctx, provider, req, keys)
 	}
 }
 

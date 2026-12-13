@@ -79,6 +79,9 @@ func (r *SSEStreamReader) Close() error {
 	return nil
 }
 
+// Closed signals a downstream disconnect even while the producer is waiting for a verdict.
+func (r *SSEStreamReader) Closed() <-chan struct{} { return r.closeCh }
+
 // Send delivers a pre-formatted event to the reader. Returns false if the reader
 // has been closed (client disconnected), in which case the producer should stop.
 //

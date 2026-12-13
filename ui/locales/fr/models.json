@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "Classificateur du mode automatique",
 		"title": "Fournisseurs",
 		"configuredProviders": "Fournisseurs configurés",
 		"selectProvider": "Sélectionner un fournisseur",
@@ -921,7 +922,8 @@
 			"modeAllDefault": "Toutes les routes (par défaut)",
 			"modeOff": "Désactivé",
 			"modeAllDescription": "Toutes les routes sont transmises.",
-			"modeCustomDescription": "Seules les routes correspondant à une règle sont transmises.",
+			"modeAllDescriptionBuiltIn": "Chaque route est transmise aux appelants sans clé virtuelle. Les clés virtuelles n'atteignent que les routes d'inférence, sauf si vous listez des routes dans Personnalisé. Seules les routes Codex envoyées avec le jeton de connexion ChatGPT propre à l'appelant ne sont pas restreintes.",
+			"modeCustomDescription": "Seules les routes correspondant à une règle sont transmises. La liste s'applique à tous les appelants, avec ou sans clé virtuelle : incluez donc aussi les routes d'inférence utilisées par vos clients. Seules les routes Codex envoyées avec le jeton de connexion ChatGPT de l'appelant ne sont pas vérifiées par rapport à la liste.",
 			"modeOffDescription": "Les requêtes en transmission directe vers ce fournisseur sont refusées.",
 			"modeOffDescriptionCustom": "Les requêtes en transmission directe qui désignent ce fournisseur sont refusées.",
 			"anyMethod": "Toutes les méthodes",
@@ -933,7 +935,8 @@
 			"endpointHint": "Les clients appellent <code>{{path}}</code>.",
 			"endpointHintWithHeader": "Les clients appellent <code>{{path}}</code> avec l’en-tête <code>{{header}}</code>.",
 			"allowedRoutes": "Routes autorisées",
-			"allRoutesWarning": "Tous les points de terminaison du fournisseur, y compris les API de gestion comme les fichiers, les traitements par lots et le réglage fin, sont accessibles avec n’importe quelle clé virtuelle.",
+			"allRoutesWarning": "Les appelants sans clé virtuelle atteignent tous les endpoints du fournisseur, y compris les API de gestion comme les fichiers, les lots et le fine-tuning. Les clés virtuelles n'atteignent que les routes d'inférence ; pour leur ouvrir d'autres routes, choisissez Personnalisé et listez-les. Seules les routes Codex envoyées avec le jeton de connexion ChatGPT propre à l'appelant ne sont pas restreintes.",
+			"everyRouteRuleWarning": "Une règle pour /** sans méthode transmet chaque route à chaque appelant, y compris les clés virtuelles : les fichiers, lots, l'ajustement fin et les autres API de gestion sont accessibles avec les clés du fournisseur.",
 			"pathsHelp": "Les chemins correspondent à ce qui suit le préfixe de route. <code>*</code> correspond à un segment et un <code>/**</code> final correspond à ce chemin et à tout ce qu’il contient. Sans méthode indiquée, toutes les méthodes sont acceptées.",
 			"pathsHelpVersioned": "Les chemins correspondent à ce qui suit le préfixe de route, à partir de la version de l’API. <code>*</code> correspond à un segment et un <code>/**</code> final correspond à ce chemin et à tout ce qu’il contient. Sans méthode indiquée, toutes les méthodes sont acceptées.",
 			"methods": "Méthodes",

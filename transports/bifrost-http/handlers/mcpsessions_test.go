@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
@@ -259,10 +260,11 @@ func newMCPSessionsHandler(t *testing.T, cfg *lib.Config, manager MCPManager) *M
 // (the cookie is SameSite=Lax, which a top-level navigation carries). If that were enough, the
 // owner of a flow could plant the cookie in someone else's browser and then have them finish the
 // sign-in for the owner's virtual key or session. The route is called by Bifrost's own page with
-// fetch, so a navigation is refused wherever it comes from, and a fetch is taken only from the
-// gateway's own origin, a localhost origin (the development UI runs on its own port), or an
-// origin the operator listed by name. A client that sends no fetch metadata is not a browser
-// being steered.
+// fetch, so a navigation is refused wherever it comes from, and a fetch follows the same rule as a
+// cookie-authenticated write: same-origin fetch metadata, the gateway's own origin, or an origin
+// the operator listed exactly. Other localhost ports and wildcard patterns name no trusted page
+// (the development UI reaches the gateway through its own origin's proxy). A client that sends no
+// fetch metadata is not a browser sent here by another page.
 func TestFlowStart_OnlyTheAuthenticationPageMayStartAFlow(t *testing.T) {
 	h, _ := newOpenAPITestHandler(t)
 	vk := "vk-1"
@@ -275,12 +277,13 @@ func TestFlowStart_OnlyTheAuthenticationPageMayStartAFlow(t *testing.T) {
 	h.store.OAuthProvider = newTestOAuthProvider(t, h.store.ConfigStore, &mockLogger{})
 	// The bare "*" is the default and names nobody, so it does not make an origin trusted here.
 	libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) {
-		s.AllowedOrigins = []string{"*", "https://console.example.com"}
+		s.AllowedOrigins = []string{"*", "https://console.example.com", "https://*.corp.example"}
 	})
 	sessions := newMCPSessionsHandler(t, h.store, &evictionLog{})
 	start := func(headers map[string]string) *fasthttp.RequestCtx {
 		var req fasthttp.Request
 		req.Header.SetMethod(fasthttp.MethodGet)
+		req.Header.SetHost("localhost:8080")
 		for name, value := range headers {
 			req.Header.Set(name, value)
 		}
@@ -291,13 +294,17 @@ func TestFlowStart_OnlyTheAuthenticationPageMayStartAFlow(t *testing.T) {
 	}
 
 	for name, headers := range map[string]map[string]string{
-		"a link on another site":               {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"},
-		"the address typed or bookmarked":      {"Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "navigate"},
-		"a navigation from Bifrost's own page": {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate"},
-		"a form posted from a named origin":    {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Origin": "https://console.example.com"},
-		"a fetch from an origin nobody named":  {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "cors", "Origin": "https://evil.example.com"},
-		"an image or script on another site":   {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "no-cors"},
-		"a sibling site without an origin":     {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "no-cors"},
+		"a link on another site":                   {"Sec-Fetch-Site": fetchSiteOtherSite, "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"},
+		"the address typed or bookmarked":          {"Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "navigate"},
+		"a navigation from Bifrost's own page":     {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate"},
+		"a form posted from a named origin":        {"Sec-Fetch-Site": fetchSiteOtherSite, "Sec-Fetch-Mode": "navigate", "Origin": "https://console.example.com"},
+		"a fetch from an origin nobody named":      {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "cors", "Origin": "https://other.example.com"},
+		"an image or script on another site":       {"Sec-Fetch-Site": fetchSiteOtherSite, "Sec-Fetch-Mode": "no-cors"},
+		"a sibling site without an origin":         {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "no-cors"},
+		"a page on another localhost port":         {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "cors", "Origin": "http://localhost:3000"},
+		"an origin only a wildcard pattern covers": {"Sec-Fetch-Site": fetchSiteOtherSite, "Sec-Fetch-Mode": "cors", "Origin": "https://wiki.corp.example"},
+		"an opaque origin":                         {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "Origin": "null"},
+		"a user-typed request without an origin":   {"Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "cors"},
 	} {
 		ctx := start(headers)
 		assert.Equal(t, fasthttp.StatusForbidden, ctx.Response.StatusCode(), "%s: %s", name, ctx.Response.Body())
@@ -305,14 +312,73 @@ func TestFlowStart_OnlyTheAuthenticationPageMayStartAFlow(t *testing.T) {
 	}
 	// The flow in this test is past its expiry, so a request that gets past the check answers 410.
 	for name, headers := range map[string]map[string]string{
-		"the authentication page's fetch":  {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors"},
-		"the development UI on its port":   {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "cors", "Origin": "http://localhost:3000"},
-		"a UI on an origin listed by name": {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors", "Origin": "https://console.example.com"},
-		"a client with no fetch metadata":  {},
+		"the authentication page's fetch":      {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors"},
+		"the development UI through its proxy": {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "Origin": "http://localhost:3000"},
+		"the gateway's own origin":             {"Sec-Fetch-Mode": "cors", "Origin": "http://localhost:8080"},
+		"a UI on an origin listed by name":     {"Sec-Fetch-Site": fetchSiteOtherSite, "Sec-Fetch-Mode": "cors", "Origin": "https://console.example.com"},
+		"a client with no fetch metadata":      {},
 	} {
 		ctx := start(headers)
 		assert.Equal(t, fasthttp.StatusGone, ctx.Response.StatusCode(), "%s: %s", name, ctx.Response.Body())
 	}
+}
+
+// TestFlowStart_RoutedRefusalLeavesTheBrowserBindingAlone drives GET
+// /api/oauth/per-user/flows/{id}/start through the router with a live pending flow. A start the
+// cookie write rule refuses (another localhost port here) must answer 403 before the flow's
+// browser binding changes and must set no cookie; the same start from the gateway's own origin
+// binds the browser and sets the binding cookie.
+func TestFlowStart_RoutedRefusalLeavesTheBrowserBindingAlone(t *testing.T) {
+	h, _ := newOpenAPITestHandler(t)
+	ctx := context.Background()
+	store := h.store.ConfigStore
+	require.NoError(t, store.CreateOauthConfig(ctx, &tables.TableOauthConfig{
+		ID: "cfg-routed", ClientID: schemas.NewSecretVar("client"), AuthorizeURL: "https://auth.example.com/authorize", TokenURL: "https://auth.example.com/token",
+		RedirectURI: "http://localhost:8080/api/oauth/callback", Status: "pending",
+	}))
+	vk := "vk-1"
+	require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "flow-routed", MCPClientID: "client-1", OauthConfigID: "cfg-routed", State: "state-routed", CodeVerifier: "verifier",
+		RedirectURI: "http://localhost:8080/api/oauth/callback", VirtualKeyID: &vk, FlowMode: "vk", Status: "pending", ExpiresAt: time.Now().Add(10 * time.Minute),
+	}))
+	h.store.OAuthProvider = newTestOAuthProvider(t, store, &mockLogger{})
+	r := router.New()
+	newMCPSessionsHandler(t, h.store, &evictionLog{}).RegisterRoutes(r)
+
+	start := func(origin, site string) *fasthttp.RequestCtx {
+		var req fasthttp.Request
+		req.Header.SetMethod(fasthttp.MethodGet)
+		req.SetRequestURI("/api/oauth/per-user/flows/flow-routed/start")
+		req.Header.SetHost("localhost:8080")
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Sec-Fetch-Mode", "cors")
+		req.Header.Set("Sec-Fetch-Site", site)
+		rc := initCtx(&req)
+		r.Handler(rc)
+		return rc
+	}
+	binding := func() string {
+		flow, err := store.GetOauthUserSessionByID(ctx, "flow-routed")
+		require.NoError(t, err)
+		require.NotNil(t, flow)
+		return flow.BrowserBindingHash
+	}
+
+	refused := start("http://localhost:5173", "same-site")
+	assert.Equal(t, fasthttp.StatusForbidden, refused.Response.StatusCode(), string(refused.Response.Body()))
+	assert.Empty(t, refused.Response.Header.Peek("Set-Cookie"), "a refused start sets no cookie")
+	assert.Empty(t, binding(), "a refused start leaves the flow's browser binding unset")
+
+	allowed := start("http://localhost:8080", "same-origin")
+	require.Equal(t, fasthttp.StatusOK, allowed.Response.StatusCode(), string(allowed.Response.Body()))
+	assert.NotEmpty(t, binding(), "the page's own start binds the browser")
+	seen := false
+	allowed.Response.Header.VisitAllCookie(func(key, _ []byte) {
+		if strings.HasPrefix(string(key), oauthFlowCookiePrefix) {
+			seen = true
+		}
+	})
+	assert.True(t, seen, "the page's own start sets the binding cookie")
 }
 
 // evictionLog records every cache eviction a handler asks for, one line per call.

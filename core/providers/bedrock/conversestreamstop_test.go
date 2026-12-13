@@ -2,6 +2,7 @@ package bedrock
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic"
@@ -409,5 +410,46 @@ func BenchmarkConverseStreamEndTurn(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		driveConverseStopStream(b, `{"stopReason":"end_turn"}`)
+	}
+}
+
+// TestConverseStreamMetadataCarriesMetrics asserts the closing metadata event always
+// carries metrics.latencyMs, which the ConverseStream contract marks as required.
+func TestConverseStreamMetadataCarriesMetrics(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		eventType schemas.ResponsesStreamResponseType
+		latency   int64
+		want      string
+	}{
+		{"completed with latency", schemas.ResponsesStreamResponseTypeCompleted, 607, `"metrics":{"latencyMs":607}`},
+		{"incomplete with latency", schemas.ResponsesStreamResponseTypeIncomplete, 42, `"metrics":{"latencyMs":42}`},
+		{"completed without latency", schemas.ResponsesStreamResponseTypeCompleted, 0, `"metrics":{"latencyMs":0}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := encodeConverseStream(t, []*schemas.BifrostResponsesStreamResponse{{
+				Type: tc.eventType,
+				Response: &schemas.BifrostResponsesResponse{
+					Usage: &schemas.ResponsesResponseUsage{InputTokens: 4, OutputTokens: 46, TotalTokens: 50},
+				},
+				ExtraFields: schemas.BifrostResponseExtraFields{Latency: tc.latency},
+			}})
+			var metadata string
+			for _, event := range events {
+				if event.EventType == "metadata" {
+					data, err := sonic.Marshal(event.Payload)
+					if err != nil {
+						t.Fatalf("marshal metadata payload: %v", err)
+					}
+					metadata = string(data)
+				}
+			}
+			if metadata == "" {
+				t.Fatalf("no metadata event emitted; got %v", encodedEventTypes(events))
+			}
+			if !strings.Contains(metadata, tc.want) {
+				t.Fatalf("metadata payload %s missing %s", metadata, tc.want)
+			}
+		})
 	}
 }

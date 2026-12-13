@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "Klassifikator für den automatischen Modus",
 		"title": "Anbieter",
 		"configuredProviders": "Konfigurierte Anbieter",
 		"selectProvider": "Wähle einen Anbieter aus",
@@ -922,7 +923,8 @@
 			"modeAllDefault": "Alle Routen (Standard)",
 			"modeOff": "Aus",
 			"modeAllDescription": "Alle Routen werden weitergeleitet.",
-			"modeCustomDescription": "Nur Routen, die einer Regel entsprechen, werden weitergeleitet.",
+			"modeAllDescriptionBuiltIn": "Jede Route wird an Aufrufer ohne virtuellen Schlüssel weitergeleitet. Virtuelle Schlüssel erreichen nur Inferenz-Routen, sofern Sie unter Benutzerdefiniert keine Routen auflisten. Nur die Codex-Routen, die mit dem eigenen ChatGPT-Anmeldetoken des Aufrufers gesendet werden, sind nicht eingeschränkt.",
+			"modeCustomDescription": "Nur Routen, die einer Regel entsprechen, werden weitergeleitet. Die Liste gilt für jeden Aufrufer, mit oder ohne virtuellen Schlüssel, nehmen Sie daher auch die Inferenzrouten Ihrer Clients auf. Nur die Codex-Routen, die mit dem eigenen ChatGPT-Anmeldetoken eines Aufrufers gesendet werden, werden nicht mit der Liste abgeglichen.",
 			"modeOffDescription": "Durchleitungsanfragen an diesen Anbieter werden abgewiesen.",
 			"modeOffDescriptionCustom": "Durchleitungsanfragen, die diesen Anbieter angeben, werden abgewiesen.",
 			"anyMethod": "Beliebige Methode",
@@ -934,7 +936,8 @@
 			"endpointHint": "Clients rufen <code>{{path}}</code> auf.",
 			"endpointHintWithHeader": "Clients rufen <code>{{path}}</code> mit dem Header <code>{{header}}</code> auf.",
 			"allowedRoutes": "Zulässige Routen",
-			"allRoutesWarning": "Jeder Anbieterendpunkt, einschließlich Verwaltungs-APIs wie Dateien, Batches und Fine-Tuning, ist mit jedem virtuellen Schlüssel erreichbar.",
+			"allRoutesWarning": "Aufrufer ohne virtuellen Schlüssel erreichen jeden Anbieter-Endpunkt, einschließlich Verwaltungs-APIs wie Dateien, Batches und Fine-Tuning. Virtuelle Schlüssel erreichen nur Inferenz-Routen; um ihnen weitere Routen freizugeben, wählen Sie Benutzerdefiniert und listen Sie diese auf. Nur die Codex-Routen, die mit dem eigenen ChatGPT-Anmeldetoken des Aufrufers gesendet werden, sind nicht eingeschränkt.",
+			"everyRouteRuleWarning": "Eine Regel für /** ohne Methoden leitet jede Route an jeden Aufrufer weiter, auch an virtuelle Schlüssel: Dateien, Batches, Fine-Tuning und andere Verwaltungs-APIs sind mit den Schlüsseln des Anbieters erreichbar.",
 			"pathsHelp": "Pfade beziehen sich auf den Teil nach dem Routenpräfix. <code>*</code> passt innerhalb eines Segments; ein abschließendes <code>/**</code> passt auf diesen Pfad und alle darunterliegenden Pfade. Ohne Methoden gilt jede Methode.",
 			"pathsHelpVersioned": "Pfade beziehen sich auf den Teil nach dem Routenpräfix, beginnend mit der API-Version. <code>*</code> passt innerhalb eines Segments; ein abschließendes <code>/**</code> passt auf diesen Pfad und alle darunterliegenden Pfade. Ohne Methoden gilt jede Methode.",
 			"methods": "Methoden",

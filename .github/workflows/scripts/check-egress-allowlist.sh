@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Two guards on harden-runner egress allowlists:
+# Three guards on harden-runner egress allowlists:
 #
 #   1. every job that runs apt-get under `egress-policy: block` allowlists the
 #      Ubuntu APT hosts it will need;
 #   2. every job that runs the provider harness allowlists each external host
 #      the harness will dial - see the second python block for why that is not
-#      the same set as "the hosts the collection sends requests to".
+#      the same set as "the hosts the collection sends requests to";
+#   3. every job that signs with cosign allowlists the Sigstore hosts.
 #
 # harden-runner's `egress-policy: block` drops every destination absent from
 # `allowed-endpoints`, so a job that shells out to `apt-get update` fails at the
@@ -28,6 +29,8 @@ WORKFLOW_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${WORKFLOW_DIR}/../.." && pwd)"
 export REPO_ROOT
 
+# Every guard runs, whatever the others found; the exit status is the worst.
+STATUS=0
 if [[ $# -gt 0 ]]; then
   FILES=("$@")
 else
@@ -35,7 +38,7 @@ else
   while IFS= read -r f; do FILES+=("$f"); done < <(find "${WORKFLOW_DIR}" -maxdepth 1 -name '*.yml' -o -maxdepth 1 -name '*.yaml' | sort)
 fi
 
-python3 - "${FILES[@]}" <<'PY'
+python3 - "${FILES[@]}" <<'PY' || STATUS=1
 import sys
 import yaml
 
@@ -164,7 +167,7 @@ PY
 # provider fetches, which depends on per-provider API shape and would silently
 # get it wrong. Forcing a human to say which one it is cannot.
 
-python3 - "${FILES[@]}" <<'PY'
+python3 - "${FILES[@]}" <<'PY' || STATUS=1
 import json
 import os
 import re
@@ -346,11 +349,46 @@ def credential_dicts(node):
     return found
 
 
+def decoded(node):
+    """A parsed JSON value with every string that is itself a JSON object or array replaced
+    by what it parses to (auth_credentials holds a credential JSON as a string), so a
+    credential reads the same however its text is spaced or escaped."""
+    if isinstance(node, dict):
+        return {k: decoded(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [decoded(v) for v in node]
+    if isinstance(node, str) and node.lstrip()[:1] in ("{", "["):
+        try:
+            return decoded(json.loads(node))
+        except ValueError:
+            return node
+    return node
+
+
+def model_entry_matches(entry, model):
+    """Whether a key's models entry matches a model name, as schemas.MatchEntry does: a
+    case-insensitive exact match, or a full case-insensitive match of a "regex:" pattern.
+    The gateway matches with RE2, so a pattern Python cannot read the same way counts as a
+    match and its key is never dropped: one Python cannot compile, and one with a POSIX
+    bracket class ("[:"), which Python compiles to something else."""
+    if not isinstance(entry, str) or not entry.startswith("regex:"):
+        return str(entry).lower() == model.lower()
+    if "[:" in entry:
+        return True
+    try:
+        return re.fullmatch(entry[len("regex:"):], model, re.IGNORECASE) is not None
+    except re.error:
+        return True
+
+
 def key_serves(key, models):
-    """Whether a seeded key can serve one of the selected models: "*", the model, or one of
-    its aliases. Every key serves when models is empty (no selection)."""
+    """Whether a seeded key can serve one of the selected models: "*", an entry that matches
+    the model (model_entry_matches), or one of its aliases. Every key serves when models is
+    empty (no selection)."""
     allowed = key.get("models") or ["*"]
-    return not models or "*" in allowed or bool(models & (set(allowed) | set(key.get("aliases") or {})))
+    if not models or "*" in allowed or models & set(key.get("aliases") or {}):
+        return True
+    return any(model_entry_matches(entry, model) for entry in allowed for model in models)
 
 
 def credential_units(text, selected_models=None):
@@ -369,7 +407,7 @@ def credential_units(text, selected_models=None):
         return [text]
     if isinstance(doc, dict) and isinstance(doc.get("providers"), dict):
         return [
-            json.dumps(key)
+            json.dumps(decoded(key))
             for provider, entry in doc["providers"].items()
             for key in (entry or {}).get("keys") or []
             if selected_models is None or key_serves(key, selected_models.get(provider))
@@ -377,7 +415,7 @@ def credential_units(text, selected_models=None):
     if not isinstance(doc, dict) or "item" not in doc:
         return [text]
     variables = collection_variables(doc)
-    units = [json.dumps(resolve_variables(value, variables)) for value in variables.values()]
+    units = [json.dumps(decoded(resolve_variables(value, variables))) for value in variables.values()]
 
     def walk(node):
         if isinstance(node, list):
@@ -392,7 +430,7 @@ def credential_units(text, selected_models=None):
                     credentials = credential_dicts(json.loads(raw))
                 except ValueError:
                     credentials = []
-                units.extend(json.dumps(c) for c in credentials)
+                units.extend(json.dumps(decoded(c)) for c in credentials)
                 if not credentials:
                     units.append(resolve_variables(json.dumps(request), variables))
             for event in node.get("event") or []:
@@ -477,6 +515,9 @@ SCRIPT_COMMENT_LINE = re.compile(r"^\s*(//|/\*|\*)")
 ASSERTION_CALL = re.compile(r"\bpm\.(expect|test)\(")
 STRING_LITERAL = re.compile(r"""\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)""")
 CHAINED_MEMBER = re.compile(r"\s*\.\s*[A-Za-z_$][\w$]*")
+# A request a script sends: pm.sendRequest, the harness wrapper the augmenter rewrites it to,
+# and fetch.
+FETCH_CALL = re.compile(r"(?:\bpm\.sendRequest|\b__bfSend|\bfetch)\(")
 
 
 def call_end(text, start):
@@ -502,11 +543,62 @@ def call_end(text, start):
     return len(text)
 
 
+def string_free(text, strings=True):
+    """text with the inside of every string literal and every /* */ and // comment blanked,
+    quotes read as call_end reads them, so a search of it finds only what is code. A ${...}
+    substitution of a template literal is code and stays, with its own strings blanked; a
+    comment marker inside a string is part of the string. Offsets match text. With
+    strings=False only the comments are blanked and the string literals stay."""
+    out, quote, i = list(text), None, 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = None
+            elif quote == "`" and text.startswith("${", i):
+                end = call_end(text.replace("{", "(").replace("}", ")"), i + 1)
+                out[i + 2:end - 1] = string_free(text[i + 2:end - 1], strings)
+                i = end - 1
+            else:
+                out[i] = " " if strings else ch
+                if ch == "\\" and i + 1 < len(text):
+                    i += 1
+                    out[i] = " " if strings else text[i]
+        elif ch in "\"'`":
+            quote = ch
+        elif text.startswith(("/*", "//"), i):
+            end = text.find("*/", i + 2) + 2 if text[i + 1] == "*" else text.find("\n", i)
+            end = len(text) if end < i + 2 else end
+            out[i:end] = " " * (end - i)
+            i = end - 1
+        i += 1
+    return "".join(out)
+
+
+def fetch_calls(text):
+    """The request calls inside text (FETCH_CALL), each with its arguments read through
+    without_assertions: what an assertion's arguments run before the assertion does. A call
+    written inside a string literal is a value, not a call, and a comment inside a call is
+    not part of what it sends."""
+    code, out, pos = string_free(text), [], 0
+    while True:
+        m = FETCH_CALL.search(code, pos)
+        if m is None:
+            return " ".join(out)
+        pos = call_end(text, m.end() - 1)
+        out.append(without_assertions(string_free(text[m.start():pos], strings=False)))
+
+
 def executable_script(lines):
     """A script's text without what only names a host: comment lines, each pm.expect(...)
     call with the matcher chain after it, and the name argument of each pm.test(...). The
-    rest stays, so a fetch on the line of an assertion, or inside a test callback, counts."""
-    text = "\n".join(line for line in lines if isinstance(line, str) and not SCRIPT_COMMENT_LINE.search(line))
+    rest stays, so a fetch on the line of an assertion, inside a test callback, or evaluated
+    in an assertion's arguments counts."""
+    return without_assertions("\n".join(line for line in lines if isinstance(line, str) and not SCRIPT_COMMENT_LINE.search(line)))
+
+
+def without_assertions(text):
+    """text with each assertion reduced to the requests its arguments send; see executable_script."""
     out, pos = [], 0
     while True:
         m = ASSERTION_CALL.search(text, pos)
@@ -518,6 +610,7 @@ def executable_script(lines):
             pos = name.end() if name else m.end()
             continue
         pos = call_end(text, m.end() - 1)
+        out.append(fetch_calls(text[m.end():pos]))
         while True:
             member = CHAINED_MEMBER.match(text, pos)
             if member is None:
@@ -571,7 +664,10 @@ def always_dialled(raw):
         url = request_url(node.get("request"), variables)
         if url:
             url = url.strip()
-            add(url if re.match(r"https?://", url) else "http://" + url, authority_only=True)
+            url = url if re.match(r"https?://", url) else "http://" + url
+            # An authority still templated anywhere (its port included) is unknown.
+            if "{{" not in re.match(r"https?://([^/?#]*)", url).group(1):
+                add(url, authority_only=True)
         for event in node.get("event") or []:
             script = (event or {}).get("script") or {}
             lines = script.get("exec") or []
@@ -863,7 +959,7 @@ PY
 # Jobs that hold keys for other reasons (release, plugin, docker-image tests)
 # dial only the providers they use, so they are not held to every default host.
 
-python3 - "${FILES[@]}" <<'PY'
+python3 - "${FILES[@]}" <<'PY' || STATUS=1
 import os
 import re
 import sys
@@ -954,3 +1050,47 @@ if failures:
 
 print(f"OK: all {checked} provider-suite blocked-egress job(s) allowlist their providers' default hosts.")
 PY
+
+# ---------------------------------------------------------------------------
+# 3. Sigstore hosts
+# ---------------------------------------------------------------------------
+# Keyless cosign signing asks Fulcio for a certificate, records the signature
+# in Rekor and reads the trust root from the TUF CDN. Under egress-policy: block
+# a job missing any of them fails at signing time, which only a release shows.
+python3 - "${FILES[@]}" <<'PY' || STATUS=1
+import re, sys
+import yaml
+
+SIGSTORE_HOSTS = ("fulcio.sigstore.dev:443", "rekor.sigstore.dev:443", "tuf-repo-cdn.sigstore.dev:443")
+COSIGN_RUN = re.compile(r"(^|[\s/;&|(])cosign\s+(sign|verify|attest)")
+SIGNING_SCRIPTS = ("sign-helm-chart.sh", "sign-docker-image.sh", "release-manifest.sh sign")
+
+failures, checked = [], 0
+for path in sys.argv[1:]:
+    with open(path) as fh:
+        doc = yaml.safe_load(fh) or {}
+    for job_name, job in (doc.get("jobs") or {}).items():
+        steps = [s for s in (job or {}).get("steps") or [] if isinstance(s, dict)]
+        runs = [s.get("run") or "" for s in steps]
+        signs = (any("sigstore/cosign-installer" in (s.get("uses") or "") for s in steps)
+                 or any(COSIGN_RUN.search(r) or any(x in r for x in SIGNING_SCRIPTS) for r in runs))
+        harden = next((s for s in steps if "step-security/harden-runner" in (s.get("uses") or "")), None)
+        if not signs or harden is None:
+            continue
+        with_block = harden.get("with") or {}
+        if str(with_block.get("egress-policy", "")).strip() != "block":
+            continue
+        checked += 1
+        allowed = set((with_block.get("allowed-endpoints") or "").split())
+        missing = [h for h in SIGSTORE_HOSTS if h not in allowed]
+        if missing:
+            failures.append((path, job_name, missing))
+
+for path, job_name, missing in failures:
+    print(f"FAIL {path} :: job '{job_name}' signs with cosign under egress-policy: block "
+          f"but omits {', '.join(missing)}", file=sys.stderr)
+if failures:
+    sys.exit(1)
+print(f"OK: all {checked} signing blocked-egress job(s) allowlist the Sigstore hosts.")
+PY
+exit "$STATUS"

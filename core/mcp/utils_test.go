@@ -1330,6 +1330,61 @@ func TestInProcessUpstreamProgressIsRelayed(t *testing.T) {
 	assert.Equal(t, []step{{1, 2}}, reported)
 }
 
+// A per-call HTTP upstream's progress reaches the caller that sent a reporter, and a call without
+// one does not ask the upstream for progress.
+func TestPerCallUpstreamProgressIsRelayed(t *testing.T) {
+	upstream := server.NewMCPServer("percall", "1.0.0", server.WithToolCapabilities(true))
+	upstream.AddTool(mcp.NewTool("work"), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if req.Params.Meta == nil || req.Params.Meta.ProgressToken == nil {
+			return mcp.NewToolResultText("no token"), nil
+		}
+		for step := 1; step <= 2; step++ {
+			params := map[string]any{"progressToken": req.Params.Meta.ProgressToken, "progress": float64(step), "total": float64(2)}
+			if err := server.ServerFromContext(ctx).SendNotificationToClient(ctx, string(mcp.MethodNotificationProgress), params); err != nil {
+				return nil, err
+			}
+		}
+		return mcp.NewToolResultText("done"), nil
+	})
+	ts := httptest.NewServer(server.NewStreamableHTTPServer(upstream))
+	t.Cleanup(ts.Close)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	config := &schemas.MCPClientConfig{
+		ID: "percall", Name: "percall", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone,
+		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"},
+	}
+	require.NoError(t, addClient(context.Background(), m, config))
+	require.True(t, m.RequiresPerCallConnection(config), "an HTTP client without session stickiness dials per call")
+
+	call := func(ctx context.Context) string {
+		name, callType, id := "percall-work", "function", "call-1"
+		result, bErr := m.ExecuteChatTool(schemas.NewBifrostContext(ctx, schemas.NoDeadline), &schemas.ChatAssistantMessageToolCall{
+			ID: &id, Type: &callType, Function: schemas.ChatAssistantMessageToolCallFunction{Name: &name, Arguments: "{}"},
+		})
+		require.Nil(t, bErr)
+		require.NotNil(t, result)
+		require.NotNil(t, result.Content)
+		require.NotNil(t, result.Content.ContentStr)
+		return *result.Content.ContentStr
+	}
+
+	var mu sync.Mutex
+	var reported []float64
+	withReporter := context.WithValue(context.Background(), schemas.BifrostContextKeyMCPProgressReporter,
+		ProgressReporter(func(_ context.Context, progress float64, _ *float64, _ string) {
+			mu.Lock()
+			defer mu.Unlock()
+			reported = append(reported, progress)
+		}))
+	assert.Equal(t, "done", call(withReporter))
+	mu.Lock()
+	assert.Equal(t, []float64{1, 2}, reported)
+	mu.Unlock()
+
+	assert.Equal(t, "no token", call(context.Background()), "a call without a reporter asks for no progress")
+}
+
 // progressNumber reads every Go number an in-process server may send, named types included, as both
 // progress and total, and nothing that is not a number.
 func TestProgressNumber(t *testing.T) {

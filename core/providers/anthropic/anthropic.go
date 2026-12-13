@@ -1902,6 +1902,12 @@ func HandleAnthropicResponsesStream(
 		// a custom provider aliasing Bedrock behaves the same.
 		var invokeGuardrailAction string
 		var invokeGuardrailTrace json.RawMessage
+		// A frame that makes no chunk (message_delta off the Anthropic routes) is held for a later one.
+		// On the Anthropic routes a chunk's raw is echoed to the client as one SSE event, so nothing is
+		// held there.
+		captureRaw := providerUtils.ShouldSendBackRawResponse(ctx, sendBackRawResponse)
+		holdRaw := captureRaw && ctx.Value(schemas.BifrostContextKeyIntegrationType) != "anthropic"
+		held := providerUtils.HeldStreamRaw{Format: schemas.RawResponseFormatAnthropicMessagesStreamEvent}
 
 		for {
 			// If context was cancelled/timed out, let defer handle it
@@ -2042,6 +2048,7 @@ func HandleAnthropicResponsesStream(
 					break
 				}
 			}
+			rawAttached := false
 			// Handle each response in the slice
 			for i, response := range responses {
 				if response != nil {
@@ -2059,9 +2066,18 @@ func HandleAnthropicResponsesStream(
 					lastChunkTime = time.Now()
 					chunkIndex++
 
-					if providerUtils.ShouldSendBackRawResponse(ctx, sendBackRawResponse) && i == rawIdx {
-						response.ExtraFields.RawResponse = eventData
-						response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatAnthropicMessagesStreamEvent
+					if captureRaw {
+						switch {
+						case i == rawIdx:
+							response.ExtraFields.RawResponse = eventData
+							response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatAnthropicMessagesStreamEvent
+							rawAttached = true
+							// The stream's last event takes the held ones ahead of its own.
+							held.Attach(&response.ExtraFields, isLastChunk)
+						case i < rawIdx:
+							// Only responses ahead of this event's own frame take held ones, keeping the record in order.
+							held.Attach(&response.ExtraFields, false)
+						}
 					}
 
 					// Carry safeguard_results (Claude Code auto-mode classifier) so the
@@ -2107,6 +2123,9 @@ func HandleAnthropicResponsesStream(
 					}
 					providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, nil, response, nil, nil, nil), responseChan, postHookSpanFinalizer)
 				}
+			}
+			if holdRaw && !rawAttached {
+				held.Hold(eventData)
 			}
 
 		}

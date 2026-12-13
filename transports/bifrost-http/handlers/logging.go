@@ -996,6 +996,11 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 			filters.MissingCostOnly = val
 		}
 	}
+	if classifierOnly := string(ctx.QueryArgs().Peek("safeguard_classifier_only")); classifierOnly != "" {
+		if val, err := strconv.ParseBool(classifierOnly); err == nil {
+			filters.SafeguardClassifierOnly = val
+		}
+	}
 	if cacheHitTypes := string(ctx.QueryArgs().Peek("cache_hit_types")); cacheHitTypes != "" {
 		filters.CacheHitTypes = parseCommaSeparated(cacheHitTypes)
 	}
@@ -1204,6 +1209,7 @@ var logSearchStrictParams = []struct {
 	{"min_tokens", func(v string) error { _, err := strconv.Atoi(v); return err }},
 	{"max_tokens", func(v string) error { _, err := strconv.Atoi(v); return err }},
 	{"missing_cost_only", func(v string) error { _, err := strconv.ParseBool(v); return err }},
+	{"safeguard_classifier_only", func(v string) error { _, err := strconv.ParseBool(v); return err }},
 	// ResolvePeriod returns a nil start only for a period it does not recognise; an
 	// unknown timezone falls back to UTC instead, so it is not checked here.
 	{"period", func(v string) error {
@@ -1242,7 +1248,7 @@ var logSearchParams = map[string]bool{
 	"topic_ids": true, "routing_engine_used": true, "stop_reasons": true, "user_agents": true,
 	"apps": true, "session_id": true, "start_time": true, "end_time": true, "period": true,
 	"timezone": true, "min_latency": true, "max_latency": true, "min_tokens": true,
-	"max_tokens": true, "min_cost": true, "max_cost": true, "missing_cost_only": true,
+	"max_tokens": true, "min_cost": true, "max_cost": true, "missing_cost_only": true, "safeguard_classifier_only": true,
 	"cache_hit_types": true, "content_search": true, "request_id": true,
 	"roots_only": true, "group_sessions": true, "fallback_hops_only": true,
 }
@@ -1518,6 +1524,11 @@ func (h *LoggingHandler) getLogsStats(ctx *fasthttp.RequestCtx) {
 	if missingCost := string(ctx.QueryArgs().Peek("missing_cost_only")); missingCost != "" {
 		if val, err := strconv.ParseBool(missingCost); err == nil {
 			filters.MissingCostOnly = val
+		}
+	}
+	if classifierOnly := string(ctx.QueryArgs().Peek("safeguard_classifier_only")); classifierOnly != "" {
+		if val, err := strconv.ParseBool(classifierOnly); err == nil {
+			filters.SafeguardClassifierOnly = val
 		}
 	}
 	if cacheHitTypes := string(ctx.QueryArgs().Peek("cache_hit_types")); cacheHitTypes != "" {
@@ -1848,6 +1859,11 @@ func parseHistogramFilters(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
 	if missingCost := string(ctx.QueryArgs().Peek("missing_cost_only")); missingCost != "" {
 		if val, err := strconv.ParseBool(missingCost); err == nil {
 			filters.MissingCostOnly = val
+		}
+	}
+	if classifierOnly := string(ctx.QueryArgs().Peek("safeguard_classifier_only")); classifierOnly != "" {
+		if val, err := strconv.ParseBool(classifierOnly); err == nil {
+			filters.SafeguardClassifierOnly = val
 		}
 	}
 	if cacheHitTypes := string(ctx.QueryArgs().Peek("cache_hit_types")); cacheHitTypes != "" {

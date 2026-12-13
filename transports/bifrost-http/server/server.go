@@ -1340,14 +1340,15 @@ func (s *BifrostHTTPServer) GetGovernanceData(ctx context.Context) *governance.G
 // VirtualKeyID answers the async job executor's key lookups: it returns the ID of the loaded key
 // whose value, or previous value during a rotation's grace period, is value, resolving it the way
 // governance resolves a key presented on a request. It reports false when the governance plugin is
-// not loaded or no loaded key has the value.
+// not loaded, no loaded key has the value, or the key is inactive or expired: job reads run no
+// governance hook, so this lookup is the only place a deactivated key is refused a stored result.
 func (s *BifrostHTTPServer) VirtualKeyID(ctx context.Context, value string) (string, bool) {
 	governancePlugin, err := lib.FindPluginAs[governance.BaseGovernancePlugin](s.Config, s.getGovernancePluginName())
 	if err != nil || governancePlugin == nil {
 		return "", false
 	}
 	vk, ok := governancePlugin.GetGovernanceStore().GetVirtualKey(ctx, value)
-	if !ok || vk == nil {
+	if !ok || vk == nil || !vk.Active || vk.IsExpiredAt(time.Now()) {
 		return "", false
 	}
 	return vk.ID, true
@@ -1623,6 +1624,11 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 		return err
 	}
 	config := s.Config.ClientSettings()
+	// The auth middleware's copy of allowed_origins gates browser requests (cookie-session
+	// writes, the open management API), so it follows the record before the slower steps below.
+	if s.AuthMiddleware != nil {
+		s.AuthMiddleware.UpdateAllowedOrigins(config.AllowedOrigins)
+	}
 	if s.LogsCleaner != nil {
 		s.LogsCleaner.UpdateRetentionDays(config.LogRetentionDays)
 	}
@@ -1646,7 +1652,6 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 	// Reloading whitelisted routes from the client config
 	if s.AuthMiddleware != nil {
 		s.AuthMiddleware.UpdateWhitelistedRoutes(config.WhitelistedRoutes)
-		s.AuthMiddleware.UpdateAllowedOrigins(config.AllowedOrigins)
 		s.AuthMiddleware.UpdateTempTokenAuthEnabled(config.MCPEnableTempTokenAuth)
 	}
 	// Refresh the CORS middleware's immutable snapshot so its requests pick up the
@@ -3197,6 +3202,9 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 		s.Config.OAuthProvider.SetCredentialsRotatedHook(dropStaleMCPOAuthState(managers))
 	}
 	if h, ok := CreateHandler(handlers.NewConfigHandler(managers, s.Config)); ok {
+		if s.WebSocketHandler != nil {
+			h.SetDashboardSockets(s.WebSocketHandler)
+		}
 		h.RegisterRoutes(s.Router, middlewares...)
 	}
 	if h, ok := CreateHandler(handlers.NewPluginsHandler(managers, s.Config.ConfigStore)); ok {
@@ -3205,6 +3213,9 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	if h, ok := CreateHandler(handlers.NewSessionHandler(s.Config.ConfigStore, s.WSTicketStore, s.Config.LiveStore)); ok {
 		if s.setupLockInstalled && s.AuthMiddleware != nil {
 			h.SetSetupLock(s.AuthMiddleware)
+		}
+		if s.WebSocketHandler != nil {
+			h.SetDashboardSockets(s.WebSocketHandler)
 		}
 		h.RegisterRoutes(s.Router, middlewares...)
 	}

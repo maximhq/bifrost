@@ -239,6 +239,14 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	if routedModel != "" {
 		model = routedModel
 	}
+	// Third admission question, on the routed target: a key not granted this provider or model is
+	// refused on the HTTP request, before the upgrade and before an upstream session opens on the
+	// operator's key that every turn would then refuse.
+	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, providerKey, model); modelErr != nil {
+		preReqCancel()
+		SendBifrostError(ctx, modelErr)
+		return
+	}
 	preReqCancel()
 
 	provider := h.client.GetProviderByKey(providerKey)
@@ -380,6 +388,13 @@ func (h *WSRealtimeHandler) runBootstrappedRealtimeSession(
 	providerKey, model, _ = preReq.GetRequestFields()
 	if providerKey == "" || strings.TrimSpace(model) == "" {
 		clientConn.writeRealtimeError(newRealtimeWireBifrostError(400, "invalid_request_error", fmt.Sprintf("no provider could be resolved for model %q (set as provider/model or configure the model catalog)", model)))
+		preReqCancel()
+		return
+	}
+	// Third admission question, on the routed target, still before the session slot and the
+	// upstream connection: a key not granted this provider or model spends nothing beyond the socket.
+	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, providerKey, model); modelErr != nil {
+		clientConn.writeRealtimeError(modelErr)
 		preReqCancel()
 		return
 	}

@@ -252,6 +252,25 @@ func TestVirtualKeyIDAnswersAsyncJobKeyLookups(t *testing.T) {
 	require.False(t, ok, "an unknown value does not resolve")
 	require.Empty(t, id)
 
+	require.NoError(t, server.Config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-3", Name: "inactive", Value: *schemas.NewSecretVar("sk-bf-inactive"), IsActive: schemas.Ptr(false),
+	}))
+	_, err = server.ReloadVirtualKey(ctx, "vk-3")
+	require.NoError(t, err)
+	id, ok = server.VirtualKeyID(ctx, "sk-bf-inactive")
+	require.False(t, ok, "an inactive key does not resolve, so it can neither submit nor read async jobs")
+	require.Empty(t, id)
+
+	expiredAt := now.Add(-time.Minute)
+	require.NoError(t, server.Config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-4", Name: "expired", Value: *schemas.NewSecretVar("sk-bf-expired"), IsActive: schemas.Ptr(true), ExpiresAt: &expiredAt,
+	}))
+	_, err = server.ReloadVirtualKey(ctx, "vk-4")
+	require.NoError(t, err)
+	id, ok = server.VirtualKeyID(ctx, "sk-bf-expired")
+	require.False(t, ok, "an expired key does not resolve, so it can neither submit nor read async jobs")
+	require.Empty(t, id)
+
 	server.Config.BasePlugins.Store(&[]schemas.BasePlugin{})
 	id, ok = server.VirtualKeyID(ctx, "sk-bf-app")
 	require.False(t, ok, "nothing resolves once the governance plugin is not loaded")
