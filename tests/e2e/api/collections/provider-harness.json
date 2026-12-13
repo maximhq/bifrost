@@ -392358,6 +392358,319 @@
           ]
         }
       ]
+    },
+    {
+      "name": "451. AssetFeed provider (assetfeed provider)",
+      "description": "AssetFeed is reached through the OpenAI and Cohere shaped endpoints under one base URL: embeddings, rerank and the OCR model on chat completions. Model ids carry the assetfeed/ prefix upstream, which the provider keeps (assetfeed/assetfeed-embed-v1). input_type is an AssetFeed field that reaches the upstream only when x-bf-passthrough-extra-params is true, and the case without the header pins that it is dropped. AssetFeed has no streaming, text completions or Responses API, so the text completion case pins the unsupported-operation refusal (400 before any upstream call). The large-payload path that streams the body is pinned by a Go test, because the body must be larger than the gateway's large-payload threshold.",
+      "item": [
+        {
+          "name": "/v1/embeddings - dimensions 512 returns one 512-wide vector - assetfeed/assetfeed-embed-v1",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('one 512-wide vector served by assetfeed', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.data.length, 'wrong vector count: ' + pm.response.text().slice(0, 500)).to.eql(1);",
+                  "  pm.expect(j.data[0].embedding.length, 'wrong dimensions').to.eql(512);",
+                  "  pm.expect(j.extra_fields.provider).to.eql('assetfeed');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/embeddings",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "embeddings"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"assetfeed/assetfeed-embed-v1\",\n  \"input\": \"central bank raises rates\",\n  \"dimensions\": 512\n}"
+            }
+          }
+        },
+        {
+          "name": "/v1/embeddings - input_type reaches AssetFeed with the passthrough header - assetfeed/assetfeed-embed-v1",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('input_type is in the request AssetFeed received', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.data.length, 'wrong vector count').to.eql(1);",
+                  "  pm.expect(j.extra_fields.provider).to.eql('assetfeed');",
+                  "  pm.expect(JSON.stringify(j.extra_fields.raw_request || ''), 'raw_request missing input_type').to.include('input_type');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/embeddings",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "embeddings"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"assetfeed/assetfeed-embed-v1\",\n  \"input\": \"what did the central bank decide?\",\n  \"input_type\": \"query\"\n}"
+            }
+          }
+        },
+        {
+          "name": "/v1/embeddings - input_type is dropped without the passthrough header - assetfeed/assetfeed-embed-v1",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('input_type is not forwarded', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.extra_fields.raw_request, 'raw_request missing').to.exist;",
+                  "  pm.expect(JSON.stringify(j.extra_fields.raw_request), 'input_type was forwarded').to.not.include('input_type');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/embeddings",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "embeddings"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"assetfeed/assetfeed-embed-v1\",\n  \"input\": \"what did the central bank decide?\",\n  \"input_type\": \"query\"\n}"
+            }
+          }
+        },
+        {
+          "name": "/v1/rerank - results come back ranked by score - assetfeed/assetfeed-rerank-v1",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rerank served by assetfeed, sorted by score', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.results.length, 'wrong result count: ' + pm.response.text().slice(0, 500)).to.eql(2);",
+                  "  pm.expect(j.results[0]).to.have.property('index');",
+                  "  pm.expect(j.results[0].relevance_score).to.be.at.least(j.results[1].relevance_score);",
+                  "  pm.expect(j.extra_fields.provider).to.eql('assetfeed');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/rerank",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "rerank"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"assetfeed/assetfeed-rerank-v1\",\n  \"query\": \"What did the central bank decide about rates?\",\n  \"documents\": [\n    \"The weather is sunny today.\",\n    \"The central bank raised interest rates by 25 basis points.\"\n  ],\n  \"top_n\": 2\n}"
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions - OCR reads the text in an image_url part - assetfeed/assetfeed-ocr-v1",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OCR text served by assetfeed with usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.choices[0].message.content, 'empty content: ' + pm.response.text().slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('assetfeed');",
+                  "  pm.expect(j.usage.total_tokens, 'usage missing').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"assetfeed/assetfeed-ocr-v1\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"image_url\",\n          \"image_url\": {\n            \"url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAAAwCAAAAACzwi6yAAADdklEQVR42u2YW0wcVRjHf6fcldACJVIVQsPai4C2lCgRItSm9VIt4aEuQkuCTYwxxISKsZAmPhiMojRVA22MpjSQ2lZDG0ptLOGlppJI5YFaa6DhIo0haFMFljs9fdjZ3VlmdmYyfbAm8z2d/zf//ea339k55+wIyf0dK3AAHUAH0AF0AP8fgNUiOAq96eH6grUxq9a9+MWogatbCPGTv6RLuELf71WR7xv+WPFYbKyr4hcTQqnEO8vyBVJKOXMg3KejajyhXPIN4E1fIZlOugwVzZCnDKuUEuJjaRQs008TFhDTeZDS8NvUxK/1ayB/St8lp1cCCXMWAIfi/ICH4blLkxNnXXDWNmARlHq8w4mX4PkQgK2wHdrMARfz8QHOJ5K3KKWUfyaybskmYCvsuuMTc09Biz7gNlL7odgc8APWZCmA7XDBm3wPrtgDvJNG7HjgylVBli7giKBGbiHylhlgT4T4oUAB/JAVym/iG9UX1wmDZaZrmD1JAZm5nat9er7jknJKmD9l8jhOly28vcMnRkmK9I5mQdhbBy/CLrXeCd16y0AzORtwC1pMAKv6Mz7yiyY5pow6YKM9wCuQo9bZcF3HdmmQvZDyDN03DPk6vow6Ea1Nn2nj8c32AMeISFLr1XBbx3aM8NeAEmg14hvfR90T2nSjW4Y32pziSeKCdBQsal1T3/FCErA7zHiOXx/ftl+THNxRuRDdWmhzL36QuSD9L8RrXd962AvwUCGDl0MXazof37y8UfN1mZ1s+tlt97CQyNSMWg/Ao3ozjFsIIUQXBi0cepejyz/cm31wJvaTniyLe7F2hXsLLqsvVUOXxjWgrhU/G2odvBB0zzIppTwZCbtvSrMw6OCz0KHWbcTlakzN0KuUquX2eevHqM6y+YT204+YG0N3cDqBZE/gSjtUalxLKWT4kn1QZHaakTuVnWQ2lVXXpYUw6GBMJWPvB/aBGuJqtLvNqPcRAcjayPe3rDbw3B+0bLjXE3VtBp82KK9GPHuu8dnDOo+IKPULNwunrAKeJONla06j49bwesj9amDS0/+5Cw5pXf9EszWQ/R1ypZTp6vIzIaY46LuesXselH+V+zucdk7HdQS+VqWfhH5rgBNYBRQmb7eune4c+fuB5E3Fr8T8N3+ahPP6zQF0AB1AB9ABdAAdQAfQAbyf4y59y7pWVu52LgAAAABJRU5ErkJggg==\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            }
+          }
+        },
+        {
+          "name": "/v1/models - listing assetfeed returns its models - assetfeed",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('assetfeed models listed', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.data.length, 'no models: ' + pm.response.text().slice(0, 500)).to.be.above(0);",
+                  "  pm.expect(JSON.stringify(j.data), 'embedding model missing').to.include('assetfeed-embed-v1');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models?provider=assetfeed",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "assetfeed"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] /v1/completions - text completion is refused before any upstream call - assetfeed/assetfeed-ocr-v1",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('unsupported operation is a 400', function () {",
+                  "  pm.expect(pm.response.code, 'wrong status: ' + pm.response.text()).to.eql(400);",
+                  "  pm.expect(pm.response.text()).to.include('is not supported by assetfeed provider');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"assetfeed/assetfeed-ocr-v1\",\n  \"prompt\": \"hello\",\n  \"max_tokens\": 8\n}"
+            }
+          }
+        }
+      ]
     }
   ]
 }
