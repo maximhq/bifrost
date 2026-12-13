@@ -821,6 +821,7 @@ func ToTypesafeAnswers(answers []schemas.DecisionAnswer) map[string]TypesafeAnsw
 		case schemas.DecisionTypePredicate:
 			converted.Type = TypesafeQuestionTypeNoul
 			converted.Noul = answer.Probability
+			converted.Confidence = nil
 		case schemas.DecisionTypeChoice:
 			converted.Type = TypesafeQuestionTypeChoice
 			if answer.Choice != nil {
