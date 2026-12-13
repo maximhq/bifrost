@@ -9028,7 +9028,7 @@ const INF86 = folder("INF-86 A caller-declared code-mode tool is returned, an in
   ...cmSetup("INF-86"),
   llmScript("INF-86", "inf86-inj", { turns: [{ tool_calls: [llmCall("t1", "listToolFiles", {})] }, { text: "done" }] }),
   infPost("INF-86", "injected listToolFiles runs in the loop", "/v1/chat/completions", chatBody("inf86-inj"), [A.status(200), finishIs("stop"), chatContent("done"), toolCallNames([])]),
-  llmCaptured("INF-86", "two model requests; turn 2 carries listToolFiles's result for t1", "inf86-inj", [reqCount(2), A.custom("a non-empty tool message for t1", [REQS, TOOL_MSGS(1), "pm.expect(tm.t1, JSON.stringify(reqs[1].json.messages)).to.be.a('string').and.not.empty;"])]),
+  llmCaptured("INF-86", "two model requests; turn 2 carries listToolFiles's result for t1", "inf86-inj", [reqCount(2), A.custom("the tool message for t1 lists servers/cm.pyi", [REQS, TOOL_MSGS(1), "pm.expect(tm.t1, JSON.stringify(reqs[1].json.messages)).to.include('servers/cm.pyi');"])]),
   ...CODE_MODE_META_TOOLS.flatMap((name, i) => [
     llmScript("INF-86", `inf86-d${i}`, { then: { tool_calls: [llmCall(`d${i}`, name, codeModeMetaArgs(name))] } }),
     infPost("INF-86", `caller-declared ${name} is returned`, "/v1/chat/completions", chatBody(`inf86-d${i}`, { tools: [callerMeta(name)] }), [A.status(200), finishIs("tool_calls"), toolCallNames([name])]),
@@ -9045,9 +9045,10 @@ const INF87 = folder("INF-87 A caller-declared code-mode tool is returned, an in
     "pm.expect(out.map(function (o) { return o.type; }), 'body: ' + pm.response.text()).to.eql(['message']);",
     "pm.expect(out[0].content[0].text).to.equal('done');",
   ])]),
-  llmCaptured("INF-87", "turn 2's input has the function_call_output for t1", "inf87-inj", [reqCount(2), A.custom("a function_call_output with call_id t1", [REQS,
+  llmCaptured("INF-87", "turn 2's input has the function_call_output for t1", "inf87-inj", [reqCount(2), A.custom("the function_call_output for t1 lists servers/cm.pyi", [REQS,
     "var outs = (reqs[1].json.input || []).filter(function (i) { return i.type === 'function_call_output'; });",
     "pm.expect(outs.map(function (o) { return o.call_id; }), JSON.stringify(reqs[1].json.input)).to.eql(['t1']);",
+    "pm.expect(JSON.stringify(outs[0].output), JSON.stringify(reqs[1].json.input)).to.include('servers/cm.pyi');",
   ])]),
   ...CODE_MODE_META_TOOLS.flatMap((name, i) => [
     llmScript("INF-87", `inf87-${i}`, { then: { tool_calls: [llmCall(`d${i}`, name, codeModeMetaArgs(name))] } }),
@@ -9075,6 +9076,58 @@ const INF88 = folder("INF-88 Code-mode tools on a stream come back, caller-decla
   infPost("INF-88", "streamed Responses, listToolFiles declared by the caller", "/v1/responses", { model: MODEL, stream: true, input: `${marker("inf88-rdecl")} hi`, tools: [callerMetaResponses("listToolFiles")] }, [A.status(200), streamedResponsesCalls(["listToolFiles"])]),
   llmCaptured("INF-88", "one model request, listToolFiles declared once by the caller", "inf88-rdecl", [reqCount(1), offeredOnce(0, "listToolFiles", "responses")]),
   cmTeardown("INF-88"),
+]);
+
+const CM_AUTO = { tools_to_auto_execute: ["*"] };
+// One injected call per turn: readToolFile, getToolDocs, then executeToolCode calling cm.echo.
+const injectedMetaTurns = (mark) => ({ turns: [
+  { tool_calls: [llmCall("r1", "readToolFile", codeModeMetaArgs("readToolFile"))] },
+  { tool_calls: [llmCall("g1", "getToolDocs", codeModeMetaArgs("getToolDocs"))] },
+  { tool_calls: [llmCall("x1", "executeToolCode", { code: `result = cm.echo(text="${mark}")` })] },
+  { text: "done" },
+] });
+const metaResults = (out, mark) => [
+  `pm.expect(${out}.r1, 'readToolFile result').to.include('def echo(');`,
+  `pm.expect(${out}.g1, 'getToolDocs result').to.include('# Documentation for cm.echo tool');`,
+  `pm.expect(${out}.x1, 'executeToolCode result').to.include(${lit(mark)});`,
+];
+const FN_OUTPUTS = (i) => `var om = {}; (reqs[${i}].json.input || []).forEach(function (o) { if (o.type === 'function_call_output') { om[o.call_id] = JSON.stringify(o.output); } });`;
+
+const INF89 = folder("INF-89 Injected readToolFile, getToolDocs and executeToolCode run in the loop, chat", `Setup: ${CM_DECLARED_TEXT}, tools_to_auto_execute ["*"]; the model calls readToolFile, getToolDocs and executeToolCode on successive turns, then answers "done".`, [
+  ...cmSetup("INF-89", ["echo", "add"], CM_AUTO),
+  llmScript("INF-89", "inf89", injectedMetaTurns("inf89-nested")),
+  infPost("INF-89", "chat", "/v1/chat/completions", chatBody("inf89"), [A.status(200), finishIs("stop"), chatContent("done"), toolCallNames([])]),
+  llmCaptured("INF-89", "four model requests; the last carries all three results", "inf89", [reqCount(4), A.custom("tool messages r1, g1 and x1", [REQS, TOOL_MSGS(3), ...metaResults("tm", "inf89-nested")])]),
+  mockGet("INF-89", "cm", "cm ran echo once", [callsIs("echo", 1)]),
+  cmTeardown("INF-89"),
+]);
+
+const INF90 = folder("INF-90 Injected readToolFile, getToolDocs and executeToolCode run in the loop, Responses", `Setup: ${CM_DECLARED_TEXT}, tools_to_auto_execute ["*"]; as INF-89 on /v1/responses.`, [
+  ...cmSetup("INF-90", ["echo", "add"], CM_AUTO),
+  llmScript("INF-90", "inf90", injectedMetaTurns("inf90-nested")),
+  infResponses("INF-90", "responses", "inf90", [A.status(200), A.custom("the output is the final message", [
+    "var out = pm.response.json().output || [];",
+    "pm.expect(out.map(function (o) { return o.type; }), 'body: ' + pm.response.text()).to.eql(['message']);",
+    "pm.expect(out[0].content[0].text).to.equal('done');",
+  ])]),
+  llmCaptured("INF-90", "four model requests; the last carries all three outputs", "inf90", [reqCount(4), A.custom("function_call_output r1, g1 and x1", [REQS, FN_OUTPUTS(3), ...metaResults("om", "inf90-nested")])]),
+  mockGet("INF-90", "cm", "cm ran echo once", [callsIs("echo", 1)]),
+  cmTeardown("INF-90"),
+]);
+
+const INF91 = folder("INF-91 Injected code mode: depth cap and a later-turn failure", `Setup: ${CM_DECLARED_TEXT}, tools_to_auto_execute ["*"]. Failure: turn 1 calls listToolFiles, turn 2's executeToolCode calls fail(), turn 3 answers "done". Cap: mcp_agent_depth 2; the model always calls executeToolCode.`, [
+  readConfig("INF-91"),
+  ...cmSetup("INF-91", ["echo", "add"], CM_AUTO),
+  llmScript("INF-91", "inf91-fail", { turns: [{ tool_calls: [llmCall("t1", "listToolFiles", {})] }, { tool_calls: [llmCall("t2", "executeToolCode", { code: "fail(\"inf91-boom\")" })] }, { text: "done" }] }),
+  infPost("INF-91", "a failure on turn 2 goes back to the model", "/v1/chat/completions", chatBody("inf91-fail"), [A.status(200), chatContent("done")]),
+  llmCaptured("INF-91", "turn 3 carries the error for t2", "inf91-fail", [reqCount(3), A.custom("the tool message for t2 has the error", [REQS, TOOL_MSGS(2), "pm.expect(tm.t2, JSON.stringify(reqs[2].json.messages)).to.include('inf91-boom');"])]),
+  putConfig("INF-91", "setup: mcp_agent_depth 2", ["cc.mcp_agent_depth = 2;"], [A.status(200)]),
+  llmScript("INF-91", "inf91-cap", { then: { tool_calls: [llmCall("c1", "executeToolCode", { code: "result = cm.echo(text=\"inf91-cap\")" })] } }),
+  infPost("INF-91", "the loop stops at the limit", "/v1/chat/completions", chatBody("inf91-cap"), [A.status(200), toolCallNames(["executeToolCode"])]),
+  llmCaptured("INF-91", "three model requests", "inf91-cap", [reqCount(3)]),
+  mockGet("INF-91", "cm", "cm ran echo twice", [callsIs("echo", 2)]),
+  cmTeardown("INF-91"),
+  restoreConfig("INF-91"),
 ]);
 
 // ================================================================ client metadata documents
@@ -15346,7 +15399,7 @@ const collection = {
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
-    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86, INF87, INF88]),
+    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86, INF87, INF88, INF89, INF90, INF91]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
