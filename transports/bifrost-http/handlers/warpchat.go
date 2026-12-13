@@ -8,7 +8,6 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/maximhq/bifrost/framework/warp"
 	"github.com/maximhq/bifrost/plugins/governance"
@@ -118,9 +117,6 @@ var errWarpVirtualKeyMissing = errors.New("warp's virtual key no longer exists")
 func (h *WarpHandler) warpVirtualKey(ctx *fasthttp.RequestCtx, id string) (string, error) {
 	if id == "" || warpCallerIdentified(ctx) {
 		return "", nil
-	}
-	if h.live == nil {
-		return "", fmt.Errorf("warp's virtual key: %w", livestore.ErrNoLiveStore)
 	}
 	value, err := virtualKeyValueByID(h.live, id)
 	if err != nil {

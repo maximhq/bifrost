@@ -26,7 +26,7 @@ func bootFromJSON(t *testing.T, store configstore.ConfigStore, raw string) *Conf
 	t.Helper()
 	var configData ConfigData
 	require.NoError(t, json.Unmarshal([]byte(raw), &configData))
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 	loadGovernanceConfig(context.Background(), config, &configData)
 	syncModelRoutersFromFile(context.Background(), config, &configData)
 	return config

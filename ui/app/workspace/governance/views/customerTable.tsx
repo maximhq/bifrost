@@ -2,6 +2,7 @@ import PageTitle from "@/components/pageTitle";
 import { DisabledReason, DisabledReasonMenuItem } from "@/components/ui/disabledReason";
 import { actionDisabledReason } from "@/lib/utils/governance";
 import { PIN_SHADOW_RIGHT } from "@/components/table/columnPinning";
+import { SortableHeader, SortChange, UsageSortHeader, useBudgetSortModes, useRateLimitSortModes } from "@/components/table/sortHeaders";
 import {
 	AlertDialog,
 	AlertDialogAction,
@@ -23,7 +24,7 @@ import { resetDurationLabels } from "@/lib/constants/governance";
 import { getErrorMessage, useDeleteCustomerMutation } from "@/lib/store";
 import { Customer } from "@/lib/types/governance";
 import { cn } from "@/lib/utils";
-import { formatCurrency } from "@/lib/utils/governance";
+import { formatCurrency, getEffectiveBudgetLimit } from "@/lib/utils/governance";
 import { useEntityProfileLimits } from "@enterprise/components/access-profiles/fragments/entityAccessProfileSection";
 import { CustomerDetailSheet } from "@enterprise/components/user-groups/sheets/customerDetailSheet";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
@@ -130,6 +131,9 @@ interface CustomersTableProps {
 	offset: number;
 	limit: number;
 	onOffsetChange: (offset: number) => void;
+	sortBy?: string;
+	order?: string;
+	onSortChange: SortChange;
 	/** Lets the page pause background polling while an edit sheet is open. */
 	onSheetOpenChange?: (open: boolean) => void;
 }
@@ -143,6 +147,9 @@ export default function CustomersTable({
 	offset,
 	limit,
 	onOffsetChange,
+	sortBy,
+	order,
+	onSortChange,
 	onSheetOpenChange,
 }: CustomersTableProps) {
 	const { t } = useTranslation("governance");
@@ -157,6 +164,9 @@ export default function CustomersTable({
 	const hasDeleteAccess = useRbac(RbacResource.Customers, RbacOperation.Delete);
 	// The profile limits of the customers that hold an access profile (enterprise; empty otherwise).
 	const profileLimits = useEntityProfileLimits("customer", true);
+	const budgetSortModes = useBudgetSortModes();
+	const rateLimitSortModes = useRateLimitSortModes();
+	const sort = { sortBy, order, onSortChange };
 
 	const [deleteCustomer, { isLoading: isDeleting }] = useDeleteCustomerMutation();
 
@@ -269,11 +279,36 @@ export default function CustomersTable({
 							<Table className="min-w-[1100px]">
 								<TableHeader>
 									<TableRow>
-										<TableHead>{t("customers.columns.name")}</TableHead>
-										<TableHead>{t("customers.columns.teams")}</TableHead>
-										<TableHead>{t("customers.columns.budget")}</TableHead>
-										<TableHead>{t("customers.columns.rateLimit")}</TableHead>
-										<TableHead>{t("customers.columns.virtualKeys")}</TableHead>
+										<TableHead>
+											<SortableHeader label={t("customers.columns.name")} column="name" testId="customer-sort-name" {...sort} />
+										</TableHead>
+										<TableHead>
+											<SortableHeader label={t("customers.columns.teams")} column="team_count" testId="customer-sort-teams" {...sort} />
+										</TableHead>
+										<TableHead>
+											<UsageSortHeader
+												label={t("customers.columns.budget")}
+												testId="customer-sort-budget"
+												modes={budgetSortModes}
+												{...sort}
+											/>
+										</TableHead>
+										<TableHead>
+											<UsageSortHeader
+												label={t("customers.columns.rateLimit")}
+												testId="customer-sort-rate-limit"
+												modes={rateLimitSortModes}
+												{...sort}
+											/>
+										</TableHead>
+										<TableHead>
+											<SortableHeader
+												label={t("customers.columns.virtualKeys")}
+												column="virtual_key_count"
+												testId="customer-sort-virtual-keys"
+												{...sort}
+											/>
+										</TableHead>
 										<TableHead className={`bg-muted ${ACTIONS_COLUMN_CLASS}`}></TableHead>
 									</TableRow>
 								</TableHeader>
@@ -296,7 +331,9 @@ export default function CustomersTable({
 
 											// Budget calculations (most-exhausted budget drives the row highlight)
 											const budgets = profile ? profile.budgets : (customer.budgets ?? []);
-											const isBudgetExhausted = budgets.some((b) => b.max_limit > 0 && b.current_usage >= b.max_limit);
+											const isBudgetExhausted = budgets.some(
+												(b) => getEffectiveBudgetLimit(b) > 0 && b.current_usage >= getEffectiveBudgetLimit(b),
+											);
 
 											// Rate limit calculations
 											const isTokenLimitExhausted =
@@ -361,14 +398,15 @@ export default function CustomersTable({
 														{budgets.length > 0 ? (
 															<div className="space-y-2">
 																{budgets.map((budget) => {
-																	const pct = budget.max_limit > 0 ? Math.min((budget.current_usage / budget.max_limit) * 100, 100) : 0;
-																	const exhausted = budget.max_limit > 0 && budget.current_usage >= budget.max_limit;
+																	const limit = getEffectiveBudgetLimit(budget);
+																	const pct = limit > 0 ? Math.min((budget.current_usage / limit) * 100, 100) : 0;
+																	const exhausted = limit > 0 && budget.current_usage >= limit;
 																	return (
 																		<Tooltip key={budget.id}>
 																			<TooltipTrigger asChild>
 																				<div className="space-y-1">
 																					<div className="flex items-center justify-between gap-4">
-																						<span className="text-sm font-medium">{formatCurrency(budget.max_limit)}</span>
+																						<span className="text-sm font-medium">{formatCurrency(limit)}</span>
 																						<span className="text-muted-foreground text-xs">
 																							{formatResetDuration(budget.reset_duration)}
 																						</span>
@@ -387,9 +425,9 @@ export default function CustomersTable({
 																					/>
 																				</div>
 																			</TooltipTrigger>
-																			<TooltipContent>
+																			<TooltipContent className="pointer-events-none">
 																				<p className="font-medium">
-																					{formatCurrency(budget.current_usage)} / {formatCurrency(budget.max_limit)}
+																					{formatCurrency(budget.current_usage)} / {formatCurrency(limit)}
 																				</p>
 																				<p className="text-primary-foreground/80 text-xs">
 																					{t("usage.resets", { period: formatResetDuration(budget.reset_duration) })}
@@ -432,7 +470,7 @@ export default function CustomersTable({
 																				/>
 																			</div>
 																		</TooltipTrigger>
-																		<TooltipContent>
+																		<TooltipContent className="pointer-events-none">
 																			<p className="font-medium">
 																				{t("usage.tokenTooltip", {
 																					used: rateLimit.token_current_usage.toLocaleString(getLocale()),
@@ -471,7 +509,7 @@ export default function CustomersTable({
 																				/>
 																			</div>
 																		</TooltipTrigger>
-																		<TooltipContent>
+																		<TooltipContent className="pointer-events-none">
 																			<p className="font-medium">
 																				{t("usage.requestTooltip", {
 																					used: rateLimit.request_current_usage.toLocaleString(getLocale()),

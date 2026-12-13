@@ -2,10 +2,16 @@ package livestore
 
 import (
 	"context"
+	"errors"
+	"path/filepath"
 	"slices"
 	"testing"
 
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 )
 
@@ -111,5 +117,125 @@ func TestProviderKeyListsFollowRemovals(t *testing.T) {
 	}
 	if _, ok := s.Collections.ProviderKeys.Get("k-2"); ok {
 		t.Fatal("a provider's keys are removed with it")
+	}
+}
+
+// settingsDB returns a SQLite config store with nothing stored.
+func settingsDB(t *testing.T) configstore.ConfigStore {
+	t.Helper()
+	ctx := context.Background()
+	store, err := configstore.NewConfigStore(ctx, &configstore.Config{
+		Enabled: true,
+		Type:    configstore.ConfigStoreTypeSQLite,
+		Config:  &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
+	}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatalf("config store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close(ctx) })
+	return store
+}
+
+// TestARefreshThatCannotReadTheStoredSettingsKeepsTheRecord checks the settings kinds whose load
+// treats an unreadable value as none: a refresh that finds one fails and keeps the record it has.
+func TestARefreshThatCannotReadTheStoredSettingsKeepsTheRecord(t *testing.T) {
+	ctx := context.Background()
+	db := settingsDB(t)
+	if err := db.UpdateProxyConfig(ctx, &tables.GlobalProxyConfig{Enabled: true, Type: network.GlobalProxyTypeHTTP, URL: "http://10.0.0.5:3128"}); err != nil {
+		t.Fatalf("proxy config: %v", err)
+	}
+	if err := db.UpdateComplexityAnalyzerConfig(ctx, &configstore.ComplexityAnalyzerConfig{
+		TierBoundaries: configstore.DefaultComplexityTierBoundaries(),
+		Keywords: configstore.ComplexityEditableKeywordConfig{
+			SimpleKeywords: []string{"hello"}, MediumKeywords: []string{"summarize"}, ComplexKeywords: []string{"prove"},
+		},
+	}); err != nil {
+		t.Fatalf("complexity config: %v", err)
+	}
+	s, err := New()
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(s.Close)
+	if err := s.LoadAll(ctx, db.DB()); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	for _, c := range []struct {
+		kind Kind
+		key  string
+		held func() (record any, ok bool)
+	}{
+		{KindProxySettings, tables.ConfigProxyKey, func() (any, bool) { r := s.Singletons.ProxySettings.Get(); return r, r != nil }},
+		{KindComplexitySettings, tables.ConfigComplexityAnalyzerConfigKey, func() (any, bool) { r := s.Singletons.ComplexitySettings.Get(); return r, r != nil }},
+	} {
+		loaded, ok := c.held()
+		if !ok {
+			t.Fatalf("%s: no record after the load", c.kind)
+		}
+		if err := db.UpdateConfig(ctx, &tables.TableGovernanceConfig{Key: c.key, Value: "{not json"}); err != nil {
+			t.Fatalf("%s: %v", c.kind, err)
+		}
+		if err := s.Refresh(ctx, []Ref{{Kind: c.kind, ID: SettingsID}}); !errors.Is(err, configstore.ErrConfigUnreadable) {
+			t.Fatalf("%s: refresh of an unreadable value: %v", c.kind, err)
+		}
+		if kept, _ := c.held(); kept != loaded {
+			t.Fatalf("%s: the refresh replaced or dropped the record", c.kind)
+		}
+	}
+}
+
+// TestSingletonsFollowTheLoadAndEveryRefresh checks that each singleton holds its kind's record once
+// LoadAll has read it, the record a refresh re-reads once Refresh returns, and nothing once a refresh
+// finds the rows gone, and that reading a singleton allocates nothing, since the request path reads it
+// on every request.
+func TestSingletonsFollowTheLoadAndEveryRefresh(t *testing.T) {
+	ctx := context.Background()
+	db := settingsDB(t)
+	if err := db.UpdateClientConfig(ctx, &configstore.ClientConfig{LogRetentionDays: 3}); err != nil {
+		t.Fatalf("client config: %v", err)
+	}
+	if err := db.UpdateAuthConfig(ctx, &configstore.AuthConfig{AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: schemas.NewSecretVar("hash")}); err != nil {
+		t.Fatalf("auth config: %v", err)
+	}
+	s, err := New()
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(s.Close)
+	settings := s.Singletons
+	if err := s.LoadAll(ctx, db.DB()); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if rec := settings.ClientSettings.Get(); rec == nil || rec.LogRetentionDays != 3 {
+		t.Fatalf("client settings after the load: %+v", rec)
+	}
+	if rec := settings.AuthSettings.Get(); rec == nil || rec.AdminUserName.GetValue() != "admin" {
+		t.Fatalf("auth settings after the load: %+v", rec)
+	}
+	if settings.ProxySettings.Get() != nil || settings.FrameworkSettings.Get() != nil || settings.ComplexitySettings.Get() != nil {
+		t.Fatal("a settings kind with nothing stored has no record")
+	}
+
+	if err := db.UpdateClientConfig(ctx, &configstore.ClientConfig{LogRetentionDays: 9}); err != nil {
+		t.Fatalf("client config: %v", err)
+	}
+	if err := s.Refresh(ctx, []Ref{{Kind: KindClientSettings, ID: SettingsID}}); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if rec := settings.ClientSettings.Get(); rec == nil || rec.LogRetentionDays != 9 {
+		t.Fatalf("client settings after the refresh: %+v", rec)
+	}
+
+	if err := db.DB().Where("key IN ?", []string{tables.ConfigAdminUsernameKey, tables.ConfigAdminPasswordKey}).Delete(&tables.TableGovernanceConfig{}).Error; err != nil {
+		t.Fatalf("delete auth rows: %v", err)
+	}
+	if err := s.Refresh(ctx, []Ref{{Kind: KindAuthSettings, ID: SettingsID}}); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if rec := settings.AuthSettings.Get(); rec != nil {
+		t.Fatalf("auth settings after their rows went: %+v", rec)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = settings.ClientSettings.Get() }); !raceEnabled && allocs != 0 {
+		t.Fatalf("reading the client settings allocates %v times", allocs)
 	}
 }

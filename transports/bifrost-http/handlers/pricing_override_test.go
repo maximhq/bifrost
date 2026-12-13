@@ -12,6 +12,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/stretchr/testify/assert"
@@ -24,49 +25,54 @@ type pricingOverrideTestGovernanceManager struct{}
 func (pricingOverrideTestGovernanceManager) GetGovernanceData(ctx context.Context) *governance.GovernanceData {
 	return nil
 }
+
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (pricingOverrideTestGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
+}
 func (pricingOverrideTestGovernanceManager) ResetBudgetUsageInMemory(context.Context, BudgetUsageResetOwner, []string) error {
 	return nil
 }
 func (pricingOverrideTestGovernanceManager) AdoptCalendarAlignmentInMemory(context.Context, BudgetUsageResetOwner, []string, []string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) ReloadVirtualKey(context.Context, string) (*configstoreTables.TableVirtualKey, error) {
+func (pricingOverrideTestGovernanceManager) ReloadVirtualKey(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	return nil, nil
 }
+
+// RemoveVirtualKey does nothing.
 func (pricingOverrideTestGovernanceManager) RemoveVirtualKey(context.Context, string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) ReloadTeam(context.Context, string) (*configstoreTables.TableTeam, error) {
+func (pricingOverrideTestGovernanceManager) ReloadTeam(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
 	return nil, nil
 }
+
+// RemoveTeam does nothing.
 func (pricingOverrideTestGovernanceManager) RemoveTeam(context.Context, string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) ReloadCustomer(context.Context, string) (*configstoreTables.TableCustomer, error) {
+func (pricingOverrideTestGovernanceManager) ReloadCustomer(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
 	return nil, nil
 }
+
+// RemoveCustomer does nothing.
 func (pricingOverrideTestGovernanceManager) RemoveCustomer(context.Context, string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) ReloadModelConfig(context.Context, string) (*configstoreTables.TableModelConfig, error) {
+func (pricingOverrideTestGovernanceManager) ReloadModelConfig(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
 	return nil, nil
 }
 func (pricingOverrideTestGovernanceManager) RemoveModelConfig(context.Context, string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) ReloadProvider(context.Context, schemas.ModelProvider, bool) (*configstoreTables.TableProvider, error) {
-	return nil, nil
-}
-func (pricingOverrideTestGovernanceManager) RemoveProvider(context.Context, schemas.ModelProvider) error {
-	return nil
-}
-func (pricingOverrideTestGovernanceManager) ReloadRoutingRule(context.Context, string) error {
+func (pricingOverrideTestGovernanceManager) ReloadRoutingRule(context.Context, string, ...livestore.RefreshOption) error {
 	return nil
 }
 func (pricingOverrideTestGovernanceManager) RemoveRoutingRule(context.Context, string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) UpsertPricingOverride(context.Context, *configstoreTables.TablePricingOverride) error {
+func (pricingOverrideTestGovernanceManager) UpsertPricingOverride(context.Context, *configstoreTables.TablePricingOverride, ...livestore.RefreshOption) error {
 	return nil
 }
 func (pricingOverrideTestGovernanceManager) DeletePricingOverride(context.Context, string) error {
@@ -105,8 +111,8 @@ func TestUpdatePricingOverride_ReplacesFullBody(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	now := time.Now().UTC()
@@ -158,7 +164,7 @@ func TestUpdatePricingOverride_ReplacesFullBody(t *testing.T) {
 func TestUpdatePricingOverride_CacheCreationAbove12hrFields(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: pricingOverrideTestGovernanceManager{}}
+	handler := &GovernanceHandler{configStore: store, manager: pricingOverrideTestGovernanceManager{}}
 
 	now := time.Now().UTC()
 	override := configstoreTables.TablePricingOverride{

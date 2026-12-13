@@ -617,6 +617,9 @@ func (s *Store) applyPricingEntryOverridesUnsafe() {
 		s.pricingData.Put(key, patched)
 	}
 
+	// Mode-wide overrides apply before any mode-specific one (orderEntryOverrides), so no custom row
+	// exists yet when they run and the keys found up front are every key they patch.
+	modeWideKeys := s.modeWideTargetKeysUnsafe(overrides)
 	for i := range overrides {
 		o := &overrides[i]
 		provider := normalizeProvider(o.Provider)
@@ -636,13 +639,40 @@ func (s *Store) applyPricingEntryOverridesUnsafe() {
 		if o.PricingPatch == nil {
 			continue
 		}
-		prefix := strings.ToLower(o.Model + "|" + provider + "|")
-		for key, row := range tableEntries(s.pricingData) {
-			if strings.HasPrefix(key, prefix) {
+		for _, key := range modeWideKeys[makeKeyNormalized(o.Model, provider, "")] {
+			if row, ok := s.pricingData.Get(key); ok {
 				apply(key, row, o)
 			}
 		}
 	}
+}
+
+// modeWideTargetKeysUnsafe returns the pricing keys of each model and provider a mode-wide override
+// with a pricing patch targets, keyed by their model|provider| prefix, from one pass over
+// pricingData. Nil when no override is mode-wide. Caller holds s.mu.
+func (s *Store) modeWideTargetKeysUnsafe(overrides []EntryOverride) map[string][]string {
+	var targets map[string][]string
+	for i := range overrides {
+		if o := &overrides[i]; o.Mode == "" && o.PricingPatch != nil {
+			if targets == nil {
+				targets = make(map[string][]string)
+			}
+			targets[makeKeyNormalized(o.Model, normalizeProvider(o.Provider), "")] = nil
+		}
+	}
+	if targets == nil {
+		return nil
+	}
+	for key := range tableEntries(s.pricingData) {
+		i := strings.LastIndexByte(key, '|')
+		if i < 0 {
+			continue
+		}
+		if keys, ok := targets[key[:i+1]]; ok {
+			targets[key[:i+1]] = append(keys, key)
+		}
+	}
+	return targets
 }
 
 // datasheetViewRowsUnsafe returns the rows the datasheet view is built from:
@@ -750,6 +780,25 @@ func (s *Store) withParamsEntryOverrides(paramsData map[string]json.RawMessage) 
 		}
 		out[model] = patched
 	}
+	// The provider's own "<provider>/<model>" row gets the same patch, so a
+	// provider-qualified lookup sees the saved flags too. A patch saved on the
+	// qualified name itself already owns that row.
+	for _, key := range keys {
+		p := patches[key]
+		qualified := p.provider + "/" + p.model
+		raw, exists := paramsData[qualified]
+		if !exists || !paramsRowMatchesProvider(gjson.GetBytes(raw, "provider").String(), p.provider) {
+			continue
+		}
+		if _, own := patches[paramsPatchKey(p.provider, qualified)]; own {
+			continue
+		}
+		if patched, err := patchParamsBlob(raw, p.provider, p.patches...); err == nil {
+			out[qualified] = patched
+		} else if s.logger != nil {
+			s.logger.Warn("datasheet override: failed to patch model parameters for %s: %v", qualified, err)
+		}
+	}
 	s.entryOverridesMu.Lock()
 	s.paramsUpstream.store(upstream)
 	s.entryOverridesMu.Unlock()
@@ -822,20 +871,6 @@ func (s *Store) patchedCapabilities(raw []byte, provider string, names ...string
 	return &caps, true
 }
 
-// FindEntryOverride returns the persisted override for an exact target.
-func (s *Store) FindEntryOverride(provider, model, mode string) *configstoreTables.TableDatasheetOverride {
-	s.entryOverridesMu.RLock()
-	defer s.entryOverridesMu.RUnlock()
-	target := entryOverrideTarget(provider, model, mode)
-	for _, o := range s.entryOverrides.load() {
-		if entryOverrideTarget(o.Provider, o.Model, o.Mode) == target {
-			row := o.Row
-			return &row
-		}
-	}
-	return nil
-}
-
 // --- Management API views ---
 
 // DatasheetEntryQuery filters ListDatasheetEntries.
@@ -896,30 +931,38 @@ func (s *Store) ListDatasheetEntries(q DatasheetEntryQuery) ([]DatasheetEntry, i
 	matched := make([]bool, len(overrides))
 	var entries []DatasheetEntry
 	s.mu.RLock()
-	for key, effective := range tableEntries(s.pricingData) {
-		// No lookup prices a provider-less row and no override can target one.
-		if effective.Provider == "" || !matchesFilter(effective.Provider, effective.Model) {
+	for prefix, keys := range tableEntries(s.modelKeys) {
+		// A key spells its row's model in lowercase, so a search that misses the key's model misses
+		// every row under it.
+		if search != "" && !strings.Contains(keyModel(prefix), search) {
 			continue
 		}
-		entry := DatasheetEntry{Provider: effective.Provider, Model: effective.Model, Mode: effective.Mode}
-		for i := range overrides {
-			if overrideTargetsRow(&overrides[i], &effective) {
-				matched[i] = true
-				entry.Overrides = append(entry.Overrides, overrides[i].Row)
+		for _, key := range keys {
+			effective, ok := s.pricingData.Get(key)
+			// No lookup prices a provider-less row and no override can target one.
+			if !ok || effective.Provider == "" || !matchesFilter(effective.Provider, effective.Model) {
+				continue
 			}
+			entry := DatasheetEntry{Provider: effective.Provider, Model: effective.Model, Mode: effective.Mode}
+			for i := range overrides {
+				if overrideTargetsRow(&overrides[i], &effective) {
+					matched[i] = true
+					entry.Overrides = append(entry.Overrides, overrides[i].Row)
+				}
+			}
+			if q.OverriddenOnly && len(entry.Overrides) == 0 {
+				continue
+			}
+			effectiveCopy := effective
+			entry.Effective = &effectiveCopy
+			entry.IsCustom = has(s.customPricingKeys, key)
+			if upstream, replaced := s.pricingUpstream.Get(key); replaced {
+				entry.Upstream = &upstream
+			} else if !entry.IsCustom {
+				entry.Upstream = &effectiveCopy
+			}
+			entries = append(entries, entry)
 		}
-		if q.OverriddenOnly && len(entry.Overrides) == 0 {
-			continue
-		}
-		effectiveCopy := effective
-		entry.Effective = &effectiveCopy
-		entry.IsCustom = has(s.customPricingKeys, key)
-		if upstream, replaced := s.pricingUpstream.Get(key); replaced {
-			entry.Upstream = &upstream
-		} else if !entry.IsCustom {
-			entry.Upstream = &effectiveCopy
-		}
-		entries = append(entries, entry)
 	}
 	s.mu.RUnlock()
 
@@ -960,6 +1003,16 @@ func (s *Store) ListDatasheetEntries(q DatasheetEntryQuery) ([]DatasheetEntry, i
 		end = min(start+q.Limit, total)
 	}
 	return entries[start:end], total
+}
+
+// keyModel returns the model part of a model|provider| prefix. Providers never contain "|", so a
+// model that does is returned whole.
+func keyModel(prefix string) string {
+	trimmed := strings.TrimSuffix(prefix, "|")
+	if i := strings.LastIndexByte(trimmed, '|'); i >= 0 {
+		return trimmed[:i]
+	}
+	return trimmed
 }
 
 // overrideTargetsRow reports whether o applies to the pricing row.
@@ -1156,14 +1209,7 @@ func (s *Store) upstreamPricingRow(o *EntryOverride) *configstoreTables.TableMod
 	if o.Mode != "" {
 		return lookup(makeKeyNormalized(o.Model, provider, o.Mode))
 	}
-	prefix := strings.ToLower(o.Model + "|" + provider + "|")
-	var keys []string
-	for key := range tableEntries(s.pricingData) {
-		if strings.HasPrefix(key, prefix) {
-			keys = append(keys, key)
-		}
-	}
-	slices.Sort(keys)
+	keys, _ := s.modelKeys.Get(makeKeyNormalized(o.Model, provider, ""))
 	for _, key := range keys {
 		if row := lookup(key); row != nil {
 			return row

@@ -3,9 +3,10 @@ package handlers
 import (
 	"testing"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/valyala/fasthttp"
 )
@@ -43,10 +44,7 @@ func TestOAuth2IssuerURL(t *testing.T) {
 	})
 
 	t.Run("falls back to the request host only while discovery is disabled", func(t *testing.T) {
-		cfg := &lib.Config{
-			ConfigStore:  &mockOAuth2Store{},
-			ClientConfig: &configstore.ClientConfig{MCPServerAuthMode: configtables.MCPServerAuthModeHeaders},
-		}
+		cfg := configWithClientSettings(t, &mockOAuth2Store{}, &configstore.ClientConfig{MCPServerAuthMode: configtables.MCPServerAuthModeHeaders})
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.SetRequestURI("http://mcp.local:8080/oauth2/authorize")
 		ctx.Request.Header.SetHost("mcp.local:8080")
@@ -59,10 +57,7 @@ func TestOAuth2IssuerURL(t *testing.T) {
 	// hand out a Host-derived issuer if it is ever reached.
 	t.Run("never derives the issuer from the request host when discovery is enabled", func(t *testing.T) {
 		for _, mode := range []configtables.MCPServerAuthMode{configtables.MCPServerAuthModeBoth, configtables.MCPServerAuthModeOAuth} {
-			cfg := &lib.Config{
-				ConfigStore:  &mockOAuth2Store{},
-				ClientConfig: &configstore.ClientConfig{MCPServerAuthMode: mode},
-			}
+			cfg := configWithClientSettings(t, &mockOAuth2Store{}, &configstore.ClientConfig{MCPServerAuthMode: mode})
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.SetRequestURI("http://evil.example/oauth2/authorize")
 			ctx.Request.Header.SetHost("evil.example")
@@ -72,11 +67,57 @@ func TestOAuth2IssuerURL(t *testing.T) {
 	})
 }
 
-func TestOAuth2ServerCfg_DefaultsWhenUnset(t *testing.T) {
-	cfg := &lib.Config{
-		ConfigStore:  &mockOAuth2Store{},
-		ClientConfig: &configstore.ClientConfig{MCPServerAuthMode: configtables.MCPServerAuthModeBoth},
+// TestOAuth2IssuerURL_AdditionalIssuers pins how a request picks its issuer: the
+// additional issuer whose hostname is the Host (case and default port ignored),
+// else the primary, so a forged Host never names an issuer of its own.
+func TestOAuth2IssuerURL_AdditionalIssuers(t *testing.T) {
+	cfg := withTunnelIssuer(t, newTestOAuth2Config(t, &mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false))
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) {
+		s.OAuth2ServerConfig.AdditionalIssuerURLs = append(s.OAuth2ServerConfig.AdditionalIssuerURLs,
+			schemas.NewSecretVar("https://other.test/bifrost/"))
+	})
+	for host, want := range map[string]string{
+		"bifrost-tunnel.test":     testTunnelIssuer,
+		"BIFROST-TUNNEL.test:443": testTunnelIssuer,
+		"other.test":              "https://other.test/bifrost",
+		"bifrost.test":            testIssuer,
+		"evil.test":               testIssuer,
+		"":                        testIssuer,
+	} {
+		assert.Equal(t, want, oauth2IssuerURL(hostCtx(host), cfg), "host %q", host)
 	}
+	assert.Equal(t, []string{testIssuer, testTunnelIssuer, "https://other.test/bifrost"}, oauth2AcceptedIssuers(hostCtx("evil.test"), cfg))
+
+	assert.Equal(t, testTunnelIssuer, oauth2IssuerForResource(hostCtx("bifrost.test"), cfg, testTunnelIssuer+"/mcp"), "the grant's issuer, not the host's")
+	assert.True(t, oauth2ResourceServed(hostCtx("bifrost.test"), cfg, testTunnelIssuer+"/mcp", testMCPResource))
+	assert.False(t, oauth2ResourceServed(hostCtx("bifrost.test"), cfg, "https://evil.test/mcp", testMCPResource))
+	assert.False(t, oauth2ResourceServed(hostCtx("bifrost.test"), cfg, testTunnelIssuer+"/gateway/claude-code", testMCPResource), "another resource path")
+
+	single := newTestOAuth2Config(t, &mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false)
+	assert.Equal(t, testIssuer, oauth2IssuerURL(hostCtx("bifrost-tunnel.test"), single), "no additional issuers: always the primary")
+	assert.Equal(t, []string{testIssuer}, oauth2AcceptedIssuers(hostCtx("bifrost-tunnel.test"), single))
+}
+
+func TestOAuth2BrowserBaseURL(t *testing.T) {
+	t.Run("is the issuer when unset", func(t *testing.T) {
+		cfg := newTestOAuth2Config(t, &mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false)
+		assert.Equal(t, testIssuer, oauth2BrowserBaseURL(&fasthttp.RequestCtx{}, cfg))
+	})
+
+	t.Run("is the configured value, without a trailing slash, whatever the request host", func(t *testing.T) {
+		cfg := newTestOAuth2Config(t, &mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false)
+		libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) {
+			s.OAuth2ServerConfig.BrowserBaseURL = schemas.NewSecretVar(testBrowserBase + "/")
+		})
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetHost("evil.example")
+		assert.Equal(t, testBrowserBase, oauth2BrowserBaseURL(ctx, cfg))
+		assert.Equal(t, testIssuer, oauth2IssuerURL(ctx, cfg), "the issuer does not move")
+	})
+}
+
+func TestOAuth2ServerCfg_DefaultsWhenUnset(t *testing.T) {
+	cfg := configWithClientSettings(t, &mockOAuth2Store{}, &configstore.ClientConfig{MCPServerAuthMode: configtables.MCPServerAuthModeBoth})
 	got := oauth2ServerCfg(cfg)
 	assert.Equal(t, configtables.DefaultAuthCodeTTL, got.AuthCodeTTL)
 	assert.Equal(t, configtables.DefaultAccessTokenTTL, got.AccessTokenTTL)

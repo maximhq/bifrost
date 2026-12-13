@@ -6,16 +6,34 @@ export const AUTH = { key: "Authorization", value: "{{admin_auth_header}}" };
 
 export const JSONCT = { key: "Content-Type", value: "application/json" };
 
-export const lit = (v) => JSON.stringify(v);
+// SCRIPT_UNSAFE matches the characters a JSON string may hold raw but script source can read
+// specially: "<" (an HTML parser can end a script at "</script"), and the line and paragraph
+// separators U+2028 and U+2029.
+const SCRIPT_UNSAFE = /[<\u2028\u2029]/g;
+
+// lit returns v as a JavaScript literal to splice into generated script source: JSON.stringify,
+// with "<", U+2028 and U+2029 written as \uXXXX escapes so the literal evaluates to the same value
+// wherever it lands. A value JSON.stringify returns undefined for stays undefined.
+export const lit = (v) => {
+  const s = JSON.stringify(v);
+  return s === undefined ? s : s.replace(SCRIPT_UNSAFE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+};
+
+// displayLit returns v as JSON text for titles, request names and descriptions, so reports keep
+// showing "<" as written. The text is safe in a title because the caller's outer lit escapes it when
+// the title is written into a script (request does this for every assertion title). Anything spliced
+// into script source directly uses lit, and request body data uses JSON.stringify.
+export const displayLit = (v) => JSON.stringify(v);
 
 // assertion builders: each returns ES5 lines
 export const A = {
   status: (code) => ({ title: `status is ${code}`, body: [`pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(${code});`] }),
-  msgEquals: (m) => ({ title: `error message is ${lit(m)}`, body: [`var b = pm.response.json();`, `pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.equal(${lit(m)});`] }),
-  msgContains: (m) => ({ title: `error message contains ${lit(m)}`, body: [`var b = pm.response.json();`, `pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.include(${lit(m)});`] }),
-  msgStartsWith: (m) => ({ title: `error message starts with ${lit(m)}`, body: [`var b = pm.response.json();`, `pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.be.a('string');`, `pm.expect(b.error.message.indexOf(${lit(m)}), 'message: ' + b.error.message).to.equal(0);`] }),
-  jsonEquals: (field, v) => ({ title: `${field} is ${lit(v)}`, body: [`var b = pm.response.json();`, `pm.expect(b[${lit(field)}], 'body: ' + pm.response.text()).to.equal(${lit(v)});`] }),
-  jsonMessage: (m) => ({ title: `message is ${lit(m)}`, body: [`var b = pm.response.json();`, `pm.expect(b.message, 'body: ' + pm.response.text()).to.equal(${lit(m)});`] }),
+  msgEquals: (m) => ({ title: `error message is ${displayLit(m)}`, body: [`var b = pm.response.json();`, `pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.equal(${lit(m)});`] }),
+  msgContains: (m) => ({ title: `error message contains ${displayLit(m)}`, body: [`var b = pm.response.json();`, `pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.include(${lit(m)});`] }),
+  msgNotContains: (m) => ({ title: `error message does not contain ${displayLit(m)}`, body: [`var b = pm.response.json();`, `pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.be.a('string');`, `pm.expect(b.error.message, 'body: ' + pm.response.text()).to.not.include(${lit(m)});`] }),
+  msgStartsWith: (m) => ({ title: `error message starts with ${displayLit(m)}`, body: [`var b = pm.response.json();`, `pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.be.a('string');`, `pm.expect(b.error.message.indexOf(${lit(m)}), 'message: ' + b.error.message).to.equal(0);`] }),
+  jsonEquals: (field, v) => ({ title: `${field} is ${displayLit(v)}`, body: [`var b = pm.response.json();`, `pm.expect(b[${lit(field)}], 'body: ' + pm.response.text()).to.equal(${lit(v)});`] }),
+  jsonMessage: (m) => ({ title: `message is ${displayLit(m)}`, body: [`var b = pm.response.json();`, `pm.expect(b.message, 'body: ' + pm.response.text()).to.equal(${lit(m)});`] }),
   custom: (title, lines) => ({ title, body: lines }),
   // skip marks an assertion as skipped (see request).
   skip: (a) => ({ ...a, skip: true }),
@@ -90,11 +108,11 @@ export const schemasLack = (tools, props) => A.custom(`${tools.join(", ")} take 
 
 // OAuth endpoints answer {error, error_description}.
 export const O = {
-  error: (code) => A.custom(`error is ${lit(code)}`, ["var b = pm.response.json();", `pm.expect(b.error, 'body: ' + pm.response.text()).to.equal(${lit(code)});`]),
-  desc: (text) => A.custom(`error_description contains ${lit(text)}`, ["var b = pm.response.json();", `pm.expect(b.error_description, 'body: ' + pm.response.text()).to.include(${lit(text)});`]),
+  error: (code) => A.custom(`error is ${displayLit(code)}`, ["var b = pm.response.json();", `pm.expect(b.error, 'body: ' + pm.response.text()).to.equal(${lit(code)});`]),
+  desc: (text) => A.custom(`error_description contains ${displayLit(text)}`, ["var b = pm.response.json();", `pm.expect(b.error_description, 'body: ' + pm.response.text()).to.include(${lit(text)});`]),
   emptyBody: () => A.custom("body is empty", ["pm.expect(pm.response.text(), 'body: ' + pm.response.text()).to.equal('');"]),
   noLocation: () => A.custom("there is no Location header", ["pm.expect(pm.response.headers.has('Location'), 'Location: ' + pm.response.headers.get('Location')).to.equal(false);"]),
-  descEquals: (text) => A.custom(`error_description is ${lit(text)}`, ["var b = pm.response.json();", `pm.expect(b.error_description, 'body: ' + pm.response.text()).to.equal(${lit(text)});`]),
+  descEquals: (text) => A.custom(`error_description is ${displayLit(text)}`, ["var b = pm.response.json();", `pm.expect(b.error_description, 'body: ' + pm.response.text()).to.equal(${lit(text)});`]),
   noStore: () => A.custom("Cache-Control is no-store", ["pm.expect(pm.response.headers.get('Cache-Control')).to.equal('no-store');"]),
 };
 
@@ -145,13 +163,13 @@ export const getClient = (id, clientId, title, asserts, opts = {}) => request(id
   asserts: [A.status(200), A.custom("exactly one client is returned", ["pm.expect(pm.response.json().clients.length, 'body: ' + pm.response.text()).to.equal(1);"]), ...asserts],
 });
 
-export const toolNamesAre = (names) => A.custom(`tools are ${lit(names)}`, [
+export const toolNamesAre = (names) => A.custom(`tools are ${displayLit(names)}`, [
   "var c = pm.response.json().clients[0];",
   "var names = (c.tools || []).map(function (t) { return t.name; }).sort();",
   `pm.expect(names, 'body: ' + pm.response.text()).to.eql(${lit(names)});`,
 ]);
 
-export const clientState = (state) => A.custom(`state is ${lit(state)}`, ["pm.expect(pm.response.json().clients[0].state, 'body: ' + pm.response.text()).to.equal(" + lit(state) + ");"]);
+export const clientState = (state) => A.custom(`state is ${displayLit(state)}`, ["pm.expect(pm.response.json().clients[0].state, 'body: ' + pm.response.text()).to.equal(" + lit(state) + ");"]);
 
 // waitForClient polls the client list, 250ms apart, until cond (ES5 on the client c) holds or tries polls ran (20 by
 // default, about 5s).
@@ -176,9 +194,9 @@ export const rpc = (id, title, message, opts = {}) => request(id, title, "POST",
   noAuth: true, raw: typeof message === "string" ? message : JSON.stringify(message), headers: opts.headers || [MCP_ACCEPT], asserts: opts.asserts || [], noAccept: opts.noAccept, pre: opts.pre || [],
 });
 
-export const rpcResultEquals = (v) => A.custom(`result is ${lit(v)}`, ["var b = pm.response.json();", `pm.expect(b.result, 'body: ' + pm.response.text()).to.eql(${lit(v)});`]);
+export const rpcResultEquals = (v) => A.custom(`result is ${displayLit(v)}`, ["var b = pm.response.json();", `pm.expect(b.result, 'body: ' + pm.response.text()).to.eql(${lit(v)});`]);
 
-export const rpcError = (code, message) => A.custom(`error.code ${code}${message ? ", message " + lit(message) : ""}`, [
+export const rpcError = (code, message) => A.custom(`error.code ${code}${message ? ", message " + displayLit(message) : ""}`, [
   "var b = pm.response.json();",
   `pm.expect(b.error && b.error.code, 'body: ' + pm.response.text()).to.equal(${code});`,
   ...(message ? [`pm.expect(b.error.message).to.equal(${lit(message)});`] : []),
@@ -188,12 +206,12 @@ export const rpcResult = () => A.custom("a JSON-RPC result and no error", ["var 
 
 export const setEnforce = (id, on) => putConfig(id, `${on ? "setup" : "teardown"}: set enforce_auth_on_inference ${on}`, [`cc.enforce_auth_on_inference = ${on};`], [A.status(200)]);
 
-export const toolNamesInList = (names) => A.custom(`tools/list names are exactly ${lit(names)}`, [
+export const toolNamesInList = (names) => A.custom(`tools/list names are exactly ${displayLit(names)}`, [
   "var names = pm.response.json().result.tools.map(function (t) { return t.name; });",
   `pm.expect(names, 'body: ' + pm.response.text()).to.eql(${lit(names)});`,
 ]);
 
-export const toolResultError = (startsWith, contains) => A.custom(`isError true${startsWith ? ", text starts " + lit(startsWith) : ""}${contains ? ", text contains " + lit(contains) : ""}`, [
+export const toolResultError = (startsWith, contains) => A.custom(`isError true${startsWith ? ", text starts " + displayLit(startsWith) : ""}${contains ? ", text contains " + displayLit(contains) : ""}`, [
   "var r = pm.response.json().result;",
   "pm.expect(r && r.isError, 'body: ' + pm.response.text()).to.equal(true);",
   "var text = r.content[0].text;",
@@ -221,7 +239,7 @@ export const vkDelete = (id, title, varPrefix) => request(id, title, "DELETE", `
 
 export const mockAuth = (id, server, title, auth) => mockPost(id, server, "auth", title, { auth });
 export const identityCalls = (identity, n) => A.custom(`calls_by_identity[${identity}] is ${n}`, [`pm.expect((pm.response.json().counters.calls_by_identity || {})[${lit(identity)}], 'body: ' + pm.response.text()).to.equal(${n});`]);
-export const identityCallsAre = (map) => A.custom(`calls_by_identity is ${lit(map)}`, [`pm.expect(pm.response.json().counters.calls_by_identity || {}, 'body: ' + pm.response.text()).to.eql(${lit(map)});`]);
+export const identityCallsAre = (map) => A.custom(`calls_by_identity is ${displayLit(map)}`, [`pm.expect(pm.response.json().counters.calls_by_identity || {}, 'body: ' + pm.response.text()).to.eql(${lit(map)});`]);
 export const noIdentity = (identity) => A.custom(`calls_by_identity has no ${identity}`, [`pm.expect(pm.response.json().counters.calls_by_identity || {}, 'body: ' + pm.response.text()).to.not.have.property(${lit(identity)});`]);
 // serveTools re-adds a fleet server and gives it full tool definitions (annotations, replies, faults).
 export const serveTools = (id, name, tools, title) => [
@@ -235,7 +253,7 @@ export const allowlistOn = (id) => [readConfig(id), putConfig(id, `setup: ${ALLO
 // resource with its own authorization server configured by cfg.
 export const asServer = (id, name, cfg = {}, tools) => [
   ...(tools ? serveTools(id, name, tools.list, tools.title) : freshServer(id, name, ["echo_tool", "add_tool"])),
-  mockAuth(id, name, `setup: ${name} is an OAuth protected resource with its own authorization server${Object.keys(cfg).length ? " (" + lit(cfg) + ")" : ""}`, { oauth: cfg }),
+  mockAuth(id, name, `setup: ${name} is an OAuth protected resource with its own authorization server${Object.keys(cfg).length ? " (" + displayLit(cfg) + ")" : ""}`, { oauth: cfg }),
 ];
 export const oauthBody = (clientId, name, server, over = {}) => ({ client_id: clientId, name, connection_type: "http", connection_string: `${CHAOS}/s/${server}/mcp`, auth_type: "oauth", oauth_config: {}, tools_to_execute: ["*"], ...over });
 // createOAuth creates an OAuth client and keeps its oauth_config_id and authorize_url in <p>_oc and <p>_au.
@@ -249,10 +267,17 @@ export const consentAs = (id, title, p, identity, asserts = [A.status(302)]) => 
   base: `{{${p}_au}}`, noAuth: true, noRedirect: true, noCookies: true, asserts,
   extraTests: [`pm.collectionVariables.set('${p}_cb', pm.response.headers.get('Location'));`],
 });
-export const followCallback = (id, title, p, asserts) => request(id, title, "GET", "", { base: `{{${p}_cb}}`, noAuth: true, noRedirect: true, noCookies: true, asserts });
+// flowCookie adds flow p's browser cookie, kept in <p>_bc by flowStart, to the request's Cookie header. A per-user
+// callback is accepted only from the browser that started the flow; a flow nothing started has no <p>_bc.
+export const flowCookie = (p) => [
+  `var bc = pm.collectionVariables.get(${lit(p + "_bc")});`,
+  "if (bc) { var c = pm.request.headers.get('Cookie'); pm.request.headers.upsert({ key: 'Cookie', value: c ? c + '; ' + bc : bc }); }",
+];
+// followCallback follows <p>_cb as the browser that started flow p, carrying its flow cookie when flowStart kept one.
+export const followCallback = (id, title, p, asserts) => request(id, title, "GET", "", { base: `{{${p}_cb}}`, noAuth: true, noRedirect: true, noCookies: true, pre: flowCookie(p), asserts });
 export const completeOAuth = (id, title, p, asserts) => request(id, title, "POST", `/api/mcp/client/{{${p}_oc}}/complete-oauth`, { asserts });
 export const oauthStatus = (id, title, p, query, asserts, extraTests = []) => request(id, title, "GET", `/api/oauth/config/{{${p}_oc}}/status${query}`, { asserts: [A.status(200), ...asserts], extraTests });
-export const locationEnds = (s) => A.custom(`Location ends ${lit(s)}`, [
+export const locationEnds = (s) => A.custom(`Location ends ${displayLit(s)}`, [
   "var loc = pm.response.headers.get('Location') || '';",
   `pm.expect(loc.slice(-${s.length}), 'Location: ' + loc).to.equal(${lit(s)});`,
 ]);
@@ -267,8 +292,8 @@ export const connectOAuth = (id, body, p, identity, label) => [
 ];
 // QS_FN parses a URL's query string into an object (ES5, for test scripts).
 export const QS_FN = "function qs(u) { var o = {}; (String(u).split('?')[1] || '').split('#')[0].split('&').forEach(function (kv) { var i = kv.indexOf('='); if (i > 0) { o[decodeURIComponent(kv.slice(0, i))] = decodeURIComponent(kv.slice(i + 1).replace(/\\+/g, ' ')); } }); return o; }";
-export const statusIs = (v) => A.custom(`status is ${lit(v)}`, [`pm.expect(pm.response.json().status, 'body: ' + pm.response.text()).to.equal(${lit(v)});`]);
-export const credStatus = (v) => A.custom(`credential status is ${lit(v)}`, [`pm.expect((pm.response.json().clients[0].credential || {}).status, 'body: ' + pm.response.text()).to.equal(${lit(v)});`]);
+export const statusIs = (v) => A.custom(`status is ${displayLit(v)}`, [`pm.expect(pm.response.json().status, 'body: ' + pm.response.text()).to.equal(${lit(v)});`]);
+export const credStatus = (v) => A.custom(`credential status is ${displayLit(v)}`, [`pm.expect((pm.response.json().clients[0].credential || {}).status, 'body: ' + pm.response.text()).to.equal(${lit(v)});`]);
 // PU_TEXT describes the config per-user OAuth tests run with; a per_user_oauth client is verified at create time by an
 // admin consent (login_hint admin), and callers then consent as their own identity through the per-user flow.
 export const PU_TEXT = (tempTokens) => `${ALLOWLIST_TEXT}, mcp_enable_temp_token_auth ${tempTokens}`;
@@ -286,9 +311,15 @@ export const puConnect = (id, p, cfg = {}, over = {}, tools) => [
 export const PU_FLOWS = "/api/oauth/per-user/flows/";
 export const PU_SUCCESS = "/workspace/mcp-sessions/auth-success";
 export const flowDetail = (id, title, v, asserts, opts = {}) => request(id, title, "GET", `${PU_FLOWS}{{${v}}}`, { ...opts, asserts });
-// flowStart keeps the authorize_url it returns in <v>_au, which consentAs follows.
+// flowStart keeps the authorize_url it returns in <v>_au, which consentAs follows, and the flow cookie it sets, as
+// "name=value", in <v>_bc, which followCallback sends back.
 export const flowStart = (id, title, v, asserts = [A.status(200)], opts = {}) => request(id, title, "GET", `${PU_FLOWS}{{${v}}}/start`, {
-  ...opts, asserts, extraTests: [`pm.collectionVariables.set('${v}_au', pm.response.json().authorize_url || '');`],
+  ...opts, asserts, extraTests: [
+    `pm.collectionVariables.set('${v}_au', pm.response.json().authorize_url || '');`,
+    "var bc = pm.response.headers.all().filter(function (h) { return h.key.toLowerCase() === 'set-cookie' && h.value.indexOf('bf_oauth_flow_') === 0; }).map(function (h) { return h.value.split(';')[0]; });",
+    `pm.collectionVariables.set('${v}_bc', bc[0] || '');`,
+    ...(opts.extraTests || []),
+  ],
 });
 // puFinish takes flow v through start, consent as identity and the callback, which lands on the public success page.
 export const puFinish = (id, v, identity, label) => [
@@ -354,4 +385,4 @@ export const sessionPred = (sid) => `s.kind === 'token' && s.session_id === ${li
 // puVK creates a virtual key granted every tool of client p, keeping its id and value in v_id and v.
 export const puVK = (id, label, p, v) => vkCreate(id, `setup: create the ${label} VK, granted every tool of ${p}`, { name: `${id} ${label} key`, mcp_configs: [{ mcp_client_name: p, tools_to_execute: ["*"] }] }, v);
 export const vkExec = (v) => ({ headers: [{ key: "x-bf-vk", value: `{{${v}}}` }] });
-export const credKind = (v) => A.custom(`credential kind is ${lit(v)}`, [`pm.expect((pm.response.json().clients[0].credential || {}).kind, 'body: ' + pm.response.text()).to.equal(${lit(v)});`]);
+export const credKind = (v) => A.custom(`credential kind is ${displayLit(v)}`, [`pm.expect((pm.response.json().clients[0].credential || {}).kind, 'body: ' + pm.response.text()).to.equal(${lit(v)});`]);

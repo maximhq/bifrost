@@ -1,5 +1,6 @@
 import { formatCost, formatLatency } from "@/app/workspace/dashboard/utils/chartUtils";
 import { LogMessageCell } from "@/app/workspace/logs/views/columns";
+import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import { getMCPArgumentPreview } from "@/lib/utils/mcpLogPresentation";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -144,13 +145,13 @@ function CorrelatedStatusBar({ status }: { status: string }) {
 }
 
 function CorrelatedApp({ appKey, userAgent }: { appKey?: string; userAgent?: string }) {
+	const customAppIcons = useCustomAppIcons();
 	const app = appKey ? mapAppToClientApp(appKey) : mapUserAgentToApp(userAgent);
 	const label = logAppDisplayName(app, userAgent);
+	const icon = (appKey && customAppIcons[appKey]) || app.icon;
 	return (
 		<div className="flex min-w-0 items-center gap-2" title={userAgent}>
-			{app.icon ? (
-				<img className="shrink-0 rounded-sm" src={app.icon} alt={label} width={18} height={18} loading="lazy" decoding="async" />
-			) : null}
+			{icon ? <img className="shrink-0 rounded-sm" src={icon} alt={label} width={18} height={18} loading="lazy" decoding="async" /> : null}
 			<span className="truncate text-xs">{label}</span>
 		</div>
 	);

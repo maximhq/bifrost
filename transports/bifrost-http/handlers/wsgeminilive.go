@@ -31,7 +31,7 @@ func (h *WSRealtimeHandler) handleGeminiLiveUpgrade(ctx *fasthttp.RequestCtx) {
 	preReqCtx, preReqCancel := createBifrostContextFromHeaders(h.handlerStore, setupHeaders)
 	preReqCtx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.RealtimeRequest)
 	preReqCtx.SetValue(schemas.BifrostContextKeyIntegrationType, geminiLiveProtocol.integration)
-	if authErr := refuseUnauthenticatedRealtime(h.config.ClientConfig.EnforceAuthOnInference, preReqCtx, setupHeaders.authorization); authErr != nil {
+	if authErr := refuseUnauthenticatedRealtime(h.config.ClientSettings().EnforceAuthOnInference, preReqCtx, setupHeaders.authorization); authErr != nil {
 		preReqCancel()
 		SendBifrostError(ctx, authErr)
 		return

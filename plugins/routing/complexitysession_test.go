@@ -263,6 +263,57 @@ func TestComplexityStateKeysScopeSubagents(t *testing.T) {
 	require.Equal(t, complexitySessionKey(agents[0]), complexitySessionKey(withHeaders(map[string]string{"x-claude-code-agent-id": "agent-a"})))
 }
 
+func TestComplexityRequestRoleFollowsClaudeCodeRequestClass(t *testing.T) {
+	chat := func(tools bool) *schemas.BifrostRequest {
+		req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{}}
+		if tools {
+			req.ChatRequest.Params = &schemas.ChatParameters{Tools: []schemas.ChatTool{
+				{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "read_file"}},
+			}}
+		}
+		return req
+	}
+	responses := func(tools bool) *schemas.BifrostRequest {
+		req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{}}
+		if tools {
+			req.ResponsesRequest.Params = &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{
+				{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("read_file")},
+			}}
+		}
+		return req
+	}
+	tests := []struct {
+		name         string
+		headers      map[string]string
+		req          *schemas.BifrostRequest
+		wantRole     complexityRequestRole
+		wantSideRole bool
+	}{
+		{name: "no request class is a turn", req: chat(false), wantRole: complexityTurnRequest},
+		{name: "main is a turn", headers: map[string]string{"x-claude-code-request-class": "main"}, req: chat(true), wantRole: complexityTurnRequest},
+		{name: "subagent is a turn", headers: map[string]string{"x-claude-code-request-class": "subagent"}, req: chat(true), wantRole: complexityTurnRequest},
+		{name: "workflow is a turn", headers: map[string]string{"x-claude-code-request-class": "workflow"}, req: chat(true), wantRole: complexityTurnRequest},
+		{name: "an unknown class is a turn", headers: map[string]string{"x-claude-code-request-class": "background"}, req: chat(false), wantRole: complexityTurnRequest},
+		{name: "compaction is forked", headers: map[string]string{"x-claude-code-request-class": "compaction"}, req: chat(true), wantRole: complexityForkedSideRequest, wantSideRole: true},
+		{name: "compaction without tools is still forked", headers: map[string]string{"x-claude-code-request-class": "compaction"}, req: chat(false), wantRole: complexityForkedSideRequest, wantSideRole: true},
+		{name: "auxiliary with chat tools is forked", headers: map[string]string{"x-claude-code-request-class": "auxiliary"}, req: chat(true), wantRole: complexityForkedSideRequest, wantSideRole: true},
+		{name: "auxiliary with Responses tools is forked", headers: map[string]string{"x-claude-code-request-class": "auxiliary"}, req: responses(true), wantRole: complexityForkedSideRequest, wantSideRole: true},
+		{name: "auxiliary without tools stands alone", headers: map[string]string{"x-claude-code-request-class": "auxiliary"}, req: chat(false), wantRole: complexityStandaloneSideRequest, wantSideRole: true},
+		{name: "auxiliary Responses without tools stands alone", headers: map[string]string{"x-claude-code-request-class": "auxiliary"}, req: responses(false), wantRole: complexityStandaloneSideRequest, wantSideRole: true},
+		{name: "surrounding whitespace is ignored", headers: map[string]string{"x-claude-code-request-class": " auxiliary "}, req: chat(false), wantRole: complexityStandaloneSideRequest, wantSideRole: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, tt.headers)
+			require.Equal(t, tt.wantRole, complexityRequestRoleOf(ctx, tt.req))
+			require.Equal(t, tt.wantSideRole, claudeCodeSideRequest(ctx))
+		})
+	}
+	require.Equal(t, complexityTurnRequest, complexityRequestRoleOf(nil, nil), "a request with no context is a turn")
+	require.False(t, claudeCodeSideRequest(nil))
+}
+
 func TestPublishLocalSessionFallbackPreservesProposalEvidence(t *testing.T) {
 	score := 0.826
 	proposal := complexityProposal{

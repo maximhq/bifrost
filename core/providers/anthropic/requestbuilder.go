@@ -316,9 +316,23 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 			}
 		}
 
+		if request.Params != nil {
+			jsonBody, err = setRawServiceTier(jsonBody, request.Params.ServiceTier)
+			if err != nil {
+				return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+			}
+		}
+
 		jsonBody, err = StripUnsupportedFieldsFromRawBody(jsonBody, cfg.Provider, capModel)
 		if err != nil {
 			return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+		}
+
+		if !cfg.IsCountTokens {
+			jsonBody, err = applyRawDropBlockRetry(ctx, jsonBody, cfg.Provider)
+			if err != nil {
+				return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+			}
 		}
 
 		jsonBody, err = ApplyDefaultEagerInputStreamingToRawBody(jsonBody, cfg.Provider, capModel)
@@ -439,6 +453,9 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 		// body and the headers describing it decided from the same bytes on
 		// both paths.
 		restoreNativeAnthropicRequestSurface(ctx, reqBody, request.Params, cfg.Provider, capModel)
+		if !cfg.IsCountTokens {
+			applyDropBlockRetry(ctx, reqBody, cfg.Provider)
+		}
 
 		AddMissingBetaHeadersToContext(ctx, reqBody, cfg.Provider)
 
@@ -678,9 +695,23 @@ func BuildAnthropicChatRequestBody(ctx *schemas.BifrostContext, request *schemas
 			}
 		}
 
+		if request.Params != nil {
+			jsonBody, err = setRawServiceTier(jsonBody, request.Params.ServiceTier)
+			if err != nil {
+				return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+			}
+		}
+
 		jsonBody, err = StripUnsupportedFieldsFromRawBody(jsonBody, cfg.Provider, capModel)
 		if err != nil {
 			return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+		}
+
+		if !cfg.IsCountTokens {
+			jsonBody, err = applyRawDropBlockRetry(ctx, jsonBody, cfg.Provider)
+			if err != nil {
+				return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+			}
 		}
 
 		jsonBody, err = ApplyDefaultEagerInputStreamingToRawBody(jsonBody, cfg.Provider, capModel)
@@ -764,6 +795,9 @@ func BuildAnthropicChatRequestBody(ctx *schemas.BifrostContext, request *schemas
 		// Anthropic model names, not Bifrost aliases.
 		stripUnsupportedAnthropicFields(reqBody, cfg.Provider, capModel)
 		applyDefaultEagerInputStreaming(reqBody, cfg.Provider, capModel)
+		if !cfg.IsCountTokens {
+			applyDropBlockRetry(ctx, reqBody, cfg.Provider)
+		}
 
 		AddMissingBetaHeadersToContext(ctx, reqBody, cfg.Provider)
 

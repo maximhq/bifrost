@@ -145,6 +145,10 @@
           "// MCP registration input the server checks before either auth gate: an unknown",
           "// connection_type is a 400 in both passes. An unresolvable target that an admin",
           "// may register still cannot be connected, which the server reports as a 500.",
+          "// group_by only accepts model or model_provider.",
+          "if (requestName === 'Get Logs Rankings (invalid group_by)' && code === 400) {",
+          "  pass = true;",
+          "}",
           "if (requestName === 'Add MCP Client (unsupported connection_type)' && code === 400) {",
           "  pass = true;",
           "}",
@@ -1609,6 +1613,7 @@
           "  'Get Logs Tokens by Dimension Histogram (Coverage Probe)': ['buckets', 'bucket_size_seconds', 'dimension', 'dimension_values'],",
           "  'Get Logs Latency by Dimension Histogram (Coverage Probe)': ['buckets', 'bucket_size_seconds', 'dimension', 'dimension_values'],",
           "  'Get Logs Rankings (Coverage Probe)': ['rankings'],",
+          "  'Get Logs Rankings (group_by=model)': ['rankings'],",
           "  'Get Logs Rankings by Dimension (Coverage Probe)': ['rankings'],",
           "  'Get Log Session (Coverage Probe)': ['session_id', 'logs', 'pagination', 'count', 'returned_count', 'has_more'],",
           "  'Get Log Session Summary (Coverage Probe)': ['session_id', 'count', 'total_cost', 'total_tokens', 'duration_ms'],",
@@ -10258,6 +10263,86 @@
                 "api",
                 "logs",
                 "rankings"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Logs Rankings (group_by=model)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status is 200', function () { pm.response.to.have.status(200); });",
+                  "pm.test('Rows are merged across providers', function () {",
+                  "  var rankings = pm.response.json().rankings || [];",
+                  "  var seen = {};",
+                  "  rankings.forEach(function (r) {",
+                  "    pm.expect(r.provider, 'provider on ' + r.model).to.equal('');",
+                  "    pm.expect(r.providers, 'providers on ' + r.model).to.be.an('array').that.is.not.empty;",
+                  "    pm.expect(seen[r.model], 'duplicate row for ' + r.model).to.equal(undefined);",
+                  "    seen[r.model] = true;",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/rankings?group_by=model",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "rankings"
+              ],
+              "query": [
+                {
+                  "key": "group_by",
+                  "value": "model"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Logs Rankings (invalid group_by)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status is 400', function () { pm.response.to.have.status(400); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/rankings?group_by=provider",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "rankings"
+              ],
+              "query": [
+                {
+                  "key": "group_by",
+                  "value": "provider"
+                }
               ]
             }
           }

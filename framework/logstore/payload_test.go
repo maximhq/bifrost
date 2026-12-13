@@ -2,6 +2,7 @@ package logstore
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -286,7 +287,7 @@ func TestObjectKey(t *testing.T) {
 
 func TestHybridObjectKeysFollowFormat(t *testing.T) {
 	ts := time.Date(2026, 4, 3, 14, 0, 0, 0, time.UTC)
-	h := &HybridLogStore{prefix: "bifrost"}
+	h := &HybridLogStore{objectTarget: objectTarget{prefix: "bifrost"}}
 
 	h.setObjectFormat(objectstore.FormatJSON, objectstore.CompressionGzip)
 	jsonKey := ObjectKey("bifrost", ts, "req_1")
@@ -305,7 +306,7 @@ func TestHybridObjectKeysFollowFormat(t *testing.T) {
 	assert.Equal(t, []string{parquetKey, jsonKey}, h.withAlternateKeys(parquetKey))
 	assert.Empty(t, h.alternateKey("bifrost/skills/abc"), "keys outside the payload formats have no alternate")
 
-	gcs := &HybridLogStore{prefix: "bifrost", singleFormat: true}
+	gcs := &HybridLogStore{objectTarget: objectTarget{prefix: "bifrost", singleFormat: true}}
 	gcs.setObjectFormat(objectstore.FormatJSON, objectstore.CompressionGzip)
 	assert.Empty(t, gcs.alternateKey(jsonKey), "a json-only backend never probes parquet keys")
 	assert.Equal(t, []string{jsonKey}, gcs.withAlternateKeys(jsonKey))
@@ -695,4 +696,22 @@ func TestAgentRawOnlyPayloadOffload(t *testing.T) {
 	var hydrated AgentLog
 	require.NoError(t, MergeAgentLogPayloadFromJSON(&hydrated, data))
 	require.Equal(t, raw, *hydrated.RawResponse)
+}
+
+// TestPayloadTextBytesCountsEveryPayloadField pins payloadTextBytes to
+// payloadFields: a field added to the list without being counted would leave
+// retained rows under-charged against the upload byte budget.
+func TestPayloadTextBytesCountsEveryPayloadField(t *testing.T) {
+	assert.Zero(t, payloadTextBytes(nil))
+	assert.Zero(t, payloadTextBytes(&Log{Provider: "openai", Model: "gpt-4o", Status: "success"}), "only payload columns are counted")
+
+	for i, field := range payloadFields {
+		// A distinct length per field, so a field counted twice cannot stand in for one left out.
+		value := strings.Repeat("v", i+1)
+		payload, err := sonic.Marshal(map[string]string{field: value})
+		require.NoError(t, err)
+		var l Log
+		require.NoError(t, MergePayloadFromJSON(&l, payload))
+		assert.Equal(t, int64(len(value)), payloadTextBytes(&l), "payload field %s", field)
+	}
 }

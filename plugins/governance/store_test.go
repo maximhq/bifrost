@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,9 +19,11 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
-// TestLocalGovernanceStore_GetGovernanceUsageDataExcludesUnrelatedState checks that the usage snapshot holds budgets and rate limits and nothing else.
+// TestLocalGovernanceStore_GetGovernanceUsageDataExcludesUnrelatedState checks that the usage data is
+// the budgets and the rate limits the store holds, by ID.
 func TestLocalGovernanceStore_GetGovernanceUsageDataExcludesUnrelatedState(t *testing.T) {
 	logger := NewMockLogger()
 	// The live store loads only the limits something holds, so the key holds both.
@@ -32,16 +35,9 @@ func TestLocalGovernanceStore_GetGovernanceUsageDataExcludesUnrelatedState(t *te
 	}, nil, nil)
 	require.NoError(t, err)
 
-	data := store.GetGovernanceUsageData(context.Background())
-	require.NotNil(t, data)
-	assert.Contains(t, data.Budgets, "budget1")
-	assert.Contains(t, data.RateLimits, "rate-limit1")
-	assert.Nil(t, data.VirtualKeys)
-	assert.Nil(t, data.Teams)
-	assert.Nil(t, data.Customers)
-	assert.Nil(t, data.Users)
-	assert.Nil(t, data.ModelConfigs)
-	assert.Nil(t, data.Providers)
+	budgets, rateLimits := store.GetGovernanceUsageData(context.Background())
+	assert.Equal(t, []string{"budget1"}, slices.Collect(maps.Keys(budgets)))
+	assert.Equal(t, []string{"rate-limit1"}, slices.Collect(maps.Keys(rateLimits)))
 }
 
 // TestGovernanceStore_GetVirtualKey tests lock-free VK retrieval
@@ -641,7 +637,7 @@ func TestGovernanceStore_KeyCalendarAlignmentSurvivesColdLoad(t *testing.T) {
 		require.NotNil(t, rateLimit)
 		assert.True(t, rateLimit.IsCalendarAligned, "rate limit %s follows the key's calendar flag after a cold load", id)
 	}
-	assert.Empty(t, store.ResetExpiredBudgetsInMemory(context.Background(), keyBudget.ID, configBudget.ID),
+	assert.Empty(t, store.ResetExpiredBudgetsInMemory(context.Background(), true, keyBudget.ID, configBudget.ID),
 		"a cold-loaded calendar budget must not reset on its creation-time rolling window")
 	assert.Equal(t, 42.0, store.LoadBudget(context.Background(), keyBudget.ID).CurrentUsage)
 }
@@ -755,7 +751,7 @@ func TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad(t *testing.T) {
 	loadedWeeklyBudget := store.LoadBudget(context.Background(), weeklyBudget.ID)
 	assert.Equal(t, 42.0, loadedWeeklyBudget.CurrentUsage)
 	assert.WithinDuration(t, lastReset, loadedWeeklyBudget.LastReset, 0)
-	assert.Empty(t, store.ResetExpiredBudgetsInMemory(context.Background(), weeklyBudget.ID),
+	assert.Empty(t, store.ResetExpiredBudgetsInMemory(context.Background(), true, weeklyBudget.ID),
 		"cold-loaded calendar budget must not reset on its creation-time rolling window")
 
 	collectedBudgets := store.CollectTeamBudgets(context.Background(), teamID)
@@ -1303,7 +1299,7 @@ func TestGovernanceStore_ResetExpiredRateLimits(t *testing.T) {
 	require.NoError(t, err)
 
 	// Reset expired rate limits
-	expiredRateLimits := store.ResetExpiredRateLimitsInMemory(context.Background())
+	expiredRateLimits := store.ResetExpiredRateLimitsInMemory(context.Background(), true)
 	err = store.ResetExpiredRateLimits(context.Background(), expiredRateLimits)
 	assert.NoError(t, err, "Reset should succeed")
 
@@ -1339,7 +1335,7 @@ func TestGovernanceStore_ResetExpiredBudgets(t *testing.T) {
 	require.NoError(t, err)
 
 	// Reset expired budgets
-	expiredBudgets := store.ResetExpiredBudgetsInMemory(context.Background())
+	expiredBudgets := store.ResetExpiredBudgetsInMemory(context.Background(), true)
 	err = store.ResetExpiredBudgets(context.Background(), expiredBudgets)
 	assert.NoError(t, err, "Reset should succeed")
 
@@ -2783,7 +2779,7 @@ func TestResolveAccessStampsVirtualKeyMetadata(t *testing.T) {
 				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 			}, nil, &liveFixture{})
 			require.NoError(t, err)
-			plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, local.live)
+			plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -2897,7 +2893,7 @@ func TestResolveAccessStampsVirtualKeyMetadataIntoDimensions(t *testing.T) {
 				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 			}, nil, &liveFixture{})
 			require.NoError(t, err)
-			plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, local.live)
+			plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -3441,8 +3437,8 @@ func TestUsageResetEpochsPublishedBeforeHooks(t *testing.T) {
 			t.Fatal("hook has incorrect dimension evidence")
 		}
 	})
-	store.ResetExpiredBudgetsInMemory(ctx, budget.ID)
-	store.ResetExpiredRateLimitsInMemory(ctx, rate.ID)
+	store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID)
+	store.ResetExpiredRateLimitsInMemory(ctx, true, rate.ID)
 	if !budgetHook || !rateHook {
 		t.Fatal("expected reset hooks")
 	}
@@ -3577,8 +3573,8 @@ func TestReloadAdoptsCalendarBeforeSweep(t *testing.T) {
 			reload(h, false, budget, rate)
 			reload(h, true, budget, rate)
 
-			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, budget.ID))
-			require.Empty(t, store.ResetExpiredRateLimitsInMemory(ctx, rate.ID))
+			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID))
+			require.Empty(t, store.ResetExpiredRateLimitsInMemory(ctx, true, rate.ID))
 			liveBudget, liveRate := store.LoadBudget(ctx, budget.ID), store.LoadRateLimit(ctx, rate.ID)
 			require.True(t, liveBudget.IsCalendarAligned)
 			require.Equal(t, 7.0, liveBudget.CurrentUsage)
@@ -3606,7 +3602,7 @@ func TestReloadAdoptsCalendarWithNewDuration(t *testing.T) {
 			reload(h, false, hourly, rate)
 			reload(h, true, budget, rate)
 
-			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, budget.ID))
+			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID))
 			live := store.LoadBudget(ctx, budget.ID)
 			require.Equal(t, 7.0, live.CurrentUsage)
 			require.True(t, live.LastReset.Equal(monthStart))
@@ -3630,8 +3626,8 @@ func TestReloadKeepsDueCalendarReset(t *testing.T) {
 			reload(h, true, budget, rate)
 
 			require.True(t, store.LoadBudget(ctx, budget.ID).LastReset.Before(monthStart))
-			require.Len(t, store.ResetExpiredBudgetsInMemory(ctx, budget.ID), 1)
-			require.Len(t, store.ResetExpiredRateLimitsInMemory(ctx, rate.ID), 1)
+			require.Len(t, store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID), 1)
+			require.Len(t, store.ResetExpiredRateLimitsInMemory(ctx, true, rate.ID), 1)
 			require.Zero(t, store.LoadBudget(ctx, budget.ID).CurrentUsage)
 			require.Zero(t, store.LoadRateLimit(ctx, rate.ID).TokenCurrentUsage)
 		})
@@ -3686,4 +3682,181 @@ func TestLaterBoundaryKeepsUnfoldedUsageWithoutReset(t *testing.T) {
 			require.True(t, liveRate.RequestLastReset.Equal(boundary))
 		})
 	}
+}
+
+// buildWidget is a record of a test build's own kind, holding budgets and a rate limit through
+// owners with a Parent, as a build's own entities hold theirs.
+type buildWidget struct{ ID string }
+
+// buildWidgetRow is a test build's widget row: the rate limit it holds and its calendar flag.
+type buildWidgetRow struct {
+	ID              string  `gorm:"primaryKey;size:64"`
+	RateLimitID     *string `gorm:"size:64"`
+	CalendarAligned bool    `gorm:"not null"`
+}
+
+// TableName names the test build's widget table.
+func (buildWidgetRow) TableName() string { return "build_widgets" }
+
+// buildWidgetBudget is a row linking a test build's widget to a budget it holds.
+type buildWidgetBudget struct {
+	WidgetID string `gorm:"size:64;not null"`
+	BudgetID string `gorm:"size:64;not null"`
+}
+
+// TableName names the test build's widget budget table.
+func (buildWidgetBudget) TableName() string { return "build_widget_budgets" }
+
+// buildWidgetKind is the test build's kind.
+const buildWidgetKind livestore.Kind = "build_widget"
+
+// buildOwnerStore returns a governance store over a live store that knows the test build's widgets
+// as holders of budgets and rate limits, and the database both read.
+func buildOwnerStore(t *testing.T) (*LocalGovernanceStore, *livestore.Store, *gorm.DB) {
+	t.Helper()
+	ctx := context.Background()
+	configStore, err := newTestConfigStore(t)
+	require.NoError(t, err)
+	db := configStore.DB()
+	require.NoError(t, db.Migrator().CreateTable(&buildWidgetRow{}, &buildWidgetBudget{}))
+	live, err := livestore.New(livestore.LimitOwners(
+		[]registry.LimitOwner{{From: "build_widget_budgets l", Column: "l.budget_id", Joins: "JOIN build_widgets o ON o.id = l.widget_id", Calendar: "o.calendar_aligned", Parent: string(buildWidgetKind), HolderID: "o.id"}},
+		[]registry.LimitOwner{{From: "build_widgets o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned", Parent: string(buildWidgetKind), HolderID: "o.id"}},
+	))
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	// widgets reads the widgets with these IDs, or every widget for nil.
+	widgets := func(ctx context.Context, db *gorm.DB, ids []string) ([]*buildWidget, error) {
+		q := db.WithContext(ctx).Model(&buildWidgetRow{}).Select("id").Order("id")
+		if ids != nil {
+			q = q.Where("id IN ?", ids)
+		}
+		var rows []*buildWidget
+		err := q.Scan(&rows).Error
+		return rows, err
+	}
+	_, err = live.Register(buildWidgetKind, []livestore.Kind{livestore.KindBudget, livestore.KindRateLimit}, livestore.Loader[buildWidget]{
+		ID: func(w *buildWidget) string { return w.ID },
+		Page: func(ctx context.Context, db *gorm.DB, after string, limit int) ([]*buildWidget, string, error) {
+			rows, err := widgets(ctx, db, nil)
+			return rows, "", err
+		},
+		ByID: func(ctx context.Context, db *gorm.DB, ids []string) ([]*buildWidget, error) {
+			return widgets(ctx, db, ids)
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, live.LoadAll(ctx, db))
+	store, err := NewLocalGovernanceStore(ctx, NewMockLogger(), nil, live, nil)
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
+	return store, live, db
+}
+
+// TestBuildOwnerCalendarSwitchAdoptsItsLimits checks that a holder a build adds switches its limits
+// onto the calendar grid as the registry's holders do: a widget turning its flag on, in the same
+// edit as a new budget duration or not, has its open windows moved onto this month's boundary when
+// its refresh brings the limits in aligned, with their usage kept; a widget first seen aligned, or
+// an aligned widget taking over limits another widget held unaligned, adopts nothing and keeps the
+// resets that are due.
+func TestBuildOwnerCalendarSwitchAdoptsItsLimits(t *testing.T) {
+	for name, tc := range map[string]struct {
+		firstDuration string // the budget's duration before the edit
+		firstAligned  bool   // whether the widget holding the limits is aligned when first seen
+		takenOver     bool   // whether the edit hands the limits to another, aligned widget
+		adopts        bool
+	}{
+		"switch on":                    {firstDuration: "1M", adopts: true},
+		"switch on with new duration":  {firstDuration: "1h", adopts: true},
+		"first seen aligned":           {firstDuration: "1M", firstAligned: true},
+		"taken over by an aligned one": {firstDuration: "1M", takenOver: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			store, live, db := buildOwnerStore(t)
+			monthStart, budget, rate := openWindow()
+			budget.ResetDuration = tc.firstDuration
+			require.NoError(t, db.Create(&budget).Error)
+			require.NoError(t, db.Create(&rate).Error)
+			require.NoError(t, db.Create(&[]buildWidgetRow{{ID: "w-1", RateLimitID: &rate.ID, CalendarAligned: tc.firstAligned}, {ID: "w-2", CalendarAligned: true}}).Error)
+			require.NoError(t, db.Create(&buildWidgetBudget{WidgetID: "w-1", BudgetID: budget.ID}).Error)
+			refs := []livestore.Ref{{Kind: buildWidgetKind, ID: "w-1"}, {Kind: buildWidgetKind, ID: "w-2"}}
+			require.NoError(t, live.Refresh(ctx, refs))
+			require.NotNil(t, store.LoadBudget(ctx, budget.ID), "the widget's budget is in memory")
+			require.NotNil(t, store.LoadRateLimit(ctx, rate.ID), "the widget's rate limit is in memory")
+
+			// The edit: a monthly budget, and the widget's flag on or the limits handed to the aligned widget.
+			require.NoError(t, db.Model(&configstoreTables.TableBudget{}).Where("id = ?", budget.ID).UpdateColumn("reset_duration", "1M").Error)
+			widget := func(id string) *gorm.DB { return db.Model(&buildWidgetRow{}).Where("id = ?", id) }
+			if tc.takenOver {
+				require.NoError(t, db.Model(&buildWidgetBudget{}).Where("budget_id = ?", budget.ID).UpdateColumn("widget_id", "w-2").Error)
+				require.NoError(t, widget("w-1").UpdateColumn("rate_limit_id", nil).Error)
+				require.NoError(t, widget("w-2").UpdateColumn("rate_limit_id", rate.ID).Error)
+			} else {
+				require.NoError(t, widget("w-1").UpdateColumn("calendar_aligned", true).Error)
+			}
+			require.NoError(t, live.Refresh(ctx, refs))
+			require.True(t, store.LoadBudget(ctx, budget.ID).IsCalendarAligned, "the budget arrives aligned")
+			require.True(t, store.LoadRateLimit(ctx, rate.ID).IsCalendarAligned, "the rate limit arrives aligned")
+
+			if !tc.adopts {
+				require.Len(t, store.ResetExpiredBudgetsInMemory(ctx, false, budget.ID), 1, "the due budget window resets")
+				require.Len(t, store.ResetExpiredRateLimitsInMemory(ctx, false, rate.ID), 1, "the due rate limit window resets")
+				return
+			}
+			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, false, budget.ID))
+			require.Empty(t, store.ResetExpiredRateLimitsInMemory(ctx, false, rate.ID))
+			liveBudget, liveRate := store.LoadBudget(ctx, budget.ID), store.LoadRateLimit(ctx, rate.ID)
+			require.Equal(t, 7.0, liveBudget.CurrentUsage)
+			require.True(t, liveBudget.LastReset.Equal(monthStart), "the budget window moved onto %s, not %s", monthStart, liveBudget.LastReset)
+			require.Equal(t, int64(17), liveRate.TokenCurrentUsage)
+			require.True(t, liveRate.TokenLastReset.Equal(monthStart), "the rate limit window moved onto %s, not %s", monthStart, liveRate.TokenLastReset)
+		})
+	}
+}
+
+// TestOverlayLiveUsageCarriesMemoryState checks what a response shows for a limit: the usage memory
+// counts, memory's last resets and reset epochs, and a budget's override cycles re-derived from the
+// result; a limit memory does not hold keeps the row's figures, and the overlay writes nothing to
+// memory.
+func TestOverlayLiveUsageCarriesMemoryState(t *testing.T) {
+	ctx := context.Background()
+	h, store := calendarHarness(t)
+	memoryReset := time.Now().Add(-time.Hour).Truncate(time.Second)
+	rowReset := memoryReset.Add(-24 * time.Hour)
+	h.putBudget(&configstoreTables.TableBudget{ID: "b", MaxLimit: 10, ResetDuration: "1d", LastReset: memoryReset, CreatedAt: memoryReset})
+	h.putRateLimit(&configstoreTables.TableRateLimit{ID: "rl", TokenMaxLimit: schemas.Ptr(int64(10)), TokenResetDuration: schemas.Ptr("1d"), TokenLastReset: memoryReset, RequestLastReset: memoryReset})
+	resetAt := time.Now()
+	_, ok := store.ResetBudgetAt(ctx, "b", resetAt)
+	require.True(t, ok)
+	_, ok = store.ResetRateLimitAt(ctx, "rl", &resetAt, &resetAt)
+	require.True(t, ok)
+	require.NoError(t, store.BumpBudgetUsage(ctx, "b", 2))
+	require.NoError(t, store.BumpRateLimitUsage(ctx, "rl", 5, true, true))
+	memoryBudget, memoryRateLimit := store.LoadBudget(ctx, "b"), store.LoadRateLimit(ctx, "rl")
+
+	// A two-cycle override anchored a window before memory's reset: one cycle has closed and one remains.
+	anchor := memoryBudget.LastReset.Add(-24 * time.Hour)
+	budget := configstoreTables.TableBudget{ID: "b", MaxLimit: 10, ResetDuration: "1d", LastReset: rowReset,
+		OverrideMode: configstoreTables.BudgetOverrideModeCycles, OverrideAmount: 5, OverrideCyclesTotal: 2,
+		OverrideCyclesRemaining: 2, OverrideAnchorReset: &anchor}
+	unknown := configstoreTables.TableBudget{ID: "not-in-memory", CurrentUsage: 7, LastReset: rowReset}
+	rateLimit := configstoreTables.TableRateLimit{ID: "rl", TokenLastReset: rowReset, RequestLastReset: rowReset}
+	budgets := []configstoreTables.TableBudget{budget, unknown}
+	store.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{budgets}, []*configstoreTables.TableRateLimit{&rateLimit, nil})
+
+	require.Equal(t, 2.0, budgets[0].CurrentUsage, "memory's usage")
+	require.True(t, budgets[0].LastReset.Equal(memoryBudget.LastReset), "memory's last reset, not the row's")
+	require.Equal(t, resetAt.UnixNano(), budgets[0].UsageResetEpoch, "memory's reset epoch")
+	require.Equal(t, 1, budgets[0].OverrideCyclesRemaining, "override cycles are re-derived from memory's last reset")
+	require.Equal(t, 7.0, budgets[1].CurrentUsage, "a budget memory does not hold keeps the row's usage")
+	require.True(t, budgets[1].LastReset.Equal(rowReset))
+
+	require.Equal(t, int64(5), rateLimit.TokenCurrentUsage, "memory's token usage")
+	require.Equal(t, int64(1), rateLimit.RequestCurrentUsage, "memory's request usage")
+	require.True(t, rateLimit.TokenLastReset.Equal(memoryRateLimit.TokenLastReset), "memory's last resets, not the row's")
+	require.True(t, rateLimit.RequestLastReset.Equal(memoryRateLimit.RequestLastReset))
+	require.Equal(t, resetAt.UnixNano(), rateLimit.TokenUsageResetEpoch, "memory's reset epochs")
+	require.Equal(t, resetAt.UnixNano(), rateLimit.RequestUsageResetEpoch)
+	require.Equal(t, 2.0, store.LoadBudget(ctx, "b").CurrentUsage, "the overlay writes nothing to memory")
 }

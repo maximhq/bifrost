@@ -87,9 +87,10 @@
 		"agentSettings": "Definições de agentes",
 		"orgChart": "Organograma",
 		"incidents": "Incidentes",
-		"cluster": "Cluster",
+		"systemHealth": "Estado do sistema",
 		"clusterNodes": "Nós",
 		"clusterStorage": "Armazenamento",
+		"inMemoryData": "Dados em memória",
 		"skills": "Competências",
 		"skillsSettings": "Definições de competências"
 	},
@@ -172,11 +173,12 @@
 		"agentSettings": "Configuração do Agent Gateway",
 		"orgChart": "Orçamentos e utilização por unidades de negócio, equipas e utilizadores",
 		"guardrailIncidents": "Pedidos bloqueados ou sinalizados por guardrails",
-		"cluster": "Monitorizar o cluster Bifrost",
+		"systemHealth": "Monitorizar nós, armazenamento e dados em memória",
 		"clusterNodes": "Estado dos nós, CPU, memória e taxa de pedidos",
 		"clusterStorage": "Bases de dados de configuração e logs, pools e consultas lentas",
+		"inMemoryData": "Entradas e tamanho estimado do que cada nó mantém em memória",
 		"clusterIncidents": "Incidentes de memória, entrega de mensagens e bases de dados",
-		"clusterSettings": "Monitorização, retenção de amostras e limite de memória",
+		"clusterSettings": "Instantâneos, monitorização, retenção de amostras e limite de memória",
 		"adaptiveRoutingIncidents": "Incidentes de encaminhamento adaptativo",
 		"skills": "Gerir competências e definições do marketplace",
 		"skillsSettings": "Configuração do marketplace de competências"
@@ -331,6 +333,7 @@
 		"promptRepository": "Repositório de prompts",
 		"modelProviders": "Fornecedores de modelos",
 		"routingTree": "Árvore de encaminhamento",
+		"systemHealthSettings": "Definições do estado do sistema",
 		"userProvisioning": "Aprovisionamento de utilizadores"
 	},
 	"error": {

@@ -305,6 +305,64 @@ func TestUpsertProviderJobLeavesASettledInteractionAlone(t *testing.T) {
 	}
 }
 
+// TestUpsertProviderJobKeepsAFailedBackgroundResponseDue pins that a failed or cancelled background
+// response stays due, the same as an interaction: it can still owe for the tokens it used, so the
+// sweeper must still settle it if no read did, and a failed settlement must stay retryable.
+func TestUpsertProviderJobKeepsAFailedBackgroundResponseDue(t *testing.T) {
+	store := setupBatchJobTestStore(t)
+	ctx := context.Background()
+	next := time.Now().UTC().Add(time.Hour).UTC()
+	for _, status := range []string{"failed", "cancelled"} {
+		id := tables.ProviderJobID(tables.ProviderJobKindResponse, "openai", "resp_"+status)
+		require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{
+			ID:               id,
+			Kind:             tables.ProviderJobKindResponse,
+			Provider:         "openai",
+			JobID:            "resp_" + status,
+			AccountingStatus: tables.ProviderJobAccountingStatusPending,
+			NextCheckAt:      &next,
+			ProviderStatus:   status,
+		}))
+		assert.NotNil(t, getBatchJob(t, store, id).NextCheckAt, "a %s background response keeps next_check_at", status)
+	}
+}
+
+// TestUpsertProviderJobLeavesASettledBackgroundResponseAlone pins that a poll which read a response
+// while it was running, and lands its upsert after another read settled it, rewrites nothing.
+func TestUpsertProviderJobLeavesASettledBackgroundResponseAlone(t *testing.T) {
+	store := setupBatchJobTestStore(t)
+	ctx := context.Background()
+	for _, status := range []string{tables.ProviderJobAccountingStatusAccounted, tables.ProviderJobAccountingStatusUnpriceable} {
+		id := tables.ProviderJobID(tables.ProviderJobKindResponse, "openai", "resp_race_"+status)
+		require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{
+			ID:               id,
+			Kind:             tables.ProviderJobKindResponse,
+			Provider:         "openai",
+			JobID:            "resp_race_" + status,
+			Model:            "gpt-4o",
+			ProviderStatus:   "completed",
+			AccountingStatus: status,
+		}))
+
+		later := time.Now().UTC().Add(time.Hour)
+		require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{
+			ID:             id,
+			Kind:           tables.ProviderJobKindResponse,
+			Provider:       "openai",
+			JobID:          "resp_race_" + status,
+			ProviderStatus: "in_progress",
+			PollAttempts:   3,
+			NextCheckAt:    &later,
+		}))
+
+		persisted := getBatchJob(t, store, id)
+		assert.Equal(t, "completed", persisted.ProviderStatus, "a stale poll must not rewrite a %s response's status", status)
+		assert.Nil(t, persisted.NextCheckAt, "a stale poll must not make a %s response due again", status)
+		assert.Zero(t, persisted.PollAttempts)
+		assert.Equal(t, status, persisted.AccountingStatus)
+	}
+}
+
 func TestListDueProviderJobsFiltersByDueAndStatus(t *testing.T) {
 	store := setupBatchJobTestStore(t)
 	ctx := context.Background()
@@ -486,4 +544,61 @@ func TestGetProviderJobsByJobIDSuffixesMatchTheLastSegmentWhole(t *testing.T) {
 	jobs, err = store.GetProviderJobsByJobIDSuffixes(ctx, tables.ProviderJobKindBatch, "vertex", []string{"123", "1_3", "123", ""})
 	require.NoError(t, err)
 	require.Len(t, jobs, 2, "several suffixes are matched in one query, duplicates and empties ignored")
+}
+
+// Relay polls hold no claim, so a late upsert must not put a settled job back on the schedule.
+func TestUpsertProviderJobLeavesSettledRelayJobsAlone(t *testing.T) {
+	ctx := context.Background()
+	for _, finish := range []string{tables.ProviderJobAccountingStatusAccounted, tables.ProviderJobAccountingStatusUnpriceable} {
+		t.Run(finish, func(t *testing.T) {
+			store := setupBatchJobTestStore(t)
+			id := tables.ProviderJobID(tables.ProviderJobKindRelay, "textract", "j-1")
+			job := &tables.TableProviderJob{ID: id, Kind: tables.ProviderJobKindRelay, Provider: "textract", JobID: "j-1", ProviderStatus: "SUCCEEDED"}
+			require.NoError(t, store.UpsertProviderJob(ctx, job))
+			require.NoError(t, store.DB().Model(&tables.TableProviderJob{}).Where("id = ?", id).Update("accounting_status", finish).Error)
+
+			next := time.Now().UTC().Add(time.Hour)
+			require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{ID: id, Kind: tables.ProviderJobKindRelay, Provider: "textract", JobID: "j-1", ProviderStatus: "IN_PROGRESS", NextCheckAt: &next, PollAttempts: 9}))
+
+			persisted := getBatchJob(t, store, id)
+			assert.Nil(t, persisted.NextCheckAt)
+			assert.Equal(t, "SUCCEEDED", persisted.ProviderStatus)
+			assert.Zero(t, persisted.PollAttempts)
+		})
+	}
+}
+
+// A poll sent outside the sweeper is counted on the row alone: its schedule and status are untouched.
+func TestIncrementProviderJobPollAttempts(t *testing.T) {
+	ctx := context.Background()
+	store := setupBatchJobTestStore(t)
+	id := tables.ProviderJobID(tables.ProviderJobKindRelay, "textract", "j-1")
+	next := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{ID: id, Kind: tables.ProviderJobKindRelay, Provider: "textract", JobID: "j-1", ProviderStatus: "IN_PROGRESS", NextCheckAt: &next, PollAttempts: 2}))
+	require.NoError(t, store.IncrementProviderJobPollAttempts(ctx, id))
+	job, err := store.GetProviderJob(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, 3, job.PollAttempts)
+	assert.Equal(t, "IN_PROGRESS", job.ProviderStatus)
+	require.NotNil(t, job.NextCheckAt)
+	assert.True(t, job.NextCheckAt.Equal(next), "the schedule is untouched")
+}
+
+// Every poll is counted on the row as it is sent, so a settlement write carrying a count read
+// earlier never drops a poll counted since: two polls elsewhere plus this node's own make 7.
+func TestUpsertProviderJobKeepsEveryRelayPoll(t *testing.T) {
+	ctx := context.Background()
+	store := setupBatchJobTestStore(t)
+	id := tables.ProviderJobID(tables.ProviderJobKindRelay, "textract", "j-1")
+	require.NoError(t, store.UpsertProviderJob(ctx, &tables.TableProviderJob{ID: id, Kind: tables.ProviderJobKindRelay, Provider: "textract", JobID: "j-1", PollAttempts: 4}))
+	read, err := store.GetProviderJob(ctx, id)
+	require.NoError(t, err)
+	require.NoError(t, store.IncrementProviderJobPollAttempts(ctx, id)) // another node's poll
+	require.NoError(t, store.IncrementProviderJobPollAttempts(ctx, id)) // and another
+	require.NoError(t, store.IncrementProviderJobPollAttempts(ctx, id)) // this node's own poll
+	read.PollAttempts++                                                 // its stale copy now says 5
+	require.NoError(t, store.UpsertProviderJob(ctx, read))
+	job, err := store.GetProviderJob(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, 7, job.PollAttempts)
 }

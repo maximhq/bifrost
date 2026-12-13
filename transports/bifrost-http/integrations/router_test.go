@@ -29,14 +29,125 @@ import (
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/passthroughparse"
 	"github.com/maximhq/bifrost/framework/tracing"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
+
+func TestPassthroughSafeHeaders(t *testing.T) {
+	tests := []struct {
+		name           string
+		headers        [][2]string
+		wantHeaders    map[string]string
+		wantCallerAuth string
+	}{
+		{
+			name:        "empty",
+			wantHeaders: map[string]string{},
+		},
+		{
+			name:        "single value",
+			headers:     [][2]string{{"X-Custom-Header", "value"}},
+			wantHeaders: map[string]string{"x-custom-header": "value"},
+		},
+		{
+			name:        "empty value",
+			headers:     [][2]string{{"X-Empty", ""}},
+			wantHeaders: map[string]string{"x-empty": ""},
+		},
+		{
+			name: "repeated values with mixed-case names",
+			headers: [][2]string{
+				{"Anthropic-Beta", "beta-one"},
+				{"anthropic-beta", "beta-two"},
+			},
+			wantHeaders: map[string]string{"anthropic-beta": "beta-one, beta-two"},
+		},
+		{
+			name: "restricted headers",
+			headers: [][2]string{
+				{"Authorization", "Bearer caller-token"},
+				{"X-API-Key", "provider-key"},
+				{"Cookie", "session=secret"},
+				{"Set-Cookie", "session=secret"},
+				{"X-BF-VK", "virtual-key"},
+				{"X-Safe", "forwarded"},
+			},
+			wantHeaders:    map[string]string{"x-safe": "forwarded"},
+			wantCallerAuth: "Bearer caller-token",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var ctx fasthttp.RequestCtx
+			for _, header := range tt.headers {
+				ctx.Request.Header.Add(header[0], header[1])
+			}
+
+			gotHeaders, gotCallerAuth := PassthroughSafeHeaders(&ctx)
+
+			require.Equal(t, tt.wantHeaders, gotHeaders)
+			require.Equal(t, tt.wantCallerAuth, gotCallerAuth)
+		})
+	}
+}
+
+func BenchmarkPassthroughSafeHeaders(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		headers [][2]string
+	}{
+		{
+			name: "single values",
+			headers: [][2]string{
+				{"Content-Type", "application/json"},
+				{"Anthropic-Version", "2023-06-01"},
+				{"User-Agent", "bifrost-test"},
+			},
+		},
+		{
+			name: "repeated values",
+			headers: [][2]string{
+				{"Content-Type", "application/json"},
+				{"Anthropic-Beta", "beta-one"},
+				{"anthropic-beta", "beta-two"},
+				{"User-Agent", "bifrost-test"},
+			},
+		},
+		{
+			name:    "10000 repeated values",
+			headers: repeatedPassthroughBenchmarkHeaders(10000),
+		},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var ctx fasthttp.RequestCtx
+			for _, header := range tc.headers {
+				ctx.Request.Header.Add(header[0], header[1])
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				PassthroughSafeHeaders(&ctx)
+			}
+		})
+	}
+}
+
+func repeatedPassthroughBenchmarkHeaders(count int) [][2]string {
+	headers := make([][2]string, count)
+	for i := range headers {
+		headers[i] = [2]string{"X-Repeated-Header", "value"}
+	}
+	return headers
+}
 
 func TestParsePassthroughBody_MultipartExtractsModelAfterFilePart(t *testing.T) {
 	var body bytes.Buffer
@@ -1714,6 +1825,178 @@ func TestHandlePassthrough_ProviderPolicy(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, []string{"POST /v1/messages"}, hits, "only the allowed route may reach the upstream")
+}
+
+// TestHandlePassthrough_CustomProviderOptInWithVirtualKey pins the router side of the
+// custom-provider opt-in for a request that presents x-bf-vk: a custom provider that opted in with
+// a policy forwards exactly what its policy lists, even a management route, and one that never
+// opted in is refused before the upstream. No governance runs here, so the key is presented but not
+// resolved; the default skips custom providers before it reads the grant, and the resolved-key case
+// is pinned in core by TestPassthroughVirtualKeyDefault* with passthroughKeepsOpenSidecar.
+func TestHandlePassthrough_CustomProviderOptInWithVirtualKey(t *testing.T) {
+	var mu sync.Mutex
+	var hits []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits = append(hits, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: passthroughTestAccount{baseURL: upstream.URL},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	r := router.New()
+	NewAnthropicPassthroughRouter(client, passthroughTestStore(), nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next })
+
+	for _, tc := range []struct {
+		provider    schemas.ModelProvider
+		uri         string
+		wantStatus  int
+		wantBodyHas string
+		wantHit     string
+	}{
+		{passthroughSidecar, "/anthropic_passthrough/v1/models/m1/predict", fasthttp.StatusOK, "", "POST /v1/models/m1/predict"},
+		{passthroughSidecar, "/anthropic_passthrough/v1/messages", fasthttp.StatusForbidden, "passthrough route POST /v1/messages is not allowed for provider " + string(passthroughSidecar), ""},
+		{passthroughSidecarOff, "/anthropic_passthrough/v1/messages", fasthttp.StatusForbidden, "passthrough is not enabled for provider " + string(passthroughSidecarOff), ""},
+	} {
+		mu.Lock()
+		hits = nil
+		mu.Unlock()
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI(tc.uri)
+		ctx.Request.Header.SetContentType("application/json")
+		ctx.Request.Header.Set("x-model-provider", string(tc.provider))
+		ctx.Request.Header.Set("x-bf-vk", "sk-bf-passthrough-caller")
+		ctx.Request.SetBodyString(`{}`)
+		r.Handler(&ctx)
+		require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), "%s %s: %s", tc.provider, tc.uri, ctx.Response.Body())
+		require.Contains(t, string(ctx.Response.Body()), tc.wantBodyHas, "%s %s", tc.provider, tc.uri)
+		mu.Lock()
+		got := hits
+		mu.Unlock()
+		if tc.wantHit == "" {
+			require.Empty(t, got, "%s %s: nothing may reach the upstream", tc.provider, tc.uri)
+			continue
+		}
+		require.Equal(t, []string{tc.wantHit}, got, "%s %s", tc.provider, tc.uri)
+	}
+}
+
+// TestHandlePassthrough_GovernedVirtualKeyDefault drives the Anthropic passthrough router with the
+// real governance plugin in the pipeline, so the virtual key in x-bf-vk is resolved into the
+// request's grant the way a deployment resolves it. On a built-in provider with no passthrough
+// policy that key reaches the Messages route and is refused the files and batches routes before
+// the upstream, while a caller without a virtual key still reaches every route.
+func TestHandlePassthrough_GovernedVirtualKeyDefault(t *testing.T) {
+	var mu sync.Mutex
+	var hits []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits = append(hits, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	config := libtest.FileOnlyGovernance(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}),
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {}},
+		map[schemas.ModelProvider][]schemas.Key{schemas.Anthropic: {{ID: "passthrough-test-key-anthropic", Models: schemas.WhiteList{"*"}, Value: *schemas.NewSecretVar("sk-ant-test-operator-key"), Weight: 1}}},
+		&configstore.GovernanceConfig{VirtualKeys: []configtables.TableVirtualKey{{
+			ID: "passthrough-default-vk", Name: "passthrough-default-vk", Value: *schemas.NewSecretVar("sk-bf-passthrough-default"), IsActive: new(true),
+			ProviderConfigs: []configtables.TableVirtualKeyProviderConfig{{Provider: string(schemas.Anthropic), AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true}},
+		}}})
+	plugin, err := governance.Init(t.Context(), nil, bifrost.NewNoOpLogger(), nil, config.LiveStore, nil, nil)
+	require.NoError(t, err)
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    passthroughTestAccount{baseURL: upstream.URL},
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	r := router.New()
+	NewAnthropicPassthroughRouter(client, passthroughTestStore(), nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next })
+
+	for _, tc := range []struct {
+		name, method, uri, vk string
+		wantStatus            int
+		wantBodyHas, wantHit  string
+	}{
+		{"virtual key reaches messages", fasthttp.MethodPost, "/anthropic_passthrough/v1/messages", "sk-bf-passthrough-default", fasthttp.StatusOK, "", "POST /v1/messages"},
+		{"virtual key reaches count_tokens", fasthttp.MethodPost, "/anthropic_passthrough/v1/messages/count_tokens", "sk-bf-passthrough-default", fasthttp.StatusOK, "", "POST /v1/messages/count_tokens"},
+		{"virtual key refused files", fasthttp.MethodPost, "/anthropic_passthrough/v1/files", "sk-bf-passthrough-default", fasthttp.StatusForbidden, "passthrough_route_not_allowed", ""},
+		{"virtual key refused file listing", fasthttp.MethodGet, "/anthropic_passthrough/v1/files", "sk-bf-passthrough-default", fasthttp.StatusForbidden, "passthrough_route_not_allowed", ""},
+		{"virtual key refused batches", fasthttp.MethodPost, "/anthropic_passthrough/v1/messages/batches", "sk-bf-passthrough-default", fasthttp.StatusForbidden, "passthrough_route_not_allowed", ""},
+		{"caller without a virtual key keeps files", fasthttp.MethodPost, "/anthropic_passthrough/v1/files", "", fasthttp.StatusOK, "", "POST /v1/files"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			hits = nil
+			mu.Unlock()
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.SetRequestURI(tc.uri)
+			ctx.Request.Header.SetContentType("application/json")
+			if tc.vk != "" {
+				ctx.Request.Header.Set("x-bf-vk", tc.vk)
+			}
+			ctx.Request.SetBodyString(`{}`)
+			r.Handler(&ctx)
+			require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+			require.Contains(t, string(ctx.Response.Body()), tc.wantBodyHas)
+			mu.Lock()
+			got := hits
+			mu.Unlock()
+			if tc.wantHit == "" {
+				require.Empty(t, got, "nothing may reach the upstream")
+				return
+			}
+			require.Equal(t, []string{tc.wantHit}, got)
+		})
+	}
+}
+
+func TestHandlePassthrough_ForwardsRepeatedHeaderValues(t *testing.T) {
+	seen := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Get("Anthropic-Beta")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: passthroughTestAccount{baseURL: upstream.URL},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	r := router.New()
+	NewAnthropicPassthroughRouter(client, passthroughTestStore(), nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next })
+
+	var ctx fasthttp.RequestCtx
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.SetRequestURI("/anthropic_passthrough/v1/messages")
+	ctx.Request.Header.SetContentType("application/json")
+	ctx.Request.Header.Add("Anthropic-Beta", "beta-one")
+	ctx.Request.Header.Add("anthropic-beta", "beta-two")
+	ctx.Request.SetBodyString(`{"model":"claude-test","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`)
+
+	r.Handler(&ctx)
+
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+	require.Equal(t, "beta-one, beta-two", <-seen)
 }
 
 // TestRegisterPassthroughTextRewriters verifies each passthrough route gets the same text rewriters as the native route
@@ -3424,7 +3707,10 @@ func runHeldStreamWith(t *testing.T, plugin schemas.LLMPlugin, hold time.Duratio
 // client gets heartbeats during the hold and then every held chunk in order, with no trace of
 // the internal commit marker.
 func TestAnthropicHeldStreamDeliversHeartbeatsThenContent(t *testing.T) {
-	const hold = 2500 * time.Millisecond
+	// The first output is sent at once, so the commit normally lands in milliseconds. The
+	// bound only has to tell "committed on output" from "committed when the hold ended";
+	// a loaded CI runner took 1.35s against the old 1.25s bound.
+	const hold = 4 * time.Second
 	res := runHeldStream(t, &holdUntilFinalPlugin{}, hold, "/anthropic/v1/messages",
 		`{"model":"anthropic/claude-test","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 
@@ -3444,7 +3730,7 @@ func TestAnthropicHeldStreamDeliversHeartbeatsThenContent(t *testing.T) {
 // The neutral OpenAI-shaped route reaches Anthropic through the same core path and must
 // commit a held stream just as early.
 func TestOpenAIChatHeldStreamCommitsEarly(t *testing.T) {
-	const hold = 2500 * time.Millisecond
+	const hold = 4 * time.Second
 	res := runHeldStream(t, &holdUntilFinalPlugin{}, hold, "/openai/v1/chat/completions",
 		`{"model":"anthropic/claude-test","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 

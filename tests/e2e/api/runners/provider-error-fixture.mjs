@@ -27,6 +27,7 @@ const completionResponse = (model, extraUsage = {}) => ({
 });
 
 const behaviours = {
+	"upstream-400-detail": () => ({ status: 400, headers: {}, body: JSON.stringify({ detail: 'Error: 400 - Bad Request - {"object":"error","message":"The input exceeds context length.","type":"BadRequestError","code":400}' }) }),
 	"upstream-500": () => ({ status: 500, headers: {}, body: errorBody("internal server error", "server_error", "internal_error") }),
 	"upstream-503": () => ({ status: 503, headers: {}, body: errorBody("service unavailable", "server_error", "service_unavailable") }),
 	"upstream-429": () => ({ status: 429, headers: { "Retry-After": "7" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
@@ -36,6 +37,11 @@ const behaviours = {
 };
 // upstream-slow answers as upstream-ok does, after SLOW_MS.
 behaviours["upstream-slow"] = () => ({ ...behaviours["upstream-ok"](), delayMs: SLOW_MS });
+// upstream-usage-truncated answers a non-streamed request as upstream-ok does. A streamed one gets the role,
+// the content and a usage frame, then the body ends with no finish_reason and no [DONE]: a provider that
+// reported usage and then failed the turn. The datasheet below prices this model, so the cost the gateway
+// records (or does not record) for it is visible.
+behaviours["upstream-usage-truncated"] = () => ({ ...behaviours["upstream-ok"](), truncateAfterUsage: true });
 // upstream-cut starts answering as upstream-ok does and drops the connection partway: a stream gets its first
 // content chunk and then a closed socket, a non-streamed request a closed socket.
 behaviours["upstream-cut"] = () => ({ ...behaviours["upstream-ok"](), cut: true });
@@ -122,7 +128,9 @@ const server = http.createServer((req, res) => {
 	// catalog decides which request types a model supports (gpt-5-pro is Responses-only, so a chat request to it is
 	// converted). Serving both from here keeps the run offline and the result independent of a remote file.
 	if (req.method === "GET" && path === "/pricing.json") {
-		return send(200, {}, JSON.stringify({}));
+		return send(200, {}, JSON.stringify({
+			"upstream-usage-truncated": { provider: "openai", mode: "chat", input_cost_per_token: 0.001, output_cost_per_token: 0.002 },
+		}));
 	}
 	if (req.method === "GET" && path === "/model-parameters.json") {
 		// supported_endpoints/mode feed the catalog's per-model request types: gpt-5-pro answers on /v1/responses only.
@@ -162,7 +170,7 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
-	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions")) {
+	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}
 	const chunks = [];
@@ -209,6 +217,18 @@ const server = http.createServer((req, res) => {
 		// than reaching the string handling below, which would throw and stop the fixture.
 		const model = typeof parsed.model === "string" ? parsed.model : "";
 		hits[model] = (hits[model] || 0) + 1;
+		if (path === "/v1/messages") {
+			if (req.headers["x-api-key"] !== "test-key") {
+				return send(401, {}, errorBody("Incorrect API key provided", "authentication_error", "invalid_api_key"));
+			}
+			if (model !== "upstream-anthropic-error-code") {
+				return send(404, {}, errorBody(`unknown fixture model ${model}`, "invalid_request_error", "model_not_found"));
+			}
+			return send(429, {}, JSON.stringify({
+				type: "error",
+				error: { type: "rate_limit_error", message: "slow down", code: "quota_exceeded" },
+			}));
+		}
 		// test-key is the only credential the fixture accepts. A request bearing any other key is refused
 		// with 401 before its model is looked at, which is how a provider refuses a caller's direct key.
 		const auth = req.headers.authorization;
@@ -274,6 +294,17 @@ const server = http.createServer((req, res) => {
 				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
 				res.write(first);
 				return setTimeout(() => req.socket.destroy(), 100);
+			}
+			if (r.truncateAfterUsage && parsed.stream === true) {
+				const completion = JSON.parse(r.body);
+				const base = { id: completion.id, object: "chat.completion.chunk", created: completion.created, model: completion.model };
+				const frames = [
+					{ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] },
+					{ ...base, choices: [{ index: 0, delta: { content: completion.choices[0].message.content }, finish_reason: null }] },
+					{ ...base, choices: [], usage: completion.usage },
+				];
+				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+				return res.end(frames.map((c) => `data: ${JSON.stringify(c)}\n\n`).join(""));
 			}
 			if (parsed.stream === true && r.status === 200 && path !== "/v1/responses") {
 				const completion = JSON.parse(r.body);

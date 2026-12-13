@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/temptoken"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/tidwall/gjson"
@@ -47,13 +49,49 @@ type OAuth2IssuanceHandler struct {
 	// extensions serves grant types the handler does not; nil when none.
 	extensions     OAuth2Extensions
 	clientMetadata *oauth2ClientMetadataResolver // resolves Client ID Metadata Document client_ids
+	// registerLimiter bounds dynamic client registrations per remote address.
+	registerLimiter *ipRateLimiter
 }
 
-// NewOAuth2IssuanceHandler creates a new issuance handler. identityResolver may
-// be nil — the VK-refresh cutoff degrades to a no-op, consistent with the
-// consent handler offering vk when no resolver is present.
-func NewOAuth2IssuanceHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver) *OAuth2IssuanceHandler {
-	return &OAuth2IssuanceHandler{store: store, tempTokens: tempTokens, identityResolver: identityResolver, clientMetadata: defaultClientMetadataResolver}
+// Dynamic client registration is anonymous and each accepted registration is a
+// stored row that the orphan sweep keeps for a day. An MCP client registers once
+// and caches its client_id, so a real deployment sees a handful of registrations
+// per address. The limit sits far above that and bounds how fast one address can
+// add rows. Like the other limiters here it is keyed by the remote address and
+// keeps its windows in a live-store table.
+const (
+	oauth2RegisterLimit       = 60
+	oauth2RegisterLimitWindow = time.Hour
+	// oauth2RegisterWindowsTable is the live-store table the registration limit
+	// keeps its per-address windows in.
+	oauth2RegisterWindowsTable = "oauth2_register_windows"
+)
+
+// NewOAuth2IssuanceHandler creates a new issuance handler. store is required. tempTokens may be
+// nil. identityResolver may be nil; the VK-refresh cutoff then degrades to a no-op, consistent
+// with the consent handler offering vk when no resolver is present.
+func NewOAuth2IssuanceHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver) (*OAuth2IssuanceHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("oauth2 issuance", "store")
+	}
+	return &OAuth2IssuanceHandler{store: store, tempTokens: tempTokens, identityResolver: identityResolver, clientMetadata: defaultClientMetadataResolver}, nil
+}
+
+// LimitRegistrations bounds dynamic client registrations per remote address,
+// keeping the windows in live. It is called once, on the handler whose routes
+// are registered; a handler built only to issue tokens serves no registration
+// and needs none. A live store holds one table of a name, so a second handler
+// on the same store cannot take the limit as well.
+func (h *OAuth2IssuanceHandler) LimitRegistrations(live *livestore.Store) error {
+	if live == nil {
+		return fmt.Errorf("oauth2 registration limit: %w", livestore.ErrNoLiveStore)
+	}
+	limiter, err := newIPRateLimiter(live, oauth2RegisterWindowsTable, oauth2RegisterLimit, oauth2RegisterLimitWindow)
+	if err != nil {
+		return err
+	}
+	h.registerLimiter = limiter
+	return nil
 }
 
 // Bounds on the client-controlled free-text fields of the issuance endpoints.
@@ -86,10 +124,7 @@ func (h *OAuth2IssuanceHandler) RegisterRoutes(r *router.Router, middlewares ...
 // (mcp_server_auth_mode=headers) disables the issuer and not just its metadata.
 // Every issuance handler returns 404 when this is false, matching discovery.
 func (h *OAuth2IssuanceHandler) issuanceEnabled() bool {
-	h.store.Mu.RLock()
-	enabled := h.store.ClientConfig.IsMCPOAuthDiscoveryEnabled()
-	h.store.Mu.RUnlock()
-	return enabled
+	return h.store.ClientSettings().IsMCPOAuthDiscoveryEnabled()
 }
 
 // --- POST /oauth2/register (RFC 7591 DCR) ---
@@ -207,6 +242,16 @@ func (h *OAuth2IssuanceHandler) handleRegister(ctx *fasthttp.RequestCtx) {
 	grantTypes, responseTypes, scope, metadataErr := validateOAuth2ClientMetadata(h.store, req)
 	if metadataErr != nil {
 		sendOAuthError(ctx, fasthttp.StatusBadRequest, metadataErr.code, metadataErr.description)
+		return
+	}
+
+	// Counted once the request is a valid registration, so a client retrying a
+	// malformed body does not spend its allowance. A valid attempt counts whether
+	// or not the insert below succeeds: a store that is failing must not become a
+	// way to retry without limit.
+	if h.registerLimiter != nil && !h.registerLimiter.allow(ctx.RemoteIP().String(), time.Now()) {
+		ctx.Response.Header.Set("Retry-After", strconv.Itoa(int(oauth2RegisterLimitWindow.Seconds())))
+		sendOAuthError(ctx, fasthttp.StatusTooManyRequests, "temporarily_unavailable", "too many client registrations from this address; try again later")
 		return
 	}
 
@@ -342,10 +387,12 @@ func (h *OAuth2IssuanceHandler) handleAuthorize(ctx *fasthttp.RequestCtx) {
 	// audience to it. A client that omits resource (e.g. one that doesn't fetch
 	// the protected-resource metadata) defaults to the canonical /mcp resource
 	// since there is exactly one; a client that does send it must match.
-	canonicalResource := oauth2MCPResourceURL(ctx, h.store)
+	// With several issuers the browser may reach this on another hostname than the
+	// client discovered, so any configured issuer's /mcp is accepted; an omitted
+	// resource binds the grant to the primary issuer.
 	if resource == "" {
-		resource = canonicalResource
-	} else if resource != canonicalResource {
+		resource = oauth2AcceptedIssuers(ctx, h.store)[0] + "/mcp"
+	} else if !oauth2ResourceServed(ctx, h.store, resource, oauth2MCPResourceURL(ctx, h.store)) {
 		redirectError("invalid_target", "resource does not identify this MCP server")
 		return
 	}
@@ -398,8 +445,7 @@ func (h *OAuth2IssuanceHandler) handleAuthorize(ctx *fasthttp.RequestCtx) {
 		tempToken = tok
 	}
 
-	base := oauth2IssuerURL(ctx, h.store)
-	consentURL := fmt.Sprintf("%s/oauth/consent?flow=%s", base, url.QueryEscape(req.ID))
+	consentURL := fmt.Sprintf("%s/oauth/consent?flow=%s", oauth2BrowserBaseURL(ctx, h.store), url.QueryEscape(req.ID))
 	if tempToken != "" {
 		consentURL += "#t=" + url.QueryEscape(tempToken)
 	}
@@ -503,6 +549,11 @@ func (h *OAuth2IssuanceHandler) handleTokenAuthCode(ctx *fasthttp.RequestCtx) {
 	}
 	if resource != "" && req.Resource != resource {
 		sendOAuthError(ctx, fasthttp.StatusBadRequest, "invalid_grant", "resource mismatch")
+		return
+	}
+	// As on refresh: a grant whose issuer was removed or changed since consent would mint a token its audience refuses.
+	if !oauth2ResourceServed(ctx, h.store, req.Resource, oauth2MCPResourceURL(ctx, h.store)) {
+		sendOAuthError(ctx, fasthttp.StatusBadRequest, "invalid_grant", "the grant was issued for a resource this server no longer serves; authorize again")
 		return
 	}
 
@@ -670,7 +721,7 @@ func (h *OAuth2IssuanceHandler) refreshGrant(ctx *fasthttp.RequestCtx, refreshTo
 	// moves that resource, and a token minted for the old one is refused by the resource for its
 	// audience, so the grant cannot refresh; the client authorizes again against the server's current
 	// address. A grant for a different resource (a /gateway/claude-code grant at /oauth2/token) is refused too.
-	if resource != servedResource {
+	if !oauth2ResourceServed(ctx, h.store, resource, servedResource) {
 		sendOAuthError(ctx, fasthttp.StatusBadRequest, "invalid_grant", "the grant was issued for a resource this server no longer serves; authorize again")
 		return
 	}
@@ -718,6 +769,7 @@ func (h *OAuth2IssuanceHandler) issueTokenPair(
 	cfg := oauth2ServerCfg(h.store)
 	accessToken, err = h.signAccessToken(ctx, AccessTokenSpec{
 		Mode: bfMode, Subject: bfSub, Scope: scope, Audience: []string{resource}, TTL: cfg.AccessTokenTTL,
+		issuer: oauth2IssuerForResource(ctx, h.store, resource),
 	})
 	if err != nil {
 		sendOAuthError(ctx, fasthttp.StatusInternalServerError, "server_error", err.Error())

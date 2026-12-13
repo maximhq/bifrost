@@ -143,6 +143,10 @@
 			"noData": "Aucune donnée d'utilisation de {{dimension}} n'est disponible pour cette période.",
 			"attributedTooltipShort": "Attribué - une requête est comptabilisée pour chaque {{dimension}} dont elle fait partie, cela peut donc dépasser le nombre réel de requêtes.",
 			"attributedTooltipLong": "Une requête est comptabilisée dans chaque {{dimension}} à laquelle elle appartient, cela peut donc dépasser le nombre total de requêtes.",
+			"groupBy": "Grouper par",
+			"groupByModel": "Modèle",
+			"groupByModelProvider": "Modèle + fournisseur",
+			"servedBy": "Servi par {{providers}}",
 			"newBadge": "nouveau",
 			"requestsCount_one": "{{formattedCount}} requête",
 			"requestsCount_other": "{{formattedCount}} requêtes"
@@ -321,6 +325,11 @@
 			"servedByFallback": "Servi par (repli)",
 			"servedModel": "Modèle servi",
 			"stopReason": "Motif d'arrêt",
+			"safeguards": "Garde-fous",
+			"safeguardVerdict": "Verdict",
+			"safeguardStage": "Étape",
+			"safeguardToolCalls": "Appels d'outils",
+			"safeguardsBadge": "Garde-fous : {{verdict}}",
 			"parentRequestID": "ID de la requête parente",
 			"filterThisSession": "· Filtrer cette session",
 			"selectedKey": "Clé sélectionnée",
@@ -489,7 +498,8 @@
 				"perRequestFee": "Frais par requête",
 				"reasoning": "Raisonnement",
 				"citations": "Citations",
-				"webSearch": "Recherche Web"
+				"webSearch": "Recherche Web",
+				"avatar": "Avatar"
 			},
 			"costPerSecond": "≈ {{value}}＄ par seconde",
 			"costPer1k": "≈ {{value}}＄ pour 1 000",
@@ -678,6 +688,14 @@
 			"turnNumber": "tour {{turn}}",
 			"turn": "tour",
 			"settledCostRow": "coût finalisé",
+			"safeguardsClassifier": "Classificateur du mode automatique",
+			"flagged": "Signalé",
+			"approved": "Approuvé",
+			"verdictUnavailable": "Indisponible",
+			"classificationStage": "Classification",
+			"classificationStageHelp": "Un modèle rapide évalue le risque de chaque appel d'outil de 0 à 100. Les appels notés 50 ou plus passent en revue des outils ; les autres sont approuvés.",
+			"toolsReviewStage": "Revue des outils",
+			"toolsReviewStageHelp": "Un modèle plus puissant analyse chaque appel escaladé par la classification, le confronte à la demande de l'utilisateur et à la politique, et le signale si le score final est de 50 ou plus.",
 			"fallbackIndex": "secours {{index}}",
 			"linked": "lié",
 			"expandTurnChain": "Développer {{summary}} de ce tour",
@@ -770,6 +788,7 @@
 			"toastExported_other": "{{count}} journaux exportés",
 			"toastFailed": "Échec de l’exportation : {{error}}",
 			"summary": {
+				"jobId": "ID de tâche : {{value}}",
 				"search": "recherche « {{value}} »",
 				"request": "requête « {{value}} »",
 				"providers": "fournisseurs ({{total}})",
@@ -820,6 +839,21 @@
 		"batchMixedModel": "mixte"
 	},
 	"relayLogs": {
+		"jobReasons": {
+			"relay_job_row_missing": "La ligne de règlement a été supprimée avant la facturation",
+			"relay_job_relay_deleted": "Le relais a été supprimé ou n'a pas pu être chargé avant la fin de la tâche",
+			"relay_job_no_usage": "La réponse finale ne contenait aucun usage à facturer",
+			"relay_job_rejected": "L’upstream a refusé l’ID de la tâche",
+			"relay_job_access_denied": "L’upstream a refusé l’accès à la tâche",
+			"relay_job_gone": "L’upstream ne connaît plus la tâche",
+			"relay_job_timeout": "Non terminée avant le délai",
+			"relay_job_params": "Paramètres de la tâche illisibles"
+		},
+		"jobOutcome": {
+			"unpriced": "Sans prix",
+			"failed": "Échoué",
+			"succeeded": "Réussi"
+		},
 		"fields": {
 			"relay": "Relais",
 			"kind": "Type",
@@ -838,7 +872,11 @@
 			"no": "Non"
 		},
 		"columns": {
-			"jobBadge": "TÂCHE",
+			"startsJob": "Démarre la tâche {{id}}",
+			"jobUntracked": "Tâche non suivie",
+			"jobUnpriced": "Sans prix : {{reason}}",
+			"jobFailed": "Échoué : {{status}}",
+			"jobBadge": "Tâche",
 			"noRoute": "Aucune route",
 			"route": "Route {{route}}",
 			"settled": "Réglée : {{status}}",
@@ -878,6 +916,14 @@
 			"perRequest": "{{value}}/req"
 		},
 		"detail": {
+			"jobStatusStat": "Statut de la tâche",
+			"jobNotSettled": "Pas encore réglé",
+			"jobSettlementFailed": "Impossible de vérifier le règlement.",
+			"jobSettlement": "Règlement de la tâche",
+			"jobUntracked": "Tâche non suivie",
+			"costUnpriced": "sans prix",
+			"unpricedBody": "Bifrost n’a pas pu fixer le prix de cette tâche : son coût est inconnu et la tâche elle-même n’a pas été facturée. L’appel de démarrage garde sa propre facturation.",
+			"unpricedTitle": "Tâche sans prix",
 			"loadingDetails": "Chargement des détails du journal de relais",
 			"notFound": "Journal de relais introuvable",
 			"loadFailed": "Ce journal de relais n’a pas pu être chargé.",
@@ -908,6 +954,11 @@
 			"tokensNotPricedValue": "{{input}} en entrée / {{output}} en sortie",
 			"matchedRoute": "Route correspondante",
 			"parentLog": "Journal parent",
+			"jobLastStatus": "Dernier statut de la tâche",
+			"jobLastHttpStatus": "Statut HTTP de la dernière interrogation",
+			"jobSettledAt": "Réglé le",
+			"jobSettledBy": "Réglé par la vérification d’état",
+			"jobLastError": "Pourquoi elle s’est terminée sans prix",
 			"responseBodyPreview": "Corps de la réponse (aperçu)",
 			"filterByValue": "Afficher les appels relay avec cette valeur",
 			"queryParameters": "Paramètres de requête",
@@ -917,6 +968,7 @@
 			"contentHidden": "La journalisation du contenu a été désactivée pour cette requête."
 		},
 		"filters": {
+			"unpriced": "Tâches sans prix",
 			"reset": "Réinitialiser",
 			"searchRelays": "Rechercher des relais",
 			"searchMethods": "Rechercher des méthodes",
@@ -938,7 +990,15 @@
 			"label": "Accès aux relais",
 			"tooltip": "Autorise cette clé à appeler les relais sur <strong>/relay/&lt;name&gt;/...</strong>. Le coût de chaque appel est imputé aux budgets de la clé. Sans relais autorisé, la clé n’en peut appeler aucun.",
 			"selectRelay": "Sélectionner un relais à ajouter",
-			"remove": "Supprimer {{name}}"
+			"remove": "Supprimer {{name}}",
+			"allRoutes": "Toutes les routes",
+			"allRoutesDescription": "Toutes les routes de ce relais, y compris les appels qui ne correspondent à aucune route",
+			"selectRoutes": "Sélectionner des routes",
+			"allRoutesAllowed": "Toutes les routes autorisées",
+			"noRoutesSelected": "Aucune route sélectionnée",
+			"deletedRoute": "Route supprimée",
+			"routeCount_one": "{{count}} route",
+			"routeCount_other": "{{count}} routes"
 		}
 	},
 	"mcpLogs": {
@@ -1131,6 +1191,8 @@
 			"enableOverheadBreakdown": "Activer la décomposition de la surcharge",
 			"metricsEndpoint": "Point de terminaison des métriques",
 			"metricsHeadersHelp": "Envoyé uniquement au point de terminaison des métriques, en plus des en-têtes communs (par ex. un nom de table Databricks).",
+			"customLabels": "Libellés personnalisés",
+			"customLabelsHelp": "Liste de noms de libellés, séparés par des virgules, à ajouter à chaque métrique. Chaque libellé prend sa valeur dans l'en-tête de requête x-bf-dim-* correspondant ou dans une valeur qu'un plugin définit sur la requête.",
 			"pushInterval": "Intervalle d’envoi (secondes)",
 			"pushIntervalHelp": "Fréquence d’envoi des métriques (1-300 secondes)",
 			"exportRawPayloads": "Exporter les charges utiles brutes",
@@ -1196,6 +1258,7 @@
 		"filters": "Filtres",
 		"hideFilters": "Masquer les filtres",
 		"noResults": "Aucun résultat",
+		"unassigned": "Non attribué",
 		"searchOrAddAStopReason": "Rechercher ou ajouter un motif d'arrêt",
 		"toolCalls": "Appels d'outils",
 		"searchOrAddAFunctionName": "Rechercher ou ajouter un nom de fonction",
@@ -1217,6 +1280,8 @@
 		"searchOrAddABusinessUnit": "Rechercher ou ajouter une unité commerciale",
 		"searchOrAddAProject": "Rechercher ou ajouter un projet",
 		"showMissingCostOnly": "Afficher uniquement les coûts manquants",
+		"safetyClassification": "Classification de sécurité",
+		"showSafetyClassificationOnly": "Afficher uniquement la classification de sécurité",
 		"localCaching": "Mise en cache locale",
 		"noMetadataKeys": "Aucune clé de métadonnées",
 		"searchMetadata": "Rechercher des métadonnées...",

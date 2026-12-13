@@ -70,7 +70,7 @@ var logsPageParams = map[string]struct{}{
 	"content_search": {}, "request_id": {}, "min_latency": {}, "max_latency": {}, "min_cost": {}, "max_cost": {},
 	"min_tokens": {}, "max_tokens": {},
 	"start_time": {}, "end_time": {}, "limit": {}, "offset": {}, "sort_by": {}, "order": {}, "polling": {},
-	"period": {}, "missing_cost_only": {}, "cache_hit_types": {}, "metadata_filters": {}, "selected_log": {},
+	"period": {}, "missing_cost_only": {}, "safeguard_classifier_only": {}, "cache_hit_types": {}, "metadata_filters": {}, "selected_log": {},
 	"grouped": {}, "agent_names": {}, "agent_correlation_id": {},
 }
 
@@ -391,6 +391,9 @@ func logsViewLink(filters *logstore.SearchFilters) string {
 	}
 	if filters.MissingCostOnly {
 		values.Set("missing_cost_only", "true")
+	}
+	if filters.SafeguardClassifierOnly {
+		values.Set("safeguard_classifier_only", "true")
 	}
 	if len(filters.MetadataFilters) > 0 {
 		// The page reads this one as a JSON object. encoding/json rather than

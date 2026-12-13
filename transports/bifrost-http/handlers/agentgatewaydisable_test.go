@@ -45,9 +45,9 @@ func TestAgentDisabledWhileItsRecordIsStaleCannotBeCalled(t *testing.T) {
 	pipeline := &grantPipeline{granted: map[string]bool{"sk-bf-one": true}}
 	manager.SetPluginPipeline(func() agent.PluginPipeline { return pipeline }, func(agent.PluginPipeline) {})
 
-	config := libtest.Config(t, nil, nil)
-	config.ClientConfig = &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), MCPServerAuthMode: tables.MCPServerAuthModeHeaders, EnforceAuthOnInference: true}
-	h := NewAgentGatewayHandler(manager, nil, config, nil)
+	config := libtest.WithSettings(t, libtest.Config(t, nil, nil), libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), MCPServerAuthMode: tables.MCPServerAuthModeHeaders, EnforceAuthOnInference: true}})
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	require.NoError(t, config.ConfigStore.DB().Create(&tables.TableAgentRegistration{Name: "alpha", AgentCardURL: cardURL, Enabled: true}).Error)
 	require.NoError(t, h.refreshAgent(ctx, "alpha", false))
 
@@ -78,7 +78,7 @@ func TestAgentDisabledWhileItsRecordIsStaleCannotBeCalled(t *testing.T) {
 	// The PUT's registration write disables the agent. Its refresh then fails, and a failed refresh
 	// keeps the previous record (TestAgentRefreshFailureKeepsTheRecord), so none is run here.
 	enabled := false
-	_, err = h.registrationManager.UpdateAgentRegistration(ctx, "alpha", agent.UpdateRequest{AgentCardURL: &cardURL, Enabled: &enabled, CredentialOrigins: []string{"http://unused"}, VirtualKeyIDs: []string{"vk-1"}})
+	_, err = h.manager.UpdateAgentRegistration(ctx, "alpha", agent.UpdateRequest{AgentCardURL: &cardURL, Enabled: &enabled, CredentialOrigins: []string{"http://unused"}, VirtualKeyIDs: []string{"vk-1"}})
 	require.NoError(t, err)
 	record, ok := config.LiveStore.Collections.Agents.Get("alpha")
 	require.True(t, ok)

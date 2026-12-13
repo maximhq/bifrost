@@ -4,8 +4,8 @@ set -euo pipefail
 # API integrations test: compiles bifrost-http, runs it against PostgreSQL using
 # tests/config.json (with a runtime config_store/logs_store overlay), then runs
 # the api-management newman collection via tests/e2e/api/runners/run-newman-api-tests.sh.
-# The Warp (unless SKIP_WARP=1), routing-wiring and model-catalog-wiring collections follow, each on a
-# server of its own.
+# The Warp (unless SKIP_WARP=1), routing-wiring, model-catalog-wiring and relay harness collections
+# follow, each on a server of its own.
 
 if command -v readlink >/dev/null 2>&1 && readlink -f "$0" >/dev/null 2>&1; then
   SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
@@ -180,24 +180,34 @@ export BIFROST_SECRET_REDACTION_CANARY="${BIFROST_SECRET_REDACTION_CANARY:-synth
 # Key server URLs (ollama/sgl/vllm) must resolve to http(s), so they use a URL canary.
 export BIFROST_SECRET_REDACTION_URL_CANARY="${BIFROST_SECRET_REDACTION_URL_CANARY:-http://127.0.0.1/synthetic-secretvar-harness-canary-0123456789}"
 
-echo "🚀 Starting bifrost-http on port $PORT..."
-"$BIFROST_BINARY" --app-dir "$TEMP_DIR" --port "$PORT" --log-level debug > "$SERVER_LOG" 2>&1 &
-BIFROST_PID=$!
-
+source "$REPO_ROOT/tests/e2e/api/runners/lib/clean-bifrost.sh"
+BOOT_ATTEMPT=1
 MAX_WAIT=180
-ELAPSED=0
-while [ $ELAPSED -lt $MAX_WAIT ]; do
-  if grep -q "successfully started bifrost" "$SERVER_LOG" 2>/dev/null; then
-    echo "✅ Bifrost started (PID $BIFROST_PID)"
-    break
-  fi
-  if ! kill -0 "$BIFROST_PID" 2>/dev/null; then
-    echo "❌ Bifrost process exited during startup"
-    cat "$SERVER_LOG"
-    exit 1
-  fi
-  sleep 1
-  ELAPSED=$((ELAPSED + 1))
+while :; do
+  echo "🚀 Starting bifrost-http on port $PORT..."
+  "$BIFROST_BINARY" --app-dir "$TEMP_DIR" --port "$PORT" --log-level debug > "$SERVER_LOG" 2>&1 &
+  BIFROST_PID=$!
+  ELAPSED=0
+  while [ $ELAPSED -lt $MAX_WAIT ]; do
+    if grep -q "successfully started bifrost" "$SERVER_LOG" 2>/dev/null; then
+      echo "✅ Bifrost started (PID $BIFROST_PID)"
+      break 2
+    fi
+    if ! kill -0 "$BIFROST_PID" 2>/dev/null; then
+      if datasheet_fetch_failed "$SERVER_LOG" && [ "$BOOT_ATTEMPT" -lt "$BIFROST_BOOT_ATTEMPTS" ]; then
+        echo "⚠️ Datasheet download failed during startup (attempt $BOOT_ATTEMPT of $BIFROST_BOOT_ATTEMPTS); retrying in $((BIFROST_BOOT_RETRY_DELAY * BOOT_ATTEMPT))s"
+        sleep $((BIFROST_BOOT_RETRY_DELAY * BOOT_ATTEMPT))
+        BOOT_ATTEMPT=$((BOOT_ATTEMPT + 1))
+        continue 2
+      fi
+      echo "❌ Bifrost process exited during startup"
+      cat "$SERVER_LOG"
+      exit 1
+    fi
+    sleep 1
+    ELAPSED=$((ELAPSED + 1))
+  done
+  break
 done
 if [ $ELAPSED -ge $MAX_WAIT ]; then
   echo "❌ Bifrost did not start within ${MAX_WAIT}s"
@@ -245,6 +255,12 @@ echo "🧪 Running model-catalog-wiring newman collection..."
 echo ""
 echo "🧪 Running semantic cache wiring newman collection (Redis and Weaviate)..."
 "$REPO_ROOT/tests/e2e/api/runners/individual/run-newman-semantic-cache-wiring-tests.sh" --binary "$BIFROST_BINARY" --port "$((PORT + 11))" --store both $REPORT_ARGS
+
+# The relay harness boots a clean server on the python profile's harness-relay-* relays and the
+# local relay upstream fixture, so it calls nothing outside this machine.
+echo ""
+echo "🧪 Running relay harness newman collection..."
+"$REPO_ROOT/tests/e2e/api/runners/individual/run-newman-relay-harness-tests.sh" --binary "$BIFROST_BINARY" --port "$((PORT + 12))" $REPORT_ARGS
 # The log-store matrix boots a clean server per log-store configuration (sqlite, postgres, and
 # the hybrid store over a local fake S3, with and without offload exclusions), because the store
 # is read at boot only, and runs the content-logging matrix (LLM and relay rows) and the relay

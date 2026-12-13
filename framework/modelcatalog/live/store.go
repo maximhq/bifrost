@@ -248,6 +248,21 @@ func (s *Store) Snapshot() map[Key]Entry {
 	return out
 }
 
+// Providers returns every provider with at least one entry, in sorted order.
+func (s *Store) Providers() []schemas.ModelProvider {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []schemas.ModelProvider
+	s.entries.Range(func(k Key, _ Entry) bool {
+		if !slices.Contains(out, k.Provider) {
+			out = append(out, k.Provider)
+		}
+		return true
+	})
+	slices.Sort(out)
+	return out
+}
+
 // CreatedForProvider returns the provider creation time of each model across
 // the provider's entries in the given mode, in Unix seconds. When keys report
 // different times for one model, the latest wins. Models without a reported

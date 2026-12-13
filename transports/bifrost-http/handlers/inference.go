@@ -39,18 +39,25 @@ func forwardProviderHeadersFromContext(ctx *fasthttp.RequestCtx, bifrostCtx *sch
 
 // CompletionHandler manages HTTP requests for completion operations
 type CompletionHandler struct {
-	modelsManager ModelsManager
-	client        *bifrost.Bifrost
-	config        *lib.Config
+	accessResolver AccessResolver
+	client         *bifrost.Bifrost
+	config         *lib.Config
 }
 
-// NewInferenceHandler creates a new completion handler instance
-func NewInferenceHandler(modelsManager ModelsManager, client *bifrost.Bifrost, config *lib.Config) *CompletionHandler {
-	return &CompletionHandler{
-		modelsManager: modelsManager,
-		client:        client,
-		config:        config,
+// NewInferenceHandler creates a new completion handler instance. client and config are required;
+// accessResolver may be nil, which leaves a model listing's provider fan-out unnarrowed.
+func NewInferenceHandler(accessResolver AccessResolver, client *bifrost.Bifrost, config *lib.Config) (*CompletionHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("inference", "client")
 	}
+	if config == nil {
+		return nil, MissingDependency("inference", "config")
+	}
+	return &CompletionHandler{
+		accessResolver: accessResolver,
+		client:         client,
+		config:         config,
+	}, nil
 }
 
 // resolveModelAndProvider parses the model string. An empty provider is allowed here —
@@ -160,6 +167,7 @@ var responsesParamsKnownFields = map[string]bool{
 	"fallbacks":              true,
 	"stream":                 true,
 	"background":             true,
+	"background_options":     true,
 	"conversation":           true,
 	"include":                true,
 	"instructions":           true,
@@ -974,10 +982,10 @@ func (h *CompletionHandler) RegisterRoutes(r *router.Router, middlewares ...sche
 // integration routes that list models; a handler wired without one leaves the fan-out alone,
 // because narrowing is an optimization over the answer and not the check that produces it.
 func (h *CompletionHandler) applyListModelsProviderFilter(bifrostCtx *schemas.BifrostContext) {
-	if h.modelsManager == nil {
+	if h.accessResolver == nil {
 		return
 	}
-	h.modelsManager.NarrowListModelsProviders(bifrostCtx)
+	h.accessResolver.NarrowListModelsProviders(bifrostCtx)
 }
 
 // listModels handles GET /v1/models - Process list models requests
@@ -2081,6 +2089,9 @@ func (h *CompletionHandler) responsesRetrieve(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		bifrostReq.StartingAfter = schemas.Ptr(n)
+	}
+	if raw := ctx.QueryArgs().Peek("last_event_id"); len(raw) > 0 {
+		bifrostReq.LastEventID = schemas.Ptr(string(raw))
 	}
 	if raw := ctx.QueryArgs().Peek("include_obfuscation"); len(raw) > 0 {
 		b, err := strconv.ParseBool(string(raw))

@@ -110,23 +110,16 @@ function listModelsAssertLines(sid, { subset = [], superset = [], absent = [], a
   ];
 }
 
-// Capture the first live model whose name starts with `prefix` into a
-// collection variable, so later steps can mutate and assert against whatever
-// the upstream actually reported (some upstreams only list dated ids, e.g.
-// claude-sonnet-4-5-20250929, so static names can't be relied on here).
-function captureModelAssertLines(sid, prefix, varName) {
+// Use a discovered model so the blacklist check survives upstream model retirements.
+function captureModelAssertLines(sid, varName) {
   return [
     `var providerName = ${jsProviderName(sid)};`,
-    `var prefix = ${JSON.stringify(prefix)};`,
     "if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
     "var body = pm.response.json();",
     "var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
     "  .map(function (m) { return m.name; });",
-    "var hit = null;",
-    "for (var i = 0; i < names.length; i++) {",
-    "  if (names[i].indexOf(prefix) === 0) { hit = names[i]; break; }",
-    "}",
-    "if (!hit) { throw new Error('no live model with prefix ' + prefix + ' in ' + JSON.stringify(names.slice(0, 20))); }",
+    "var hit = names.find(function (name) { return typeof name === 'string' && name.length > 0 && name !== '*'; });",
+    "if (!hit) { throw new Error('no live model in ' + JSON.stringify(names.slice(0, 20))); }",
     `pm.collectionVariables.set(${JSON.stringify(varName)}, hit);`,
   ];
 }
@@ -234,7 +227,7 @@ function expandScenario(sc) {
         const name = uniq(step.label);
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "2000" }];
         items.push(item(nextId("capture-model"), name, request("GET", url(["api", "models"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, captureModelAssertLines(sid, step.prefix, step.varName), cleanupName))));
+          events(pollPrerequest(step.waitSeconds), pollTest(name, captureModelAssertLines(sid, step.varName), cleanupName))));
         break;
       }
       case "assertModelDetails": {
@@ -388,7 +381,7 @@ function scenariosFor(provider) {
         "from the live list at run time because some upstreams only report dated ids.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: ["*"] })] },
-        { type: "captureModel", prefix: MODEL_A, varName: BL_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" },
+        { type: "captureModel", varName: BL_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" },
         { type: "updateKey", key: key({ id: "k1", models: ["*"], blacklisted: [`{{${BL_VAR}}}`] }) },
         { type: "assertModels", absentVars: [BL_VAR], nonEmpty: true, waitSeconds: 2, label: "blacklisted model gated out, catalog still populated" },
         { type: "cleanup" },

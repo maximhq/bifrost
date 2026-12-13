@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "자동 모드 분류기",
 		"title": "공급자",
 		"configuredProviders": "구성된 공급자",
 		"selectProvider": "제공업체 선택",
@@ -143,7 +144,11 @@
 			"sendBackRawResponseHint": "헤더로 요청별 재정의: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "원시 요청/응답 저장",
 			"storeRawHelp": "로그 레코드에 원시 요청 및 응답 페이로드를 유지해요.",
-			"storeRawHint": "헤더로 요청별 재정의: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "헤더로 요청별 재정의: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "적용 대상",
+			"rawModeHelp": "위의 원시 요청/응답 설정을 모든 요청에 적용할지, 프로바이더에 도달한 뒤 실패한 요청에만 적용할지 선택합니다.",
+			"rawModeAll": "모든 요청",
+			"rawModeErrorsOnly": "실패한 요청만"
 		},
 		"openaiConfig": "OpenAI 구성",
 		"network": {
@@ -229,6 +234,7 @@
 			"descriptionHint": "사용자를 위한 참고 사항이에요. Bifrost에서는 사용되지 않어요.",
 			"descriptionPlaceholder": "이 배포는 어떤 용도로 사용되나요?",
 			"useKeySetting": "키 설정 사용",
+			"serviceTierHint": "이 배포에 대해 키의 서비스 티어를 재정의해요.",
 			"on": "켜기",
 			"off": "끄기",
 			"deploymentName": "배포 이름",
@@ -573,6 +579,9 @@
 		"keys": {
 			"useForBatch": "일괄 API에 사용",
 			"useForBatchHelp": "일괄 API 작업에 이 키를 활성화하세요. 이 기능이 활성화된 키만 일괄 요청에 사용돼요.",
+			"serviceTier": "서비스 티어",
+			"serviceTierHelp": "채팅 및 Responses 요청에서 요청이 지정한 서비스 티어 대신 전송돼요. 각 공급자는 해당 모델이 지원하는 티어만 전달해요.",
+			"serviceTierNotSet": "설정 안 함",
 			"vpcEndpointsOptional": "VPC 엔드포인트(선택 사항)",
 			"vpcEndpointsHelp": "퍼블릭 리전 엔드포인트 대신 인터페이스 VPC 엔드포인트를 통해 트래픽을 라우팅해요. ID가 아닌 VPC 콘솔의 각 엔드포인트 DNS 이름을 사용하세요. 지역은 여전히 ​​필수이에요. 요청 서명 범위를 설정해요.",
 			"vpc": {
@@ -914,7 +923,8 @@
 			"modeAllDefault": "모든 경로(기본값)",
 			"modeOff": "사용 안 함",
 			"modeAllDescription": "모든 경로가 전달됩니다.",
-			"modeCustomDescription": "규칙과 일치하는 경로만 전달됩니다.",
+			"modeAllDescriptionBuiltIn": "가상 키가 없는 호출자에게는 모든 경로가 전달됩니다. 가상 키는 맞춤에 경로를 나열하지 않는 한 추론 경로에만 접근할 수 있습니다. 호출자 자신의 ChatGPT 로그인 토큰으로 보낸 Codex 경로만 제한되지 않습니다.",
+			"modeCustomDescription": "규칙과 일치하는 경로만 전달됩니다. 이 목록은 가상 키 유무와 관계없이 모든 호출자에게 적용되므로 클라이언트가 사용하는 추론 경로도 포함하세요. 호출자 자신의 ChatGPT 로그인 토큰으로 전송되는 Codex 경로만 이 목록으로 확인하지 않습니다.",
 			"modeOffDescription": "이 공급자로 보내는 패스스루 요청은 거부됩니다.",
 			"modeOffDescriptionCustom": "이 공급자를 지정하는 패스스루 요청은 거부됩니다.",
 			"anyMethod": "모든 메서드",
@@ -926,7 +936,8 @@
 			"endpointHint": "클라이언트는 <code>{{path}}</code>를 호출합니다.",
 			"endpointHintWithHeader": "클라이언트는 <code>{{header}}</code> 헤더와 함께 <code>{{path}}</code>를 호출합니다.",
 			"allowedRoutes": "허용된 경로",
-			"allRoutesWarning": "파일, 배치, 파인 튜닝 같은 관리 API를 포함한 모든 공급자 엔드포인트에 모든 가상 키로 접근할 수 있습니다.",
+			"allRoutesWarning": "가상 키가 없는 호출자는 파일, 배치, 파인튜닝 같은 관리 API를 포함해 공급자의 모든 엔드포인트에 접근할 수 있습니다. 가상 키는 추론 경로에만 접근할 수 있으며, 다른 경로를 허용하려면 맞춤을 선택하고 경로를 나열하세요. 호출자 자신의 ChatGPT 로그인 토큰으로 보낸 Codex 경로만 제한되지 않습니다.",
+			"everyRouteRuleWarning": "메서드가 없는 /** 규칙은 가상 키를 포함한 모든 호출자에게 모든 경로를 전달합니다. 파일, 배치, 파인튜닝 및 기타 관리 API에 공급자 키로 접근할 수 있습니다.",
 			"pathsHelp": "경로는 경로 접두사 뒤의 부분과 일치합니다. <code>*</code>는 한 세그먼트 안에서 일치하고, 마지막의 <code>/**</code>는 해당 경로와 그 아래 모든 경로에 일치합니다. 메서드를 지정하지 않으면 모든 메서드가 허용됩니다.",
 			"pathsHelpVersioned": "경로는 API 버전부터 시작하는 경로 접두사 뒤의 부분과 일치합니다. <code>*</code>는 한 세그먼트 안에서 일치하고, 마지막의 <code>/**</code>는 해당 경로와 그 아래 모든 경로에 일치합니다. 메서드를 지정하지 않으면 모든 메서드가 허용됩니다.",
 			"methods": "메서드",
@@ -1333,8 +1344,8 @@
 		"rotateGraceNote": "이전 키는 {{date}}까지 유효합니다.",
 		"rotatedBulkPartial": "회전된 {{count}} 가상 키. {{failed}}가 실패했습니다.{{graceNote}}",
 		"rotatedBulk": "회전된 {{count}} 가상 키.{{graceNote}}",
-		"rotatedBulkNotLoaded": "저장되었지만 로드되지 않았을 수 있는 키: {{notLoaded}}개. 각 키를 다시 저장하거나 Bifrost를 재시작할 때까지 이전 값이 계속 작동할 수 있어요.",
-		"rotatedNotLoaded": "가상 키가 순환되었지만 새 값이 로드되지 않았을 수 있어요. 키를 다시 저장하거나 Bifrost를 재시작할 때까지 이전 값이 계속 작동할 수 있어요.",
+		"rotatedBulkNotLoaded": "저장되었지만 로드되지 않았을 수 있는 키: {{notLoaded}}개. 각 키를 변경해서 저장하거나 Bifrost가 재시작될 때까지 이전 값이 계속 작동할 수 있어요.",
+		"rotatedNotLoaded": "가상 키가 순환되었지만 새 값이 로드되지 않았을 수 있어요. 키를 변경해서 저장하거나 Bifrost가 재시작될 때까지 이전 값이 계속 작동할 수 있어요.",
 		"filtersApplied": "적용된 필터:",
 		"filterSearch": "\"{{query}}\"를 검색하세요",
 		"filterCustomer": "고객 필터",
@@ -1377,7 +1388,22 @@
 		"leavesGoverningOwnerUnassigned": "아래에서 설정하세요. 설정하지 않으면 할당 해제된 후 요청이 거부됩니다.",
 		"ownerProfileNoticeUnnamed": "이 키는 {{owner}}의 액세스 프로필에 따라 관리됩니다. 프로필의 예산, 요청 한도 및 공급자가 이 키에 적용됩니다.",
 		"managedByProfileToggleHint": "이 가상 키는 액세스 프로필에서 관리됩니다. 프로필에서 활성화하거나 비활성화하세요.",
-		"noUpdatePermission": "가상 키를 업데이트할 권한이 없습니다."
+		"noUpdatePermission": "가상 키를 업데이트할 권한이 없습니다.",
+		"copyNameAria": "{{name}} 이름 복사",
+		"nameCopied": "키 이름이 복사되었습니다",
+		"secretKey": {
+			"title": "비밀 키입니다",
+			"warning": "이 키를 가진 사람은 누구나 해당 예산으로 요청을 보낼 수 있습니다.",
+			"shareName": "이 키를 알려 주려면 이름을 공유하세요:",
+			"confirmCopy": "키 복사",
+			"confirmReveal": "키 표시",
+			"cancel": "취소",
+			"copyAria": "비밀 키 복사",
+			"revealAria": "비밀 키 표시",
+			"hideAria": "비밀 키 숨기기",
+			"auditFailedReveal": "키를 표시하지 못했습니다. 다시 시도하세요.",
+			"auditFailedCopy": "키를 복사하지 못했습니다. 다시 시도하세요."
+		}
 	},
 	"modelLimits": {
 		"title": "예산 및 한도",
@@ -1648,6 +1674,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "출력 / 표준 음성 오디오 토큰 (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "입력 / 맞춤 음성 오디오 토큰 (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "출력 / 맞춤 음성 오디오 토큰 (Voice Live)",
+			"output_cost_per_avatar_second": "출력 / 아바타 초",
+			"output_cost_per_custom_avatar_second": "출력 / 맞춤 아바타 초",
 			"output_cost_per_video_token": "출력 / 비디오 토큰",
 			"input_cost_per_image_token": "입력 / 이미지 토큰",
 			"input_cost_per_image": "입력 / 이미지",
@@ -2159,8 +2187,8 @@
 				"estimateBackfill_one": "제안을 켜기 전의 요청 {{count}}개를 먼저 로그에서 임베딩합니다.",
 				"estimateBackfill_other": "제안을 켜기 전의 요청 {{count}}개를 먼저 로그에서 임베딩합니다.",
 				"estimateBackfillUnknown": "제안을 켜기 전의 이전 요청은 먼저 로그에서 임베딩될 수 있습니다. 그 수는 계산할 수 없었습니다.",
-				"captureUnavailableEmbedded": "제안에는 Weaviate, Qdrant, Redis, Pinecone 같은 공유 벡터 저장소가 필요합니다. 이 게이트웨이의 벡터 저장소는 각 게이트웨이의 메모리에 벡터를 보관하는 Chromem이므로 제안용 요청이 수집되지 않습니다.",
-				"captureUnavailableNone": "제안에는 수집한 요청을 보관할 Weaviate, Qdrant, Redis, Pinecone 같은 공유 벡터 저장소가 필요합니다. 구성된 저장소가 없으므로 제안용 요청이 수집되지 않습니다.",
+				"captureUnavailableEmbedded": "제안에는 Weaviate, Qdrant, Redis, Pinecone, pgvector 같은 공유 벡터 저장소가 필요합니다. 이 게이트웨이의 벡터 저장소는 각 게이트웨이의 메모리에 벡터를 보관하는 Chromem이므로 제안용 요청이 수집되지 않습니다.",
+				"captureUnavailableNone": "제안에는 수집한 요청을 보관할 Weaviate, Qdrant, Redis, Pinecone, pgvector 같은 공유 벡터 저장소가 필요합니다. 구성된 저장소가 없으므로 제안용 요청이 수집되지 않습니다.",
 				"runInBackground": "게이트웨이 안에서 요청 경로 밖의 백그라운드로 실행됩니다.",
 				"runStart": "실행 시작",
 				"stale": "이후 문구가 변경됨",

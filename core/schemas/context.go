@@ -39,6 +39,8 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyURLPath:                 {},
 	BifrostContextKeyDeferTraceCompletion:    {},
 	BifrostContextKeyAttemptTrail:            {},
+	BifrostContextKeyThinkingDropBlockRetry:  {},
+	BifrostContextKeyThinkingDropBlockNoop:   {},
 	BifrostContextKeyStreamGated:             {},
 	BifrostContextKeyStreamAttemptAbort:      {},
 	BifrostContextKeyStreamCommitWatch:       {},
@@ -46,6 +48,7 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyMCPCallerCapabilities:   {},
 	BifrostContextKeyMCPInputResumption:      {},
 	BifrostContextKeyMCPRoundTripID:          {},
+	BifrostContextKeyMCPProgressReporter:     {},
 	BifrostContextKeyMCPRequestedToolName:    {},
 	BifrostContextKeyMCPToolUIResourceURI:    {},
 	BifrostContextKeyMCPToolAppOnly:          {},
@@ -67,6 +70,18 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyClientIP:                {},
 
 	BifrostContextKeyPassthroughModelListFilter: {},
+
+	BifrostContextKeyRestrictCallerStorageLocations: {},
+}
+
+// RestrictsCallerStorageLocations reports whether governance marked the request's caller as one who
+// may name only the storage locations a provider key allows. A nil context is not restricted.
+func RestrictsCallerStorageLocations(ctx *BifrostContext) bool {
+	if ctx == nil {
+		return false
+	}
+	restricted, _ := ctx.Value(BifrostContextKeyRestrictCallerStorageLocations).(bool)
+	return restricted
 }
 
 // isReservedKey reports whether key is a reserved context key whose writes are
@@ -79,6 +94,12 @@ func isReservedKey(key any) bool {
 	}
 	_, ok = reservedKeys[contextKey]
 	return ok
+}
+
+// writeDropped reports whether a public write to key is dropped: always for the storage restriction
+// (only RestrictCallerStorageLocations writes it), and for a reserved key while writes are blocked.
+func (bc *BifrostContext) writeDropped(key any) bool {
+	return key == any(BifrostContextKeyRestrictCallerStorageLocations) || bc.blockRestrictedWrites.Load() && isReservedKey(key)
 }
 
 // pluginLogStore holds plugin log entries accumulated during request processing.
@@ -253,12 +274,14 @@ func (bc *BifrostContext) Grant() Grant {
 	if g := root.grant.Load(); g != nil {
 		return *g
 	}
-	ancestor := root.inheritedGrant()
-	if ancestor == nil {
+	found := root.inheritedGrant()
+	if found == nil {
 		return nil
 	}
 	// Remembered here so the next read does not walk the chain again. Shared, not copied: a
-	// request and the contexts derived from it are one request, with one answer.
+	// request and the contexts derived from it are one request, with one answer. The stored
+	// copy is declared only once a grant is found, so a request without one allocates nothing.
+	ancestor := found
 	root.grant.CompareAndSwap(nil, &ancestor)
 	if g := root.grant.Load(); g != nil {
 		return *g
@@ -534,7 +557,7 @@ func (bc *BifrostContext) SetValue(key, value any) {
 		return
 	}
 	// Check if the key is a reserved key
-	if bc.blockRestrictedWrites.Load() && isReservedKey(key) {
+	if bc.writeDropped(key) {
 		// we silently drop writes for these reserved keys
 		return
 	}
@@ -557,7 +580,7 @@ func (bc *BifrostContext) SetValueForRealtimeTurns(key, value any) {
 		bc.valueDelegate.SetValueForRealtimeTurns(key, value)
 		return
 	}
-	if bc.blockRestrictedWrites.Load() && isReservedKey(key) {
+	if bc.writeDropped(key) {
 		return
 	}
 	bc.valuesMu.Lock()
@@ -672,6 +695,14 @@ func (bc *BifrostContext) GetOrStoreOpencodeSession(supplier func() string) stri
 	return value
 }
 
+// RestrictCallerStorageLocations marks the request's caller as one who may name only the storage
+// locations a provider key allows. Governance calls it from the pre-request hooks, past the reserved
+// write block. It only turns the restriction on: public writers never write the key (writeDropped).
+// Bifrost-internal (set by governance - DO NOT CALL THIS MANUALLY).
+func (bc *BifrostContext) RestrictCallerStorageLocations() {
+	bc.setReservedValue(BifrostContextKeyRestrictCallerStorageLocations, true)
+}
+
 // ReadyStreamCommitWatch records that a held stream attempt produced the chunk its first-chunk
 // check would commit on, so the pause/resume gate holding that chunk signals the check with
 // StreamCommitMarker instead. Startup events the check withholds must not call it: a commit
@@ -725,7 +756,7 @@ func (bc *BifrostContext) ClearValue(key any) {
 		return
 	}
 	// Check if the key is a reserved key
-	if bc.blockRestrictedWrites.Load() && isReservedKey(key) {
+	if bc.writeDropped(key) {
 		// we silently drop writes for these reserved keys
 		return
 	}
@@ -751,7 +782,7 @@ func (bc *BifrostContext) GetAndSetValue(key any, value any) any {
 	bc.valuesMu.Lock()
 	defer bc.valuesMu.Unlock()
 	// Check if the key is a reserved key
-	if bc.blockRestrictedWrites.Load() && isReservedKey(key) {
+	if bc.writeDropped(key) {
 		// we silently drop writes for these reserved keys
 		return bc.userValues[key]
 	}
@@ -771,7 +802,7 @@ func (bc *BifrostContext) updateValue(key any, update func(current any) any) {
 		bc.valueDelegate.updateValue(key, update)
 		return
 	}
-	if bc.blockRestrictedWrites.Load() && isReservedKey(key) {
+	if bc.writeDropped(key) {
 		return
 	}
 	bc.valuesMu.Lock()

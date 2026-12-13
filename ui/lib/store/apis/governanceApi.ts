@@ -63,6 +63,14 @@ import {
 import { nextSuggestionsOffset, SUGGESTIONS_PAGE_SIZE } from "@/lib/utils/suggestionPages";
 import { baseApi } from "./baseApi";
 
+type VirtualKeyPayload = Omit<VirtualKey, "is_active"> & { is_active?: boolean | null };
+type VirtualKeyPagePayload = Omit<GetVirtualKeysResponse, "virtual_keys"> & { virtual_keys: VirtualKeyPayload[] | null };
+type VirtualKeyDetailResponse<Key = VirtualKey> = { virtual_key: Key; virtual_mcp_ids: number[] };
+
+function withVirtualKeyActiveDefault(key: VirtualKeyPayload): VirtualKey {
+	return { ...key, is_active: key.is_active ?? true };
+}
+
 // suggestionsUrl is a model router's phrase suggestion endpoint.
 function suggestionsUrl(routerId: string, rest = ""): string {
 	return `/routing/model-routers/${encodeURIComponent(routerId)}/suggestions${rest}`;
@@ -108,11 +116,19 @@ export const governanceApi = baseApi.injectEndpoints({
 					...virtualKeyMetadataQueryParams(params?.metadata),
 				},
 			}),
+			transformResponse: (response: VirtualKeyPagePayload) => ({
+				...response,
+				virtual_keys: (response.virtual_keys ?? []).map(withVirtualKeyActiveDefault),
+			}),
 			providesTags: ["VirtualKeys"],
 		}),
 
-		getVirtualKey: builder.query<{ virtual_key: VirtualKey; virtual_mcp_ids: number[] }, string>({
+		getVirtualKey: builder.query<VirtualKeyDetailResponse, string>({
 			query: (vkId) => `/governance/virtual-keys/${vkId}`,
+			transformResponse: (response: VirtualKeyDetailResponse<VirtualKeyPayload>) => ({
+				...response,
+				virtual_key: withVirtualKeyActiveDefault(response.virtual_key),
+			}),
 			providesTags: (result, error, vkId) => [{ type: "VirtualKeys", id: vkId }],
 		}),
 
@@ -135,7 +151,7 @@ export const governanceApi = baseApi.injectEndpoints({
 			invalidatesTags: ["VirtualKeys", "ModelConfigs"],
 		}),
 
-		rotateVirtualKey: builder.mutation<{ message: string; warning?: string; virtual_key: VirtualKey }, string>({
+		rotateVirtualKey: builder.mutation<{ message: string; loaded: boolean; virtual_key: VirtualKey }, string>({
 			query: (vkId) => ({
 				url: `/governance/virtual-keys/${vkId}/rotate`,
 				method: "POST",
@@ -186,6 +202,8 @@ export const governanceApi = baseApi.injectEndpoints({
 					...(params?.offset !== undefined && { offset: params.offset }),
 					...(params?.search && { search: params.search }),
 					...(params?.customer_id && { customer_id: params.customer_id }),
+					...(params?.sort_by && { sort_by: params.sort_by }),
+					...(params?.order && { order: params.order }),
 				},
 			}),
 			providesTags: ["Teams"],
@@ -295,6 +313,8 @@ export const governanceApi = baseApi.injectEndpoints({
 					...(params?.limit && { limit: params.limit }),
 					...(params?.offset !== undefined && { offset: params.offset }),
 					...(params?.search && { search: params.search }),
+					...(params?.sort_by && { sort_by: params.sort_by }),
+					...(params?.order && { order: params.order }),
 				},
 			}),
 			providesTags: ["Customers"],

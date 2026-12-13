@@ -360,9 +360,11 @@ func TestRoutingPluginBootSkipsOnlyTheRouterItCannotServe(t *testing.T) {
 	assert.Equal(t, "healthy", router, "the routers that cannot take requests are passed over")
 }
 
-// liveFrom returns a live store loaded from store's database, closed when the test ends.
+// liveFrom writes client settings to store, as a boot does, and returns a live store loaded from its
+// database, closed when the test ends.
 func liveFrom(t *testing.T, store configstore.ConfigStore) *livestore.Store {
 	t.Helper()
+	require.NoError(t, store.UpdateClientConfig(t.Context(), &configstore.ClientConfig{RoutingChainMaxDepth: rules.DefaultChainMaxDepth}))
 	live, err := livestore.New()
 	require.NoError(t, err)
 	t.Cleanup(live.Close)

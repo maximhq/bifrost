@@ -429,15 +429,9 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		logger.Warn("telemetry plugin: user_labels_enabled multiplies metric series by end-user count; monitor Prometheus memory")
 	}
 
-	var filteredCustomLabels []string
-	if len(config.CustomLabels) > 0 {
-		for _, label := range config.CustomLabels {
-			if !containsLabel(defaultBifrostLabels, label) && !containsLabel(defaultHTTPLabels, label) && !containsLabel(defaultMCPLabelNames, label) && !containsLabel(perMetricLabelNames, label) {
-				filteredCustomLabels = append(filteredCustomLabels, label)
-			} else {
-				logger.Info("custom label %s is already a default label, it will be ignored", label)
-			}
-		}
+	filteredCustomLabels, ignoredCustomLabels := schemas.FilterCustomLabels(config.CustomLabels, defaultBifrostLabels, defaultHTTPLabels, defaultMCPLabelNames, perMetricLabelNames)
+	for _, label := range ignoredCustomLabels {
+		logger.Info("custom label %s is already a default label, it will be ignored", label)
 	}
 
 	// bifrostLabels returns a freshly allocated base+extra+custom label set. Fresh
@@ -757,7 +751,7 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 	// would repeat a relay label.
 	var relayCustomLabels []string
 	for _, label := range filteredCustomLabels {
-		if !containsLabel(relayMetricLabelNames, label) {
+		if !schemas.MetricLabelIn(relayMetricLabelNames, label) {
 			relayCustomLabels = append(relayCustomLabels, label)
 		}
 	}
@@ -1157,18 +1151,10 @@ func swapActiveRequest(ctx *schemas.BifrostContext, requestType schemas.RequestT
 //  1. x-bf-dim-* headers (canonical; BifrostContextKeyDimensions)
 //  2. Direct BifrostContextKey lookup (Go SDK usage — documented API)
 func (p *PrometheusPlugin) applyCustomLabels(ctx *schemas.BifrostContext, labelValues map[string]string) {
-	dims, _ := ctx.Value(schemas.BifrostContextKeyDimensions).(map[string]string)
+	dims := schemas.ContextDimensions(ctx)
 	for _, key := range p.customLabels {
-		if dims != nil {
-			if v, ok := dims[key]; ok {
-				labelValues[key] = v
-				continue
-			}
-		}
-		if value := ctx.Value(schemas.BifrostContextKey(key)); value != nil {
-			if strValue, ok := value.(string); ok {
-				labelValues[key] = strValue
-			}
+		if value, ok := schemas.CustomLabelValue(ctx, dims, key); ok {
+			labelValues[key] = value
 		}
 	}
 }

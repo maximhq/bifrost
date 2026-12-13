@@ -22,7 +22,7 @@ func TestMCPGatewayAdmissionOfTokenIdentities(t *testing.T) {
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 	}, nil, &liveFixture{})
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 

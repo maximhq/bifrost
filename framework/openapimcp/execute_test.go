@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	mcputils "github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -993,4 +994,28 @@ func TestBuildRequest_TemplatedQueryHonorsStyleAndRequired(t *testing.T) {
 			}
 		}
 	}
+}
+
+// signerRefusingTransport refuses every request the way the aws_sigv4 signer refuses a
+// redirect.
+type signerRefusingTransport struct{}
+
+// RoundTrip returns the signer's redirect refusal.
+func (signerRefusingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, mcputils.ErrAWSSigV4Redirect
+}
+
+// TestExecute_SignerRefusalNamesNoURL: a call the aws_sigv4 signer refused is reported with
+// the signer's fixed text alone: neither the host nor the path, which carries the
+// arguments, reaches the tool result.
+func TestExecute_SignerRefusalNamesNoURL(t *testing.T) {
+	ts, _ := newCaptureServer(t, nil)
+	exec, syn := petstoreExecutor(t, ts, func(o *ServerOptions) { o.HTTPClient = &http.Client{Transport: signerRefusingTransport{}} })
+	res, err := exec.Execute(context.Background(), findTool(t, syn, "getPetById"), map[string]any{"petId__path": "path-marker-7"})
+	require.NoError(t, err)
+	require.True(t, res.IsError)
+	text := fmt.Sprint(res.Content)
+	assert.Contains(t, text, "request to upstream failed: "+mcputils.ErrAWSSigV4Redirect.Error())
+	assert.NotContains(t, text, "path-marker-7")
+	assert.NotContains(t, text, strings.TrimPrefix(ts.URL, "http://"))
 }

@@ -76,14 +76,12 @@ func LegacyLimitsGovernedBy(ctx context.Context, holderKind, holderID string) (s
 	return guard(ctx, holderKind, holderID)
 }
 
-// Config is the configuration for the governance plugin
+// Config is the configuration for the governance plugin. Whether a request must present a
+// credential, the headers it must carry, automatic MCP tool injection and the ownership of provider
+// objects are client settings, which the plugin reads from the live store on every request that needs
+// them, so a change applies from the next request.
 type Config struct {
-	IsVkMandatory         *bool     `json:"is_vk_mandatory"`
-	RequiredHeaders       *[]string `json:"required_headers"` // Pointer to live config slice; changes are reflected immediately without restart
-	IsEnterprise          bool      `json:"is_enterprise"`
-	DisableAutoToolInject *bool     `json:"disable_auto_tool_inject"`
-	// Reports the live client.enforce_vk_object_ownership; nil means on
-	ObjectOwnershipEnforced func() bool `json:"-"`
+	IsEnterprise bool `json:"is_enterprise"`
 	// LogTimestampPrecision is the precision the log store keeps request timestamps at; zero keeps
 	// them exact. Usage counted around a reset compares the request's start at this precision, so
 	// live counters and the logs put a request on the same side of the reset.
@@ -113,6 +111,9 @@ type BaseGovernancePlugin interface {
 	GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *BudgetAndRateLimitStatus
 	PublishRoutingAllowlist(ctx *schemas.BifrostContext, modelStr string)
 	LoadBalanceProvider(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error
+	// IsMCPAllowedForUser reports whether the user may call the MCP client named mcpClientName,
+	// so a dashboard surface can offer to connect their own credential to it.
+	IsMCPAllowedForUser(ctx context.Context, mcpClientName, userID string) bool
 }
 
 // AttributeRoutingEmbeddingCostPlugin is an optional capability for governance
@@ -146,14 +147,7 @@ type GovernancePlugin struct {
 	// registrations, keys and the teams and customers they sit under.
 	live *livestore.Store
 
-	cfgMutex sync.RWMutex
-
-	isVkMandatory         *bool
-	requiredHeaders       *[]string // pointer to live config slice; lowercased at check time
-	isEnterprise          bool
-	disableAutoToolInject *bool
-
-	objectOwnershipEnforcedFn func() bool
+	isEnterprise bool
 }
 
 // Init initializes and returns a governance plugin instance.
@@ -166,7 +160,7 @@ type GovernancePlugin struct {
 //   - Enables all governance features with optimized defaults.
 //   - If `configStore` is nil, usage is kept in memory only (no persistence).
 //   - If `modelCatalog` is nil, cost calculation is skipped.
-//   - `config.IsVkMandatory` controls whether `x-bf-vk` is required in PreLLMHook.
+//   - The live store's client settings say whether `x-bf-vk` is required in PreLLMHook.
 //
 // Parameters:
 //   - ctx: base context for the plugin; a child context with cancel is created.
@@ -174,7 +168,7 @@ type GovernancePlugin struct {
 //   - logger: logger used by all subcomponents.
 //   - configStore: configuration store used for persistence; may be nil.
 //   - live: the loaded live store the plugin reads keys, teams, customers, limits, model configs,
-//     providers and MCP clients from; required.
+//     providers, MCP clients and the client settings from; required, with client settings.
 //   - modelCatalog: optional model catalog to compute request cost.
 //
 // Returns:
@@ -207,16 +201,8 @@ func Init(
 		logger.Warn("governance plugin requires MCP catalog to calculate cost, all MCP cost calculations will be skipped.")
 	}
 
-	// Handle nil config - use safe defaults
-	var isVkMandatory *bool
-	var requiredHeaders *[]string
-	var disableAutoToolInject *bool
-	var objectOwnershipEnforcedFn func() bool
-	if config != nil {
-		isVkMandatory = config.IsVkMandatory
-		requiredHeaders = config.RequiredHeaders
-		disableAutoToolInject = config.DisableAutoToolInject
-		objectOwnershipEnforcedFn = config.ObjectOwnershipEnforced
+	if err := requireClientSettings(live); err != nil {
+		return nil, err
 	}
 
 	newStoreStart := time.Now()
@@ -242,25 +228,31 @@ func Init(
 
 	ctx, cancelFunc := context.WithCancel(ctx)
 	plugin := &GovernancePlugin{
-		ctx:                   ctx,
-		cancelFunc:            cancelFunc,
-		store:                 governanceStore,
-		resolver:              resolver,
-		tracker:               tracker,
-		configStore:           configStore,
-		modelCatalog:          modelCatalog,
-		mcpCatalog:            mcpCatalog,
-		logger:                logger,
-		isVkMandatory:         isVkMandatory,
-		cfgMutex:              sync.RWMutex{},
-		requiredHeaders:       requiredHeaders,
-		isEnterprise:          config != nil && config.IsEnterprise,
-		disableAutoToolInject: disableAutoToolInject,
-		live:                  live,
-
-		objectOwnershipEnforcedFn: objectOwnershipEnforcedFn,
+		ctx:          ctx,
+		cancelFunc:   cancelFunc,
+		store:        governanceStore,
+		resolver:     resolver,
+		tracker:      tracker,
+		configStore:  configStore,
+		modelCatalog: modelCatalog,
+		mcpCatalog:   mcpCatalog,
+		logger:       logger,
+		isEnterprise: config != nil && config.IsEnterprise,
+		live:         live,
 	}
 	return plugin, nil
+}
+
+// requireClientSettings fails when live is nil or holds no client settings, which the plugin reads on
+// every request without a nil check.
+func requireClientSettings(live *livestore.Store) error {
+	if live == nil {
+		return fmt.Errorf("governance plugin: %w", livestore.ErrNoLiveStore)
+	}
+	if live.Singletons.ClientSettings.Get() == nil {
+		return fmt.Errorf("governance plugin: %w", livestore.ErrNoClientSettings)
+	}
+	return nil
 }
 
 // InitFromStore initializes and returns a governance plugin instance with a custom store.
@@ -297,19 +289,8 @@ func InitFromStore(
 	if governanceStore == nil {
 		return nil, fmt.Errorf("governance store is nil")
 	}
-	if live == nil {
-		return nil, fmt.Errorf("governance plugin: %w", livestore.ErrNoLiveStore)
-	}
-	// Handle nil config - use safe defaults
-	var isVkMandatory *bool
-	var requiredHeaders *[]string
-	var disableAutoToolInject *bool
-	var objectOwnershipEnforcedFn func() bool
-	if config != nil {
-		isVkMandatory = config.IsVkMandatory
-		requiredHeaders = config.RequiredHeaders
-		disableAutoToolInject = config.DisableAutoToolInject
-		objectOwnershipEnforcedFn = config.ObjectOwnershipEnforced
+	if err := requireClientSettings(live); err != nil {
+		return nil, err
 	}
 	if config != nil {
 		// Set before the tracker exists, so no charge reads it while it is written. A store that
@@ -325,23 +306,17 @@ func InitFromStore(
 	tracker := NewUsageTracker(ctx, governanceStore, resolver, configStore, logger)
 	ctx, cancelFunc := context.WithCancel(ctx)
 	plugin := &GovernancePlugin{
-		ctx:                   ctx,
-		cancelFunc:            cancelFunc,
-		store:                 governanceStore,
-		resolver:              resolver,
-		tracker:               tracker,
-		configStore:           configStore,
-		modelCatalog:          modelCatalog,
-		mcpCatalog:            mcpCatalog,
-		logger:                logger,
-		live:                  live,
-		isVkMandatory:         isVkMandatory,
-		cfgMutex:              sync.RWMutex{},
-		requiredHeaders:       requiredHeaders,
-		isEnterprise:          config != nil && config.IsEnterprise,
-		disableAutoToolInject: disableAutoToolInject,
-
-		objectOwnershipEnforcedFn: objectOwnershipEnforcedFn,
+		ctx:          ctx,
+		cancelFunc:   cancelFunc,
+		store:        governanceStore,
+		resolver:     resolver,
+		tracker:      tracker,
+		configStore:  configStore,
+		modelCatalog: modelCatalog,
+		mcpCatalog:   mcpCatalog,
+		logger:       logger,
+		live:         live,
+		isEnterprise: config != nil && config.IsEnterprise,
 	}
 	return plugin, nil
 }
@@ -391,11 +366,9 @@ func (p *GovernancePlugin) GetName() string {
 	return PluginName
 }
 
-// UpdateEnforceAuthOnInference updates the enforce auth on inference config
-func (p *GovernancePlugin) UpdateEnforceAuthOnInference(enforceAuthOnInference bool) {
-	p.cfgMutex.Lock()
-	defer p.cfgMutex.Unlock()
-	p.isVkMandatory = new(enforceAuthOnInference)
+// vkMandatory reports whether a request must present a credential.
+func (p *GovernancePlugin) vkMandatory() bool {
+	return p.live.Singletons.ClientSettings.Get().EnforceAuthOnInference
 }
 
 // HTTPTransportPreAuthHook is a no-op: this plugin does no credential work, so it has
@@ -729,13 +702,11 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 	// Step 1: was any authentication presented at all? A credential that was presented and turned out to
 	// grant nothing is a different answer, reported by the identity step below; telling a caller who
 	// supplied a key to supply one is not a useful refusal.
-	p.cfgMutex.RLock()
-	if !PresentedAnyCredential(ctx) && p.isVkMandatory != nil && *p.isVkMandatory {
+	if !presentedCredentialFor(ctx, evaluationRequest) && p.vkMandatory() {
 		message := "virtual key is required. Provide a virtual key via the x-bf-vk header."
 		if p.isEnterprise {
 			message = "authentication is required. Provide a virtual key (x-bf-vk), API key, or user token."
 		}
-		p.cfgMutex.RUnlock()
 		return nil, &schemas.BifrostError{
 			Type:       new("virtual_key_required"),
 			StatusCode: new(401),
@@ -747,7 +718,6 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 			ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied},
 		}
 	}
-	p.cfgMutex.RUnlock()
 
 	// Step 2: the access itself: may it be used at all? Whether a credential is real, active and
 	// unexpired is settled when its permit is built, so this reads the answer off the permits rather
@@ -992,9 +962,7 @@ func (p *GovernancePlugin) PreRequestHook(ctx *schemas.BifrostContext, req *sche
 	// tool grant, never expand it — prune entries the key does not allow.
 	includeToolsProvided := p.pruneMCPIncludeToolsFromContext(ctx, access)
 
-	p.cfgMutex.RLock()
-	autoInjectDisabled := p.disableAutoToolInject != nil && *p.disableAutoToolInject
-	p.cfgMutex.RUnlock()
+	autoInjectDisabled := p.live.Singletons.ClientSettings.Get().MCPDisableAutoToolInject
 	// An include-clients filter opts the request into tool injection even when
 	// auto-injection is disabled (see ParseAndAddToolsToRequest in core/mcp), so
 	// the key's allowlist must be stamped on every path where injection can run.
@@ -1599,6 +1567,70 @@ func (p *GovernancePlugin) Cleanup() error {
 	return cleanupErr
 }
 
+// readsStoredRun reports whether a request only read or cancelled a stored run that job accounting
+// settles. Every such response repeats the run's full usage; its tokens are charged once, when the
+// run settles.
+func readsStoredRun(requestType schemas.RequestType, result *schemas.BifrostResponse) bool {
+	switch requestType {
+	case schemas.ResponsesRetrieveRequest, schemas.ResponsesCancelRequest:
+		return result.ResponsesResponse != nil && result.ResponsesResponse.ProviderJob != nil
+	case schemas.ResponsesRetrieveStreamRequest:
+		stream := result.ResponsesStreamResponse
+		return stream != nil && stream.Response != nil && stream.Response.ProviderJob != nil
+	}
+	return false
+}
+
+// settledUsageTokens returns the gross token count of the usage a result carries and
+// the part of it the provider served from its prompt cache. Both are zero when the
+// result carries no usage; the read count is zero when the usage has no read detail.
+// The gross includes the cached reads: every provider converter counts them in the
+// prompt or input tokens that make up the total, which is what lets a rate limit
+// charge the gross minus the reads. O(1), no allocation.
+func settledUsageTokens(result *schemas.BifrostResponse) (gross, cachedRead int) {
+	switch {
+	case result.TextCompletionResponse != nil && result.TextCompletionResponse.Usage != nil:
+		return llmUsageTokens(result.TextCompletionResponse.Usage)
+	case result.ChatResponse != nil && result.ChatResponse.Usage != nil:
+		return llmUsageTokens(result.ChatResponse.Usage)
+	case result.ResponsesResponse != nil && result.ResponsesResponse.Usage != nil:
+		return responsesUsageTokens(result.ResponsesResponse.Usage)
+	case result.ResponsesStreamResponse != nil && result.ResponsesStreamResponse.Response != nil && result.ResponsesStreamResponse.Response.Usage != nil:
+		return responsesUsageTokens(result.ResponsesStreamResponse.Response.Usage)
+	case result.EmbeddingResponse != nil && result.EmbeddingResponse.Usage != nil:
+		return llmUsageTokens(result.EmbeddingResponse.Usage)
+	case result.SpeechResponse != nil && result.SpeechResponse.Usage != nil:
+		return result.SpeechResponse.Usage.TotalTokens, 0
+	case result.SpeechStreamResponse != nil && result.SpeechStreamResponse.Usage != nil:
+		return result.SpeechStreamResponse.Usage.TotalTokens, 0
+	case result.TranscriptionResponse != nil && result.TranscriptionResponse.Usage != nil && result.TranscriptionResponse.Usage.TotalTokens != nil:
+		return *result.TranscriptionResponse.Usage.TotalTokens, 0
+	case result.TranscriptionStreamResponse != nil && result.TranscriptionStreamResponse.Usage != nil && result.TranscriptionStreamResponse.Usage.TotalTokens != nil:
+		return *result.TranscriptionStreamResponse.Usage.TotalTokens, 0
+	case result.PassthroughResponse != nil:
+		if su := result.PassthroughResponse.PassthroughUsage; su != nil && su.LLMUsage != nil {
+			return llmUsageTokens(su.LLMUsage)
+		}
+	}
+	return 0, 0
+}
+
+// llmUsageTokens returns usage's total tokens and its prompt cache read tokens.
+func llmUsageTokens(usage *schemas.BifrostLLMUsage) (gross, cachedRead int) {
+	if usage.PromptTokensDetails != nil {
+		cachedRead = usage.PromptTokensDetails.CachedReadTokens
+	}
+	return usage.TotalTokens, cachedRead
+}
+
+// responsesUsageTokens returns usage's total tokens and its input cache read tokens.
+func responsesUsageTokens(usage *schemas.ResponsesResponseUsage) (gross, cachedRead int) {
+	if usage.InputTokensDetails != nil {
+		cachedRead = usage.InputTokensDetails.CachedReadTokens
+	}
+	return usage.TotalTokens, cachedRead
+}
+
 // postHookWorker is a worker function that processes the response and updates usage tracking
 // It is used to avoid blocking the main thread when updating usage tracking
 // Handles both cases: with virtual key and without virtual key (empty string)
@@ -1628,42 +1660,22 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifro
 		if p.modelCatalog != nil && result != nil {
 			cost = p.modelCatalog.CalculateCost(result, pricingScopes)
 		}
-		tokensUsed := 0
+		tokensUsed, cachedReadTokens := 0, 0
 		// The request failed/was cancelled but the provider still
 		// processed tokens (carried on BifrostError.ExtraFields.BilledUsage).
 		// Bill those tokens — Anthropic charges us for them regardless.
 		if result == nil && bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage != nil {
 			billedUsage := bifrostErr.ExtraFields.BilledUsage
-			tokensUsed = billedUsage.TotalTokens
+			tokensUsed, cachedReadTokens = llmUsageTokens(billedUsage)
 			billedReason = "partial_usage_on_error"
 			if p.modelCatalog != nil {
 				cost = p.modelCatalog.CalculateCostForUsage(billedUsage, provider, model, requestType, pricingScopes)
 			}
 		}
 		if result != nil {
-			switch {
-			case result.TextCompletionResponse != nil && result.TextCompletionResponse.Usage != nil:
-				tokensUsed = result.TextCompletionResponse.Usage.TotalTokens
-			case result.ChatResponse != nil && result.ChatResponse.Usage != nil:
-				tokensUsed = result.ChatResponse.Usage.TotalTokens
-			case result.ResponsesResponse != nil && result.ResponsesResponse.Usage != nil:
-				tokensUsed = result.ResponsesResponse.Usage.TotalTokens
-			case result.ResponsesStreamResponse != nil && result.ResponsesStreamResponse.Response != nil && result.ResponsesStreamResponse.Response.Usage != nil:
-				tokensUsed = result.ResponsesStreamResponse.Response.Usage.TotalTokens
-			case result.EmbeddingResponse != nil && result.EmbeddingResponse.Usage != nil:
-				tokensUsed = result.EmbeddingResponse.Usage.TotalTokens
-			case result.SpeechResponse != nil && result.SpeechResponse.Usage != nil:
-				tokensUsed = result.SpeechResponse.Usage.TotalTokens
-			case result.SpeechStreamResponse != nil && result.SpeechStreamResponse.Usage != nil:
-				tokensUsed = result.SpeechStreamResponse.Usage.TotalTokens
-			case result.TranscriptionResponse != nil && result.TranscriptionResponse.Usage != nil && result.TranscriptionResponse.Usage.TotalTokens != nil:
-				tokensUsed = *result.TranscriptionResponse.Usage.TotalTokens
-			case result.TranscriptionStreamResponse != nil && result.TranscriptionStreamResponse.Usage != nil && result.TranscriptionStreamResponse.Usage.TotalTokens != nil:
-				tokensUsed = *result.TranscriptionStreamResponse.Usage.TotalTokens
-			case result.PassthroughResponse != nil:
-				if su := result.PassthroughResponse.PassthroughUsage; su != nil && su.LLMUsage != nil {
-					tokensUsed = su.LLMUsage.TotalTokens
-				}
+			tokensUsed, cachedReadTokens = settledUsageTokens(result)
+			if readsStoredRun(requestType, result) {
+				tokensUsed, cachedReadTokens = 0, 0
 			}
 		}
 		// A successful response normally carries routing metadata and CalculateCost
@@ -1687,6 +1699,7 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifro
 			RequestStartedAt: requestStartedAt,
 			Success:          success,
 			TokensUsed:       int64(tokensUsed),
+			CachedReadTokens: int64(cachedReadTokens),
 			Cost:             cost,
 			RequestID:        requestID,
 			BillingNonce:     billingNonce,
@@ -1712,6 +1725,9 @@ func (p *GovernancePlugin) GetGovernanceStore() GovernanceStore {
 	return p.store
 }
 
+// ReportUsage charges a settled job to the budgets and rate limits its request named, then
+// to the model-scoped ones of each model it ran. Each rate limit charge carries its own
+// cached read count, so limits that leave cached reads out take their own net.
 func (p *GovernancePlugin) ReportUsage(ctx context.Context, usage jobaccounting.UsageReport) error {
 	var errs []error
 
@@ -1728,6 +1744,9 @@ func (p *GovernancePlugin) ReportUsage(ctx context.Context, usage jobaccounting.
 		}
 	}
 
+	// The job's own cached reads go only to the limits it names; each model's
+	// charge below derives its own count from ctx, never from this one.
+	rateLimitCtx := withCachedReadTokens(ctx, usage.CachedReadTokens)
 	for _, rateLimitID := range usage.RateLimitIDs {
 		billingKey := fmt.Sprintf("%s:rate-limit:%s", usage.RequestID, rateLimitID)
 		if usage.RequestID != "" && !p.tracker.tryClaimBatchBilling(billingKey) {
@@ -1740,7 +1759,7 @@ func (p *GovernancePlugin) ReportUsage(ctx context.Context, usage jobaccounting.
 		// then wiped by the reset worker. It adds tokensUsed and one request,
 		// which is exactly what a settled batch contributes. A job whose create
 		// already counted as a request (an interaction run) adds tokens only.
-		if err := p.store.BumpRateLimitUsage(ctx, rateLimitID, usage.TokensUsed, true, !usage.SkipRequestCount); err != nil {
+		if err := p.store.BumpRateLimitUsage(rateLimitCtx, rateLimitID, usage.TokensUsed, true, !usage.SkipRequestCount); err != nil {
 			p.tracker.releaseBatchBilling(billingKey)
 			errs = append(errs, err)
 		}
@@ -1802,6 +1821,7 @@ func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage joba
 				}
 			}
 		}
+		modelCtx := withCachedReadTokens(ctx, modelUsage.CachedReadTokens)
 		for _, rateLimitID := range rateLimitIDs {
 			if alreadyCharged["rate-limit:"+rateLimitID] {
 				continue
@@ -1810,7 +1830,7 @@ func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage joba
 			if usage.RequestID != "" && !p.tracker.tryClaimBatchBilling(billingKey) {
 				continue
 			}
-			if err := p.store.BumpRateLimitUsage(ctx, rateLimitID, modelUsage.TokensUsed, true, !usage.SkipRequestCount); err != nil {
+			if err := p.store.BumpRateLimitUsage(modelCtx, rateLimitID, modelUsage.TokensUsed, true, !usage.SkipRequestCount); err != nil {
 				p.tracker.releaseBatchBilling(billingKey)
 				errs = append(errs, err)
 			}

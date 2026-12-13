@@ -493,6 +493,148 @@ func TestPreRequestHook_ToolContinuationReusesTurnTierWithoutSessionRouting(t *t
 	}
 }
 
+// claudeCodeContext is the context of a request in a Claude Code session: Claude Code's request
+// class and, for an agent it spawned, the agent id.
+func claudeCodeContext(sessionID, requestClass, agentID string) *schemas.BifrostContext {
+	ctx := complexitySessionContext(sessionID)
+	headers := map[string]string{"x-claude-code-request-class": requestClass}
+	if agentID != "" {
+		headers["x-claude-code-agent-id"] = agentID
+	}
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, headers)
+	return ctx
+}
+
+// withTools gives a chat request a function tool, as a request built on the conversation's
+// prompt carries the conversation's tools.
+func withTools(req *schemas.BifrostRequest) *schemas.BifrostRequest {
+	req.ChatRequest.Params = &schemas.ChatParameters{Tools: []schemas.ChatTool{
+		{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "read_file"}},
+	}}
+	return req
+}
+
+// claudeCodeStep is one request of a Claude Code session and the tier and model it must get.
+type claudeCodeStep struct {
+	label        string
+	requestClass string
+	agentID      string
+	req          *schemas.BifrostRequest
+	wantTier     string
+	wantModel    string
+	// wantLog, when set, is a routing log line the request must write.
+	wantLog string
+}
+
+// runClaudeCodeSteps sends the steps in order in one session and serves each one, so whatever a
+// served request keeps for its turn is in place before the next step.
+func runClaudeCodeSteps(t *testing.T, plugin *routing.RoutingPlugin, sessionID string, steps []claudeCodeStep) {
+	t.Helper()
+	for _, step := range steps {
+		ctx := claudeCodeContext(sessionID, step.requestClass, step.agentID)
+		require.NoError(t, plugin.PreRequestHook(ctx, step.req), step.label)
+		require.Equal(t, step.wantTier, ctx.Value(schemas.BifrostContextKeyGovernanceComplexityTier), step.label)
+		require.Equal(t, step.wantModel, routedModel(step.req), step.label)
+		if step.wantLog != "" {
+			require.Contains(t, routingLogs(ctx), step.wantLog, step.label)
+		}
+		_, _, err := plugin.PostLLMHook(ctx, servedChatResponse(), nil)
+		require.NoError(t, err, step.label)
+	}
+}
+
+// tieredSessionPlugin is the tiered fixture with the semantic classifier ready, with
+// session-aware routing on or off.
+func tieredSessionPlugin(t *testing.T, sessionRouting bool) *routing.RoutingPlugin {
+	t.Helper()
+	plugin := newTieredComplexityRuleFixture(t)
+	plugin.SetEmbeddingRequestExecutor(testEmbeddingExecutor)
+	config := sessionAnalyzerConfig()
+	if !sessionRouting {
+		config.Session = nil
+	}
+	require.NoError(t, plugin.ReloadComplexityAnalyzerConfig(config))
+	waitForSemanticClassifier(t, plugin)
+	return plugin
+}
+
+const (
+	standaloneSideRequestLog = "Complexity classified a side request on its own, outside the conversation's tier state: request_class=auxiliary"
+	forkedSideRequestLog     = "Complexity followed the conversation's tier for a side request that shares its prompt: tier=MEDIUM request_class="
+)
+
+func TestPreRequestHook_ClaudeCodeStandaloneSideRequestKeepsTheTurnTier(t *testing.T) {
+	plugin := tieredSessionPlugin(t, false)
+	runClaudeCodeSteps(t, plugin, "standalone-turn", []claudeCodeStep{
+		{label: "a MEDIUM turn", requestClass: "main", req: withTools(chatRequest("a medium request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+		{label: "a side request with its own prompt is classified on its own", requestClass: "auxiliary", req: chatRequest("a simple request"),
+			wantTier: complexity.TierSimple, wantModel: "tier-simple-model"},
+		{label: "the turn's tool continuation stays on the turn's tier", requestClass: "main", req: withTools(toolContinuationRequest("a medium request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model", wantLog: "Complexity reused this turn's tier: tier=MEDIUM reason=tool-continuation"},
+	})
+}
+
+func TestPreRequestHook_ClaudeCodeForkedSideRequestsFollowTheTurnTier(t *testing.T) {
+	plugin := tieredSessionPlugin(t, false)
+	runClaudeCodeSteps(t, plugin, "forked-turn", []claudeCodeStep{
+		{label: "a MEDIUM turn", requestClass: "main", req: withTools(chatRequest("a medium request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+		{label: "a side request on the conversation's prompt follows the turn", requestClass: "auxiliary", req: withTools(chatRequest("a simple request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model", wantLog: forkedSideRequestLog + "auxiliary"},
+		{label: "a compaction follows the turn", requestClass: "compaction", req: withTools(chatRequest("a complex request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model", wantLog: forkedSideRequestLog + "compaction"},
+		{label: "the turn's tool continuation stays on the turn's tier", requestClass: "main", req: withTools(toolContinuationRequest("a medium request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+	})
+}
+
+func TestPreRequestHook_ClaudeCodeSideRequestsLeaveTheSessionTier(t *testing.T) {
+	plugin := tieredSessionPlugin(t, true)
+	runClaudeCodeSteps(t, plugin, "side-session", []claudeCodeStep{
+		{label: "the session starts MEDIUM", requestClass: "main", req: withTools(chatRequest("a medium request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+		{label: "a standalone side request is not held at the session's tier", requestClass: "auxiliary", req: chatRequest("a simple request"),
+			wantTier: complexity.TierSimple, wantModel: "tier-simple-model", wantLog: standaloneSideRequestLog},
+		{label: "a standalone side request does not raise the session", requestClass: "auxiliary", req: chatRequest("a complex request"),
+			wantTier: complexity.TierComplex, wantModel: "tier-complex-model"},
+		{label: "a forked side request follows the session without raising it", requestClass: "auxiliary", req: withTools(chatRequest("a complex request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model", wantLog: forkedSideRequestLog + "auxiliary"},
+		{label: "a compaction follows the session", requestClass: "compaction", req: withTools(chatRequest("a simple request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+		{label: "the session is still MEDIUM", requestClass: "main", req: withTools(chatRequest("a simple request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+	})
+}
+
+func TestPreRequestHook_ClaudeCodeStandaloneSideRequestSkipsTheComplexCeiling(t *testing.T) {
+	plugin := tieredSessionPlugin(t, true)
+	runClaudeCodeSteps(t, plugin, "side-ceiling", []claudeCodeStep{
+		{label: "the session reaches COMPLEX", requestClass: "main", req: withTools(chatRequest("a complex request")),
+			wantTier: complexity.TierComplex, wantModel: "tier-complex-model"},
+		{label: "a standalone side request is classified on its own", requestClass: "auxiliary", req: chatRequest("a simple request"),
+			wantTier: complexity.TierSimple, wantModel: "tier-simple-model", wantLog: standaloneSideRequestLog},
+		{label: "the session stays COMPLEX", requestClass: "main", req: withTools(chatRequest("a simple request")),
+			wantTier: complexity.TierComplex, wantModel: "tier-complex-model"},
+	})
+}
+
+func TestPreRequestHook_ClaudeCodeSideRequestFollowsTheAgentThatSentIt(t *testing.T) {
+	plugin := tieredSessionPlugin(t, true)
+	runClaudeCodeSteps(t, plugin, "side-agent", []claudeCodeStep{
+		{label: "the main conversation is MEDIUM", requestClass: "main", req: withTools(chatRequest("a medium request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+		{label: "a subagent is SIMPLE", requestClass: "subagent", agentID: "agent-a", req: withTools(chatRequest("a simple request")),
+			wantTier: complexity.TierSimple, wantModel: "tier-simple-model"},
+		{label: "the subagent's compaction follows the subagent", requestClass: "compaction", agentID: "agent-a", req: withTools(chatRequest("a complex request")),
+			wantTier: complexity.TierSimple, wantModel: "tier-simple-model"},
+		{label: "the subagent is still SIMPLE", requestClass: "subagent", agentID: "agent-a", req: withTools(chatRequest("a simple request")),
+			wantTier: complexity.TierSimple, wantModel: "tier-simple-model"},
+		{label: "the main conversation is still MEDIUM", requestClass: "main", req: withTools(chatRequest("a simple request")),
+			wantTier: complexity.TierMedium, wantModel: "tier-medium-model"},
+	})
+}
+
 func TestPreRequestHook_ComplexSessionSkipsLaterClassifierCalls(t *testing.T) {
 	plugin := newSessionComplexityRuleFixture(t)
 	var calls atomic.Int64

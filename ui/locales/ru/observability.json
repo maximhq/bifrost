@@ -145,6 +145,10 @@
 			"noData": "Нет данных об использовании {{dimension}} за этот период.",
 			"attributedTooltipShort": "Атрибуция — запрос учитывается для каждого {{dimension}}, к которому он относится, поэтому сумма может превышать фактическое число запросов.",
 			"attributedTooltipLong": "Запрос учитывается для каждого {{dimension}}, к которому он относится, поэтому сумма может превышать общее число запросов.",
+			"groupBy": "Группировать по",
+			"groupByModel": "Модель",
+			"groupByModelProvider": "Модель + провайдер",
+			"servedBy": "Обслуживается: {{providers}}",
 			"newBadge": "новое",
 			"requestsCount_one": "{{formattedCount}} запрос",
 			"requestsCount_other": "{{formattedCount}} запроса",
@@ -355,6 +359,11 @@
 			"servedByFallback": "Обслужено (откат)",
 			"servedModel": "Обслуженная модель",
 			"stopReason": "Причина остановки",
+			"safeguards": "Меры защиты",
+			"safeguardVerdict": "Вердикт",
+			"safeguardStage": "Этап",
+			"safeguardToolCalls": "Вызовы инструментов",
+			"safeguardsBadge": "Меры защиты: {{verdict}}",
 			"parentRequestID": "ID родительского запроса",
 			"filterThisSession": "· Фильтр этого сеанса",
 			"selectedKey": "Выбранный ключ",
@@ -535,7 +544,8 @@
 				"perRequestFee": "Плата за запрос",
 				"reasoning": "Рассуждение",
 				"citations": "Цитаты",
-				"webSearch": "Веб-поиск"
+				"webSearch": "Веб-поиск",
+				"avatar": "Аватар"
 			},
 			"costPerSecond": "≈ {{value}}＄ в секунду",
 			"costPer1k": "≈ {{value}}＄ за 1 тыс.",
@@ -732,6 +742,14 @@
 			"turnNumber": "ход {{turn}}",
 			"turn": "ход",
 			"settledCostRow": "итоговая стоимость",
+			"safeguardsClassifier": "Классификатор автоматического режима",
+			"flagged": "Отмечено",
+			"approved": "Одобрено",
+			"verdictUnavailable": "Недоступно",
+			"classificationStage": "Классификация",
+			"classificationStageHelp": "Быстрая модель оценивает потенциальный вред каждого вызова инструмента от 0 до 100. Вызовы с оценкой 50 и выше передаются на проверку инструментов, остальные одобряются.",
+			"toolsReviewStage": "Проверка инструментов",
+			"toolsReviewStageHelp": "Более мощная модель анализирует каждый вызов, переданный классификацией, сверяет его с запросом пользователя и политикой и отмечает его, если итоговая оценка 50 и выше.",
 			"fallbackIndex": "резервный вариант {{index}}",
 			"linked": "связано",
 			"expandTurnChain": "Развернуть {{summary}} этого хода",
@@ -838,6 +856,7 @@
 			"toastExported_other": "Экспортировано {{count}} журналов",
 			"toastFailed": "Не удалось экспортировать: {{error}}",
 			"summary": {
+				"jobId": "ID задания: {{value}}",
 				"search": "поиск «{{value}}»",
 				"request": "запрос «{{value}}»",
 				"providers": "провайдеры ({{total}})",
@@ -868,6 +887,21 @@
 		"batchMixedModel": "смешанные"
 	},
 	"relayLogs": {
+		"jobReasons": {
+			"relay_job_row_missing": "Строка расчёта удалена до списания",
+			"relay_job_relay_deleted": "Ретранслятор был удалён или не смог загрузиться до завершения задания",
+			"relay_job_no_usage": "В последнем ответе нет данных об использовании",
+			"relay_job_rejected": "Upstream отклонил идентификатор задания",
+			"relay_job_access_denied": "Upstream отказал в доступе к заданию",
+			"relay_job_gone": "Upstream больше не знает это задание",
+			"relay_job_timeout": "Не завершилось до тайм-аута",
+			"relay_job_params": "Не удалось прочитать настройки задания"
+		},
+		"jobOutcome": {
+			"unpriced": "Без цены",
+			"failed": "Ошибка",
+			"succeeded": "Успешно"
+		},
 		"fields": {
 			"relay": "Ретранслятор",
 			"kind": "Тип",
@@ -886,7 +920,11 @@
 			"no": "Нет"
 		},
 		"columns": {
-			"jobBadge": "ЗАДАНИЕ",
+			"startsJob": "Запускает задание {{id}}",
+			"jobUntracked": "Задание не отслеживается",
+			"jobUnpriced": "Без цены: {{reason}}",
+			"jobFailed": "Ошибка: {{status}}",
+			"jobBadge": "Задание",
 			"noRoute": "Нет маршрута",
 			"route": "Маршрут {{route}}",
 			"settled": "Рассчитано: {{status}}",
@@ -928,6 +966,14 @@
 			"perRequest": "{{value}}/запрос"
 		},
 		"detail": {
+			"jobStatusStat": "Статус задания",
+			"jobNotSettled": "Ещё не рассчитано",
+			"jobSettlementFailed": "Не удалось проверить расчёт.",
+			"jobSettlement": "Расчёт задания",
+			"jobUntracked": "Задание не отслеживается",
+			"costUnpriced": "без цены",
+			"unpricedBody": "Bifrost не смог определить цену задания, поэтому его стоимость неизвестна и само задание не списано. Стартовый вызов сохранил своё списание.",
+			"unpricedTitle": "Задание без цены",
 			"loadingDetails": "Загрузка сведений о журнале ретранслятора",
 			"notFound": "Журнал ретранслятора не найден",
 			"loadFailed": "Не удалось загрузить этот журнал ретранслятора.",
@@ -958,6 +1004,11 @@
 			"tokensNotPricedValue": "{{input}} вход / {{output}} выход",
 			"matchedRoute": "Совпавший маршрут",
 			"parentLog": "Родительский журнал",
+			"jobLastStatus": "Последний статус задания",
+			"jobLastHttpStatus": "HTTP-статус последнего опроса",
+			"jobSettledAt": "Время расчёта",
+			"jobSettledBy": "Рассчитано проверкой статуса",
+			"jobLastError": "Почему завершено без цены",
 			"responseBodyPreview": "Тело ответа (предпросмотр)",
 			"filterByValue": "Показать вызовы ретрансляторов с этим значением",
 			"queryParameters": "Параметры запроса",
@@ -967,6 +1018,7 @@
 			"contentHidden": "Для этого запроса журналирование содержимого отключено."
 		},
 		"filters": {
+			"unpriced": "Задания без цены",
 			"reset": "Сбросить",
 			"searchRelays": "Поиск ретрансляторов",
 			"searchMethods": "Поиск методов",
@@ -988,7 +1040,17 @@
 			"label": "Доступ к ретрансляторам",
 			"tooltip": "Разрешить этому ключу вызывать ретрансляторы по адресу <strong>/relay/&lt;name&gt;/...</strong>. Стоимость каждого вызова списывается с бюджетов ключа. Если доступ ни к одному ретранслятору не выдан, ключ не может вызывать ни один.",
 			"selectRelay": "Выберите ретранслятор для добавления",
-			"remove": "Удалить {{name}}"
+			"remove": "Удалить {{name}}",
+			"allRoutes": "Все маршруты",
+			"allRoutesDescription": "Все маршруты этого релея, включая вызовы, не совпадающие ни с одним маршрутом",
+			"selectRoutes": "Выберите маршруты",
+			"allRoutesAllowed": "Разрешены все маршруты",
+			"noRoutesSelected": "Маршруты не выбраны",
+			"deletedRoute": "Удалённый маршрут",
+			"routeCount_one": "{{count}} маршрут",
+			"routeCount_few": "{{count}} маршрута",
+			"routeCount_many": "{{count}} маршрутов",
+			"routeCount_other": "{{count}} маршрута"
 		}
 	},
 	"mcpLogs": {
@@ -1181,6 +1243,8 @@
 			"enableOverheadBreakdown": "Включить разбивку накладных расходов",
 			"metricsEndpoint": "Конечная точка метрик",
 			"metricsHeadersHelp": "Отправляются только на конечную точку метрик, в дополнение к общим заголовкам (напр. имя таблицы Databricks).",
+			"customLabels": "Пользовательские метки",
+			"customLabelsHelp": "Список имён меток через запятую, которые добавляются к каждой метрике. Каждая метка получает значение из соответствующего заголовка запроса x-bf-dim-* или из значения, которое плагин задаёт для запроса.",
 			"pushInterval": "Интервал отправки (секунды)",
 			"pushIntervalHelp": "Как часто отправлять метрики (1–300 с)",
 			"exportRawPayloads": "Экспортировать исходные данные",
@@ -1246,6 +1310,7 @@
 		"filters": "Фильтры",
 		"hideFilters": "Скрыть фильтры",
 		"noResults": "Нет результатов",
+		"unassigned": "Не назначено",
 		"searchOrAddAStopReason": "Найти или добавить причину остановки",
 		"toolCalls": "Вызовы инструментов",
 		"searchOrAddAFunctionName": "Найти или добавить имя функции",
@@ -1267,6 +1332,8 @@
 		"searchOrAddABusinessUnit": "Найти или добавить бизнес-единицу",
 		"searchOrAddAProject": "Найти или добавить проект",
 		"showMissingCostOnly": "Только без стоимости",
+		"safetyClassification": "Классификация безопасности",
+		"showSafetyClassificationOnly": "Показывать только классификацию безопасности",
 		"localCaching": "Локальное кэширование",
 		"noMetadataKeys": "Нет ключей метаданных",
 		"searchMetadata": "Поиск метаданных...",

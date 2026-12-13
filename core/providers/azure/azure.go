@@ -2856,6 +2856,7 @@ func (provider *AzureProvider) Compaction(ctx *schemas.BifrostContext, key schem
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
 		provider.GetProviderKey(),
+		nil,
 		provider.logger,
 	)
 }
@@ -3857,6 +3858,9 @@ func (provider *AzureProvider) PassthroughStream(
 		fasthttpReq.Header.Set(k, v)
 	}
 
+	if azurePassthroughAcceptsStreamOptions(url) {
+		req = openai.WithPassthroughStreamUsage(req)
+	}
 	if err := providerUtils.SetPassthroughRequestBody(fasthttpReq, req); err != nil {
 		return nil, providerUtils.NewBifrostOperationError(err.Error(), err)
 	}
@@ -3928,6 +3932,40 @@ func (provider *AzureProvider) PassthroughStream(
 			},
 		},
 	), nil
+}
+
+// azurePassthroughAcceptsStreamOptions reports whether the built upstream URL addresses an Azure
+// surface that accepts stream_options. The versionless /openai/v1/ route does; a dated route
+// does only from the api-version that added it (see azureSupportsStreamOptions). Older versions
+// answer an unrecognized argument with 400, so their bodies must go upstream as written.
+func azurePassthroughAcceptsStreamOptions(upstreamURL string) bool {
+	parsed, err := url.Parse(upstreamURL)
+	if err != nil {
+		return false
+	}
+	if strings.Contains(parsed.Path, "/openai/v1/") {
+		return true
+	}
+	return azureSupportsStreamOptions(parsed.Query().Get("api-version"))
+}
+
+// azureSupportsStreamOptions reports whether an Azure OpenAI api-version accepts stream_options.
+// Azure's REST specs add it in 2024-09-01-preview and the 2024-10-21 GA; 2024-02-01, 2024-06-01
+// and 2024-08-01-preview lack it. "preview" and "latest" track the newest surface. An empty or
+// unparsable version is treated as unsupported.
+func azureSupportsStreamOptions(apiVersion string) bool {
+	switch apiVersion {
+	case "preview", "latest":
+		return true
+	}
+	if len(apiVersion) < len(time.DateOnly) {
+		return false
+	}
+	date, err := time.Parse(time.DateOnly, apiVersion[:len(time.DateOnly)])
+	if err != nil {
+		return false
+	}
+	return !date.Before(time.Date(2024, time.September, 1, 0, 0, 0, 0, time.UTC))
 }
 
 // buildPassthroughURL constructs the full Azure URL for a passthrough request.

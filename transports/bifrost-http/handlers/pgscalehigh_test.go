@@ -11,6 +11,8 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -259,7 +261,7 @@ func TestEnrichModelConfigScopeNamesBatchesVirtualKeyLookups(t *testing.T) {
 	inner := newScaleTestStore(t)
 	ids := seedScaleVKs(t, inner, 5, 0)
 	store := &scaleCountingConfigStore{ConfigStore: inner}
-	h, err := NewGovernanceHandler(&mockGovernanceManagerForVK{}, store, nil, nil, nil, nil)
+	h, err := NewGovernanceHandler(&mockGovernanceManagerForVK{}, store, livestoretest.Loaded(t), nil, nil, nil, nil)
 	require.NoError(t, err)
 
 	missing := "vk-does-not-exist"
@@ -302,11 +304,11 @@ func TestRegisterScopeNameResolverOverridesBatchResolver(t *testing.T) {
 	inner := newScaleTestStore(t)
 	ids := seedScaleVKs(t, inner, 1, 0)
 	store := &scaleCountingConfigStore{ConfigStore: inner}
-	h, err := NewGovernanceHandler(&mockGovernanceManagerForVK{}, store, nil, nil, nil, nil)
+	h, err := NewGovernanceHandler(&mockGovernanceManagerForVK{}, store, livestoretest.Loaded(t), nil, nil, nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		// Restore the default resolvers for later tests in the package.
-		_, _ = NewGovernanceHandler(&mockGovernanceManagerForVK{}, inner, nil, nil, nil, nil)
+		_, _ = NewGovernanceHandler(&mockGovernanceManagerForVK{}, inner, livestoretest.Loaded(t), nil, nil, nil, nil)
 	})
 
 	RegisterScopeNameResolver(configstoreTables.ModelConfigScopeVirtualKey, func(_ context.Context, id string) (string, bool) {
@@ -355,8 +357,13 @@ type reloadCountingGovernanceManager struct {
 	batchErr        error
 }
 
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (*reloadCountingGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
+}
+
 // ReloadVirtualKeys records the batch and returns batchErr.
-func (m *reloadCountingGovernanceManager) ReloadVirtualKeys(_ context.Context, ids []string) error {
+func (m *reloadCountingGovernanceManager) ReloadVirtualKeys(_ context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	if m.batchErr != nil {
 		return m.batchErr
 	}
@@ -365,7 +372,7 @@ func (m *reloadCountingGovernanceManager) ReloadVirtualKeys(_ context.Context, i
 }
 
 // ReloadVirtualKey records the reloaded key.
-func (m *reloadCountingGovernanceManager) ReloadVirtualKey(_ context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+func (m *reloadCountingGovernanceManager) ReloadVirtualKey(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	m.reloaded = append(m.reloaded, id)
 	return nil, nil
 }

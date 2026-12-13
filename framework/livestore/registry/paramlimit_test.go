@@ -60,8 +60,8 @@ func TestProviderKeysByIDReadsMoreIDsThanTheParameterLimit(t *testing.T) {
 func TestMCPClientsByIDReadsMoreIDsThanTheParameterLimit(t *testing.T) {
 	ctx := context.Background()
 	store := newProviderDB(t, nil)
-	require.NoError(t, store.CreateMCPClientConfig(ctx, mcpClient("a")))
-	require.NoError(t, store.CreateMCPClientConfig(ctx, mcpClient("z")))
+	require.NoError(t, store.CreateMCPClientConfig(ctx, mcpClient("a"), nil))
+	require.NoError(t, store.CreateMCPClientConfig(ctx, mcpClient("z"), nil))
 	rows, err := MCPClientsByID(ctx, store.DB(), append(withMissingIDs("a"), "z"))
 	require.NoError(t, err)
 	ids := make([]string, 0, len(rows))
@@ -102,12 +102,12 @@ func TestTeamsByIDReadsMoreTeamsThanTheParameterLimit(t *testing.T) {
 	}
 }
 
-// TestModelConfigsByKeysReadsMoreKeysThanTheParameterLimit checks that a refresh of the model
-// configs of more keys than one statement may bind still reads the ones those keys scope.
-func TestModelConfigsByKeysReadsMoreKeysThanTheParameterLimit(t *testing.T) {
+// TestModelConfigsByScopeReadsMoreScopeIDsThanTheParameterLimit checks that a refresh of the model
+// configs of more scope IDs than one statement may bind still reads the ones those IDs scope.
+func TestModelConfigsByScopeReadsMoreScopeIDsThanTheParameterLimit(t *testing.T) {
 	db := newProviderDB(t, nil).DB()
 	insert(t, db, &tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-1")})
-	rows, err := ModelConfigsByKeys(context.Background(), db, withMissingIDs("vk-1"))
+	rows, err := ModelConfigsByScope(context.Background(), db, tables.ModelConfigScopeVirtualKey, withMissingIDs("vk-1"))
 	require.NoError(t, err)
 	require.Equal(t, []string{"mc-1"}, modelConfigIDsOf(rows))
 }

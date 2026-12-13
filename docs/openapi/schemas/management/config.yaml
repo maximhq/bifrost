@@ -31,6 +31,8 @@ ClientConfig:
     disable_content_logging:
       type: boolean
       description: Whether content logging is disabled
+    object_storage_tags:
+      $ref: '#/ObjectStorageTags'
     allow_per_request_content_storage_override:
       type: boolean
       default: false
@@ -431,6 +433,33 @@ ClientConfig:
         mcp_external_client_url. Unset, the document is served under mcp_external_client_url.
         Must have a path, and no query or fragment. Send null to clear it. Supports env var
         syntax ("env.MY_VAR").
+    mcp_oauth_client_name:
+      type: [string, 'null']
+      maxLength: 255
+      description: >
+        Name Bifrost presents as its client_name to upstream MCP authorization servers, in its
+        Client ID Metadata Document and in dynamic client registration. At most 255 bytes of
+        UTF-8, with no control characters. Empty or null restores the default, "Bifrost MCP
+        Gateway"; left out of an update, the stored value is kept. A dynamic registration keeps
+        the name it was made with, and a copy of the document hosted at mcp_client_metadata_url
+        must be published again after a change.
+    mcp_oauth_client_uri:
+      type: [string, 'null']
+      maxLength: 512
+      description: >
+        HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization
+        servers. At most 512 bytes, with no userinfo or fragment. Empty or null restores the
+        default: the Client ID Metadata Document uses mcp_external_client_url, or the URL the
+        document was requested on when that is unset too, and dynamic client registration sends
+        none. Left out of an update, the stored value is kept.
+    mcp_oauth_logo_uri:
+      type: [string, 'null']
+      maxLength: 512
+      description: >
+        HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization
+        servers, which load it on their consent page. At most 512 bytes, with no userinfo or
+        fragment. Empty or null restores the default, where none is sent; left out of an update,
+        the stored value is kept.
     mcp_external_client_url:
       oneOf:
         - type: string
@@ -472,6 +501,14 @@ ClientConfig:
               properties:
                 value:
                   type: string
+                ref:
+                  type: string
+                type:
+                  type: string
+                  enum:
+                    - plain_text
+                    - env
+                    - vault
                 env_var:
                   type: string
                 from_env:
@@ -484,6 +521,36 @@ ClientConfig:
             a PUT /api/config that does the same is refused with HTTP 400. The issuer is never
             derived from the request Host header while OAuth is enabled. Supports env var
             syntax ("env.MY_VAR").
+        browser_base_url:
+          oneOf:
+            - type: string
+              description: Plain URL or env var reference (e.g. "env.MY_VAR")
+            - type: object
+              properties:
+                value:
+                  type: string
+                ref:
+                  type: string
+                type:
+                  type: string
+                  enum:
+                    - plain_text
+                    - env
+                    - vault
+                env_var:
+                  type: string
+                from_env:
+                  type: boolean
+              additionalProperties: false
+          description: >
+            Base URL users' browsers reach Bifrost on, for deployments where MCP clients reach it
+            on a hostname browsers cannot resolve. The authorization_endpoint advertised in
+            discovery, the consent page redirect and client gateway device sign-in pages use it;
+            the issuer, token, registration and JWKS endpoints and token claims stay on
+            issuer_url. Unset, browsers use issuer_url. Must be an absolute http(s) URL with no
+            query, fragment or credentials, and include server.base_path when Bifrost is mounted
+            under one; a trailing slash is ignored. Changing it while dashboard auth is disabled
+            is refused with HTTP 403. Supports env var syntax ("env.MY_VAR").
         auth_code_ttl:
           type: integer
           minimum: 1
@@ -733,10 +800,121 @@ GetConfigResponse:
       type: boolean
     is_logs_connected:
       type: boolean
+    is_object_storage_connected:
+      type: boolean
+      description: Whether the logs store offloads payloads to object storage.
+    object_storage_tag_catalog:
+      type: object
+      description: Per log table, the fields an object storage tag can read and the default tags.
+      additionalProperties:
+        type: object
+        additionalProperties: false
+        properties:
+          fields:
+            type: array
+            items:
+              type: object
+              additionalProperties: false
+              properties:
+                name:
+                  type: string
+                enterprise:
+                  type: boolean
+                  description: The field is only populated on Bifrost Enterprise.
+          defaults:
+            type: array
+            items:
+              $ref: '#/ObjectStorageTagSpec'
     proxy_config:
       $ref: '#/ProxyConfig'
     restart_required:
       $ref: '#/RestartRequiredConfig'
+
+ObjectStorageTagSpec:
+  type: object
+  description: One tag on a stored log object. Set exactly one of field or value.
+  required: [key]
+  additionalProperties: false
+  oneOf:
+  - required: [field]
+    not:
+      required: [value]
+  - required: [value]
+    not:
+      required: [field]
+  properties:
+    key:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[\p{L}\p{N} +\-=._:/@]*$'
+      not:
+        pattern: '^\s*[aA][wW][sS]:'
+      description: 'Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces.'
+    field:
+      type: string
+      description: "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+    value:
+      description: 'Static tag value: a literal, or "env.MY_VAR" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {"value", "type": "plain_text"} for a literal, {"value", "ref", "type": "env"} for a reference, whose value is empty or redacted.'
+      oneOf:
+      - type: string
+        minLength: 1
+        anyOf:
+        - maxLength: 256
+          pattern: '^[\p{L}\p{N} +\-=._:/@]*$'
+        - pattern: '^env\.'
+      - type: object
+        description: A literal.
+        additionalProperties: false
+        required: [value]
+        properties:
+          value:
+            type: string
+            minLength: 1
+            maxLength: 256
+            pattern: '^[\p{L}\p{N} +\-=._:/@]*$'
+          type:
+            type: string
+            enum: [plain_text]
+      - type: object
+        description: An environment reference.
+        additionalProperties: false
+        required: [ref]
+        properties:
+          value:
+            type: string
+          ref:
+            type: string
+            pattern: '^env\.'
+          type:
+            type: string
+            enum: [env]
+
+ObjectStorageTags:
+  type: object
+  description: 'Tags written on log objects in object storage, per log table. A table left out keeps its default tags; an empty list writes no tags. At most 10 tags per table. S3 stores them as object tags, Azure and GCS as metadata.'
+  properties:
+    logs:
+      type: array
+      maxItems: 10
+      items:
+        $ref: '#/ObjectStorageTagSpec'
+    mcp_logs:
+      type: array
+      maxItems: 10
+      items:
+        $ref: '#/ObjectStorageTagSpec'
+    agent_logs:
+      type: array
+      maxItems: 10
+      items:
+        $ref: '#/ObjectStorageTagSpec'
+    relay_logs:
+      type: array
+      maxItems: 10
+      items:
+        $ref: '#/ObjectStorageTagSpec'
+  additionalProperties: false
 
 UpdateConfigRequest:
   type: object

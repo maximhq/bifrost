@@ -87,9 +87,10 @@
 		"agentSettings": "에이전트 설정",
 		"orgChart": "조직도",
 		"incidents": "사건",
-		"cluster": "무리",
+		"systemHealth": "시스템 상태",
 		"clusterNodes": "노드",
 		"clusterStorage": "저장",
+		"inMemoryData": "인메모리 데이터",
 		"skills": "기술",
 		"skillsSettings": "스킬 설정"
 	},
@@ -172,11 +173,12 @@
 		"agentSettings": "에이전트 게이트웨이 구성",
 		"orgChart": "사업부, 팀, 사용자 전반의 예산 및 사용량",
 		"guardrailIncidents": "가드레일에 의해 차단되거나 플래그가 지정된 요청",
-		"cluster": "Bifrost 클러스터 모니터링",
+		"systemHealth": "노드, 스토리지, 인메모리 데이터 모니터링",
 		"clusterNodes": "노드 상태, CPU, 메모리 및 요청 속도",
 		"clusterStorage": "구성 및 로그는 데이터베이스, 풀 및 느린 쿼리를 저장합니다.",
+		"inMemoryData": "각 노드가 메모리에 보관하는 항목 수와 추정 크기",
 		"clusterIncidents": "메모리, 메시지 전달 및 데이터베이스 사고",
-		"clusterSettings": "모니터링, 샘플 보존 및 메모리 임계값",
+		"clusterSettings": "스냅샷, 모니터링, 샘플 보존 및 메모리 임계값",
 		"adaptiveRoutingIncidents": "적응형 라우팅 사고",
 		"skills": "기술 및 마켓플레이스 설정 관리",
 		"skillsSettings": "기술 마켓플레이스 구성"
@@ -331,6 +333,7 @@
 		"promptRepository": "프롬프트 저장소",
 		"modelProviders": "모델 공급자",
 		"routingTree": "라우팅 트리",
+		"systemHealthSettings": "시스템 상태 설정",
 		"userProvisioning": "사용자 프로비저닝"
 	},
 	"error": {

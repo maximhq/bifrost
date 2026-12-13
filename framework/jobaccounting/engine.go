@@ -34,6 +34,24 @@ func AccountJob(ctx context.Context, stateStore JobStore, logStore AggregateLogS
 	if settler == nil {
 		return nil, fmt.Errorf("job accounting settler is nil")
 	}
+	return accountJob(ctx, stateStore, llmLogsRecorder{logStore: logStore, pricing: pricing}, pricing, settler, req)
+}
+
+// claimReleaseTimeout bounds releasing a claim once the settle's own context has ended.
+const claimReleaseTimeout = 5 * time.Second
+
+// releaseClaim gives up this runner's claim so a later attempt can retry at once. It runs on a
+// context detached from ctx: a settle that failed because its context ended would otherwise fail
+// the release too and leave the job processing until the claim TTL lapses. Best effort; the TTL
+// still covers a release that fails.
+func releaseClaim(ctx context.Context, stateStore JobStore, jobID, runnerID string, cause error) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claimReleaseTimeout)
+	defer cancel()
+	_ = stateStore.FailProviderJob(releaseCtx, jobID, runnerID, cause)
+}
+
+// accountJob is the settlement every kind shares; recorder decides where the job is logged and billed.
+func accountJob(ctx context.Context, stateStore JobStore, recorder LogsRecorder, pricing PricingManager, settler Settler, req JobRequest) (*Outcome, error) {
 	if req.Provider == "" || req.ProviderJobID == "" {
 		return nil, nil
 	}
@@ -73,7 +91,7 @@ func AccountJob(ctx context.Context, stateStore JobStore, logStore AggregateLogS
 		// caller still wants to show a price if one already exists, so mirror the
 		// already-written aggregate row for display. This never writes anything: no
 		// job transition, no governance report, no count change.
-		populateOutcomeFromExistingLog(ctx, logStore, settler, out)
+		recorder.MirrorSettled(ctx, settler, out)
 		return out, nil
 	}
 	// The persisted row carries the only record of how far a previous attempt got
@@ -84,14 +102,14 @@ func AccountJob(ctx context.Context, stateStore JobStore, logStore AggregateLogS
 	// cleanly rather than waiting out the claim TTL.
 	persisted, err := stateStore.GetProviderJob(ctx, job.ID)
 	if err != nil {
-		_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+		releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 		return nil, err
 	}
 	if persisted != nil {
 		mergeJobHints(job, persisted)
 	}
 	req.Job = job
-	req.SourceLog = resolveSourceLog(ctx, logStore, job, req.BaseLog)
+	req.SourceLog = recorder.SourceLog(ctx, job, req.BaseLog)
 	if req.FallbackModel == "" {
 		req.FallbackModel = job.Model
 	}
@@ -102,7 +120,7 @@ func AccountJob(ctx context.Context, stateStore JobStore, logStore AggregateLogS
 
 	settlement, err := settler.Settle(ctx, pricing, req)
 	if err != nil {
-		_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+		releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 		return nil, err
 	}
 	if settlement == nil {
@@ -125,10 +143,10 @@ func AccountJob(ctx context.Context, stateStore JobStore, logStore AggregateLogS
 		// missing-cost backfill. Skipping the write would lose the usage for good —
 		// the raw provider results are not persisted anywhere else.
 		if settlement.RecordUnpriced && job.AggregateLogWrittenAt == nil {
-			entry := buildAggregateLog(req, settlement, out, now, userAgentFromContext(ctx))
+			entry := recorder.Entry(req, settlement, out, now, userAgentFromContext(ctx))
 			// Unknown, not zero — a zero cost would read as "this job was free".
-			entry.Cost = nil
-			if err := writeAggregateLog(ctx, stateStore, logStore, req, job, runnerID, entry); err != nil {
+			entry.ClearCost()
+			if err := writeAggregateLog(ctx, stateStore, entry, job, runnerID); err != nil {
 				return nil, err
 			}
 		}
@@ -137,7 +155,7 @@ func AccountJob(ctx context.Context, stateStore JobStore, logStore AggregateLogS
 			// nature: the mark above is itself a store write, so if it failed this one
 			// probably will too — but leaving the job "processing" under a runner that
 			// has already given up strands it for the whole claim TTL.
-			_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+			releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 			return nil, err
 		}
 		return out, nil
@@ -146,7 +164,7 @@ func AccountJob(ctx context.Context, stateStore JobStore, logStore AggregateLogS
 	out.Cost = settlement.Cost
 	out.Complete = settlement.Complete
 
-	entry := buildAggregateLog(req, settlement, out, now, userAgentFromContext(ctx))
+	entry := recorder.Entry(req, settlement, out, now, userAgentFromContext(ctx))
 	if !settlement.Complete {
 		// Some work priced and some did not. out.Cost is therefore only the known part
 		// of the bill, and persisting it as the row's cost would be a lie with
@@ -157,10 +175,10 @@ func AccountJob(ctx context.Context, stateStore JobStore, logStore AggregateLogS
 		// the full usage and the per-model breakdowns are all on it, so a later
 		// recalculation can complete it — and leave the job re-drivable rather than
 		// marking it accounted.
-		entry.Cost = nil
+		entry.ClearCost()
 	}
 	if job.AggregateLogWrittenAt == nil {
-		if err := writeAggregateLog(ctx, stateStore, logStore, req, job, runnerID, entry); err != nil {
+		if err := writeAggregateLog(ctx, stateStore, entry, job, runnerID); err != nil {
 			return nil, err
 		}
 	}
@@ -171,25 +189,23 @@ func AccountJob(ctx context.Context, stateStore JobStore, logStore AggregateLogS
 		// ForceClaim) — so recalculation plus a re-drive remain the recovery path.
 		out.UnpriceableReason = settlement.UnpriceableReason
 		if err := stateStore.MarkProviderJobUnpriceable(ctx, job.ID, runnerID, out.UnpriceableReason, nil); err != nil {
-			_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+			releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 			return nil, err
 		}
 		return out, nil
 	}
-	if req.UsageReporter != nil && job.GovernanceReportedAt == nil {
-		report := usageReportFor(req.Provider, entry, out)
-		report.SkipRequestCount = settlement.SkipRequestCount
-		if err := req.UsageReporter.ReportUsage(ctx, report); err != nil {
-			_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+	if entry.CanReport() && job.GovernanceReportedAt == nil {
+		if err := entry.Report(ctx); err != nil {
+			releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 			return nil, err
 		}
 		if err := stateStore.MarkProviderJobGovernanceReported(ctx, job.ID, runnerID); err != nil {
-			_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+			releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 			return nil, err
 		}
 	}
 	if err := stateStore.CompleteProviderJob(ctx, job.ID, runnerID); err != nil {
-		_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+		releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 		return nil, err
 	}
 	out.Accounted = true
@@ -198,19 +214,71 @@ func AccountJob(ctx context.Context, stateStore JobStore, logStore AggregateLogS
 
 // writeAggregateLog persists the aggregate row, marks the job, and emits. Any
 // failure releases the claim so a later attempt can retry cleanly.
-func writeAggregateLog(ctx context.Context, stateStore JobStore, logStore AggregateLogStore, req JobRequest, job *cstables.TableProviderJob, runnerID string, entry *logstore.Log) error {
-	if err := logStore.CreateIfNotExists(ctx, entry); err != nil {
-		_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+func writeAggregateLog(ctx context.Context, stateStore JobStore, entry LogsRecord, job *cstables.TableProviderJob, runnerID string) error {
+	if err := entry.Write(ctx); err != nil {
+		releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 		return err
 	}
 	if err := stateStore.MarkProviderJobAggregateLogWritten(ctx, job.ID, runnerID); err != nil {
-		_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+		releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 		return err
 	}
-	if req.Emitter != nil {
-		req.Emitter.EmitAggregateLog(ctx, entry)
-	}
+	entry.Emit(ctx)
 	return nil
+}
+
+// llmLogsRecorder logs a settled job in the LLM logs and bills it through the request's UsageReporter.
+type llmLogsRecorder struct {
+	logStore AggregateLogStore
+	pricing  PricingManager
+}
+
+func (l llmLogsRecorder) Ready() bool { return l.logStore != nil && l.pricing != nil }
+
+func (l llmLogsRecorder) SourceLog(ctx context.Context, job *cstables.TableProviderJob, baseLog *logstore.Log) *logstore.Log {
+	return resolveSourceLog(ctx, l.logStore, job, baseLog)
+}
+
+func (l llmLogsRecorder) MirrorSettled(ctx context.Context, settler Settler, out *Outcome) {
+	populateOutcomeFromExistingLog(ctx, l.logStore, settler, out)
+}
+
+func (l llmLogsRecorder) Entry(req JobRequest, settlement *Settlement, out *Outcome, now time.Time, userAgent string) LogsRecord {
+	return &llmLogsRecord{
+		logStore:   l.logStore,
+		req:        req,
+		settlement: settlement,
+		out:        out,
+		log:        buildAggregateLog(req, settlement, out, now, userAgent),
+	}
+}
+
+type llmLogsRecord struct {
+	logStore   AggregateLogStore
+	req        JobRequest
+	settlement *Settlement
+	out        *Outcome
+	log        *logstore.Log
+}
+
+func (e *llmLogsRecord) ClearCost() { e.log.Cost = nil }
+
+func (e *llmLogsRecord) Write(ctx context.Context) error {
+	return e.logStore.CreateIfNotExists(ctx, e.log)
+}
+
+func (e *llmLogsRecord) Emit(ctx context.Context) {
+	if e.req.Emitter != nil {
+		e.req.Emitter.EmitAggregateLog(ctx, e.log)
+	}
+}
+
+func (e *llmLogsRecord) CanReport() bool { return e.req.UsageReporter != nil }
+
+func (e *llmLogsRecord) Report(ctx context.Context) error {
+	report := usageReportFor(e.req.Provider, e.log, e.out)
+	report.SkipRequestCount = e.settlement.SkipRequestCount
+	return e.req.UsageReporter.ReportUsage(ctx, report)
 }
 
 // populateOutcomeFromExistingLog fills out from the aggregate log row already
@@ -256,6 +324,10 @@ func mergeJobHints(dst *cstables.TableProviderJob, src *cstables.TableProviderJo
 	}
 	dst.AggregateLogWrittenAt = src.AggregateLogWrittenAt
 	dst.GovernanceReportedAt = src.GovernanceReportedAt
+	// A relay job's polls are counted on the row as they are sent, so the stored count is current.
+	if dst.Kind == cstables.ProviderJobKindRelay && src.PollAttempts > dst.PollAttempts {
+		dst.PollAttempts = src.PollAttempts
+	}
 	dst.SelectedKeyID = src.SelectedKeyID
 	dst.VirtualKeyID = src.VirtualKeyID
 	dst.UserID = src.UserID
@@ -285,17 +357,32 @@ func pricingScopesForJob(scopes *modelcatalog.PricingLookupScopes, provider sche
 	if scopes.VirtualKeyID == "" && job.VirtualKeyID != nil {
 		scopes.VirtualKeyID = *job.VirtualKeyID
 	}
+	// Prices can be set for one user. The job is settled long after its create, by a sweeper
+	// or by whoever reads it, so the creator's user comes off the job like the keys do.
+	if scopes.UserID == "" && job.UserID != nil {
+		scopes.UserID = *job.UserID
+	}
+	// A model with peak and off-peak rates is billed at the rate in force when the request
+	// started. A background response settles later, from a poll or a sweep, so the job's creation
+	// time is what pricing is given, and its row carries that time (Settlement.BilledAt). Batch
+	// and video rows are priced at settlement and stamped then, so they keep the settlement clock.
+	if scopes.BilledAt.IsZero() && !job.CreatedAt.IsZero() && job.Kind == cstables.ProviderJobKindResponse {
+		scopes.BilledAt = job.CreatedAt
+	}
 	return scopes
 }
 
+// usageReportFor builds the report a settled job sends to its usage reporter from
+// the aggregate log row and the settled outcome.
 func usageReportFor(provider schemas.ModelProvider, entry *logstore.Log, out *Outcome) UsageReport {
 	report := UsageReport{
-		RequestID:    entry.ID,
-		Provider:     provider,
-		Model:        entry.Model,
-		TokensUsed:   int64(entry.TotalTokens),
-		BudgetIDs:    stringSliceFromParsedOrJSON(entry.BudgetIDsParsed, entry.BudgetIDs),
-		RateLimitIDs: stringSliceFromParsedOrJSON(entry.RateLimitIDsParsed, entry.RateLimitIDs),
+		RequestID:        entry.ID,
+		Provider:         provider,
+		Model:            entry.Model,
+		TokensUsed:       int64(entry.TotalTokens),
+		CachedReadTokens: cachedReadTokensOf(&out.Usage),
+		BudgetIDs:        stringSliceFromParsedOrJSON(entry.BudgetIDsParsed, entry.BudgetIDs),
+		RateLimitIDs:     stringSliceFromParsedOrJSON(entry.RateLimitIDsParsed, entry.RateLimitIDs),
 	}
 	if entry.UserID != nil {
 		report.UserID = *entry.UserID
@@ -324,7 +411,12 @@ func modelUsageFromBreakdowns(breakdowns map[string]schemas.BatchModelBreakdown)
 		if breakdown.Cost != nil {
 			cost = *breakdown.Cost
 		}
-		usage = append(usage, ModelUsage{Model: model, Cost: cost, TokensUsed: int64(breakdown.Usage.TotalTokens)})
+		usage = append(usage, ModelUsage{
+			Model:            model,
+			Cost:             cost,
+			TokensUsed:       int64(breakdown.Usage.TotalTokens),
+			CachedReadTokens: cachedReadTokensOf(&breakdown.Usage),
+		})
 	}
 	if len(usage) == 0 {
 		return nil
@@ -332,6 +424,15 @@ func modelUsageFromBreakdowns(breakdowns map[string]schemas.BatchModelBreakdown)
 	// These become billing keys, so order must be stable across retries.
 	sort.Slice(usage, func(i, j int) bool { return usage[i].Model < usage[j].Model })
 	return usage
+}
+
+// cachedReadTokensOf returns the prompt cache read count usage carries, or zero
+// when it has no prompt token detail.
+func cachedReadTokensOf(usage *schemas.BifrostLLMUsage) int64 {
+	if usage == nil || usage.PromptTokensDetails == nil {
+		return 0
+	}
+	return int64(usage.PromptTokensDetails.CachedReadTokens)
 }
 
 func stringSliceFromParsedOrJSON(parsed []string, raw *string) []string {
@@ -403,9 +504,15 @@ func RegisterLogNamespace(kind ProviderJobKind, namespace uuid.UUID) {
 }
 
 func buildAggregateLog(req JobRequest, settlement *Settlement, out *Outcome, now time.Time, userAgent string) *logstore.Log {
+	// The row is stamped with the instant its settlement was priced at, so a reprice, which
+	// reads the time of day off Timestamp, charges the same rate.
+	stamped := now
+	if !settlement.BilledAt.IsZero() {
+		stamped = settlement.BilledAt
+	}
 	entry := &logstore.Log{
 		ID:               out.LogID,
-		Timestamp:        now,
+		Timestamp:        stamped,
 		Object:           string(settlement.Object),
 		Provider:         string(req.Provider),
 		Model:            settlement.Model,

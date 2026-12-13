@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"testing"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -63,7 +65,9 @@ func newConsentHandler(t testing.TB, store *mockOAuth2Store, resolver OAuth2Iden
 	t.Helper()
 	SetLogger(&mockLogger{})
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, enforceAuth)
-	return NewOAuth2ConsentHandler(cfg, nil, resolver)
+	h, err := NewOAuth2ConsentHandler(cfg, nil, resolver)
+	require.NoError(t, err)
+	return h
 }
 
 func consentCtx(flowID, body string) *fasthttp.RequestCtx {
@@ -126,7 +130,7 @@ func TestConsentFlowDetail(t *testing.T) {
 		store.authReqs["flow-cimd"].ClientID = "https://client.example.com/oauth/client.json"
 		seedPendingFlow(store, "flow-dcr", time.Now().Add(time.Minute))
 		h := newConsentHandler(t, store, nil, false)
-		h.store.ClientConfig.MCPServerMaxProtocolVersion = schemas.MCPProtocolVersion20250618
+		libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.MCPServerMaxProtocolVersion = schemas.MCPProtocolVersion20250618 })
 
 		detail := consentCtx("flow-cimd", "")
 		h.flowDetail(detail)
@@ -142,12 +146,12 @@ func TestConsentFlowDetail(t *testing.T) {
 		assert.Equal(t, configtables.OAuth2AuthorizeRequestStatusPending, store.authReqs["flow-cimd"].Status, "no code is minted")
 
 		// The same submission mints a code once the cap is lifted.
-		h.store.ClientConfig.MCPServerMaxProtocolVersion = schemas.MCPMaxProtocolVersionAuto
+		libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.MCPServerMaxProtocolVersion = schemas.MCPMaxProtocolVersionAuto })
 		submit = consentCtx("flow-cimd", `{"mode":"vk","value":"sk-bf-active"}`)
 		h.flowSubmit(submit)
 		require.Equal(t, fasthttp.StatusOK, submit.Response.StatusCode(), string(submit.Response.Body()))
 		assert.Equal(t, configtables.OAuth2AuthorizeRequestStatusConsented, store.authReqs["flow-cimd"].Status)
-		h.store.ClientConfig.MCPServerMaxProtocolVersion = schemas.MCPProtocolVersion20250618
+		libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.MCPServerMaxProtocolVersion = schemas.MCPProtocolVersion20250618 })
 
 		registered := consentCtx("flow-dcr", "")
 		h.flowDetail(registered)
@@ -220,7 +224,7 @@ func TestConsentAvailableModes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newConsentHandler(t, newConsentStore(), tc.resolver, tc.enforceAuth)
-			h.store.ClientConfig.OAuth2ServerConfig.DisableVKIdentity = tc.disableVK
+			libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.DisableVKIdentity = tc.disableVK })
 			// Session is only offered to an authenticated consenter, so the table
 			// runs as a signed-in dashboard user; anonymous callers are covered by
 			// TestConsentSessionModeRequiresIdentity.
@@ -249,6 +253,44 @@ func TestConsentFlowSubmit_VK(t *testing.T) {
 		// The flow is now consented and bound to the VK row id.
 		assert.Equal(t, "vk", store.authReqs["flow-1"].BfMode)
 		assert.Equal(t, "vk-row-1", store.authReqs["flow-1"].BfSub)
+	})
+
+	t.Run("iss stays the issuer when browser_base_url is set", func(t *testing.T) {
+		store := newConsentStore()
+		store.vksByValue["sk-bf-active"] = activeVK
+		seedPendingFlow(store, "flow-1", time.Now().Add(time.Minute))
+		h := newConsentHandler(t, store, nil, false)
+		libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) {
+			s.OAuth2ServerConfig.BrowserBaseURL = schemas.NewSecretVar(testBrowserBase)
+		})
+		ctx := consentCtx("flow-1", `{"mode":"vk","value":"sk-bf-active"}`)
+		h.flowSubmit(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+		var resp consentFlowSubmitResponse
+		require.NoError(t, json.Unmarshal(ctx.Response.Body(), &resp))
+		redirect, err := url.Parse(resp.RedirectURL)
+		require.NoError(t, err)
+		assert.Equal(t, testIssuer, redirect.Query().Get("iss"))
+	})
+
+	t.Run("iss is the grant's issuer, not the consent page's host", func(t *testing.T) {
+		store := newConsentStore()
+		store.vksByValue["sk-bf-active"] = activeVK
+		seedPendingFlow(store, "flow-1", time.Now().Add(time.Minute))
+		store.authReqs["flow-1"].Resource = testTunnelIssuer + "/mcp"
+		h := newConsentHandler(t, store, nil, false)
+		withTunnelIssuer(t, h.store)
+		ctx := consentCtx("flow-1", `{"mode":"vk","value":"sk-bf-active"}`)
+		ctx.Request.Header.SetHost("bifrost.test")
+		h.flowSubmit(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+		var resp consentFlowSubmitResponse
+		require.NoError(t, json.Unmarshal(ctx.Response.Body(), &resp))
+		redirect, err := url.Parse(resp.RedirectURL)
+		require.NoError(t, err)
+		assert.Equal(t, testTunnelIssuer, redirect.Query().Get("iss"))
 	})
 
 	t.Run("inactive VK is rejected", func(t *testing.T) {

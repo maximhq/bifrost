@@ -87,9 +87,10 @@
 		"agentSettings": "代理设置",
 		"orgChart": "组织架构图",
 		"incidents": "事件",
-		"cluster": "集群",
+		"systemHealth": "系统健康",
 		"clusterNodes": "节点",
 		"clusterStorage": "存储",
+		"inMemoryData": "内存数据",
 		"skills": "技能",
 		"skillsSettings": "技能设置"
 	},
@@ -172,11 +173,12 @@
 		"agentSettings": "代理网关配置",
 		"orgChart": "跨业务单元、团队和用户的预算与用量",
 		"guardrailIncidents": "被护栏拦截或标记的请求",
-		"cluster": "监控 Bifrost 集群",
+		"systemHealth": "监控节点、存储和内存数据",
 		"clusterNodes": "节点运行状况、CPU、内存和请求速率",
 		"clusterStorage": "配置和日志存储数据库、连接池及慢查询",
+		"inMemoryData": "每个节点在内存中保存的条目数和估算大小",
 		"clusterIncidents": "内存、消息投递和数据库事件",
-		"clusterSettings": "监控、样本保留和内存阈值",
+		"clusterSettings": "快照、监控、样本保留和内存阈值",
 		"adaptiveRoutingIncidents": "自适应路由事件",
 		"skills": "管理技能和市场设置",
 		"skillsSettings": "技能市场配置"
@@ -331,6 +333,7 @@
 		"promptRepository": "提示词仓库",
 		"modelProviders": "模型提供商",
 		"routingTree": "路由树",
+		"systemHealthSettings": "系统健康设置",
 		"userProvisioning": "用户配置"
 	},
 	"error": {

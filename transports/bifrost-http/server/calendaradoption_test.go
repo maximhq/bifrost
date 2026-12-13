@@ -18,10 +18,10 @@ import (
 )
 
 // TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive checks that a write switching an owner's
-// calendar alignment on has its limits' open windows moved before the refresh brings the limits in
-// aligned: a subscriber that sees the aligned budget and rate limit ahead of governance already
-// finds their windows on this month's boundary, so no sweep or charge in between reads them as
-// overdue, and the usage is kept.
+// calendar alignment on, a virtual key's tier included, has its limits' open windows moved before
+// the refresh brings the limits in aligned: a subscriber that sees the aligned budget and rate limit
+// ahead of governance already finds their windows on this month's boundary, so no sweep or charge
+// in between reads them as overdue, and the usage is kept.
 func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 	handlers.SetLogger(noopTestLogger{})
 	previousLogger := logger
@@ -83,12 +83,27 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 			},
 			holds: func(budget *configstoreTables.TableBudget, id string) { budget.ModelConfigID = &id },
 		},
+		// A virtual key's tier is a key-scoped model config, here under the key's own ID, holding the
+		// limits with its own flag; the key's reload brings it in.
+		"virtual key tier": {
+			table: &configstoreTables.TableModelConfig{},
+			create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {
+				if err := store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}); err != nil {
+					return err
+				}
+				return store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: id, ModelName: configstoreTables.ModelConfigAllModels, Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: &id, RateLimitID: rateLimitID})
+			},
+			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
+				_, err := server.ReloadVirtualKey(ctx, id)
+				return err
+			},
+			holds: func(budget *configstoreTables.TableBudget, id string) { budget.ModelConfigID = &id },
+		},
 	}
 	for name, o := range owners {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
-			config := libtest.Config(t, nil, nil)
-			config.ClientConfig = &configstore.ClientConfig{}
+			config := libtest.WithSettings(t, libtest.Config(t, nil, nil), libtest.Settings{Client: &configstore.ClientConfig{}})
 			// Registered before governance, so these run ahead of its own subscribers: what they
 			// read is what a sweep or charge racing the refresh would read.
 			var gs *governance.LocalGovernanceStore
@@ -139,7 +154,7 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 			require.True(t, budgetSeen.Load().Equal(monthStart), "the budget's window was moved before it arrived aligned, not %s", budgetSeen.Load())
 			require.NotNil(t, rateLimitSeen.Load(), "the reload brought the rate limit in aligned")
 			require.True(t, rateLimitSeen.Load().Equal(monthStart), "the rate limit's window was moved before it arrived aligned, not %s", rateLimitSeen.Load())
-			require.Empty(t, gs.ResetExpiredBudgetsInMemory(ctx, "budget"))
+			require.Empty(t, gs.ResetExpiredBudgetsInMemory(ctx, false, "budget"))
 			require.Equal(t, 7.0, gs.LoadBudget(ctx, "budget").CurrentUsage)
 			require.Equal(t, int64(17), gs.LoadRateLimit(ctx, rateLimitID).TokenCurrentUsage)
 		})

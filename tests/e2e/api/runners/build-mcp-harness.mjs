@@ -11,12 +11,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveOutPath, writeCollection } from "./lib/collection-builder.mjs";
 import {
-  AUTH, JSONCT, lit, A, request, folder, readConfig, putConfig, restoreConfig, O, setMode, restoreHeaders, schemasLack,
+  AUTH, JSONCT, lit, displayLit, A, request, folder, readConfig, putConfig, restoreConfig, O, setMode, restoreHeaders, schemasLack,
   withMode, MODE_NAMES, modePrefix, authMode, CHAOS, freshServer, mockGet, mockPost, createClient, deleteClient,
   getClient, toolNamesAre, clientState, waitForClient, httpClient, MCP_ACCEPT, rpc, rpcResultEquals, rpcError,
   rpcResult, setEnforce, toolNamesInList, toolResultError, mockCalls, call, init, vkCreate, vkDelete,
   mockAuth, identityCalls, identityCallsAre, noIdentity, serveTools, ALLOWLIST_TEXT, allowlistOn, asServer,
-  oauthBody, createOAuth, consentAs, followCallback, completeOAuth, oauthStatus, locationEnds, SUCCESS_CB,
+  oauthBody, createOAuth, consentAs, flowCookie, followCallback, completeOAuth, oauthStatus, locationEnds, SUCCESS_CB,
   callbackSuccess, connectOAuth, QS_FN, statusIs, credStatus, PU_TEXT, puConfig, PU_SERVER_TEXT,
   puBody, puConnect, PU_FLOWS, PU_SUCCESS, flowDetail, flowStart, puFinish, TT,
   keepFlow, authFlow, startUrl, SESSIONS, sessionRows, saveSession, sessionsHas, vkPred,
@@ -37,13 +37,13 @@ const ADM05 = folder("ADM-05 Create rejects a bad body, connection_type and auth
   }),
   request("ADM-05", "body \"x\" is rejected", "POST", "/api/mcp/client", { raw: "x", asserts: [A.status(400), A.msgEquals("Invalid request payload")] }),
   ...["streamable", "inprocess", ""].map((ct) =>
-    request("ADM-05", `connection_type ${lit(ct)} is rejected`, "POST", "/api/mcp/client", {
+    request("ADM-05", `connection_type ${displayLit(ct)} is rejected`, "POST", "/api/mcp/client", {
       body: clientBody({ name: "adm05_client", connection_type: ct }),
       asserts: [A.status(400), A.msgContains("must be one of http, sse, stdio, openapi")],
     })),
   request("ADM-05", "auth_type \"bogus\" is rejected", "POST", "/api/mcp/client", {
     body: clientBody({ name: "adm05_client", auth_type: "bogus" }),
-    asserts: [A.status(400), A.msgEquals("Invalid auth_type \"bogus\": must be one of none, headers, oauth, per_user_oauth, per_user_headers, token_exchange")],
+    asserts: [A.status(400), A.msgEquals("Invalid auth_type \"bogus\": must be one of none, headers, oauth, per_user_oauth, per_user_headers, token_exchange, client_credentials, aws_sigv4")],
   }),
   request("ADM-05", "no client was added", "GET", "/api/mcp/clients", {
     asserts: [A.status(200), A.custom("total_count is unchanged", [
@@ -56,7 +56,7 @@ const ADM05 = folder("ADM-05 Create rejects a bad body, connection_type and auth
 const ADM06 = folder("ADM-06 Create rejects invalid names",
   "Setup: dashboard auth on, admin credentials; an otherwise valid http body.",
   [["", "name is required"], ["my-srv", "cannot contain hyphens"], ["my srv", "cannot contain spaces"], ["9srv", "cannot start with a number"], ["srvé", "only ASCII characters"]].map(([name, reason]) =>
-    request("ADM-06", `name ${lit(name)} is rejected`, "POST", "/api/mcp/client", {
+    request("ADM-06", `name ${displayLit(name)} is rejected`, "POST", "/api/mcp/client", {
       body: clientBody({ name }),
       asserts: [A.status(400), A.msgStartsWith("Invalid client name: "), A.msgContains(reason)],
     })));
@@ -80,6 +80,21 @@ const ADM73 = folder("ADM-73 Sessions list validation",
   request("ADM-73", "offset=-1 is rejected", "GET", "/api/mcp/sessions?offset=-1", { asserts: [A.status(400)] }),
   request("ADM-73", "limit=600 gives 500", "GET", "/api/mcp/sessions?limit=600", { asserts: [A.status(200), A.jsonEquals("limit", 500)] }),
   request("ADM-73", "defaults are limit 50, offset 0", "GET", "/api/mcp/sessions", { asserts: [A.status(200), A.jsonEquals("limit", 50), A.jsonEquals("offset", 0)] }),
+]);
+
+// Connecting a caller's own credential needs a signed-in user; the harness admin has none, so
+// only the body checks and that refusal are reachable here.
+const ADM89 = folder("ADM-89 Connect needs a signed-in user",
+  "Setup: dashboard auth on, admin credentials, no user identity.", [
+  request("ADM-89", "no mcp_client_id is rejected", "POST", "/api/mcp/sessions/connect", { body: {}, asserts: [A.status(400), A.msgEquals("mcp_client_id is required")] }),
+  request("ADM-89", "an unknown origin is rejected", "POST", "/api/mcp/sessions/connect", {
+    body: { mcp_client_id: "adm89-id", origin: "settings" },
+    asserts: [A.status(400), A.msgEquals('Unknown origin "settings"')],
+  }),
+  request("ADM-89", "a caller with no user identity is refused", "POST", "/api/mcp/sessions/connect", {
+    body: { mcp_client_id: "adm89-id", origin: "home" },
+    asserts: [A.status(403), A.msgEquals("Connecting to an MCP server needs a signed-in user.")],
+  }),
 ]);
 
 // ---------------------------------------------------------------- LOG
@@ -204,6 +219,7 @@ const noCredRoutes = [
   ["GET", "/api/mcp/client/adm01-id/openapi-spec"],
   ["POST", "/api/mcp/openapi/preview", {}],
   ["GET", "/api/mcp/sessions"],
+  ["POST", "/api/mcp/sessions/connect", { mcp_client_id: "adm01-id" }],
   ["DELETE", "/api/mcp/sessions/adm01-id"],
   ["POST", "/api/mcp/sessions/adm01-id/reauth"],
   ["GET", "/api/mcp/per-user-headers/flows/adm01-id"],
@@ -320,7 +336,7 @@ const consentLocation = (issuer) => A.custom(`Location is ${issuer ? "the issuer
   "pm.expect(loc.indexOf(iss + '/oauth/consent?flow='), 'Location: ' + loc).to.equal(0);",
   "pm.expect(/\\/oauth\\/consent\\?flow=[^#&]+#t=.+$/.test(loc), 'Location: ' + loc).to.equal(true);",
 ]);
-const errorRedirect = (code, desc) => A.custom(`Location carries error ${code || "(any)"}${desc ? ", error_description " + lit(desc) : ""} and state s1`, [
+const errorRedirect = (code, desc) => A.custom(`Location carries error ${code || "(any)"}${desc ? ", error_description " + displayLit(desc) : ""} and state s1`, [
   "var loc = pm.response.headers.get('Location') || '';",
   `pm.expect(loc.indexOf(${lit(LOOPBACK_CB + "?")}), 'Location: ' + loc).to.equal(0);`,
   "var q = {}; loc.split('?')[1].split('&').forEach(function (kv) { var p = kv.split('='); q[decodeURIComponent(p[0])] = decodeURIComponent((p[1] || '').replace(/\\+/g, ' ')); });",
@@ -376,7 +392,7 @@ const OAS03 = folder("OAS-03 Authorization server metadata", `Setup: mcp_server_
   readConfig("OAS-03"),
   ...["both", "oauth"].flatMap((mode) => [
     setMode("OAS-03", mode, OTHER_ISS),
-    request("OAS-03", `${mode}: /api/config reads back mcp_server_auth_mode ${mode}`, "GET", "/api/config", { asserts: [A.status(200), A.custom(`mcp_server_auth_mode is ${lit(mode)}`, [`pm.expect(pm.response.json().client_config.mcp_server_auth_mode, 'body: ' + pm.response.text()).to.equal(${lit(mode)});`])] }),
+    request("OAS-03", `${mode}: /api/config reads back mcp_server_auth_mode ${mode}`, "GET", "/api/config", { asserts: [A.status(200), A.custom(`mcp_server_auth_mode is ${displayLit(mode)}`, [`pm.expect(pm.response.json().client_config.mcp_server_auth_mode, 'body: ' + pm.response.text()).to.equal(${lit(mode)});`])] }),
     request("OAS-03", `${mode}: GET /.well-known/oauth-authorization-server`, "GET", "/.well-known/oauth-authorization-server", { noAuth: true, asserts: [A.status(200), O.noStore(), asMetadata(OTHER_ISS)] }),
     request("OAS-03", `${mode}: GET /.well-known/jwks.json`, "GET", "/.well-known/jwks.json", { noAuth: true, asserts: [A.status(200), O.noStore(), jwksOneKey()] }),
   ]),
@@ -679,7 +695,7 @@ const ADM01 = folder("ADM-01 Every MCP admin route without a credential",
 ]);
 
 const createExpect = (id, title, cfg, asserts) => request(id, title, "POST", "/api/mcp/client", { body: cfg, asserts });
-const clientField = (path, v) => A.custom(`${path} is ${lit(v)}`, [`pm.expect(pm.response.json().clients[0].${path}, 'body: ' + pm.response.text()).to.eql(${lit(v)});`]);
+const clientField = (path, v) => A.custom(`${path} is ${displayLit(v)}`, [`pm.expect(pm.response.json().clients[0].${path}, 'body: ' + pm.response.text()).to.eql(${lit(v)});`]);
 // responseTime asserts how long the response took, in ms: at least min (null for no floor) and under max.
 const responseTime = (min, max) => A.custom(`the response took ${min !== null ? `at least ${min / 1000}s and ` : ""}under ${max / 1000}s`, [
   ...(min !== null ? [`pm.expect(pm.response.responseTime, 'ms').to.be.at.least(${min});`] : []),
@@ -1105,7 +1121,7 @@ const mcpWithToken = (id, title, tokenVar, asserts, pre = []) => request(id, tit
   noAuth: true, raw: JSON.stringify(listMsg), headers: [MCP_ACCEPT, { key: "Authorization", value: `Bearer {{${tokenVar}}}` }], asserts, pre,
 });
 const WAIT_3S = ["setTimeout(function () {}, 3000);"];
-const errorCode = (code) => A.custom(`error.code is ${lit(code)}`, ["var b = pm.response.json();", `pm.expect(b.error && b.error.code, 'body: ' + pm.response.text()).to.equal(${lit(code)});`]);
+const errorCode = (code) => A.custom(`error.code is ${displayLit(code)}`, ["var b = pm.response.json();", `pm.expect(b.error && b.error.code, 'body: ' + pm.response.text()).to.equal(${lit(code)});`]);
 const fleetGrantSetup = (id) => [readConfig(id), ...fleetSetup(id), createVK(id, "full")];
 const fleetGrantTeardown = (id) => [restoreConfig(id), deleteVK(id, "full"), ...fleetTeardown(id)];
 const GRANT_TEXT = `${FLEET}; the full-access VK (${VKS.full.text}); each grant registers a client with grant_types authorization_code and refresh_token, authorizes with S256, consents with that VK through the temp token and exchanges the code`;
@@ -1183,7 +1199,7 @@ const OAS19 = folder("OAS-19 Consent rejections", `Setup: ${BOTH}, dashboard aut
   restoreConfig("OAS-19"),
 ]);
 
-const sessionBfMode = (mode) => A.custom(`the access token's bf_mode is ${lit(mode)}`, [CLAIMS_FN, `pm.expect(claims(pm.response.json().access_token).bf_mode, 'body: ' + pm.response.text()).to.equal(${lit(mode)});`]);
+const sessionBfMode = (mode) => A.custom(`the access token's bf_mode is ${displayLit(mode)}`, [CLAIMS_FN, `pm.expect(claims(pm.response.json().access_token).bf_mode, 'body: ' + pm.response.text()).to.equal(${lit(mode)});`]);
 // revokeGrants lists the OAuth sessions of a client and revokes each one; session-mode grants are not removed with a VK.
 const revokeGrants = (id, clientVar) => request(id, "teardown: revoke the client's OAuth sessions", "GET", `/api/oauth2/sessions?q={{${clientVar}}}`, {
   asserts: [A.status(200)],
@@ -1824,7 +1840,7 @@ const ADM82 = folder("ADM-82 Stored OpenAPI spec endpoint", "Setup: alpha (echo_
 // tools_to_execute ["*"], since an unset list executes nothing.
 const execTool = (id, title, tool, asserts, { session, headers = [] } = {}) => request(id, title, "POST", "/v1/mcp/tool/execute", {
   noAuth: true, noCookies: true, asserts,
-  body: { id: "c1", type: "function", function: { name: tool, arguments: lit({ text: "hi" }) } },
+  body: { id: "c1", type: "function", function: { name: tool, arguments: JSON.stringify({ text: "hi" }) } },
   headers: [...(session ? [{ key: "x-bf-mcp-session-id", value: session }] : []), ...headers],
 });
 // gwCall sends tools/call for tool to /mcp with no credentials.
@@ -1837,7 +1853,7 @@ const sessionsPlus = (varName, n) => A.custom(`sessions is ${n} more than the re
   `var before = Number(pm.collectionVariables.get(${lit(varName)}));`,
   `pm.expect(pm.response.json().counters.sessions, 'body: ' + pm.response.text()).to.equal(before + ${n});`,
 ]);
-const messageStarts = (m) => A.custom(`message starts with ${lit(m)}`, [
+const messageStarts = (m) => A.custom(`message starts with ${displayLit(m)}`, [
   "var b = pm.response.json();",
   "pm.expect(b.message, 'body: ' + pm.response.text()).to.be.a('string');",
   `pm.expect(b.message.indexOf(${lit(m)}), 'message: ' + b.message).to.equal(0);`,
@@ -2636,7 +2652,7 @@ const EP53 = folder("EP-53 Log entry for a /mcp call", `Setup: ${FLEET}; the ful
 
 const APP_CB = "https://app.example/cb";
 const redirectAllowlist = (id, uris) => oauthConfig(id, "both", [`cc.oauth2_server_config.allowed_redirect_uris = ${lit(uris)};`],
-  `setup: ${BOTH}, temp-token auth on, allowed_redirect_uris ${lit(uris)}`);
+  `setup: ${BOTH}, temp-token auth on, allowed_redirect_uris ${displayLit(uris)}`);
 // registerWith registers a named client for one redirect URI, so a refusal can only be about that URI.
 const registerWith = (id, uri, asserts, extraTests = []) => request(id, `register ${uri}`, "POST", "/oauth2/register", {
   noAuth: true, body: { client_name: `${id} ${uri}`, redirect_uris: [uri] }, asserts, extraTests,
@@ -2694,8 +2710,8 @@ const SET01 = folder("SET-01 Regex and case-insensitive allow-list entries", "Se
   ...setClient("SET-01", { tools_to_execute: ["regex:^ECHO.*"] }),
   ...[["regex:^ECHO.*", null], ["ECHO_TOOL", ["ECHO_TOOL"]]].flatMap(([label, put], run) => [
     ...(put ? [
-      request("SET-01", `setup: set tools_to_execute ${lit(put)}`, "PUT", "/api/mcp/client/set-01-a", { body: { tools_to_execute: put }, asserts: [A.status(200)] }),
-      getClient("SET-01", "set-01-a", `the stored tools_to_execute is ${lit(put)}`, [A.custom(`tools_to_execute is ${lit(put)}`, [`pm.expect(pm.response.json().clients[0].config.tools_to_execute, 'body: ' + pm.response.text()).to.eql(${lit(put)});`])]),
+      request("SET-01", `setup: set tools_to_execute ${displayLit(put)}`, "PUT", "/api/mcp/client/set-01-a", { body: { tools_to_execute: put }, asserts: [A.status(200)] }),
+      getClient("SET-01", "set-01-a", `the stored tools_to_execute is ${displayLit(put)}`, [A.custom(`tools_to_execute is ${displayLit(put)}`, [`pm.expect(pm.response.json().clients[0].config.tools_to_execute, 'body: ' + pm.response.text()).to.eql(${lit(put)});`])]),
     ] : []),
     callsBefore("SET-01", `set01_echo_${run}`, "echo_tool"),
     setExec("SET-01", `${label}: execute echo_tool`, "echo_tool", [A.status(200)]),
@@ -2761,7 +2777,7 @@ const SET09 = folder("SET-09 Refresh picks up schema and description edits", "Se
     "pm.expect(t && t.description, 'body: ' + pm.response.text()).to.equal('chaosmock tool echo_tool');",
   ])]),
   request("SET-09", "refresh-tools", "POST", "/api/mcp/client/set-09-a/refresh-tools", { asserts: [A.status(200)] }),
-  getClient("SET-09", "set-09-a", "GET shows the new description and property", [A.custom(`description "SET-09 new description", parameters.properties.set09_prop is ${lit(SET09_PROP)}`, [
+  getClient("SET-09", "set-09-a", "GET shows the new description and property", [A.custom(`description "SET-09 new description", parameters.properties.set09_prop is ${displayLit(SET09_PROP)}`, [
     `var t = ${echoToolEntry};`,
     "pm.expect(t && t.description, 'body: ' + pm.response.text()).to.equal('SET-09 new description');",
     `pm.expect(t.parameters.properties.set09_prop).to.eql(${lit(SET09_PROP)});`,
@@ -2822,9 +2838,9 @@ const execBody = (id, title, body, asserts, { query = "", raw, headers = [], ext
   noAuth: true, noCookies: true, asserts, headers, extraTests, ...(raw !== undefined ? { raw } : { body }),
 });
 // toolCall is a chat-format tool call with id c1; args is an object or a literal arguments string.
-const toolCall = (name, args) => ({ id: "c1", type: "function", function: { name, arguments: typeof args === "string" ? args : lit(args) } });
-const contentEquals = (s) => A.custom(`content is ${lit(s)}`, [`pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.equal(${lit(s)});`]);
-const contentHas = (s) => A.custom(`content contains ${lit(s)}`, [`pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.include(${lit(s)});`]);
+const toolCall = (name, args) => ({ id: "c1", type: "function", function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args) } });
+const contentEquals = (s) => A.custom(`content is ${displayLit(s)}`, [`pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.equal(${lit(s)});`]);
+const contentHas = (s) => A.custom(`content contains ${displayLit(s)}`, [`pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.include(${lit(s)});`]);
 const isError = () => A.custom("is_error is true", ["pm.expect(pm.response.json().is_error, 'body: ' + pm.response.text()).to.equal(true);"]);
 const noIsError = () => A.custom("there is no is_error", ["pm.expect(pm.response.json(), 'body: ' + pm.response.text()).to.not.have.property('is_error');"]);
 const callsEmpty = (id, server) => mockGet(id, server, `${server} received no tool call`, [A.custom("calls is empty", ["pm.expect(pm.response.json().counters.calls, 'body: ' + pm.response.text()).to.eql({});"])]);
@@ -2844,7 +2860,7 @@ const INF24 = folder("INF-24 Execute, chat format", `Setup: ${ALPHA_GREET_TEXT};
 
 const INF25 = folder("INF-25 Execute, Responses format", `Setup: ${ALPHA_GREET_TEXT}; execute alpha-echo in the Responses format with call_id r1.`, [
   ...alphaGreetSetup("INF-25"),
-  execBody("INF-25", "execute alpha-echo with format=responses and call_id r1", { call_id: "r1", name: "alpha-echo", arguments: lit({ text: "hi" }) }, [A.status(200), A.custom("type \"function_call_output\", call_id \"r1\", output a string", [
+  execBody("INF-25", "execute alpha-echo with format=responses and call_id r1", { call_id: "r1", name: "alpha-echo", arguments: JSON.stringify({ text: "hi" }) }, [A.status(200), A.custom("type \"function_call_output\", call_id \"r1\", output a string", [
     "var b = pm.response.json();",
     "pm.expect(b.type, 'body: ' + pm.response.text()).to.equal('function_call_output');",
     "pm.expect(b.call_id).to.equal('r1');",
@@ -2938,6 +2954,61 @@ const INF52 = folder("INF-52 getToolDocs", `Setup: ${CM_TEXT}.`, [
   meta("INF-52", "getToolDocs server x", "getToolDocs", { server: "x", tool: "echo" }, [A.status(200), isError(), contentHas("Server 'x' not found")]),
   meta("INF-52", "getToolDocs cm/x", "getToolDocs", { server: "cm", tool: "x" }, [A.status(200), isError(), contentHas("Tool 'x' not found in server 'cm'")]),
   cmTeardown("INF-52"),
+]);
+
+// INF-83: readToolFile and getToolDocs accept the spellings a model writes, a miss names the servers only,
+// and a tool path names its server. cm2 serves the same tools as cm, so a lookup that dropped the server
+// from a tool path would answer with a same-named tool's docs.
+const INF83_MISS = (binding) => A.custom("the miss lists cm and cm2 as servers and no tool file", [
+  "var c = pm.response.json().content;",
+  "var line = c.split('\\n')[0];",
+  "pm.expect(line, 'body: ' + pm.response.text()).to.match(/^No server found matching 'nope'\\. Available servers: /);",
+  "var names = line.replace(/^No server found matching 'nope'\\. Available servers: /, '').split(', ');",
+  "pm.expect(names).to.include('cm');",
+  "pm.expect(names).to.include('cm2');",
+  `pm.expect(c.split('\\n')[1]).to.equal(${lit(binding === "tool" ? "Use servers/<server>/<tool>.pyi as listed by listToolFiles." : "Use servers/<server>.pyi as listed by listToolFiles.")});`,
+  "pm.expect(c).to.not.include('echo');",
+  "pm.expect(c).to.not.include('def ');",
+]);
+// INF83_SLUG calls tool with args on the client slug /mcp/<slug>, where only that client's files are visible, and
+// asserts whether the result is an error, the text it includes and the text it must not include.
+const INF83_SLUG = (title, slug, tool, args, isErr, has, lacks = []) => rpc("INF-83", `on /mcp/${slug}: ${title}`, call(tool, args), { path: `/mcp/${slug}`, asserts: [A.status(200), A.custom(`the result ${isErr ? "is" : "is not"} an error and has the expected text`, [
+  "var r = pm.response.json().result;",
+  "pm.expect(r, 'body: ' + pm.response.text()).to.be.an('object');",
+  `pm.expect(r.isError === true, 'body: ' + pm.response.text()).to.equal(${isErr});`,
+  ...has.map((t) => `pm.expect(r.content[0].text, 'body: ' + pm.response.text()).to.include(${lit(t)});`),
+  ...lacks.map((t) => `pm.expect(r.content[0].text, 'body: ' + pm.response.text()).to.not.include(${lit(t)});`),
+])] });
+const INF83 = folder("INF-83 Code mode VFS path spellings", `Setup: ${CM_TEXT}; cm2 (echo, add) registered as a second code-mode client the same way. The spellings are read through /v1/mcp/tool/execute and through each client's own slug (/mcp/cm, /mcp/cm2), then again with mcp_code_mode_binding_level "tool".`, [
+  ...cmSetup("INF-83"),
+  ...freshServer("INF-83", "cm2", ["echo", "add"]),
+  createClient("INF-83", httpClient("inf-83-cm2", "cm2", "cm2", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register cm2 as a code-mode client"),
+  ...["cm.echo()", "cm.echo", "/servers/cm/echo.pyi", "./Servers/cm/echo.pyi", "SERVERS/cm/echo.py", "servers/cm/echo.pyi()"].map((fileName) =>
+    meta("INF-83", `readToolFile ${fileName}`, "readToolFile", { fileName }, [A.status(200), noIsError(), contentHas("# cm.echo tool"), contentHas("def echo(")])),
+  ...["/servers/cm.pyi", "./Servers/cm.py", "cm"].map((fileName) =>
+    meta("INF-83", `readToolFile ${fileName}`, "readToolFile", { fileName }, [A.status(200), noIsError(), contentHas("# cm server tools")])),
+  meta("INF-83", "readToolFile servers/nope.pyi", "readToolFile", { fileName: "servers/nope.pyi" }, [A.status(200), isError(), INF83_MISS("server")]),
+  meta("INF-83", "getToolDocs servers/cm.pyi, servers/cm/echo.pyi", "getToolDocs", { server: "servers/cm.pyi", tool: "servers/cm/echo.pyi" }, [A.status(200), noIsError(), contentHas("# Documentation for cm.echo tool"), contentHas("def echo(")]),
+  meta("INF-83", "getToolDocs cm, cm.echo()", "getToolDocs", { server: "cm", tool: "cm.echo()" }, [A.status(200), noIsError(), contentHas("# Documentation for cm.echo tool")]),
+  meta("INF-83", "getToolDocs cm, echo.pyi", "getToolDocs", { server: "cm", tool: "echo.pyi" }, [A.status(200), noIsError(), contentHas("# Documentation for cm.echo tool")]),
+  meta("INF-83", "getToolDocs cm, servers/cm2/echo.pyi", "getToolDocs", { server: "cm", tool: "servers/cm2/echo.pyi" }, [A.status(200), isError(), contentHas("Tool 'servers/cm2/echo.pyi' not found in server 'cm'"), A.custom("no docs from cm2", ["pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.not.include('# Documentation for');"])]),
+  meta("INF-83", "control: getToolDocs cm2, servers/cm2/echo.pyi", "getToolDocs", { server: "cm2", tool: "servers/cm2/echo.pyi" }, [A.status(200), noIsError(), contentHas("# Documentation for cm2.echo tool")]),
+  INF83_SLUG("readToolFile cm.echo()", "cm", "readToolFile", { fileName: "cm.echo()" }, false, ["# cm.echo tool", "def echo("]),
+  INF83_SLUG("getToolDocs cm, servers/cm/echo.pyi", "cm", "getToolDocs", { server: "cm", tool: "servers/cm/echo.pyi" }, false, ["# Documentation for cm.echo tool"]),
+  INF83_SLUG("readToolFile servers/nope.pyi names only cm", "cm", "readToolFile", { fileName: "servers/nope.pyi" }, true, ["No server found matching 'nope'. Available servers: cm\n"], ["cm2", "def "]),
+  INF83_SLUG("getToolDocs cm, servers/cm2/echo.pyi is refused", "cm", "getToolDocs", { server: "cm", tool: "servers/cm2/echo.pyi" }, true, ["Tool 'servers/cm2/echo.pyi' not found in server 'cm'"], ["# Documentation for"]),
+  INF83_SLUG("readToolFile cm.echo() does not reach cm", "cm2", "readToolFile", { fileName: "cm.echo()" }, true, ["No server found matching 'cm'. Available servers: cm2\n"], ["def "]),
+  INF83_SLUG("control: readToolFile cm2.echo()", "cm2", "readToolFile", { fileName: "cm2.echo()" }, false, ["# cm2.echo tool", "def echo("]),
+  readConfig("INF-83"),
+  putConfig("INF-83", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
+  ...["cm.echo()", "servers/cm/echo.py", "/Servers/cm/echo.pyi"].map((fileName) =>
+    meta("INF-83", `tool binding: readToolFile ${fileName}`, "readToolFile", { fileName }, [A.status(200), noIsError(), contentHas("# cm.echo tool"), contentHas("def echo(")])),
+  meta("INF-83", "tool binding: readToolFile servers/nope/echo.pyi", "readToolFile", { fileName: "servers/nope/echo.pyi" }, [A.status(200), isError(), INF83_MISS("tool")]),
+  INF83_SLUG("tool binding: readToolFile servers/cm/echo.py", "cm", "readToolFile", { fileName: "servers/cm/echo.py" }, false, ["# cm.echo tool", "def echo("]),
+  INF83_SLUG("tool binding: readToolFile servers/cm2/echo.pyi does not reach cm2", "cm", "readToolFile", { fileName: "servers/cm2/echo.pyi" }, true, ["No server found matching 'cm2'. Available servers: cm\n"], ["def "]),
+  restoreConfig("INF-83"),
+  deleteClient("INF-83", "inf-83-cm2"),
+  cmTeardown("INF-83"),
 ]);
 
 const INF53 = folder("INF-53 executeToolCode reply shapes", `Setup: ${CM_TEXT}.`, [
@@ -3108,7 +3179,7 @@ const createV = (id, varName) => request(id, "setup: create the virtual MCP Tool
   body: V_BODY(id), asserts: [A.status(201)], extraTests: [`pm.collectionVariables.set(${lit(varName)}, pm.response.json().virtual_mcp.id);`],
 });
 const deleteV = (id, varName) => request(id, "teardown: delete the virtual MCP", "DELETE", vmcpPath(varName), { asserts: [A.status(200)] });
-const vmcpField = (path, v) => A.custom(`virtual_mcp.${path} is ${lit(v)}`, [`pm.expect(pm.response.json().virtual_mcp.${path}, 'body: ' + pm.response.text()).to.eql(${lit(v)});`]);
+const vmcpField = (path, v) => A.custom(`virtual_mcp.${path} is ${displayLit(v)}`, [`pm.expect(pm.response.json().virtual_mcp.${path}, 'body: ' + pm.response.text()).to.eql(${lit(v)});`]);
 const V_TEXT = "the virtual MCP Tools A (slug tools-a) over alpha's echo";
 
 const GOV29 = folder("GOV-29 Virtual MCP create", `Setup: ${ALPHA_GREET_TEXT}.`, [
@@ -3175,7 +3246,7 @@ const LIB11 = folder("LIB-11 Duplicate names and slugs", "Setup: a custom entry 
     "pm.expect(found.length, 'body: ' + pm.response.text()).to.equal(1);",
     "pm.expect(found[0].source).to.equal('remote');",
   ])] }),
-  ...["My Server", "my-server", "Harness Catalog Server"].map((name) => request("LIB-11", `publish ${lit(name)}`, "POST", "/api/mcp/library", {
+  ...["My Server", "my-server", "Harness Catalog Server"].map((name) => request("LIB-11", `publish ${displayLit(name)}`, "POST", "/api/mcp/library", {
     body: { name, connection_type: "http", connection_url: LIB11_URL }, asserts: [A.status(409), A.msgEquals(LIB_DUP_MSG)],
   })),
   libDelete("LIB-11", "lib11_id"),
@@ -3314,15 +3385,15 @@ const FAIL18 = folder("FAIL-18 Malformed tools/call reply", "Setup: alpha (echo_
 const ALPHA_TOOLS_TEXT = "alpha (echo_tool, add_tool) registered as client alpha, auth none, per call, tools_to_execute [\"*\"]";
 const reqId = (R) => ({ key: "x-request-id", value: R });
 const execR = (id, title, R, tool, args, asserts, { query = "", headers = [] } = {}) => execBody(id, title,
-  { id: `${R}-call`, type: "function", function: { name: tool, arguments: lit(args) } }, asserts, { query, headers: [reqId(R), ...headers] });
+  { id: `${R}-call`, type: "function", function: { name: tool, arguments: JSON.stringify(args) } }, asserts, { query, headers: [reqId(R), ...headers] });
 const rpcR = (id, title, path, R, tok, asserts, headers = []) => rpc(id, title, call("alpha-echo_tool", { text: tok }), { path, headers: [MCP_ACCEPT, reqId(R), ...headers], asserts });
 // logRow polls GET /api/mcp-logs/R (see pollLogRow), then asserts on it.
 const logRow = (id, title, R, asserts) => request(id, title, "GET", `/api/mcp-logs/${R}`, { pre: pollLogRow(R), asserts: [A.status(200), ...asserts] });
 const noRowYet = (id, title, R) => request(id, title, "GET", `/api/mcp-logs/${R}`, { asserts: [A.status(404), A.msgEquals("MCP log not found")] });
-const rowIs = (field, v) => A.custom(`${field} is ${lit(v)}`, [`pm.expect(pm.response.json()[${lit(field)}], 'body: ' + pm.response.text()).to.eql(${lit(v)});`]);
+const rowIs = (field, v) => A.custom(`${field} is ${displayLit(v)}`, [`pm.expect(pm.response.json()[${lit(field)}], 'body: ' + pm.response.text()).to.eql(${lit(v)});`]);
 const rowLacks = (...fields) => A.custom(`no ${fields.join(" or ")}`, fields.map((f) => `pm.expect(pm.response.json(), 'body: ' + pm.response.text()).to.not.have.property(${lit(f)});`));
 const rowLatency = () => A.custom("latency is a number", ["pm.expect(pm.response.json().latency, 'body: ' + pm.response.text()).to.be.a('number');"]);
-const rowErrorMsg = (how, m) => A.custom(`error_details.error.message ${how === "equals" ? "is" : "contains"} ${lit(m)}`, [
+const rowErrorMsg = (how, m) => A.custom(`error_details.error.message ${how === "equals" ? "is" : "contains"} ${displayLit(m)}`, [
   "var e = pm.response.json().error_details;",
   `pm.expect(e && e.error && e.error.message, 'body: ' + pm.response.text()).to.${how === "equals" ? "equal" : "include"}(${lit(m)});`,
 ]);
@@ -3340,7 +3411,7 @@ const LOG01 = folder("LOG-01 POST /v1/mcp/tool/execute (chat) writes a log entry
   ...setClient("LOG-01", {}),
   callsBefore("LOG-01", "log01_calls", "echo_tool"),
   execR("LOG-01", "execute alpha-echo_tool", "log01-r", "alpha-echo_tool", { text: "log01" }, [A.status(200)], { headers: [UA_H] }),
-  logRow("LOG-01", "the log entry", "log01-r", [...ECHO_ROW, rowLatency(), rowIs("arguments", lit({ text: "log01" })), A.custom("result is present", [
+  logRow("LOG-01", "the log entry", "log01-r", [...ECHO_ROW, rowLatency(), rowIs("arguments", JSON.stringify({ text: "log01" })), A.custom("result is present", [
     "pm.expect(pm.response.json().result, 'body: ' + pm.response.text()).to.not.equal(undefined);",
     "pm.expect(pm.response.json().result).to.not.equal(null);",
   ]), rowIs("user_agent", CLAUDE_UA), rowIs("app", "Claude Code"), rowLacks("llm_request_id")]),
@@ -3350,7 +3421,7 @@ const LOG01 = folder("LOG-01 POST /v1/mcp/tool/execute (chat) writes a log entry
 
 const LOG02 = folder("LOG-02 Responses format", `Setup: ${ALPHA_TOOLS_TEXT}; execute with ?format=responses and x-request-id log02-r.`, [
   ...setClient("LOG-02", {}),
-  execBody("LOG-02", "execute alpha-echo_tool in the Responses format", { call_id: "log02-call", name: "alpha-echo_tool", arguments: lit({ text: "log02" }) },
+  execBody("LOG-02", "execute alpha-echo_tool in the Responses format", { call_id: "log02-call", name: "alpha-echo_tool", arguments: JSON.stringify({ text: "log02" }) },
     [A.status(200), A.jsonEquals("type", "function_call_output")], { query: "?format=responses", headers: [reqId("log02-r")] }),
   logRow("LOG-02", "the log entry", "log02-r", [rowIs("status", "success"), rowIs("tool_name", "echo_tool")]),
   deleteClient("LOG-02", "log-02-a"),
@@ -3484,7 +3555,7 @@ const LOG18 = folder("LOG-18 Per-request override header", `Setup: ${ALPHA_TOOLS
   putConfig("LOG-18", "setup: allow_per_request_content_storage_override false", ["cc.allow_per_request_content_storage_override = false;"], [A.status(200)]),
   execR("LOG-18", "execute with the header, override off", "log18-off", "alpha-echo_tool", { text: "log18-off" }, [A.status(200)], { headers: [NO_CONTENT_H] }),
   logRow("LOG-18", "override on: no content", "log18-on", [rowLacks("arguments", "result")]),
-  logRow("LOG-18", "override off: content stored", "log18-off", [rowIs("arguments", lit({ text: "log18-off" })), A.custom("result is present", ["pm.expect(pm.response.json(), 'body: ' + pm.response.text()).to.have.property('result');"])]),
+  logRow("LOG-18", "override off: content stored", "log18-off", [rowIs("arguments", JSON.stringify({ text: "log18-off" })), A.custom("result is present", ["pm.expect(pm.response.json(), 'body: ' + pm.response.text()).to.have.property('result');"])]),
   restoreConfig("LOG-18"), deleteClient("LOG-18", "log-18-a"),
 ]);
 
@@ -3494,7 +3565,7 @@ const LOG19 = folder("LOG-19 VK turns content logging off", `Setup: ${ALPHA_TOOL
   execR("LOG-19", "execute with the VK", "log19-r", "alpha-echo_tool", { text: "log19" }, [A.status(200)], { headers: [vkH("log19_vk")] }),
   logRow("LOG-19", "the VK's log entry has no content", "log19-r", [rowVK("log19_vk"), rowLacks("arguments", "result")]),
   execR("LOG-19", "control: a call without the VK", "log19-ctl", "alpha-echo_tool", { text: "log19-ctl" }, [A.status(200)]),
-  logRow("LOG-19", "control: the call without the VK stores content", "log19-ctl", [rowIs("arguments", lit({ text: "log19-ctl" })), A.custom("result is present", ["pm.expect(pm.response.json(), 'body: ' + pm.response.text()).to.have.property('result');"])]),
+  logRow("LOG-19", "control: the call without the VK stores content", "log19-ctl", [rowIs("arguments", JSON.stringify({ text: "log19-ctl" })), A.custom("result is present", ["pm.expect(pm.response.json(), 'body: ' + pm.response.text()).to.have.property('result');"])]),
   vkDelete("LOG-19", "teardown: delete the VK", "log19_vk"), deleteClient("LOG-19", "log-19-a"),
 ]);
 
@@ -3566,7 +3637,7 @@ const LOG31 = folder("LOG-31 Filter data", `Setup: ${ALPHA_TOOLS_TEXT}; a VK "LO
   vkDelete("LOG-31", "teardown: delete the VK", "log31_vk"), deleteClient("LOG-31", "log-31-a"),
 ]);
 
-const vkInFilter = (present, name, varPrefix = "log33_vk") => A.custom(present ? `virtual_keys has the VK named ${lit(name)}` : "virtual_keys does not have the deleted VK", [
+const vkInFilter = (present, name, varPrefix = "log33_vk") => A.custom(present ? `virtual_keys has the VK named ${displayLit(name)}` : "virtual_keys does not have the deleted VK", [
   `var vk = (pm.response.json().virtual_keys || []).filter(function (v) { return v.id === pm.collectionVariables.get(${lit(varPrefix + "_id")}); });`,
   ...(present ? ["pm.expect(vk.length, 'body: ' + pm.response.text()).to.equal(1);", `pm.expect(vk[0].name).to.equal(${lit(name)});`] : ["pm.expect(vk.length, 'body: ' + pm.response.text()).to.equal(0);"]),
 ]);
@@ -3632,9 +3703,24 @@ const setInstructions = (id, server, text, label) => mockPost(id, server, "instr
 const digits = (n) => Array.from({ length: n }, (_, i) => String(i % 10)).join("");
 // block is one server's tagged section of the aggregated instructions.
 const block = (name, body) => `<mcp_server name="${name}">\n${body}\n</mcp_server>`;
-const instructionsEqual = (v, label) => A.custom(`instructions are ${label || lit(v)}`, [
+const instructionsEqual = (v, label) => A.custom(`instructions are ${label || displayLit(v)}`, [
   `pm.expect(pm.response.json().result.instructions, 'body: ' + pm.response.text()).to.equal(${lit(v)});`,
 ]);
+// cmPointer is the line the instructions end with when the caller reaches code-mode servers, which get no block.
+const cmPointer = (names) => `MCP servers available through code mode: ${names.join(", ")}. Each one is a server: find its tools with listToolFiles and readToolFile, then call them from executeToolCode as <server>.<tool>(...).`;
+// cmCatalogue is the block listToolFiles' description ends with: one line per code-mode server the caller reaches,
+// "<name>: <description>", or "<name> (N tools: a, b)" for a client with no description.
+const CM_CATALOGUE_HEAD = "\n\nServers available through code mode:";
+const cmCatalogue = (lines) => CM_CATALOGUE_HEAD + lines.map((l) => `\n- ${l}`).join("");
+// LIST_FILES_DESC (ES5) reads listToolFiles' description from a tool list in chat ({function}), Responses or MCP shape; null when it is absent.
+const LIST_FILES_DESC = "function listFilesDesc(tools) { var t = (tools || []).filter(function (t) { return (t.function || t).name === 'listToolFiles'; })[0]; return t ? String((t.function || t).description || '') : null; }";
+// catalogueCheck asserts that the description d (an ES5 expression) runs from its catalogue head to its end as exactly cmCatalogue(lines).
+const catalogueCheck = (d, lines) => [
+  `var d = ${d};`,
+  "pm.expect(d, 'listToolFiles is not declared: ' + pm.response.text()).to.be.a('string');",
+  `pm.expect(d.slice(d.indexOf(${lit(CM_CATALOGUE_HEAD)})), 'description: ' + d).to.equal(${lit(cmCatalogue(lines))});`,
+];
+const mcpCatalogue = (lines) => A.custom(`listToolFiles ends with the catalogue ${displayLit(lines)}`, [LIST_FILES_DESC, ...catalogueCheck("listFilesDesc((pm.response.json().result || {}).tools)", lines)]);
 // fleetInstructions is the two-server fleet with instructions on alpha and/or beta, set before the clients are created
 // (a per-call client reads them when it is created). betaFirst registers beta first, so name order is not creation order.
 const fleetInstructions = (id, { alpha, beta, alphaClient = {}, betaFirst = false } = {}) => {
@@ -3817,7 +3903,7 @@ const waitForMock = (server, cond) => [
 // execToolAfter is execTool with a pre-request script, for a call that must wait for something first.
 const execToolAfter = (id, title, tool, asserts, pre) => request(id, title, "POST", "/v1/mcp/tool/execute", {
   noAuth: true, noCookies: true, asserts, pre,
-  body: { id: "c1", type: "function", function: { name: tool, arguments: lit({ text: "hi" }) } },
+  body: { id: "c1", type: "function", function: { name: tool, arguments: JSON.stringify({ text: "hi" }) } },
 });
 
 const CONN12 = folder("CONN-12 Dead session (sticky)", "Setup: alpha (echo_ro annotated readOnlyHint true, echo_tool unannotated); an HTTP client on alpha named conn12, auth none, needs_session_stickiness true, tools_to_execute [\"*\"]. alpha's sessions are killed before the read-only call and again before the two unannotated calls; the second unannotated call waits up to 10s for Bifrost's background reconnect to open a new session.", [
@@ -3941,7 +4027,7 @@ const FAIL07 = folder("FAIL-07 401 at create is not retried", "Setup: alpha (ech
 // Every test here runs with mcp_oauth_private_allowlist ["127.0.0.1"] (Bifrost dials the mock's authorization server on
 // loopback) and restores the config at the end. Each test has its own fleet server, so its authorization server starts empty.
 const notListed = (id, clientId) => request(id, `${clientId} is not listed`, "GET", `/api/mcp/clients?server=${clientId}`, { asserts: [A.status(200), A.custom("no client is returned", ["pm.expect(pm.response.json().clients, 'body: ' + pm.response.text()).to.eql([]);"])] });
-const oauthCounters = (id, server, title, expected) => mockGet(id, server, title, [A.custom(`oauth counters include ${lit(expected)}`, [
+const oauthCounters = (id, server, title, expected) => mockGet(id, server, title, [A.custom(`oauth counters include ${displayLit(expected)}`, [
   "var c = pm.response.json().oauth.counters;",
   ...Object.entries(expected).map(([k, v]) => `pm.expect(c[${lit(k)}], 'counters: ' + JSON.stringify(c)).to.equal(${v});`),
 ])]);
@@ -4140,7 +4226,7 @@ const AUTH20 = folder("AUTH-20 Refresh token revoked", `Setup: ${ALLOWLIST_TEXT}
   restoreConfig("AUTH-20"),
 ]);
 
-const refreshStatuses = (v) => A.custom(`refresh_token requests answered ${lit(v)}`, [`pm.expect(pm.response.json().oauth.log.filter(function (e) { return e.grant_type === 'refresh_token'; }).map(function (e) { return e.status; }), 'body: ' + pm.response.text()).to.eql(${lit(v)});`]);
+const refreshStatuses = (v) => A.custom(`refresh_token requests answered ${displayLit(v)}`, [`pm.expect(pm.response.json().oauth.log.filter(function (e) { return e.grant_type === 'refresh_token'; }).map(function (e) { return e.status; }), 'body: ' + pm.response.text()).to.eql(${lit(v)});`]);
 const AUTH21 = folder("AUTH-21 Transient refresh failure", `Setup: ${ALLOWLIST_TEXT}; fleet server auth21 whose authorization server issues 5s access tokens; an OAuth client on it, per call, connected as id1. Each case waits 6s so the token has expired, resets the server's OAuth log, and queues 503s for refresh: one, then three.`, [
   ...allowlistOn("AUTH-21"),
   ...asServer("AUTH-21", "auth21", { access_ttl: "5s" }),
@@ -4168,7 +4254,7 @@ const AUTH23 = folder("AUTH-23 Reauthorize a shared OAuth client", `Setup: ${ALL
     completeOAuth("AUTH-23", `early complete for the ${mode} client`, `auth23${k}`, [A.status(409), A.msgContains("Authorization has not completed yet")]),
     consentAs("AUTH-23", `consent as id2 for the ${mode} client`, `auth23${k}`, "id2"),
     followCallback("AUTH-23", `follow the callback for the ${mode} client`, `auth23${k}`, callbackSuccess()),
-    completeOAuth("AUTH-23", `complete for the ${mode} client`, `auth23${k}`, [A.status(200), A.custom(`message contains ${lit(msg)}`, [`pm.expect(pm.response.json().message, 'body: ' + pm.response.text()).to.include(${lit(msg)});`])]),
+    completeOAuth("AUTH-23", `complete for the ${mode} client`, `auth23${k}`, [A.status(200), A.custom(`message contains ${displayLit(msg)}`, [`pm.expect(pm.response.json().message, 'body: ' + pm.response.text()).to.include(${lit(msg)});`])]),
     execTool("AUTH-23", `execute on the ${mode} client`, `auth23${k}-echo_tool`, [A.status(200)]),
     mockGet("AUTH-23", `auth23${k}`, `the ${mode} client's call ran under id2`, [identityCallsAre({ id2: 1 })]),
     deleteClient("AUTH-23", `auth23-${k}`),
@@ -4382,7 +4468,7 @@ const ADM40 = folder("ADM-40 Deleting an OAuth config revokes the shared token",
 // admin consent (login_hint admin); callers then consent as alice or bob through the per-user flow Bifrost opens.
 const execAfterS = (id, title, tool, session, ms, asserts) => request(id, title, "POST", "/v1/mcp/tool/execute", {
   noAuth: true, noCookies: true, asserts, pre: [`setTimeout(function () {}, ${ms});`],
-  body: { id: "c1", type: "function", function: { name: tool, arguments: lit({ text: "hi" }) } },
+  body: { id: "c1", type: "function", function: { name: tool, arguments: JSON.stringify({ text: "hi" }) } },
   headers: [{ key: "x-bf-mcp-session-id", value: session }],
 });
 const methodIs = (m, n) => A.custom(`${m} count is ${n}`, [`pm.expect((pm.response.json().counters.methods || {})[${lit(m)}] || 0, 'body: ' + pm.response.text()).to.equal(${n});`]);
@@ -4839,6 +4925,16 @@ const ADM76 = folder("ADM-76 Sessions revoke", `Setup: dashboard auth on, admin 
   flowDetail("ADM-76", "control: the OAuth token's pending flow is open", "adm76_t_flow", [A.status(200)]),
   execTool("ADM-76", "setup: execute as adm76-sess2 opens a pending OAuth flow", "adm76-echo_tool", [A.status(400), keepFlow("adm76_of", "adm76_f")], { session: "adm76-sess2" }),
   sessionsHas("ADM-76", "control: the pending OAuth flow is listed", "adm76-u", ADM76_OAUTH_FLOW, "one kind \"flow\", auth_kind \"oauth\" entry for it"),
+  // The harness admin has no user identity, so no row is theirs: each of the four row kinds says so.
+  request("ADM-76", "no row is the admin's own", "GET", SESSIONS, { asserts: [A.status(200), A.custom("the header credential, the pending header flow, the OAuth token and the pending OAuth flow are each listed with owned_by_caller false", [
+    "var rows = pm.response.json().sessions || [];",
+    "['adm76_hc', 'adm76_hf', 'adm76_t', 'adm76_of'].forEach(function (v) {",
+    "  var id = pm.collectionVariables.get(v);",
+    "  var row = rows.find(function (s) { return s.id === id; });",
+    "  pm.expect(row, v + ' (' + id + ') is listed: ' + pm.response.text()).to.be.an('object');",
+    "  pm.expect(row.owned_by_caller, v + ' (' + id + '): ' + pm.response.text()).to.equal(false);",
+    "});",
+  ])] }),
   request("ADM-76", "revoke the header credential", "DELETE", "/api/mcp/sessions/{{adm76_hc}}", { asserts: [A.status(204)] }),
   request("ADM-76", "the header credential's flow is gone", "GET", "/api/mcp/per-user-headers/flows/{{adm76_hc_flow}}", { asserts: [A.status(404)] }),
   request("ADM-76", "revoke the pending header flow", "DELETE", "/api/mcp/sessions/{{adm76_hf}}", { asserts: [A.status(204)] }),
@@ -4872,20 +4968,39 @@ const ADM77 = folder("ADM-77 Per-user OAuth flow detail", `Setup: dashboard auth
   restoreConfig("ADM-77"),
 ]);
 
-const ADM78 = folder("ADM-78 Per-user OAuth start and callback", `Setup: dashboard auth on, admin credentials; ${PU_TEXT(false)}; ${PU_SERVER_TEXT("adm78")}, verified as admin. adm78-sess1's flow completes as alice through a callback with no cookie; adm78-sess2's completes as bob through a callback carrying the admin's dashboard session cookie.`, [
+// otherBrowser asserts a per-user callback was turned away as coming from another browser: it lands on the failure
+// page with the other-browser message, and the code is not redeemed.
+const otherBrowser = () => A.custom("Location is the failure page saying the sign-in was started in a different browser", [
+  "var loc = pm.response.headers.get('Location') || '';",
+  "pm.expect(loc, 'Location: ' + loc).to.include('/workspace/mcp-sessions/auth-failed?error=');",
+  "pm.expect(decodeURIComponent(loc.replace(/\\+/g, ' ')), 'Location: ' + loc).to.include('started in a different browser');",
+]);
+// adm78Callback follows the first flow's callback with exactly the Cookie header given.
+const adm78Callback = (title, cookie, asserts) => request("ADM-78", title, "GET", "", { base: "{{adm78_f1_cb}}", noAuth: true, noRedirect: true, noCookies: true, headers: cookie ? [{ key: "Cookie", value: cookie }] : [], asserts });
+const ADM78 = folder("ADM-78 Per-user OAuth start and callback", `Setup: dashboard auth on, admin credentials; ${PU_TEXT(false)}; ${PU_SERVER_TEXT("adm78")}, verified as admin. adm78-sess1's flow is started, consented as alice, and its callback is sent with no flow cookie, then with a wrong value, both refused with the flow left pending, then with the cookie its start set, which completes it. adm78-sess2's flow is started twice, as from two browsers, and consented as bob; the first start's cookie is refused, and the second start's, sent with the admin's dashboard session cookie, completes it.`, [
   ...puConfig("ADM-78", false),
   ...puConnect("ADM-78", "adm78"),
   execTool("ADM-78", "setup: execute as adm78-sess1 opens the first flow", "adm78-echo_tool", [A.status(400), keepFlow("adm78_f1")], { session: "adm78-sess1" }),
-  flowStart("ADM-78", "start the first flow", "adm78_f1", [A.status(200), startUrl("adm78")]),
+  flowStart("ADM-78", "start the first flow", "adm78_f1", [A.status(200), startUrl("adm78"), A.custom("the start sets an HttpOnly flow cookie", [
+    "var sc = pm.response.headers.all().filter(function (h) { return h.key.toLowerCase() === 'set-cookie' && h.value.indexOf('bf_oauth_flow_') === 0; });",
+    "pm.expect(sc.length, 'Set-Cookie: ' + JSON.stringify(sc)).to.equal(1);",
+    "pm.expect(sc[0].value.toLowerCase()).to.include('httponly');",
+  ])]),
   consentAs("ADM-78", "setup: consent for the first flow as alice", "adm78_f1", "alice"),
-  followCallback("ADM-78", "the callback without a cookie", "adm78_f1", [A.status(302), locationEnds(PU_SUCCESS)]),
+  adm78Callback("the callback without the flow cookie is refused", "", [A.status(302), otherBrowser()]),
+  flowDetail("ADM-78", "the first flow is still pending after the refusal", "adm78_f1", [A.status(200), A.jsonEquals("status", "pending")]),
+  adm78Callback("the callback with a wrong flow cookie value is refused", "{{adm78_f1_bc}}x", [A.status(302), otherBrowser()]),
+  flowDetail("ADM-78", "the first flow is still pending after the wrong value", "adm78_f1", [A.status(200), A.jsonEquals("status", "pending")]),
+  followCallback("ADM-78", "the callback with the cookie the start set completes the flow", "adm78_f1", [A.status(302), locationEnds(PU_SUCCESS)]),
   sessionsHas("ADM-78", "a token entry for adm78-sess1", "adm78-u", sessionPred("adm78-sess1"), "one token entry for adm78-sess1"),
   flowDetail("ADM-78", "the first flow is gone", "adm78_f1", [A.status(404), A.msgEquals(NO_FLOW)]),
   adminLogin("ADM-78"),
   execTool("ADM-78", "setup: execute as adm78-sess2 opens the second flow", "adm78-echo_tool", [A.status(400), keepFlow("adm78_f2")], { session: "adm78-sess2" }),
-  flowStart("ADM-78", "setup: start the second flow", "adm78_f2"),
+  flowStart("ADM-78", "setup: start the second flow in the first browser", "adm78_f2", [A.status(200)], { extraTests: ["pm.collectionVariables.set('adm78_f2_first_bc', pm.collectionVariables.get('adm78_f2_bc'));"] }),
+  flowStart("ADM-78", "setup: start the second flow again in a second browser", "adm78_f2"),
   consentAs("ADM-78", "setup: consent for the second flow as bob", "adm78_f2", "bob"),
-  request("ADM-78", "the callback with a dashboard cookie", "GET", "", { base: "{{adm78_f2_cb}}", noAuth: true, noRedirect: true, noCookies: true, headers: [{ key: "Cookie", value: "token={{admin_cookie}}" }], asserts: [A.status(302), locationEnds("/workspace/mcp-sessions?completed=1")] }),
+  request("ADM-78", "the callback with the first browser's cookie is refused once the second browser started the flow", "GET", "", { base: "{{adm78_f2_cb}}", noAuth: true, noRedirect: true, noCookies: true, headers: [{ key: "Cookie", value: "{{adm78_f2_first_bc}}" }], asserts: [A.status(302), otherBrowser()] }),
+  request("ADM-78", "the callback from the second browser, with a dashboard cookie", "GET", "", { base: "{{adm78_f2_cb}}", noAuth: true, noRedirect: true, noCookies: true, headers: [{ key: "Cookie", value: "token={{admin_cookie}}" }], pre: flowCookie("adm78_f2"), asserts: [A.status(302), locationEnds("/workspace/mcp-sessions?completed=1")] }),
   sessionsHas("ADM-78", "a token entry for adm78-sess2", "adm78-u", sessionPred("adm78-sess2"), "one token entry for adm78-sess2"),
   flowDetail("ADM-78", "the second flow is gone", "adm78_f2", [A.status(404), A.msgEquals(NO_FLOW)]),
   adminLogout("ADM-78"),
@@ -4912,11 +5027,11 @@ const REST = (srv) => `${CHAOS}/s/${srv}/rest`;
 const oasClient = (clientId, name, srv, over = {}, cfg = {}) => ({ client_id: clientId, name, connection_type: "openapi", auth_type: "none", tools_to_execute: ["*"], ...over, openapi_config: { spec: PETS, base_url: REST(srv), ...cfg } });
 const execArgs = (id, title, tool, args, asserts, { session } = {}) => request(id, title, "POST", "/v1/mcp/tool/execute", {
   noAuth: true, noCookies: true, asserts,
-  body: { id: "c1", type: "function", function: { name: tool, arguments: lit(args) } },
+  body: { id: "c1", type: "function", function: { name: tool, arguments: JSON.stringify(args) } },
   headers: session ? [{ key: "x-bf-mcp-session-id", value: session }] : [],
 });
 const echoOf = (method, path, query, body) => JSON.stringify({ body, method, path, query });
-const toolContent = (text) => A.custom(`content is ${lit(text)}`, [`pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.equal(${lit(text)});`]);
+const toolContent = (text) => A.custom(`content is ${displayLit(text)}`, [`pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.equal(${lit(text)});`]);
 const toolErrorFlag = (on) => A.custom(on ? "is_error is true" : "is_error is not set", [on ? "pm.expect(pm.response.json().is_error, 'body: ' + pm.response.text()).to.equal(true);" : "pm.expect(pm.response.json().is_error, 'body: ' + pm.response.text()).to.not.equal(true);"]);
 const REST_CALLS = "var calls = ((pm.response.json().rest || {}).calls || []);";
 const noRestCalls = () => A.custom("the REST log is empty", [REST_CALLS, "pm.expect(calls, 'body: ' + pm.response.text()).to.eql([]);"]);
@@ -5064,10 +5179,10 @@ const byName = (name) => `var found = (pm.response.json().servers || []).filter(
 const libSearch = (name) => `${LIBRARY}?search=${encodeURIComponent(name)}`;
 // saveLibEntry finds the one entry named name and keeps its id in v and the entry itself in v_entry.
 const saveLibEntry = (id, title, name, v, asserts = []) => request(id, title, "GET", libSearch(name), {
-  asserts: [A.status(200), A.custom(`one entry named ${lit(name)}`, [byName(name), "pm.expect(found.length, 'body: ' + pm.response.text()).to.equal(1);"]), ...asserts],
+  asserts: [A.status(200), A.custom(`one entry named ${displayLit(name)}`, [byName(name), "pm.expect(found.length, 'body: ' + pm.response.text()).to.equal(1);"]), ...asserts],
   extraTests: [byName(name), `if (found.length) { pm.collectionVariables.set(${lit(v)}, found[0].id); pm.collectionVariables.set(${lit(v + "_entry")}, JSON.stringify(found[0])); }`],
 });
-const notListedLib = (id, title, name) => request(id, title, "GET", libSearch(name), { asserts: [A.status(200), A.custom(`no entry named ${lit(name)}`, [byName(name), "pm.expect(found, 'body: ' + pm.response.text()).to.eql([]);"])] });
+const notListedLib = (id, title, name) => request(id, title, "GET", libSearch(name), { asserts: [A.status(200), A.custom(`no entry named ${displayLit(name)}`, [byName(name), "pm.expect(found, 'body: ' + pm.response.text()).to.eql([]);"])] });
 const libDeleteAs = (id, title, v) => request(id, title, "DELETE", `${LIBRARY}/{{${v}}}`, { asserts: [A.status(200)] });
 // namesAre checks the listed names, in order.
 const namesAre = (names) => A.custom(`servers are ${names.join(", ")}`, [`pm.expect((pm.response.json().servers || []).map(function (s) { return s.name; }), 'body: ' + pm.response.text()).to.eql(${lit(names)});`]);
@@ -5284,6 +5399,52 @@ const LIB36 = folder("LIB-36 Interval validation over the API", "Setup: PUT /api
   frameworkPut("LIB-36", "teardown: restore the stored mcp_library_sync_interval", "mcp_library_sync_interval", "Number(pm.collectionVariables.get('lib36_interval'))", [A.status(200)]),
 ]);
 
+// lib38Put sends the saved client_config back with the stored framework_config, its mcp_library_sync_interval set by intervalSrc.
+const lib38Put = (title, intervalSrc) => request("LIB-38", title, "PUT", "/api/config", {
+  raw: "{{config_body}}", asserts: [A.status(200)],
+  pre: [
+    "var cc = JSON.parse(pm.collectionVariables.get('client_config'));",
+    "var fc = JSON.parse(pm.collectionVariables.get('lib38_fc'));",
+    `fc.mcp_library_sync_interval = ${intervalSrc};`,
+    "pm.variables.set('config_body', JSON.stringify({ client_config: cc, framework_config: fc }));",
+  ],
+});
+const LIB38 = folder("LIB-38 A save that resends the loopback catalog URL unchanged keeps it syncing", `Setup: Bifrost boots from config.json with mcp_library_url at the loopback mock catalog. PUT /api/config with the whole stored framework_config, the URL unchanged and mcp_library_sync_interval 7200; then ${LIB_BOOT_TEXT} plus entry "LIB-38 entry". The URL was not set through the API, so it is not held to the public-address rule.`, [
+  readConfig("LIB-38"),
+  request("LIB-38", "setup: read the stored framework_config", "GET", "/api/config?from_db=true", {
+    asserts: [A.status(200), A.custom("control: mcp_library_url is the loopback mock catalog and the interval is not 7200", [
+      "var fc = pm.response.json().framework_config;",
+      "pm.expect(fc.mcp_library_url, 'body: ' + pm.response.text()).to.equal(pm.variables.get('chaos_url') + '/s/library/rest/catalog.json');",
+      "pm.expect(fc.mcp_library_sync_interval).to.not.equal(7200);",
+    ])],
+    extraTests: [
+      "var fc = pm.response.json().framework_config;",
+      "pm.collectionVariables.set('lib38_fc', JSON.stringify(fc));",
+      "pm.collectionVariables.set('lib38_url', fc.mcp_library_url);",
+      "pm.collectionVariables.set('lib38_interval', String(fc.mcp_library_sync_interval || 0));",
+    ],
+  }),
+  lib38Put("PUT the stored framework_config with mcp_library_sync_interval 7200", "7200"),
+  request("LIB-38", "the URL is unchanged and the interval is 7200", "GET", "/api/config?from_db=true", { asserts: [A.status(200), A.custom("mcp_library_url unchanged, mcp_library_sync_interval 7200", [
+    "var fc = pm.response.json().framework_config;",
+    "pm.expect(fc.mcp_library_url, 'body: ' + pm.response.text()).to.equal(pm.collectionVariables.get('lib38_url'));",
+    "pm.expect(fc.mcp_library_sync_interval).to.equal(7200);",
+  ])] }),
+  readBoot("LIB-38"),
+  setCatalog("LIB-38", "setup: the catalog adds LIB-38 entry", [libEntry("LIB-38 entry", "lib38")]),
+  mockPost("LIB-38", "library", "counters/reset", "setup: clear library's request log", {}),
+  forceSync("LIB-38", "force-sync", 6),
+  mockGet("LIB-38", "library", "the catalog was hit once", [A.custom("1 request for /catalog.json, answered 200", [
+    "var calls = ((pm.response.json().rest || {}).calls || []).filter(function (c) { return c.path === '/catalog.json'; });",
+    "pm.expect(calls.length, 'body: ' + pm.response.text()).to.equal(1);",
+    "pm.expect(calls[0].status).to.equal(200);",
+  ])]),
+  saveLibEntry("LIB-38", "LIB-38 entry is remote", "LIB-38 entry", "lib38_e", [A.custom("source is \"remote\"", [byName("LIB-38 entry"), "pm.expect(found[0].source).to.equal('remote');"])]),
+  lib38Put("teardown: restore the stored mcp_library_sync_interval", "Number(pm.collectionVariables.get('lib38_interval'))"),
+  resetLibrary("LIB-38"),
+  libDeleteAs("LIB-38", "teardown: delete LIB-38 entry", "lib38_e"),
+]);
+
 // ================================================================ MCP tools inside model requests, on the mock LLM
 
 // The runner points the openai, anthropic and gemini providers at fleet server llm, which answers each model request
@@ -5303,7 +5464,7 @@ const REQS = "var reqs = pm.response.json().requests || [];";
 const llmCaptured = (id, title, key, asserts) => request(id, title, "GET", `${LLM_CTL}/requests?scenario=${key}`, { base: CHAOS, noAuth: true, asserts: [A.status(200), ...asserts] });
 const reqCount = (n) => A.custom(`${n} model request${n === 1 ? "" : "s"} logged`, [REQS, `pm.expect(reqs.length, 'body: ' + pm.response.text()).to.equal(${n});`]);
 // toolsAre checks the declared tool names of request i, in order.
-const toolsAre = (i, names) => A.custom(`request ${i + 1} declares exactly ${lit(names)}`, [REQS, `pm.expect(reqs[${i}] && reqs[${i}].tools, 'body: ' + pm.response.text()).to.eql(${lit(names)});`]);
+const toolsAre = (i, names) => A.custom(`request ${i + 1} declares exactly ${displayLit(names)}`, [REQS, `pm.expect(reqs[${i}] && reqs[${i}].tools, 'body: ' + pm.response.text()).to.eql(${lit(names)});`]);
 const toolsInclude = (i, name) => A.custom(`request ${i + 1} declares ${name}`, [REQS, `pm.expect(reqs[${i}] && reqs[${i}].tools, 'body: ' + pm.response.text()).to.include(${lit(name)});`]);
 // MCP_BLOCKS counts the instruction blocks in a request's parsed body; the raw body escapes "<" as <.
 const MCP_TEXT = "function mcpText(r) { return JSON.stringify(r.json); }";
@@ -5388,7 +5549,7 @@ const INF06 = folder("INF-06 Alias routes", `Setup: ${ALPHA_GREET_LLM}; a chat r
 const INF07_BODY = `{"model":"mock-model","messages":[{"role":"user","content":"${marker("inf07")} hi"}]}`;
 const INF07 = folder("INF-07 Passthrough does not inject", `Setup: ${ALPHA_GREET_LLM}; /openai_passthrough/v1/chat/completions with a raw body naming model mock-model.`, [
   ...freshServer("INF-07", "alpha", ["echo", "add", "greet"]),
-  setInstructions("INF-07", "alpha", "Alpha instructions", lit("Alpha instructions")),
+  setInstructions("INF-07", "alpha", "Alpha instructions", displayLit("Alpha instructions")),
   alphaClient("INF-07"),
   llmScript("INF-07", "inf07", TEXT_OK),
   request("INF-07", "passthrough chat completion", "POST", "/openai_passthrough/v1/chat/completions", { noAuth: true, noCookies: true, raw: INF07_BODY, asserts: [A.status(200)] }),
@@ -5447,7 +5608,7 @@ const INF12 = folder("INF-12 Claude Code and Codex dedupe", `Setup: ${ALPHA_GREE
 const INF14 = folder("INF-14 Auto-inject off", `Setup: ${ALPHA_GREET_LLM}; alpha has instructions; mcp_disable_auto_tool_inject true.`, [
   readConfig("INF-14"),
   ...freshServer("INF-14", "alpha", ["echo", "add", "greet"]),
-  setInstructions("INF-14", "alpha", "Alpha instructions", lit("Alpha instructions")),
+  setInstructions("INF-14", "alpha", "Alpha instructions", displayLit("Alpha instructions")),
   alphaClient("INF-14"),
   putConfig("INF-14", "setup: mcp_disable_auto_tool_inject true", ["cc.mcp_disable_auto_tool_inject = true;"], [A.status(200)]),
   request("INF-14", "the config reads true", "GET", "/api/config", { asserts: [A.status(200), A.custom("client_config.mcp_disable_auto_tool_inject is true", ["pm.expect(pm.response.json().client_config.mcp_disable_auto_tool_inject, 'body').to.equal(true);"])] }),
@@ -5463,7 +5624,7 @@ const systemBlock = (i, name, text) => A.custom(`request ${i + 1} opens with ${n
 const INF15 = folder("INF-15 Opt-in headers with auto-inject off", `Setup: ${ALPHA_GREET_LLM}; alpha has instructions; mcp_disable_auto_tool_inject true; one chat with x-bf-mcp-include-clients alpha, then one with x-bf-mcp-include-tools alpha-echo.`, [
   readConfig("INF-15"),
   ...freshServer("INF-15", "alpha", ["echo", "add", "greet"]),
-  setInstructions("INF-15", "alpha", "Alpha instructions", lit("Alpha instructions")),
+  setInstructions("INF-15", "alpha", "Alpha instructions", displayLit("Alpha instructions")),
   alphaClient("INF-15", {}),
   putConfig("INF-15", "setup: mcp_disable_auto_tool_inject true", ["cc.mcp_disable_auto_tool_inject = true;"], [A.status(200)]),
   request("INF-15", "control: the config reads mcp_disable_auto_tool_inject true", "GET", "/api/config", { asserts: [A.status(200), A.custom("client_config.mcp_disable_auto_tool_inject is true", ["pm.expect(pm.response.json().client_config.mcp_disable_auto_tool_inject, 'body: ' + pm.response.text()).to.equal(true);"])] }),
@@ -5478,10 +5639,10 @@ const INF15 = folder("INF-15 Opt-in headers with auto-inject off", `Setup: ${ALP
 
 const INF16 = folder("INF-16 Header narrowing with auto-inject on", `Setup: ${ALPHA_GREET_LLM}; plus beta (zz, aa) as client beta; alpha and beta both have instructions; chats with x-bf-mcp-include-clients beta, x-bf-mcp-include-tools alpha-*, and x-bf-mcp-include-clients empty.`, [
   ...freshServer("INF-16", "alpha", ["echo", "add", "greet"]),
-  setInstructions("INF-16", "alpha", "Alpha instructions", lit("Alpha instructions")),
+  setInstructions("INF-16", "alpha", "Alpha instructions", displayLit("Alpha instructions")),
   alphaClient("INF-16"),
   ...freshServer("INF-16", "beta", ["zz", "aa"]),
-  setInstructions("INF-16", "beta", "Beta instructions", lit("Beta instructions")),
+  setInstructions("INF-16", "beta", "Beta instructions", displayLit("Beta instructions")),
   createClient("INF-16", httpClient("inf-16-beta", "beta", "beta", { tools_to_execute: ["*"] }), "setup: register client beta"),
   llmScript("INF-16", "inf16", TEXT_OK),
   infChat("INF-16", "chat with include-clients beta", "inf16", [A.status(200)], { headers: [inc("clients", "beta")] }),
@@ -5521,7 +5682,7 @@ const INF18 = folder("INF-18 No tools_to_execute exposes nothing", `Setup: ${LLM
 
 const INF19 = folder("INF-19 Instructions as a chat system message", `Setup: ${ALPHA_GREET_LLM}; alpha's instructions are "Call echo first"; the caller sends system message "S".`, [
   ...freshServer("INF-19", "alpha", ["echo", "add", "greet"]),
-  setInstructions("INF-19", "alpha", "Call echo first", lit("Call echo first")),
+  setInstructions("INF-19", "alpha", "Call echo first", displayLit("Call echo first")),
   alphaClient("INF-19"),
   llmScript("INF-19", "inf19", TEXT_OK),
   infChat("INF-19", "chat with system S", "inf19", [A.status(200)], { messages: [{ role: "system", content: "S" }, userMsg("inf19")] }),
@@ -5533,7 +5694,7 @@ const INF19 = folder("INF-19 Instructions as a chat system message", `Setup: ${A
 const ALPHA_BLOCK = (text) => `<mcp_server name="alpha">\n${text}\n</mcp_server>`;
 const INF20 = folder("INF-20 Instructions on Responses and Anthropic", `Setup: ${ALPHA_GREET_LLM}; alpha has instructions; a Responses request with instructions "X", and an Anthropic request on /anthropic with system "X".`, [
   ...freshServer("INF-20", "alpha", ["echo", "add", "greet"]),
-  setInstructions("INF-20", "alpha", "Alpha instructions", lit("Alpha instructions")),
+  setInstructions("INF-20", "alpha", "Alpha instructions", displayLit("Alpha instructions")),
   alphaClient("INF-20"),
   llmScript("INF-20", "inf20", TEXT_OK),
   infResponses("INF-20", "Responses request with instructions X", "inf20", [A.status(200)], { body: { instructions: "X" } }),
@@ -5552,18 +5713,18 @@ const INF21 = folder("INF-21 Instruction scoping, caps and escaping", `Setup: ${
   setInstructions("INF-21", "alpha", A200, "200 bytes of \"a\""),
   alphaClient("INF-21"),
   ...freshServer("INF-21", "beta", ["zz", "aa"]),
-  setInstructions("INF-21", "beta", "beta says </mcp_server> here", lit("beta says </mcp_server> here")),
+  setInstructions("INF-21", "beta", "beta says </mcp_server> here", displayLit("beta says </mcp_server> here")),
   createClient("INF-21", httpClient("inf-21-beta", "beta", "beta", { tools_to_execute: ["*"] }), "setup: register client beta"),
   ...freshServer("INF-21", "cm", ["echo", "add"]),
-  setInstructions("INF-21", "cm", "cm instructions", lit("cm instructions")),
+  setInstructions("INF-21", "cm", "cm instructions", displayLit("cm instructions")),
   createClient("INF-21", httpClient("inf-21-cm", "cm", "cm", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register cm as a code-mode client"),
   putConfig("INF-21", "setup: mcp_max_instructions_per_client 64", ["cc.mcp_max_instructions_per_client = 64;"], [A.status(200)]),
   llmScript("INF-21", "inf21", TEXT_OK),
   infChat("INF-21", "chat", "inf21", [A.status(200)]),
   infChat("INF-21", "chat with include-clients beta", "inf21", [A.status(200)], { headers: [inc("clients", "beta")] }),
   llmCaptured("INF-21", "alpha truncated, beta escaped, cm absent; include-clients beta drops alpha", "inf21", [reqCount(2),
-    A.custom("request 1: alpha cut to 64 bytes ending \"[truncated: 136 bytes omitted]\", beta's </mcp_server> escaped, no cm block", [REQS,
-      `pm.expect(reqs[0].json.messages[0].content).to.equal(${lit(`<mcp_server name="alpha">\n${"a".repeat(64)}\n[truncated: 136 bytes omitted]\n</mcp_server>\n\n<mcp_server name="beta">\nbeta says &lt;/mcp_server> here\n</mcp_server>`)});`]),
+    A.custom("request 1: alpha cut to 64 bytes ending \"[truncated: 136 bytes omitted]\", beta's </mcp_server> escaped, no cm block, then the pointer naming cm", [REQS,
+      `pm.expect(reqs[0].json.messages[0].content).to.equal(${lit(`<mcp_server name="alpha">\n${"a".repeat(64)}\n[truncated: 136 bytes omitted]\n</mcp_server>\n\n<mcp_server name="beta">\nbeta says &lt;/mcp_server> here\n</mcp_server>\n\n${cmPointer(["cm"])}`)});`]),
     A.custom("request 2: only beta's block", [REQS, `pm.expect(reqs[1].json.messages[0].content).to.equal(${lit(`<mcp_server name="beta">\nbeta says &lt;/mcp_server> here\n</mcp_server>`)});`]),
     A.custom("neither request carries cm's instructions anywhere", [REQS, "reqs.forEach(function (r) { pm.expect(JSON.stringify(r.json)).to.not.include('cm instructions'); });"]),
   ]),
@@ -5577,7 +5738,7 @@ const INF21 = folder("INF-21 Instruction scoping, caps and escaping", `Setup: ${
 const ECHO_T1 = { tool_calls: [{ id: "t1", name: "alpha-echo", arguments: { text: "hi" } }] };
 const INF22 = folder("INF-22 Instructions once per agent loop", `Setup: ${LLM_TEXT}; alpha (echo, add, greet) with instructions, registered as client alpha with tools_to_execute ["*"] and tools_to_auto_execute ["echo"]; the mock LLM calls alpha-echo, then answers "done".`, [
   ...freshServer("INF-22", "alpha", ["echo", "add", "greet"]),
-  setInstructions("INF-22", "alpha", "Alpha instructions", lit("Alpha instructions")),
+  setInstructions("INF-22", "alpha", "Alpha instructions", displayLit("Alpha instructions")),
   alphaClient("INF-22", { tools_to_auto_execute: ["echo"] }),
   llmScript("INF-22", "inf22", { turns: [ECHO_T1, { text: "done" }] }),
   infChat("INF-22", "chat", "inf22", [A.status(200)]),
@@ -5624,7 +5785,7 @@ const INF47 = folder("INF-47 Code-mode client injects meta tools only", `Setup: 
 // Agent mode runs when a client auto-executes tools: Bifrost runs the model's calls itself and sends the results back
 // to the model until it stops calling. Each test scripts the model's turns on the mock LLM and reads both what the
 // caller got and every request the model saw.
-const AGENT_TEXT = (auto) => `alpha (echo, add, greet) registered as client alpha, per call, tools_to_execute ["*"], tools_to_auto_execute ${lit(auto)}; ${LLM_TEXT}`;
+const AGENT_TEXT = (auto) => `alpha (echo, add, greet) registered as client alpha, per call, tools_to_execute ["*"], tools_to_auto_execute ${displayLit(auto)}; ${LLM_TEXT}`;
 const agentSetup = (id, auto) => [...freshServer(id, "alpha", ["echo", "add", "greet"]), alphaClient(id, { tools_to_auto_execute: auto })];
 const agentTeardown = (id) => deleteClient(id, `${id.toLowerCase()}-alpha`);
 const llmCall = (callId, name, args = { text: "hi" }) => ({ id: callId, name, arguments: args });
@@ -5632,9 +5793,9 @@ const ECHO_RESULT = (text) => `echo:${JSON.stringify({ text })}`;
 // infPost sends a body to an inference route with no admin credentials.
 const infPost = (id, title, path, body, asserts, { headers = [], extraTests = [], pre = [] } = {}) => request(id, title, "POST", path, { noAuth: true, noCookies: true, body, headers, asserts, extraTests, pre });
 const chatBody = (key, over = {}) => ({ model: MODEL, messages: [userMsg(key)], ...over });
-const finishIs = (v) => A.custom(`finish_reason is ${lit(v)}`, [`pm.expect(pm.response.json().choices[0].finish_reason, 'body: ' + pm.response.text()).to.equal(${lit(v)});`]);
-const chatContent = (v) => A.custom(`content is ${lit(v)}`, [`pm.expect(pm.response.json().choices[0].message.content, 'body: ' + pm.response.text()).to.equal(${lit(v)});`]);
-const toolCallNames = (names) => A.custom(names.length ? `tool_calls are ${lit(names)}` : "no tool_calls", [`pm.expect((pm.response.json().choices[0].message.tool_calls || []).map(function (c) { return c.function.name; }), 'body: ' + pm.response.text()).to.eql(${lit(names)});`]);
+const finishIs = (v) => A.custom(`finish_reason is ${displayLit(v)}`, [`pm.expect(pm.response.json().choices[0].finish_reason, 'body: ' + pm.response.text()).to.equal(${lit(v)});`]);
+const chatContent = (v) => A.custom(`content is ${displayLit(v)}`, [`pm.expect(pm.response.json().choices[0].message.content, 'body: ' + pm.response.text()).to.equal(${lit(v)});`]);
+const toolCallNames = (names) => A.custom(names.length ? `tool_calls are ${displayLit(names)}` : "no tool_calls", [`pm.expect((pm.response.json().choices[0].message.tool_calls || []).map(function (c) { return c.function.name; }), 'body: ' + pm.response.text()).to.eql(${lit(names)});`]);
 const resetCounters = (id, server) => mockPost(id, server, "counters/reset", `setup: reset ${server}'s counters`, {});
 // toolMessages reads the tool messages of logged request i as {tool_call_id: content}.
 const TOOL_MSGS = (i) => `var tm = {}; (reqs[${i}].json.messages || []).forEach(function (m) { if (m.role === 'tool') { tm[m.tool_call_id] = m.content; } });`;
@@ -5761,7 +5922,7 @@ const INF41 = folder("INF-41 Tool failure inside the loop", `Setup: ${LLM_TEXT};
   alphaClient("INF-41", { tools_to_auto_execute: ["echo"] }),
   llmScript("INF-41", "inf41-chat", { turns: [{ tool_calls: [llmCall("f1", "alpha-echo")] }, { text: "final" }] }),
   infPost("INF-41", "chat", "/v1/chat/completions", chatBody("inf41-chat"), [A.status(200), chatContent("final")]),
-  llmCaptured("INF-41", "turn 2's tool message reports the failure", "inf41-chat", [reqCount(2), A.custom(`the tool content starts ${lit(TOOL_FAILED)}`, [REQS, TOOL_MSGS(1), `pm.expect((tm.f1 || '').indexOf(${lit(TOOL_FAILED)}), JSON.stringify(reqs[1].json.messages)).to.equal(0);`])]),
+  llmCaptured("INF-41", "turn 2's tool message reports the failure", "inf41-chat", [reqCount(2), A.custom(`the tool content starts ${displayLit(TOOL_FAILED)}`, [REQS, TOOL_MSGS(1), `pm.expect((tm.f1 || '').indexOf(${lit(TOOL_FAILED)}), JSON.stringify(reqs[1].json.messages)).to.equal(0);`])]),
   llmScript("INF-41", "inf41-anth", { turns: [{ tool_calls: [llmCall("f2", "alpha-echo")] }, { text: "final" }] }),
   request("INF-41", "Anthropic request", "POST", "/anthropic/v1/messages", { noAuth: true, noCookies: true, body: { model: "mock-model", max_tokens: 64, messages: [userMsg("inf41-anth")] }, asserts: [A.status(200), A.custom("the client gets the final text", ["pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.eql([{ type: 'text', text: 'final' }]);"])] }),
   llmCaptured("INF-41", "turn 2's tool_result is marked is_error", "inf41-anth", [reqCount(2), A.custom("tool_result for f2 has is_error true", [REQS,
@@ -6014,7 +6175,7 @@ const section = (name, description, tests) => folder(name, description, pick(tes
 // Each test's virtual key may use the openai provider with any model and key, so its chats reach the mock LLM; what
 // its MCP grant allows is then read from the tools the model was sent, from execute, and from /mcp.
 const OPENAI_GRANT = [{ provider: "openai", allowed_models: ["*"], key_ids: ["*"], weight: 1 }];
-const govVK = (id, mcpConfigs, over = {}) => vkCreate(id, `setup: create the virtual key "${id} key"${mcpConfigs ? `, mcp_configs ${lit(mcpConfigs)}` : ", no mcp_configs"}`, { name: `${id} key`, provider_configs: OPENAI_GRANT, ...(mcpConfigs ? { mcp_configs: mcpConfigs } : {}), ...over }, `${id.toLowerCase().replace("-", "")}_vk`);
+const govVK = (id, mcpConfigs, over = {}) => vkCreate(id, `setup: create the virtual key "${id} key"${mcpConfigs ? `, mcp_configs ${displayLit(mcpConfigs)}` : ", no mcp_configs"}`, { name: `${id} key`, provider_configs: OPENAI_GRANT, ...(mcpConfigs ? { mcp_configs: mcpConfigs } : {}), ...over }, `${id.toLowerCase().replace("-", "")}_vk`);
 const vkVarOf = (id) => `${id.toLowerCase().replace("-", "")}_vk`;
 const withVK = (id) => [{ key: "x-bf-vk", value: `{{${vkVarOf(id)}}}` }];
 const govTeardownVK = (id) => vkDelete(id, "teardown: delete the virtual key", vkVarOf(id));
@@ -6061,7 +6222,7 @@ const GOV02 = folder("GOV-02 VK allow-all for one client", `Setup: ${GOV_TEXT("m
 
 const GOV03 = folder("GOV-03 VK with no MCP grant", `Setup: ${GOV_TEXT("no mcp_configs")}; alpha has instructions.`, [
   ...freshServer("GOV-03", "alpha", ["echo", "add", "greet"]),
-  setInstructions("GOV-03", "alpha", "Alpha instructions", lit("Alpha instructions")),
+  setInstructions("GOV-03", "alpha", "Alpha instructions", displayLit("Alpha instructions")),
   alphaClient("GOV-03"),
   govVK("GOV-03", null),
   llmScript("GOV-03", "gov03", TEXT_OK),
@@ -6172,7 +6333,7 @@ const GOV15 = folder("GOV-15 Expired VK", `Setup: ${LLM_TEXT}; alpha (echo, add,
 ]);
 
 // typeIs checks the refusal's top-level error type.
-const typeIs = (t) => A.custom(`type is ${lit(t)}`, [`pm.expect(pm.response.json().type, 'body: ' + pm.response.text()).to.equal(${lit(t)});`]);
+const typeIs = (t) => A.custom(`type is ${displayLit(t)}`, [`pm.expect(pm.response.json().type, 'body: ' + pm.response.text()).to.equal(${lit(t)});`]);
 const INACTIVE = [A.status(403), typeIs("access_blocked"), A.msgEquals("virtual key is inactive")];
 const GOV14 = folder("GOV-14 Inactive VK", `Setup: ${LLM_TEXT}; alpha (echo, add, greet) registered as client alpha, per call, tools_to_execute ["*"]; an inactive virtual key allowed openai with any model and key and mcp_configs alpha ["*"].`, [
   ...freshServer("GOV-14", "alpha", ["echo", "add", "greet"]),
@@ -6297,16 +6458,16 @@ const FAIL25 = folder("FAIL-25 A tool's own \"forbidden\" error is not an auth f
   deleteClient("FAIL-25", "fail-25-a"),
 ]);
 
-const FAIL19 = folder("FAIL-19 Agent mode with a tool-level error and a timeout", `Setup: ${LLM_TEXT}; alpha (echo, slow_tool), with echo answering every call with an isError result (err_kind tool) whose text is ${lit(FAIL19_TEXT)} and slow_tool hanging for 10s, registered as client alpha, per call, tools_to_execute ["*"], tools_to_auto_execute ["*"], tool_execution_timeout 2; each chat's turn 1 calls one tool and turn 2 answers "final".`, [
+const FAIL19 = folder("FAIL-19 Agent mode with a tool-level error and a timeout", `Setup: ${LLM_TEXT}; alpha (echo, slow_tool), with echo answering every call with an isError result (err_kind tool) whose text is ${displayLit(FAIL19_TEXT)} and slow_tool hanging for 10s, registered as client alpha, per call, tools_to_execute ["*"], tools_to_auto_execute ["*"], tool_execution_timeout 2; each chat's turn 1 calls one tool and turn 2 answers "final".`, [
   request("FAIL-19", "setup: fresh mcpchaos server alpha", "POST", "/control", { base: CHAOS, noAuth: true, body: { add: "alpha" }, asserts: [A.status(200)] }),
   mockPost("FAIL-19", "alpha", "tools/set", "setup: alpha serves echo (an isError result every call) and slow_tool (hanging 10s)", { tools: [{ name: "echo", fault: { err_rate: 1, err_kind: "tool", message: FAIL19_TEXT } }, { name: "slow_tool", fault: { hang: "10s" } }] }),
   alphaClient("FAIL-19", { tools_to_auto_execute: ["*"], tool_execution_timeout: 2 }),
   llmScript("FAIL-19", "fail19-err", { turns: [{ tool_calls: [llmCall("e1", "alpha-echo")] }, { text: "final" }] }),
   infPost("FAIL-19", "chat; the model calls alpha-echo", "/v1/chat/completions", chatBody("fail19-err"), [A.status(200), chatContent("final")]),
-  llmCaptured("FAIL-19", "turn 2's tool content is the mock's text", "fail19-err", [reqCount(2), A.custom(`the tool content is ${lit(FAIL19_TEXT)}`, [REQS, TOOL_MSGS(1), `pm.expect(tm.e1, JSON.stringify(reqs[1].json.messages)).to.equal(${lit(FAIL19_TEXT)});`])]),
+  llmCaptured("FAIL-19", "turn 2's tool content is the mock's text", "fail19-err", [reqCount(2), A.custom(`the tool content is ${displayLit(FAIL19_TEXT)}`, [REQS, TOOL_MSGS(1), `pm.expect(tm.e1, JSON.stringify(reqs[1].json.messages)).to.equal(${lit(FAIL19_TEXT)});`])]),
   llmScript("FAIL-19", "fail19-hang", { turns: [{ tool_calls: [llmCall("h1", "alpha-slow_tool")] }, { text: "final" }] }),
   infPost("FAIL-19", "chat; the model calls alpha-slow_tool", "/v1/chat/completions", chatBody("fail19-hang"), [A.status(200), chatContent("final")]),
-  llmCaptured("FAIL-19", "turn 2's tool content reports the timeout", "fail19-hang", [reqCount(2), A.custom(`the tool content starts ${lit(FAIL19_TIMEOUT)}`, [REQS, TOOL_MSGS(1), `pm.expect((tm.h1 || '').indexOf(${lit(FAIL19_TIMEOUT)}), JSON.stringify(reqs[1].json.messages)).to.equal(0);`])]),
+  llmCaptured("FAIL-19", "turn 2's tool content reports the timeout", "fail19-hang", [reqCount(2), A.custom(`the tool content starts ${displayLit(FAIL19_TIMEOUT)}`, [REQS, TOOL_MSGS(1), `pm.expect((tm.h1 || '').indexOf(${lit(FAIL19_TIMEOUT)}), JSON.stringify(reqs[1].json.messages)).to.equal(0);`])]),
   agentTeardown("FAIL-19"),
 ]);
 
@@ -6318,8 +6479,8 @@ const clientPost = (id, title, clientId, verb, asserts, opts = {}) => request(id
 const clientPut = (id, title, clientId, body, asserts) => request(id, title, "PUT", `/api/mcp/client/${clientId}`, { body, asserts });
 const listClients = (id, title, query, asserts) => request(id, title, "GET", `/api/mcp/clients?${query}`, { asserts: [A.status(200), ...asserts] });
 // clientIdsAre asserts the listed client ids, in any order.
-const clientIdsAre = (ids) => A.custom(`client ids are ${lit(ids)}`, [`pm.expect((pm.response.json().clients || []).map(function (c) { return c.config.client_id; }).sort(), 'body: ' + pm.response.text()).to.eql(${lit([...ids].sort())});`]);
-const configField = (field, v) => A.custom(`${field} is ${lit(v)}`, [`pm.expect(pm.response.json().clients[0].config[${lit(field)}], 'body: ' + pm.response.text()).to.eql(${lit(v)});`]);
+const clientIdsAre = (ids) => A.custom(`client ids are ${displayLit(ids)}`, [`pm.expect((pm.response.json().clients || []).map(function (c) { return c.config.client_id; }).sort(), 'body: ' + pm.response.text()).to.eql(${lit([...ids].sort())});`]);
+const configField = (field, v) => A.custom(`${field} is ${displayLit(v)}`, [`pm.expect(pm.response.json().clients[0].config[${lit(field)}], 'body: ' + pm.response.text()).to.eql(${lit(v)});`]);
 
 const ADM30 = folder("ADM-30 reauthorize and reregister refusals", `Setup: admin credentials; client adm30-n, auth none, per call on alpha; ${BOOT_TEXT("adm30-p", "an oauth", "adm30")}.`, [
   ...freshServer("ADM-30", "alpha", ["echo_tool", "add_tool"]),
@@ -6372,7 +6533,7 @@ const ADM37 = folder("ADM-37 oauth_config rotation guards", `Setup: admin creden
   restoreConfig("ADM-37"),
 ]);
 
-const locationHas = (s) => A.custom(`Location contains ${lit(s)}`, ["var loc = pm.response.headers.get('Location') || '';", `pm.expect(loc, 'Location: ' + loc).to.include(${lit(s)});`]);
+const locationHas = (s) => A.custom(`Location contains ${displayLit(s)}`, ["var loc = pm.response.headers.get('Location') || '';", `pm.expect(loc, 'Location: ' + loc).to.include(${lit(s)});`]);
 const callback = (id, title, query, asserts) => request(id, title, "GET", `/api/oauth/callback?${query}`, { noAuth: true, noRedirect: true, noCookies: true, asserts });
 const ADM41 = folder("ADM-41 Callback edge cases", `Setup: no credential on the callbacks; ${OAUTH_SERVER_TEXT} (adm41) and a shared OAuth client on it taken through consent and its callback.`, [
   callback("ADM-41", "bogus state and code", "state=adm41-bogus&code=adm41-bogus", [A.status(302), locationEnds("oauth-callback?status=failed&error=OAuth+authentication+failed.")]),
@@ -6517,6 +6678,27 @@ const ADM68 = folder("ADM-68 verify-headers activates the admin credential", `Se
   deleteClient("ADM-68", "adm68-h"),
 ]);
 
+const ADM90 = folder("ADM-90 Unauthenticated verify calls cannot dial a private target", "Setup: alpha (echo_tool, add_tool) at 127.0.0.1 and adm90_h, a per_user_headers client on alpha with per_user_header_keys [\"x-key\"]; its verify-headers and verify-exchange paths in whitelisted_routes, so their requests carry no credential; then verify-headers with admin credentials.", [
+  ...freshServer("ADM-90", "alpha", ["echo_tool", "add_tool"]),
+  createClient("ADM-90", HEADERS_BASE("adm90-h", "adm90_h", { per_user_header_keys: ["x-key"], user_headers: { "x-key": "adm90-create" } }), "setup: create the per_user_headers client"),
+  readConfig("ADM-90"), whitelist("ADM-90", ["/api/mcp/client/adm90-h/verify-headers", "/api/mcp/client/adm90-h/verify-exchange"]),
+  mockGet("ADM-90", "alpha", "setup: record alpha's session count", [], ["pm.collectionVariables.set('adm90_sessions', pm.response.json().counters.sessions);"]),
+  unauthReq("ADM-90", "verify-headers without a credential", "POST", "/api/mcp/client/adm90-h/verify-headers", { user_headers: { "x-key": "adm90-unauth" } }, [A.status(403), A.msgContains(PRIVATE_MSG)]),
+  unauthReq("ADM-90", "verify-exchange without a credential", "POST", "/api/mcp/client/adm90-h/verify-exchange", {}, [A.status(403), A.msgContains(PRIVATE_MSG)]),
+  restoreConfig("ADM-90"),
+  mockGet("ADM-90", "alpha", "alpha opened no session and never saw the unauthenticated header", [A.custom("sessions unchanged; headers_seen[X-Key] has no adm90-unauth", [
+    "var b = pm.response.json();",
+    "var before = Number(pm.collectionVariables.get('adm90_sessions'));",
+    "pm.expect(b.counters.sessions, 'body: ' + pm.response.text()).to.equal(before);",
+    "pm.expect((b.counters.headers_seen || {})['X-Key'] || []).to.not.include('adm90-unauth');",
+  ])]),
+  verifyHeaders("ADM-90", "control: verify-headers with admin credentials", "adm90-h", { "x-key": "adm90-admin" }, [A.status(200), A.jsonEquals("status", "success"), A.jsonEquals("tools_count", 2)]),
+  mockGet("ADM-90", "alpha", "control: alpha saw the admin's header", [A.custom("headers_seen[X-Key] includes adm90-admin", [
+    "pm.expect((pm.response.json().counters.headers_seen || {})['X-Key'] || [], 'body: ' + pm.response.text()).to.include('adm90-admin');",
+  ])]),
+  deleteClient("ADM-90", "adm90-h"),
+]);
+
 // pollClientTools re-reads one client every 500ms until it lists n tools or a deadline passes: seconds after the time
 // (ms) kept in t0Var, or after the poll starts without one. It keeps how long after that time the client first listed n
 // tools in <clientId>_seen_ms, or -1 when it never did.
@@ -6610,7 +6792,7 @@ const hdrSetup = (id, p, keys = ["x-key"], sample = {}) => [
   createClient(id, HEADERS_BASE(`${p}-h`, `${p}_h`, { connection_string: `${CHAOS}/s/${p}/mcp`, per_user_header_keys: keys, user_headers: { "x-key": "good", ...sample }, tools_to_execute: ["*"] }), "setup: create the per_user_headers client"),
   vkCreate(id, "setup: create vk1, granted every tool of it", { name: `${id} ${p} vk1`, mcp_configs: [{ mcp_client_name: `${p}_h`, tools_to_execute: ["*"] }] }, `${p}_vk1`),
 ];
-const HDR_TEXT = (p, keys = ["x-key"]) => `admin credentials; fleet server ${p} (echo_tool, add_tool) requires x-key: good; ${p}_h, a per_user_headers client on it with per_user_header_keys ${lit(keys)}, tools_to_execute ["*"]; vk1, a VK granted every tool of ${p}_h`;
+const HDR_TEXT = (p, keys = ["x-key"]) => `admin credentials; fleet server ${p} (echo_tool, add_tool) requires x-key: good; ${p}_h, a per_user_headers client on it with per_user_header_keys ${displayLit(keys)}, tools_to_execute ["*"]; vk1, a VK granted every tool of ${p}_h`;
 const hdrTeardown = (id, p) => [deleteClient(id, `${p}-h`), vkDelete(id, "teardown: delete vk1", `${p}_vk1`)];
 // hdrFlow calls <p>_h's echo_tool with vk1 and keeps the header flow it opens in v.
 const hdrFlow = (id, title, p, v) => execTool(id, title, `${p}_h-echo_tool`, [A.status(400), headersFlow({ saveAs: v })], vkExec(`${p}_vk1`));
@@ -6664,6 +6846,23 @@ const ADM70 = folder("ADM-70 Per-user header flow submit", `Setup: ${HDR_TEXT("a
   request("ADM-70", "the flow is gone", "GET", `${HDR_FLOWS}{{adm70_f}}`, { asserts: [A.status(404)] }),
   sessionsHas("ADM-70", "vk1's sessions entry is active", "adm70-h", "s.kind === 'header' && s.status === 'active' && s.virtual_key && s.virtual_key.id === pm.collectionVariables.get('adm70_vk1_id')", "one header entry for vk1, active"),
   ...hdrTeardown("ADM-70", "adm70"),
+]);
+
+const ADM93 = folder("ADM-93 A config.json per_user_headers client with mixed-case keys", `Setup: admin credentials; fleet server adm93 (echo_tool, add_tool) requires x-key: good; ${BOOT_TEXT("adm93-h", "a per_user_headers", "adm93")}, per_user_header_keys ["X-Key"], tool_sync_interval "5s"; vk1, a VK granted every tool of adm93_h.`, [
+  ...freshServer("ADM-93", "adm93", ["echo_tool", "add_tool"]),
+  mockAuth("ADM-93", "adm93", "setup: adm93 requires x-key: good", { require_headers: { "x-key": "good" } }),
+  vkCreate("ADM-93", "setup: create vk1, granted every tool of it", { name: "ADM-93 adm93 vk1", mcp_configs: [{ mcp_client_name: "adm93_h", tools_to_execute: ["*"] }] }, "adm93_vk1"),
+  getClient("ADM-93", "adm93-h", "pending_verification, with the key stored lowercase", [clientState("pending_verification"), configField("per_user_header_keys", ["x-key"])]),
+  verifyHeaders("ADM-93", "verify-headers with X-Key good", "adm93-h", { "X-Key": "good" }, [A.status(200), A.jsonEquals("status", "success"), A.jsonEquals("tools_count", 2)]),
+  getClient("ADM-93", "adm93-h", "healthy, with an active headers credential", [clientState("healthy"), credKind("headers"), credStatus("active")]),
+  request("ADM-93", "adm93 adds extra_tool", "POST", "/control/adm93/tools/add", { base: CHAOS, noAuth: true, body: { tool: { name: "extra_tool" } }, asserts: [A.status(200)], extraTests: ["pm.collectionVariables.set('adm93_t0', Date.now());"] }),
+  getClient("ADM-93", "adm93-h", "the tool sync lists extra_tool within 20s and the client stays healthy", [clientState("healthy"), toolNamesAre(ADM86_TOOLS), seenWithin("adm93-h", 20)], { pre: pollClientsTools({ "adm93-h": 20 }, 3, "adm93_t0") }),
+  hdrFlow("ADM-93", "a call with vk1 opens a header flow", "adm93", "adm93_f"),
+  request("ADM-93", "the flow asks for the lowercase key", "GET", `${HDR_FLOWS}{{adm93_f}}`, { asserts: [A.status(200), A.custom("required_header_keys is [\"x-key\"]", ["pm.expect(pm.response.json().required_header_keys, 'body: ' + pm.response.text()).to.eql(['x-key']);"])] }),
+  hdrSubmit("ADM-93", "submit X-Key good", "adm93_f", { "X-Key": "good" }, [A.status(200)]),
+  sessionsHas("ADM-93", "vk1's sessions entry is active", "adm93-h", "s.kind === 'header' && s.status === 'active' && s.virtual_key && s.virtual_key.id === pm.collectionVariables.get('adm93_vk1_id')", "one header entry for vk1, active"),
+  execTool("ADM-93", "the call with vk1 now reaches adm93", "adm93_h-echo_tool", [A.status(200)], vkExec("adm93_vk1")),
+  ...hdrTeardown("ADM-93", "adm93"),
 ]);
 
 const ADM71 = folder("ADM-71 Resubmission merges stored values", `Setup: ${HDR_TEXT("adm71")}, verified with verify-headers; vk1 submits x-key good plus x-other, as in ADM-70; key x-extra is then added and a call with vk1 opens a second flow.`, [
@@ -6835,6 +7034,53 @@ const AUTH10 = folder("AUTH-10 A wildcard lets the caller's credential through",
   deleteClient("AUTH-10", "auth10-c"),
 ]);
 
+// AUTH-77's callers send both headers; each mock counts calls under one header's value at a time, and the mock LLM
+// logs the headers of every model request.
+const AUTH77_CALLER = [{ key: "X-Agent-Token", value: "agent-1" }, { key: "X-Other", value: "other-1" }];
+const AUTH77_FILTER = (denylist, allowlist = ["*"]) => [`cc.header_filter_config = { allowlist: ${lit(allowlist)}, denylist: ${lit(denylist)} };`];
+const auth77Counts = (id, header) => ["alpha", "beta"].map((s) => mockAuth(id, s, `setup: ${s} counts calls under ${header}`, { identity_header: header }));
+const AUTH77 = folder("AUTH-77 allowed_extra_headers under a global header allowlist", `Setup: header_filter_config allowlist ["*"]; alpha and beta (echo_tool, add_tool); the naming client (auth77_a) on alpha with allowed_extra_headers ["x-agent-token"] and tools_to_auto_execute ["*"], the wildcard client (auth77_b) on beta with allowed_extra_headers ["*"]; both HTTP, auth none, per call, tools_to_execute ["*"]; ${LLM_TEXT}. Callers send X-Agent-Token: agent-1 and X-Other: other-1.`, [
+  readConfig("AUTH-77"),
+  putConfig("AUTH-77", "setup: header_filter_config allowlist [\"*\"]", AUTH77_FILTER([]), [A.status(200)]),
+  ...freshServer("AUTH-77", "alpha", ["echo_tool", "add_tool"]),
+  ...freshServer("AUTH-77", "beta", ["echo_tool", "add_tool"]),
+  createClient("AUTH-77", httpClient("auth77-a", "auth77_a", "alpha", { allowed_extra_headers: ["x-agent-token"], tools_to_execute: ["*"], tools_to_auto_execute: ["*"] }), "setup: create the naming client, allowing x-agent-token"),
+  createClient("AUTH-77", httpClient("auth77-b", "auth77_b", "beta", { allowed_extra_headers: ["*"], tools_to_execute: ["*"] }), "setup: create the wildcard client"),
+  ...auth77Counts("AUTH-77", "X-Agent-Token"),
+  execTool("AUTH-77", "execute the naming client with X-Agent-Token and X-Other", "auth77_a-echo_tool", [A.status(200)], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "alpha", "the naming client forwarded X-Agent-Token", [identityCallsAre({ "agent-1": 1 })]),
+  gwCall("AUTH-77", "/mcp tools/call on the naming client with X-Agent-Token and X-Other", "auth77_a-echo_tool", [], AUTH77_CALLER),
+  mockGet("AUTH-77", "alpha", "the /mcp call forwarded X-Agent-Token", [identityCallsAre({ "agent-1": 2 })]),
+  execTool("AUTH-77", "execute the wildcard client with X-Agent-Token and X-Other", "auth77_b-echo_tool", [A.status(200)], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "beta", "the wildcard client forwarded X-Agent-Token", [identityCallsAre({ "agent-1": 1 })]),
+  llmScript("AUTH-77", "auth77", { turns: [{ tool_calls: [llmCall("t1", "auth77_a-echo_tool")] }, { text: "done" }] }),
+  infChat("AUTH-77", "chat with X-Agent-Token and X-Other, the model calls the naming client's tool", "auth77", [A.status(200), chatContent("done")], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "alpha", "the tool call the chat ran forwarded X-Agent-Token", [identityCallsAre({ "agent-1": 3 })]),
+  llmCaptured("AUTH-77", "both model requests carry X-Other and neither carries X-Agent-Token", "auth77", [reqCount(2), A.custom("X-Other is other-1 and X-Agent-Token is absent on each", [REQS,
+    "reqs.forEach(function (r) {",
+    "  pm.expect(r.headers['X-Other'], 'headers: ' + JSON.stringify(r.headers)).to.equal('other-1');",
+    "  pm.expect(r.headers, 'headers: ' + JSON.stringify(r.headers)).to.not.have.property('X-Agent-Token');",
+    "});",
+  ])]),
+  putConfig("AUTH-77", "header_filter_config denylist [\"x-agent-token\"] beside allowlist [\"*\"]", AUTH77_FILTER(["x-agent-token"]), [A.status(200)]),
+  execTool("AUTH-77", "execute the naming client with the header on the global denylist", "auth77_a-echo_tool", [A.status(200)], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "alpha", "the naming client still forwarded X-Agent-Token", [identityCallsAre({ "agent-1": 4 })]),
+  execTool("AUTH-77", "execute the wildcard client with the header on the global denylist", "auth77_b-echo_tool", [A.status(200)], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "beta", "the wildcard client forwarded X-Agent-Token, which the naming client names", [identityCallsAre({ "agent-1": 2 })]),
+  putConfig("AUTH-77", "header_filter_config allowlist and denylist both [\"x-agent-token\"]", AUTH77_FILTER(["x-agent-token"], ["x-agent-token"]), [A.status(200)]),
+  execTool("AUTH-77", "execute the naming client with the header on the global allowlist and denylist", "auth77_a-echo_tool", [A.status(200)], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "alpha", "the naming client forwarded X-Agent-Token once more", [identityCallsAre({ "agent-1": 5 })]),
+  putConfig("AUTH-77", "header_filter_config back to allowlist [\"*\"] alone", AUTH77_FILTER([]), [A.status(200)]),
+  ...auth77Counts("AUTH-77", "X-Other"),
+  execTool("AUTH-77", "execute the naming client with X-Agent-Token and X-Other (X-Other check)", "auth77_a-echo_tool", [A.status(200)], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "alpha", "the naming client never sent X-Other", [noIdentity("other-1")]),
+  execTool("AUTH-77", "execute the wildcard client with X-Agent-Token and X-Other (X-Other check)", "auth77_b-echo_tool", [A.status(200)], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "beta", "the wildcard client forwarded X-Other", [identityCalls("other-1", 1)]),
+  deleteClient("AUTH-77", "auth77-a"),
+  deleteClient("AUTH-77", "auth77-b"),
+  restoreConfig("AUTH-77"),
+]);
+
 const AUTH40 = folder("AUTH-40 Auth-required with extra fields in headers", `Setup: ${KEY_A_TEXT}; a per_user_headers client on alpha with per_user_header_keys ["x-api-key"], sample key-a, tools_to_execute ["*"]; extra_fields_placement "headers". The caller sends x-bf-mcp-session-id auth40-sess1 and has no credential.`, [
   readConfig("AUTH-40"),
   putConfig("AUTH-40", "setup: extra_fields_placement headers", ["cc.extra_fields_placement = 'headers';"], [A.status(200)]),
@@ -6882,7 +7128,7 @@ const CONN05 = folder("CONN-05 Execute validation", "Setup: alpha (echo_tool, ad
   deleteClient("CONN-05", "conn05-c"),
 ]);
 
-const contentIs = (v) => A.custom(`content is ${lit(v)}`, [`pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.equal(${lit(v)});`]);
+const contentIs = (v) => A.custom(`content is ${displayLit(v)}`, [`pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.equal(${lit(v)});`]);
 const PNG_REPLY = { content: [{ type: "image", data: "QUJD", mimeType: "image/png" }] };
 const CONN07 = folder("CONN-07 Result content types on execute", "Setup: alpha serves texts (two text blocks \"a\" and \"b\"), image (a PNG), structured (structuredContent {\"v\": 1} and no content) and empty (content []); a client conn07_c on alpha, auth none, tools_to_execute [\"*\"]. Joining text blocks with a separator is a known issue, so that check is skipped.", [
   request("CONN-07", "setup: fresh mcpchaos server alpha", "POST", "/control", { base: CHAOS, noAuth: true, body: { add: "alpha" }, asserts: [A.status(200)] }),
@@ -6908,7 +7154,7 @@ const CONN08 = folder("CONN-08 Tool reports isError", "Setup: alpha (echo_tool, 
   mockPost("CONN-08", "alpha", "faults", "setup: alpha answers every tools/call with an isError result", { faults: { err_rate: 1, err_kind: "tool", methods: ["tools/call"] } }),
   mockPost("CONN-08", "alpha", "counters/reset", "setup: reset alpha's counters"),
   execTool("CONN-08", "execute in the chat format", "conn08-echo_tool", [A.status(200), toolErrorFlag(true), A.jsonEquals("content", mockToolErrorText("echo_tool"))]),
-  execBody("CONN-08", "execute in the Responses format", { call_id: "conn08-call", name: "conn08-echo_tool", arguments: lit({ text: "hi" }) },
+  execBody("CONN-08", "execute in the Responses format", { call_id: "conn08-call", name: "conn08-echo_tool", arguments: JSON.stringify({ text: "hi" }) },
     [A.status(200), A.jsonEquals("type", "function_call_output"), A.jsonEquals("status", "incomplete")], { query: "?format=responses" }),
   rpc("CONN-08", "tools/call conn08-echo_tool on /mcp", call("conn08-echo_tool", { text: "hi" }), { asserts: [A.status(200), toolResultError(mockToolErrorText("echo_tool"), null)] }),
   mockGet("CONN-08", "alpha", "the tool was called 3 times", [callsIs("echo_tool", 3)]),
@@ -6920,7 +7166,7 @@ const INF28 = folder("INF-28 Tool-reported failure", `Setup: ${ALPHA_GREET_TEXT}
   ...alphaGreetSetup("INF-28"),
   mockPost("INF-28", "alpha", "faults", "setup: alpha answers every tools/call with an isError result", { faults: { err_rate: 1, err_kind: "tool" } }),
   execBody("INF-28", "execute alpha-echo", ECHO_CALL, [A.status(200), toolErrorFlag(true)]),
-  execBody("INF-28", "execute alpha-echo in the Responses format", { call_id: "inf28-call", name: "alpha-echo", arguments: lit({ text: "hi" }) },
+  execBody("INF-28", "execute alpha-echo in the Responses format", { call_id: "inf28-call", name: "alpha-echo", arguments: JSON.stringify({ text: "hi" }) },
     [A.status(200), A.jsonEquals("type", "function_call_output"), A.jsonEquals("status", "incomplete")], { query: "?format=responses" }),
   mockPost("INF-28", "alpha", "faults/clear", "teardown: clear alpha's faults"),
   alphaGreetTeardown("INF-28"),
@@ -6986,7 +7232,7 @@ const EP35 = folder("EP-35 `/mcp/{client slug}` serves one client", `Setup: ${FL
 
 // modeReadsBack checks GET /api/config reports mode and, outside headers, issuer_url set to the base URL.
 const modeReadsBack = (id, mode) => request(id, `${mode}: /api/config reads back mcp_server_auth_mode ${mode}`, "GET", "/api/config", {
-  asserts: [A.status(200), A.custom(`mcp_server_auth_mode is ${lit(mode)}${mode === "headers" ? "" : ", issuer_url is the base URL"}`, [
+  asserts: [A.status(200), A.custom(`mcp_server_auth_mode is ${displayLit(mode)}${mode === "headers" ? "" : ", issuer_url is the base URL"}`, [
     "var cc = pm.response.json().client_config || {};",
     `pm.expect(cc.mcp_server_auth_mode, 'body: ' + pm.response.text()).to.equal(${lit(mode)});`,
     ...(mode === "headers" ? [] : [
@@ -7038,7 +7284,7 @@ const EP51_AUTH_REQUIRED = [toolResultError("Authentication required for ph. Ope
     "pm.expect(text, 'text: ' + text).to.include('#t=');",
     "var notice = text.indexOf('IMPORTANT: this link includes a required fragment');",
     "pm.expect(notice, 'text: ' + text).to.be.above(text.indexOf('#t='));",
-    `var rem = ${JSON.stringify(" IMPORTANT: this link includes a required fragment after the '#' character (a one-time auth token). Copy and share the ENTIRE URL exactly as given, including everything after the '#' — the link will not work without it.")};`,
+    `var rem = ${lit(" IMPORTANT: this link includes a required fragment after the '#' character (a one-time auth token). Copy and share the ENTIRE URL exactly as given, including everything after the '#' — the link will not work without it.")};`,
     "pm.expect(text.slice(-rem.length), 'text: ' + text).to.equal(rem);",
   ])];
 const EP51 = folder("EP-51 Per-user headers tool through `/mcp`", `Setup: ${FLEET}; a fleet server ph (echo_tool, add_tool) that requires X-Token, and a per_user_headers client ph on it with per_user_header_keys ["x-token"], tools_to_execute ["*"]; a VK granted every tool of alpha, beta and ph; temp-token auth on. The caller has no X-Token credential. The call is made with the VK in mcp_server_auth_mode headers and both, and with a token from a grant consented with the VK in both and oauth (enforce_auth_on_inference off).`, [
@@ -7708,7 +7954,7 @@ const INF32 = folder("INF-32 Disabled client", `Setup: ${LLM_TEXT}; alpha (echo,
 
 const MCP_SCOPE_DIMS = ["business_units", "customers", "projects", "teams", "users"];
 const MCP_DIMS = ["apps", "business_units", "customers", "projects", "server_labels", "teams", "tool_names", "user_agents", "users", "virtual_keys"];
-const keysAre = (keys) => A.custom(`the body's keys are ${lit(keys)}`, [`pm.expect(Object.keys(pm.response.json()).sort(), 'body: ' + pm.response.text()).to.eql(${lit(keys)});`]);
+const keysAre = (keys) => A.custom(`the body's keys are ${displayLit(keys)}`, [`pm.expect(Object.keys(pm.response.json()).sort(), 'body: ' + pm.response.text()).to.eql(${lit(keys)});`]);
 const LOG32 = folder("LOG-32 Filter data dimensions", "Setup: none.", [
   request("LOG-32", "dimensions=tool_names", "GET", "/api/mcp-logs/filterdata?dimensions=tool_names", { asserts: [A.status(200), keysAre(["tool_names"])] }),
   request("LOG-32", "dimensions=users,teams,customers,business_units,projects", "GET", "/api/mcp-logs/filterdata?dimensions=users,teams,customers,business_units,projects", { asserts: [A.status(200), keysAre(MCP_SCOPE_DIMS)] }),
@@ -7734,12 +7980,12 @@ const GREET = { name: "greet", arguments: [{ name: "name", required: true }], te
 const promptsSet = (id, server, prompts) => mockPost(id, server, "prompts/set", `setup: ${server} serves prompts ${prompts.map((p) => p.name).join(", ")}`, { prompts });
 const resourcesSet = (id, server, resources, templates = []) => mockPost(id, server, "resources/set",
   `setup: ${server} serves resources ${resources.map((r) => r.uri).concat(templates.map((t) => t.uriTemplate)).join(", ")}`, { resources, templates });
-const readsAre = (reads) => A.custom(`reads are ${lit(reads)}`, [`pm.expect(pm.response.json().reads || [], 'body: ' + pm.response.text()).to.eql(${lit(reads)});`]);
+const readsAre = (reads) => A.custom(`reads are ${displayLit(reads)}`, [`pm.expect(pm.response.json().reads || [], 'body: ' + pm.response.text()).to.eql(${lit(reads)});`]);
 const mcpMsg = (method, params = {}) => ({ jsonrpc: "2.0", id: 1, method, params });
-const resultNames = (field, key, names) => A.custom(`result.${field} ${key}s are ${lit(names)}`, [
+const resultNames = (field, key, names) => A.custom(`result.${field} ${key}s are ${displayLit(names)}`, [
   `pm.expect((pm.response.json().result || {})[${lit(field)}].map(function (x) { return x[${lit(key)}]; }), 'body: ' + pm.response.text()).to.eql(${lit(names)});`,
 ]);
-const firstText = (path, text) => A.custom(`${path} text is ${lit(text)}`, [`var r = pm.response.json().result || {};`, `pm.expect(r.${path}, 'body: ' + pm.response.text()).to.equal(${lit(text)});`]);
+const firstText = (path, text) => A.custom(`${path} text is ${displayLit(text)}`, [`var r = pm.response.json().result || {};`, `pm.expect(r.${path}, 'body: ' + pm.response.text()).to.equal(${lit(text)});`]);
 const NOTES = { uri: "file:///notes.txt", text: "hello" };
 const DOCS = { uriTemplate: "file:///docs/{name}", text: "doc {uri}" };
 
@@ -8045,7 +8291,7 @@ const DISCOVER = hs("server/discover", "2026-07-28");
 const INIT = (version) => hs("initialize", version);
 // saveHandshakes keeps how many handshakes server has answered; handshakesSince checks the ones answered after that.
 const saveHandshakes = (id, server, varName) => mockGet(id, server, `setup: record ${server}'s handshakes`, [], [`pm.collectionVariables.set(${lit(varName)}, pm.response.json().counters.handshakes.length);`]);
-const handshakesSince = (varName, want) => A.custom(`the handshakes since are ${lit(want)}`, [
+const handshakesSince = (varName, want) => A.custom(`the handshakes since are ${displayLit(want)}`, [
   "var all = pm.response.json().counters.handshakes || [];",
   `pm.expect(all.slice(Number(pm.collectionVariables.get(${lit(varName)}))), 'handshakes: ' + JSON.stringify(all)).to.eql(${lit(want)});`,
 ]);
@@ -8065,22 +8311,162 @@ const stickyOn = (clientId, name, server, over = {}) => httpClient(clientId, nam
 const capMessage = (field, v) => `${field} must be one of auto, 2026-07-28, 2025-11-25, 2025-06-18, got "${v}"`;
 const setGlobalCap = (id, title, v, asserts = [A.status(200)]) => putConfig(id, title, [`cc.mcp_max_protocol_version = ${lit(v)};`], asserts);
 const omitGlobalCap = (id, title) => putConfig(id, title, ["delete cc.mcp_max_protocol_version;"], [A.status(200)]);
-const globalCap = (id, title, v) => request(id, title, "GET", "/api/config", { asserts: [A.status(200), A.custom(`mcp_max_protocol_version is ${v === undefined ? "absent" : lit(v)}`, [
+const globalCap = (id, title, v) => request(id, title, "GET", "/api/config", { asserts: [A.status(200), A.custom(`mcp_max_protocol_version is ${v === undefined ? "absent" : displayLit(v)}`, [
   `pm.expect(pm.response.json().client_config.mcp_max_protocol_version, 'body: ' + JSON.stringify(pm.response.json().client_config)).to.${v === undefined ? "equal(undefined)" : `equal(${lit(v)})`};`,
 ])] });
-const capIs = (v) => A.custom(`max_protocol_version is ${v === undefined ? "absent" : lit(v)}`, [
+const capIs = (v) => A.custom(`max_protocol_version is ${v === undefined ? "absent" : displayLit(v)}`, [
   `pm.expect(pm.response.json().clients[0].config.max_protocol_version, 'body: ' + pm.response.text()).to.${v === undefined ? "equal(undefined)" : `equal(${lit(v)})`};`,
 ]);
 const noClient = (id, clientId, title) => request(id, title, "GET", `/api/mcp/clients?server=${clientId}`, { asserts: [A.status(200), A.custom("no such client is listed", ["pm.expect(pm.response.json().clients || [], 'body: ' + pm.response.text()).to.eql([]);"])] });
 const healthyAfterHandshakes = (id, clientId, title) => request(id, title, "GET", `/api/mcp/clients?server=${clientId}`, { pre: waitForClient(clientId, "c.state === 'healthy'"), asserts: [A.status(200), clientState("healthy")] });
 
+// ---------------------------------------------------------------- EP-84 progress relay
+// A tools/call that sends _meta.progressToken gets the progress its upstream reports as SSE, under the caller's
+// own token and before the result. Each server's work tool reports two steps when it is given a token.
+const PROGRESS_STEPS = [{ progress: 1, total: 2, message: "step 1 of 2" }, { progress: 2, total: 2, message: "step 2 of 2" }];
+const PROGRESS_TOKEN = "harness-progress";
+const progressCall = (name, meta = {}) => ({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: {}, _meta: meta } });
+// modernProgressCall is a 2026-07-28 tools/call whose _meta carries the token beside the protocol fields.
+const modernProgressCall = (name) => {
+  const msg = modernMsg("tools/call", { name, arguments: {} });
+  msg.params._meta.progressToken = PROGRESS_TOKEN;
+  return msg;
+};
+const legacyProgressRpc = (id, title, name, meta, asserts) => rpc(id, title, progressCall(name, meta), { headers: [MCP_ACCEPT, { key: "MCP-Protocol-Version", value: "2025-11-25" }], asserts });
+// SSE_FRAMES is every JSON-RPC message in the answer, in order: the one JSON body, or the SSE events read as a
+// client reads them. A blank line ends an event, its data lines join with a newline, an event with no data (a
+// heartbeat) carries no message, and an event the stream never ends is dropped.
+const SSE_FRAMES = [
+  "var text = pm.response.text();",
+  "var all = [];",
+  "if (text.indexOf('data:') === -1) { all.push(JSON.parse(text)); } else {",
+  "  var events = text.split(/\\r?\\n\\r?\\n/);",
+  "  events.pop();",
+  "  events.forEach(function (event) {",
+  "    var data = event.split(/\\r?\\n/).filter(function (l) { return l.indexOf('data:') === 0; }).map(function (l) { return l.slice(5).replace(/^ /, ''); });",
+  "    if (data.length) { all.push(JSON.parse(data.join('\\n'))); }",
+  "  });",
+  "}",
+];
+// ANSWERS_THIS_CALL checks the last message is the successful result of the call, whose id is 1.
+const ANSWERS_THIS_CALL = [
+  "var last = all[all.length - 1];",
+  "pm.expect(last.jsonrpc, 'body: ' + text).to.equal('2.0');",
+  "pm.expect(last.id, 'the result answers this call: ' + text).to.equal(1);",
+  "pm.expect(last.result, 'the result comes last: ' + text).to.be.an('object');",
+  "pm.expect(last.result.isError, 'body: ' + text).to.not.equal(true);",
+];
+const progressRelayed = A.custom("the two upstream steps arrive under the caller's token, in order, then the result", [
+  "pm.expect(pm.response.headers.get('Content-Type') || '', 'progress needs an SSE answer: ' + pm.response.text()).to.include('text/event-stream');",
+  ...SSE_FRAMES,
+  `pm.expect(all.length, 'the progress, then one result: ' + text).to.equal(${PROGRESS_STEPS.length + 1});`,
+  `pm.expect(all.slice(0, -1), 'progress notifications come first, in order: ' + text).to.eql(${lit(PROGRESS_STEPS.map((step) => ({ jsonrpc: "2.0", method: "notifications/progress", params: { ...step, progressToken: PROGRESS_TOKEN } })))});`,
+  ...ANSWERS_THIS_CALL,
+]);
+const noProgressRelayed = A.custom("the result and no progress", [
+  ...SSE_FRAMES,
+  "pm.expect(text, 'progress reached a caller that did not ask for it').to.not.include('notifications/progress');",
+  "pm.expect(all.length, 'body: ' + text).to.equal(1);",
+  ...ANSWERS_THIS_CALL,
+]);
+const progressCallsAre = (server, calls, progressCalls) => mockGet("EP-84", server, `${server} ran work ${calls} times and was asked for progress ${progressCalls}`, [callsIs("work", calls), A.custom(`progress_calls[work] is ${progressCalls}`, [
+  `pm.expect((pm.response.json().counters.progress_calls || {}).work || 0, 'body: ' + pm.response.text()).to.equal(${progressCalls});`,
+])]);
+const progressServer = (server, versions) => [
+  ...serveTools("EP-84", server, [{ name: "work", progress: PROGRESS_STEPS }], "work, which reports two steps of progress"),
+  ...(versions ? [setVersions("EP-84", server, versions)] : []),
+];
+const EP84 = folder("EP-84 Progress relay", "Setup: fleet servers ep84a (every revision), ep84b (2025-11-25 only) and ep84c, each serving work, which reports two steps of progress when the call carries a progressToken; client ep84_a per call over HTTP on ep84a, ep84_b sticky over HTTP on ep84b, ep84_c over SSE on ep84c; anonymous callers.", [
+  ...progressServer("ep84a", ALL_VERSIONS), ...progressServer("ep84b", ["2025-11-25"]), ...progressServer("ep84c"),
+  createClient("EP-84", httpClient("ep84-a", "ep84_a", "ep84a", { tools_to_execute: ["*"] }), "setup: client ep84_a, per call on ep84a"),
+  createClient("EP-84", stickyOn("ep84-b", "ep84_b", "ep84b"), "setup: client ep84_b, sticky on ep84b"),
+  createClient("EP-84", sseClient("ep84-c", "ep84_c", "ep84c", { tools_to_execute: ["*"] }), "setup: client ep84_c, SSE on ep84c"),
+  legacyProgressRpc("EP-84", "2025-11-25 tools/call ep84_a-work with a progressToken", "ep84_a-work", { progressToken: PROGRESS_TOKEN }, [A.status(200), progressRelayed]),
+  rpc("EP-84", `${MODERN} tools/call ep84_a-work with a progressToken`, modernProgressCall("ep84_a-work"),
+    { headers: modernHeaders("tools/call", "ep84_a-work"), asserts: [A.status(200), progressRelayed] }),
+  legacyProgressRpc("EP-84", "2025-11-25 tools/call ep84_a-work without a progressToken", "ep84_a-work", {}, [A.status(200), noProgressRelayed]),
+  progressCallsAre("ep84a", 3, 2),
+  legacyProgressRpc("EP-84", "2025-11-25 tools/call ep84_b-work with a progressToken", "ep84_b-work", { progressToken: PROGRESS_TOKEN }, [A.status(200), progressRelayed]),
+  progressCallsAre("ep84b", 1, 1),
+  legacyProgressRpc("EP-84", "2025-11-25 tools/call ep84_c-work with a progressToken", "ep84_c-work", { progressToken: PROGRESS_TOKEN }, [A.status(200), progressRelayed]),
+  progressCallsAre("ep84c", 1, 1),
+  deleteClient("EP-84", "ep84-a"), deleteClient("EP-84", "ep84-b"), deleteClient("EP-84", "ep84-c"),
+]);
+
+const EP85_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", "x-mcp-header": "Action" },
+  },
+  required: ["action"],
+};
+const ep85Server = (server, versions) => [
+  ...serveTools("EP-85", server, [{ name: "param_tool", inputSchema: EP85_SCHEMA, reply_headers: true }], "param_tool echoing request headers"),
+  setVersions("EP-85", server, versions),
+];
+const ep85HasHeader = (want) => A.custom(`upstream received Mcp-Param-Action=${displayLit(want)}`, [
+  "var r = pm.response.json().result || {};",
+  "pm.expect(r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+  "var body = JSON.parse(r.content[0].text);",
+  `pm.expect((body.headers || {})['Mcp-Param-Action'], 'headers: ' + JSON.stringify(body.headers)).to.equal(${lit(want)});`,
+]);
+const ep85LacksHeader = A.custom("upstream received no Mcp-Param-Action header", [
+  "var r = pm.response.json().result || {};",
+  "pm.expect(r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+  "var body = JSON.parse(r.content[0].text);",
+  "pm.expect(body.headers || {}, 'headers: ' + JSON.stringify(body.headers)).to.not.have.property('Mcp-Param-Action');",
+]);
+const EP85 = folder("EP-85 Annotated parameter headers (Mcp-Param-*)", "Setup: fleet servers ep85a (every revision) and ep85b (2025-11-25 only) each serving param_tool with x-mcp-header on action and reply_headers on; clients ep85_a (per-call HTTP on ep85a), ep85_b (per-call HTTP on ep85b), and ep85_c (code mode on ep85a).", [
+  ...ep85Server("ep85a", ALL_VERSIONS),
+  ...ep85Server("ep85b", ["2025-11-25"]),
+  createClient("EP-85", httpClient("ep85-a", "ep85_a", "ep85a", { tools_to_execute: ["*"] }), "setup: client ep85_a, per call on ep85a"),
+  createClient("EP-85", httpClient("ep85-b", "ep85_b", "ep85b", { tools_to_execute: ["*"] }), "setup: client ep85_b, per call on ep85b"),
+  createClient("EP-85", httpClient("ep85-c", "ep85_c", "ep85a", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: client ep85_c, code mode on ep85a"),
+  modernRpc("EP-85", "modern upstream call mirrors Mcp-Param-Action", "tools/call", { name: "ep85_a-param_tool", arguments: { action: "project.list" } },
+    [A.status(200), ep85HasHeader("project.list")], { name: "ep85_a-param_tool", headers: [{ key: "Mcp-Param-Action", value: "project.list" }] }),
+  modernRpc("EP-85", "legacy upstream call omits Mcp-Param-Action", "tools/call", { name: "ep85_b-param_tool", arguments: { action: "project.list" } },
+    [A.status(200), ep85LacksHeader], { name: "ep85_b-param_tool", headers: [{ key: "Mcp-Param-Action", value: "project.list" }] }),
+  code("EP-85", "code-mode modern call mirrors Mcp-Param-Action", 'r = ep85_c.param_tool(action="project.code")\nresult = r["headers"]["Mcp-Param-Action"]',
+    [A.status(200), noIsError(), contentHas('Return value: "project.code"')]),
+  deleteClient("EP-85", "ep85-a"), deleteClient("EP-85", "ep85-b"), deleteClient("EP-85", "ep85-c"),
+]);
+
+// An OpenAPI client's server runs inside Bifrost, so a /mcp call for one of its tools becomes a second MCP request
+// under the tool's own name. Both callers are checked: 2026-07-28 names the prefixed tool in Mcp-Name, 2025-11-25
+// sends no Mcp-Method or Mcp-Name at all.
+const EP86_PET = echoOf("GET", "/pets/7", "", "");
+const ep86Text = (title, check) => A.custom(title, [
+  "var r = pm.response.json().result || {};",
+  "pm.expect(r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+  "var text = ((r.content || [])[0] || {}).text;",
+  check,
+]);
+const ep86Pet = ep86Text("the result is the REST upstream's answer to GET /pets/7", `pm.expect(text, 'body: ' + pm.response.text()).to.equal(${lit(EP86_PET)});`);
+const ep86CodePath = ep86Text("the script returns the path the REST upstream saw", "pm.expect(text, 'body: ' + pm.response.text()).to.include('Return value: \"/pets/7\"');");
+const EP86_CODE = { code: 'r = ep86_m.getPetById(petId="7")\nresult = r["path"]' };
+const EP86_LEGACY = [MCP_ACCEPT, { key: "MCP-Protocol-Version", value: "2025-11-25" }];
+const EP86 = folder("EP-86 OpenAPI server tools on /mcp", `Setup: fleet server ep86, whose REST surface echoes every request; two OpenAPI clients from ${PETS_TEXT} with base_url ep86's REST surface: ep86 (direct tools) and ep86_m (code mode); anonymous callers on protocol ${MODERN} and on 2025-11-25.`, [
+  ...freshServer("EP-86", "ep86", ["echo_tool"]),
+  createClient("EP-86", oasClient("ep86-c", "ep86", "ep86"), "setup: create the OpenAPI client ep86"),
+  createClient("EP-86", oasClient("ep86-m", "ep86_m", "ep86", { is_code_mode_client: true }), "setup: create the OpenAPI code-mode client ep86_m"),
+  modernRpc("EP-86", `${MODERN} tools/call ep86-getPetById`, "tools/call", { name: "ep86-getPetById", arguments: { petId: "7" } }, [A.status(200), ep86Pet], { name: "ep86-getPetById" }),
+  rpc("EP-86", "2025-11-25 tools/call ep86-getPetById", call("ep86-getPetById", { petId: "7" }), { headers: EP86_LEGACY, asserts: [A.status(200), ep86Pet] }),
+  modernRpc("EP-86", `${MODERN} executeToolCode calls ep86_m.getPetById`, "tools/call", { name: "executeToolCode", arguments: EP86_CODE }, [A.status(200), ep86CodePath], { name: "executeToolCode" }),
+  rpc("EP-86", "2025-11-25 executeToolCode calls ep86_m.getPetById", call("executeToolCode", EP86_CODE), { headers: EP86_LEGACY, asserts: [A.status(200), ep86CodePath] }),
+  mockGet("EP-86", "ep86", "the REST upstream served the four calls", [A.custom("four GET /pets/7 requests", [
+    REST_CALLS,
+    "pm.expect(calls.map(function (x) { return [x.method, x.path]; }), 'body: ' + pm.response.text()).to.eql([['GET', '/pets/7'], ['GET', '/pets/7'], ['GET', '/pets/7'], ['GET', '/pets/7']]);",
+  ])]),
+  deleteClient("EP-86", "ep86-c"), deleteClient("EP-86", "ep86-m"),
+]);
+
 const SET27 = folder("SET-27 Max protocol version validation", "Setup: admin credentials; alpha (echo_tool); client set27-c, per call on alpha, with no cap.", [
   ...freshServer("SET-27", "alpha", ["echo_tool"]),
   createClient("SET-27", httpClient("set27-c", "set27_c", "alpha", { tools_to_execute: ["*"] }), "setup: create the client"),
   ...["2024-11-05", "nope"].flatMap((v) => [
-    createExpect("SET-27", `create with max_protocol_version ${lit(v)}`, stickyOn("set27-x", "set27_x", "alpha", { max_protocol_version: v }), [A.status(400), A.msgEquals(capMessage("max_protocol_version", v))]),
-    noClient("SET-27", "set27-x", `the ${lit(v)} create stored no client`),
-    clientPut("SET-27", `PUT max_protocol_version ${lit(v)}`, "set27-c", { max_protocol_version: v }, [A.status(400), A.msgEquals(capMessage("max_protocol_version", v))]),
+    createExpect("SET-27", `create with max_protocol_version ${displayLit(v)}`, stickyOn("set27-x", "set27_x", "alpha", { max_protocol_version: v }), [A.status(400), A.msgEquals(capMessage("max_protocol_version", v))]),
+    noClient("SET-27", "set27-x", `the ${displayLit(v)} create stored no client`),
+    clientPut("SET-27", `PUT max_protocol_version ${displayLit(v)}`, "set27-c", { max_protocol_version: v }, [A.status(400), A.msgEquals(capMessage("max_protocol_version", v))]),
   ]),
   getClient("SET-27", "set27-c", "the client still has no cap", [capIs(undefined)]),
   readConfig("SET-27"),
@@ -8170,11 +8556,11 @@ const SET32 = folder("SET-32 Changing a client's own cap", "Setup: global max pr
   mockGet("SET-32", "set32", "set32-c connected at 2025-06-18", [handshakesSince("set32_h", [INIT("2025-06-18"), INIT("2025-06-18")])]),
   ...[["auto", [DISCOVER], "auto"], ["2026-07-28", [], "2026-07-28"], ["2025-11-25", [INIT("2025-11-25"), INIT("2025-11-25")], "2025-11-25"], ["", [DISCOVER], undefined]].flatMap(([cap, want, readBack]) => [
     saveHandshakes("SET-32", "set32", "set32_h"),
-    clientPut("SET-32", `PUT max_protocol_version ${lit(cap)}`, "set32-c", { max_protocol_version: cap }, [A.status(200), A.jsonMessage("MCP client edited successfully")]),
+    clientPut("SET-32", `PUT max_protocol_version ${displayLit(cap)}`, "set32-c", { max_protocol_version: cap }, [A.status(200), A.jsonMessage("MCP client edited successfully")]),
     want.length
       ? mockGetAfter("SET-32", "set32", `set32-c reconnects with ${want.map((h) => `${h.method} ${h.requested}`).join(" and ")} within 10s`, [handshakesSince("set32_h", want)], waitForHandshakes("set32", "set32_h", want.length))
       : mockGetAfter("SET-32", "set32", "set32-c does not reconnect: it already runs at 2026-07-28", [handshakesSince("set32_h", [])], afterSeconds(3)),
-    request("SET-32", `set32-c is healthy and reads back ${readBack === undefined ? "no cap" : lit(readBack)}`, "GET", "/api/mcp/clients?server=set32-c", { pre: waitForClient("set32-c", "c.state === 'healthy'"), asserts: [A.status(200), clientState("healthy"), capIs(readBack)] }),
+    request("SET-32", `set32-c is healthy and reads back ${readBack === undefined ? "no cap" : displayLit(readBack)}`, "GET", "/api/mcp/clients?server=set32-c", { pre: waitForClient("set32-c", "c.state === 'healthy'"), asserts: [A.status(200), clientState("healthy"), capIs(readBack)] }),
   ]),
   execTool("SET-32", "execute through set32-c", "set32_c-echo_tool", [A.status(200)]),
   deleteClient("SET-32", "set32-c"),
@@ -8273,6 +8659,70 @@ const CONN29 = folder("CONN-29 Audio, resources and links on execute", `Setup: $
   execBody("CONN-29", "execute alpha-media with format=responses", { call_id: "m2", name: "alpha-media", arguments: "{}" }, [A.status(200),
     A.custom("output: the same, with the audio as a placeholder", [`pm.expect(pm.response.json().output, 'body: ' + pm.response.text()).to.eql(${lit(MEDIA_RESPONSES_OUTPUT)});`])], { query: "?format=responses" }),
   deleteClient("CONN-29", "conn29-c"),
+]);
+
+// CONN-30 checks the MCP HTTP client's redirect policy: a redirect is followed only on the registered origin.
+const CONN30_KEY = { auth_type: "headers", headers: { "X-Api-Key": "conn30-key" }, tools_to_execute: ["*"] };
+const headersSeenIs = (name, values) => A.custom(`headers_seen[${name}] is ${displayLit(values)}`, [
+  `pm.expect((pm.response.json().counters.headers_seen || {})[${lit(name)}] || [], 'body: ' + pm.response.text()).to.eql(${lit(values)});`,
+]);
+const CONN30 = folder("CONN-30 Redirects stay on the registered origin", `Setup: fleet servers conn30a and conn30c, each registered as an HTTP client (per call) with auth_type headers, X-Api-Key "conn30-key", tools_to_execute ["*"]; conn30b and conn30d serve echo_tool and add_tool. conn30a answers every request with a 307 to conn30b on the same fleet URL (same origin). conn30c answers every request, after its client is created, with a 307 to conn30d on the same port but the other loopback host name (localhost for 127.0.0.1, or the reverse), which is a different origin. The same two cases run on SSE clients: conn30e redirects its stream to conn30f on the same origin, and conn30g, after its SSE client is created, redirects message posts to conn30h on the other loopback host name. conn30b and conn30f accept only requests carrying X-Api-Key "conn30-key".`, [
+  ...freshServer("CONN-30", "conn30b", ["echo_tool", "add_tool"]),
+  mockAuth("CONN-30", "conn30b", "setup: conn30b accepts only requests carrying X-Api-Key conn30-key", { require_headers: { "X-Api-Key": "conn30-key" } }),
+  ...freshServer("CONN-30", "conn30a", ["echo_tool", "add_tool"]),
+  mockPost("CONN-30", "conn30a", "faults", "setup: conn30a redirects every request to conn30b with a 307", { faults: { redirect_to: `${CHAOS}/s/conn30b/mcp` } }),
+  createExpect("CONN-30", "create a client on conn30a, which redirects on its own origin", httpClient("conn30-same", "conn30_same", "conn30a", CONN30_KEY), [A.status(200), A.jsonMessage("MCP client connected successfully")]),
+  mockPost("CONN-30", "conn30b", "counters/reset", "setup: reset conn30b's counters so they describe only the execute"),
+  execTool("CONN-30", "execute echo_tool through the same-origin redirect", "conn30_same-echo_tool", [A.status(200)]),
+  mockGet("CONN-30", "conn30b", "the redirect target ran the call with the configured X-Api-Key", [callsIs("echo_tool", 1), headersSeenIs("X-Api-Key", ["conn30-key"])]),
+  mockGet("CONN-30", "conn30a", "conn30a redirected and ran nothing itself", [callsIs("echo_tool", 0)]),
+  deleteClient("CONN-30", "conn30-same"),
+  mockPost("CONN-30", "conn30a", "faults/clear", "teardown: clear conn30a's redirect"),
+  ...freshServer("CONN-30", "conn30d", ["echo_tool", "add_tool"]),
+  ...freshServer("CONN-30", "conn30c", ["echo_tool", "add_tool"]),
+  createClient("CONN-30", httpClient("conn30-cross", "conn30_cross", "conn30c", CONN30_KEY), "setup: create a client on conn30c while it answers normally"),
+  request("CONN-30", "setup: conn30c redirects every request with a 307 to conn30d on the other loopback host name", "POST", "/control/conn30c/faults", {
+    base: CHAOS, noAuth: true, body: { faults: { redirect_to: "{{conn30_cross}}" } }, asserts: [A.status(200)],
+    pre: [
+      "var u = pm.variables.get('chaos_url');",
+      "var cross = u.indexOf('127.0.0.1') >= 0 ? u.replace('127.0.0.1', 'localhost') : u.replace('localhost', '127.0.0.1');",
+      "pm.variables.set('conn30_cross', cross + '/s/conn30d/mcp');",
+    ],
+  }),
+  mockPost("CONN-30", "conn30c", "counters/reset", "setup: reset conn30c's counters"),
+  execTool("CONN-30", "execute echo_tool: the cross-origin 307 is not followed", "conn30_cross-echo_tool", [A.status(400), A.msgContains("failed to establish ephemeral MCP connection"), A.msgContains("request failed with status 307")]),
+  mockGet("CONN-30", "conn30d", "the cross-origin target received no request and never saw X-Api-Key", [counterIs("requests", 0), callsIs("echo_tool", 0), headersSeenIs("X-Api-Key", [])]),
+  mockGet("CONN-30", "conn30c", "the configured X-Api-Key went only to the registered server, which ran nothing", [callsIs("echo_tool", 0), headersSeenIs("X-Api-Key", ["conn30-key"])]),
+  mockPost("CONN-30", "conn30c", "faults/clear", "teardown: clear conn30c's redirect"),
+  deleteClient("CONN-30", "conn30-cross"),
+  ...freshServer("CONN-30", "conn30f", ["echo_tool", "add_tool"]),
+  mockAuth("CONN-30", "conn30f", "setup: conn30f accepts only requests carrying X-Api-Key conn30-key", { require_headers: { "X-Api-Key": "conn30-key" } }),
+  ...freshServer("CONN-30", "conn30e", ["echo_tool", "add_tool"]),
+  mockPost("CONN-30", "conn30e", "faults", "setup: conn30e redirects every request to conn30f's SSE stream with a 307", { faults: { redirect_to: `${CHAOS}/s/conn30f/sse` } }),
+  createExpect("CONN-30", "create an SSE client on conn30e, which redirects its stream on its own origin", sseClient("conn30-sse-same", "conn30_sse_same", "conn30e", CONN30_KEY), [A.status(200), A.jsonMessage("MCP client connected successfully")]),
+  mockPost("CONN-30", "conn30f", "counters/reset", "setup: reset conn30f's counters so they describe only the execute"),
+  execTool("CONN-30", "execute echo_tool on the SSE client that followed the same-origin redirect", "conn30_sse_same-echo_tool", [A.status(200)]),
+  mockGet("CONN-30", "conn30f", "the SSE redirect target ran the call with the configured X-Api-Key", [callsIs("echo_tool", 1), headersSeenIs("X-Api-Key", ["conn30-key"])]),
+  mockGet("CONN-30", "conn30e", "conn30e redirected and ran nothing itself", [callsIs("echo_tool", 0)]),
+  deleteClient("CONN-30", "conn30-sse-same"),
+  mockPost("CONN-30", "conn30e", "faults/clear", "teardown: clear conn30e's redirect"),
+  ...freshServer("CONN-30", "conn30h", ["echo_tool", "add_tool"]),
+  ...freshServer("CONN-30", "conn30g", ["echo_tool", "add_tool"]),
+  createClient("CONN-30", sseClient("conn30-sse-cross", "conn30_sse_cross", "conn30g", CONN30_KEY), "setup: create an SSE client on conn30g while it answers normally"),
+  request("CONN-30", "setup: conn30g redirects every request with a 307 to conn30h on the other loopback host name", "POST", "/control/conn30g/faults", {
+    base: CHAOS, noAuth: true, body: { faults: { redirect_to: "{{conn30_sse_cross}}" } }, asserts: [A.status(200)],
+    pre: [
+      "var u = pm.variables.get('chaos_url');",
+      "var cross = u.indexOf('127.0.0.1') >= 0 ? u.replace('127.0.0.1', 'localhost') : u.replace('localhost', '127.0.0.1');",
+      "pm.variables.set('conn30_sse_cross', cross + '/s/conn30h/sse');",
+    ],
+  }),
+  mockPost("CONN-30", "conn30g", "counters/reset", "setup: reset conn30g's counters"),
+  execTool("CONN-30", "execute echo_tool on the SSE client: the cross-origin 307 on the message post is not followed", "conn30_sse_cross-echo_tool", [A.status(400)]),
+  mockGet("CONN-30", "conn30h", "the cross-origin SSE target received no request and never saw X-Api-Key", [counterIs("requests", 0), callsIs("echo_tool", 0), headersSeenIs("X-Api-Key", [])]),
+  mockGet("CONN-30", "conn30g", "conn30g redirected the message post and ran nothing", [callsIs("echo_tool", 0)]),
+  mockPost("CONN-30", "conn30g", "faults/clear", "teardown: clear conn30g's redirect"),
+  deleteClient("CONN-30", "conn30-sse-cross"),
 ]);
 
 const MEDIA_GATEWAY_CONTENT = MEDIA_CONTENT.map((c) => (c.type === "resource_link" ? { ...c, description: "" } : c));
@@ -8433,7 +8883,7 @@ const INF80 = folder("INF-80 Responses and non-auto tools on Anthropic and Gemin
         "pm.expect(out[0].content[0].text).to.equal('done');",
       ])], { body: { model } }),
       llmCaptured("INF-80", `${prov}: turn 1 declares alpha's tools in the ${prov} format; turn 2 carries t1's echo back in it`, `inf80-${prov}-loop`, [reqCount(2),
-        A.custom(`both requests reached the ${INF80_FORMAT[prov]} surface; turn 1 declares exactly ${lit(ALPHA3)}`, [REQS,
+        A.custom(`both requests reached the ${INF80_FORMAT[prov]} surface; turn 1 declares exactly ${displayLit(ALPHA3)}`, [REQS,
           `pm.expect(reqs.map(function (q) { return q.format; }), 'body: ' + pm.response.text()).to.eql([${lit(INF80_FORMAT[prov])}, ${lit(INF80_FORMAT[prov])}]);`,
           `pm.expect((reqs[0].tools || []).slice().sort()).to.eql(${lit(ALPHA3)});`,
         ]),
@@ -8450,6 +8900,91 @@ const INF80 = folder("INF-80 Responses and non-auto tools on Anthropic and Gemin
     ];
   }),
   agentTeardown("INF-80"),
+]);
+
+// ================================================================ tools whose arguments are a root-level union
+
+// FETCH_REPORT declares its arguments as a root-level oneOf, as schema generators emit for a tagged union (allowed by
+// the 2026-07-28 spec). Bifrost must keep the union for clients and providers and flatten it only where one parameter
+// list is needed: code-mode stubs and providers that reject a root union.
+const FETCH_REPORT = {
+  name: "fetch_report",
+  description: "Fetch a report.",
+  inputSchema: {
+    type: "object",
+    oneOf: [
+      { type: "object", properties: { kind: { type: "string", const: "sales" }, region: { type: "string" } }, required: ["kind"] },
+      { type: "object", properties: { kind: { type: "string", const: "inventory" }, warehouse: { type: "string" } }, required: ["kind"] },
+    ],
+  },
+};
+const FETCH_REPORT_TEXT = "fetch_report, whose arguments are a root-level oneOf of {kind: \"sales\", region} and {kind: \"inventory\", warehouse}";
+const FETCH_REPORT_STUB = 'def fetch_report(kind: Literal["sales", "inventory"], region: str = None, warehouse: str = None) -> dict';
+
+const INF81 = folder("INF-81 Code-mode stubs flatten a root-level union", `Setup: cm serves ${FETCH_REPORT_TEXT}; cm registered as a code-mode client, auth none, per call, tools_to_execute ["*"].`, [
+  ...serveTools("INF-81", "cm", [FETCH_REPORT], FETCH_REPORT_TEXT),
+  createClient("INF-81", httpClient("inf-81-cm", "cm", "cm", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register cm as a code-mode client"),
+  meta("INF-81", "readToolFile servers/cm.pyi", "readToolFile", { fileName: "servers/cm.pyi" }, [A.status(200), noIsError(), contentHas(FETCH_REPORT_STUB)]),
+  meta("INF-81", "getToolDocs cm/fetch_report", "getToolDocs", { server: "cm", tool: "fetch_report" }, [A.status(200), noIsError(), contentHas(FETCH_REPORT_STUB),
+    contentHas('kind (Literal["sales", "inventory"]): kind parameter (required)'), contentHas("warehouse (str): warehouse parameter (optional)"),
+    contentHas('cm.fetch_report(kind="...")')]),
+  cmTeardown("INF-81"),
+]);
+
+// FETCH_DECL finds alpha-fetch_report among request 1's declared tools as `decl`, in each provider's own shape.
+const FETCH_DECL = {
+  openai: "var decl = (reqs[0].json.tools || []).filter(function (t) { return t.function && t.function.name === 'alpha-fetch_report'; })[0];",
+  anthropic: "var decl = (reqs[0].json.tools || []).filter(function (t) { return t.name === 'alpha-fetch_report'; })[0];",
+  gemini: "var decl = (((reqs[0].json.tools || [])[0] || {}).functionDeclarations || []).filter(function (d) { return d.name === 'alpha-fetch_report'; })[0];",
+};
+const FETCH_SHAPE = {
+  openai: A.custom("OpenAI receives a flattened object (Chat Completions rejects root oneOf): no root oneOf, kind required, region and warehouse optional", [REQS, FETCH_DECL.openai,
+    "pm.expect(decl, JSON.stringify(reqs[0].json.tools)).to.be.an('object');",
+    "var params = decl.function.parameters || {};",
+    "pm.expect(params, 'no root oneOf: ' + JSON.stringify(params)).to.not.have.property('oneOf');",
+    "pm.expect(Object.keys(params.properties).sort()).to.eql(['kind', 'region', 'warehouse']);",
+    "pm.expect(params.required).to.eql(['kind']);",
+    "var kinds = (params.properties.kind.anyOf || []).map(function (m) { return m.const; });",
+    "pm.expect(kinds, 'kind: ' + JSON.stringify(params.properties.kind)).to.eql(['sales', 'inventory']);",
+  ]),
+  anthropic: A.custom("Anthropic receives one flattened object: no root oneOf, kind (sales or inventory) required, region and warehouse optional", [REQS, FETCH_DECL.anthropic,
+    "pm.expect(decl, JSON.stringify(reqs[0].json.tools)).to.be.an('object');",
+    "pm.expect(decl.input_schema).to.not.have.property('oneOf');",
+    "pm.expect(Object.keys(decl.input_schema.properties).sort()).to.eql(['kind', 'region', 'warehouse']);",
+    "pm.expect(decl.input_schema.required).to.eql(['kind']);",
+    "var kinds = (decl.input_schema.properties.kind.anyOf || []).map(function (m) { return m.const; });",
+    "pm.expect(kinds, 'kind: ' + JSON.stringify(decl.input_schema.properties.kind)).to.eql(['sales', 'inventory']);",
+  ]),
+  gemini: A.custom("Gemini receives the root oneOf as declared: two branches, each with its kind, its own field and required kind", [REQS, FETCH_DECL.gemini,
+    "pm.expect(decl, JSON.stringify(reqs[0].json.tools)).to.be.an('object');",
+    "var branches = (decl.parametersJsonSchema || {}).oneOf;",
+    "pm.expect(branches, 'the root oneOf: ' + JSON.stringify(decl)).to.be.an('array').with.lengthOf(2);",
+    "pm.expect(branches.map(function (b) { return b.properties.kind.const; })).to.eql(['sales', 'inventory']);",
+    "pm.expect(Object.keys(branches[0].properties).sort()).to.eql(['kind', 'region']);",
+    "pm.expect(Object.keys(branches[1].properties).sort()).to.eql(['kind', 'warehouse']);",
+    "branches.forEach(function (b) { pm.expect(b.required).to.eql(['kind']); });",
+  ]),
+};
+
+const INF82 = folder("INF-82 A root-level union reaches /mcp clients and models intact", `Setup: alpha serves ${FETCH_REPORT_TEXT}; alpha registered as client alpha, per call, tools_to_execute ["*"]; ${LLM_TEXT}; a chat to openai/mock-model, anthropic/mock-model, then gemini/mock-model.`, [
+  ...serveTools("INF-82", "alpha", [FETCH_REPORT], FETCH_REPORT_TEXT),
+  alphaClient("INF-82"),
+  list("INF-82", "/mcp lists alpha-fetch_report with its root oneOf", "/mcp", [], [A.status(200), A.custom("the inputSchema keeps both alternatives, each with its kind, its own field and required kind", [
+    "var tool = pm.response.json().result.tools.filter(function (t) { return t.name === 'alpha-fetch_report'; })[0];",
+    "pm.expect(tool, 'body: ' + pm.response.text()).to.be.an('object');",
+    "var branches = tool.inputSchema.oneOf;",
+    "pm.expect(branches, 'body: ' + pm.response.text()).to.be.an('array').with.lengthOf(2);",
+    "pm.expect(branches.map(function (b) { return b.properties.kind.const; })).to.eql(['sales', 'inventory']);",
+    "pm.expect(Object.keys(branches[0].properties).sort()).to.eql(['kind', 'region']);",
+    "pm.expect(Object.keys(branches[1].properties).sort()).to.eql(['kind', 'warehouse']);",
+    "branches.forEach(function (b) { pm.expect(b.required).to.eql(['kind']); });",
+  ])]),
+  ...["openai", "anthropic", "gemini"].flatMap((prov) => [
+    llmScript("INF-82", `inf82-${prov}`, TEXT_OK),
+    infPost("INF-82", `${prov}: chat that declares alpha's tools`, "/v1/chat/completions", { model: `${prov}/mock-model`, messages: [userMsg(`inf82-${prov}`)] }, [A.status(200)]),
+    llmCaptured("INF-82", `${prov}: the model request carries alpha-fetch_report's arguments`, `inf82-${prov}`, [reqCount(1), FETCH_SHAPE[prov]]),
+  ]),
+  deleteClient("INF-82", "inf-82-alpha"),
 ]);
 
 // ================================================================ client metadata documents
@@ -8489,7 +9024,7 @@ const consentVia = (id, title, p, identity, ext) => request(id, title, "GET", id
   asserts: [A.status(302), A.custom(`Location is ${ext}${CB_PATH}?...`, ["var loc = pm.response.headers.get('Location') || '';", `pm.expect(loc.indexOf(${lit(ext + CB_PATH + "?")}), 'Location: ' + loc).to.equal(0);`])],
   extraTests: [`pm.collectionVariables.set('${p}_cb', (pm.response.headers.get('Location') || '').replace(${lit(ext)}, pm.variables.get('base_url')));`],
 });
-const oauthCountsAre = (expected) => A.custom(`oauth counters include ${lit(expected)}`, [
+const oauthCountsAre = (expected) => A.custom(`oauth counters include ${displayLit(expected)}`, [
   "var c = pm.response.json().oauth.counters;",
   ...Object.entries(expected).map(([k, v]) => `pm.expect(c[${lit(k)}], 'counters: ' + JSON.stringify(c)).to.equal(${v});`),
 ]);
@@ -8516,9 +9051,10 @@ const docUnder = (base, title, appType) => A.custom(`client_id, client_uri and r
   `pm.expect(d.redirect_uris, 'body: ' + pm.response.text()).to.eql([base + ${lit(CB_PATH)}]);`,
   `pm.expect(d.application_type, 'body: ' + pm.response.text()).to.equal(${lit(appType)});`,
 ]);
-const docFields = () => A.custom("client_name Bifrost MCP Gateway, grant_types, response_types code, token_endpoint_auth_method none, Cache-Control public, max-age=3600", [
+const docFields = () => A.custom("client_name Bifrost MCP Gateway, no logo_uri, grant_types, response_types code, token_endpoint_auth_method none, Cache-Control public, max-age=3600", [
   "var d = pm.response.json();",
   "pm.expect(d.client_name, 'body: ' + pm.response.text()).to.equal('Bifrost MCP Gateway');",
+  "pm.expect(d, 'body: ' + pm.response.text()).to.not.have.property('logo_uri');",
   "pm.expect(d.grant_types, 'body: ' + pm.response.text()).to.eql(['authorization_code', 'refresh_token']);",
   "pm.expect(d.response_types, 'body: ' + pm.response.text()).to.eql(['code']);",
   "pm.expect(d.token_endpoint_auth_method, 'body: ' + pm.response.text()).to.equal('none');",
@@ -8531,6 +9067,56 @@ const AUTH52 = folder("AUTH-52 Bifrost's client metadata document", `Setup: no c
   extUrl("AUTH-52", EXT_A),
   docGet("AUTH-52", `with mcp_external_client_url ${EXT_A}, sent with Host gw.example.test`, [docUnder(lit(EXT_A), EXT_A, "web"), docFields()], [{ key: "Host", value: "gw.example.test" }]),
   restoreConfig("AUTH-52"),
+]);
+
+// clientIdentity sets mcp_oauth_client_name, mcp_oauth_client_uri and mcp_oauth_logo_uri; "" restores a default.
+const clientIdentity = (name, uri, logo) => [`cc.mcp_oauth_client_name = ${lit(name)};`, `cc.mcp_oauth_client_uri = ${lit(uri)};`, `cc.mcp_oauth_logo_uri = ${lit(logo)};`];
+// docIdentity checks the document's client_name and client_uri (a script expression), and its logo_uri (none when "").
+const docIdentity = (name, uri, uriTitle, logo) => A.custom(`client_name ${name}, client_uri ${uriTitle}, ${logo ? `logo_uri ${logo}` : "no logo_uri"}`, [
+  "var d = pm.response.json();",
+  `pm.expect(d.client_name, 'body: ' + pm.response.text()).to.equal(${lit(name)});`,
+  `pm.expect(d.client_uri, 'body: ' + pm.response.text()).to.equal(${uri});`,
+  logo ? `pm.expect(d.logo_uri, 'body: ' + pm.response.text()).to.equal(${lit(logo)});` : "pm.expect(d, 'body: ' + pm.response.text()).to.not.have.property('logo_uri');",
+]);
+const ACME = { name: "Acme AI Gateway", uri: "https://acme.example.test", logo: "https://acme.example.test/logo.png" };
+const LINK_REFUSED = "must be an HTTPS URL of at most 512 bytes, with no userinfo or fragment";
+const identityRefused = (title, mutate, message) => putConfig("AUTH-69", title, mutate, [A.status(400), A.msgEquals(message)]);
+const AUTH69 = folder("AUTH-69 Bifrost's client name, client_uri and logo_uri", `Setup: ${ALLOWLIST_TEXT}, no mcp_external_client_url; mcp_oauth_client_name ${ACME.name}, mcp_oauth_client_uri ${ACME.uri}, mcp_oauth_logo_uri ${ACME.logo}; fleet server auth69 as an OAuth protected resource with dynamic registration; an OAuth client auth69-c on it, connected as id1. Then only the name is kept, refused values are sent, and all three are cleared.`, [
+  readConfig("AUTH-69"), extUrl("AUTH-69", null, clientIdentity(ACME.name, ACME.uri, ACME.logo), `, client name ${ACME.name}, client_uri ${ACME.uri}, logo_uri ${ACME.logo}`),
+  docGet("AUTH-69", "the document carries the configured name, client_uri and logo_uri", [docIdentity(ACME.name, lit(ACME.uri), ACME.uri, ACME.logo), A.custom("client_id and redirect_uris stay under the base URL", [
+    "var d = pm.response.json(); var base = pm.variables.get('base_url');",
+    `pm.expect(d.client_id, 'body: ' + pm.response.text()).to.equal(base + ${lit(DOC_PATH)});`,
+    `pm.expect(d.redirect_uris, 'body: ' + pm.response.text()).to.eql([base + ${lit(CB_PATH)}]);`,
+  ])]),
+  ...asServer("AUTH-69", "auth69"),
+  ...connectOAuth("AUTH-69", oauthBody("auth69-c", "auth69", "auth69"), "auth69", "id1", "the OAuth client"),
+  mockGet("AUTH-69", "auth69", "the dynamic registration carried the configured name, client_uri and logo_uri", [A.custom(`one registered client: client_name ${ACME.name}, client_uri ${ACME.uri}, logo_uri ${ACME.logo}`, [
+    "var c = pm.response.json().oauth.clients;",
+    "pm.expect(c.length, 'body: ' + pm.response.text()).to.equal(1);",
+    `pm.expect(c[0].client_name, JSON.stringify(c[0])).to.equal(${lit(ACME.name)});`,
+    `pm.expect(c[0].client_uri, JSON.stringify(c[0])).to.equal(${lit(ACME.uri)});`,
+    `pm.expect(c[0].logo_uri, JSON.stringify(c[0])).to.equal(${lit(ACME.logo)});`,
+  ])]),
+  execTool("AUTH-69", "execute", "auth69-echo_tool", [A.status(200)]),
+  extUrl("AUTH-69", null, clientIdentity(ACME.name, "", ""), `, client name ${ACME.name} only`),
+  docGet("AUTH-69", "with only the name, client_uri is the base URL and there is no logo_uri", [docIdentity(ACME.name, "pm.variables.get('base_url')", "the base URL", "")]),
+  request("AUTH-69", "reregister with only the name", "POST", "/api/mcp/client/auth69-c/reregister", { asserts: [A.status(200)] }),
+  mockGet("AUTH-69", "auth69", "the new registration carried the name and no client_uri or logo_uri", [A.custom(`the latest registered client: client_name ${ACME.name}, no client_uri, no logo_uri`, [
+    "var c = pm.response.json().oauth.clients; var last = c[c.length - 1];",
+    `pm.expect(last.client_name, JSON.stringify(c)).to.equal(${lit(ACME.name)});`,
+    "pm.expect(last, JSON.stringify(c)).to.not.have.property('client_uri');",
+    "pm.expect(last, JSON.stringify(c)).to.not.have.property('logo_uri');",
+  ])]),
+  identityRefused("a 256-byte client name is refused", [`cc.mcp_oauth_client_name = new Array(257).join('a');`], "mcp_oauth_client_name must be at most 255 bytes"),
+  identityRefused("a client name with a control character is refused", ["cc.mcp_oauth_client_name = 'Acme\\u0007Gateway';"], "mcp_oauth_client_name must not contain control characters"),
+  identityRefused("an http client_uri is refused", ["cc.mcp_oauth_client_uri = 'http://acme.example.test';"], `mcp_oauth_client_uri ${LINK_REFUSED}`),
+  identityRefused("a logo_uri with no scheme is refused", ["cc.mcp_oauth_logo_uri = 'acme.example.test/logo.png';"], `mcp_oauth_logo_uri ${LINK_REFUSED}`),
+  identityRefused("a logo_uri with userinfo is refused", ["cc.mcp_oauth_logo_uri = 'https://user:pass@acme.example.test/logo.png';"], `mcp_oauth_logo_uri ${LINK_REFUSED}`),
+  docGet("AUTH-69", "refused values leave the document as it was", [docIdentity(ACME.name, "pm.variables.get('base_url')", "the base URL", "")]),
+  extUrl("AUTH-69", null, clientIdentity("", "", ""), ", client name, client_uri and logo_uri cleared"),
+  docGet("AUTH-69", "after clearing, the document has the defaults", [docUnder("pm.variables.get('base_url')", "the base URL", "native"), docFields()]),
+  deleteClient("AUTH-69", "auth69-c"),
+  restoreConfig("AUTH-69"),
 ]);
 
 const AUTH53_DOC = EXT_A + DOC_PATH;
@@ -8829,7 +9415,7 @@ const OAS39 = folder("OAS-39 A real SDK OAuth client end to end", `Setup: ${FLEE
   ] }),
   request("OAS-39", "the client exchanges the code and lists the tools", "POST", `${OAS39_CLIENT}/authorized`, {
     base: CHAOS, noAuth: true, body: { code: "{{oas39_f_code}}", state: "{{oas39_f_state}}" },
-    asserts: [A.status(200), A.custom(`tools are exactly ${lit(ALL_TOOLS)}`, [`pm.expect(pm.response.json().tools, 'body: ' + pm.response.text()).to.eql(${lit(ALL_TOOLS)});`])],
+    asserts: [A.status(200), A.custom(`tools are exactly ${displayLit(ALL_TOOLS)}`, [`pm.expect(pm.response.json().tools, 'body: ' + pm.response.text()).to.eql(${lit(ALL_TOOLS)});`])],
   }),
   request("OAS-39", "the client's requests so far", "GET", OAS39_CLIENT, { base: CHAOS, noAuth: true, asserts: [A.status(200),
     A.custom(`its OAuth requests are ${OAS39_DISCOVERY.join(", ")}`, [sdkSteps, `pm.expect(s, 'log: ' + JSON.stringify(log)).to.eql(${lit(OAS39_DISCOVERY)});`]),
@@ -9105,7 +9691,7 @@ const GO36 = folder("GO-36 SSE upstream under load", "Setup: fleet server go36 (
 
 // ================================================================ upstreams that need what only a user-facing client has
 
-const msgLacks = (m) => A.custom(`error message does not contain ${lit(m)}`, ["var b = pm.response.json();", `pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.not.include(${lit(m)});`]);
+const msgLacks = (m) => A.custom(`error message does not contain ${displayLit(m)}`, ["var b = pm.response.json();", `pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.not.include(${lit(m)});`]);
 const ELICIT_REPLY = { resultType: "input_required", inputRequests: { github_login: { method: "elicitation/create", params: { message: "Please provide your GitHub username", requestedSchema: { type: "object", properties: { username: { type: "string" } } } } } } };
 const FAIL27 = folder("FAIL-27 Upstream asks for user input", "Setup: fleet server fail27 serving echo_tool and needs_input, which answers tools/call with an input_required result asking for an elicitation; a sticky client fail27 on it (the 2026-07-28 protocol), tools_to_execute [\"*\"]; a VK granting every tool of fail27.", [
   request("FAIL-27", "setup: fresh mcpchaos server fail27", "POST", "/control", { base: CHAOS, noAuth: true, body: { add: "fail27" }, asserts: [A.status(200)] }),
@@ -9172,7 +9758,7 @@ const g36Headers = (key) => [...(key.k === "none" ? [] : [{ key: "x-bf-vk", valu
 const g36Tok = (key, surface, tool) => `gov36-${key.k}-${surface}-${tool}`;
 // g36Names keeps the GOV-36 tools of a name list, sorted, so other tests' clients cannot affect it.
 const G36_NAMES = "function g36(names) { return (names || []).filter(function (n) { return n.indexOf('g36') === 0; }).sort(); }";
-const g36Exactly = (what, read, allowed) => A.custom(`${what} are exactly ${lit(allowed)}`, [REQS, G36_NAMES, `pm.expect(g36(${read}), 'body: ' + pm.response.text()).to.eql(${lit([...allowed].sort())});`]);
+const g36Exactly = (what, read, allowed) => A.custom(`${what} are exactly ${displayLit(allowed)}`, [REQS, G36_NAMES, `pm.expect(g36(${read}), 'body: ' + pm.response.text()).to.eql(${lit([...allowed].sort())});`]);
 // g36Refused is what execute answers for a tool the key, its headers or the client refuses.
 const g36Refused = (key, tool) => (key.k !== "none" && !g36ClientRefuses(tool) && !key.headers)
   ? [A.status(403), A.custom("type mcp_tool_blocked", ["pm.expect(pm.response.json().type, 'body: ' + pm.response.text()).to.equal('mcp_tool_blocked');"])]
@@ -9211,9 +9797,9 @@ const g36KeyBlock = (key) => {
         "var b = pm.response.json();",
         "pm.expect(!!b.error || (b.result && b.result.isError === true), 'body: ' + pm.response.text()).to.equal(true);",
       ])] })),
-    ...G36_TOOLS.map((tool) => execBody(id, `${label}: execute ${tool}`, { id: "c1", type: "function", function: { name: tool, arguments: lit({ text: g36Tok(key, "exec", tool) }) } },
+    ...G36_TOOLS.map((tool) => execBody(id, `${label}: execute ${tool}`, { id: "c1", type: "function", function: { name: tool, arguments: JSON.stringify({ text: g36Tok(key, "exec", tool) }) } },
       allowed.has(tool) ? [A.status(200), toolContent(`${tool.split("-")[1]}:${JSON.stringify({ text: g36Tok(key, "exec", tool) })}`)] : g36Refused(key, tool), { headers })),
-    ...G36_TOOLS.map((tool) => execBody(id, `${label}: execute ${tool} in the Responses format`, { call_id: "r1", name: tool, arguments: lit({ text: g36Tok(key, "resp", tool) }) },
+    ...G36_TOOLS.map((tool) => execBody(id, `${label}: execute ${tool} in the Responses format`, { call_id: "r1", name: tool, arguments: JSON.stringify({ text: g36Tok(key, "resp", tool) }) },
       allowed.has(tool) ? [A.status(200), A.custom("output is the echo of its own argument", [`pm.expect(pm.response.json().output, 'body: ' + pm.response.text()).to.equal(${lit(`${tool.split("-")[1]}:${JSON.stringify({ text: g36Tok(key, "resp", tool) })}`)});`])] : g36Refused(key, tool),
       { query: "?format=responses", headers })),
     infPost(id, `${label}: agent mode chat`, "/v1/chat/completions", chatBody(scen("agent")), [A.status(200), chatContent("done")], { headers }),
@@ -9263,13 +9849,13 @@ const probeStream = (id, title, { path = "/mcp", headers = {}, hold = "3s" } = {
   base: CHAOS, noAuth: true, body: { url: `{{base_url}}${path}`, headers, hold }, asserts: [A.status(200), ...asserts],
 });
 const sdkJSON = (title, lines) => A.custom(title, ["var b = pm.response.json();", ...lines.map((l) => l.replace("BODY", "'body: ' + pm.response.text()"))]);
-const sdkToolNames = (names) => sdkJSON(`the tools are exactly ${lit(names)}, each with an object input schema`, [
+const sdkToolNames = (names) => sdkJSON(`the tools are exactly ${displayLit(names)}, each with an object input schema`, [
   `pm.expect((b.tools || []).map(function (t) { return t.name; }), BODY).to.eql(${lit(names)});`,
   "(b.tools || []).forEach(function (t) { pm.expect(t.input_schema_type, t.name).to.equal('object'); });",
 ]);
-const sdkResult = (text) => sdkJSON(`is_error false and the text is ${lit(text)}`, ["pm.expect(b.is_error, BODY).to.equal(false);", `pm.expect(b.text).to.equal(${lit(text)});`]);
+const sdkResult = (text) => sdkJSON(`is_error false and the text is ${displayLit(text)}`, ["pm.expect(b.is_error, BODY).to.equal(false);", `pm.expect(b.text).to.equal(${lit(text)});`]);
 // sdkRefused is a handshake the server refused: the SDK's error, and every request it made answered status.
-const sdkRefused = (status, errorPart) => [A.status(502), sdkJSON(`the handshake failed${errorPart ? " with " + lit(errorPart) : ""} and every request the SDK made was answered ${status}`, [
+const sdkRefused = (status, errorPart) => [A.status(502), sdkJSON(`the handshake failed${errorPart ? " with " + displayLit(errorPart) : ""} and every request the SDK made was answered ${status}`, [
   "pm.expect(b.error, BODY).to.include('handshake: ');",
   ...(errorPart ? [`pm.expect(b.error).to.include(${lit(errorPart)});`] : []),
   "var rs = b.requests || [];",
@@ -9574,7 +10160,7 @@ const hdoor = (id, p, { tools, flag = true, over = {} } = {}) => [
   createClient(id, hdoorBody(p, { ...(flag ? {} : { per_user_discovery: undefined }), ...over }), `setup: create ${p}, per_user_headers${flag ? " with per_user_discovery on" : ", per_user_discovery unset"}`),
 ];
 const L = (l) => `VK-${l.toUpperCase()}`;
-const pudVK = (id, p, l, configs, providers = OPENAI_GRANT) => vkCreate(id, `setup: create ${L(l)}${configs ? `, mcp_configs ${lit(configs)}` : `, granted every tool of ${p}`}${providers === OPENAI_GRANT ? "" : `, providers ${providers.map((g) => g.provider).join(" and ")}`}`, { name: `${id} ${L(l)}`, provider_configs: providers, mcp_configs: configs || [{ mcp_client_name: p, tools_to_execute: ["*"] }] }, `${p}_${l}`);
+const pudVK = (id, p, l, configs, providers = OPENAI_GRANT) => vkCreate(id, `setup: create ${L(l)}${configs ? `, mcp_configs ${displayLit(configs)}` : `, granted every tool of ${p}`}${providers === OPENAI_GRANT ? "" : `, providers ${providers.map((g) => g.provider).join(" and ")}`}`, { name: `${id} ${L(l)}`, provider_configs: providers, mcp_configs: configs || [{ mcp_client_name: p, tools_to_execute: ["*"] }] }, `${p}_${l}`);
 const pudVKDelete = (id, p, l) => vkDelete(id, `teardown: delete ${L(l)}`, `${p}_${l}`);
 // pudVKGrant grants VK-<l> every tool of p again, as a new mcp_configs entry: deleting a client
 // removes the grants virtual keys held on it.
@@ -9588,7 +10174,7 @@ const FLOW_RE = "/\\/workspace\\/mcp-sessions\\/auth\\?flow=([^&#\\s]+)/";
 // execAs runs a tool through execute with the given headers; results read `content` (ES5 asserts).
 const execAs = (id, title, tool, headers, asserts, { extraTests = [], args = { text: "hi" } } = {}) => request(id, title, "POST", "/v1/mcp/tool/execute", {
   noAuth: true, noCookies: true, headers, asserts, extraTests,
-  body: { id: "c1", type: "function", function: { name: tool, arguments: lit(args) } },
+  body: { id: "c1", type: "function", function: { name: tool, arguments: JSON.stringify(args) } },
 });
 const contentMatches = (title, re) => A.custom(title, [`pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.match(${re});`]);
 // H_SIGNIN matches the connect result of a caller with no header credential, exactly; its group is the flow id.
@@ -9615,7 +10201,7 @@ const connectedText = (p, n) => `Connected to ${p}: ${n} tools are available fro
 const alreadyText = (p) => `Already connected to ${p}; its tools are in your tool list.`;
 const connectExpect = (id, title, p, l, text) => execAs(id, title, `${p}-connect`, [vkOf(p, l)], [A.status(200), contentIs(text)]);
 // gw-list helpers: names are compared sorted.
-const gwNames = (names) => A.custom(`tools/list names are ${lit([...names].sort())}`, [
+const gwNames = (names) => A.custom(`tools/list names are ${displayLit([...names].sort())}`, [
   "var names = ((pm.response.json().result || {}).tools || []).map(function (t) { return t.name; }).sort();",
   `pm.expect(names, 'body: ' + pm.response.text()).to.eql(${lit([...names].sort())});`,
 ]);
@@ -9625,7 +10211,7 @@ const gwNoneOf = (p) => A.custom(`no ${p}-* tool is listed`, [
 ]);
 const gwList = (id, title, headers, names, extra = []) => rpc(id, title, listMsg, { headers: [MCP_ACCEPT, ...headers], asserts: [A.status(200), gwNames(names), ...extra] });
 const gwListNone = (id, title, headers, p) => rpc(id, title, listMsg, { headers: [MCP_ACCEPT, ...headers], asserts: [A.status(200), gwNoneOf(p)] });
-const gwTextIs = (text) => gwText(`the result is not an error and its text is ${lit(text)}`, ["pm.expect(r.isError, 'body: ' + pm.response.text()).to.not.equal(true);", `pm.expect(text).to.equal(${lit(text)});`]);
+const gwTextIs = (text) => gwText(`the result is not an error and its text is ${displayLit(text)}`, ["pm.expect(r.isError, 'body: ' + pm.response.text()).to.not.equal(true);", `pm.expect(text).to.equal(${lit(text)});`]);
 const gwCallAs = (id, title, tool, headers, asserts, args = { text: "hi" }) => rpc(id, title, call(tool, args), { headers: [MCP_ACCEPT, ...headers], asserts: [A.status(200), ...asserts] });
 const CONNECT_DESC = (p) => `Connect the user's account to ${p} to use its tools. If the user has not signed in to ${p} yet, this returns a link for them to open; give them the link exactly as returned. Otherwise it connects right away, and ${p}'s tools are available from your next turn.`;
 const connectToolShape = (p) => A.custom(`${p}-connect has the connect description and an empty object schema`, [
@@ -9635,7 +10221,7 @@ const connectToolShape = (p) => A.custom(`${p}-connect has the connect descripti
   "pm.expect(t.inputSchema).to.eql({ type: 'object', properties: {}, required: [] });",
 ]);
 // Client-list helpers.
-const callersAre = (map) => A.custom(map ? `callers_by_tool is ${lit(map)}` : "there is no callers_by_tool", [map
+const callersAre = (map) => A.custom(map ? `callers_by_tool is ${displayLit(map)}` : "there is no callers_by_tool", [map
   ? `pm.expect(pm.response.json().clients[0].callers_by_tool, 'body: ' + pm.response.text()).to.eql(${lit(map)});`
   : "pm.expect(pm.response.json().clients[0], 'body: ' + pm.response.text()).to.not.have.property('callers_by_tool');"]);
 const flagIs = (v) => configField("per_user_discovery", v);
@@ -9660,7 +10246,7 @@ const identityMethod = (identity, method, n) => A.custom(`${identity} sent ${met
 ]);
 const methodsEmpty = () => A.custom("no MCP request reached the server", ["pm.expect(pm.response.json().counters.methods || {}, 'counters: ' + JSON.stringify(pm.response.json().counters)).to.eql({});"]);
 const overlay = (id, p, identity, tools, title) => mockPost(id, p, "tools/overlay", title || `setup: ${identity} sees ${tools.map((t) => t.name || t).join(", ")} on ${p}`, { identity, tools: tools.map((t) => (typeof t === "string" ? { name: t } : t)) });
-const identityFault = (id, p, identity, faults, title) => mockPost(id, p, "faults/identity", title || `setup: ${identity}'s requests to ${p} see ${lit(faults)}`, { identity, faults });
+const identityFault = (id, p, identity, faults, title) => mockPost(id, p, "faults/identity", title || `setup: ${identity}'s requests to ${p} see ${displayLit(faults)}`, { identity, faults });
 const PUD_SCOPE_MSG = (auth, name) => `per_user_discovery is only valid for per-user auth types (per_user_oauth, per_user_headers, token_exchange), not '${auth}', in client '${name}'`;
 const odoorBody = (p, over = {}) => ({ ...puBody(p), per_user_discovery: true, ...over });
 const ODOOR_TEXT = (p, cfgText = "") => `${PU_TEXT(false)}; ODOOR(${p}): ${PU_SERVER_TEXT(p, cfgText)}, with per_user_discovery on, verified by consenting as admin`;
@@ -9708,14 +10294,14 @@ const PUD18_VARIANTS = [
   ["d", { malformed: true }, "malformed", [A.msgStartsWith(LIST_FAILED("pud18"))]],
   ["e", { latency: "6s", methods: ["tools/list"] }, "tools/list delayed 6s", [A.msgStartsWith(LIST_FAILED("pud18")), responseTime(5000, 15000)]],
 ];
-const toolDescIs = (name, desc) => A.custom(`${name}'s description is ${lit(desc)}`, [
+const toolDescIs = (name, desc) => A.custom(`${name}'s description is ${displayLit(desc)}`, [
   `var t = ((pm.response.json().result || {}).tools || []).filter(function (x) { return x.name === ${lit(name)}; })[0];`,
   `pm.expect(t && t.description, 'body: ' + pm.response.text()).to.equal(${lit(desc)});`,
 ]);
-const followWithCookie = (id, title, v, asserts) => request(id, title, "GET", "", { base: `{{${v}_cb}}`, noAuth: true, noRedirect: true, noCookies: true, headers: [{ key: "Cookie", value: "token={{admin_cookie}}" }], asserts });
+const followWithCookie = (id, title, v, asserts) => request(id, title, "GET", "", { base: `{{${v}_cb}}`, noAuth: true, noRedirect: true, noCookies: true, headers: [{ key: "Cookie", value: "token={{admin_cookie}}" }], pre: flowCookie(v), asserts });
 const execAfterVK = (id, title, tool, p, l, ms, asserts) => request(id, title, "POST", "/v1/mcp/tool/execute", {
   noAuth: true, noCookies: true, headers: [vkOf(p, l)], asserts, pre: [`setTimeout(function () {}, ${ms});`],
-  body: { id: "c1", type: "function", function: { name: tool, arguments: lit({ text: "hi" }) } },
+  body: { id: "c1", type: "function", function: { name: tool, arguments: JSON.stringify({ text: "hi" }) } },
 });
 // pollGwList re-sends tools/list with VK-<l> up to about 5s until cond (ES5 on names) holds, keeping the wait in v.
 const pollGwList = (p, l, cond, v) => [
@@ -9736,16 +10322,16 @@ const mockList = (id, p, verb, key, items, title) => mockPost(id, p, verb, title
 const kindOverlay = (id, p, kind, identity, items) => mockPost(id, p, `${kind}/overlay`, `setup: ${identity} sees ${kind} ${items.map((x) => x.name || x.uri || x.uriTemplate).join(", ") || "none"} on ${p}`, { identity, [kind]: items });
 const rpcMsg = (method, params) => ({ jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) });
 const gwRpc = (id, title, method, params, headers, asserts, path) => rpc(id, title, rpcMsg(method, params), { path, headers: [MCP_ACCEPT, ...headers], asserts: [A.status(200), ...asserts] });
-const listedAre = (field, key, values) => A.custom(`result.${field} ${key}s are ${lit([...values].sort())}`, [
+const listedAre = (field, key, values) => A.custom(`result.${field} ${key}s are ${displayLit([...values].sort())}`, [
   `var xs = ((pm.response.json().result || {})[${lit(field)}] || []).map(function (x) { return x[${lit(key)}]; }).sort();`,
   `pm.expect(xs, 'body: ' + pm.response.text()).to.eql(${lit([...values].sort())});`,
 ]);
-const listedNoneOf = (field, key, values) => A.custom(`result.${field} has none of ${lit(values)}`, [
+const listedNoneOf = (field, key, values) => A.custom(`result.${field} has none of ${displayLit(values)}`, [
   `var xs = ((pm.response.json().result || {})[${lit(field)}] || []).map(function (x) { return x[${lit(key)}]; });`,
   `${lit(values)}.forEach(function (v) { pm.expect(xs, 'body: ' + pm.response.text()).to.not.include(v); });`,
 ]);
-const readTextIs = (text) => A.custom(`contents[0].text is ${lit(text)}`, [`pm.expect((((pm.response.json().result || {}).contents || [])[0] || {}).text, 'body: ' + pm.response.text()).to.equal(${lit(text)});`]);
-const promptTextIs = (text) => A.custom(`messages[0].content.text is ${lit(text)}`, [`pm.expect(((((pm.response.json().result || {}).messages || [])[0] || {}).content || {}).text, 'body: ' + pm.response.text()).to.equal(${lit(text)});`]);
+const readTextIs = (text) => A.custom(`contents[0].text is ${displayLit(text)}`, [`pm.expect((((pm.response.json().result || {}).contents || [])[0] || {}).text, 'body: ' + pm.response.text()).to.equal(${lit(text)});`]);
+const promptTextIs = (text) => A.custom(`messages[0].content.text is ${displayLit(text)}`, [`pm.expect(((((pm.response.json().result || {}).messages || [])[0] || {}).content || {}).text, 'body: ' + pm.response.text()).to.equal(${lit(text)});`]);
 // keepError keeps a JSON-RPC error with `name` replaced by <name>; sameErrorAs checks a later one against it.
 const keepError = (v, name) => [`var e = pm.response.json().error || null;`, `pm.collectionVariables.set(${lit(v)}, e ? JSON.stringify({ code: e.code, message: String(e.message).split(${lit(name)}).join('<name>') }) : 'no error');`];
 // gwKeep sends a JSON-RPC request that must fail and keeps its error, with name replaced, in v.
@@ -10940,7 +11526,7 @@ const PUD58 = folder("PUD-58 A refresh revoked mid-discovery stores nothing", `S
   gatesSet("PUD-58", "pud58", { name: "g58", method: "tools/list", identity: "key-a" }),
   race("PUD-58", "the refresh waits at the gate while VK-A's credential is revoked", "pud58", "g58", { method: "POST", url: "{{base_url}}/api/mcp/sessions/{{pud58_a_row}}/refresh", header: ADMIN_H },
     [sendStep({ method: "DELETE", url: "{{base_url}}/api/mcp/per-user-headers/credential/{{pud58_a_cred}}", header: ADMIN_H })], "pud58_race",
-    [raceHeld("pud58_race"), raceStep("pud58_race", 0, 204), raceFirst("pud58_race", `the refresh answered 409 ${lit(REFRESH_CONFLICT)}`, ["pm.expect(first.code, 'race: ' + JSON.stringify(race)).to.equal(409);", `pm.expect(JSON.parse(first.body).error.message).to.equal(${lit(REFRESH_CONFLICT)});`])]),
+    [raceHeld("pud58_race"), raceStep("pud58_race", 0, 204), raceFirst("pud58_race", `the refresh answered 409 ${displayLit(REFRESH_CONFLICT)}`, ["pm.expect(first.code, 'race: ' + JSON.stringify(race)).to.equal(409);", `pm.expect(JSON.parse(first.body).error.message).to.equal(${lit(REFRESH_CONFLICT)});`])]),
   sessionsNone("PUD-58", "no sessions row for pud58", "pud58-h"),
   gwList("PUD-58", "VK-A's gw-list is [pud58-connect]", [vkOf("pud58", "a")], ["pud58-connect"]),
   getClient("PUD-58", "pud58-h", "no callers_by_tool", [callersAre(null)]),
@@ -10959,12 +11545,76 @@ const PUD59 = folder("PUD-59 A refresh that loses to a newer sign-in keeps the n
   gatesSet("PUD-59", "pud59", { name: "g59", method: "tools/list", identity: "key-a" }),
   race("PUD-59", "the refresh waits at the gate while VK-A signs in again with key-a2", "pud59", "g59", { method: "POST", url: "{{base_url}}/api/mcp/sessions/{{pud59_a_row}}/refresh", header: ADMIN_H },
     [resubmitStep("pud59_a_row", { "x-api-key": "key-a2" })], "pud59_race",
-    [raceHeld("pud59_race"), raceStep("pud59_race", 0, 200), raceFirst("pud59_race", `the refresh answered 409 ${lit(REFRESH_CONFLICT)}`, ["pm.expect(first.code, 'race: ' + JSON.stringify(race)).to.equal(409);", `pm.expect(JSON.parse(first.body).error.message).to.equal(${lit(REFRESH_CONFLICT)});`])]),
+    [raceHeld("pud59_race"), raceStep("pud59_race", 0, 200), raceFirst("pud59_race", `the refresh answered 409 ${displayLit(REFRESH_CONFLICT)}`, ["pm.expect(first.code, 'race: ' + JSON.stringify(race)).to.equal(409);", `pm.expect(JSON.parse(first.body).error.message).to.equal(${lit(REFRESH_CONFLICT)});`])]),
   rowOf("PUD-59", "VK-A's row holds key-a2's discovery", "pud59-h", "pud59", "a", "VK-A's row: active, 3 tools", [...ROW_STATUS("active"), ...DISCOVERY(3)]),
   gwList("PUD-59", "VK-A's gw-list is key-a2's tools, not the refresh's", [vkOf("pud59", "a")], ["pud59-add_tool", "pud59-echo_tool", "pud59-fresh_tool"]),
   gatesClear("PUD-59", "pud59"),
   deleteClient("PUD-59", "pud59-h"),
   pudVKDelete("PUD-59", "pud59", "a"),
+]);
+
+// ADM-91 sits here, after the race helpers it uses.
+const adm91OnMcp = "tools.filter(function (t) { return t.name.indexOf('adm91_k-') === 0; }).map(function (t) { return t.name; }).sort()";
+const ADM91 = folder("ADM-91 A refresh that loses to a header edit keeps the edit's tools", "Setup: admin credentials; fleet server adm91 identifies callers by X-Key: old sees echo_tool and old_tool, new sees echo_tool, add_tool and new_tool; client adm91-k, auth headers with X-Key old, per call on adm91; a gate holds old's tools/list. refresh-tools is sent; while its discovery waits at the gate, the client's headers are changed to X-Key new; then the gate opens.", [
+  ...freshServer("ADM-91", "adm91", ["echo_tool"]),
+  mockAuth("ADM-91", "adm91", "setup: adm91 identifies callers by X-Key", { identity_header: "X-Key" }),
+  overlay("ADM-91", "adm91", "old", ["echo_tool", "old_tool"]),
+  overlay("ADM-91", "adm91", "new", ["echo_tool", "add_tool", "new_tool"]),
+  createClient("ADM-91", httpClient("adm91-k", "adm91_k", "adm91", { auth_type: "headers", headers: { "X-Key": "old" }, tools_to_execute: ["*"] }), "setup: create the headers client"),
+  getClient("ADM-91", "adm91-k", "control: the client holds old's tools", [clientState("healthy"), toolNamesAre(["echo_tool", "old_tool"])]),
+  gatesSet("ADM-91", "adm91", { name: "g91", method: "tools/list", identity: "old" }),
+  race("ADM-91", "refresh-tools waits at the gate while the headers change to X-Key new", "adm91", "g91", { method: "POST", url: "{{base_url}}/api/mcp/client/adm91-k/refresh-tools", header: ADMIN_H },
+    [sendStep({ method: "PUT", url: "{{base_url}}/api/mcp/client/adm91-k", header: { ...ADMIN_H, ...JSON_H }, body: { headers: { "X-Key": "new" } } })], "adm91_race",
+    [raceHeld("adm91_race"), raceStep("adm91_race", 0, 200),
+      A.custom("the edit answered status success, message \"MCP client edited successfully\"", [RACE("adm91_race"), "var edit = JSON.parse((race.steps[0] || {}).body);", "pm.expect([edit.status, edit.message], 'race: ' + JSON.stringify(race)).to.eql(['success', 'MCP client edited successfully']);"]),
+      raceFirst("adm91_race", "refresh-tools answered 200, status success, message \"MCP client tools refreshed successfully\", with the 3 tools the edit installed", ["pm.expect(first.code, 'race: ' + JSON.stringify(race)).to.equal(200);", "pm.expect(JSON.parse(first.body), 'race: ' + JSON.stringify(race)).to.eql({ message: 'MCP client tools refreshed successfully', status: 'success', tool_count: 3 });"])]),
+  getClient("ADM-91", "adm91-k", "the client is healthy with new's tools and no last_failure", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool", "new_tool"]),
+    A.custom("there is no last_failure", ["pm.expect(pm.response.json().clients[0].last_failure == null, 'body: ' + pm.response.text()).to.equal(true);"])]),
+  request("ADM-91", "/mcp lists new's tools", "POST", "/mcp", {
+    noAuth: true, raw: JSON.stringify(listMsg), headers: [MCP_ACCEPT], pre: pollMcpList(`JSON.stringify(${adm91OnMcp}) === '["adm91_k-add_tool","adm91_k-echo_tool","adm91_k-new_tool"]'`),
+    asserts: [A.status(200), A.custom("adm91_k's tools are exactly [\"adm91_k-add_tool\",\"adm91_k-echo_tool\",\"adm91_k-new_tool\"]", [
+      "var tools = pm.response.json().result.tools;",
+      `pm.expect(${adm91OnMcp}, 'body: ' + pm.response.text()).to.eql(["adm91_k-add_tool", "adm91_k-echo_tool", "adm91_k-new_tool"]);`,
+    ])],
+  }),
+  gatesClear("ADM-91", "adm91"),
+  deleteClient("ADM-91", "adm91-k"),
+]);
+
+// FETCH_SITE_OTHER_SITE is the Sec-Fetch-Site value a browser sends for a request a page on another site made.
+const FETCH_SITE_OTHER_SITE = "cross-site";
+// adm92Write sends POST /api/mcp/client as a browser holding the admin's session cookie would: the cookie is the
+// only credential, with the given Origin and Sec-Fetch-Site. A write from another origin that is let through creates the
+// client; the step after each refused write asserts it does not exist, and only then is it removed.
+const adm92Write = (title, clientId, origin, fetchSite, asserts) => request("ADM-92", title, "POST", "/api/mcp/client", {
+  noAuth: true, noCookies: true,
+  body: httpClient(clientId, clientId.replace(/-/g, "_"), "adm92", { tools_to_execute: ["*"] }),
+  pre: ["pm.variables.set('adm92_own_origin', pm.variables.get('base_url').replace(/^(https?:\\/\\/[^/]+).*$/, '$1'));"],
+  headers: [{ key: "Cookie", value: "token={{admin_cookie}}" }, { key: "Origin", value: origin }, { key: "Sec-Fetch-Site", value: fetchSite }],
+  asserts,
+});
+// adm92Absent asserts, right after a refused write and before any cleanup, that the client list exists and holds no
+// client clientId.
+const adm92Absent = (clientId) => request("ADM-92", `no client ${clientId} was created`, "GET", `/api/mcp/clients?server=${clientId}`, {
+  asserts: [A.status(200), A.custom("the client list is returned and holds no client", [
+    "var clients = pm.response.json().clients;",
+    "pm.expect(clients, 'body: ' + pm.response.text()).to.be.an('array');",
+    "pm.expect(clients.length, 'body: ' + pm.response.text()).to.equal(0);",
+  ])],
+});
+const ADM92 = folder("ADM-92 A cookie-authenticated client write from another site is refused", "Setup: dashboard auth on; the admin logs in and holds the session cookie; fleet server adm92 serves echo_tool. Each write carries only the cookie, as a browser does. A page on another site (https://other.example, with Sec-Fetch-Site naming another site) and a page on another localhost port (Sec-Fetch-Site same-site) are refused with 403 and create nothing; the dashboard's own same-origin write succeeds.", [
+  ...freshServer("ADM-92", "adm92", ["echo_tool"]),
+  adminLogin("ADM-92"),
+  adm92Write("Origin https://other.example on another site is refused", "adm92-x", "https://other.example", FETCH_SITE_OTHER_SITE, [A.status(403)]),
+  adm92Absent("adm92-x"),
+  deleteIfPresent("ADM-92", "adm92-x"),
+  adm92Write("another localhost port (http://localhost:1, same-site) is refused", "adm92-p", "http://localhost:1", "same-site", [A.status(403)]),
+  adm92Absent("adm92-p"),
+  deleteIfPresent("ADM-92", "adm92-p"),
+  adm92Write("control: the dashboard's own origin (same-origin) creates the client", "adm92-o", "{{adm92_own_origin}}", "same-origin", [A.status(200)]),
+  getClient("ADM-92", "adm92-o", "control: the same-origin client exists", []),
+  deleteClient("ADM-92", "adm92-o"),
+  adminLogout("ADM-92"),
 ]);
 
 const PUD60 = folder("PUD-60 can_refresh and refusals on header rows", `Setup: ${HDOOR_TEXT("pud60")} with VK-A signed in and VK-B's flow left pending; pud60u, as pud60 with per_user_discovery unset, VK-A signed in through a header flow; pud60s, the same unset client where session pud60-sess signed in, then per_user_discovery turned on; HDOOR(pud60k) with VK-C signed in, then header key x-extra added; HDOOR(pud60p) with VK-D signed in, then per_user_discovery turned off and on again, which leaves it awaiting verification.`, [
@@ -11128,7 +11778,7 @@ const inputRequired = (ids, saveAs) => A.custom(`result is input_required${ids.l
   "pm.expect(r.requestState, 'body: ' + pm.response.text()).to.be.a('string').and.not.empty;",
   `pm.collectionVariables.set(${lit(saveAs)}, r.requestState);`,
 ]);
-const resultText = (text) => A.custom(`result text is ${lit(text)}`, [
+const resultText = (text) => A.custom(`result text is ${displayLit(text)}`, [
   "var r = pm.response.json().result;",
   "pm.expect(r && r.resultType !== 'input_required', 'body: ' + pm.response.text()).to.equal(true);",
   "pm.expect(r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
@@ -11225,23 +11875,23 @@ const listed = (name, yes) => A.custom(`tools/list ${yes ? "includes" : "leaves 
   `pm.expect(names, 'body: ' + pm.response.text()).to.${yes ? "" : "not."}include(${lit(name)});`,
 ]);
 // toolMetaIs checks one value in a listed tool's _meta; path separates keys with "|" since a key may hold "/".
-const toolMetaIs = (tool, path, value) => A.custom(`${tool} _meta.${path.replace(/\|/g, ".")} is ${lit(value)}`, [
+const toolMetaIs = (tool, path, value) => A.custom(`${tool} _meta.${path.replace(/\|/g, ".")} is ${displayLit(value)}`, [
   `var t = pm.response.json().result.tools.find(function (t) { return t.name === ${lit(tool)}; });`,
   "pm.expect(t && t._meta, 'body: ' + pm.response.text()).to.be.an('object');",
   `var v = t._meta; ${lit(path.split("|"))}.forEach(function (k) { v = v && v[k]; });`,
   `pm.expect(v, 'body: ' + pm.response.text()).to.eql(${lit(value)});`,
 ]);
-const toolText = (text) => A.custom(`tool result is ${lit(text)}`, [
+const toolText = (text) => A.custom(`tool result is ${displayLit(text)}`, [
   "var r = pm.response.json().result;",
   "pm.expect(r && r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
   `pm.expect(r.content[0].text, 'body: ' + pm.response.text()).to.equal(${lit(text)});`,
 ]);
-const readText = (uri, text) => A.custom(`read ${uri} answers ${lit(text)} under that URI`, [
+const readText = (uri, text) => A.custom(`read ${uri} answers ${displayLit(text)} under that URI`, [
   "var c = pm.response.json().result.contents;",
   `pm.expect(c && c[0] && c[0].uri, 'body: ' + pm.response.text()).to.equal(${lit(uri)});`,
   `pm.expect(c[0].text).to.equal(${lit(text)});`,
 ]);
-const listedURIs = (key, field, uris) => A.custom(`${key} are exactly ${lit(uris)}`, [
+const listedURIs = (key, field, uris) => A.custom(`${key} are exactly ${displayLit(uris)}`, [
   `var got = pm.response.json().result.${key}.map(function (r) { return r.${field}; }).sort();`,
   `pm.expect(got, 'body: ' + pm.response.text()).to.eql(${lit([...uris].sort())});`,
 ]);
@@ -11587,7 +12237,7 @@ const isoSetup = (id, p, over = {}, { before = [], tt = false, providers } = {})
 const isoTeardown = (id, p) => [deleteClient(id, `${p}-h`), pudVKDelete(id, p, "a"), pudVKDelete(id, p, "c")];
 // carriesOnly checks request i's body names the caller's own tool descriptions and none of the other caller's, in
 // whatever shape the route sends them.
-const carriesOnly = (i, own, other) => A.custom(`request ${i + 1} carries ${own.map(lit).join(", ")} and no ${other}`, [
+const carriesOnly = (i, own, other) => A.custom(`request ${i + 1} carries ${own.map(displayLit).join(", ")} and no ${other}`, [
   REQS, `var body = JSON.stringify((reqs[${i}] || {}).json || {});`,
   ...own.map((d) => `pm.expect(body, 'body: ' + body).to.include(${lit(d)});`),
   `pm.expect(body, 'body: ' + body).to.not.include(${lit(other)});`,
@@ -11809,7 +12459,7 @@ const vkBlocked = (id, tool, l) => [A.status(403), A.custom("type mcp_tool_block
 const pudVKAssign = (id, p, l, title, configs) => request(id, title, "PUT", `/api/governance/virtual-keys/{{${p}_${l}_id}}`, { body: { mcp_configs: configs }, asserts: [A.status(200)] });
 // gwPrefixed checks the listed <p>-* names, sorted. A caller with no virtual key is served whatever nothing restricts,
 // so other clients' tools are left out of the comparison.
-const gwPrefixed = (p, names) => A.custom(`the ${p}-* tools listed are ${lit([...names].sort())}`, [
+const gwPrefixed = (p, names) => A.custom(`the ${p}-* tools listed are ${displayLit([...names].sort())}`, [
   "var names = ((pm.response.json().result || {}).tools || []).map(function (t) { return t.name; });",
   `pm.expect(names.filter(function (n) { return n.indexOf(${lit(p + "-")}) === 0; }).sort(), 'body: ' + pm.response.text()).to.eql(${lit([...names].sort())});`,
 ]);
@@ -12002,7 +12652,7 @@ const PUD86 = folder("PUD-86 A session on the slug endpoint and in initialize; p
 
 // ================================================================ AUTH-64 a code moved between per-user flows
 
-const AUTH64 = folder("AUTH-64 One caller's code cannot finish another caller's flow", `Setup: ${PU_TEXT(false)}; ${PU_SERVER_TEXT("auth64")}, verified as admin; VK-A and VK-B granted every tool of auth64, each sent to its own per-user flow by a call to auth64-echo_tool. Both flows are started, and VK-B's is consented as bob. Then VK-B's callback is sent with VK-A's state in place of its own, then as it was.`, [
+const AUTH64 = folder("AUTH-64 One caller's code cannot finish another caller's flow", `Setup: ${PU_TEXT(false)}; ${PU_SERVER_TEXT("auth64")}, verified as admin; VK-A and VK-B granted every tool of auth64, each sent to its own per-user flow by a call to auth64-echo_tool. Both flows are started, and VK-B's is consented as bob. Then VK-B's callback is sent with VK-A's state in place of its own, first from a browser without VK-A's flow cookie, then from VK-A's browser, then as it was.`, [
   ...puConfig("AUTH-64", false),
   ...puConnect("AUTH-64", "auth64"),
   puVK("AUTH-64", "A", "auth64", "auth64_va"),
@@ -12012,13 +12662,24 @@ const AUTH64 = folder("AUTH-64 One caller's code cannot finish another caller's 
   flowStart("AUTH-64", "setup: start VK-A's flow", "auth64_fa"),
   flowStart("AUTH-64", "setup: start VK-B's flow", "auth64_fb"),
   consentAs("AUTH-64", "setup: consent for VK-B's flow as bob", "auth64_fb", "bob"),
-  request("AUTH-64", "VK-B's callback carrying VK-A's state", "GET", "", {
+  // A browser that did not start VK-A's flow is turned away before the code is exchanged.
+  request("AUTH-64", "VK-B's callback carrying VK-A's state, from a browser without VK-A's flow cookie, is refused", "GET", "", {
     base: "{{auth64_mixed_cb}}", noAuth: true, noRedirect: true, noCookies: true,
     pre: [QS_FN,
       "var a = qs(pm.collectionVariables.get('auth64_fa_au')), cb = pm.collectionVariables.get('auth64_fb_cb'), q = qs(cb);",
       "q.state = a.state;",
       "pm.collectionVariables.set('auth64_mixed_cb', cb.split('?')[0] + '?' + Object.keys(q).map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(q[k]); }).join('&'));",
     ],
+    asserts: [A.status(302), A.custom("it lands on the failure page saying the sign-in was started in a different browser", [
+      "var loc = pm.response.headers.get('Location') || '';",
+      "pm.expect(decodeURIComponent(loc.replace(/\\+/g, ' ')), 'Location: ' + loc).to.include('started in a different browser');",
+    ])],
+  }),
+  flowDetail("AUTH-64", "VK-A's flow is still pending after the refusal", "auth64_fa", [A.status(200), A.jsonEquals("status", "pending")]),
+  // From VK-A's own browser, the moved code still fails: it was issued for VK-B's PKCE verifier.
+  request("AUTH-64", "VK-B's callback carrying VK-A's state, from VK-A's browser", "GET", "", {
+    base: "{{auth64_mixed_cb}}", noAuth: true, noRedirect: true, noCookies: true,
+    pre: flowCookie("auth64_fa"),
     asserts: [A.status(302), A.custom("it does not land on the success page", ["var loc = pm.response.headers.get('Location') || '';", `pm.expect(loc, 'Location: ' + loc).to.not.include(${lit(PU_SUCCESS)});`])],
   }),
   mockGet("AUTH-64", "auth64", "the exchange of VK-B's code with VK-A's flow failed PKCE", [A.custom("the authorization_code token requests' pkce are ok (the admin's verification), then mismatch", [
@@ -12034,6 +12695,513 @@ const AUTH64 = folder("AUTH-64 One caller's code cannot finish another caller's 
   vkDelete("AUTH-64", "teardown: delete VK-A", "auth64_va"),
   vkDelete("AUTH-64", "teardown: delete VK-B", "auth64_vb"),
   restoreConfig("AUTH-64"),
+]);
+
+// ================================================================ AUTH-66 OAuth client credentials
+
+// AUTH-66: OAuth client credentials (MCP OAuth Client Credentials extension). The mock's authorization server knows C1
+// (secret S1) and K1 (an EC P-256 public key; AUTH66_KEY is its test-only private half).
+const AUTH66_KEY = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgyx0jlWdhbygG4oJv\nTT/0av7h+1sxqiXkf+ozz+RClxihRANCAAR7n0nv5s5a0YsfiFMjQ++qBtl+dkwa\n3810rpmAag8thuSDXY2ttYJikwX1Qh67tTiOJBhGF9feGDNalClC+zfP\n-----END PRIVATE KEY-----\n";
+const AUTH66_PUB = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEe59J7+bOWtGLH4hTI0PvqgbZfnZM\nGt/NdK6ZgGoPLYbkg12NrbWCYpMF9UIeu7U4jiQYRhfX3hgzWpQpQvs3zw==\n-----END PUBLIC KEY-----\n";
+const ccBody = (clientId, name, server, cc) => httpClient(clientId, name, server, { auth_type: "client_credentials", client_credentials: cc, tools_to_execute: ["*"] });
+// ccTokens checks clientId's client_credentials token requests sent with clientAuth: at least one, each 200, each
+// with resource the mock path resourcePath ("" for none). With forResource set it checks only the requests for
+// that resource, for a clientId that Bifrost clients of several resources share.
+const ccTokens = (clientId, clientAuth, resourcePath, forResource = false) => A.custom(`${clientId}'s ${clientAuth} token requests ${forResource ? "for this resource " : ""}succeeded, resource ${resourcePath === "" ? "omitted" : resourcePath}`, [
+  `var want = ${resourcePath === "" ? "''" : `pm.variables.get('chaos_url') + ${lit(resourcePath)}`};`,
+  `var r = pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)} && e.client_auth === ${lit(clientAuth)}${forResource ? " && (e.resource || '') === want" : ""}; });`,
+  "pm.expect(r.length, 'log: ' + JSON.stringify(r)).to.be.at.least(1);",
+  "r.forEach(function (e) { pm.expect(e.status, JSON.stringify(e)).to.equal(200); pm.expect(e.resource || '', JSON.stringify(e)).to.equal(want); });",
+]);
+// ccTokenCount is how many client_credentials token requests of clientId the mock's log holds.
+const ccTokenCount = (clientId) => `pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)}; }).length`;
+// ccOwnTokens checks every client_credentials token request of clientId, whatever it authenticated with: at least
+// one, each sent with clientAuth, each 200, each with resource the mock path resourcePath. For a clientId one
+// Bifrost client alone uses.
+const ccOwnTokens = (clientId, clientAuth, resourcePath) => A.custom(`each of ${clientId}'s token requests used ${clientAuth} and succeeded, resource ${resourcePath}`, [
+  `var want = pm.variables.get('chaos_url') + ${lit(resourcePath)};`,
+  `var r = pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)}; });`,
+  "pm.expect(r.length, 'log: ' + JSON.stringify(r)).to.be.at.least(1);",
+  `r.forEach(function (e) { pm.expect(e.client_auth, JSON.stringify(e)).to.equal(${lit(clientAuth)}); pm.expect(e.status, JSON.stringify(e)).to.equal(200); pm.expect(e.resource || '', JSON.stringify(e)).to.equal(want); });`,
+]);
+// ccTokensGrewByOne checks clientId's token request count is one more than the count saved under variable: a
+// rejected token is replaced with one token request.
+const ccTokensGrewByOne = (clientId, variable) => A.custom(`${clientId} sent exactly one more token request`, [
+  `pm.expect(${ccTokenCount(clientId)}, 'body: ' + pm.response.text()).to.equal(Number(pm.collectionVariables.get(${lit(variable)})) + 1);`,
+]);
+// ccMethodTokenCount is how many client_credentials token requests of clientId sent with clientAuth for the mock
+// path resourcePath the mock's log holds.
+const ccMethodTokenCount = (clientId, clientAuth, resourcePath) => `pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)} && e.client_auth === ${lit(clientAuth)} && (e.resource || '') === pm.variables.get('chaos_url') + ${lit(resourcePath)}; }).length`;
+// ccMethodTokensAre checks that count is n more than the count saved under variable.
+const ccMethodTokensAre = (clientId, clientAuth, resourcePath, variable, n) => A.custom(`${clientId} sent exactly ${n} more ${clientAuth} token request${n === 1 ? "" : "s"} for ${resourcePath}`, [
+  `pm.expect(${ccMethodTokenCount(clientId, clientAuth, resourcePath)}, 'body: ' + pm.response.text()).to.equal(Number(pm.collectionVariables.get(${lit(variable)})) + ${n});`,
+]);
+// gatewayToolsOf checks the tools the gateway's tools/list shows under prefix are exactly names.
+const gatewayToolsOf = (prefix, names) => A.custom(`tools/list shows ${displayLit(names)} under ${prefix}`, [
+  `var names = pm.response.json().result.tools.map(function (t) { return t.name; }).filter(function (n) { return n.indexOf(${lit(prefix)}) === 0; }).sort();`,
+  `pm.expect(names, 'body: ' + pm.response.text()).to.eql(${lit(names.map((n) => prefix + n))});`,
+]);
+const AUTH66 = folder("AUTH-66 OAuth client credentials", `Setup: ${ALLOWLIST_TEXT}; fleet servers auth66 and auth66n (echo_tool, add_tool) as OAuth protected resources. auth66's authorization server accepts the client_credentials grant (private_key_jwt with ES256/RS256 advertised) and knows C1 (secret S1), K1 (an EC P-256 public key) and B1 (secret SB1); auth66n's knows C1 but does not offer the grant; auth66t's knows C1 and issues access tokens that live 4s. Clients with auth_type client_credentials and no token_url are created on them; config.json client auth66_b on auth66 uses B1, which no other client does.`, [
+  ...allowlistOn("AUTH-66"),
+  ...asServer("AUTH-66", "auth66", { client_credentials: true, clients: [{ client_id: "C1", client_secret: "S1" }, { client_id: "K1", public_key_pem: AUTH66_PUB }, { client_id: "B1", client_secret: "SB1" }] }),
+  ...asServer("AUTH-66", "auth66n", { clients: [{ client_id: "C1", client_secret: "S1" }] }),
+  ...asServer("AUTH-66", "auth66t", { client_credentials: true, access_ttl: "4s", clients: [{ client_id: "C1", client_secret: "S1" }] }),
+  createExpect("AUTH-66", "create with a client secret: the token endpoint is discovered and one token is requested", ccBody("auth66-s", "auth66s", "auth66", { client_id: "C1", client_secret: "S1" }), [A.status(200)]),
+  getClient("AUTH-66", "auth66-s", "the discovered token endpoint is stored, Basic was chosen, and the secret is masked", [A.custom("token_url, auth_method and a masked client_secret", [
+    "var cc = pm.response.json().clients[0].config.client_credentials;",
+    "pm.expect(cc.token_url, 'body: ' + pm.response.text()).to.equal(pm.variables.get('chaos_url') + '/s/auth66/as/token');",
+    "pm.expect(cc.auth_method).to.equal('client_secret_basic');",
+    "pm.expect(cc.client_secret.value).to.not.equal('S1');",
+  ])]),
+  execTool("AUTH-66", "execute auth66s-echo_tool", "auth66s-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66", "the call ran as C1, on a token minted with HTTP Basic for the MCP server's resource", [identityCalls("C1", 1), ccTokens("C1", "client_secret_basic", "/s/auth66/mcp")], [
+    `pm.collectionVariables.set('auth66a_tokens', ${ccTokenCount("C1")});`,
+  ]),
+  mockPost("AUTH-66", "auth66", "oauth/expire", "setup: expire C1's access token, which Bifrost still believes is good", { identity: "C1" }),
+  execTool("AUTH-66", "execute after the upstream rejects the cached token", "auth66s-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66", "a new C1 token was minted for the rejected one", [identityCalls("C1", 2), ccTokensGrewByOne("C1", "auth66a_tokens")]),
+  clientPut("AUTH-66", "an update that drops token_url keeps a masked secret only if resent", "auth66-s", { client_credentials: { client_id: "C1", client_secret: "<redacted>" } }, [A.status(400), A.msgEquals("client_credentials.client_secret and private_key must be resent explicitly when token_url or assertion_audience changes")]),
+  clientPut("AUTH-66", "an update with the same token endpoint keeps the masked secret", "auth66-s", { client_credentials: { token_url: `${CHAOS}/s/auth66/as/token`, client_id: "C1", client_secret: "<redacted>", auth_method: "client_secret_basic" } }, [A.status(200)]),
+  overlay("AUTH-66", "auth66", "C1", ["echo_tool", "add_tool", "sub_tool"], "setup: C1 now sees sub_tool as well, which only a new discovery can find"),
+  mockGet("AUTH-66", "auth66", "setup: record C1's client_secret_post token requests for the MCP server's resource", [], [
+    `pm.collectionVariables.set('auth66s_post', ${ccMethodTokenCount("C1", "client_secret_post", "/s/auth66/mcp")});`,
+  ]),
+  clientPut("AUTH-66", "a credential update on the healthy per-call client: the secret resent, now sent in the body", "auth66-s", { client_credentials: { token_url: `${CHAOS}/s/auth66/as/token`, client_id: "C1", client_secret: "S1", auth_method: "client_secret_post" } }, [A.status(200)]),
+  getClient("AUTH-66", "auth66-s", "the update discovered C1's tools again", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool", "sub_tool"])]),
+  rpc("AUTH-66", "tools/list on the gateway shows the rediscovered tools", { jsonrpc: "2.0", id: 1, method: "tools/list" }, { asserts: [A.status(200), gatewayToolsOf("auth66s-", ["add_tool", "echo_tool", "sub_tool"])] }),
+  execTool("AUTH-66", "execute after the update", "auth66s-echo_tool", [A.status(200)]),
+  // Two requests: the save checks the new credentials with one token it does not keep, and the client's discovery
+  // requests the one it caches.
+  mockGet("AUTH-66", "auth66", "the save and the client's discovery each requested a token with the secret in the body, for the MCP server's resource", [identityCalls("C1", 3), ccTokens("C1", "client_secret_post", "/s/auth66/mcp", true), ccMethodTokensAre("C1", "client_secret_post", "/s/auth66/mcp", "auth66s_post", 2)]),
+  mockPost("AUTH-66", "auth66", "oauth/expire", "setup: expire C1's access token again, so the updated client must request another", { identity: "C1" }),
+  execTool("AUTH-66", "execute after the upstream rejects the updated client's token", "auth66s-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66", "the replacement token was requested with the secret in the body as well", [identityCalls("C1", 4), ccTokens("C1", "client_secret_post", "/s/auth66/mcp", true), ccMethodTokensAre("C1", "client_secret_post", "/s/auth66/mcp", "auth66s_post", 3)]),
+  mockPost("AUTH-66", "auth66", "tools/overlay", "setup: C1 sees the server's own tools again", { identity: "C1", clear: true }),
+  createExpect("AUTH-66", "create with auth_method client_secret_post", ccBody("auth66-p", "auth66p", "auth66", { client_id: "C1", client_secret: "S1", auth_method: "client_secret_post", resource: "" }), [A.status(200)]),
+  execTool("AUTH-66", "execute auth66p-echo_tool", "auth66p-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66", "client_secret_post sends the secret in the body, and an empty resource is not sent", [ccTokens("C1", "client_secret_post", "", true)]),
+  createExpect("AUTH-66", "create with a private key: ES256 is chosen from the P-256 key", ccBody("auth66-k", "auth66k", "auth66", { client_id: "K1", private_key: AUTH66_KEY }), [A.status(200)]),
+  getClient("AUTH-66", "auth66-k", "signing_algorithm ES256 was stored", [A.custom("signing_algorithm is ES256", [
+    "pm.expect(pm.response.json().clients[0].config.client_credentials.signing_algorithm, 'body: ' + pm.response.text()).to.equal('ES256');",
+  ])]),
+  execTool("AUTH-66", "execute auth66k-echo_tool", "auth66k-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66", "the call ran as K1, authenticated with a verified private_key_jwt assertion", [identityCalls("K1", 1), ccTokens("K1", "private_key_jwt", "/s/auth66/mcp")]),
+  request("AUTH-66", "an authorization server that does not offer the grant fails the create", "POST", "/api/mcp/client", { body: ccBody("auth66-n", "auth66n", "auth66n", { client_id: "C1", client_secret: "S1" }), asserts: [A.status(400), A.custom("error message names the server and the missing grant", [
+    "var b = pm.response.json();",
+    "pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.equal('the authorization server for ' + pm.variables.get('chaos_url') + '/s/auth66n/mcp does not advertise the client_credentials grant; set client_credentials.token_url to use its token endpoint anyway');",
+  ])] }),
+  mockGet("AUTH-66", "auth66n", "no token was requested from the server without the grant", [oauthCountsAre({ token_client_credentials: 0 })]),
+  createExpect("AUTH-66", "create an SSE client with client_credentials: discovery runs and a token is requested over SSE", sseClient("auth66-sse", "auth66sse", "auth66", { auth_type: "client_credentials", client_credentials: { client_id: "C1", client_secret: "S1" }, tools_to_execute: ["*"] }), [A.status(200)]),
+  execTool("AUTH-66", "execute auth66sse-echo_tool over SSE", "auth66sse-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66", "SSE call ran as C1 with the C1 token minted for the SSE server resource", [identityCalls("C1", 6), ccTokens("C1", "client_secret_basic", "/s/auth66/sse", true)]),
+  deleteClient("AUTH-66", "auth66-sse"),
+  createExpect("AUTH-66", "create an SSE client on the server whose tokens live 4s", sseClient("auth66-t", "auth66t", "auth66t", { auth_type: "client_credentials", client_credentials: { client_id: "C1", client_secret: "S1" }, tools_to_execute: ["*"] }), [A.status(200)]),
+  execTool("AUTH-66", "execute auth66t-echo_tool over SSE", "auth66t-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66t", "the SSE call ran as C1 on a token for the SSE server resource", [identityCalls("C1", 1), ccOwnTokens("C1", "client_secret_basic", "/s/auth66t/sse")], [
+    `pm.collectionVariables.set('auth66t_tokens', ${ccTokenCount("C1")});`,
+  ]),
+  mockPost("AUTH-66", "auth66t", "streams/drop", "setup: drop auth66t's SSE streams, so the client must open a new one"),
+  // The reconnect waits out the token's 4s life, so the new stream cannot open on the token the first one used.
+  request("AUTH-66", "reconnect the SSE client once its token has expired", "POST", "/api/mcp/client/auth66-t/reconnect", { pre: ["setTimeout(function () {}, 4500);"], asserts: [A.status(200)] }),
+  execTool("AUTH-66", "execute auth66t-echo_tool on the reopened stream", "auth66t-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66t", "the reopened stream runs as C1 on one new token for the SSE server resource", [identityCalls("C1", 2), ccOwnTokens("C1", "client_secret_basic", "/s/auth66t/sse"), ccTokensGrewByOne("C1", "auth66t_tokens")]),
+  deleteClient("AUTH-66", "auth66-t"),
+  getClient("AUTH-66", "auth66-b", "the config.json client_credentials client becomes healthy after the fleet server is set up", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool"])], { pre: waitForClient("auth66-b", "c.state === 'healthy' && (c.tools || []).length === 2", 80) }),
+  execTool("AUTH-66", "execute auth66_b-echo_tool on the boot-loaded client", "auth66_b-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66", "the boot-loaded client ran as B1, and each of its token requests succeeded for the MCP server's resource", [identityCalls("B1", 1), ccOwnTokens("B1", "client_secret_basic", "/s/auth66/mcp")], [
+    `pm.collectionVariables.set('auth66b_tokens', ${ccTokenCount("B1")});`,
+  ]),
+  mockPost("AUTH-66", "auth66", "oauth/expire", "setup: expire B1's token so the boot-loaded client must refresh", { identity: "B1" }),
+  execTool("AUTH-66", "execute auth66_b-echo_tool after token expiry on boot-loaded client", "auth66_b-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66", "the boot-loaded client minted a fresh B1 token after expiry and ran as B1 again", [identityCalls("B1", 2), ccOwnTokens("B1", "client_secret_basic", "/s/auth66/mcp"), ccTokensGrewByOne("B1", "auth66b_tokens")]),
+  request("AUTH-66", "a secret the authorization server refuses fails the create", "POST", "/api/mcp/client", { body: ccBody("auth66-w", "auth66w", "auth66", { client_id: "C1", client_secret: "wrong" }), asserts: [A.status(400), A.msgEquals("the token endpoint refused the client credentials: invalid_client: unknown client or wrong client_secret")] }),
+  deleteClient("AUTH-66", "auth66-s"), deleteClient("AUTH-66", "auth66-p"), deleteClient("AUTH-66", "auth66-k"), deleteClient("AUTH-66", "auth66-b"),
+  restoreConfig("AUTH-66"),
+]);
+
+// ================================================================ AUTH-68 client credentials against Auth0 and Entra
+
+// AUTH-68: client_credentials against stand-ins for Auth0's and Entra ID's token endpoints (wellknown-as-fixture.mjs),
+// which refuse a request the way the real ones do. The MCP server is a plain fleet server that ignores the token.
+const WKAS = "{{wellknown_as_url}}";
+const AUTH0_TOKEN = `${WKAS}/auth0/oauth/token`;
+const ENTRA_TOKEN = `${WKAS}/entra/tenant/oauth2/v2.0/token`;
+const AUTH0_API = "https://api.example.com/mcp";
+const ENTRA_SCOPE = "api://mcp-server/.default";
+const wkasReset = (id) => request(id, "setup: clear the stand-ins' token log", "POST", "/__reset", { base: WKAS, noAuth: true, body: {}, asserts: [A.status(200)] });
+// wkasLast checks the last token request the stand-in as received: each field in want, null meaning not sent.
+const wkasLast = (id, title, as, want) => request(id, title, "GET", "/__hits", { base: WKAS, noAuth: true, asserts: [A.status(200), A.custom(`the last ${as} token request is ${displayLit(want)}`, [
+  `var h = pm.response.json().filter(function (e) { return e.as === ${lit(as)}; });`,
+  "pm.expect(h.length, 'hits: ' + pm.response.text()).to.be.at.least(1);",
+  "var last = h[h.length - 1];",
+  `var want = ${lit(want)};`,
+  "Object.keys(want).forEach(function (k) { pm.expect(last[k], k + ' in ' + JSON.stringify(last)).to.eql(want[k]); });",
+])] });
+const AUTH68 = folder("AUTH-68 OAuth client credentials against Auth0 and Entra token endpoints", `Setup: ${ALLOWLIST_TEXT}; fleet server auth68 (echo_tool, add_tool) with no auth. Stand-ins for Auth0's and Entra ID's token endpoints know C1 (secret S1): Auth0, without its Resource Parameter Compatibility Profile, takes the API from audience (${AUTH0_API}) and ignores resource; Entra refuses resource and needs one /.default scope. Clients set token_url to the stand-in.`, [
+  ...allowlistOn("AUTH-68"),
+  ...freshServer("AUTH-68", "auth68", ["echo_tool", "add_tool"]),
+  wkasReset("AUTH-68"),
+  createExpect("AUTH-68", "Auth0: create with audience set to the API Identifier", ccBody("auth68-a", "auth68a", "auth68", { token_url: AUTH0_TOKEN, client_id: "C1", client_secret: "S1", audience: AUTH0_API }), [A.status(200)]),
+  wkasLast("AUTH-68", "Auth0 got the audience, and issued the token", "auth0", { status: 200, client_auth: "client_secret_basic", audience: AUTH0_API }),
+  getClient("AUTH-68", "auth68-a", "the audience is stored and returned", [A.custom("client_credentials.audience is the API Identifier", [
+    `pm.expect(pm.response.json().clients[0].config.client_credentials.audience, 'body: ' + pm.response.text()).to.equal(${lit(AUTH0_API)});`,
+  ])]),
+  execTool("AUTH-68", "execute auth68a-echo_tool", "auth68a-echo_tool", [A.status(200)]),
+  request("AUTH-68", "Auth0: create without audience fails with Auth0's reason", "POST", "/api/mcp/client", { body: ccBody("auth68-n", "auth68n", "auth68", { token_url: AUTH0_TOKEN, client_id: "C1", client_secret: "S1" }), asserts: [A.status(400), A.msgContains("access_denied: No audience parameter was provided, and no default audience has been configured")] }),
+  wkasLast("AUTH-68", "no audience was sent, and Auth0 refused", "auth0", { status: 403, audience: null }),
+  clientPut("AUTH-68", "Auth0: an update to an unknown audience is refused", "auth68-a", { client_credentials: { token_url: AUTH0_TOKEN, client_id: "C1", client_secret: "<redacted>", auth_method: "client_secret_basic", audience: "https://unknown.example.com" } }, [A.status(400), A.msgContains("Service not found: https://unknown.example.com")]),
+  getClient("AUTH-68", "auth68-a", "the refused audience is not stored", [A.custom("client_credentials.audience is still the API Identifier", [
+    `pm.expect(pm.response.json().clients[0].config.client_credentials.audience, 'body: ' + pm.response.text()).to.equal(${lit(AUTH0_API)});`,
+  ])]),
+  createExpect("AUTH-68", "Entra: create with a /.default scope and no resource", ccBody("auth68-e", "auth68e", "auth68", { token_url: ENTRA_TOKEN, client_id: "C1", client_secret: "S1", auth_method: "client_secret_post", scopes: [ENTRA_SCOPE], resource: "" }), [A.status(200)]),
+  wkasLast("AUTH-68", "Entra got the scope in the body, and no resource", "entra", { status: 200, client_auth: "client_secret_post", scope: ENTRA_SCOPE, resource: null, audience: null }),
+  execTool("AUTH-68", "execute auth68e-echo_tool", "auth68e-echo_tool", [A.status(200)]),
+  request("AUTH-68", "Entra: create that sends the default resource fails with AADSTS901002", "POST", "/api/mcp/client", { body: ccBody("auth68-r", "auth68r", "auth68", { token_url: ENTRA_TOKEN, client_id: "C1", client_secret: "S1", scopes: [ENTRA_SCOPE] }), asserts: [A.status(400), A.msgContains("AADSTS901002")] }),
+  request("AUTH-68", "Entra: create with a plain scope fails with AADSTS1002012", "POST", "/api/mcp/client", { body: ccBody("auth68-s", "auth68s", "auth68", { token_url: ENTRA_TOKEN, client_id: "C1", client_secret: "S1", scopes: ["mcp:read"], resource: "" }), asserts: [A.status(400), A.msgContains("AADSTS1002012")] }),
+  deleteClient("AUTH-68", "auth68-a"), deleteClient("AUTH-68", "auth68-e"),
+  restoreConfig("AUTH-68"),
+]);
+
+// ================================================================ AUTH-67 AWS SigV4 (IAM)
+
+// AUTH-67: aws_sigv4 signs every request with Bifrost's own AWS identity. The runner points Bifrost's default AWS
+// credential chain at the fleet's fake Pod Identity endpoint and STS (/aws/...), and a SigV4 server verifies each
+// signature against that account: "pod" is Bifrost's own identity, and an assumed role is
+// "assumed-role/<role>/<session>". A role named *external* needs external ID chaos-external-id.
+const AUTH67_ROLE = "arn:aws:iam::123456789012:role/auth67-external-gateway";
+const AUTH67_ROLE_ID = "assumed-role/auth67-external-gateway/bifrost-auth67";
+const sigv4Client = (clientId, name, server, sigv4, over = {}) => httpClient(clientId, name, server, { auth_type: "aws_sigv4", aws_sigv4: sigv4, tools_to_execute: ["*"], ...over });
+const sigv4Auth = (id, server, sigv4) => mockAuth(id, server, `setup: ${server} accepts only SigV4 for ${sigv4.region}/${sigv4.service}${sigv4.allow ? ` from ${sigv4.allow.join(", ")}` : ""}`, { sigv4 });
+const awsReset = (id) => request(id, "setup: reset the fake AWS account's counters", "POST", "/aws/reset", { base: CHAOS, noAuth: true, body: {}, asserts: [A.status(200)] });
+const awsState = (id, title, asserts) => request(id, title, "GET", "/aws/state", { base: CHAOS, noAuth: true, asserts: [A.status(200), ...asserts] });
+// sigv4Verified checks a server's SigV4 log: nothing refused, every request signed by accessKey for region/service,
+// with the session token signed.
+const sigv4Verified = (accessKey, region, service) => A.custom(`every request was verified, signed by ${accessKey} for ${region}/${service} with its session token signed`, [
+  "var s = pm.response.json().sigv4 || {}, log = s.log || [];",
+  "pm.expect(s.rejected, 'sigv4: ' + JSON.stringify(s)).to.equal(0);",
+  "pm.expect(log.length, 'sigv4: ' + JSON.stringify(s)).to.be.above(0);",
+  `log.forEach(function (e) { pm.expect(e.result, JSON.stringify(e)).to.equal('ok'); pm.expect(e.region, JSON.stringify(e)).to.equal(${lit(region)}); pm.expect(e.service, JSON.stringify(e)).to.equal(${lit(service)}); pm.expect(e.session_token, JSON.stringify(e)).to.equal(true); pm.expect(e.signed_headers.split(';'), JSON.stringify(e)).to.include('x-amz-security-token'); ${accessKey === "*" ? "" : `pm.expect(e.access_key_id, JSON.stringify(e)).to.equal(${lit(accessKey)});`} });`,
+]);
+// sigv4Failure checks the client's last_failure message carries the SigV4 refusal, and none of
+// the upstream's own refusal text (absent), which can echo signed request material.
+const sigv4Failure = (text, absent) => A.custom(`last_failure says ${displayLit(text)} and not ${displayLit(absent)}`, [
+  "var failure = ((pm.response.json().clients[0].last_failure || {}).message || '');",
+  `pm.expect(failure, 'body: ' + pm.response.text()).to.include(${lit(text)});`,
+  `pm.expect(failure, 'body: ' + pm.response.text()).to.not.include(${lit(absent)});`,
+]);
+// The fixed reasons Bifrost reports a refused signed request with, never the server's words.
+const SIGV4_SCOPE_REFUSAL = "refused the signed request with HTTP 403: the credential scope (region or service) does not match what the server expects";
+const SIGV4_DENIED_REFUSAL = "refused the signed request with HTTP 403: AccessDenied: the signing identity is not authorized to call this server";
+const AUTH67 = folder("AUTH-67 AWS SigV4 (IAM) auth", "Setup: Bifrost's default AWS credential chain is the fleet's fake account (Pod Identity endpoint and STS); fleet servers auth67 (echo_tool, add_tool) accepting only SigV4 for us-east-1/bedrock-agentcore, auth67r accepting only the role session " + AUTH67_ROLE_ID + ", and auth67o whose REST surface accepts only SigV4 for us-east-1/execute-api; auth67d serves an OpenAPI document with no auth. Clients with auth_type aws_sigv4 are created on them.", [
+  awsReset("AUTH-67"),
+  ...freshServer("AUTH-67", "auth67", ["echo_tool", "add_tool"]),
+  sigv4Auth("AUTH-67", "auth67", { region: "us-east-1", service: "bedrock-agentcore" }),
+  createExpect("AUTH-67", "create with Bifrost's own identity: the connection is signed", sigv4Client("auth67-p", "auth67p", "auth67", { region: "us-east-1" }), [A.status(200)]),
+  getClient("AUTH-67", "auth67-p", "the aws_sigv4 block is stored and read back", [A.custom("aws_sigv4.region is us-east-1", [
+    "pm.expect(pm.response.json().clients[0].config.aws_sigv4.region.value, 'body: ' + pm.response.text()).to.equal('us-east-1');",
+  ])]),
+  execTool("AUTH-67", "execute auth67p-echo_tool", "auth67p-echo_tool", [A.status(200)]),
+  execTool("AUTH-67", "execute auth67p-echo_tool again", "auth67p-echo_tool", [A.status(200)]),
+  execTool("AUTH-67", "execute auth67p-add_tool", "auth67p-add_tool", [A.status(200)]),
+  mockGet("AUTH-67", "auth67", "the calls ran as the pod, every request signed by its Pod Identity credentials", [identityCalls("pod", 3), sigv4Verified("AKIDCHAOSPOD", "us-east-1", "bedrock-agentcore")]),
+  awsState("AUTH-67", "the Pod Identity credentials were fetched once for the create and every call", [A.custom("credential_fetches is 1", [
+    "pm.expect(pm.response.json().credential_fetches, 'body: ' + pm.response.text()).to.equal(1);",
+  ])]),
+  createExpect("AUTH-67", "create with a persistent connection", sigv4Client("auth67-s", "auth67s", "auth67", { region: "us-east-1" }, { needs_session_stickiness: true }), [A.status(200)]),
+  execTool("AUTH-67", "execute auth67s-echo_tool over the persistent connection", "auth67s-echo_tool", [A.status(200)]),
+  mockGet("AUTH-67", "auth67", "the persistent connection's requests were signed too", [identityCalls("pod", 4), sigv4Verified("AKIDCHAOSPOD", "us-east-1", "bedrock-agentcore")]),
+  clientPut("AUTH-67", "add a header to the persistent client", "auth67-s", { headers: { "X-Auth67-Edit": "v2" } }, [A.status(200)]),
+  execTool("AUTH-67", "execute auth67s-echo_tool after the header edit", "auth67s-echo_tool", [A.status(200)]),
+  mockGet("AUTH-67", "auth67", "the live connection now sends and signs the new header", [A.custom("the latest signed POST carries x-auth67-edit", [
+    "var log = ((pm.response.json().sigv4 || {}).log || []).filter(function (e) { return e.method === 'POST' && e.result === 'ok'; });",
+    "pm.expect(log.length, JSON.stringify(log)).to.be.above(0);",
+    "pm.expect(log[log.length - 1].signed_headers.split(';'), JSON.stringify(log[log.length - 1])).to.include('x-auth67-edit');",
+  ])]),
+  createExpect("AUTH-67", "create an SSE client", sseClient("auth67-sse", "auth67sse", "auth67", { auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1" }, tools_to_execute: ["*"] }), [A.status(200)]),
+  execTool("AUTH-67", "execute auth67sse-echo_tool over SSE", "auth67sse-echo_tool", [A.status(200)]),
+  mockGet("AUTH-67", "auth67", "the SSE stream and its message posts were signed", [identityCalls("pod", 6), sigv4Verified("AKIDCHAOSPOD", "us-east-1", "bedrock-agentcore"), A.custom("the SSE GET and a message POST were verified", [
+    "var log = (pm.response.json().sigv4 || {}).log || [];",
+    "pm.expect(log.some(function (e) { return e.method === 'GET' && /\\/sse$/.test(e.path) && e.result === 'ok'; }), JSON.stringify(log)).to.equal(true);",
+    "pm.expect(log.some(function (e) { return e.method === 'POST' && /\\/sse\\/message$/.test(e.path) && e.result === 'ok'; }), JSON.stringify(log)).to.equal(true);",
+  ])]),
+  deleteClient("AUTH-67", "auth67-sse"),
+  createExpect("AUTH-67", "a per-call client signing for the wrong region is created, but its discovery is refused", sigv4Client("auth67-w", "auth67w", "auth67", { region: "us-west-2" }), [A.status(200)]),
+  getClient("AUTH-67", "auth67-w", "its health is unstable with the server's reason", [clientState("unstable"), sigv4Failure(SIGV4_SCOPE_REFUSAL, "credential scope is for us-west-2/bedrock-agentcore")]),
+  deleteClient("AUTH-67", "auth67-w"),
+  request("AUTH-67", "a persistent connection signing for the wrong region fails the create with the server's reason", "POST", "/api/mcp/client", { body: sigv4Client("auth67-ws", "auth67ws", "auth67", { region: "us-west-2" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgContains(SIGV4_SCOPE_REFUSAL), A.msgNotContains("credential scope is for us-west-2/bedrock-agentcore")] }),
+  request("AUTH-67", "a service outside the allowlist is refused before anything is signed", "POST", "/api/mcp/client", { body: sigv4Client("auth67-x", "auth67x", "auth67", { region: "us-east-1", service: "s3" }), asserts: [A.status(400), A.msgContains("aws_sigv4.service must be one of bedrock-agentcore, aws-mcp, lambda, execute-api")] }),
+  request("AUTH-67", "a role from an unset env var is refused rather than signing as Bifrost's own identity", "POST", "/api/mcp/client", { body: sigv4Client("auth67-u", "auth67u", "auth67", { region: "us-east-1", role_arn: "env.BIFROST_AUTH67_UNSET_ROLE" }), asserts: [A.status(400), A.msgContains("aws_sigv4.role_arn references env.BIFROST_AUTH67_UNSET_ROLE, which does not resolve to an IAM role ARN")] }),
+  request("AUTH-67", "an Authorization header on an aws_sigv4 client is refused", "POST", "/api/mcp/client", { body: sigv4Client("auth67-h", "auth67h", "auth67", { region: "us-east-1" }, { headers: { Authorization: "Bearer x" } }), asserts: [A.status(400), A.msgContains("is set by the SigV4 signer and cannot be configured")] }),
+  // auth67-s keeps signing for us-east-1 in the background, so it goes before the server moves to us-west-2.
+  deleteClient("AUTH-67", "auth67-s"),
+  sigv4Auth("AUTH-67", "auth67", { region: "us-west-2", service: "bedrock-agentcore" }),
+  clientPut("AUTH-67", "an update to the region re-signs the client's requests", "auth67-p", { aws_sigv4: { region: "us-west-2" } }, [A.status(200)]),
+  execTool("AUTH-67", "execute after the region update", "auth67p-echo_tool", [A.status(200)]),
+  mockGet("AUTH-67", "auth67", "the latest request was signed for us-west-2", [A.custom("the last SigV4 entry is ok for us-west-2", [
+    "var log = (pm.response.json().sigv4 || {}).log || [], e = log[log.length - 1] || {};",
+    "pm.expect(e.result, JSON.stringify(e)).to.equal('ok');",
+    "pm.expect(e.region, JSON.stringify(e)).to.equal('us-west-2');",
+  ])]),
+
+  ...freshServer("AUTH-67", "auth67r", ["echo_tool", "add_tool"]),
+  sigv4Auth("AUTH-67", "auth67r", { region: "us-east-1", service: "bedrock-agentcore", allow: [AUTH67_ROLE_ID] }),
+  createExpect("AUTH-67", "create with an assumed role, external ID and session name", sigv4Client("auth67-r", "auth67r", "auth67r", { region: "us-east-1", role_arn: AUTH67_ROLE, external_id: "chaos-external-id", session_name: "bifrost-auth67" }), [A.status(200)]),
+  getClient("AUTH-67", "auth67-r", "the external ID reads back masked; the session name as set", [A.custom("external_id is masked", [
+    "var c = pm.response.json().clients[0].config.aws_sigv4;",
+    "pm.expect(c.external_id.value, 'body: ' + pm.response.text()).to.not.equal('chaos-external-id');",
+    "pm.expect(c.external_id.value, 'body: ' + pm.response.text()).to.match(/\\*/);",
+    "pm.expect(c.session_name.value, 'body: ' + pm.response.text()).to.equal('bifrost-auth67');",
+  ])]),
+  execTool("AUTH-67", "execute auth67r-echo_tool", "auth67r-echo_tool", [A.status(200)]),
+  mockGet("AUTH-67", "auth67r", "the call ran as the assumed role session", [identityCalls(AUTH67_ROLE_ID, 1), sigv4Verified("*", "us-east-1", "bedrock-agentcore")]),
+  awsState("AUTH-67", "STS was asked once for the role, by the pod, with the external ID and session name", [A.custom("one ok AssumeRole for the role", [
+    `var r = (pm.response.json().assume_role || []).filter(function (e) { return e.role_arn === ${lit(AUTH67_ROLE)} && e.result === 'ok'; });`,
+    "pm.expect(r.length, 'body: ' + pm.response.text()).to.equal(1);",
+    "pm.expect(r[0].external_id).to.equal('chaos-external-id');",
+    "pm.expect(r[0].session_name).to.equal('bifrost-auth67');",
+    "pm.expect(r[0].caller).to.equal('pod');",
+  ])]),
+  request("AUTH-67", "an identity IAM does not allow fails the create with AccessDenied", "POST", "/api/mcp/client", { body: sigv4Client("auth67-d", "auth67d", "auth67r", { region: "us-east-1" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgContains(SIGV4_DENIED_REFUSAL), A.msgNotContains("pod is not authorized")] }),
+  request("AUTH-67", "a role whose trust policy needs an external ID fails the create without one", "POST", "/api/mcp/client", { body: sigv4Client("auth67-e", "auth67e", "auth67r", { region: "us-east-1", role_arn: AUTH67_ROLE, session_name: "no-external-id" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgEquals("Failed to connect MCP client: failed to initialize MCP client: transport error: failed to send request: failed to send request: aws_sigv4: could not get AWS credentials for region us-east-1 (AccessDenied)"), A.msgNotContains("requires the external ID"), A.msgNotContains("trust policy")] }),
+
+  ...freshServer("AUTH-67", "auth67o", ["echo_tool"]),
+  sigv4Auth("AUTH-67", "auth67o", { region: "us-east-1", service: "execute-api" }),
+  ...freshServer("AUTH-67", "auth67d", ["echo_tool"]),
+  mockPost("AUTH-67", "auth67d", "routes/add", "setup: auth67d serves the document at GET /openapi.json", { route: { method: "GET", path: "/openapi.json", json: JSON.parse(PETS) } }),
+  createExpect("AUTH-67", "create an OpenAPI client whose spec_url is on another host", oasClient("auth67-o", "auth67o", "auth67o", { auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1", service: "execute-api" } }, { spec: undefined, spec_url: `${REST("auth67d")}/openapi.json` }), [A.status(200)]),
+  execArgs("AUTH-67", "execute getPetById: the API call is signed", "auth67o-getPetById", { petId: "7" }, [A.status(200), toolContent(echoOf("GET", "/pets/7", "", ""))]),
+  mockGet("AUTH-67", "auth67o", "the API call was verified for us-east-1/execute-api", [sigv4Verified("AKIDCHAOSPOD", "us-east-1", "execute-api")]),
+  mockGet("AUTH-67", "auth67d", "the spec was fetched without a signature", [A.custom("GET /openapi.json carried no Authorization", [
+    REST_CALLS,
+    "pm.expect(calls.length, 'body: ' + pm.response.text()).to.be.above(0);",
+    "calls.forEach(function (c) { pm.expect(c.headers.Authorization, JSON.stringify(c)).to.equal(undefined); pm.expect(c.headers['X-Amz-Date'], JSON.stringify(c)).to.equal(undefined); });",
+  ])]),
+  deleteClient("AUTH-67", "auth67-p"), deleteClient("AUTH-67", "auth67-r"), deleteClient("AUTH-67", "auth67-o"),
+]);
+
+// sigv4Log reads a fleet server's SigV4 log into `log` for an A.custom check.
+const SIGV4_LOG = "var log = (pm.response.json().sigv4 || {}).log || [];";
+// awsRotate issues the fake account's pod a new access key from the next credential fetch on.
+const awsRotate = (id, key) => request(id, `setup: rotate the pod's access key to ${key}`, "POST", "/aws/rotate", { base: CHAOS, noAuth: true, body: {}, asserts: [A.status(200), A.custom(`pod_access_key_id is ${key}`, [`pm.expect(pm.response.json().pod_access_key_id, 'body: ' + pm.response.text()).to.equal(${lit(key)});`])] });
+const credentialFetches = (n) => A.custom(`credential_fetches is ${n}`, [`pm.expect(pm.response.json().credential_fetches, 'body: ' + pm.response.text()).to.equal(${n});`]);
+const SIGV4_EXPIRED_REFUSAL = "refused the signed request with HTTP 403: the signature or security token is expired";
+const AUTH71 = folder("AUTH-71 aws_sigv4 refreshes stale credentials once when a connect is refused", "Setup: the fake AWS account reset to pod key AKIDCHAOSPOD; a fleet server auth71 (echo_tool) accepting only SigV4 for eu-west-1/bedrock-agentcore; a per-call aws_sigv4 client on it for eu-west-1. Then the pod's key is rotated and the server refuses the old key as expired, so Bifrost's cached credentials are stale; then every key is refused as expired.", [
+  awsReset("AUTH-71"),
+  ...freshServer("AUTH-71", "auth71", ["echo_tool"]),
+  sigv4Auth("AUTH-71", "auth71", { region: "eu-west-1", service: "bedrock-agentcore" }),
+  createExpect("AUTH-71", "setup: create a per-call client signing for eu-west-1", sigv4Client("auth71-p", "auth71p", "auth71", { region: "eu-west-1" }), [A.status(200)]),
+  execTool("AUTH-71", "control: execute with the first credentials", "auth71p-echo_tool", [A.status(200)]),
+  awsState("AUTH-71", "control: the credentials were fetched once", [credentialFetches(1)]),
+  awsRotate("AUTH-71", "AKIDCHAOSPOD1"),
+  sigv4Auth("AUTH-71", "auth71", { region: "eu-west-1", service: "bedrock-agentcore", expired_keys: ["AKIDCHAOSPOD"] }),
+  mockPost("AUTH-71", "auth71", "counters/reset", "setup: reset auth71's counters and SigV4 log", {}),
+  execTool("AUTH-71", "execute with stale credentials: the refused connect refreshes them and the retry succeeds", "auth71p-echo_tool", [A.status(200)]),
+  awsState("AUTH-71", "the refusal refreshed the credentials once", [credentialFetches(2)]),
+  mockGet("AUTH-71", "auth71", "the stale key was refused as expired, then only the refreshed key was used, and accepted", [A.custom("AKIDCHAOSPOD refused as expired, then AKIDCHAOSPOD1 verified on every later request", [
+    SIGV4_LOG,
+    "var stale = log.filter(function (e) { return e.access_key_id === 'AKIDCHAOSPOD'; });",
+    "var fresh = log.slice(stale.length);",
+    "pm.expect(stale.length, JSON.stringify(log)).to.be.above(0);",
+    "stale.forEach(function (e, i) { pm.expect(log[i], JSON.stringify(log)).to.eql(e); pm.expect(e.result, JSON.stringify(log)).to.equal('ExpiredTokenException: The security token included in the request is expired'); });",
+    "pm.expect(fresh.length, JSON.stringify(log)).to.be.above(0);",
+    "fresh.forEach(function (e) { pm.expect(e.access_key_id, JSON.stringify(log)).to.equal('AKIDCHAOSPOD1'); pm.expect(e.result, JSON.stringify(log)).to.equal('ok'); });",
+  ])]),
+  awsRotate("AUTH-71", "AKIDCHAOSPOD2"),
+  sigv4Auth("AUTH-71", "auth71", { region: "eu-west-1", service: "bedrock-agentcore", expired_keys: ["AKIDCHAOSPOD", "AKIDCHAOSPOD1", "AKIDCHAOSPOD2"] }),
+  mockPost("AUTH-71", "auth71", "counters/reset", "setup: reset auth71's counters and SigV4 log", {}),
+  execTool("AUTH-71", "execute when the refreshed credentials are refused too: the fixed refusal, no second refresh", "auth71p-echo_tool", [A.status(400), A.msgEquals("failed to establish ephemeral MCP connection: transport error: failed to send request: failed to send request: aws_sigv4: the MCP server " + SIGV4_EXPIRED_REFUSAL)]),
+  awsState("AUTH-71", "one refresh for the call, not two", [credentialFetches(3)]),
+  mockGet("AUTH-71", "auth71", "the cached key was refused, then the one refreshed key, and nothing was verified", [A.custom("AKIDCHAOSPOD1 refused, then AKIDCHAOSPOD2 refused, no third key, nothing verified", [
+    SIGV4_LOG,
+    "var keys = log.map(function (e) { return e.access_key_id; });",
+    "var firstFresh = keys.indexOf('AKIDCHAOSPOD2');",
+    "pm.expect(keys[0], JSON.stringify(log)).to.equal('AKIDCHAOSPOD1');",
+    "pm.expect(firstFresh, JSON.stringify(log)).to.be.above(0);",
+    "keys.forEach(function (k, i) { pm.expect(k, JSON.stringify(log)).to.equal(i < firstFresh ? 'AKIDCHAOSPOD1' : 'AKIDCHAOSPOD2'); });",
+    "log.forEach(function (e) { pm.expect(e.result, JSON.stringify(log)).to.equal('ExpiredTokenException: The security token included in the request is expired'); });",
+    "pm.expect(pm.response.json().sigv4.verified, JSON.stringify(log)).to.equal(0);",
+  ])]),
+  deleteClient("AUTH-71", "auth71-p"),
+  awsReset("AUTH-71"),
+]);
+
+const AUTH72 = folder("AUTH-72 aws_sigv4 over SSE refuses a message endpoint on another origin", "Setup: a fleet server auth72 (echo_tool) accepting only SigV4 for us-east-1/bedrock-agentcore, reached through the fleet's TLS listener; aws_sigv4 SSE clients on its https URL with the listener's certificate as ca_cert_pem. The server first advertises its own https message endpoint, then the same host and port over plain http.", [
+  request("AUTH-72", "setup: read the fleet's TLS listener and its certificate", "GET", "/control", { base: CHAOS, noAuth: true, asserts: [A.status(200), A.custom("the fleet has a TLS listener", [
+    "pm.expect(pm.response.json().tls_url, 'body: ' + pm.response.text()).to.match(/^https:/);",
+  ])], extraTests: [
+    "var b = pm.response.json();",
+    "pm.collectionVariables.set('auth72_tls', b.tls_url);",
+    // The same host and port as the TLS listener, over plain http: only the scheme differs.
+    "pm.collectionVariables.set('auth72_http', b.tls_url.replace(/^https:/, 'http:'));",
+    "pm.collectionVariables.set('auth72_ca', JSON.stringify(b.tls_cert_pem).slice(1, -1));",
+  ] }),
+  ...freshServer("AUTH-72", "auth72", ["echo_tool"]),
+  sigv4Auth("AUTH-72", "auth72", { region: "us-east-1", service: "bedrock-agentcore" }),
+  createExpect("AUTH-72", "control: an SSE client whose server advertises its own https endpoint connects", sseClient("auth72-ok", "auth72ok", "auth72", { connection_string: "{{auth72_tls}}/s/auth72/sse", tls_config: { ca_cert_pem: "{{auth72_ca}}" }, auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1" }, tools_to_execute: ["*"] }), [A.status(200)]),
+  execTool("AUTH-72", "control: execute over the same-origin endpoint", "auth72ok-echo_tool", [A.status(200)]),
+  mockGet("AUTH-72", "auth72", "control: the message posts went to the https endpoint, signed", [A.custom("a verified POST to /sse/message", [
+    SIGV4_LOG,
+    "pm.expect(log.some(function (e) { return e.method === 'POST' && /\\/sse\\/message$/.test(e.path) && e.result === 'ok'; }), JSON.stringify(log)).to.equal(true);",
+  ])]),
+  deleteClient("AUTH-72", "auth72-ok"),
+  sigv4Auth("AUTH-72", "auth72", { region: "us-east-1", service: "bedrock-agentcore", sse_endpoint_base: "{{auth72_http}}" }),
+  mockPost("AUTH-72", "auth72", "counters/reset", "setup: reset auth72's counters and SigV4 log", {}),
+  request("AUTH-72", "an SSE client whose server advertises an http endpoint is refused", "POST", "/api/mcp/client", { body: sseClient("auth72-x", "auth72x", "auth72", { connection_string: "{{auth72_tls}}/s/auth72/sse", tls_config: { ca_cert_pem: "{{auth72_ca}}" }, auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1" }, tools_to_execute: ["*"] }), asserts: [A.status(400), A.msgEquals("Failed to connect MCP client: failed to initialize MCP client: transport error: failed to send request: aws_sigv4: not signing a request to an origin other than the configured MCP server"), A.msgNotContains("session=")] }),
+  mockGet("AUTH-72", "auth72", "only the signed stream reached the server: no message post, signed or not", [A.custom("the log holds the SSE GET and no POST", [
+    SIGV4_LOG,
+    "pm.expect(log.some(function (e) { return e.method === 'GET' && /\\/sse$/.test(e.path) && e.result === 'ok'; }), JSON.stringify(log)).to.equal(true);",
+    "pm.expect(log.filter(function (e) { return e.method === 'POST'; }), JSON.stringify(log)).to.eql([]);",
+  ])]),
+  request("AUTH-72", "no client auth72-x was created", "GET", "/api/mcp/clients?server=auth72-x", { asserts: [A.status(200), A.custom("no client is returned", ["pm.expect(pm.response.json().clients, 'body: ' + pm.response.text()).to.eql([]);"])] }),
+]);
+
+const AUTH73_SECRET = "auth73-redirect-secret-0123456789";
+const AUTH73_MARKER = "auth73-stream-marker";
+const AUTH73_REDIRECT = "aws_sigv4: the server answered the signed request with a redirect, which is not followed";
+// lastFailureIs checks the client's last_failure message is exactly text.
+const lastFailureIs = (text) => A.custom(`last_failure is ${displayLit(text)}`, [
+  `pm.expect(((pm.response.json().clients[0].last_failure || {}).message || ''), 'body: ' + pm.response.text()).to.equal(${lit(text)});`,
+]);
+const AUTH73 = folder("AUTH-73 aws_sigv4 refuses a redirect without repeating its target", `Setup: a fleet server auth73 (echo_tool) accepting only SigV4 for us-east-1/bedrock-agentcore that answers every request with a 307 to auth73b with ${AUTH73_SECRET} in the query; a fleet server auth73b (echo_tool) with no auth; aws_sigv4 HTTP clients on auth73, per-call and persistent, and an SSE client whose stream URL carries ${AUTH73_MARKER}; a fleet server auth73o accepting only SigV4 for us-east-1/execute-api whose REST surface answers GET /pets/7 with a 307 to auth73b, and an aws_sigv4 OpenAPI client on it.`, [
+  awsReset("AUTH-73"),
+  ...freshServer("AUTH-73", "auth73b", ["echo_tool"]),
+  ...freshServer("AUTH-73", "auth73", ["echo_tool"]),
+  sigv4Auth("AUTH-73", "auth73", { region: "us-east-1", service: "bedrock-agentcore" }),
+  mockPost("AUTH-73", "auth73", "faults", `setup: auth73 redirects every request to auth73b with ${AUTH73_SECRET} in the query`, { faults: { redirect_to: `${CHAOS}/s/auth73b/mcp?token=${AUTH73_SECRET}` } }),
+  createExpect("AUTH-73", "a per-call client is created, but its discovery meets the redirect", sigv4Client("auth73-p", "auth73p", "auth73", { region: "us-east-1" }), [A.status(200)]),
+  getClient("AUTH-73", "auth73-p", "its health is unstable with the fixed redirect refusal and no URL", [clientState("unstable"), lastFailureIs("failed to verify MCP connection: failed to initialize MCP connection for verification: transport error: failed to send request: failed to send request: " + AUTH73_REDIRECT), A.custom("the response never names the redirect target", [
+    `pm.expect(pm.response.text()).to.not.include(${lit(AUTH73_SECRET)});`,
+    "pm.expect(pm.response.text()).to.not.include('/s/auth73b/');",
+  ])]),
+  deleteClient("AUTH-73", "auth73-p"),
+  request("AUTH-73", "a persistent client's create fails with the fixed redirect refusal and no URL", "POST", "/api/mcp/client", { body: sigv4Client("auth73-s", "auth73s", "auth73", { region: "us-east-1" }, { needs_session_stickiness: true }), asserts: [A.status(400), A.msgEquals("Failed to connect MCP client: failed to initialize MCP client: transport error: failed to send request: failed to send request: " + AUTH73_REDIRECT), A.msgNotContains(AUTH73_SECRET), A.msgNotContains("/s/auth73b/")] }),
+  request("AUTH-73", "no client auth73-s was created", "GET", "/api/mcp/clients?server=auth73-s", { asserts: [A.status(200), A.custom("no client is returned", ["pm.expect(pm.response.json().clients, 'body: ' + pm.response.text()).to.eql([]);"])] }),
+  request("AUTH-73", "an SSE client's create fails on the stream's redirect with the fixed refusal and no URL", "POST", "/api/mcp/client", { body: sseClient("auth73-sse", "auth73sse", "auth73", { connection_string: `${CHAOS}/s/auth73/sse?marker=${AUTH73_MARKER}`, auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1" }, tools_to_execute: ["*"] }), asserts: [A.status(400), A.msgEquals("Failed to connect MCP client: failed to start MCP client transport: failed to connect to SSE stream: " + AUTH73_REDIRECT), A.msgNotContains(AUTH73_SECRET), A.msgNotContains(AUTH73_MARKER), A.msgNotContains("/s/auth73b/")] }),
+  request("AUTH-73", "no client auth73-sse was created", "GET", "/api/mcp/clients?server=auth73-sse", { asserts: [A.status(200), A.custom("no client is returned", ["pm.expect(pm.response.json().clients, 'body: ' + pm.response.text()).to.eql([]);"])] }),
+  ...freshServer("AUTH-73", "auth73o", ["echo_tool"]),
+  sigv4Auth("AUTH-73", "auth73o", { region: "us-east-1", service: "execute-api" }),
+  mockPost("AUTH-73", "auth73o", "routes/add", `setup: auth73o answers GET /pets/7 with a 307 to auth73b with ${AUTH73_SECRET} in the query`, { route: { method: "GET", path: "/pets/7", status: 307, headers: { Location: `${CHAOS}/s/auth73b/rest/pets/7?token=${AUTH73_SECRET}` } } }),
+  createExpect("AUTH-73", "setup: create an aws_sigv4 OpenAPI client on auth73o's REST surface", oasClient("auth73-o", "auth73o", "auth73o", { auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1", service: "execute-api" } }), [A.status(200)]),
+  execArgs("AUTH-73", "an OpenAPI call answered with a redirect fails with the fixed refusal and no URL", "auth73o-getPetById", { petId: "7" }, [A.status(200), A.custom("the tool result is an error with the fixed refusal alone", [
+    "var b = pm.response.json();",
+    "pm.expect(b.is_error, 'body: ' + pm.response.text()).to.equal(true);",
+    `pm.expect(b.content, 'body: ' + pm.response.text()).to.equal(${lit("request to upstream failed: " + AUTH73_REDIRECT)});`,
+    "pm.expect(b.content).to.not.include('/pets/7');",
+    `pm.expect(b.content).to.not.include(${lit(AUTH73_SECRET)});`,
+    "pm.expect(b.content).to.not.include('/s/auth73b/');",
+  ])]),
+  deleteClient("AUTH-73", "auth73-o"),
+  mockGet("AUTH-73", "auth73b", "the redirect was never followed: auth73b received no MCP request and no REST call", [A.custom("counters.requests is 0", ["pm.expect(pm.response.json().counters.requests, 'body: ' + pm.response.text()).to.equal(0);"]), noRestCalls()]),
+  mockPost("AUTH-73", "auth73", "faults/clear", "teardown: auth73 stops redirecting", {}),
+]);
+
+const AUTH74 = folder("AUTH-74 aws_sigv4 retries a transient credential-fetch failure and recovers", "Setup: the fake AWS account reset; its Pod Identity endpoint answers the next 9 credential fetches 500, every fetch the first connect attempt makes (three signed requests, each retried three times by the AWS SDK); a fleet server auth74 (echo_tool) accepting only SigV4 for ap-south-1/bedrock-agentcore; a persistent aws_sigv4 client on it for ap-south-1, a region no other test signs for, so no credentials are cached.", [
+  awsReset("AUTH-74"),
+  ...freshServer("AUTH-74", "auth74", ["echo_tool"]),
+  sigv4Auth("AUTH-74", "auth74", { region: "ap-south-1", service: "bedrock-agentcore" }),
+  request("AUTH-74", "setup: the Pod Identity endpoint answers the next 9 credential fetches 500", "POST", "/aws/fail-credentials", { base: CHAOS, noAuth: true, body: { count: 9 }, asserts: [A.status(200)] }),
+  createExpect("AUTH-74", "create a persistent client while credentials fail: the connect retries and then connects", sigv4Client("auth74-s", "auth74s", "auth74", { region: "ap-south-1" }, { needs_session_stickiness: true }), [A.status(200)]),
+  awsState("AUTH-74", "the 9 failed fetches came first, then fetches succeeded", [A.custom("credential_failures is 9 and credential_fetches is at least 10", [
+    "var b = pm.response.json();",
+    "pm.expect(b.credential_failures, 'body: ' + pm.response.text()).to.equal(9);",
+    "pm.expect(b.credential_fetches, 'body: ' + pm.response.text()).to.be.at.least(10);",
+  ])]),
+  execTool("AUTH-74", "execute auth74s-echo_tool with the recovered credentials", "auth74s-echo_tool", [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
+  mockGet("AUTH-74", "auth74", "the call reached the server as the pod, every request signed for ap-south-1", [callsIs("echo_tool", 1), identityCalls("pod", 1), sigv4Verified("AKIDCHAOSPOD", "ap-south-1", "bedrock-agentcore"), A.custom("a signed POST carried the tools/call", [
+    "var log = (pm.response.json().sigv4 || {}).log || [];",
+    "pm.expect(log.filter(function (e) { return e.method === 'POST' && e.result === 'ok'; }).length, JSON.stringify(log)).to.be.above(1);",
+  ])]),
+  deleteClient("AUTH-74", "auth74-s"),
+  awsReset("AUTH-74"),
+]);
+
+// sigv4Readback checks a client's stored aws_sigv4 block reads back with region and, when given, service.
+const sigv4Readback = (region, service) => A.custom(`aws_sigv4 reads back with region ${region}${service ? ` and service ${service}` : ""}`, [
+  "var c = pm.response.json().clients[0].config;",
+  "pm.expect(c.auth_type, 'body: ' + pm.response.text()).to.equal('aws_sigv4');",
+  `pm.expect(c.aws_sigv4.region.value, 'body: ' + pm.response.text()).to.equal(${lit(region)});`,
+  ...(service ? [`pm.expect(c.aws_sigv4.service, 'body: ' + pm.response.text()).to.equal(${lit(service)});`] : []),
+]);
+const AUTH75 = folder("AUTH-75 aws_sigv4 clients declared in config.json", "Setup: config.json declares three aws_sigv4 clients signing for us-west-1, a region no other test signs for, with tools_to_execute [] so no other test sees their tools: auth75-h (http, per-call) and auth75-s (sse) on fleet server auth75, and auth75-o (openapi, document from the spec_file auth75-pets.json, service execute-api) on auth75o's REST surface. The fleet seeds auth75 and auth75o with SigV4 for us-west-1 already on, so the clients connect signed from boot. The test reads each block back, widens each client to every tool, calls through it and deletes the three. A reload of config.json is a restart, which this harness (one Bifrost per run) cannot do.", [
+  mockPost("AUTH-75", "auth75", "counters/reset", "setup: reset auth75's counters and SigV4 log", {}),
+  mockPost("AUTH-75", "auth75o", "counters/reset", "setup: reset auth75o's counters and SigV4 log", {}),
+  getClient("AUTH-75", "auth75-h", "the http client's aws_sigv4 block from config.json reads back", [sigv4Readback("us-west-1")]),
+  getClient("AUTH-75", "auth75-s", "the SSE client is healthy from boot, and its aws_sigv4 block from config.json reads back", [clientState("healthy"), sigv4Readback("us-west-1")], { pre: waitForClient("auth75-s", "c.state === 'healthy'", 160) }),
+  getClient("AUTH-75", "auth75-o", "the OpenAPI client's aws_sigv4 block from config.json reads back", [sigv4Readback("us-west-1", "execute-api")]),
+  clientPut("AUTH-75", "setup: auth75-h exposes every tool", "auth75-h", { tools_to_execute: ["*"] }, [A.status(200)]),
+  clientPut("AUTH-75", "setup: auth75-s exposes every tool", "auth75-s", { tools_to_execute: ["*"] }, [A.status(200)]),
+  clientPut("AUTH-75", "setup: auth75-o exposes every tool", "auth75-o", { tools_to_execute: ["*"] }, [A.status(200)]),
+  execTool("AUTH-75", "execute auth75h-echo_tool: the per-call connection is signed", "auth75h-echo_tool", [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
+  getClient("AUTH-75", "auth75-s", "the SSE client is healthy after the edit", [clientState("healthy")], { pre: waitForClient("auth75-s", "c.state === 'healthy'", 160) }),
+  execTool("AUTH-75", "execute auth75s-echo_tool over SSE", "auth75s-echo_tool", [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
+  mockGet("AUTH-75", "auth75", "both clients' calls ran as the pod, every request signed for us-west-1/bedrock-agentcore", [callsIs("echo_tool", 2), identityCalls("pod", 2), sigv4Verified("AKIDCHAOSPOD", "us-west-1", "bedrock-agentcore")]),
+  execArgs("AUTH-75", "execute getPetById: the API call is signed", "auth75o-getPetById", { petId: "7" }, [A.status(200), toolContent(echoOf("GET", "/pets/7", "", ""))]),
+  mockGet("AUTH-75", "auth75o", "the API call was verified for us-west-1/execute-api", [sigv4Verified("AKIDCHAOSPOD", "us-west-1", "execute-api")]),
+  // Later sections share this Bifrost, and an anonymous tools/list there must not see these clients' tools.
+  deleteClient("AUTH-75", "auth75-h"), deleteClient("AUTH-75", "auth75-s"), deleteClient("AUTH-75", "auth75-o"),
+  request("AUTH-75", "teardown: no auth75 client is left", "GET", "/api/mcp/clients?search=auth75", { asserts: [A.status(200), A.custom("no client named auth75* is returned", ["pm.expect((pm.response.json().clients || []).filter(function (c) { return /^auth75/.test(c.config.client_id); }), 'body: ' + pm.response.text()).to.eql([]);"])] }),
+]);
+
+const awsFailCredentials = (id, count) => request(id, `setup: the Pod Identity endpoint answers the next ${count} credential fetches 500`, "POST", "/aws/fail-credentials", { base: CHAOS, noAuth: true, body: { count }, asserts: [A.status(200)] });
+const awsShortLife = (id) => request(id, "setup: the Pod Identity endpoint issues credentials that last 1 second, so every signed request fetches again", "POST", "/aws/credential-life", { base: CHAOS, noAuth: true, body: { seconds: 1 }, asserts: [A.status(200)] });
+const credentialFailures = (n) => A.custom(`credential_failures is ${n}`, [`pm.expect(pm.response.json().credential_failures, 'body: ' + pm.response.text()).to.equal(${n});`]);
+// AUTH76_STEPS runs one connected client through a tool call whose credential fetch fails once
+// (three fetches, the AWS SDK's attempts for one) and recovers, then one that keeps failing.
+// before is credential_failures when the steps start, failure the exact error the failing call answers.
+const AUTH76_STEPS = (client, tool, label, before, failure) => [
+  mockPost("AUTH-76", "auth76", "counters/reset", "setup: reset auth76's counters", {}),
+  awsFailCredentials("AUTH-76", 3),
+  execTool("AUTH-76", `${label}: a tool call whose credential fetch fails once is retried before anything is sent, and succeeds`, tool, [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
+  awsState("AUTH-76", `${label}: the three failed fetches were spent, and later fetches succeeded`, [credentialFailures(before + 3)]),
+  mockGet("AUTH-76", "auth76", `${label}: the tool call reached the server once, signed by the pod`, [callsIs("echo_tool", 1), identityCalls("pod", 1)]),
+  getClient("AUTH-76", client, `${label}: the client is still healthy`, [clientState("healthy")]),
+  awsFailCredentials("AUTH-76", 9),
+  execTool("AUTH-76", `${label}: a tool call whose credential fetch keeps failing fails with the fixed reason`, tool, [A.status(400), A.msgEquals(failure)]),
+  awsState("AUTH-76", `${label}: the failing call spent its nine fetches`, [credentialFailures(before + 12)]),
+  mockGet("AUTH-76", "auth76", `${label}: the failing call never reached the server`, [callsIs("echo_tool", 1)]),
+];
+const AUTH76 = folder("AUTH-76 aws_sigv4 credential fetch failing during a tool call", "Setup: a fleet server auth76 (echo_tool) accepting only SigV4 for eu-central-1/bedrock-agentcore, a region no other test signs for; a persistent HTTP and an SSE aws_sigv4 client on it. The fake AWS account issues credentials that last 1 second, so every signed request fetches credentials, and its Pod Identity endpoint fails a set number of fetches after the clients connect. Per-call clients fetch credentials while they connect, which AUTH-74 covers, so they are not driven here.", [
+  awsReset("AUTH-76"),
+  ...freshServer("AUTH-76", "auth76", ["echo_tool"]),
+  sigv4Auth("AUTH-76", "auth76", { region: "eu-central-1", service: "bedrock-agentcore" }),
+  awsShortLife("AUTH-76"),
+  createExpect("AUTH-76", "setup: create a persistent HTTP client", sigv4Client("auth76-s", "auth76s", "auth76", { region: "eu-central-1" }, { needs_session_stickiness: true }), [A.status(200)]),
+  createExpect("AUTH-76", "setup: create an SSE client", sseClient("auth76-e", "auth76e", "auth76", { auth_type: "aws_sigv4", aws_sigv4: { region: "eu-central-1" }, tools_to_execute: ["*"] }), [A.status(200)]),
+  ...AUTH76_STEPS("auth76-s", "auth76s-echo_tool", "HTTP", 0, "MCP tool call failed for auth76s-echo_tool: transport error: failed to send request: failed to send request: aws_sigv4: could not get AWS credentials for region eu-central-1 (ServiceUnavailable): mcp tool call failed"),
+  ...AUTH76_STEPS("auth76-e", "auth76e-echo_tool", "SSE", 12, "MCP tool call failed for auth76e-echo_tool: transport error: failed to send request: aws_sigv4: could not get AWS credentials for region eu-central-1 (ServiceUnavailable): mcp tool call failed"),
+  awsReset("AUTH-76"),
+  deleteClient("AUTH-76", "auth76-s"), deleteClient("AUTH-76", "auth76-e"),
+]);
+
+// AUTH70_CFG is a pre-registered client's oauth_config on auth70 with the given authorize_url, so only that URL varies.
+const AUTH70_CFG = (authorizeURL) => ({ oauth_config: { client_id: "C1", client_secret: "S1", authorize_url: authorizeURL, token_url: `${CHAOS}/s/auth70/as/token`, scopes: ["a"] } });
+const AUTH70_NO_CLIENT = (name) => request("AUTH-70", `no client ${name} was created`, "GET", `/api/mcp/clients?server=${name}`, { asserts: [A.status(200), A.custom("no client is returned", ["pm.expect(pm.response.json().clients, 'body: ' + pm.response.text()).to.eql([]);"])] });
+const AUTH70_BAD_SCHEME = "Failed to initiate OAuth flow: invalid authorize_url: authorize_url must be an http or https URL";
+const AUTH70 = folder("AUTH-70 authorize_url must be an http(s) URL", `Setup: ${ALLOWLIST_TEXT}; a fleet server auth70 (echo_tool, add_tool) as an OAuth protected resource whose authorization server knows client C1 with secret S1; OAuth clients created on it with oauth_config client_id C1, client_secret S1, the server's token URL and an authorize_url that is the server's own http URL (control), a literal https URL nothing fetches at create (control), a javascript: URL, a relative reference, and an https URL with no host; a fleet server auth70d whose authorization server knows C1 and publishes authorization_endpoint javascript:alert(1), with a discovery-only client and a client that supplies its own authorize_url but no token_url; a shared OAuth client auth70-u on auth70, completed, whose authorize_url an update tries to change to a javascript: URL.`, [
+  ...allowlistOn("AUTH-70"),
+  ...asServer("AUTH-70", "auth70", { clients: [{ client_id: "C1", client_secret: "S1" }] }),
+  createOAuth("AUTH-70", "control: an http authorize_url is accepted", oauthBody("auth70ok-c", "auth70ok", "auth70", AUTH70_CFG(`${CHAOS}/s/auth70/as/authorize`)), "auth70", [statusIs("pending_oauth")]),
+  createOAuth("AUTH-70", "control: an https authorize_url is accepted", oauthBody("auth70s-c", "auth70s", "auth70", AUTH70_CFG("https://as.example.com/authorize")), "auth70s", [statusIs("pending_oauth"),
+    A.custom("authorize_url is the https URL", ["var want = 'https://as.example.com/authorize?';", "pm.expect(String(pm.response.json().authorize_url).slice(0, want.length), 'body: ' + pm.response.text()).to.equal(want);"])]),
+  createExpect("AUTH-70", "a javascript: authorize_url is a 400", oauthBody("auth70js-c", "auth70js", "auth70", AUTH70_CFG("javascript:alert(document.domain)")), [A.status(400), A.msgStartsWith(AUTH70_BAD_SCHEME)]),
+  AUTH70_NO_CLIENT("auth70js-c"),
+  createExpect("AUTH-70", "a relative authorize_url is a 400", oauthBody("auth70rel-c", "auth70rel", "auth70", AUTH70_CFG("/s/auth70/as/authorize")), [A.status(400), A.msgStartsWith(AUTH70_BAD_SCHEME)]),
+  AUTH70_NO_CLIENT("auth70rel-c"),
+  createExpect("AUTH-70", "an https authorize_url with no host is a 400", oauthBody("auth70nh-c", "auth70nh", "auth70", AUTH70_CFG("https:///as/authorize")), [A.status(400), A.msgStartsWith("Failed to initiate OAuth flow: invalid authorize_url: authorize_url must include a host")]),
+  AUTH70_NO_CLIENT("auth70nh-c"),
+
+  ...asServer("AUTH-70", "auth70d", { clients: [{ client_id: "C1", client_secret: "S1" }], authorization_endpoint: "javascript:alert(1)" }),
+  createExpect("AUTH-70", "a discovered javascript: authorization_endpoint fails discovery with a 400", oauthBody("auth70d-c", "auth70d", "auth70d"), [A.status(400), A.msgStartsWith("Failed to initiate OAuth flow: OAuth discovery failed")]),
+  AUTH70_NO_CLIENT("auth70d-c"),
+  createOAuth("AUTH-70", "a supplied authorize_url overrides the discovered javascript: one, and the token URL is still discovered", oauthBody("auth70dt-c", "auth70dt", "auth70d", { oauth_config: { client_id: "C1", client_secret: "S1", authorize_url: `${CHAOS}/s/auth70d/as/authorize`, scopes: ["a"] } }), "auth70dt", [statusIs("pending_oauth"),
+    A.custom("authorize_url is the supplied one", ["var want = pm.variables.get('chaos_url') + '/s/auth70d/as/authorize?';", "pm.expect(String(pm.response.json().authorize_url).slice(0, want.length), 'body: ' + pm.response.text()).to.equal(want);"])]),
+
+  ...connectOAuth("AUTH-70", oauthBody("auth70-u", "auth70u", "auth70", AUTH70_CFG(`${CHAOS}/s/auth70/as/authorize`)), "auth70u", null, "the shared OAuth client"),
+  clientPut("AUTH-70", "an update to a javascript: authorize_url is a 400", "auth70-u", { oauth_config: { authorize_url: "javascript:alert(1)", client_secret: "S1" } }, [A.status(400), A.msgEquals("invalid authorize_url: authorize_url must be an http or https URL")]),
+  clientPost("AUTH-70", "reauthorize still sends the browser to the stored http authorize_url", "auth70-u", "reauthorize", [A.status(200), statusIs("pending_oauth"),
+    A.custom("authorize_url is the stored one", ["var want = pm.variables.get('chaos_url') + '/s/auth70/as/authorize?';", "pm.expect(String(pm.response.json().authorize_url).slice(0, want.length), 'body: ' + pm.response.text()).to.equal(want);"])]),
+  deleteClient("AUTH-70", "auth70-u"),
+  restoreConfig("AUTH-70"),
 ]);
 
 // ================================================================ PUD on 2026-07-28, upstream failures, Bifrost tokens and injected tools
@@ -12052,8 +13220,8 @@ const waitAcked = (names) => [
   "}",
   "poll(0);",
 ];
-const sdkNamesAre = (names) => sdkJSON(`the tools are exactly ${lit([...names].sort())}`, [`pm.expect((b.tools || []).map(function (t) { return t.name; }).sort(), BODY).to.eql(${lit([...names].sort())});`]);
-const modernCallOk = (prefix) => A.custom(`the result is not an error and its text starts ${lit(prefix)}`, [
+const sdkNamesAre = (names) => sdkJSON(`the tools are exactly ${displayLit([...names].sort())}`, [`pm.expect((b.tools || []).map(function (t) { return t.name; }).sort(), BODY).to.eql(${lit([...names].sort())});`]);
+const modernCallOk = (prefix) => A.custom(`the result is not an error and its text starts ${displayLit(prefix)}`, [
   "var r = pm.response.json().result || {};",
   "pm.expect(r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
   `pm.expect((((r.content || [])[0] || {}).text || '').indexOf(${lit(prefix)}), 'body: ' + pm.response.text()).to.equal(0);`,
@@ -12429,7 +13597,7 @@ const syncEndpoint = (id, p, vk, path, where) => {
   const send = (title, msg, asserts, pre = []) => rpc(id, `${where}: ${title}`, msg, { path, headers: [MCP_ACCEPT, vk], pre, asserts: [A.status(200), ...asserts] });
   return [
     send(`tools/list offers ${t("echo_tool")} and ${t("new_tool")}, not ${t("add_tool")}`, listMsg,
-      [A.custom(`${p}'s tools are exactly ${lit(SYNC_NEW.map(t))}`, [`pm.expect(${syncGwNames(p)}, 'body: ' + pm.response.text()).to.eql(${lit(SYNC_NEW.map(t))});`])], syncGwPoll(p, path)),
+      [A.custom(`${p}'s tools are exactly ${displayLit(SYNC_NEW.map(t))}`, [`pm.expect(${syncGwNames(p)}, 'body: ' + pm.response.text()).to.eql(${lit(SYNC_NEW.map(t))});`])], syncGwPoll(p, path)),
     send(`tools/call ${t("new_tool")} runs it`, call(t("new_tool"), { text: "hi" }), [gwTextIs(SYNC_CALL_TEXT("new_tool"))]),
     send(`tools/call ${t("add_tool")} is refused`, call(t("add_tool"), { text: "hi" }), [NOT_FOUND_TOOL(t("add_tool"))]),
   ];
@@ -12441,7 +13609,7 @@ const syncCodeMode = (id, p, cid, vk) => [
   request(id, "the client is switched to code mode", "PUT", `/api/mcp/client/${cid}`, { body: { is_code_mode_client: true }, asserts: [A.status(200)] }),
   execAs(id, `code mode: getToolDocs documents ${p}.new_tool`, "getToolDocs", [vk], [A.status(200), contentHas(`# Documentation for ${p}.new_tool tool`)], { args: { server: p, tool: "new_tool" } }),
   execAs(id, `code mode: getToolDocs does not know ${p}.add_tool`, "getToolDocs", [vk], [A.status(200), isError(), contentHas(`Tool 'add_tool' not found in server '${p}'`)], { args: { server: p, tool: "add_tool" } }),
-  execAs(id, `code mode: executeToolCode runs ${p}.new_tool`, "executeToolCode", [vk], [A.status(200), noIsError(), contentEquals(`Execution completed successfully.\nReturn value: ${lit(SYNC_CALL_TEXT("new_tool"))}`)], { args: { code: `result = ${p}.new_tool(text='hi')` } }),
+  execAs(id, `code mode: executeToolCode runs ${p}.new_tool`, "executeToolCode", [vk], [A.status(200), noIsError(), contentEquals(`Execution completed successfully.\nReturn value: ${JSON.stringify(SYNC_CALL_TEXT("new_tool"))}`)], { args: { code: `result = ${p}.new_tool(text='hi')` } }),
   execAs(id, `code mode: executeToolCode cannot call ${p}.add_tool`, "executeToolCode", [vk], [A.status(200), isError(), contentHas("has no .add_tool attribute")], { args: { code: `r = ${p}.add_tool(text='hi')` } }),
 ];
 
@@ -12514,7 +13682,7 @@ const syncCase = (id, row, way) => {
       execAs(id, `execute ${t("new_tool")} runs it`, t("new_tool"), [vk], [A.status(200), contentIs(SYNC_CALL_TEXT("new_tool"))]),
       execAs(id, `execute ${t("add_tool")} is refused`, t("add_tool"), [vk], [A.status(400), A.msgEquals(`tool '${t("add_tool")}' is not available or not permitted`)]),
       infChat(id, "the caller sends a chat completion", p, [A.status(200)], { headers: [vk] }),
-      llmCaptured(id, `the model was offered ${t("echo_tool")} and ${t("new_tool")}, not ${t("add_tool")}`, p, [reqCount(1), A.custom(`${p}'s tools in the request are exactly ${lit(SYNC_NEW.map(t))}`, [
+      llmCaptured(id, `the model was offered ${t("echo_tool")} and ${t("new_tool")}, not ${t("add_tool")}`, p, [reqCount(1), A.custom(`${p}'s tools in the request are exactly ${displayLit(SYNC_NEW.map(t))}`, [
         REQS,
         `pm.expect(((reqs[0] && reqs[0].tools) || []).filter(function (n) { return n.indexOf(${lit(p + "-")}) === 0; }).sort(), 'body: ' + pm.response.text()).to.eql(${lit(SYNC_NEW.map(t))});`,
       ])]),
@@ -12534,13 +13702,13 @@ const SYNC = SYNC_ROWS
 // ---------------------------------------------------------------- server_type_on_slug (SET-33..SET-35, EP-78..EP-82, PUD-91)
 // server_type_on_slug overrides is_code_mode_client on a client's own /mcp/<slug> only; /mcp, Virtual MCP slugs and
 // requests outside the gateway follow is_code_mode_client.
-const toolSetIs = (names) => A.custom(`tools/list names are ${lit([...names].sort())} in any order`, [
+const toolSetIs = (names) => A.custom(`tools/list names are ${displayLit([...names].sort())} in any order`, [
   "var names = pm.response.json().result.tools.map(function (t) { return t.name; }).sort();",
   `pm.expect(names, 'body: ' + pm.response.text()).to.eql(${lit([...names].sort())});`,
 ]);
 const codeModeAnd = (names) => toolSetIs([...CODE_MODE_TOOLS, ...names]);
 const execCode = (code) => call("executeToolCode", { code });
-const scriptRan = (contains) => A.custom(`the script ran${contains ? " and its result has " + lit(contains) : ""}`, [
+const scriptRan = (contains) => A.custom(`the script ran${contains ? " and its result has " + displayLit(contains) : ""}`, [
   "var r = pm.response.json().result;",
   "pm.expect(r, 'body: ' + pm.response.text()).to.be.an('object');",
   "pm.expect(r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
@@ -12613,7 +13781,7 @@ const SET34 = folder("SET-34 server_type_on_slug swaps the tools on the client's
 
 const EP78 = folder("EP-78 A code-mode client served directly on its own slug", `Setup: ${FLEET}, alpha a code-mode client with server_type_on_slug disabled; alpha and beta send instructions "A1" and "B1"; no credential (enforce_auth_on_inference off). gamma (echo) is registered the same way at the end, so the server-given name echo is ambiguous on /mcp.`, [
   ...slugFleet("EP-78", { is_code_mode_client: true, server_type_on_slug: "disabled" }, {}),
-  initialize("EP-78", "initialize on /mcp carries beta's block only", [instructionsEqual(block("beta", "B1"))]),
+  initialize("EP-78", "initialize on /mcp carries beta's block, then the pointer naming alpha", [instructionsEqual(`${block("beta", "B1")}\n\n${cmPointer(["alpha"])}`)]),
   initialize("EP-78", "initialize on /mcp/alpha carries alpha's block", [instructionsEqual(block("alpha", "A1"))], { path: "/mcp/alpha" }),
   list("EP-78", "/mcp lists the code-mode tools and beta", "/mcp", [], [A.status(200), codeModeAnd(["beta-echo"])]),
   list("EP-78", "/mcp/alpha lists alpha's tools directly", "/mcp/alpha", [], [A.status(200), toolSetIs(["alpha-add", "alpha-echo"])]),
@@ -12715,7 +13883,7 @@ const EP82 = folder("EP-82 LLM requests follow is_code_mode_client, not server_t
   ...slugFleet("EP-82", { is_code_mode_client: true, server_type_on_slug: "disabled" }, { server_type_on_slug: "enabled" }),
   llmScript("EP-82", "ep82", TEXT_OK),
   infChat("EP-82", "chat completion", "ep82", [A.status(200), chatContent("ok")]),
-  llmCaptured("EP-82", "the model is offered alpha through code mode and beta directly", "ep82", [reqCount(1), A.custom(`request 1 declares exactly ${lit([...CODE_MODE_TOOLS, "beta-echo"].sort())}`, [
+  llmCaptured("EP-82", "the model is offered alpha through code mode and beta directly", "ep82", [reqCount(1), A.custom(`request 1 declares exactly ${displayLit([...CODE_MODE_TOOLS, "beta-echo"].sort())}`, [
     REQS, `pm.expect((reqs[0] && reqs[0].tools || []).slice().sort(), 'body: ' + pm.response.text()).to.eql(${lit([...CODE_MODE_TOOLS, "beta-echo"].sort())});`,
   ])]),
   ...fleetTeardown("EP-82"),
@@ -12734,6 +13902,270 @@ const PUD91 = folder("PUD-91 A per-user client in code mode on its own slug only
   list("PUD-91", "VK-B's /mcp/pud91 offers pud91-connect only", "/mcp/pud91", [vkOf("pud91", "b")], [A.status(200), toolSetIs(["pud91-connect"])]),
   deleteClient("PUD-91", "pud91-h"),
   pudVKDelete("PUD-91", "pud91", "a"), pudVKDelete("PUD-91", "pud91", "b"),
+]);
+
+// ---------------------------------------------------------------- code mode catalogue (INF-84, INF-85, EP-87..EP-89, GOV-40, SET-36, SET-37, ADM-94, PUD-92)
+// A caller that reaches code mode servers is told about them up front: listToolFiles' description ends with the
+// catalogue (cmCatalogue) and the server instructions end with the pointer (cmPointer), on chat completions, Responses
+// and /mcp alike, each built from what that caller can reach.
+const cmClient = (id, server, tools, over = {}) => [
+  ...freshServer(id, server, tools),
+  createClient(id, httpClient(`${id.toLowerCase()}-${server}`, server, server, { tools_to_execute: ["*"], is_code_mode_client: true, ...over }), `setup: register ${server} as a code-mode client${over.description ? ` described ${displayLit(over.description)}` : " with no description"}`),
+];
+// reqCatalogue asserts that logged request i declares listToolFiles and its description ends with the catalogue of lines.
+const reqCatalogue = (i, lines) => A.custom(`request ${i + 1}: listToolFiles ends with the catalogue ${displayLit(lines)}`, [REQS, LIST_FILES_DESC, ...catalogueCheck(`listFilesDesc(reqs[${i}] && reqs[${i}].json.tools)`, lines)]);
+const reqSystemIs = (i, text, label) => A.custom(`request ${i + 1} opens with the system message ${label}`, [REQS, `pm.expect(reqs[${i}] && reqs[${i}].json.messages[0], 'request: ' + JSON.stringify(reqs[${i}] && reqs[${i}].json)).to.eql({ role: 'system', content: ${lit(text)} });`]);
+const reqInstructionsAre = (i, text, label) => A.custom(`request ${i + 1}'s instructions are ${label}`, [REQS, `pm.expect(reqs[${i}] && reqs[${i}].json.instructions, 'request: ' + JSON.stringify(reqs[${i}] && reqs[${i}].json)).to.equal(${lit(text)});`]);
+const reqToolSet = (i, names) => A.custom(`request ${i + 1} declares exactly ${displayLit([...names].sort())}`, [REQS, `pm.expect((reqs[${i}] && reqs[${i}].tools || []).slice().sort(), 'body: ' + pm.response.text()).to.eql(${lit([...names].sort())});`]);
+const vkKey = (v) => ({ key: "x-bf-vk", value: `{{${v}}}` });
+
+const INF84_DESC = "Notes and reminders for the INF-84 team";
+const INF84_ALL = [`cm: ${INF84_DESC}`, "cm2 (1 tool: echo)"];
+const INF84_AGG = `${block("alpha", "A1")}\n\n${cmPointer(["cm", "cm2"])}`;
+const INF84 = folder("INF-84 Code mode catalogue and pointer on chat and Responses", `Setup: ${LLM_TEXT}; alpha (echo, add, greet) registered as client alpha, per call, tools_to_execute ["*"], sending instructions "A1"; cm (echo, add) a code-mode client described ${displayLit(INF84_DESC)}; cm2 (echo) a code-mode client with no description. A chat, a streamed chat and a Responses request with no header, then a chat with x-bf-mcp-include-clients cm, a chat with alpha and a Responses request with cm2.`, [
+  ...freshServer("INF-84", "alpha", ["echo", "add", "greet"]),
+  setInstructions("INF-84", "alpha", "A1", "\"A1\""),
+  alphaClient("INF-84"),
+  ...cmClient("INF-84", "cm", ["echo", "add"], { description: INF84_DESC }),
+  ...cmClient("INF-84", "cm2", ["echo"]),
+  llmScript("INF-84", "inf84", TEXT_OK),
+  infChat("INF-84", "chat", "inf84", [A.status(200)]),
+  infChat("INF-84", "streamed chat", "inf84", [A.status(200), A.custom("the stream ends with [DONE]", ["pm.expect(pm.response.text().trim().slice(-12), 'stream').to.equal('data: [DONE]');"])], { body: { stream: true } }),
+  infResponses("INF-84", "Responses request", "inf84", [A.status(200)]),
+  infChat("INF-84", "chat with include-clients cm", "inf84", [A.status(200)], { headers: [inc("clients", "cm")] }),
+  infChat("INF-84", "chat with include-clients alpha", "inf84", [A.status(200)], { headers: [inc("clients", "alpha")] }),
+  infResponses("INF-84", "Responses request with include-clients cm2", "inf84", [A.status(200)], { headers: [inc("clients", "cm2")] }),
+  llmCaptured("INF-84", "each request names exactly the code mode servers it reaches, in listToolFiles and in the instructions", "inf84", [reqCount(6),
+    reqCatalogue(0, INF84_ALL), reqSystemIs(0, INF84_AGG, "alpha's block, then the pointer naming cm and cm2"),
+    reqCatalogue(1, INF84_ALL), reqSystemIs(1, INF84_AGG, "alpha's block, then the pointer naming cm and cm2"),
+    reqCatalogue(2, INF84_ALL), reqInstructionsAre(2, INF84_AGG, "alpha's block, then the pointer naming cm and cm2"),
+    reqToolSet(3, CODE_MODE_TOOLS), reqCatalogue(3, [`cm: ${INF84_DESC}`]), reqSystemIs(3, cmPointer(["cm"]), "the pointer naming cm only"),
+    reqToolSet(4, ALPHA3), reqSystemIs(4, block("alpha", "A1"), "alpha's block only, no pointer"),
+    reqToolSet(5, CODE_MODE_TOOLS), reqCatalogue(5, ["cm2 (1 tool: echo)"]), reqInstructionsAre(5, cmPointer(["cm2"]), "the pointer naming cm2 only"),
+  ]),
+  deleteClient("INF-84", "inf-84-cm2"),
+  deleteClient("INF-84", "inf-84-cm"),
+  deleteClient("INF-84", "inf-84-alpha"),
+]);
+
+const EP87_DESC = "Notes and reminders for the EP-87 team";
+const EP87_ALL = [`cm: ${EP87_DESC}`, "cm2 (1 tool: echo)"];
+const EP87 = folder("EP-87 Code mode catalogue and pointer on /mcp", `Setup: alpha (echo, add) registered as client alpha, per call, tools_to_execute ["*"], sending instructions "A1"; cm (echo, add) a code-mode client described ${displayLit(EP87_DESC)}; cm2 (echo) a code-mode client with no description; an anonymous caller (enforce_auth_on_inference off). initialize and tools/list on /mcp with no header, with x-bf-mcp-include-clients cm and with alpha, and on cm2's own slug /mcp/cm2.`, [
+  ...freshServer("EP-87", "alpha", ["echo", "add"]),
+  setInstructions("EP-87", "alpha", "A1", "\"A1\""),
+  createClient("EP-87", httpClient("ep-87-alpha", "alpha", "alpha", { tools_to_execute: ["*"] }), "setup: register client alpha"),
+  ...cmClient("EP-87", "cm", ["echo", "add"], { description: EP87_DESC }),
+  ...cmClient("EP-87", "cm2", ["echo"]),
+  initialize("EP-87", "initialize", [instructionsEqual(`${block("alpha", "A1")}\n\n${cmPointer(["cm", "cm2"])}`, "alpha's block, then the pointer naming cm and cm2")]),
+  list("EP-87", "tools/list", "/mcp", [], [A.status(200), codeModeAnd(["alpha-add", "alpha-echo"]), mcpCatalogue(EP87_ALL)]),
+  initialize("EP-87", "initialize with include-clients cm", [instructionsEqual(cmPointer(["cm"]), "the pointer naming cm only")], { headers: [MCP_ACCEPT, inc("clients", "cm")] }),
+  list("EP-87", "tools/list with include-clients cm", "/mcp", [inc("clients", "cm")], [A.status(200), toolSetIs(CODE_MODE_TOOLS), mcpCatalogue([`cm: ${EP87_DESC}`])]),
+  initialize("EP-87", "initialize with include-clients alpha", [instructionsEqual(block("alpha", "A1"), "alpha's block only, no pointer")], { headers: [MCP_ACCEPT, inc("clients", "alpha")] }),
+  list("EP-87", "tools/list with include-clients alpha", "/mcp", [inc("clients", "alpha")], [A.status(200), toolSetIs(["alpha-add", "alpha-echo"])]),
+  initialize("EP-87", "initialize on /mcp/cm2", [instructionsEqual(cmPointer(["cm2"]), "the pointer naming cm2 only")], { path: "/mcp/cm2" }),
+  list("EP-87", "tools/list on /mcp/cm2", "/mcp/cm2", [], [A.status(200), toolSetIs(CODE_MODE_TOOLS), mcpCatalogue(["cm2 (1 tool: echo)"])]),
+  deleteClient("EP-87", "ep-87-cm2"),
+  deleteClient("EP-87", "ep-87-cm"),
+  deleteClient("EP-87", "ep-87-alpha"),
+]);
+
+const GOV40_DESC = "Second server for the GOV-40 team";
+const GOV40 = folder("GOV-40 Code mode catalogue scoped to the VK", `Setup: ${LLM_TEXT}; cm (echo, add) a code-mode client with no description; cm2 (echo) a code-mode client described ${displayLit(GOV40_DESC)}; no other client; a VK granted the openai provider and cm ["echo"], then switched to cm2 ["*"]; enforce_auth_on_inference off, so a request with no VK reaches both.`, [
+  ...cmClient("GOV-40", "cm", ["echo", "add"]),
+  ...cmClient("GOV-40", "cm2", ["echo"], { description: GOV40_DESC }),
+  govVK("GOV-40", [{ mcp_client_name: "cm", tools_to_execute: ["echo"] }]),
+  llmScript("GOV-40", "gov40", TEXT_OK),
+  infChat("GOV-40", "control: chat with no VK", "gov40", [A.status(200)]),
+  infChat("GOV-40", "chat with the VK", "gov40", [A.status(200)], vkUse("gov40_vk")),
+  infResponses("GOV-40", "Responses request with the VK", "gov40", [A.status(200)], vkUse("gov40_vk")),
+  initialize("GOV-40", "/mcp initialize with the VK", [instructionsEqual(cmPointer(["cm"]), "the pointer naming cm only")], { headers: [MCP_ACCEPT, vkKey("gov40_vk")] }),
+  list("GOV-40", "/mcp tools/list with the VK", "/mcp", [vkKey("gov40_vk")], [A.status(200), toolSetIs(CODE_MODE_TOOLS), mcpCatalogue(["cm (1 tool: echo)"])]),
+  request("GOV-40", "switch the VK's grant to cm2 [\"*\"]", "PUT", "/api/governance/virtual-keys/{{gov40_vk_id}}", { body: { mcp_configs: [{ mcp_client_name: "cm2", tools_to_execute: ["*"] }] }, asserts: [A.status(200)] }),
+  infChat("GOV-40", "chat with the VK after the switch", "gov40", [A.status(200)], vkUse("gov40_vk")),
+  initialize("GOV-40", "/mcp initialize with the VK after the switch", [instructionsEqual(cmPointer(["cm2"]), "the pointer naming cm2 only")], { headers: [MCP_ACCEPT, vkKey("gov40_vk")] }),
+  list("GOV-40", "/mcp tools/list with the VK after the switch", "/mcp", [vkKey("gov40_vk")], [A.status(200), toolSetIs(CODE_MODE_TOOLS), mcpCatalogue([`cm2: ${GOV40_DESC}`])]),
+  llmCaptured("GOV-40", "no VK names both servers; the VK names only the server and tools it is granted", "gov40", [reqCount(4),
+    reqCatalogue(0, ["cm (2 tools: add, echo)", `cm2: ${GOV40_DESC}`]), reqSystemIs(0, cmPointer(["cm", "cm2"]), "the pointer naming cm and cm2"),
+    reqCatalogue(1, ["cm (1 tool: echo)"]), reqSystemIs(1, cmPointer(["cm"]), "the pointer naming cm only"),
+    reqCatalogue(2, ["cm (1 tool: echo)"]), reqInstructionsAre(2, cmPointer(["cm"]), "the pointer naming cm only"),
+    reqCatalogue(3, [`cm2: ${GOV40_DESC}`]), reqSystemIs(3, cmPointer(["cm2"]), "the pointer naming cm2 only"),
+  ]),
+  vkDelete("GOV-40", "teardown: delete the VK", "gov40_vk"),
+  deleteClient("GOV-40", "gov-40-cm2"),
+  deleteClient("GOV-40", "gov-40-cm"),
+]);
+
+const SET36_BOOT = "SET-36 boot description";
+const SET36 = folder("SET-36 Client description is stored, read back, edited and cleared live", `Setup: ${LLM_TEXT}; cm (echo, add) created as a code-mode client described "  SET-36 first  " (surrounding spaces); then its description is changed to "SET-36 second", left out of an update, and cleared with "", with no restart. The runner's config.json declares set36_d, described ${displayLit(SET36_BOOT)}, with tools_to_execute [] on fleet server set36, which nothing serves.`, [
+  ...cmClient("SET-36", "cm", ["echo", "add"], { description: "  SET-36 first  " }),
+  getClient("SET-36", "set-36-cm", "the description reads back trimmed", [clientField("config.description", "SET-36 first")]),
+  llmScript("SET-36", "set36", TEXT_OK),
+  infChat("SET-36", "chat", "set36", [A.status(200)]),
+  list("SET-36", "/mcp tools/list", "/mcp", [], [A.status(200), mcpCatalogue(["cm: SET-36 first"])]),
+  request("SET-36", "change the description to \"SET-36 second\"", "PUT", "/api/mcp/client/set-36-cm", { body: { description: "SET-36 second" }, asserts: [A.status(200)] }),
+  getClient("SET-36", "set-36-cm", "the new description reads back", [clientField("config.description", "SET-36 second")]),
+  infChat("SET-36", "chat after the change", "set36", [A.status(200)]),
+  list("SET-36", "/mcp tools/list after the change", "/mcp", [], [A.status(200), mcpCatalogue(["cm: SET-36 second"])]),
+  request("SET-36", "an update that leaves description out", "PUT", "/api/mcp/client/set-36-cm", { body: { tools_to_auto_execute: ["echo"] }, asserts: [A.status(200)] }),
+  getClient("SET-36", "set-36-cm", "the description is kept", [clientField("config.description", "SET-36 second")]),
+  request("SET-36", "clear the description with \"\"", "PUT", "/api/mcp/client/set-36-cm", { body: { description: "" }, asserts: [A.status(200)] }),
+  getClient("SET-36", "set-36-cm", "there is no description", [A.custom("config has no description", ["pm.expect(pm.response.json().clients[0].config.description || '', 'body: ' + pm.response.text()).to.equal('');"])]),
+  infChat("SET-36", "chat after clearing", "set36", [A.status(200)]),
+  list("SET-36", "/mcp tools/list after clearing", "/mcp", [], [A.status(200), mcpCatalogue(["cm (2 tools: add, echo)"])]),
+  llmCaptured("SET-36", "each chat's catalogue carries the description current at the time", "set36", [reqCount(3),
+    reqCatalogue(0, ["cm: SET-36 first"]), reqCatalogue(1, ["cm: SET-36 second"]), reqCatalogue(2, ["cm (2 tools: add, echo)"]),
+  ]),
+  getClient("SET-36", "set36-d", "the config.json client reads back its description", [clientField("config.description", SET36_BOOT)]),
+  deleteClient("SET-36", "set-36-cm"),
+]);
+
+// ADM-94 creates its invalid clients on a port nothing listens on: they are refused before any dial.
+const ADM94_LINE = "description must be a single line without control characters";
+const ADM94 = folder("ADM-94 Client description validation", "Setup: dashboard auth on, admin credentials; fleet server adm94 (echo) for the client that is created, described with 200 \"é\" (200 characters, 400 bytes), then updated, and for a second client adm94_n, created with a description wrapped in newlines and deleted.", [
+  ...[["201 \"x\"", "x".repeat(201), "description must be at most 200 characters, got 201"],
+    ["201 \"é\" (characters, not bytes, are counted)", "é".repeat(201), "description must be at most 200 characters, got 201"],
+    ["a newline", "line one\nline two", ADM94_LINE],
+    ["a tab", "tab\there", ADM94_LINE],
+    ["U+2028", "line one line two", ADM94_LINE]].map(([label, description, msg]) =>
+    request("ADM-94", `create with a description holding ${label} is rejected`, "POST", "/api/mcp/client", { body: clientBody({ name: "adm94_bad", description }), asserts: [A.status(400), A.msgEquals(msg)] })),
+  ...freshServer("ADM-94", "adm94", ["echo"]),
+  createClient("ADM-94", httpClient("adm94-c", "adm94", "adm94", { tools_to_execute: ["*"], description: "é".repeat(200) }), "setup: create client adm94 described with 200 \"é\""),
+  getClient("ADM-94", "adm94-c", "200 \"é\" reads back whole", [clientField("config.description", "é".repeat(200))]),
+  request("ADM-94", "an update to 201 \"x\" is rejected", "PUT", "/api/mcp/client/adm94-c", { body: { description: "x".repeat(201) }, asserts: [A.status(400), A.msgEquals("description must be at most 200 characters, got 201")] }),
+  request("ADM-94", "an update holding \\r\\n is rejected", "PUT", "/api/mcp/client/adm94-c", { body: { description: "a\r\nb" }, asserts: [A.status(400), A.msgEquals(ADM94_LINE)] }),
+  getClient("ADM-94", "adm94-c", "the rejected updates left the description as it was", [clientField("config.description", "é".repeat(200))]),
+  request("ADM-94", "an update to 200 \"x\" between spaces is accepted", "PUT", "/api/mcp/client/adm94-c", { body: { description: ` ${"x".repeat(200)} ` }, asserts: [A.status(200)] }),
+  getClient("ADM-94", "adm94-c", "it reads back trimmed", [clientField("config.description", "x".repeat(200))]),
+  request("ADM-94", "an update to 201 \"x\" between spaces is rejected", "PUT", "/api/mcp/client/adm94-c", { body: { description: ` ${"x".repeat(201)} ` }, asserts: [A.status(400), A.msgEquals("description must be at most 200 characters, got 201")] }),
+  request("ADM-94", "an update to 200 \"y\" between a leading and a trailing newline is accepted", "PUT", "/api/mcp/client/adm94-c", { body: { description: `\n${"y".repeat(200)}\n` }, asserts: [A.status(200)] }),
+  getClient("ADM-94", "adm94-c", "it reads back without the newlines", [clientField("config.description", "y".repeat(200))]),
+  request("ADM-94", "a create with 200 \"z\" between a leading and a trailing newline is accepted", "POST", "/api/mcp/client", { body: httpClient("adm94-n", "adm94_n", "adm94", { tools_to_execute: ["*"], description: `\n${"z".repeat(200)}\n` }), asserts: [A.status(200)] }),
+  getClient("ADM-94", "adm94-n", "it reads back without the newlines", [clientField("config.description", "z".repeat(200))]),
+  deleteClient("ADM-94", "adm94-n"),
+  request("ADM-94", "a create with 201 \"x\" between spaces is rejected", "POST", "/api/mcp/client", { body: clientBody({ name: "adm94_bad", description: ` ${"x".repeat(201)} ` }), asserts: [A.status(400), A.msgEquals("description must be at most 200 characters, got 201")] }),
+  request("ADM-94", "an update to spaces only is accepted", "PUT", "/api/mcp/client/adm94-c", { body: { description: "   " }, asserts: [A.status(200)] }),
+  getClient("ADM-94", "adm94-c", "it clears the description", [A.custom("config has no description", ["pm.expect(pm.response.json().clients[0].config.description || '', 'body: ' + pm.response.text()).to.equal('');"])]),
+  deleteClient("ADM-94", "adm94-c"),
+]);
+
+// POINTER_HEAD opens the pointer line; noPointer and reqNoPointer check an answer or a logged request names no code mode server.
+const POINTER_HEAD = "MCP servers available through code mode";
+const noPointer = () => A.custom("the instructions carry no code mode pointer", [`pm.expect(String((pm.response.json().result || {}).instructions || ''), 'body: ' + pm.response.text()).to.not.include(${lit(POINTER_HEAD)});`]);
+const reqNoPointer = (i) => A.custom(`request ${i + 1} carries no code mode pointer`, [REQS, `pm.expect(JSON.stringify(reqs[${i}] && reqs[${i}].json), 'request').to.not.include(${lit(POINTER_HEAD)});`]);
+// cmNarrowFleet is the fleet the include-tools tests narrow: alpha direct, cm with no description, cm2 described desc.
+const cmNarrowFleet = (id, desc) => [
+  ...freshServer(id, "alpha", ["echo", "add"]),
+  setInstructions(id, "alpha", "A1", "\"A1\""),
+  alphaClient(id),
+  ...cmClient(id, "cm", ["echo", "add", "greet"]),
+  ...cmClient(id, "cm2", ["echo"], { description: desc }),
+];
+const CM_NARROW_TEXT = (desc) => `alpha (echo, add) registered as client alpha, per call, tools_to_execute ["*"], sending instructions "A1"; cm (echo, add, greet) a code-mode client with no description; cm2 (echo) a code-mode client described ${displayLit(desc)}`;
+const cmNarrowTeardown = (id) => ["cm2", "cm", "alpha"].map((c) => deleteClient(id, `${id.toLowerCase()}-${c}`));
+
+const INF85_DESC = "Notes for the INF-85 team";
+const INF85_ALL = ["cm (3 tools: add, echo, greet)", `cm2: ${INF85_DESC}`];
+const INF85 = folder("INF-85 Code mode catalogue follows x-bf-mcp-include-tools on chat and Responses", `Setup: ${LLM_TEXT}; ${CM_NARROW_TEXT(INF85_DESC)}. A chat with no header, then chats with x-bf-mcp-include-tools cm-echo, cm-echo,cm-greet, cm-*,cm2-echo and alpha-echo, and a Responses request with cm2-echo. A server with no description is counted by the tools the request keeps.`, [
+  ...cmNarrowFleet("INF-85", INF85_DESC),
+  llmScript("INF-85", "inf85", TEXT_OK),
+  infChat("INF-85", "control: chat with no header", "inf85", [A.status(200)]),
+  infChat("INF-85", "chat with include-tools cm-echo", "inf85", [A.status(200)], { headers: [inc("tools", "cm-echo")] }),
+  infChat("INF-85", "chat with include-tools cm-echo,cm-greet", "inf85", [A.status(200)], { headers: [inc("tools", "cm-echo,cm-greet")] }),
+  infChat("INF-85", "chat with include-tools cm-*,cm2-echo", "inf85", [A.status(200)], { headers: [inc("tools", "cm-*,cm2-echo")] }),
+  infChat("INF-85", "chat with include-tools alpha-echo", "inf85", [A.status(200)], { headers: [inc("tools", "alpha-echo")] }),
+  infResponses("INF-85", "Responses request with include-tools cm2-echo", "inf85", [A.status(200)], { headers: [inc("tools", "cm2-echo")] }),
+  llmCaptured("INF-85", "each request's catalogue and pointer name only the servers and tools its include-tools keeps", "inf85", [reqCount(6),
+    reqToolSet(0, [...CODE_MODE_TOOLS, "alpha-add", "alpha-echo"]), reqCatalogue(0, INF85_ALL), reqSystemIs(0, `${block("alpha", "A1")}\n\n${cmPointer(["cm", "cm2"])}`, "alpha's block, then the pointer naming cm and cm2"),
+    reqToolSet(1, CODE_MODE_TOOLS), reqCatalogue(1, ["cm (1 tool: echo)"]), reqSystemIs(1, cmPointer(["cm"]), "the pointer naming cm only"),
+    reqToolSet(2, CODE_MODE_TOOLS), reqCatalogue(2, ["cm (2 tools: echo, greet)"]), reqSystemIs(2, cmPointer(["cm"]), "the pointer naming cm only"),
+    reqToolSet(3, CODE_MODE_TOOLS), reqCatalogue(3, INF85_ALL), reqSystemIs(3, cmPointer(["cm", "cm2"]), "the pointer naming cm and cm2"),
+    reqToolSet(4, ["alpha-echo"]), reqSystemIs(4, block("alpha", "A1"), "alpha's block only, no pointer"), reqNoPointer(4),
+    reqToolSet(5, CODE_MODE_TOOLS), reqCatalogue(5, [`cm2: ${INF85_DESC}`]), reqInstructionsAre(5, cmPointer(["cm2"]), "the pointer naming cm2 only"),
+  ]),
+  ...cmNarrowTeardown("INF-85"),
+]);
+
+const EP88_DESC = "Notes for the EP-88 team";
+const EP88 = folder("EP-88 Code mode catalogue follows x-bf-mcp-include-tools on /mcp", `Setup: ${CM_NARROW_TEXT(EP88_DESC)}; an anonymous caller (enforce_auth_on_inference off). initialize and tools/list on /mcp with x-bf-mcp-include-tools cm-echo, cm-echo,cm-greet, cm-*,cm2-echo and alpha-echo. A server with no description is counted by the tools the request keeps.`, [
+  ...cmNarrowFleet("EP-88", EP88_DESC),
+  ...[["cm-echo", ["cm (1 tool: echo)"], ["cm"]],
+    ["cm-echo,cm-greet", ["cm (2 tools: echo, greet)"], ["cm"]],
+    ["cm-*,cm2-echo", ["cm (3 tools: add, echo, greet)", `cm2: ${EP88_DESC}`], ["cm", "cm2"]]].flatMap(([tools, lines, names]) => [
+    initialize("EP-88", `initialize with include-tools ${tools}`, [instructionsEqual(cmPointer(names), `the pointer naming ${names.join(" and ")} only`)], { headers: [MCP_ACCEPT, inc("tools", tools)] }),
+    list("EP-88", `tools/list with include-tools ${tools}`, "/mcp", [inc("tools", tools)], [A.status(200), toolSetIs(CODE_MODE_TOOLS), mcpCatalogue(lines)]),
+  ]),
+  initialize("EP-88", "initialize with include-tools alpha-echo", [instructionsEqual(block("alpha", "A1"), "alpha's block only"), noPointer()], { headers: [MCP_ACCEPT, inc("tools", "alpha-echo")] }),
+  list("EP-88", "tools/list with include-tools alpha-echo", "/mcp", [inc("tools", "alpha-echo")], [A.status(200), toolSetIs(["alpha-echo"])]),
+  ...cmNarrowTeardown("EP-88"),
+]);
+
+const EP89_DESC = "Notes for the EP-89 team";
+const EP89 = folder("EP-89 Code mode catalogue and pointer on a Virtual MCP slug", `Setup: alpha (echo, add) registered as client alpha, per call, tools_to_execute ["*"], sending instructions "A1"; cm (echo, add) a code-mode client described ${displayLit(EP89_DESC)}; cm2 (echo) a code-mode client with no description; a VK with no mcp_configs, attached to the virtual MCP "cmteam" (slug cmteam) over alpha ["echo"] and cm ["*"], which is then changed to alpha ["echo"] and cm2 ["*"]; enforce_auth_on_inference off.`, [
+  ...freshServer("EP-89", "alpha", ["echo", "add"]),
+  setInstructions("EP-89", "alpha", "A1", "\"A1\""),
+  createClient("EP-89", httpClient("ep-89-alpha", "alpha", "alpha", { tools_to_execute: ["*"] }), "setup: register client alpha"),
+  ...cmClient("EP-89", "cm", ["echo", "add"], { description: EP89_DESC }),
+  ...cmClient("EP-89", "cm2", ["echo"]),
+  vkCreate("EP-89", "setup: create a VK with no mcp_configs", { name: "EP-89 key" }, "ep89_vk"),
+  request("EP-89", "setup: create the virtual MCP cmteam over alpha's echo and every tool of cm", "POST", "/api/mcp/virtual-mcps", {
+    body: { name: "cmteam", tools: [{ mcp_client_id: "ep-89-alpha", tool_names: ["echo"] }, { mcp_client_id: "ep-89-cm", tool_names: ["*"] }] },
+    asserts: [A.status(201)], extraTests: ["pm.collectionVariables.set('ep89_vmcp', pm.response.json().virtual_mcp.id);"],
+  }),
+  request("EP-89", "setup: attach cmteam to the VK", "POST", "/api/mcp/virtual-mcps/{{ep89_vmcp}}/virtual-keys/{{ep89_vk_id}}", { asserts: [A.status(200)] }),
+  initialize("EP-89", "control: an anonymous initialize on /mcp names cm and cm2", [instructionsEqual(`${block("alpha", "A1")}\n\n${cmPointer(["cm", "cm2"])}`, "alpha's block, then the pointer naming cm and cm2")]),
+  list("EP-89", "control: an anonymous tools/list on /mcp lists cm and cm2", "/mcp", [], [A.status(200), codeModeAnd(["alpha-add", "alpha-echo"]), mcpCatalogue([`cm: ${EP89_DESC}`, "cm2 (1 tool: echo)"])]),
+  initialize("EP-89", "initialize on /mcp/cmteam with the VK", [instructionsEqual(`${block("alpha", "A1")}\n\n${cmPointer(["cm"])}`, "alpha's block, then the pointer naming cm only")], { path: "/mcp/cmteam", headers: [MCP_ACCEPT, vkKey("ep89_vk")] }),
+  list("EP-89", "tools/list on /mcp/cmteam with the VK", "/mcp/cmteam", [vkKey("ep89_vk")], [A.status(200), codeModeAnd(["alpha-echo"]), mcpCatalogue([`cm: ${EP89_DESC}`])]),
+  request("EP-89", "change cmteam to alpha's echo and every tool of cm2", "PUT", "/api/mcp/virtual-mcps/{{ep89_vmcp}}", { body: { tools: [{ mcp_client_id: "ep-89-alpha", tool_names: ["echo"] }, { mcp_client_id: "ep-89-cm2", tool_names: ["*"] }] }, asserts: [A.status(200)] }),
+  initialize("EP-89", "initialize on /mcp/cmteam after the change", [instructionsEqual(`${block("alpha", "A1")}\n\n${cmPointer(["cm2"])}`, "alpha's block, then the pointer naming cm2 only")], { path: "/mcp/cmteam", headers: [MCP_ACCEPT, vkKey("ep89_vk")] }),
+  list("EP-89", "tools/list on /mcp/cmteam after the change", "/mcp/cmteam", [vkKey("ep89_vk")], [A.status(200), codeModeAnd(["alpha-echo"]), mcpCatalogue(["cm2 (1 tool: echo)"])]),
+  request("EP-89", "teardown: delete the virtual MCP cmteam", "DELETE", "/api/mcp/virtual-mcps/{{ep89_vmcp}}", { asserts: [A.status(200)] }),
+  vkDelete("EP-89", "teardown: delete the VK", "ep89_vk"),
+  deleteClient("EP-89", "ep-89-cm2"),
+  deleteClient("EP-89", "ep-89-cm"),
+  deleteClient("EP-89", "ep-89-alpha"),
+]);
+
+// set37_c is declared in the runner's config.json; it dials fleet server set37, which only this test creates, so until
+// then it has no tools and no catalogue or pointer names it. The test narrows to it with include-clients, so a client
+// another test left behind cannot change what it reads, and deletes it at the end.
+const SET37_BOOT = "SET-37 boot description";
+const SET37 = folder("SET-37 A config.json code-mode client's description reaches the catalogue", `Setup: ${LLM_TEXT}; the runner's config.json declares set37_c, a code-mode client described ${displayLit(SET37_BOOT)}, with tools_to_execute ["*"] and tool_sync_interval "5s", on fleet server set37, which this test creates (echo_tool, add_tool); each request narrows to it with x-bf-mcp-include-clients set37_c; set37_c is deleted at the end.`, [
+  ...freshServer("SET-37", "set37", ["echo_tool", "add_tool"]),
+  getClient("SET-37", "set37-c", "set37_c syncs its tools and reads back its description", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool"]), clientField("config.description", SET37_BOOT), clientField("config.is_code_mode_client", true)], { pre: pollClientTools("set37-c", 2, 30) }),
+  initialize("SET-37", "/mcp initialize", [instructionsEqual(cmPointer(["set37_c"]), "the pointer naming set37_c")], { headers: [MCP_ACCEPT, inc("clients", "set37_c")] }),
+  list("SET-37", "/mcp tools/list", "/mcp", [inc("clients", "set37_c")], [A.status(200), toolSetIs(CODE_MODE_TOOLS), mcpCatalogue([`set37_c: ${SET37_BOOT}`])]),
+  llmScript("SET-37", "set37", TEXT_OK),
+  infChat("SET-37", "chat", "set37", [A.status(200)], { headers: [inc("clients", "set37_c")] }),
+  llmCaptured("SET-37", "the chat's catalogue carries the config.json description", "set37", [reqCount(1),
+    reqToolSet(0, CODE_MODE_TOOLS), reqCatalogue(0, [`set37_c: ${SET37_BOOT}`]), reqSystemIs(0, cmPointer(["set37_c"]), "the pointer naming set37_c"),
+  ]),
+  deleteClient("SET-37", "set37-c"),
+]);
+
+const PUD92 = folder("PUD-92 Code mode catalogue for a per-user discovery client", `Setup: ${HDOOR_TEXT("pud92")}, also a code-mode client with no description; carol sees echo_tool and notes_tool; ${LLM_TEXT}; VK-A signed in with key-a, VK-C signed in as carol, VK-B never signs in. Each caller's catalogue counts its own discovered tools.`, [
+  ...hdoor("PUD-92", "pud92", { over: { is_code_mode_client: true } }),
+  overlay("PUD-92", "pud92", "carol", ["echo_tool", "notes_tool"]),
+  pudVK("PUD-92", "pud92", "a"), pudVK("PUD-92", "pud92", "b"), pudVK("PUD-92", "pud92", "c"),
+  ...signInH("PUD-92", "pud92", "a"),
+  ...signInH("PUD-92", "pud92", "c", "carol"),
+  initialize("PUD-92", "VK-A's initialize carries the pointer naming pud92", [instructionsEqual(cmPointer(["pud92"]))], { headers: [MCP_ACCEPT, vkOf("pud92", "a")] }),
+  gwList("PUD-92", "VK-A's gw-list is the code-mode tools, with key-a's tools in the catalogue", [vkOf("pud92", "a")], CODE_MODE_TOOLS, [mcpCatalogue(["pud92 (2 tools: add_tool, echo_tool)"])]),
+  initialize("PUD-92", "VK-C's initialize carries the pointer naming pud92", [instructionsEqual(cmPointer(["pud92"]))], { headers: [MCP_ACCEPT, vkOf("pud92", "c")] }),
+  gwList("PUD-92", "VK-C's gw-list is the code-mode tools, with carol's tools in the catalogue", [vkOf("pud92", "c")], CODE_MODE_TOOLS, [mcpCatalogue(["pud92 (2 tools: echo_tool, notes_tool)"])]),
+  initialize("PUD-92", "VK-B's initialize names no code mode server", [noPointer()], { headers: [MCP_ACCEPT, vkOf("pud92", "b")] }),
+  gwList("PUD-92", "VK-B's gw-list is pud92-connect only", [vkOf("pud92", "b")], ["pud92-connect"]),
+  llmScript("PUD-92", "pud92", TEXT_OK),
+  infChat("PUD-92", "VK-A's chat", "pud92", [A.status(200)], { headers: [vkOf("pud92", "a")] }),
+  infChat("PUD-92", "VK-C's chat", "pud92", [A.status(200)], { headers: [vkOf("pud92", "c")] }),
+  infChat("PUD-92", "VK-B's chat", "pud92", [A.status(200)], { headers: [vkOf("pud92", "b")] }),
+  llmCaptured("PUD-92", "each caller's chat names pud92 with its own tools, and VK-B's names no server", "pud92", [reqCount(3),
+    reqToolSet(0, CODE_MODE_TOOLS), reqCatalogue(0, ["pud92 (2 tools: add_tool, echo_tool)"]), reqSystemIs(0, cmPointer(["pud92"]), "the pointer naming pud92"),
+    reqToolSet(1, CODE_MODE_TOOLS), reqCatalogue(1, ["pud92 (2 tools: echo_tool, notes_tool)"]), reqSystemIs(1, cmPointer(["pud92"]), "the pointer naming pud92"),
+    reqToolSet(2, ["pud92-connect"]), reqNoPointer(2),
+  ]),
+  deleteClient("PUD-92", "pud92-h"),
+  pudVKDelete("PUD-92", "pud92", "a"), pudVKDelete("PUD-92", "pud92", "b"), pudVKDelete("PUD-92", "pud92", "c"),
 ]);
 
 // ================================================================ BMC: Bifrost MCP on /v1/mcp
@@ -12991,7 +14423,7 @@ const WARP_TEXT = `Warp on (feature flag on by default), configured on openai/mo
 // Enabled Warp needs an embedding model, which in turn needs the vector store the runner boots (chromem, in memory).
 // writes are the kinds of change the test allows Warp (management_writes); none is reads only, the default.
 const warpConfigBody = (writes) => [
-  `pm.variables.set('warp_config_body', JSON.stringify({ enabled: true, provider: 'openai', model: 'mock-model', api_key_id: '', embedding_provider: 'openai', embedding_model: 'text-embedding-3-small', embedding_dimension: 1536, management_writes: ${JSON.stringify(writes)} }));`,
+  `pm.variables.set('warp_config_body', JSON.stringify({ enabled: true, provider: 'openai', model: 'mock-model', api_key_id: '', embedding_provider: 'openai', embedding_model: 'text-embedding-3-small', embedding_dimension: 1536, management_writes: ${lit(writes)} }));`,
 ];
 const WMG_ALL_KINDS = ["create", "update", "delete", "action"];
 // Saving the Warp config is admin-only. The admin's Basic credentials, which every request carries, authenticate but do
@@ -13050,7 +14482,7 @@ const foldersNamed = (id, title, name, n, v) => request(id, title, "GET", "/api/
 const SENT = (i) => `var sent = JSON.stringify((reqs[${i}] || {}).json || {});`;
 const declares = (i, names) => A.custom(`request ${i + 1} declares ${names.join(", ")}`, [REQS, `var tools = (reqs[${i}] && reqs[${i}].tools) || [];`, ...names.map((n) => `pm.expect(tools, ${lit(n)}).to.include(${lit(n)});`)]);
 const declaresNone = (i, names, why) => A.custom(`request ${i + 1} declares none of ${names.join(", ")}${why ? ` (${why})` : ""}`, [REQS, `var tools = (reqs[${i}] && reqs[${i}].tools) || [];`, ...names.map((n) => `pm.expect(tools, ${lit(n)}).to.not.include(${lit(n)});`)]);
-const sentIncludes = (i, s, desc) => A.custom(`request ${i + 1} carries ${desc || lit(s)}`, [REQS, SENT(i), `pm.expect(sent, 'request ' + ${i + 1}).to.include(${lit(s)});`]);
+const sentIncludes = (i, s, desc) => A.custom(`request ${i + 1} carries ${desc || displayLit(s)}`, [REQS, SENT(i), `pm.expect(sent, 'request ' + ${i + 1}).to.include(${lit(s)});`]);
 const modelCall = (callId, name, args = {}) => ({ id: callId, name, arguments: args });
 const WMG_READS = ["listProviders", "getConfig", "listTeams", "listCustomers"];
 const WMG_SECRET_READS = ["listVirtualKeys", "getVirtualKey", "listUserVirtualKeys", "getUserVirtualKeysByEmail"];
@@ -13251,6 +14683,73 @@ const WMG11 = folder("WMG-11 By default Warp offers reads only, and a write it n
   warpRestore("WMG-11"),
 ]);
 
+// WMG_COUPLED holds the cases for Warp reaching /api through the Bifrost MCP. That path is off while
+// warp.BifrostMCPEnabled is false: Warp answers from its own traffic tools only, offers no management tool and makes
+// no confirmation card, so these cases are kept out of the run and go back into the WMG section when it is true.
+// WMG-12 pins the behaviour until then.
+const WMG_COUPLED = [WMG01, WMG02, WMG03, WMG04, WMG05, WMG06, WMG07, WMG08, WMG09, WMG10, WMG11];
+
+// WMG12_MESSAGE is the error Warp's loop hands back for a tool name it does not offer, and WMG12_REFUSAL that tool
+// result byte for byte: a JSON object whose error is the message, its inner quotes escaped.
+const WMG12_MESSAGE = 'no tool named "createVirtualKey" is available';
+const WMG12_REFUSAL = JSON.stringify({ error: WMG12_MESSAGE });
+// WMG12_REPLY is the scripted model's answer. A reply that rests on no tool data gets one nudge from the loop asking it
+// to reply again, so the model answers twice and the turn makes three model requests.
+const WMG12_REPLY = "I can't create virtual keys.";
+const WMG12 = folder("WMG-12 Warp without the Bifrost MCP offers no management tool, and a write it names runs nothing", `Setup: ${BMC_TEXT}; ${WARP_TEXT}; every kind of write allowed in Warp's settings. Warp is not coupled to the Bifrost MCP, so its settings report it off, every model request offers Warp's own tools and none of the tools the Bifrost MCP serves (read from its tools/list, which must carry no nextCursor), and a createVirtualKey named wmg12-key the model calls anyway is refused as a tool it does not have: no confirmation card, no key. The model replies, is nudged once for a reply that rests on no data, and replies the same.`, [
+  bmcReady("WMG-12"),
+  bmc("WMG-12", "setup: read every tool the Bifrost MCP serves", BMC_LIST, [A.status(200),
+    A.custom("the list is whole: no nextCursor, and more than 50 distinct names", [BY_NAME,
+      "pm.expect(pm.response.json().result, 'body: ' + pm.response.text().slice(0, 500)).to.not.have.property('nextCursor');",
+      "pm.expect(Object.keys(byName).length, 'distinct tool names served').to.be.above(50);",
+    ]),
+    A.custom("the catalog lists the management reads and writes, the secret reads and writes among them", [BY_NAME,
+    ...[...WMG_READS, "listVirtualKeys", "getVirtualKey", ...WMG_WRITES, "createWebhookEndpoint", "createFolder"].map((n) => `pm.expect(byName, ${lit(n)}).to.have.property(${lit(n)});`),
+  ])], { extraTests: [BY_NAME, "pm.collectionVariables.set('wmg12_catalog', JSON.stringify(Object.keys(byName)));"] }),
+  ...warpOn("WMG-12", WMG_ALL_KINDS),
+  request("WMG-12", "the Warp config keeps the writes allowed and reports the Bifrost MCP off", "GET", "/api/warp/config", { asserts: [A.status(200), A.custom("management_writes is stored, bifrost_mcp_enabled and bifrost_mcp_available are false", [
+    "var b = pm.response.json();",
+    `pm.expect(b.management_writes, 'body: ' + pm.response.text()).to.eql(${lit(WMG_ALL_KINDS)});`,
+    "pm.expect(b.bifrost_mcp_enabled, 'body: ' + pm.response.text()).to.equal(false);",
+    "pm.expect(b.bifrost_mcp_available, 'body: ' + pm.response.text()).to.equal(false);",
+    "pm.expect(b.management_writes_available, 'body: ' + pm.response.text()).to.equal(false);",
+  ])] }),
+  llmScript("WMG-12", "wmg12", { turns: [{ tool_calls: [modelCall("w1", "createVirtualKey", { name: "wmg12-key" })] }, { text: WMG12_REPLY }, { text: WMG12_REPLY }], then: { text: "unexpected extra model request" } }),
+  warpAsk("WMG-12", "asking for a write answers with the scripted reply and no card", "wmg12", "Create a virtual key named wmg12-key.", [turnOK(), A.custom("finish_reason stop, no question, the scripted answer, and one failed createVirtualKey call", [
+    "var b = pm.response.json();",
+    "pm.expect(b.finish_reason, 'body: ' + pm.response.text()).to.equal('stop');",
+    "pm.expect(b, 'body: ' + pm.response.text()).to.not.have.property('question');",
+    `pm.expect(b.answer, 'body: ' + pm.response.text()).to.equal(${lit(WMG12_REPLY)});`,
+    "var calls = b.tool_calls || [];",
+    "pm.expect(calls.length, 'body: ' + pm.response.text()).to.equal(1);",
+    "pm.expect(calls[0].name, 'body: ' + pm.response.text()).to.equal('createVirtualKey');",
+    "pm.expect(calls[0].failed, 'body: ' + pm.response.text()).to.equal(true);",
+  ])]),
+  llmCaptured("WMG-12", "every model request offered Warp's own tools and none the Bifrost MCP serves, and the refusal came back as the tool result", "wmg12", [
+    modelRequests(3),
+    A.custom("every request carries a tool list with query_logs and ask_user, and none of the Bifrost MCP's tools", [REQS,
+      "var catalog = JSON.parse(pm.collectionVariables.get('wmg12_catalog') || '[]'); pm.expect(catalog.length, 'wmg12_catalog').to.be.above(50);",
+      "var served = {}; catalog.forEach(function (n) { served[n] = true; });",
+      "reqs.forEach(function (r, i) {",
+      "  pm.expect(r.tools, 'request ' + (i + 1) + ' tools').to.be.an('array');",
+      "  pm.expect(r.tools, 'request ' + (i + 1) + ' tools').to.include('query_logs').and.to.include('ask_user');",
+      "  var offered = r.tools.filter(function (n) { return served[n]; });",
+      "  pm.expect(offered, 'request ' + (i + 1) + ' offers Bifrost MCP tools').to.eql([]);",
+      "});"]),
+    A.custom("requests 2 and 3 answer createVirtualKey with exactly the unknown-tool refusal", [REQS,
+      "[1, 2].forEach(function (i) {",
+      "  var outs = ((reqs[i] || {}).json || {}).input || []; outs = outs.filter(function (it) { return it.type === 'function_call_output'; });",
+      "  pm.expect(outs.length, 'request ' + (i + 1) + ' function_call_output items: ' + JSON.stringify(outs)).to.equal(1);",
+      "  pm.expect(outs[0].call_id, 'request ' + (i + 1) + ' call_id').to.equal('w1');",
+      `  pm.expect(outs[0].output, 'request ' + (i + 1) + ' output').to.equal(${lit(WMG12_REFUSAL)});`,
+      "  var parsed; try { parsed = JSON.parse(outs[0].output); } catch (e) { pm.expect.fail('request ' + (i + 1) + ' output is not valid JSON: ' + outs[0].output); }",
+      `  pm.expect(parsed.error, 'request ' + (i + 1) + ' parsed error').to.equal(${lit(WMG12_MESSAGE)});`,
+      "});"]),
+  ]),
+  keysNamed("WMG-12", "nothing was written", "wmg12-key", 0),
+  warpRestore("WMG-12"),
+]);
+
 // ================================================================ Server max protocol version
 // mcp_server_max_protocol_version caps what Bifrost's own /mcp serves; below 2025-11-25 its OAuth server also stops
 // offering Client ID Metadata Documents. Both apply on save, without a restart.
@@ -13289,6 +14788,69 @@ const OAS46 = folder("OAS-46 A server cap below 2025-11-25 turns off Client ID M
   setServerCap("OAS-46", "teardown: lift the cap (auto)", "auto"),
   request("OAS-46", "auto: metadata documents are advertised again", "GET", "/.well-known/oauth-authorization-server", { noAuth: true, asserts: [A.status(200), cimdFlag(true)] }),
 ]));
+
+// OAS-47: a second issuer on another hostname. TUNNEL_HOST stands in for a client that reaches Bifrost only
+// through a private tunnel; requests carrying it reach the same server.
+const TUNNEL_ISS = "http://bifrost-tunnel.mcp-harness.example";
+const TUNNEL_HOST = { key: "Host", value: "bifrost-tunnel.mcp-harness.example" };
+const issuedBy = (iss) => A.custom(`the access token's iss is ${iss}, its aud ${iss}/mcp`, [
+  CLAIMS_FN,
+  "var c = claims((pm.response.json() || {}).access_token);",
+  `pm.expect(c.iss, 'claims: ' + JSON.stringify(c)).to.equal(${lit(iss)});`,
+  `pm.expect([].concat(c.aud), 'claims: ' + JSON.stringify(c)).to.include(${lit(iss + "/mcp")});`,
+]);
+const OAS47 = folder("OAS-47 Additional issuers on other hostnames", `Setup: ${GRANT_TEXT}; ${BOTH}, temp-token auth on, additional_issuer_urls [${TUNNEL_ISS}]. Requests with Host ${TUNNEL_HOST.value} play a hosted client that only reaches the tunnel; the user's browser stays on the base URL. Two grants are started through the tunnel resource; the first is exchanged and refreshed, then the tunnel issuer is removed with the second grant's code still unexchanged.`, [
+  ...fleetGrantSetup("OAS-47"),
+  oauthConfig("OAS-47", "both", [`cc.oauth2_server_config.additional_issuer_urls = [${lit(TUNNEL_ISS)}];`], `setup: ${BOTH}, temp-token auth on, additional_issuer_urls [${TUNNEL_ISS}]`),
+  request("OAS-47", "authorization server metadata on the tunnel hostname", "GET", "/.well-known/oauth-authorization-server", { noAuth: true, headers: [TUNNEL_HOST], asserts: [A.status(200), A.custom("issuer and endpoints are the tunnel's", [
+    "var b = pm.response.json();",
+    `pm.expect(b.issuer, 'body: ' + pm.response.text()).to.equal(${lit(TUNNEL_ISS)});`,
+    `pm.expect(b.token_endpoint).to.equal(${lit(TUNNEL_ISS + "/oauth2/token")});`,
+    `pm.expect(b.registration_endpoint).to.equal(${lit(TUNNEL_ISS + "/oauth2/register")});`,
+    `pm.expect(b.authorization_endpoint).to.equal(${lit(TUNNEL_ISS + "/oauth2/authorize")});`,
+  ])] }),
+  request("OAS-47", "authorization server metadata on an unlisted hostname is the primary's", "GET", "/.well-known/oauth-authorization-server", { noAuth: true, headers: [EVIL], asserts: [A.status(200), A.custom("issuer is the base URL", ["pm.expect(pm.response.json().issuer, 'body: ' + pm.response.text()).to.equal(pm.variables.get('base_url'));"])] }),
+  request("OAS-47", "protected resource metadata on the tunnel hostname", "GET", "/.well-known/oauth-protected-resource/mcp", { noAuth: true, headers: [TUNNEL_HOST], asserts: [A.status(200), A.custom("resource and authorization server are the tunnel's", [
+    "var b = pm.response.json();",
+    `pm.expect(b.resource, 'body: ' + pm.response.text()).to.equal(${lit(TUNNEL_ISS + "/mcp")});`,
+    `pm.expect(b.authorization_servers).to.deep.equal([${lit(TUNNEL_ISS)}]);`,
+  ])] }),
+  request("OAS-47", "/mcp on the tunnel hostname with an unverifiable token", "POST", "/mcp", { noAuth: true, raw: JSON.stringify(listMsg), headers: [MCP_ACCEPT, TUNNEL_HOST, { key: "Authorization", value: "Bearer eyJhbGciOiJub25lIn0.e30.unverifiable" }], asserts: [A.status(401), A.custom("WWW-Authenticate points at the tunnel's resource metadata", [
+    `pm.expect(pm.response.headers.get('WWW-Authenticate'), 'headers').to.equal('Bearer resource_metadata="' + ${lit(TUNNEL_ISS)} + '/.well-known/oauth-protected-resource/mcp"');`,
+  ])] }),
+  request("OAS-47", "register through the tunnel", "POST", "/oauth2/register", {
+    noAuth: true, headers: [TUNNEL_HOST], body: { client_name: "OAS-47 client", redirect_uris: [LOOPBACK_CB], grant_types: REFRESHABLE }, asserts: [A.status(201)],
+    extraTests: ["pm.collectionVariables.set('oas47_client', pm.response.json().client_id);"],
+  }),
+  ...["oas47_f", "oas47_g"].flatMap((flow, i) => {
+    const label = i === 0 ? "the first grant" : "the second grant";
+    return [
+      request("OAS-47", `authorize ${label} on the base URL with the tunnel's resource`, "GET", goodAuthorize("oas47_client", { resource: `${TUNNEL_ISS}/mcp` }), {
+        noAuth: true, noRedirect: true, asserts: [A.status(302), consentLocation()],
+        extraTests: [
+          "var loc = pm.response.headers.get('Location') || '';",
+          "var m = /[?&]flow=([^#&]+)#t=(.+)$/.exec(loc);",
+          `pm.collectionVariables.set(${lit(flow + "_id")}, m ? decodeURIComponent(m[1]) : '');`,
+          `pm.collectionVariables.set(${lit(flow + "_tt")}, m ? decodeURIComponent(m[2]) : '');`,
+        ],
+      }),
+      consent("OAS-47", flow, `consent ${label} with the full-access VK`, "temp", vkBody("OAS-47"), [A.status(200), codeIssued(), A.custom("the redirect's iss is the tunnel issuer (RFC 9207)", [
+        "var u = (pm.response.json() || {}).redirect_url || '';",
+        "var m = /[?&]iss=([^&]+)/.exec(u);",
+        `pm.expect(m && decodeURIComponent(m[1]), 'redirect_url: ' + u).to.equal(${lit(TUNNEL_ISS)});`,
+      ])], { extraTests: saveCode(flow) }),
+    ];
+  }),
+  tokenReq("OAS-47", "exchange the first grant's code through the tunnel", codeParams("oas47_f", "oas47_client"), [A.status(200), tokensIssued(), issuedBy(TUNNEL_ISS)], { headers: [TUNNEL_HOST], extraTests: saveTokens("oas47_f") }),
+  mcpWithToken("OAS-47", "the tunnel's access token lists every tool on the base URL", "oas47_f_at", [A.status(200), toolNamesInList(ALL_TOOLS)]),
+  request("OAS-47", "the tunnel's access token lists every tool on the tunnel hostname", "POST", "/mcp", { noAuth: true, raw: JSON.stringify(listMsg), headers: [MCP_ACCEPT, TUNNEL_HOST, { key: "Authorization", value: "Bearer {{oas47_f_at}}" }], asserts: [A.status(200), toolNamesInList(ALL_TOOLS)] }),
+  tokenReq("OAS-47", "refresh on the base URL keeps the tunnel issuer", refreshParams("oas47_f_rt", "oas47_client"), [A.status(200), tokensIssued(), issuedBy(TUNNEL_ISS)], { extraTests: saveTokens("oas47_r") }),
+  oauthConfig("OAS-47", "both", [], `setup: remove the tunnel issuer (${BOTH}, temp-token auth on)`),
+  mcpWithToken("OAS-47", "the tunnel's access token is refused once the issuer is removed", "oas47_r_at", [A.status(401), A.msgContains("invalid issuer")]),
+  tokenReq("OAS-47", "its refresh token is refused", refreshParams("oas47_r_rt", "oas47_client"), [A.status(400), O.error("invalid_grant"), O.desc("no longer serves")]),
+  tokenReq("OAS-47", "the second grant's code is refused rather than exchanged", codeParams("oas47_g", "oas47_client"), [A.status(400), O.error("invalid_grant"), O.desc("no longer serves")]),
+  ...fleetGrantTeardown("OAS-47"),
+]);
 
 // ================================================================ network paths
 
@@ -13448,7 +15010,7 @@ const NET09 = folder("NET-09 Traffic the firewall drops", `Setup: ${NET_TEXT}; f
   execTool("NET-09", "control: execute while traffic flows", "net09_c-echo_tool", [A.status(200)]),
   proxyMode("NET-09", "the firewall starts dropping chaos.proxy.test", { stall: ["chaos.proxy.test", "dark.proxy.test"] }),
   request("NET-09", "execute while dropped fails within the tool timeout, not minutes later", "POST", "/v1/mcp/tool/execute", {
-    noAuth: true, noCookies: true, body: { id: "c1", type: "function", function: { name: "net09_c-echo_tool", arguments: lit({ text: "hi" }) } },
+    noAuth: true, noCookies: true, body: { id: "c1", type: "function", function: { name: "net09_c-echo_tool", arguments: JSON.stringify({ text: "hi" }) } },
     asserts: [A.custom("the call fails", ["pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.not.equal(200);"]), A.skip(tookUnder(15000)), tookUnder(70000)], extraTests: TIMING,
   }),
   request("NET-09", "create a client on a dropped host returns within the connect timeout", "POST", "/api/mcp/client", {
@@ -13486,7 +15048,7 @@ const NET10 = folder("NET-10 Hosts the proxy's policy blocks", `Setup: ${NET_TEX
 // NET-11 reaches the fleet as https://chaos.proxy.test; the proxy decrypts the tunnel and relays plain http.
 const PROXIED_TLS = "https://{{net_proxied_host}}";
 const tlsClient = (clientId, name, server, over = {}) => ({ client_id: clientId, name, connection_type: "http", connection_string: `${PROXIED_TLS}/s/${server}/mcp`, auth_type: "none", tools_to_execute: ["*"], ...over });
-const NET11 = folder("NET-11 A TLS-inspecting proxy", `Setup: ${NET_TEXT}; the mock proxy decrypts CONNECT tunnels with certificates from its own CA; fleet server net11 reached as https://chaos.proxy.test. First the proxy's CA is set as proxy_config.ca_cert_pem, then not at all, then only as the client's tls_config.ca_cert_pem; last an OAuth client over https with the proxy CA set.`, [
+const NET11 = folder("NET-11 A TLS-inspecting proxy", `Setup: ${NET_TEXT}; the mock proxy decrypts CONNECT tunnels with certificates from its own CA; fleet server net11 reached as https://chaos.proxy.test. First the proxy's CA is set as proxy_config.ca_cert_pem, then not at all, then only as the client's tls_config.ca_cert_pem; then an OAuth client over https with the proxy CA set; last, with mcp_oauth_private_allowlist ["127.0.0.1"] and the fleet TLS listener's certificate as proxy_config.ca_cert_pem, an OAuth client on that listener's loopback URL, which never goes through the proxy.`, [
   netSetup("NET-11"), ...freshServer("NET-11", "net11", ["echo_tool", "add_tool"]), ...asServer("NET-11", "net11o"),
   proxyMode("NET-11", "setup: the mock proxy inspects TLS, log cleared", { intercept: true }),
   proxyOn("NET-11", "setup: global proxy on with the inspecting proxy's CA", { ca_cert_pem: "{{net_proxy_ca_json}}" }),
@@ -13501,11 +15063,25 @@ const NET11 = folder("NET-11 A TLS-inspecting proxy", `Setup: ${NET_TEXT}; the m
   }),
   getClient("NET-11", "net11-c", "the client is healthy with both tools", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool"])], { extraTests: TIMING }),
   proxyOn("NET-11", "global proxy on with the inspecting proxy's CA again", { ca_cert_pem: "{{net_proxy_ca_json}}" }),
-  request("NET-11", "create an OAuth client over https with the proxy CA set globally", "POST", "/api/mcp/client", {
-    body: oauthBody("net11-o", "net11o", "net11o", { connection_string: `${PROXIED_TLS}/s/net11o/mcp` }),
-    asserts: [A.skip(A.status(200)), A.skip(statusIs("pending_oauth")),
-      A.custom("today: discovery refuses the proxy's certificate", ["pm.expect(pm.response.text()).to.include('certificate signed by unknown authority');"])], extraTests: TIMING,
+  createOAuth("NET-11", "create an OAuth client over https with the proxy CA set globally: discovery and registration trust the proxy's CA", oauthBody("net11-o", "net11o", "net11o", { connection_string: `${PROXIED_TLS}/s/net11o/mcp` }), "net11o", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net11-o"),
+    A.custom("authorize_url is the server's own on the proxy-only name, for a registered client", ["pm.expect(pm.response.json().authorize_url, 'body: ' + pm.response.text()).to.match(/^https:\\/\\/chaos\\.proxy\\.test:\\d+\\/s\\/net11o\\/as\\/authorize\\?client_id=dcr-/);"])]),
+  request("NET-11", "setup: read the fleet's TLS listener and its certificate", "GET", "/control", { base: CHAOS, noAuth: true, asserts: [A.status(200), A.custom("the fleet has a TLS listener", [
+    "pm.expect(pm.response.json().tls_url, 'body: ' + pm.response.text()).to.match(/^https:\\/\\/127\\.0\\.0\\.1:/);",
+  ])], extraTests: [
+    "var b = pm.response.json();",
+    "pm.collectionVariables.set('net11_tls', b.tls_url);",
+    "pm.collectionVariables.set('net11_tls_ca_json', JSON.stringify(b.tls_cert_pem).slice(1, -1));",
+  ] }),
+  readConfig("NET-11"), putConfig("NET-11", 'setup: mcp_oauth_private_allowlist ["127.0.0.1"]', ["cc.mcp_oauth_private_allowlist = ['127.0.0.1'];"], [A.status(200)]),
+  proxyOn("NET-11", "setup: global proxy on with the fleet TLS listener's certificate as its CA", { ca_cert_pem: "{{net11_tls_ca_json}}" }),
+  request("NET-11", "create an OAuth client on the loopback TLS listener: a direct request gains no trust from the global proxy CA", "POST", "/api/mcp/client", {
+    body: oauthBody("net11-d", "net11d", "net11o", { connection_string: "{{net11_tls}}/s/net11o/mcp" }),
+    asserts: [A.status(400), A.custom("discovery refuses the listener's certificate", [
+      "pm.expect(pm.response.json().error.message, 'body: ' + pm.response.text()).to.match(/^Failed to initiate OAuth flow: .*x509: certificate signed by unknown authority/);",
+    ])], extraTests: TIMING,
   }),
+  restoreConfig("NET-11"),
   deleteClient("NET-11", "net11-g"), deleteClient("NET-11", "net11-n"), deleteClient("NET-11", "net11-c"), ...netTeardown("NET-11"),
 ]);
 
@@ -13569,6 +15145,97 @@ const NET14 = folder("NET-14 A middlebox that cuts idle connections", `Setup: ${
   deleteClient("NET-14", "net14-c"), ...netTeardown("NET-14"),
 ]);
 
+// NET-15's authorization server publishes its registration endpoint on private.proxy.test. The harness starts Bifrost
+// with BIFROST_HARNESS_OAUTH_HOSTS mapping that name to 127.0.0.1 and chaos.proxy.test to no address, so Bifrost's own
+// lookup answers loopback for the one and not found for the other on every machine, while the mock proxy forwards both
+// names to the fleet like every *.proxy.test name.
+const NET15_REG_HOST = "private.proxy.test";
+const NET15_REG = `http://${NET15_REG_HOST}:{{net_chaos_port}}/s/net15/as/register`;
+const net15Forwarded = (n) => `pm.expect(log.filter(function (e) { return e.host === ${lit(NET15_REG_HOST)}; }).length, 'log: ' + JSON.stringify(log)).to.equal(${n});`;
+// net15Denied asserts the complete refusal; the registration URL carries the fleet's port, read at run time.
+const net15Denied = A.custom("the error is the complete refusal of the private registration endpoint", [
+  `var reg = 'http://${NET15_REG_HOST}:' + pm.collectionVariables.get('net_chaos_port') + '/s/net15/as/register';`,
+  `var want = 'Failed to initiate OAuth flow: dynamic client registration failed: registration request failed: Post "' + reg + '": blocked proxied connection: blocked connection to non-public address 127.0.0.1 (host ${NET15_REG_HOST}). Please provide client_id manually';`,
+  "var b = pm.response.json();",
+  "pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.equal(want);",
+]);
+const NET15 = folder("NET-15 A discovered endpoint that resolves to a private address", `Setup: ${NET_TEXT}; fleet server net15 as an OAuth protected resource whose authorization server publishes its registration endpoint as ${NET15_REG}, a name Bifrost resolves to 127.0.0.1 (BIFROST_HARNESS_OAUTH_HOSTS) and the mock proxy forwards to the fleet; OAuth clients created on it by its proxy-only name, first with no mcp_oauth_private_allowlist, then with mcp_oauth_private_allowlist ["${NET15_REG_HOST}"].`, [
+  netSetup("NET-15"), ...asServer("NET-15", "net15", { registration_endpoint: NET15_REG }),
+  readConfig("NET-15"), putConfig("NET-15", "setup: no mcp_oauth_private_allowlist", ["cc.mcp_oauth_private_allowlist = [];"], [A.status(200)]),
+  proxyMode("NET-15", "setup: the mock proxy accepts everything, log cleared"), proxyOn("NET-15", "setup: turn the global proxy on for API traffic"),
+  request("NET-15", "create an OAuth client: the registration POST to a private address is refused before the proxy", "POST", "/api/mcp/client", {
+    body: oauthBody("net15-a", "net15a", "net15", { connection_string: `${PROXIED}/s/net15/mcp` }),
+    asserts: [A.status(400), net15Denied],
+  }),
+  proxyLog("NET-15", "discovery went through the proxy and the registration POST never reached it", [
+    allProxied, logHas("GET", "/oauth-authorization-server|openid-configuration/"), net15Forwarded(0)]),
+  putConfig("NET-15", `setup: mcp_oauth_private_allowlist ["${NET15_REG_HOST}"]`, [`cc.mcp_oauth_private_allowlist = [${lit(NET15_REG_HOST)}];`], [A.status(200)]),
+  proxyMode("NET-15", "setup: log cleared"),
+  createOAuth("NET-15", "create an OAuth client with the name allowlisted: registration goes through the proxy and succeeds", oauthBody("net15-b", "net15b", "net15", { connection_string: `${PROXIED}/s/net15/mcp` }), "net15", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net15-b"),
+    A.custom("authorize_url is the server's own on the proxy-only name, for the registered client", ["pm.expect(pm.response.json().authorize_url, 'body: ' + pm.response.text()).to.match(/^http:\\/\\/chaos\\.proxy\\.test:\\d+\\/s\\/net15\\/as\\/authorize\\?client_id=dcr-/);"])]),
+  proxyLog("NET-15", "the allowlisted registration POST was forwarded through the proxy and registered", [logHas("POST", "/^\\/s\\/net15\\/as\\/register$/", 201), net15Forwarded(1)]),
+  restoreConfig("NET-15"), ...netTeardown("NET-15"),
+]);
+
+// NET-16 reaches its server on 203.0.113.10, a public documentation address the mock proxy is told to forward to the
+// fleet: Bifrost's create gate requires a target that resolves to a public address when the caller passed no credential
+// check, and an IP literal needs no DNS. The authorization server publishes its registration endpoint on chaos.proxy.test,
+// which BIFROST_HARNESS_OAUTH_HOSTS makes unresolvable for Bifrost while the mock proxy forwards it.
+const NET16_PUBLIC = "203.0.113.10";
+const NET16_CONN = `http://${NET16_PUBLIC}:{{net_chaos_port}}/s/net16/mcp`;
+const NET16_REG = "http://chaos.proxy.test:{{net_chaos_port}}/s/net16/as/register";
+const net16Registered = (n) => `pm.expect(log.filter(function (e) { return e.method === 'POST' && /\\/s\\/net16\\/as\\/register$/.test(e.path); }).length, 'log: ' + JSON.stringify(log)).to.equal(${n});`;
+const NET16 = folder("NET-16 OAuth requests of a client created without a credential", `Setup: ${NET_TEXT}; the mock proxy also forwards ${NET16_PUBLIC} to the fleet; fleet server net16 as an OAuth protected resource reached as ${NET16_CONN}, whose authorization server publishes its registration endpoint as ${NET16_REG}, a name Bifrost cannot resolve (BIFROST_HARNESS_OAUTH_HOSTS). First /api/mcp/client is in whitelisted_routes, so the create carries no credential and its client may reach public destinations only; then the same create with admin credentials.`, [
+  netSetup("NET-16"), ...asServer("NET-16", "net16", { registration_endpoint: NET16_REG }),
+  proxyMode("NET-16", `setup: the mock proxy also forwards ${NET16_PUBLIC}, log cleared`, { forward: [NET16_PUBLIC] }), proxyOn("NET-16", "setup: turn the global proxy on for API traffic"),
+  readConfig("NET-16"), whitelist("NET-16", ["/api/mcp/client"]),
+  unauthReq("NET-16", "create an OAuth client without a credential: the registration endpoint Bifrost cannot resolve is refused before the proxy", "POST", "/api/mcp/client", oauthBody("net16-a", "net16a", "net16", { connection_string: NET16_CONN }), [A.status(400), A.custom("the error is the complete refusal of the unresolvable registration endpoint", [
+    "var reg = 'http://chaos.proxy.test:' + pm.collectionVariables.get('net_chaos_port') + '/s/net16/as/register';",
+    "var want = 'Failed to initiate OAuth flow: dynamic client registration failed: registration request failed: Post \"' + reg + '\": blocked proxied connection: DNS lookup failed: lookup chaos.proxy.test: no such host. Please provide client_id manually';",
+    "pm.expect(pm.response.json().error.message, 'body: ' + pm.response.text()).to.equal(want);",
+  ])]),
+  proxyLog("NET-16", "discovery went through the proxy and the registration POST never reached it", [
+    `pm.expect(log.filter(function (e) { return e.host === ${lit(NET16_PUBLIC)} && e.method === 'GET'; }).length, 'log: ' + JSON.stringify(log)).to.be.at.least(1);`, net16Registered(0)]),
+  restoreConfig("NET-16"),
+  proxyMode("NET-16", "setup: log cleared", { forward: [NET16_PUBLIC] }),
+  createOAuth("NET-16", "the same create with admin credentials: the name is left to the proxy and registration succeeds", oauthBody("net16-b", "net16b", "net16", { connection_string: NET16_CONN }), "net16", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net16-b")]),
+  proxyLog("NET-16", "the admin's registration POST was forwarded through the proxy and registered", [logHas("POST", "/\\/s\\/net16\\/as\\/register$/", 201), net16Registered(1)]),
+  ...netTeardown("NET-16"),
+]);
+
+// NET-17 reaches the mock's proxy over TLS: its port also speaks TLS with a certificate for localhost from the proxy's
+// CA, so https://localhost:<proxy port> names the same proxy. With refuse_connect it answers CONNECT with 403, as a proxy
+// that only forwards plain http does.
+const net17NoConnect = "pm.expect(log.filter(function (e) { return e.method === 'CONNECT'; }).length, 'log: ' + JSON.stringify(log)).to.equal(0);";
+const NET17 = folder("NET-17 Plain http OAuth through an https proxy that refuses CONNECT", `Setup: ${NET_TEXT.replace("type http", "type http, URL https://localhost:<proxy port>, the proxy's CA as ca_cert_pem")}; the mock proxy refuses CONNECT; fleet server net17 as an OAuth protected resource reached as ${PROXIED}/s/net17/mcp; an OAuth client net17-c on it, consent as id1. Then the proxy inspects TLS instead and an OAuth client net17-t is created on ${PROXIED_TLS}/s/net17/mcp.`, [
+  netSetup("NET-17"), ...asServer("NET-17", "net17"),
+  request("NET-17", "setup: name the mock's proxy over TLS", "GET", "/control", { base: CHAOS, noAuth: true, asserts: [A.status(200)], extraTests: [
+    "pm.collectionVariables.set('net_proxy_tls_url', pm.response.json().proxy.url.replace(/^http:\\/\\/127\\.0\\.0\\.1:/, 'https://localhost:'));",
+  ] }),
+  proxyMode("NET-17", "setup: the mock proxy refuses CONNECT, log cleared", { refuse_connect: true }),
+  proxyOn("NET-17", "setup: global proxy on as https://localhost:<proxy port> with the proxy's CA", { url: "{{net_proxy_tls_url}}", ca_cert_pem: "{{net_proxy_ca_json}}" }),
+  createOAuth("NET-17", "create the OAuth client on plain http: discovery and registration are forwarded, not tunnelled", oauthBody("net17-c", "net17", "net17", { connection_string: `${PROXIED}/s/net17/mcp` }), "net17", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net17-c"),
+    A.custom("authorize_url is the server's own on the proxy-only name, for a registered client", ["pm.expect(pm.response.json().authorize_url, 'body: ' + pm.response.text()).to.match(/^http:\\/\\/chaos\\.proxy\\.test:\\d+\\/s\\/net17\\/as\\/authorize\\?client_id=dcr-/);"])]),
+  request("NET-17", "consent as id1", "GET", "", {
+    base: "{{net17_au_local}}&login_hint=id1", noAuth: true, noRedirect: true, noCookies: true, headers: [{ key: "Host", value: PROXIED_HOST }],
+    pre: ["pm.collectionVariables.set('net17_au_local', pm.collectionVariables.get('net17_au').replace(/^https?:\\/\\/[^/]+/, pm.variables.get('chaos_url')));"],
+    asserts: [A.status(302)], extraTests: ["pm.collectionVariables.set('net17_cb', pm.response.headers.get('Location'));"],
+  }),
+  followCallback("NET-17", "follow the callback: the code exchange is forwarded too", "net17", callbackSuccess()),
+  proxyLog("NET-17", "discovery, registration and the code exchange reached the proxy in absolute form and none as CONNECT", [allProxied, net17NoConnect,
+    logHas("GET", "/^\\/\\.well-known\\/oauth-protected-resource/"), logHas("GET", "/oauth-authorization-server|openid-configuration/"),
+    logHas("POST", "/^\\/s\\/net17\\/as\\/register$/", 201), logHas("POST", "/^\\/s\\/net17\\/as\\/token$/")]),
+  proxyMode("NET-17", "setup: the mock proxy inspects TLS instead, log cleared", { intercept: true }),
+  createOAuth("NET-17", "create an OAuth client on https: its requests are tunnelled with CONNECT", oauthBody("net17-t", "net17t", "net17", { connection_string: `${PROXIED_TLS}/s/net17/mcp` }), "net17t", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net17-t")]),
+  proxyLog("NET-17", "the https OAuth requests went through CONNECT tunnels", [allProxied,
+    "pm.expect(log.filter(function (e) { return e.method === 'CONNECT' && e.status === 200; }).length, 'log: ' + JSON.stringify(log)).to.be.at.least(1);"]),
+  ...netTeardown("NET-17"),
+]);
+
 const collection = {
   info: {
     _postman_id: "bifrost-mcp-harness",
@@ -13582,22 +15249,22 @@ const collection = {
     { key: "admin_auth_header", value: "" },
   ],
   item: [
-    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65]),
-    section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, GO34, GO36]),
-    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
-    section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46]),
-    section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
-    section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39]),
-    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80]),
-    section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37]),
+    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77]),
+    section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
+    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
+    section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
+    section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
+    section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
+    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85]),
+    section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
-    section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, GO37]),
+    section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, GO37]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
     section("BMC Bifrost MCP on /v1/mcp", "Bifrost's own HTTP API as MCP tools on /v1/mcp: protocol, who may call it, what is served and how it is annotated, tool calls, what a call carries, settings, and the required bifrost_url.", [BMC01, BMC02, BMC03, BMC04, BMC05, BMC06, BMC07, BMC08]),
-    section("WMG Warp on the Bifrost MCP", "Warp's management tools, reached in process through the Bifrost MCP: what the model can be offered, that by default it is reads only, that no offered read hands it a virtual key's value, and that the writes its settings allow run only on Confirm.", [WMG01, WMG02, WMG03, WMG04, WMG05, WMG06, WMG07, WMG08, WMG09, WMG10, WMG11]),
-    section("NET Network paths", "Bifrost on a restricted network: MCP and OAuth traffic through an outbound proxy, no_proxy, a proxy that is down or asks for credentials, which proxy setting covers MCP, and what firewalls do: dropped traffic, a proxy's block policy, TLS inspection, an upstream that cannot reach Bifrost, a client document host that refuses or hangs, and idle cuts.", [NET01, NET02, NET03, NET04, NET05, NET06, NET07, NET08, NET09, NET10, NET11, NET12, NET13, NET14]),
+    section("WMG Warp and the Bifrost MCP", "Warp while it is not coupled to the Bifrost MCP: it offers no management tool and runs no write, whatever its settings allow. The coupled cases (WMG_COUPLED) return here when it is.", [WMG12]),
+    section("NET Network paths", "Bifrost on a restricted network: MCP and OAuth traffic through an outbound proxy, no_proxy, a proxy that is down or asks for credentials, which proxy setting covers MCP, and what firewalls do: dropped traffic, a proxy's block policy, TLS inspection, an upstream that cannot reach Bifrost, a client document host that refuses or hangs, idle cuts, a discovered endpoint that resolves to a private address, the OAuth requests of a client created without a credential, and plain http OAuth through an https proxy that refuses CONNECT.", [NET01, NET02, NET03, NET04, NET05, NET06, NET07, NET08, NET09, NET10, NET11, NET12, NET13, NET14, NET15, NET16, NET17]),
   ],
 };
 

@@ -3,6 +3,7 @@ import { LanguageSelect } from "@/components/language-switcher";
 import PageTitle from "@/components/pageTitle";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 import { Button } from "@/components/ui/button";
+import { ClassifierFields, completeClassifier } from "@/components/classifierFields";
 import { Input } from "@/components/ui/input";
 import { SecretVarInput } from "@/components/ui/secretVarInput";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -126,6 +127,7 @@ export default function ClientSettingsView() {
 			localConfig.disable_db_pings_in_health !== config.disable_db_pings_in_health ||
 			localConfig.dump_errors_in_console_logs !== config.dump_errors_in_console_logs ||
 			localConfig.async_job_result_ttl !== config.async_job_result_ttl ||
+			JSON.stringify(localConfig.safeguards_classifier ?? null) !== JSON.stringify(config.safeguards_classifier ?? null) ||
 			(localConfig.extra_fields_placement ?? "body") !== (config.extra_fields_placement ?? "body") ||
 			!secretVarEquals(localConfig.bifrost_url, config.bifrost_url) ||
 			openAPIURL.trim() !== storedOpenAPIURL ||
@@ -410,6 +412,12 @@ export default function ClientSettingsView() {
 						disabled={!hasSettingsUpdateAccess}
 					/>
 				</div>
+				<ClassifierFields
+					id="client-settings"
+					value={localConfig.safeguards_classifier}
+					disabled={!hasSettingsUpdateAccess}
+					onChange={(value) => setLocalConfig((prev) => ({ ...prev, safeguards_classifier: value }))}
+				/>
 				{/* Extra Fields Placement */}
 				<div className="flex flex-col items-start gap-2 sm:flex-row sm:items-center sm:justify-between">
 					<div className="space-y-0.5">
@@ -767,7 +775,7 @@ export default function ClientSettingsView() {
 				) : (
 					<Button
 						onClick={handleSave}
-						disabled={!hasChanges || hasURLError || isLoading || isQueriesLoading || !hasSettingsUpdateAccess}
+						disabled={!completeClassifier(localConfig.safeguards_classifier) || !hasChanges || hasURLError || isLoading || isQueriesLoading || !hasSettingsUpdateAccess}
 						data-testid="client-settings-save-btn"
 					>
 						{isLoading ? t("saving") : t("saveChanges")}

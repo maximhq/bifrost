@@ -27,6 +27,7 @@ If no repo is specified, uses the current git repository's remote origin.
 3. **Create tracking file** - Maintain state across the session
 4. **For each comment**:
    - Get full details and any existing replies
+   - Find the theme the comment belongs to and audit every sibling case in the PR diff (see "Find the theme before proposing a fix")
    - Show the diff view of existing code in a proper diff view
    - Before suggesting the fix - do the research via documentations. And present all that docs research and relevant links to the user with the fix. Use context 7. **MAKE SURE YOU DO THIS ALWAYS**
    - Present to user with options (FIX, REPLY, SKIP)
@@ -166,15 +167,23 @@ Create at `/tmp/pr-review/pr-<NUMBER>-comments.md`:
 |----|--------|---------|
 ```
 
-## Step 4: Present Each Comment
+## Step 4: Present Each Theme
 
-For each unresolved comment, present in this format:
+Group the unresolved comments by theme first (see "Find the theme before
+proposing a fix" below). Ask once per theme, not once per comment: a theme
+with one comment and no siblings is still presented this way. Present each
+theme in this format:
 
 ```
-**Comment #<N>/<TOTAL>: ID <ID> - <File>**
+**Theme #<N>/<TOTAL>: <the rule the code should obey, in one sentence>**
 
-**What it says:**
-<Summary of the comment's concern>
+**Comments it covers:**
+- ID <ID> - <File>:<line> - <Summary of the comment's concern>
+- ID <ID> - <File>:<line> - <...>
+
+**Sibling cases the audit found:**
+- <File>:<line> - affected | not affected (<the line that proves it>) | not reachable
+- <"none: the class has one member" when the audit found nothing more>
 
 **Current code state:**
 <Show relevant code snippet if applicable - READ THE FILE>
@@ -183,14 +192,61 @@ For each unresolved comment, present in this format:
 For anything related to LLM calls (in /core module) - make sure you refer to the documentation. You have access to web_search and context7. and show that too 
 
 **Options:**
-1. **FIX** - <Describe what the fix would be>
-2. **REPLY** - <Describe the reply explaining why no fix needed>
-3. **SKIP** - Move on without action
+1. **FIX the class** - <Describe the fix for every affected member, and the test that pins the class>
+2. **FIX the reported case only** - <Describe the point fix, and name the members it leaves>
+3. **REPLY** - <Describe the reply explaining why no fix needed>
+4. **SKIP** - Move on without action
 
 **My recommendation:** <OPTION> - <Brief reasoning>
 
 Go ahead?
 ```
+
+### Find the theme before proposing a fix
+
+A comment names one case. The defect is usually a rule that several places
+break, and a point fix leaves the siblings for the next review round. Before
+presenting a FIX:
+
+1. **Name the theme in one sentence, as a rule the code should obey**, not as
+   the reported symptom. Comments that reduce to the same sentence are one
+   theme: present and fix them together.
+2. **Check earlier rounds.** A second finding on one function, or one caused by
+   an earlier fix on this PR, means that fix was a point fix. Say so.
+3. **Enumerate every member of the class across the whole change.** First
+   check whether the PR is part of a stack (`gt log short`, or a PR base that
+   is another feature branch). If it is, a later branch can add a sibling case
+   that `gh pr diff` never shows: audit the whole stack diff
+   (`git diff <trunk>...<stack tip>`), or stop and use the
+   `resolve-pr-comments-stack` skill, which fixes each member on the branch
+   that owns it. For a standalone PR, use `gh pr diff <PR_NUMBER> --name-only`
+   and read the changed code. Walk every caller, every branch of the switch,
+   every type, every field, every path that reaches the same state. Mark each
+   as affected, not affected (with the line that proves it), or not reachable.
+4. **Present the theme**: the rule, the comments it covers, the extra members
+   the audit found, and the class fix. Offer "fix only the reported case" as
+   an explicit option; the user still approves before any edit.
+5. **Pin the class with a test that fails by name for a new member.** Use a
+   reflection or schema walk when the class is "every field". A table over the
+   siblings is not enough on its own: a table of cases A and B still passes
+   when case C is added later. So check the table against an authoritative
+   list of the class (the enum's values, the schema's fields, the switch's
+   cases, the registered types) and fail when a member has no row. When no
+   such list exists, say so and name the members the table covers. A test for
+   the reported case alone does not close a theme.
+
+Members of the class are in scope; unrelated cleanups are not.
+
+When the root cause sits in code the PR does not change, ask whether the
+failure could happen before the PR:
+
+- **Reachable before the PR**: a pre-existing defect. REPLY with the file and
+  line, and the path that reached it before.
+- **Newly reachable because of the PR** (the PR passes the unchanged code a new
+  input, calls it from a new path, or turns on a mode it never ran in): the PR
+  introduced the observable regression. That is a FIX: guard or adapt in the
+  PR's own code, or fix the helper when that is the smaller and safer change.
+  Present it like any other fix, with the path the PR opened.
 
 ### Getting Full Comment Details
 

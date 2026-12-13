@@ -31,11 +31,6 @@ const (
 	readRetries   = 5
 	readRetryWait = 2 * time.Second
 
-	// writeRetryBudget bounds how long a binding this store wrote is re-read
-	// after a failed read before the write reports that memory could not
-	// follow, as the HTTP layer's admin retry does.
-	writeRetryBudget = 5 * time.Second
-
 	// prefixedTTL is how long a discovery prefixed with a client's name is
 	// kept after it was built, so copies no caller is served any more age out.
 	prefixedTTL = 10 * time.Minute
@@ -70,7 +65,10 @@ type PerUserStore struct {
 
 	// prefixed holds each discovery as callers are served it, prefixed with a
 	// client's name. The name is part of the key, so a renamed client's callers
-	// are served copies under the new name, and the old ones age out.
+	// are served copies under the new name. Copies are indexed by their client
+	// and their content (see prefixedLabels): a client-level eviction drops the
+	// client's copies, the old name's included, and a binding leaving memory or
+	// moving to other content drops the copies of the content it held.
 	prefixed *livestore.Table[prefixKey, *schemas.MCPDiscovery]
 
 	// onWritten, when set, runs after this store writes or deletes a
@@ -78,9 +76,25 @@ type PerUserStore struct {
 	onWritten atomic.Pointer[func(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string)]
 }
 
-// prefixKey names one discovery prefixed with one client name.
+// prefixKey names one discovery prefixed with one client's name: the client's ID, the name and the
+// discovery's content hash.
 type prefixKey struct {
-	name, hash string
+	id, name, hash string
+}
+
+// prefixedLabels files a prefixed copy under its client and its content.
+func prefixedLabels(k prefixKey, _ *schemas.MCPDiscovery) []string {
+	return []string{prefixedClientLabel(k.id), prefixedContentLabel(k.hash)}
+}
+
+// prefixedClientLabel is the label of the prefixed copies of one client's discoveries.
+func prefixedClientLabel(mcpClientID string) string {
+	return livestore.EncodeKey("mcp_discovery_client", mcpClientID)
+}
+
+// prefixedContentLabel is the label of the prefixed copies of one discovery content.
+func prefixedContentLabel(hash string) string {
+	return livestore.EncodeKey("mcp_discovery_content", hash)
 }
 
 // prefixedDiscoveries is the name of the table of prefixed discoveries.
@@ -96,11 +110,38 @@ func NewPerUserStore(configStore configstore.ConfigStore, live *livestore.Store,
 	if logger == nil {
 		logger = bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 	}
-	prefixed, err := live.NewTable[prefixKey, *schemas.MCPDiscovery](context.Background(), prefixedDiscoveries, livestore.WithTTL(prefixedTTL))
+	// caller-keyed: prefixed discoveries
+	prefixed, err := live.NewTable[prefixKey, *schemas.MCPDiscovery](context.Background(), prefixedDiscoveries, livestore.WithTTL(prefixedTTL), livestore.WithLabels(prefixedLabels))
 	if err != nil {
 		return nil, err
 	}
+	live.Collections.MCPUserDiscoveries.Subscribe(func(_ context.Context, changes []livestore.Change[registry.MCPUserDiscovery]) {
+		dropRemovedContents(prefixed, changes)
+	})
 	return &PerUserStore{configStore: configStore, live: live, logger: logger, prefixed: prefixed}, nil
+}
+
+// dropRemovedContents drops the prefixed copies of the contents the bindings in changes left: a
+// binding removed, whatever removed it (a caller's or client's removal, a delete, a re-read finding
+// the row gone), or moved to other content. A caller leaves nothing it was served; the other holders
+// of a content build their copy again on their next read. A binding written again with the same
+// content keeps its copies.
+func dropRemovedContents(prefixed *livestore.Table[prefixKey, *schemas.MCPDiscovery], changes []livestore.Change[registry.MCPUserDiscovery]) {
+	dropped := make(map[string]struct{})
+	for _, change := range changes {
+		if change.Old == nil || change.Old.Discovery == nil {
+			continue
+		}
+		hash := change.Old.Discovery.Hash
+		if change.New != nil && change.New.Discovery != nil && change.New.Discovery.Hash == hash {
+			continue
+		}
+		if _, done := dropped[hash]; done {
+			continue
+		}
+		dropped[hash] = struct{}{}
+		prefixed.DeleteByLabel(prefixedContentLabel(hash))
+	}
 }
 
 // callerIdentity returns the caller a per-user discovery is kept for: the mode
@@ -142,7 +183,7 @@ func (s *PerUserStore) GetDiscovery(ctx context.Context, client *schemas.MCPClie
 		return nil
 	}
 	content, name := binding.Discovery, client.Name
-	return s.prefixed.GetOrCompute(prefixKey{name: name, hash: content.Hash}, func() (*schemas.MCPDiscovery, time.Duration, bool) {
+	return s.prefixed.GetOrCompute(prefixKey{id: client.ID, name: name, hash: content.Hash}, func() (*schemas.MCPDiscovery, time.Duration, bool) {
 		return discoveryFromContent(content, name), prefixedTTL, true
 	})
 }
@@ -179,7 +220,7 @@ func (s *PerUserStore) SetDiscovery(ctx context.Context, client *schemas.MCPClie
 	if err := s.configStore.UpsertMCPPerUserDiscovery(ctx, row); err != nil {
 		return fmt.Errorf("failed to store the per-user discovery of MCP client %s: %w", client.Name, err)
 	}
-	if err := s.live.Refresh(ctx, []livestore.Ref{s.ref(mode, identity, client.ID, false)}, livestore.RetryErrorsWithin(writeRetryBudget, readRetryWait)); err != nil {
+	if err := s.live.Refresh(ctx, []livestore.Ref{s.ref(mode, identity, client.ID, false)}, livestore.RetryErrorsWithin(livestore.DefaultWriteRetryBudget, livestore.DefaultWriteRetryWait)); err != nil {
 		return fmt.Errorf("the per-user discovery of MCP client %s was saved but not reloaded: %w", client.Name, err)
 	}
 	s.written(ctx, mode, identity, client.ID)
@@ -264,19 +305,22 @@ func (s *PerUserStore) EvictDiscovery(mode schemas.MCPAuthMode, identity, mcpCli
 	s.reread(string(mode)+" "+identity, []livestore.Ref{s.ref(mode, identity, mcpClientID, false)})
 }
 
-// EvictDiscoveriesByMCPClient reads one client's bindings again: its own
-// refresh re-reads them. Used when the client is removed, or every discovery
-// of it is.
+// EvictDiscoveriesByMCPClient drops the client's prefixed copies, under any
+// name it had, and reads its bindings again: its own refresh re-reads them.
+// Used when the client is renamed, and after a write that deleted the
+// client's bindings and kept the client; a removed client's bindings go with
+// its removal from the live store, and the copies of what they held with them.
 func (s *PerUserStore) EvictDiscoveriesByMCPClient(mcpClientID string) {
 	if s == nil || s.configStore == nil || mcpClientID == "" {
 		return
 	}
+	s.prefixed.DeleteByLabel(prefixedClientLabel(mcpClientID))
 	s.reread("MCP client "+mcpClientID, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: mcpClientID}})
 }
 
 // EvictDiscoveriesByVirtualKey reads every vk-mode binding of one virtual key
-// again, across clients: a deleted key's rows are gone, and a key that only
-// changed keeps its discoveries.
+// again, across clients, after the key changed: it keeps its discoveries. A
+// deleted key's bindings go with its removal from the live store.
 func (s *PerUserStore) EvictDiscoveriesByVirtualKey(virtualKeyID string) {
 	if s == nil || s.configStore == nil || virtualKeyID == "" {
 		return
@@ -301,17 +345,6 @@ func (s *PerUserStore) rereadCaller(mode schemas.MCPAuthMode, identity string) {
 		refs = append(refs, livestore.Ref{Kind: livestore.KindMCPUserDiscovery, ID: b.ID})
 	}
 	s.reread(string(mode)+" "+identity, refs)
-}
-
-// FlushDiscoveryCache reads every binding again and drops every prefixed copy.
-func (s *PerUserStore) FlushDiscoveryCache() {
-	if s == nil || s.configStore == nil {
-		return
-	}
-	s.prefixed.Flush()
-	if err := s.live.RefreshKind(context.Background(), livestore.KindMCPUserDiscovery); err != nil {
-		s.logger.Warn("failed to reload the per-user MCP discoveries: %v", err)
-	}
 }
 
 // discoveryFromContent builds the discovery a caller is served from a stored

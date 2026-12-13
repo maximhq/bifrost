@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"github.com/fasthttp/router"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,8 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fasthttp/router"
+
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 
 	"fmt"
 
@@ -25,6 +27,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -39,7 +42,9 @@ func newRelaysTestHandler(t *testing.T) (*RelaysHandler, configstore.ConfigStore
 	}, &mockLogger{})
 	require.NoError(t, err)
 	manager := relay.NewManager(store, nil)
-	return NewRelaysHandler(manager, nil, nil, nil), store, manager
+	h, err := NewRelaysHandler(manager, localRelayManager{runtime: manager}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
+	return h, store, manager
 }
 
 func pteRequest(method, body string, name string) *fasthttp.RequestCtx {
@@ -68,6 +73,11 @@ func TestRelaysHandlerCRUD(t *testing.T) {
 	invalid := pteRequest(fasthttp.MethodPost, `{"name":"nocred","base_url":"https://search.example.com"}`, "")
 	h.create(invalid)
 	assert.Equal(t, fasthttp.StatusBadRequest, invalid.Response.StatusCode(), "a bearer endpoint without a credential is refused")
+
+	repeated := pteRequest(fasthttp.MethodPost, `{"name":"repeated","base_url":"https://search.example.com","auth":{"type":"none"},"routes":[{"method":"GET","path":"/a"},{"method":"get","path":"/a"}]}`, "")
+	h.create(repeated)
+	assert.Equal(t, fasthttp.StatusBadRequest, repeated.Response.StatusCode(), "a route repeating an earlier one is refused")
+	assert.Contains(t, string(repeated.Response.Body()), "routes[1] repeats routes[0]")
 
 	exa := pteRequest(fasthttp.MethodPost, `{"name":"exa","base_url":"https://docs.example.com","auth":{"type":"none"}}`, "")
 	h.create(exa)
@@ -134,6 +144,41 @@ func TestRelaysHandlerCRUD(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusNotFound, missing.Response.StatusCode())
 }
 
+// TestRelaysHandlerKeepsRouteIDs checks the API returns route IDs, a PUT keeps each route sent back
+// with its ID, a route sent without one is new, and an ID the relay does not have is refused.
+func TestRelaysHandlerKeepsRouteIDs(t *testing.T) {
+	h, store, _ := newRelaysTestHandler(t)
+	create := pteRequest(fasthttp.MethodPost, `{"name":"ids","base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"method":"POST","path":"/search"},{"method":"POST","path":"/extract"}]}`, "")
+	h.create(create)
+	require.Equal(t, fasthttp.StatusCreated, create.Response.StatusCode(), string(create.Response.Body()))
+	var created schemas.RelayConfig
+	require.NoError(t, json.Unmarshal(create.Response.Body(), &created))
+	require.Len(t, created.Routes, 2)
+	require.NotEmpty(t, created.Routes[0].ID, "the response carries each route's ID")
+	searchID, extractID := created.Routes[0].ID, created.Routes[1].ID
+
+	update := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"id":"`+extractID+`","method":"POST","path":"/extract"},{"id":"`+searchID+`","method":"POST","path":"/search"}]}`, "ids")
+	h.update(update)
+	require.Equal(t, fasthttp.StatusOK, update.Response.StatusCode(), string(update.Response.Body()))
+	stored, err := store.GetRelay(context.Background(), "ids")
+	require.NoError(t, err)
+	require.Len(t, stored.Routes, 2)
+	assert.Equal(t, []string{searchID, extractID}, []string{stored.Routes[0].ID, stored.Routes[1].ID}, "routes sent back keep their IDs and stored order")
+
+	// A client that predates route IDs sends routes without them; they keep their IDs by method and path.
+	noIDs := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"method":"POST","path":"/search"}]}`, "ids")
+	h.update(noIDs)
+	require.Equal(t, fasthttp.StatusOK, noIDs.Response.StatusCode(), string(noIDs.Response.Body()))
+	stored, err = store.GetRelay(context.Background(), "ids")
+	require.NoError(t, err)
+	require.Len(t, stored.Routes, 1)
+	assert.Equal(t, searchID, stored.Routes[0].ID, "a route sent without an ID is matched by method and path")
+
+	unknown := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"id":"`+extractID+`","method":"POST","path":"/extract"}]}`, "ids")
+	h.update(unknown)
+	assert.Equal(t, fasthttp.StatusBadRequest, unknown.Response.StatusCode(), "an ID the relay no longer has is refused")
+}
+
 // relayChangeRecorder stands in for the governance manager and records each batch of keys it was
 // asked to reload; failReloads makes every reload fail. Only ReloadVirtualKeys is implemented: the
 // embedded interface is nil, so any other call panics and shows up in the test.
@@ -144,7 +189,7 @@ type relayChangeRecorder struct {
 }
 
 // ReloadVirtualKeys records the batch and fails when failReloads is set.
-func (r *relayChangeRecorder) ReloadVirtualKeys(_ context.Context, ids []string) error {
+func (r *relayChangeRecorder) ReloadVirtualKeys(_ context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	r.reloads = append(r.reloads, append([]string(nil), ids...))
 	if r.failReloads {
 		return errors.New("governance store unavailable")
@@ -156,9 +201,11 @@ func (r *relayChangeRecorder) ReloadVirtualKeys(_ context.Context, ids []string)
 func TestRelaysHandlerReloadsGrantedKeysOnDelete(t *testing.T) {
 	_, store, _ := newRelaysTestHandler(t)
 	recorder := &relayChangeRecorder{}
-	h := NewRelaysHandler(relay.NewManager(store, nil), nil, nil, recorder)
+	runtime := relay.NewManager(store, nil)
+	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), recorder)
+	require.NoError(t, err)
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
-	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
+	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
 	del := pteRequest("DELETE", "", "tavily")
 	h.delete(del)
 	assert.Equal(t, fasthttp.StatusNoContent, del.Response.StatusCode())
@@ -174,9 +221,11 @@ func TestRelaysHandlerReloadsGrantedKeysOnDelete(t *testing.T) {
 func TestRelaysHandlerDeleteAnswers500WhenGrantedKeysCannotReload(t *testing.T) {
 	_, store, _ := newRelaysTestHandler(t)
 	recorder := &relayChangeRecorder{failReloads: true}
-	h := NewRelaysHandler(relay.NewManager(store, nil), nil, nil, recorder)
+	runtime := relay.NewManager(store, nil)
+	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), recorder)
+	require.NoError(t, err)
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
-	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
+	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
 	del := pteRequest("DELETE", "", "tavily")
 	h.delete(del)
 	assert.Equal(t, fasthttp.StatusInternalServerError, del.Response.StatusCode())
@@ -186,6 +235,81 @@ func TestRelaysHandlerDeleteAnswers500WhenGrantedKeysCannotReload(t *testing.T) 
 	ctx := pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-2"}}`, "")
 	h.create(ctx)
 	assert.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), "the delete was saved, so the name is free")
+}
+
+// The API reports the order the gateway tries routes in, so the dashboard need not rank them.
+func TestRelaysHandlerReportsMatchOrder(t *testing.T) {
+	h, _, _ := newRelaysTestHandler(t)
+	ordered := pteRequest(fasthttp.MethodPost, `{"name":"ordered","base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"method":"GET","path":"/**"},{"method":"GET","path":"/jobs/**"},{"method":"GET","path":"/jobs/metrics"}]}`, "")
+	h.create(ordered)
+	require.Equal(t, fasthttp.StatusCreated, ordered.Response.StatusCode(), string(ordered.Response.Body()))
+	var orderedView struct {
+		MatchOrder []int `json:"match_order"`
+	}
+	require.NoError(t, json.Unmarshal(ordered.Response.Body(), &orderedView))
+	assert.Equal(t, []int{2, 1, 0}, orderedView.MatchOrder)
+
+	// A paged list builds each returned relay's order the same way.
+	other := pteRequest(fasthttp.MethodPost, `{"name":"other","base_url":"https://api.example.com","auth":{"type":"none"}}`, "")
+	h.create(other)
+	require.Equal(t, fasthttp.StatusCreated, other.Response.StatusCode(), string(other.Response.Body()))
+	list := pteRequest(fasthttp.MethodGet, "", "")
+	list.Request.URI().SetQueryString("limit=1")
+	h.list(list)
+	var page struct {
+		Relays []struct {
+			Name       string `json:"name"`
+			MatchOrder []int  `json:"match_order"`
+		} `json:"relays"`
+		TotalCount int `json:"total_count"`
+	}
+	require.NoError(t, json.Unmarshal(list.Response.Body(), &page))
+	require.Len(t, page.Relays, 1)
+	assert.Equal(t, "ordered", page.Relays[0].Name)
+	assert.Equal(t, []int{2, 1, 0}, page.Relays[0].MatchOrder)
+	assert.Equal(t, 2, page.TotalCount, "the total still counts every match")
+
+	// Mid-update the live relay can already be the new version while the store still returns the old
+	// one; the order follows the config returned, never the live relay, even with the same route count.
+	stored := &schemas.RelayConfig{Name: "ordered", Routes: []schemas.RelayRouteConfig{
+		{Method: "GET", Path: "/jobs/metrics"}, {Method: "GET", Path: "/**"}, {Method: "GET", Path: "/jobs/**"},
+	}}
+	assert.Equal(t, []int{0, 2, 1}, h.view(stored).MatchOrder)
+}
+
+// TestRelaysHandlerPrunesGrantsWhenRoutesRemoved checks an edit that removes a route prunes it from
+// stored grants and reloads the keys granted the relay, as a delete does, and an edit that sends
+// every route back by ID leaves grants and keys as they were.
+func TestRelaysHandlerPrunesGrantsWhenRoutesRemoved(t *testing.T) {
+	_, store, _ := newRelaysTestHandler(t)
+	recorder := &relayChangeRecorder{}
+	runtime := relay.NewManager(store, nil)
+	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), recorder)
+	require.NoError(t, err)
+	create := pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"none"},"routes":[{"method":"POST","path":"/search"},{"method":"POST","path":"/extract"}]}`, "")
+	h.create(create)
+	require.Equal(t, fasthttp.StatusCreated, create.Response.StatusCode(), string(create.Response.Body()))
+	stored, err := store.GetRelay(context.Background(), "tavily")
+	require.NoError(t, err)
+	search, extract := stored.Routes[0].ID, stored.Routes[1].ID
+	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: new(true)}))
+	require.NoError(t, store.ReplaceVirtualKeyRelayGrants(context.Background(), "vk-granted", []tables.TableVirtualKeyRelayGrant{{RelayName: "tavily", Routes: schemas.WhiteList{extract}}}))
+
+	keep := pteRequest("PUT", `{"base_url":"https://api.tavily.com","description":"kept","auth":{"type":"none"},"routes":[{"id":"`+search+`","method":"POST","path":"/search"},{"id":"`+extract+`","method":"POST","path":"/extract"}]}`, "tavily")
+	h.update(keep)
+	require.Equal(t, fasthttp.StatusOK, keep.Response.StatusCode(), string(keep.Response.Body()))
+	ids, err := store.GetRelayGrantedVirtualKeyIDs(context.Background(), "tavily")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"vk-granted"}, ids, "an edit that keeps every route keeps the grant")
+	assert.Empty(t, recorder.reloads, "an edit that removes no route reloads no key")
+
+	drop := pteRequest("PUT", `{"base_url":"https://api.tavily.com","auth":{"type":"none"},"routes":[{"id":"`+search+`","method":"POST","path":"/search"}]}`, "tavily")
+	h.update(drop)
+	require.Equal(t, fasthttp.StatusOK, drop.Response.StatusCode(), string(drop.Response.Body()))
+	ids, err = store.GetRelayGrantedVirtualKeyIDs(context.Background(), "tavily")
+	require.NoError(t, err)
+	assert.Empty(t, ids, "its only granted route is gone, so the stored grant is too")
+	assert.Equal(t, [][]string{{"vk-granted"}}, recorder.reloads, "the key granted the relay is reloaded, as on a delete")
 }
 
 // relayMutationRecorder stands in for a clustered server's RelayManager: it mutates locally and
@@ -225,19 +349,21 @@ func (r *relayMutationRecorder) DeleteRelay(ctx context.Context, name string) ([
 func TestRelaysHandlerDelegatesMutationsAndReloads(t *testing.T) {
 	_, store, _ := newRelaysTestHandler(t)
 	manager := relay.NewManager(store, nil)
-	recorder := &relayMutationRecorder{localRelayManager: localRelayManager{manager: manager}}
-	h := NewRelaysHandler(manager, recorder, nil, nil)
+	recorder := &relayMutationRecorder{localRelayManager: localRelayManager{runtime: manager}}
+	h, err := NewRelaysHandler(manager, recorder, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
 	h.update(pteRequest("PUT", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"},"description":"edited"}`, "tavily"))
-	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
+	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
 	h.delete(pteRequest("DELETE", "", "tavily"))
 	assert.Equal(t, []string{"create:tavily", "update:tavily", "delete:tavily:vk-granted"}, recorder.changes)
 	assert.Empty(t, manager.Names(), "the local runtime followed the delete")
 
 	// A peer replays the change from the store.
 	peer := relay.NewManager(store, nil)
-	peerHandler := NewRelaysHandler(peer, nil, nil, nil)
+	peerHandler, err := NewRelaysHandler(peer, localRelayManager{runtime: peer}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	require.NoError(t, store.CreateRelay(context.Background(), &schemas.RelayConfig{Name: "docs", BaseURL: "https://docs.example.com", Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer}, Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("k")}}, ""))
 	require.NoError(t, peerHandler.ReloadRelay(context.Background(), "docs"))
 	assert.Contains(t, peer.Names(), "docs", "a created relay is served on the peer")
@@ -444,8 +570,10 @@ func relayLogsTestHandler(t *testing.T, hideDeleted bool) (*RelaysHandler, logst
 	}, &mockLogger{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = logs.Close(context.Background()) })
-	cfg := &lib.Config{LogsStore: logs, ClientConfig: &configstore.ClientConfig{HideDeletedVirtualKeysInFilters: hideDeleted}}
-	h := NewRelaysHandler(relay.NewManager(nil, nil), nil, cfg, nil)
+	cfg := libtest.WithSettings(t, &lib.Config{LogsStore: logs}, libtest.Settings{Client: &configstore.ClientConfig{HideDeletedVirtualKeysInFilters: hideDeleted}})
+	runtime := relay.NewManager(nil, nil)
+	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, cfg, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	return h, logs
 }
 
@@ -652,7 +780,7 @@ func TestRelayLogsFilterDataResolvesDeletedVirtualKeys(t *testing.T) {
 	for _, hideDeleted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("hide_deleted=%v", hideDeleted), func(t *testing.T) {
 			h, logs := relayLogsTestHandler(t, hideDeleted)
-			h.SetRedactedKeysManager(fakeRelayRedactedKeys{existing: []string{"vk-live"}})
+			h.SetRedactedKeysResolver(fakeRelayRedactedKeys{existing: []string{"vk-live"}})
 			now := time.Now().UTC()
 			_, err := logs.BatchCreateRelayLogsIfNotExists(context.Background(), []*logstore.RelayLog{
 				{ID: "a", RequestID: "a", Timestamp: now, RelayName: "docs", Status: logstore.RelayLogStatusSuccess, VirtualKeyID: schemas.Ptr("vk-live"), VirtualKeyName: schemas.Ptr("live")},

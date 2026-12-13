@@ -429,16 +429,22 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 		// it would send two conflicting thinking objects).
 		reasoningParams := bifrostReq.Params.Reasoning
 		var promotedThinking *AnthropicThinking
-		// thinking.block_binding has no neutral spelling either, and unlike the
-		// thinking mode it is taken even when an explicit Reasoning wins: it only
-		// says what to do with stale signed blocks, so it composes with any mode.
+		// thinking.block_binding: the neutral reasoning.block_binding, else the one in
+		// the thinking extra param. Unlike the thinking mode it is taken even when an
+		// explicit Reasoning wins: it only says what to do with stale signed blocks,
+		// so it composes with any mode.
 		var promotedBlockBinding *AnthropicThinkingBlockBinding
+		if reasoningParams != nil && reasoningParams.BlockBinding != nil {
+			promotedBlockBinding = anthropicThinkingBlockBinding(reasoningParams.BlockBinding)
+		}
 		if passthrough, ok := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool); !ok || !passthrough {
 			if reasoningParams == nil {
 				reasoningParams, promotedThinking = promoteThinkingFromExtraParams(bifrostReq.Params.ExtraParams["thinking"])
 			}
-			if thinking, ok := decodeThinkingExtraParam(bifrostReq.Params.ExtraParams["thinking"]); ok {
-				promotedBlockBinding = copyThinkingBlockBinding(thinking.BlockBinding)
+			if promotedBlockBinding == nil {
+				if thinking, ok := decodeThinkingExtraParam(bifrostReq.Params.ExtraParams["thinking"]); ok {
+					promotedBlockBinding = copyThinkingBlockBinding(thinking.BlockBinding)
+				}
 			}
 		}
 
@@ -1120,10 +1126,16 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 						})
 						continue
 					}
+					thinking := reasoningDetail.Text
+					// Omitted thinking streams as a signature delta with no text; send it back as Anthropic emitted it.
+					if thinking == nil && reasoningDetail.Type == schemas.BifrostReasoningDetailsTypeText &&
+						reasoningDetail.Signature != nil && *reasoningDetail.Signature != "" {
+						thinking = new("")
+					}
 					content = append(content, AnthropicContentBlock{
 						Type:      AnthropicContentBlockTypeThinking,
 						Signature: reasoningDetail.Signature,
-						Thinking:  reasoningDetail.Text,
+						Thinking:  thinking,
 					})
 				}
 			}

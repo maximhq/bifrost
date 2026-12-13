@@ -18,6 +18,8 @@ import (
 type fakeManagement struct {
 	catalog   *ManagementCatalog
 	failWrite string // when set, createVirtualKey is refused by /api with this result
+	failRead  string // when set, every read is refused by /api with this result
+	callErr   error  // when set, every read fails before /api answers
 	mu        sync.Mutex
 	calls     []fakeManagementCall
 }
@@ -48,6 +50,12 @@ func (f *fakeManagement) Call(ctx context.Context, catalog *ManagementCatalog, n
 	}
 	if name == "createVirtualKey" {
 		return `{"virtual_key":{"id":"vk-1","name":"team-a"}}`, false, nil
+	}
+	if f.callErr != nil {
+		return "", false, f.callErr
+	}
+	if f.failRead != "" {
+		return f.failRead, true, nil
 	}
 	return `{"virtual_keys":[],"count":0}`, false, nil
 }

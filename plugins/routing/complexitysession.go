@@ -21,6 +21,28 @@ const (
 	claudeCodeAgentIDHeader   = "x-claude-code-agent-id"
 	codexParentThreadIDHeader = "x-codex-parent-thread-id"
 	codexThreadIDHeader       = "thread-id"
+
+	// Claude Code's request class header and the classes that are not turns of a conversation;
+	// see complexityRequestRoleOf.
+	claudeCodeRequestClassHeader = "x-claude-code-request-class"
+	claudeCodeAuxiliaryClass     = "auxiliary"
+	claudeCodeCompactionClass    = "compaction"
+)
+
+// complexityRequestRole is how a request relates to the complexity state of the agent that sent it.
+type complexityRequestRole uint8
+
+const (
+	// complexityTurnRequest is a turn of the agent's conversation: it reads and writes the
+	// agent's turn and session tiers.
+	complexityTurnRequest complexityRequestRole = iota
+	// complexityForkedSideRequest is a side request built on the conversation's prompt, such as a
+	// compaction or a suggested follow-up. On another model it could not reuse the
+	// conversation's cached prompt, so it follows the agent's tier, and it writes no state.
+	complexityForkedSideRequest
+	// complexityStandaloneSideRequest is a side request with a prompt of its own, such as a title
+	// or a safety check. It is classified on its own text, and it reads and writes no state.
+	complexityStandaloneSideRequest
 )
 
 var errInvalidComplexitySessionTier = errors.New("invalid stored complexity session tier")
@@ -214,6 +236,57 @@ func complexityAgentID(ctx *schemas.BifrostContext) string {
 		return strings.TrimSpace(headers[codexThreadIDHeader])
 	}
 	return ""
+}
+
+// complexityRequestRoleOf reads the request's role from Claude Code's request class. A request
+// without one, or with a class other than auxiliary or compaction, is a turn, so clients that do
+// not label their requests keep the turn behaviour. An auxiliary request is forked when it carries
+// tools: a cached prompt prefix starts with the tools, so a request without them cannot share the
+// conversation's cached prompt.
+func complexityRequestRoleOf(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) complexityRequestRole {
+	switch claudeCodeRequestClass(ctx) {
+	case claudeCodeCompactionClass:
+		return complexityForkedSideRequest
+	case claudeCodeAuxiliaryClass:
+		if requestCarriesTools(req) {
+			return complexityForkedSideRequest
+		}
+		return complexityStandaloneSideRequest
+	default:
+		return complexityTurnRequest
+	}
+}
+
+// claudeCodeSideRequest reports whether Claude Code labelled the request as something other than a
+// turn of the conversation, which never sets the agent's turn tier.
+func claudeCodeSideRequest(ctx *schemas.BifrostContext) bool {
+	switch claudeCodeRequestClass(ctx) {
+	case claudeCodeAuxiliaryClass, claudeCodeCompactionClass:
+		return true
+	default:
+		return false
+	}
+}
+
+// claudeCodeRequestClass returns the request class Claude Code sent, or "" when it sent none.
+// Claude Code sends it only when its gateway hint headers are on.
+func claudeCodeRequestClass(ctx *schemas.BifrostContext) string {
+	if ctx == nil {
+		return ""
+	}
+	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
+	return strings.TrimSpace(headers[claudeCodeRequestClassHeader])
+}
+
+// requestCarriesTools reports whether a chat or Responses request declares any tools.
+func requestCarriesTools(req *schemas.BifrostRequest) bool {
+	if req == nil {
+		return false
+	}
+	if req.ChatRequest != nil && req.ChatRequest.Params != nil && len(req.ChatRequest.Params.Tools) > 0 {
+		return true
+	}
+	return req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil && len(req.ResponsesRequest.Params.Tools) > 0
 }
 
 // complexityTurnTierTTL honors the request's session TTL, matching provider stickiness.

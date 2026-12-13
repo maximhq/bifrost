@@ -106,6 +106,7 @@ describe("settingsRows", () => {
 	it("shows the global value an unset override falls back to", () => {
 		const rows = settingsRows(config(), globals);
 		expect(keysOf(rows)).toEqual([
+			"description",
 			"ping",
 			"session_stickiness",
 			"tool_sync_interval",
@@ -113,6 +114,7 @@ describe("settingsRows", () => {
 			"tool_execution_timeout",
 			"max_instructions_length",
 		]);
+		expect(row(rows, "description")).toMatchObject({ value: "Not set" });
 		expect(row(rows, "ping")).toMatchObject({ value: "On" });
 		expect(row(rows, "session_stickiness")).toMatchObject({ value: "Off" });
 		expect(row(rows, "tool_sync_interval")).toMatchObject({ value: "10 min", note: "global default" });
@@ -130,9 +132,11 @@ describe("settingsRows", () => {
 				max_protocol_version: "2025-06-18",
 				tool_execution_timeout: "1m30s",
 				max_instructions_length: 2048,
+				description: "Dashboards and alerts",
 			}),
 			globals,
 		);
+		expect(row(rows, "description")).toEqual({ key: "description", label: "Description", value: "Dashboards and alerts" });
 		expect(row(rows, "ping")).toMatchObject({ value: "Off" });
 		expect(row(rows, "session_stickiness")).toMatchObject({ value: "On" });
 		expect(row(rows, "tool_sync_interval")).toEqual({ key: "tool_sync_interval", label: "Tool sync interval", value: "5 min" });
@@ -227,6 +231,69 @@ describe("authRows", () => {
 		expect(keysOf(rows)).not.toContain("oauth_registration_url");
 		expect(row(rows, "oauth_scopes")).toMatchObject({ chips: ["read", "write"] });
 		expect(row(rows, "oauth_resource")).toMatchObject({ value: "https://mcp.example.com" });
+	});
+
+	it("summarizes client credentials without its secrets", () => {
+		const secret = authRows(
+			config({
+				auth_type: "client_credentials",
+				client_credentials: {
+					token_url: "https://as.example.com/token",
+					client_id: { value: "<redacted>" },
+					client_secret: { value: "<redacted>" },
+					auth_method: "client_secret_basic",
+					scopes: ["mcp:read"],
+					audience: "https://api.example.com",
+				},
+			}),
+			"Shared",
+		);
+		expect(row(secret, "auth_type")).toMatchObject({ value: "OAuth Client Credentials · Shared" });
+		expect(row(secret, "client_credentials_token_url")).toMatchObject({ value: "https://as.example.com/token" });
+		expect(row(secret, "client_credentials_authentication")).toMatchObject({ value: "client_secret_basic" });
+		expect(row(secret, "client_credentials_scopes")).toMatchObject({ chips: ["mcp:read"] });
+		expect(row(secret, "client_credentials_resource")).toMatchObject({ value: "The server URL" });
+		expect(row(secret, "client_credentials_audience")).toMatchObject({ value: "https://api.example.com" });
+
+		const keyed = authRows(
+			config({
+				auth_type: "client_credentials",
+				client_credentials: {
+					client_id: { value: "<redacted>" },
+					private_key: { value: "<redacted>" },
+					signing_algorithm: "ES256",
+					resource: "",
+				},
+			}),
+			"Shared",
+		);
+		expect(row(keyed, "client_credentials_token_url")).toMatchObject({ value: "Not set" });
+		expect(row(keyed, "client_credentials_authentication")).toMatchObject({ value: "Private key (private_key_jwt) · ES256" });
+		expect(row(keyed, "client_credentials_resource")).toMatchObject({ value: "Not sent" });
+		expect(row(keyed, "client_credentials_audience")).toBeUndefined();
+	});
+
+	it("summarizes AWS SigV4, naming a reference rather than its masked value", () => {
+		const own = authRows(config({ auth_type: "aws_sigv4", aws_sigv4: { region: { value: "us-gov-west-1" } } }), "Shared");
+		expect(row(own, "auth_type")).toMatchObject({ value: "AWS IAM (SigV4) · Shared" });
+		expect(row(own, "aws_sigv4_region")).toMatchObject({ value: "us-gov-west-1" });
+		expect(row(own, "aws_sigv4_service")).toMatchObject({ value: "bedrock-agentcore" });
+		expect(row(own, "aws_sigv4_role")).toMatchObject({ value: "None: Bifrost's own identity" });
+
+		const assumed = authRows(
+			config({
+				auth_type: "aws_sigv4",
+				aws_sigv4: {
+					region: { value: "us-e****t-1", ref: "env.AWS_REGION", type: "env" },
+					service: "execute-api",
+					role_arn: { value: "arn:aws:iam::123456789012:role/gateway" },
+				},
+			}),
+			"Shared",
+		);
+		expect(row(assumed, "aws_sigv4_region")).toMatchObject({ value: "env.AWS_REGION" });
+		expect(row(assumed, "aws_sigv4_service")).toMatchObject({ value: "execute-api" });
+		expect(row(assumed, "aws_sigv4_role")).toMatchObject({ value: "arn:aws:iam::123456789012:role/gateway" });
 	});
 
 	it("adds the required header names for a per-user headers server", () => {

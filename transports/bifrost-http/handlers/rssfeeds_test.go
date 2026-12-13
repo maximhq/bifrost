@@ -125,7 +125,7 @@ func newTestRSSFeedsHandler(t testing.TB, srv *httptest.Server, feeds ...tables.
 	store := &memoryRSSFeedStore{feeds: feeds, nextID: uint(len(feeds))}
 	manager, err := rssfeed.NewManagerWithClient(liveStoreForTest(t), srv.Client())
 	require.NoError(t, err)
-	return &RSSFeedsHandler{store: store, manager: manager}, store
+	return &RSSFeedsHandler{store: store, runtime: manager}, store
 }
 
 func rssRequest(body string, id uint) *fasthttp.RequestCtx {
@@ -399,7 +399,7 @@ func TestRSSFeedCustomUpdateAndDelete(t *testing.T) {
 		tables.TableRSSFeed{ID: 1, Slug: "custom-x", Name: "X", URL: srv.URL + "/rss", Source: tables.RSSFeedSourceCustom, Enabled: true},
 	)
 	// Warm the cache so a URL change has an entry to drop.
-	_, err := h.manager.Get(context.Background(), srv.URL+"/rss")
+	_, err := h.runtime.Get(context.Background(), srv.URL+"/rss")
 	require.NoError(t, err)
 
 	ctx := rssRequest(`{"url":"`+srv.URL+`/html"}`, 1)
@@ -457,7 +457,11 @@ func TestRSSFeedWriteStoreFailureIs500(t *testing.T) {
 func TestRSSFeedRoutesAnswer503WhenTheConfigStoreLacksFeedStorage(t *testing.T) {
 	var store configstore.ConfigStore = struct{ configstore.ConfigStore }{}
 	r := router.New()
-	NewRSSFeedsHandler(store, nil).RegisterRoutes(r, RequireConfigStoreMiddleware(store))
+	feeds, err := rssfeed.NewManager(liveStoreForTest(t))
+	require.NoError(t, err)
+	h, err := NewRSSFeedsHandler(store, feeds)
+	require.NoError(t, err)
+	h.RegisterRoutes(r, RequireConfigStoreMiddleware(store))
 	for _, route := range []struct{ method, uri, body string }{
 		{fasthttp.MethodGet, "/api/rss/items?limit=50", ""},
 		{fasthttp.MethodGet, "/api/rss/feeds", ""},

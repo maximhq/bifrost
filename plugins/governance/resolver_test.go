@@ -244,12 +244,12 @@ func TestGovernancePlugin_Evaluate_DirectKeySatisfiesMandatoryAuth(t *testing.T)
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{}, nil, nil)
 	require.NoError(t, err)
 
-	mandatory := true
+	saveClientSettings(t, store.live, configstore.ClientConfig{EnforceAuthOnInference: true})
 	plugin := &GovernancePlugin{
-		store:         store,
-		resolver:      budgetResolverForTest(t, store, nil, logger),
-		isVkMandatory: &mandatory,
-		isEnterprise:  true,
+		store:        store,
+		resolver:     budgetResolverForTest(t, store, nil, logger),
+		live:         store.live,
+		isEnterprise: true,
 	}
 
 	ctx := emptyCtx()
@@ -274,12 +274,12 @@ func TestGovernancePlugin_Evaluate_HeaderWithoutContextDoesNotSatisfyMandatoryAu
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{}, nil, nil)
 	require.NoError(t, err)
 
-	mandatory := true
+	saveClientSettings(t, store.live, configstore.ClientConfig{EnforceAuthOnInference: true})
 	plugin := &GovernancePlugin{
-		store:         store,
-		resolver:      budgetResolverForTest(t, store, nil, logger),
-		isVkMandatory: &mandatory,
-		isEnterprise:  true,
+		store:        store,
+		resolver:     budgetResolverForTest(t, store, nil, logger),
+		live:         store.live,
+		isEnterprise: true,
 	}
 
 	_, bifrostErr := plugin.Evaluate(emptyCtx(), &EvaluationRequest{
@@ -378,7 +378,7 @@ func TestBudgetResolver_EvaluateRequest_RateLimitExpired(t *testing.T) {
 	require.NoError(t, err)
 
 	// Reset expired rate limits (simulating ticker behavior)
-	expiredRateLimits := store.ResetExpiredRateLimitsInMemory(context.Background())
+	expiredRateLimits := store.ResetExpiredRateLimitsInMemory(context.Background(), true)
 	err = store.ResetExpiredRateLimits(context.Background(), expiredRateLimits)
 	require.NoError(t, err)
 
@@ -764,7 +764,7 @@ func newCustomProviderTestPlugin(t *testing.T, vk *configstoreTables.TableVirtua
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 	}, nil, inMemory)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	return plugin
@@ -1036,7 +1036,7 @@ func TestPreLLMHookRefusesServerToolModelsWithTheirOwnLimits(t *testing.T) {
 		RateLimits:   []configstoreTables.TableRateLimit{*limited},
 	}, nil, nil)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -1106,7 +1106,7 @@ func TestPreLLMHookChecksInteractionsAgentAgainstAllowlist(t *testing.T) {
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 	}, nil, nil)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -1168,7 +1168,7 @@ func TestPreLLMHookRefusesMixedPassthroughModelsWithTheirOwnLimits(t *testing.T)
 			VirtualKeys: []configstoreTables.TableVirtualKey{*vk}, ModelConfigs: modelConfigs, RateLimits: rateLimits,
 		}, nil, nil)
 		require.NoError(t, err)
-		plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+		plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 		return plugin
@@ -1510,7 +1510,7 @@ func TestChatRequestNeverCopiesTheProviderMap(t *testing.T) {
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 	}, nil, fixture)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -1547,7 +1547,7 @@ func TestAllowedModelsMatchKeyAliasesThroughTheHookChain(t *testing.T) {
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 	}, nil, store)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -1627,7 +1627,7 @@ func TestModelLimitOnAliasTargetGovernsTheAliasThroughTheHookChain(t *testing.T)
 			RateLimits:   []configstoreTables.TableRateLimit{*modelRL},
 		}, nil, store)
 		require.NoError(t, err)
-		plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
+		plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 		return plugin, local
@@ -1710,7 +1710,7 @@ func TestAliasRequestIsChargedOnlyAgainstTheTargetThatRan(t *testing.T) {
 			RateLimits: []configstoreTables.TableRateLimit{*rlLarge, *rlMini},
 		}, nil, store)
 		require.NoError(t, err)
-		plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
+		plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 		return plugin, local
@@ -1817,7 +1817,7 @@ func BenchmarkLimitsForKeyThatRan(b *testing.B) {
 	logger := NewMockLogger()
 	local, err := newTestGovernanceStore(b, logger, &configstore.GovernanceConfig{VirtualKeys: []configstoreTables.TableVirtualKey{*vk}}, nil, store)
 	require.NoError(b, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, catalogForTest(b, nil), nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(b, nil), nil, local.live)
 	require.NoError(b, err)
 	b.Cleanup(func() { _ = plugin.Cleanup() })
 	for _, bc := range []struct{ name, model, ran string }{{"no_alias", "gpt-4o", ""}, {"keys_agree", "top-gpt", "gpt-4o"}, {"keys_disagree", "best-gpt", "gpt-4o"}} {
@@ -1879,7 +1879,7 @@ func TestAliasRulesFollowTheKeysThatCanServeTheRequest(t *testing.T) {
 	logger := NewMockLogger()
 	local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{VirtualKeys: tables}, nil, store)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -1969,7 +1969,7 @@ func TestAliasTargetLimitsFollowTheVirtualKeysKeys(t *testing.T) {
 		RateLimits:   []configstoreTables.TableRateLimit{*exhausted},
 	}, nil, store)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -2019,7 +2019,7 @@ func TestBlacklistHoldsAliasTargetsThroughTheHookChain(t *testing.T) {
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk, *plain},
 	}, nil, store)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -2072,7 +2072,7 @@ func TestLiteralRequestsKeepProviderLimitsWhenAnAliasTargetIsBlacklisted(t *test
 		name    string
 		catalog *modelcatalog.ModelCatalog
 	}{{"with catalog", catalogForTest(t, nil)}, {"without catalog", nil}} {
-		plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, catalog.catalog, nil, local.live)
+		plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalog.catalog, nil, local.live)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 		for _, cred := range []struct {
@@ -2115,7 +2115,7 @@ func BenchmarkLiteralAccessFor(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, NewMockLogger(), local, nil, catalogForTest(b, nil), nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, NewMockLogger(), local, nil, catalogForTest(b, nil), nil, local.live)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -2146,7 +2146,7 @@ func TestBatchItemModelsAreCheckedByLiteralName(t *testing.T) {
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 	}, nil, store)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -2209,7 +2209,7 @@ func TestBatchItemLiteralModelTakesNoAliasTargetLimits(t *testing.T) {
 		Budgets:      exhausted.Budgets,
 	}, nil, store)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -2255,7 +2255,7 @@ func TestBatchItemLiteralCheckKeepsCustomProviderExemption(t *testing.T) {
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 	}, nil, store)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -2330,7 +2330,7 @@ func BenchmarkPreLLMHookKeyAliases(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, catalogForTest(b, nil), nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(b, nil), nil, local.live)
 	if err != nil {
 		b.Fatal(err)
 	}

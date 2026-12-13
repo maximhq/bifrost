@@ -230,6 +230,81 @@ HTTP handler directly, with no port bound, so an unknown or malformed request
 target is answered 404 rather than thrown on — a throw there rejects the async
 listener's promise, answers nothing, and takes the fixture down mid-folder.
 
+## Rate limits that leave cached read tokens out
+
+Folder `447. Rate limits that leave cached read tokens out (cached read rate limit) [SERIAL]` runs
+against local synthetic Anthropic and Bedrock endpoints and an isolated gateway. It makes
+no live provider calls and needs no key. The fixture answers every request with 100
+uncached input tokens, 9000 cache reads, 300 cache writes and 20 output tokens: Anthropic
+Messages unary or streamed on port 8801, and Bedrock Converse, ConverseStream (AWS event
+stream frames), InvokeModel and InvokeModelWithResponseStream (Anthropic events in base64
+`chunk` frames) over TLS on port 8804, with a plain-HTTP control port on
+8805 (`GET /__connects` lists the Bedrock requests it answered). The Bedrock provider takes
+endpoint overrides and a trusted CA but no plain-HTTP base URL, so the fixture mints a CA
+at start and writes the gateway config with it. The fixture also serves the empty pricing
+and model-parameters datasheets a fresh gateway downloads at boot (`GET /pricing.json` and
+`GET /model-parameters.json` on 8801), and the config points the gateway at them, so the
+run itself needs no outbound network.
+
+The gateway config is written by the fixture from
+`tests/e2e/api/provider_config/cached-read-rate-limit.config.json`, with its ports and CA filled
+in. It seeds the governance through startup config: keys whose request is charged to a limit that
+counts cached reads (by default, or with `exclude_cached_read_tokens: false`) and to a limit
+that leaves them out, a Bedrock key charged the same way, plus two keys with a 2000-token cap,
+one leaving reads out and one counting them.
+
+Run the folder with one command from the repository root:
+
+```bash
+make run-cached-read-rate-limit-harness [BINARY=path/to/bifrost-http] [FIXTURE_PORT=8801] [HARNESS_PORT=8802]
+```
+
+The fixture listens on `FIXTURE_PORT`, its Bedrock endpoint on `FIXTURE_PORT`+3 and its control
+port on `FIXTURE_PORT`+4; the gateway listens on `HARNESS_PORT`. Each run uses a fresh private
+app dir: the runner (`runners/run-cached-read-rate-limit-harness.sh`) starts the fixture and
+waits until it has written the gateway config, starts the gateway and waits for `/health`,
+checks that the gateway it started owns the listening port, runs the folder with Newman, and
+on every exit, an interrupt included, stops everything and removes the directory. It refuses
+to start when any of its ports is already in use. Read the script to run one step on its own.
+CI does not run the folder. The folder is tagged `[SERIAL]`: its cap cases depend on the
+requests before them, so a filtered run of the provider harness (`FEATURE=`, `RERUN_FAILED=1`)
+that selects any of its requests runs the whole folder.
+
+Prerequisites, set up once while online: Node.js at the version in the repository's `.nvmrc`
+(the fixture needs `crc32` from `node:zlib`, which older releases lack, and the runner refuses
+a Node without it), `newman` and `newman-reporter-htmlextra` installed globally (the target
+installs them with `npm install -g` when they are missing), and a gateway binary. Pass one
+with `BINARY=` to skip the build; without it the target runs `make build LOCAL=1`, which needs
+the Go workspace (`make setup-workspace`, once), and builds the UI with the Go module and npm
+caches. The runner also uses `openssl` (the fixture mints its TLS certificates with it),
+`curl`, `nc`, and `ss` or `lsof`: it checks for each before starting anything and fails by
+name when one is missing. With those in place the run needs no provider credentials and no
+outbound access.
+
+Each case reads a key's counters from memory (`?from_memory=true`), sends one request,
+polls until the request is counted, and asserts what each limit charged: the gross for a
+limit that counts cached reads, the gross minus the reads for one that leaves them out,
+and one request on both. The cap cases admit three requests under a cap that leaves
+reads out and refuse the second request under the same cap counting them. The Bedrock
+cases send native `/bedrock` Converse, ConverseStream, InvokeModel and
+InvokeModelWithResponseStream (thinking on for both Invoke cases, so the provider calls
+InvokeModel and InvokeModelWithResponseStream upstream), re-read each stream's counters
+two seconds after it was counted to show it was charged once, and read the fixture's control port to show each
+case reached its own runtime API. The set-through-the-API cases create a key through the
+governance API whose own limit leaves reads out and whose Anthropic provider limit names no
+flag, then update it twice: caps only on the key limit (the flag is kept) with the flag set on
+the provider limit, then an explicit `false` on the key limit with caps only on the provider
+limit. After each write they read each limit's flag from memory and check that one request is
+charged gross minus reads to each limit that leaves reads out and gross to the other; the key
+is deleted at the end. The new-provider-config cases, after the Bedrock call count, create a
+key with no provider configs and add a Bedrock provider config through an update whose rate
+limit names only `exclude_cached_read_tokens`: no limit is stored. A later update gives that
+config a cap without the flag, and one Converse request is charged the gross, cached reads
+included. The cap cases
+need unused caps, which each run of the target provides with its fresh gateway. The cases are skipped unless
+`cachedReadRateLimitFixture=1`. The fixture's handler is covered offline by
+`runners/lib/cached-read-rate-limit.test.mjs` (`make test-harness-runner-lib`).
+
 ## Extra-content-only stream deltas
 
 Folder 266 pins that OpenAI-compatible chat streams forward chunks whose delta carries only
@@ -260,6 +335,29 @@ Start the fixture and the isolated gateway as in
 
 ```bash
 make run-provider-harness-test PROVIDER=openai FEATURE="zero provider cost" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
+```
+
+## Streams the provider fails bill nothing
+
+Folder 430 pins that the turn a provider fails mid-stream is not billed for the usage it
+reported before failing. Three things on such an error are still accounted: the finished
+earlier turns of an injected-tool loop, usage the error itself already carries, and a stored
+run a background create started, which job accounting settles once. The fixture model
+`upstream-usage-truncated` is priced in the fixture's datasheet; streamed, it sends `hello` and a
+usage frame, then ends with no `finish_reason` and no `[DONE]`, which the gateway reports as a
+truncated upstream stream. On the native and OpenAI SDK chat routes the log row must be an error
+with no cost. The control case requests the same model without streaming and must be logged with
+cost 0.012, which proves the price loaded. Only a turn Bifrost ended (client cancellation, the
+request deadline, an idle timeout, a line over the reader's size limit) bills the usage reported so far; `run-stream-cancellation.mjs`
+covers cancellation. These cases make no live provider calls and are skipped unless `providerErrorFixture=1`.
+
+The cases read `/api/logs`, so the gateway needs the setup token the augmented collection sends.
+Start the fixture as in [Fixed-length response truncation](#fixed-length-response-truncation),
+start the gateway with `BIFROST_SETUP_TOKEN=bifrost-e2e-setup-token` in front of its `make dev`
+line, then run:
+
+```bash
+make run-provider-harness-test PROVIDER=openai FEATURE="stream failure billing" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
 ```
 
 ## Provider 5xx failover and 429 retry-hint propagation
@@ -311,6 +409,30 @@ The same gateway config also registers an Azure key; the fixture answers model `
 `/openai/v1/chat/completions` with Azure `prompt_filter_results` and per-choice `content_filter_results`,
 which is how the dropped-annotation defect was measured.
 The cases are skipped unless `providerErrorFixture=1`.
+
+Cases 154.9 and 154.10 (`anthropic error code`) use the same isolated profile's Anthropic key.
+The fixture answers `/v1/messages` for `upstream-anthropic-error-code` with an
+Anthropic-style HTTP 429 envelope containing `error.code: "quota_exceeded"`.
+Case 154.9 sends `POST /v1/chat/completions` and case 154.10 sends `POST /v1/responses`
+through Bifrost; both assert the outward 429, code, type and message. They require no
+live provider credentials. `/anthropic/v1/messages` has no case: Anthropic's own error
+envelope has no `code` field, so that route drops the code by design.
+
+Validate and select just these cases from the repository root:
+
+```bash
+mkdir -p tmp
+node tests/e2e/api/runners/augment-provider-harness.mjs --source tests/e2e/api/collections/provider-harness.json --out tmp/anthropic-error-code-augmented.json
+node tests/e2e/api/runners/filter-collection.mjs --source tmp/anthropic-error-code-augmented.json --out tmp/anthropic-error-code-filtered.json --provider anthropic --feature "anthropic error code"
+```
+
+With the fixture and isolated gateway started as above, run:
+
+```bash
+newman run tmp/anthropic-error-code-filtered.json \
+  --env-var baseUrl=http://127.0.0.1:8790 \
+  --env-var providerErrorFixture=1
+```
 
 The fixture also serves the two datasheets a fresh gateway downloads on first start (the config's `framework.pricing` URLs point at it), including the model-parameters row that makes `gpt-5-pro` Responses-only, which is what makes folder 160's chat request convert. The run therefore needs no network. Starting the gateway with `HTTPS_PROXY=http://127.0.0.1:9` is a cheap proof: loopback is exempt from proxying, so only an accidental external call would fail.
 
@@ -489,6 +611,28 @@ The cases are skipped unless `workloadIdentityFixture=1`.
 
 Stop the fixture and isolated gateway with Ctrl+C after testing.
 
+## Relay harness
+
+`collections/relay-harness.json` covers Relays (`/relay/{name}/{path}`) end to end: access grants,
+routes and header matchers, pricing and units, budgets and rate limits, body overrides, async jobs,
+upstream auth, streaming, timeouts, Relay Logs and the management API. **Generated, not committed:**
+`runners/build-relay-harness.mjs` builds it from the case modules in `runners/relay-harness/` (one
+per topic) and the shared builders and tables in `runners/lib/relay-harness.mjs`. Add or change a
+relay case there.
+
+`runners/individual/run-newman-relay-harness-tests.sh` generates the collection, starts the relay
+upstream fixture (`runners/relay-upstream-fixture.mjs`, port 8783) and boots its own Bifrost on the
+`harness-relay-*` relays of `tests/integrations/python/config.json`, so it calls nothing outside
+this machine. Folders run in order and share counters and logs.
+
+```bash
+make run-relay-harness-test                                   # builds tmp/bifrost-http first
+make run-relay-harness-test BINARY=tmp/bifrost-http FOLDER="Access: relay grants on virtual keys"
+make run-relay-harness-test HARNESS_PORT=8794 FIXTURE_PORT=8783
+node runners/build-relay-harness.mjs --out /tmp/relay-harness.json   # generate only
+node runners/lib/relay-harness.test.mjs
+```
+
 ## Relay and log-store matrix
 
 `runners/run-log-store-matrix.mjs` checks that relays behave as documented and that relay rows
@@ -510,9 +654,20 @@ It boots one gateway per log-store cell, because the store is read at boot only:
 | `sqlite+s3`, `postgres+s3` | Hybrid store over `lib/fake-s3.mjs` |
 | `sqlite+s3-exclude-types` | Hybrid, `relay` and `chat_completion` in `object_storage_exclude_request_types` |
 | `sqlite+s3-exclude-fields` | Hybrid, `request_body` in `object_storage_exclude_fields` |
+| `postgres+s3-multi-region` | Two gateways (`eu`, `us`) on one Postgres database, a fake S3 bucket each, listed as each other's `object_storage_peers` |
 
 Postgres cells need `POSTGRES_URL` (an admin connection; each cell gets a fresh database) and are
-skipped without it. Against each cell it runs:
+skipped without it.
+
+The `postgres+s3-multi-region` cell runs `run-multi-region-matrix.mjs` instead of the suites below. It
+is the cross-process twin of the `TestHybridMultiStore_*` tests in `framework/logstore`: a chat and a
+relay request are logged on one gateway, then read, listed and deleted through the other. The reads
+must return content only the origin object holds (an earlier chat turn, a relay body tail past the
+2 KiB database preview), the reader's bucket must stay empty, and the deletes must remove the objects
+from the origin bucket. Both directions run, and each gateway's startup log must not report its peer
+as unreachable. It needs `POSTGRES_URL` because the two processes share one logs database.
+
+Against every other cell it runs:
 
 - `run-content-logging-matrix.mjs`: every combination of client, virtual key, per-request
   header and OTel connector content settings. Each case sends an LLM request and a relay request
@@ -537,8 +692,8 @@ skipped without it. Against each cell it runs:
 
 A parity check that differs by design is listed in `KNOWN_GAPS` (`lib/relay-matrix.mjs`) and
 reports `GAP`; a listed gap that stops reproducing fails the run as `STALE`. The squid, stunnel
-and microsocks proxy matrix (`make run-e2e-api PROXY=1`) also sends the relays-e2e rows through
-every proxy cell, with the profile's relays given each cell's proxy.
+and microsocks proxy matrix (`make run-e2e-api PROXY=1`) also sends the relay harness's proxy
+pillar row through every proxy cell, with the profile's relays given each cell's proxy.
 
 ## Contents
 

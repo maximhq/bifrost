@@ -296,6 +296,65 @@ func TestLiveCache_FillCallersQueuedBeforeALoadShareIt(t *testing.T) {
 	assert.Equal(t, []string{"v1", "v1"}, results)
 }
 
+// TestLiveCache_EvictByLabelDropsTheEntriesFiledUnderOneLabel checks that EvictByLabel removes every
+// entry filed under the label with its index binding, leaves the others, and stops a fill that started
+// before it from installing its result.
+func TestLiveCache_EvictByLabelDropsTheEntriesFiledUnderOneLabel(t *testing.T) {
+	byValue := func(_ string, v string) []string { return strings.Split(v, ",") }
+	c := newTestCache[string](t, WithCacheLabels(byValue))
+	ctx := context.Background()
+	for _, fill := range []struct{ key, value, index string }{{"k1", "red", "id1"}, {"k2", "red,blue", "id2"}, {"k3", "blue", "id3"}} {
+		_, err := c.Fill(ctx, fill.key, fillWith(fill.value, fill.index))
+		require.NoError(t, err)
+	}
+
+	assert.Equal(t, 2, c.EvictByLabel("red"))
+	for _, key := range []string{"k1", "k2"} {
+		_, ok := c.Get(key)
+		assert.False(t, ok, "%s is filed under the label and must go", key)
+	}
+	_, ok := c.Get("k3")
+	assert.True(t, ok, "an entry under another label must stay")
+	_, bound := c.byIndex.Get("id1")
+	assert.False(t, bound, "an evicted entry's index binding must go with it")
+	assert.Equal(t, 0, c.EvictByLabel("red"), "nothing is filed under the label any more")
+
+	started, release := make(chan struct{}), make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, err := c.Fill(ctx, "k4", func() (string, string, error) {
+			close(started)
+			<-release
+			return "red", "", nil
+		})
+		assert.NoError(t, err)
+	}()
+	<-started
+	c.EvictByLabel("red")
+	close(release)
+	<-done
+	_, ok = c.Get("k4")
+	assert.False(t, ok, "a fill that started before the eviction must not install its result")
+}
+
+// TestLiveCache_EvictByLabelRemovesAnExpiredEntryTheSweepHasNotReached checks that EvictByLabel
+// removes and counts an entry whose TTL ran out before the sweep, as a table's DeleteByLabel does,
+// so nothing stays filed under the label.
+func TestLiveCache_EvictByLabelRemovesAnExpiredEntryTheSweepHasNotReached(t *testing.T) {
+	clock := setClock(t, time.Unix(1_000, 0))
+	byValue := func(_ string, v string) []string { return []string{v} }
+	c := newTestCache[string](t, WithCacheLabels(byValue), WithCacheTTL(func(string) time.Duration { return time.Minute }))
+	_, err := c.Fill(context.Background(), "k1", fillWith("red", "id1"))
+	require.NoError(t, err)
+	*clock = clock.Add(2 * time.Minute)
+
+	assert.Equal(t, 1, c.EvictByLabel("red"), "the expired entry is removed and counted")
+	assert.Empty(t, c.entries.keysWithLabel("red"), "nothing stays filed under the label")
+	_, held := c.entries.shard("k1").get("k1")
+	assert.False(t, held, "the entry is gone, not left for the sweep")
+}
+
 // TestLiveCache_FillAfterAnEvictionDuringALoadGetsANewLoad checks the case a shared load would get
 // wrong: a write evicts a key while a load that read the old value runs, and a caller arriving
 // after the eviction gets a load that started after it, not the running one.

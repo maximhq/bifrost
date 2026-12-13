@@ -52,6 +52,7 @@ transports/bifrost-http/v1.5.x
 test-reports
 tests/e2e/api/newman-reports
 tests/e2e/api/collections/mcp-harness.json
+tests/e2e/api/collections/relay-harness.json
 
 # AI Agent specific
 settings.local.json

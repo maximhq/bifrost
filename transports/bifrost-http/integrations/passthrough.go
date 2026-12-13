@@ -106,12 +106,12 @@ func NewOpenAIPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.Handle
 }
 
 // chatGPTUpstreamURL is the ChatGPT backend, the only OpenAI upstream that accepts a caller's ChatGPT sign-in token.
-const chatGPTUpstreamURL = "https://chatgpt.com"
+const chatGPTUpstreamURL = schemas.ChatGPTUpstreamURL
 
 const (
 	chatGPTPassthroughPrefix  = "/chatgpt_passthrough"
-	chatGPTCodexModelsPath    = "/backend-api/codex/models"
-	chatGPTCodexResponsesPath = "/backend-api/codex/responses"
+	chatGPTCodexModelsPath    = schemas.ChatGPTCodexModelsPath
+	chatGPTCodexResponsesPath = schemas.ChatGPTCodexResponsesPath
 
 	// ChatGPTCodexResponsesRoute is the Codex responses route. A POST streams over HTTP; a
 	// WebSocket upgrade on the same path is served by the Codex WebSocket relay.

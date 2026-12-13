@@ -87,9 +87,10 @@
 		"agentSettings": "代理設定",
 		"orgChart": "組織結構圖",
 		"incidents": "事件",
-		"cluster": "簇",
+		"systemHealth": "系統健康",
 		"clusterNodes": "節點",
 		"clusterStorage": "貯存",
+		"inMemoryData": "記憶體資料",
 		"skills": "技能",
 		"skillsSettings": "技能設定"
 	},
@@ -172,11 +173,12 @@
 		"agentSettings": "代理網關配置",
 		"orgChart": "跨業務部門、團隊和使用者的預算和使用情況",
 		"guardrailIncidents": "請求被護欄阻止或標記",
-		"cluster": "監控 Bifrost 集群",
+		"systemHealth": "監控節點、儲存和記憶體資料",
 		"clusterNodes": "節點健康狀況、CPU、記憶體和請求率",
 		"clusterStorage": "配置和日誌儲存資料庫、池和慢速查詢",
+		"inMemoryData": "每個節點在記憶體中保存的條目數和估算大小",
 		"clusterIncidents": "記憶體、訊息傳遞和資料庫事件",
-		"clusterSettings": "監控、樣本保留和記憶體閾值",
+		"clusterSettings": "快照、監控、樣本保留和記憶體閾值",
 		"adaptiveRoutingIncidents": "自適應路由事件",
 		"skills": "管理技能和市場設置",
 		"skillsSettings": "技能市場配置"
@@ -331,6 +333,7 @@
 		"promptRepository": "提示詞倉庫",
 		"modelProviders": "模型供應商",
 		"routingTree": "路由樹",
+		"systemHealthSettings": "系統健康設定",
 		"userProvisioning": "使用者配置"
 	},
 	"error": {

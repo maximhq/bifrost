@@ -1,0 +1,703 @@
+package handlers
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// deleteReadFailures fails a database's reads while armed: left below zero fails every read.
+type deleteReadFailures struct {
+	left atomic.Int32
+}
+
+// install registers the failures on db's query callbacks.
+func (f *deleteReadFailures) install(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:delete_read_failures", func(tx *gorm.DB) {
+		for {
+			left := f.left.Load()
+			if left == 0 {
+				return
+			}
+			if left < 0 || f.left.CompareAndSwap(left, left-1) {
+				break
+			}
+		}
+		_ = tx.AddError(errors.New("sql: database is closed"))
+	}))
+}
+
+// errDeleteContractStep is the failure a manager whose removal read nothing reports after it, as a
+// removal whose plugin is not loaded does.
+var errDeleteContractStep = errors.New("plugin not loaded")
+
+// deleteContractEnv is a config store and a live store loaded from it, with managers that make
+// memory follow a delete the way the server does: the deleted record is removed in one refresh,
+// through which the live store follows its links.
+type deleteContractEnv struct {
+	config *lib.Config
+	store  configstore.ConfigStore
+	live   *livestore.Store
+	reads  *deleteReadFailures
+	// fail makes the manager call fail after the commit: the re-reads of the records naming the
+	// deleted one find the database unreadable, and a call that read nothing reports
+	// errDeleteContractStep once its removal stands.
+	fail bool
+	// calls counts manager calls.
+	calls int
+}
+
+// newDeleteContractEnv seeds a fresh config store with seed and loads a live store from it.
+func newDeleteContractEnv(t *testing.T, seed func(t *testing.T, ctx context.Context, store configstore.ConfigStore)) *deleteContractEnv {
+	t.Helper()
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	ctx := context.Background()
+	store := setupPricingOverrideHandlerStore(t)
+	if seed != nil {
+		seed(t, ctx, store)
+	}
+	config := libtest.WithSettings(t, &lib.Config{ConfigStore: store}, libtest.Settings{Client: &configstore.ClientConfig{}})
+	live := liveStoreForTest(t)
+	require.NoError(t, config.AttachLiveStore(live))
+	require.NoError(t, live.LoadAll(ctx, store.DB()))
+	e := &deleteContractEnv{config: config, store: store, live: live, reads: &deleteReadFailures{}}
+	e.reads.install(t, store.DB())
+	return e
+}
+
+// refresh is the memory work of every manager call a delete route makes: refs in one refresh, with
+// a failure after the commit when fail is set.
+func (e *deleteContractEnv) refresh(ctx context.Context, refs ...livestore.Ref) error {
+	e.calls++
+	quick := livestore.RetryErrors(1, time.Millisecond)
+	if !e.fail {
+		return lib.RefreshLiveStore(ctx, e.live, refs, quick)
+	}
+	e.reads.left.Store(-1)
+	defer e.reads.left.Store(0)
+	if err := lib.RefreshLiveStore(ctx, e.live, refs, quick); err != nil {
+		return err
+	}
+	return &lib.SavedNotAppliedError{Err: errDeleteContractStep}
+}
+
+// removeRef is the Remove ref of one record.
+func removeRef(kind livestore.Kind, id string) livestore.Ref {
+	return livestore.Ref{Kind: kind, ID: id, Remove: true}
+}
+
+// deleteContractGovernance is the governance manager of the delete routes.
+type deleteContractGovernance struct {
+	pricingOverrideTestGovernanceManager
+	e *deleteContractEnv
+}
+
+// RemoveVirtualKey drops the key.
+func (g deleteContractGovernance) RemoveVirtualKey(ctx context.Context, id string) error {
+	return g.e.refresh(ctx, removeRef(livestore.KindVirtualKey, id))
+}
+
+// RemoveTeam drops the team.
+func (g deleteContractGovernance) RemoveTeam(ctx context.Context, id string) error {
+	return g.e.refresh(ctx, removeRef(livestore.KindTeam, id))
+}
+
+// RemoveCustomer drops the customer.
+func (g deleteContractGovernance) RemoveCustomer(ctx context.Context, id string) error {
+	return g.e.refresh(ctx, removeRef(livestore.KindCustomer, id))
+}
+
+// RemoveModelConfig drops the model config.
+func (g deleteContractGovernance) RemoveModelConfig(ctx context.Context, id string) error {
+	return g.e.refresh(ctx, removeRef(livestore.KindModelConfig, id))
+}
+
+// DeletePricingOverride drops the pricing override.
+func (g deleteContractGovernance) DeletePricingOverride(ctx context.Context, id string) error {
+	return g.e.refresh(ctx, removeRef(livestore.KindPricingOverride, id))
+}
+
+// RemoveVirtualMCP drops the Virtual MCP.
+func (g deleteContractGovernance) RemoveVirtualMCP(ctx context.Context, id uint) error {
+	return g.e.refresh(ctx, removeRef(livestore.KindVirtualMCP, registry.VirtualMCPKey(id)))
+}
+
+// deleteContractMCP is the MCP manager of the MCP client delete route.
+type deleteContractMCP struct {
+	MCPManager
+	e *deleteContractEnv
+}
+
+// RemoveMCPClient drops the client.
+func (m deleteContractMCP) RemoveMCPClient(ctx context.Context, id string) error {
+	return m.e.refresh(ctx, removeRef(livestore.KindMCPClient, id))
+}
+
+// deleteContractProviders is the provider manager of the provider and provider key delete routes.
+type deleteContractProviders struct {
+	ProviderManager
+	e *deleteContractEnv
+}
+
+// RemoveProvider drops the provider.
+func (p deleteContractProviders) RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error {
+	return p.e.refresh(ctx, removeRef(livestore.KindProvider, string(provider)))
+}
+
+// OnKeyDeleted counts the call; the key's memory work is the config's.
+func (p deleteContractProviders) OnKeyDeleted(context.Context, schemas.ModelProvider, string) error {
+	p.e.calls++
+	return nil
+}
+
+// deleteContractRouting is the routing manager of the routing rule and model router delete routes.
+type deleteContractRouting struct {
+	RoutingManager
+	e *deleteContractEnv
+}
+
+// RemoveRoutingRule drops the rule.
+func (r deleteContractRouting) RemoveRoutingRule(ctx context.Context, id string) error {
+	return r.e.refresh(ctx, removeRef(livestore.KindRoutingRule, id))
+}
+
+// RemoveModelRouter drops the router.
+func (r deleteContractRouting) RemoveModelRouter(ctx context.Context, id string) error {
+	return r.e.refresh(ctx, removeRef(livestore.KindModelRouter, id))
+}
+
+// deleteContractWebhooks is the webhook manager of the webhook delete route.
+type deleteContractWebhooks struct {
+	WebhookEndpointManager
+	e *deleteContractEnv
+}
+
+// RemoveWebhookEndpoint drops the endpoint.
+func (w deleteContractWebhooks) RemoveWebhookEndpoint(ctx context.Context, id string) error {
+	return w.e.refresh(ctx, removeRef(livestore.KindWebhookEndpoint, id))
+}
+
+// deleteContractPrompts is the prompt manager of the folder and prompt version delete routes.
+type deleteContractPrompts struct {
+	e *deleteContractEnv
+}
+
+// RefreshPrompts refreshes the named prompts, or drops them when removed is set.
+func (p deleteContractPrompts) RefreshPrompts(ctx context.Context, promptIDs []string, removed bool, _ ...livestore.RefreshOption) error {
+	refs := make([]livestore.Ref, 0, len(promptIDs))
+	for _, id := range promptIDs {
+		refs = append(refs, livestore.Ref{Kind: livestore.KindPrompt, ID: id, Remove: removed})
+	}
+	return p.e.refresh(ctx, refs...)
+}
+
+// RefreshFolder refreshes the folder, or drops it when removed is set.
+func (p deleteContractPrompts) RefreshFolder(ctx context.Context, id string, removed bool, _ ...livestore.RefreshOption) error {
+	return p.e.refresh(ctx, livestore.Ref{Kind: livestore.KindFolder, ID: id, Remove: removed})
+}
+
+// seedVirtualKey commits a virtual key under the given team and customer, either of which may be
+// empty.
+func seedVirtualKey(t *testing.T, ctx context.Context, store configstore.ConfigStore, id, teamID, customerID string) {
+	t.Helper()
+	vk := &configstoreTables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
+	if teamID != "" {
+		vk.TeamID = &teamID
+	}
+	if customerID != "" {
+		vk.CustomerID = &customerID
+	}
+	require.NoError(t, store.CreateVirtualKey(ctx, vk))
+}
+
+// deleteContractVirtualMCPID is the ID the Virtual MCP rows are seeded under.
+const deleteContractVirtualMCPID = 7
+
+// deleteContractRoute is one delete route checked by TestDeleteRoutesFollowTheDeleteRule.
+type deleteContractRoute struct {
+	name  string
+	noun  string // the change SendReloadFailure names
+	event string // the audit event the delete records
+	// seed commits the row the route deletes and any record naming it, before the live store loads.
+	seed func(t *testing.T, ctx context.Context, store configstore.ConfigStore)
+	// call runs the route against the seeded row.
+	call func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx)
+	// held reports whether memory holds the deleted record.
+	held func(e *deleteContractEnv) bool
+	// names, when set, reports whether a record memory holds still names the deleted one: the
+	// record the route seeds to name it, which the live store re-reads through its link.
+	names func(e *deleteContractEnv) bool
+	// stored reports whether the database still holds the deleted row.
+	stored func(t *testing.T, e *deleteContractEnv) bool
+	// drop deletes the row from the database alone, as a delete elsewhere does.
+	drop func(t *testing.T, e *deleteContractEnv)
+	// part marks a row that is part of another record, which its delete updates: when the re-read of
+	// that record fails, memory keeps it as it was.
+	part bool
+	// armAfterCommit, when set, arms e.reads once the route's delete has committed, for a route
+	// whose removal runs outside its manager call; the manager then does not fail.
+	armAfterCommit func(t *testing.T, e *deleteContractEnv)
+}
+
+// deleteContractRoutes lists every delete route the rule covers that a handler test can drive
+// with these managers.
+func deleteContractRoutes() []deleteContractRoute {
+	governance := func(e *deleteContractEnv) *GovernanceHandler {
+		return &GovernanceHandler{configStore: e.store, manager: deleteContractGovernance{e: e}}
+	}
+	routing := func(e *deleteContractEnv) *RoutingHandler {
+		return &RoutingHandler{configStore: e.store, manager: deleteContractRouting{e: e}}
+	}
+	exists := func(err error) bool { return err == nil }
+	return []deleteContractRoute{
+		{
+			name: "virtual key", noun: "Virtual key deleted", event: "virtual_key.deleted",
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				seedVirtualKey(t, ctx, store, "vk-del", "", "")
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("vk_id", "vk-del")
+				governance(e).deleteVirtualKey(ctx)
+			},
+			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.VirtualKeys.Get("vk-del"); return ok },
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetVirtualKey(context.Background(), "vk-del")
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteVirtualKey(context.Background(), "vk-del"))
+			},
+		},
+		{
+			name: "team", noun: "Team deleted", event: "team.deleted",
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-del", Name: "Deleted team"}))
+				seedVirtualKey(t, ctx, store, "vk-team", "team-del", "")
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("team_id", "team-del")
+				governance(e).deleteTeam(ctx)
+			},
+			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.Teams.Get("team-del"); return ok },
+			names: func(e *deleteContractEnv) bool {
+				vk, _ := e.live.Collections.VirtualKeys.Get("vk-team")
+				return vk.TeamID == "team-del"
+			},
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetTeam(context.Background(), "team-del")
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteTeam(context.Background(), "team-del"))
+			},
+		},
+		{
+			name: "customer", noun: "Customer deleted", event: "customer.deleted",
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: "cust-del", Name: "Deleted customer"}))
+				customerID := "cust-del"
+				require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-cust", Name: "Customer team", CustomerID: &customerID}))
+				seedVirtualKey(t, ctx, store, "vk-cust", "", "cust-del")
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("customer_id", "cust-del")
+				governance(e).deleteCustomer(ctx)
+			},
+			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.Customers.Get("cust-del"); return ok },
+			names: func(e *deleteContractEnv) bool {
+				vk, _ := e.live.Collections.VirtualKeys.Get("vk-cust")
+				team, _ := e.live.Collections.Teams.Get("team-cust")
+				return vk.CustomerID == "cust-del" || team.CustomerID == "cust-del"
+			},
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetCustomer(context.Background(), "cust-del")
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteCustomer(context.Background(), "cust-del"))
+			},
+		},
+		{
+			name: "model config", noun: "Model config deleted", event: "model_config.deleted",
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-del", ModelName: "gpt-4o"}))
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("mc_id", "mc-del")
+				governance(e).deleteModelConfig(ctx)
+			},
+			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.ModelConfigs.Get("mc-del"); return ok },
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetModelConfigByID(context.Background(), "mc-del")
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteModelConfig(context.Background(), "mc-del"))
+			},
+		},
+		{
+			name: "provider governance", noun: "Provider governance deleted", event: "provider_governance.deleted",
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
+				require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-provider", ModelName: configstoreTables.ModelConfigAllModels, Provider: schemas.Ptr("openai")}))
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("provider_name", "openai")
+				governance(e).deleteProviderGovernance(ctx)
+			},
+			held: func(e *deleteContractEnv) bool {
+				_, ok := e.live.Collections.ModelConfigs.Get("mc-provider")
+				return ok
+			},
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetModelConfigByID(context.Background(), "mc-provider")
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteModelConfig(context.Background(), "mc-provider"))
+			},
+		},
+		{
+			name: "pricing override", noun: "Pricing override deleted", event: "pricing_override.deleted",
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				now := time.Now().UTC()
+				require.NoError(t, store.CreatePricingOverride(ctx, &configstoreTables.TablePricingOverride{
+					ID: "override-del", Name: "Deleted override", ScopeKind: string(modelcatalog.ScopeKindGlobal),
+					MatchType: string(modelcatalog.MatchTypeExact), Pattern: "gpt-4.1", CreatedAt: now, UpdatedAt: now,
+					PricingPatchJSON: `{"input_cost_per_token":1}`, RequestTypes: []schemas.RequestType{schemas.ChatCompletionRequest},
+				}))
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("id", "override-del")
+				governance(e).deletePricingOverride(ctx)
+			},
+			held: func(e *deleteContractEnv) bool {
+				_, ok := e.live.Collections.PricingOverrides.Get("override-del")
+				return ok
+			},
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetPricingOverrideByID(context.Background(), "override-del")
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeletePricingOverride(context.Background(), "override-del"))
+			},
+		},
+		{
+			name: "routing rule", noun: "Routing rule deleted", event: "routing_rule.deleted",
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.CreateRoutingRule(ctx, &configstoreTables.TableRoutingRule{
+					ID: "rule-del", Name: "Deleted rule", Enabled: schemas.Ptr(true), CelExpression: "true", Scope: "global",
+					Targets: []configstoreTables.TableRoutingTarget{{Provider: schemas.Ptr("openai"), Weight: 1}},
+				}))
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("rule_id", "rule-del")
+				routing(e).deleteRoutingRule(ctx)
+			},
+			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.RoutingRules.Get("rule-del"); return ok },
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetRoutingRule(context.Background(), "rule-del")
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteRoutingRule(context.Background(), "rule-del"))
+			},
+		},
+		{
+			name: "model router", noun: "Model router deleted", event: "model_router.deleted",
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.CreateModelRouter(ctx, &configstore.ModelRouter{ID: "router-del", Name: "Deleted router", ComplexityAnalyzerConfig: configstore.ComplexityAnalyzerConfig{
+					TierBoundaries: configstore.ComplexityTierBoundaries{SimpleMedium: 0.10, MediumComplex: 0.30},
+					Keywords: configstore.ComplexityEditableKeywordConfig{
+						SimpleKeywords: []string{"hello"}, MediumKeywords: []string{"api"}, ComplexKeywords: []string{"tradeoffs"},
+					},
+				}}))
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("router_id", "router-del")
+				routing(e).deleteModelRouter(ctx)
+			},
+			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.ModelRouters.Get("router-del"); return ok },
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetModelRouter(context.Background(), "router-del")
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteModelRouter(context.Background(), "router-del"))
+			},
+		},
+		{
+			name: "webhook", noun: "Webhook deleted", event: "webhook.deleted",
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.CreateWebhookEndpoint(ctx, &configstoreTables.TableWebhookEndpoint{
+					ID: "hook-del", Name: "Deleted hook", URL: "https://hooks.example/endpoint",
+					Secret: schemas.NewSecretVar("whsec-test"),
+				}))
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("id", "hook-del")
+				(&WebhookHandler{store: e.config, manager: deleteContractWebhooks{e: e}}).deleteWebhookEndpoint(ctx)
+			},
+			held: func(e *deleteContractEnv) bool {
+				_, ok := e.live.Collections.WebhookEndpoints.Get("hook-del")
+				return ok
+			},
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetWebhookEndpointByID(context.Background(), "hook-del")
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteWebhookEndpoint(context.Background(), "hook-del"))
+			},
+		},
+		{
+			name: "virtual MCP", noun: "Virtual MCP deleted", event: "virtual_mcp.deleted",
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.CreateVirtualMCP(ctx, &configstoreTables.TableVirtualMCP{ID: deleteContractVirtualMCPID, Name: "research", Enabled: true}))
+				seedVirtualKey(t, ctx, store, "vk-vmcp", "", "")
+				require.NoError(t, store.AttachVirtualMCPToVirtualKey(ctx, deleteContractVirtualMCPID, "vk-vmcp"))
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("id", strconv.Itoa(deleteContractVirtualMCPID))
+				(&VirtualMCPHandler{store: e.config, governanceManager: deleteContractGovernance{e: e}, logger: &mockLogger{}}).deleteVirtualMCP(ctx)
+			},
+			held: func(e *deleteContractEnv) bool {
+				_, ok := e.live.Collections.VirtualMCPs.Get(registry.VirtualMCPKey(deleteContractVirtualMCPID))
+				return ok
+			},
+			names: func(e *deleteContractEnv) bool {
+				vk, _ := e.live.Collections.VirtualKeys.Get("vk-vmcp")
+				return slices.Contains(registry.GrantedVirtualMCPs(vk.Grants), registry.VirtualMCPKey(deleteContractVirtualMCPID))
+			},
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetVirtualMCPByID(context.Background(), deleteContractVirtualMCPID)
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteVirtualMCP(context.Background(), deleteContractVirtualMCPID))
+			},
+		},
+		{
+			name: "MCP client", noun: "MCP client deleted", event: "mcp_client.deleted",
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+					ID: "mcp-del", Name: "deleted_client", ConnectionType: schemas.MCPConnectionTypeHTTP,
+					ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
+				}, nil))
+				row, err := store.GetMCPClientByID(ctx, "mcp-del")
+				require.NoError(t, err)
+				seedVirtualKey(t, ctx, store, "vk-mcp", "", "")
+				require.NoError(t, store.CreateVirtualKeyMCPConfig(ctx, &configstoreTables.TableVirtualKeyMCPConfig{VirtualKeyID: "vk-mcp", MCPClientID: row.ID, ToolsToExecute: []string{"*"}}))
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("id", "mcp-del")
+				(&MCPHandler{store: e.config, manager: deleteContractMCP{e: e}, governanceManager: deleteContractGovernance{e: e}}).deleteMCPClient(ctx)
+			},
+			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.MCPClients.Get("mcp-del"); return ok },
+			names: func(e *deleteContractEnv) bool {
+				vk, _ := e.live.Collections.VirtualKeys.Get("vk-mcp")
+				return slices.Contains(registry.GrantedMCPClients(vk.Grants), "mcp-del")
+			},
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetMCPClientByID(context.Background(), "mcp-del")
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteMCPClientConfig(context.Background(), "mcp-del"))
+			},
+		},
+		{
+			name: "provider", noun: "Provider deleted", event: "provider.deleted",
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
+				seedVirtualKey(t, ctx, store, "vk-provider", "", "")
+				require.NoError(t, store.CreateVirtualKeyProviderConfig(ctx, &configstoreTables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-provider", Provider: "openai"}))
+				require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-openai", ModelName: "gpt-4o", Provider: schemas.Ptr("openai")}))
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("provider", "openai")
+				(&ProviderHandler{config: e.config, manager: deleteContractProviders{e: e}}).deleteProvider(ctx)
+			},
+			held: func(e *deleteContractEnv) bool {
+				_, provider := e.live.Collections.Providers.Get("openai")
+				_, modelConfig := e.live.Collections.ModelConfigs.Get("mc-openai")
+				return provider || modelConfig
+			},
+			names: func(e *deleteContractEnv) bool {
+				vk, _ := e.live.Collections.VirtualKeys.Get("vk-provider")
+				return slices.Contains(registry.GrantedProviders(vk.Grants), "openai")
+			},
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetProvider(context.Background(), schemas.OpenAI)
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteProvider(context.Background(), schemas.OpenAI))
+			},
+		},
+		{
+			name: "provider key", noun: "Provider key deleted", event: "provider_key.deleted",
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
+				for _, id := range []string{"k-del", "k-kept"} {
+					require.NoError(t, store.CreateProviderKey(ctx, schemas.OpenAI, schemas.Key{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-" + id), Models: schemas.WhiteList{"*"}, Weight: 1}))
+				}
+				seedVirtualKey(t, ctx, store, "vk-key", "", "")
+				db := store.DB()
+				var key configstoreTables.TableKey
+				require.NoError(t, db.Where("key_id = ?", "k-del").First(&key).Error)
+				pc := configstoreTables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-key", Provider: "openai"}
+				require.NoError(t, db.Omit(clause.Associations).Create(&pc).Error)
+				require.NoError(t, db.Omit(clause.Associations).Create(&configstoreTables.TableVirtualKeyProviderConfigKey{TableVirtualKeyProviderConfigID: pc.ID, TableKeyID: key.ID}).Error)
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("provider", "openai")
+				ctx.SetUserValue("key_id", "k-del")
+				attachBifrostClient(t, e.config)
+				(&ProviderHandler{config: e.config, manager: deleteContractProviders{e: e}}).deleteProviderKey(ctx)
+			},
+			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.ProviderKeys.Get("k-del"); return ok },
+			names: func(e *deleteContractEnv) bool {
+				vk, _ := e.live.Collections.VirtualKeys.Get("vk-key")
+				return slices.Contains(registry.GrantedProviderKeys(vk.Grants), "k-del")
+			},
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				var n int64
+				require.NoError(t, e.store.DB().Model(&configstoreTables.TableKey{}).Where("key_id = ?", "k-del").Count(&n).Error)
+				return n > 0
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteProviderKey(context.Background(), schemas.OpenAI, "k-del"))
+			},
+			armAfterCommit: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DB().Callback().Delete().After("gorm:delete").Register("test:arm_after_key_delete", func(tx *gorm.DB) {
+					if tx.Statement.Table == (configstoreTables.TableKey{}).TableName() {
+						e.reads.left.Store(-1)
+					}
+				}))
+			},
+		},
+		{
+			name: "prompt folder", noun: "Folder deleted", event: "prompt_folder.deleted",
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.CreateFolder(ctx, &configstoreTables.TableFolder{ID: "folder-del", Name: "Deleted folder"}))
+				require.NoError(t, store.CreatePrompt(ctx, &configstoreTables.TablePrompt{ID: "prompt-in-folder", Name: "In folder", FolderID: schemas.Ptr("folder-del")}))
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("id", "folder-del")
+				(&PromptsHandler{store: e.store, manager: deleteContractPrompts{e: e}}).deleteFolder(ctx)
+			},
+			held: func(e *deleteContractEnv) bool {
+				_, ok := e.live.Collections.Prompts.Get("prompt-in-folder")
+				return ok
+			},
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetFolderByID(context.Background(), "folder-del")
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteFolder(context.Background(), "folder-del"))
+			},
+		},
+		{
+			name: "prompt version", noun: "Prompt version deleted", event: "prompt_version.deleted", part: true,
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.CreatePrompt(ctx, &configstoreTables.TablePrompt{ID: "prompt-versions", Name: "Versions"}))
+				for i := 0; i < 2; i++ {
+					require.NoError(t, store.CreatePromptVersion(ctx, &configstoreTables.TablePromptVersion{PromptID: "prompt-versions", Messages: []configstoreTables.TablePromptVersionMessage{{Message: []byte(`{"role":"system","content":"hi"}`)}}}))
+				}
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("id", "2")
+				(&PromptsHandler{store: e.store, manager: deleteContractPrompts{e: e}}).deleteVersion(ctx)
+			},
+			held: func(e *deleteContractEnv) bool {
+				_, ok := e.live.Collections.PromptVersions.Get(registry.NumericID(2))
+				return ok
+			},
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetPromptVersionByID(context.Background(), 2)
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeletePromptVersion(context.Background(), 2))
+			},
+		},
+	}
+}
+
+// TestDeleteRoutesFollowTheDeleteRule checks every delete route against the delete rule: a delete
+// removes its record and the live store follows its links, so no record memory holds still names
+// it; when the re-read of the records naming it fails after the delete committed, the route answers
+// the saved-but-not-loaded 500, the row stays deleted, the deleted record is gone from memory and
+// the delete is recorded; when the row is already gone from the database, the route answers 404,
+// makes no manager call, records nothing and leaves memory as it is.
+func TestDeleteRoutesFollowTheDeleteRule(t *testing.T) {
+	for _, route := range deleteContractRoutes() {
+		t.Run(route.name+"/a delete", func(t *testing.T) {
+			e := newDeleteContractEnv(t, route.seed)
+			require.True(t, route.held(e), "memory holds the record before the delete")
+			if route.names != nil {
+				require.True(t, route.names(e), "fixture check: a record in memory names the deleted one")
+			}
+			ctx := newTestRequestCtx("")
+			route.call(t, e, ctx)
+
+			requireStatus(t, ctx, fasthttp.StatusOK)
+			requireSingleAuditChange(t, ctx, route.event)
+			require.False(t, route.stored(t, e), "the row is deleted")
+			require.False(t, route.held(e), "the record leaves memory")
+			if route.names != nil {
+				require.False(t, route.names(e), "the record naming the deleted one is re-read without it")
+			}
+		})
+		t.Run(route.name+"/a failed re-read after the commit", func(t *testing.T) {
+			e := newDeleteContractEnv(t, route.seed)
+			require.True(t, route.held(e), "memory holds the record before the delete")
+			if route.armAfterCommit != nil {
+				route.armAfterCommit(t, e)
+			} else {
+				e.fail = true
+			}
+			ctx := newTestRequestCtx("")
+			route.call(t, e, ctx)
+			e.reads.left.Store(0)
+
+			requireSavedNotLoaded(t, ctx, route.noun)
+			requireSingleAuditChange(t, ctx, route.event)
+			require.False(t, route.stored(t, e), "the delete stays")
+			require.Equal(t, route.part, route.held(e), "a record of its own is removed whatever the re-read returned")
+		})
+		t.Run(route.name+"/a row already gone", func(t *testing.T) {
+			e := newDeleteContractEnv(t, route.seed)
+			route.drop(t, e)
+			ctx := newTestRequestCtx("")
+			route.call(t, e, ctx)
+
+			requireStatus(t, ctx, fasthttp.StatusNotFound)
+			require.Empty(t, liveAuditChanges(ctx), "nothing was deleted, so nothing is recorded")
+			require.Zero(t, e.calls, "memory is not asked to follow a delete that did not happen")
+			require.True(t, route.held(e), "memory is left as it is")
+		})
+	}
+}

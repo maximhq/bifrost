@@ -87,9 +87,10 @@
 		"agentSettings": "エージェント設定",
 		"orgChart": "組織図",
 		"incidents": "インシデント",
-		"cluster": "クラスター",
+		"systemHealth": "システムヘルス",
 		"clusterNodes": "ノード",
 		"clusterStorage": "ストレージ",
+		"inMemoryData": "インメモリデータ",
 		"skills": "スキル",
 		"skillsSettings": "スキル設定"
 	},
@@ -172,11 +173,12 @@
 		"agentSettings": "Agent Gateway の構成",
 		"orgChart": "事業部門・チーム・ユーザーごとの予算と使用状況",
 		"guardrailIncidents": "ガードレールによりブロックまたはフラグ付けされたリクエスト",
-		"cluster": "Bifrost クラスターを監視",
+		"systemHealth": "ノード、ストレージ、インメモリデータを監視",
 		"clusterNodes": "ノードの状態、CPU、メモリ、リクエストレート",
 		"clusterStorage": "構成・ログストアのデータベース、プール、スロークエリ",
+		"inMemoryData": "各ノードがメモリに保持するエントリ数と推定サイズ",
 		"clusterIncidents": "メモリ、メッセージ配信、データベースのインシデント",
-		"clusterSettings": "監視、サンプル保持、メモリしきい値",
+		"clusterSettings": "スナップショット、監視、サンプル保持、メモリしきい値",
 		"adaptiveRoutingIncidents": "適応型ルーティングのインシデント",
 		"skills": "スキルとマーケットプレイス設定を管理",
 		"skillsSettings": "スキルマーケットプレイスの構成"
@@ -331,6 +333,7 @@
 		"promptRepository": "プロンプトリポジトリ",
 		"modelProviders": "モデルプロバイダー",
 		"routingTree": "ルーティングツリー",
+		"systemHealthSettings": "システムヘルスの設定",
 		"userProvisioning": "ユーザープロビジョニング"
 	},
 	"error": {

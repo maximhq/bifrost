@@ -13,6 +13,7 @@ import (
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/routing"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
@@ -184,7 +185,7 @@ func (s suggestionsConfigStore) GetComplexitySuggestionSchedule(context.Context,
 }
 
 // ReloadModelRouter records a router reload.
-func (f *suggestionManagerFake) ReloadModelRouter(_ context.Context, id string) error {
+func (f *suggestionManagerFake) ReloadModelRouter(_ context.Context, id string, opts ...livestore.RefreshOption) error {
 	if f.reloads == nil {
 		f.reloads = map[string]int{}
 	}

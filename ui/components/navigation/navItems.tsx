@@ -21,6 +21,7 @@ import {
 	Gavel,
 	GitCompareArrows,
 	Globe,
+	HeartPulse,
 	Hexagon,
 	History,
 	House,
@@ -30,6 +31,7 @@ import {
 	LayoutGrid,
 	Logs,
 	Megaphone,
+	MemoryStick,
 	Network,
 	Palette,
 	Plug,
@@ -410,7 +412,6 @@ export function useNavItems(): NavItem[] {
 				icon: Bot,
 				description: t("navDesc.agents"),
 				hasAccess: hasAgentGatewayAccess,
-				new: true,
 				subItems: [
 					{
 						id: "agents.catalog",
@@ -704,11 +705,12 @@ export function useNavItems(): NavItem[] {
 			},
 			{
 				id: "cluster",
-				title: t("nav.cluster"),
+				title: t("nav.systemHealth"),
 				url: "/workspace/cluster",
 				enterpriseOnly: true,
-				icon: Network,
-				description: t("navDesc.cluster"),
+				new: true,
+				icon: HeartPulse,
+				description: t("navDesc.systemHealth"),
 				hasAccess: hasClusterConfigAccess,
 				subItems: [
 					{
@@ -725,6 +727,14 @@ export function useNavItems(): NavItem[] {
 						url: "/workspace/cluster/storage",
 						icon: Database,
 						description: t("navDesc.clusterStorage"),
+						hasAccess: hasClusterConfigAccess,
+					},
+					{
+						id: "cluster.memory",
+						title: t("nav.inMemoryData"),
+						url: "/workspace/cluster/memory",
+						icon: MemoryStick,
+						description: t("navDesc.inMemoryData"),
 						hasAccess: hasClusterConfigAccess,
 					},
 					{

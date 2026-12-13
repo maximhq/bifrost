@@ -40,8 +40,12 @@ type WSResponsesHandler struct {
 	upgrader     ws.FastHTTPUpgrader
 }
 
-// NewWSResponsesHandler creates a new WebSocket Responses handler.
-func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) *WSResponsesHandler {
+// NewWSResponsesHandler creates a new WebSocket Responses handler. client, config and pool are
+// required.
+func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) (*WSResponsesHandler, error) {
+	if err := requireWSDependencies("ws responses", client, config, pool); err != nil {
+		return nil, err
+	}
 	maxConns := config.WebSocketConfig.MaxConnections
 
 	return &WSResponsesHandler{
@@ -58,10 +62,29 @@ func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bf
 				if origin == "" {
 					return true
 				}
-				return IsOriginAllowed(origin, config.ClientConfig.AllowedOrigins)
+				return IsOriginAllowed(origin, config.ClientSettings().AllowedOrigins)
 			},
 		},
+	}, nil
+}
+
+// requireWSDependencies returns the missing-dependency error for the first of a WebSocket
+// handler's required dependencies that is nil (client, config with its WebSocket config and
+// its live store, pool), naming handler, or nil when all are set.
+func requireWSDependencies(handler string, client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) error {
+	switch {
+	case client == nil:
+		return MissingDependency(handler, "client")
+	case config == nil:
+		return MissingDependency(handler, "config")
+	case pool == nil:
+		return MissingDependency(handler, "pool")
+	case config.WebSocketConfig == nil:
+		return MissingDependency(handler, "config.WebSocketConfig")
+	case config.LiveStore == nil:
+		return MissingDependency(handler, "config.LiveStore")
 	}
+	return nil
 }
 
 // Close gracefully shuts down all active WebSocket responses sessions.
@@ -93,9 +116,7 @@ func (h *WSResponsesHandler) endSession(conn *ws.Conn) {
 	if session := h.sessions.Get(conn); session != nil {
 		if upstream := session.Upstream(); upstream != nil {
 			session.SetUpstream(nil)
-			if h.pool != nil {
-				h.pool.Discard(upstream)
-			}
+			h.pool.Discard(upstream)
 		}
 	}
 	h.sessions.Remove(conn)

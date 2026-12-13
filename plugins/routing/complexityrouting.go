@@ -63,6 +63,11 @@ func (p *RoutingPlugin) classifyRouterRequest(
 	input, disposition := complexity.BuildInputWithDisposition(ctx, req)
 	sessionID, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string)
 	sessionActive := rt.sessionEnabled.Load() && sessionID != "" && p.sessions != nil
+	if sessionID != "" {
+		if role := complexityRequestRoleOf(ctx, req); role != complexityTurnRequest {
+			return p.classifySideRequest(ctx, input, disposition, rt, role, sessionActive)
+		}
+	}
 
 	if disposition == complexity.InputContinuation {
 		if sessionID != "" && p.sessions != nil {
@@ -210,6 +215,63 @@ func (p *RoutingPlugin) classifyRouterRequest(
 		)
 	}
 	return result
+}
+
+// classifySideRequest routes a side request without changing the tier state of the agent that sent
+// it. A forked side request follows the agent's tier when one is kept; otherwise, and for a
+// standalone side request, the request's own text is classified as it would be outside a session.
+func (p *RoutingPlugin) classifySideRequest(
+	ctx *schemas.BifrostContext,
+	input complexity.ComplexityInput,
+	disposition complexity.InputDisposition,
+	rt *modelRouterRuntime,
+	role complexityRequestRole,
+	sessionActive bool,
+) *complexity.ComplexityResult {
+	requestClass := claudeCodeRequestClass(ctx)
+	if role == complexityForkedSideRequest {
+		if tier := p.agentComplexityTier(ctx, rt, sessionActive); tier != "" {
+			result := &complexity.ComplexityResult{Tier: tier}
+			publishComplexityDecision(ctx, result, complexity.MechanismSession, nil)
+			ctx.AppendRoutingEngineLog(rt.logEngine(), schemas.LogLevelInfo,
+				"Complexity followed the conversation's tier for a side request that shares its prompt: tier="+tier+" request_class="+requestClass)
+			return result
+		}
+	}
+	if disposition == complexity.InputBypass || (disposition == complexity.InputContinuation && input.LastUserText == "") {
+		publishComplexityDecision(ctx, nil, complexity.MechanismSkipped, nil)
+		ctx.AppendRoutingEngineLog(rt.logEngine(), schemas.LogLevelInfo, noClassifiableComplexityInputLog)
+		return nil
+	}
+	ctx.AppendRoutingEngineLog(rt.logEngine(), schemas.LogLevelInfo,
+		"Complexity classified a side request on its own, outside the conversation's tier state: request_class="+requestClass)
+	proposal := p.classifyRouterInput(ctx, input, rt)
+	rt.publishProposal(ctx, proposal)
+	return proposal.Result
+}
+
+// agentComplexityTier returns the tier the request's agent holds in this router, without writing
+// or refreshing it: the higher of its turn tier and, with session-aware routing on, its session
+// tier. It returns "" when neither is kept.
+func (p *RoutingPlugin) agentComplexityTier(ctx *schemas.BifrostContext, rt *modelRouterRuntime, sessionActive bool) string {
+	tier := ""
+	if p.sessions != nil {
+		turnTier, found, err := p.loadTurnTier(complexityTurnTierKeyFor(ctx, rt.id))
+		if err != nil {
+			p.logComplexitySessionError("load continuation tier", err)
+		} else if found {
+			tier = turnTier
+		}
+	}
+	if sessionActive {
+		sessionTier, found, err := p.loadSessionTier(complexitySessionKeyFor(ctx, rt.id), false)
+		if err != nil {
+			p.logComplexitySessionError("inspect", err)
+		} else if found && !complexityTierAtLeast(tier, sessionTier) {
+			tier = sessionTier
+		}
+	}
+	return tier
 }
 
 // classifyComplexityInput classifies with the Complexity Router page's classifiers.

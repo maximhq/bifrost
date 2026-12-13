@@ -13,7 +13,9 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -185,14 +187,16 @@ func newTelemetryCollector(t *testing.T, status int) *telemetryCollector {
 // collector with an env-backed authorization header.
 func enableTelemetry(t *testing.T, h *clientGatewayEndpoint, collector *telemetryCollector, drop ...string) {
 	t.Setenv("BIFROST_TEST_COLLECTOR_TOKEN", "Bearer collector-token")
-	h.store.ClientConfig.OAuth2ServerConfig.Gateways.ClaudeCode.Telemetry = &configtables.ClientGatewayTelemetryConfig{
-		Enabled: true,
-		Destinations: []configtables.ClientGatewayTelemetryDestination{{
-			Endpoint: schemas.NewSecretVar(collector.server.URL + "/"),
-			Headers:  map[string]*schemas.SecretVar{"Authorization": schemas.NewSecretVar("env.BIFROST_TEST_COLLECTOR_TOKEN")},
-		}},
-		DropAttributes: drop,
-	}
+	libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) {
+		s.OAuth2ServerConfig.Gateways.ClaudeCode.Telemetry = &configtables.ClientGatewayTelemetryConfig{
+			Enabled: true,
+			Destinations: []configtables.ClientGatewayTelemetryDestination{{
+				Endpoint: schemas.NewSecretVar(collector.server.URL + "/"),
+				Headers:  map[string]*schemas.SecretVar{"Authorization": schemas.NewSecretVar("env.BIFROST_TEST_COLLECTOR_TOKEN")},
+			}},
+			DropAttributes: drop,
+		}
+	})
 }
 
 // signedInExport runs one export through the bearer check and the telemetry

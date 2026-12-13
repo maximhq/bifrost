@@ -3,12 +3,18 @@ import { expect, test } from "../../core/fixtures/base.fixture";
 import {
   createContentHiddenKeyPayload,
   createGrantedKeyPayload,
+  createRelayLogsJobRelayPayload,
   createRelayLogsRelayPayload,
   createRelayLogsTeamPayload,
+  createRelayLogsUntrackedJobRelayPayload,
+  createRelayLogsUnpricedJobRelayPayload,
   createUngrantedKeyPayload,
   EXTRACT_COST,
+  JOB_ID,
+  JOB_PAGES,
   PAGED_ROW_COUNT,
   RELAY_LOGS_API,
+  RATE_PER_UNIT,
   RELAYS_API,
   type RelayLogRow,
   type RelayUpstream,
@@ -18,6 +24,8 @@ import {
   SEARCH_QUERY_MARKER,
   startRelayUpstream,
   TEAMS_API,
+  UNTRACKED_JOB_REASON,
+  NO_USAGE_JOB_REASON,
   VK_API,
 } from "./relay-logs.data";
 
@@ -217,6 +225,141 @@ test.describe("Relay Logs", () => {
   // ---------------------------------------------------------------------------------------------
   // Table
   // ---------------------------------------------------------------------------------------------
+
+  test("shows how a settled job was followed in its job row's details", async ({ relayLogsPage: page, request }) => {
+    const jobRelay = `e2e-relay-job-${Date.now()}`;
+    const created = await request.post(RELAYS_API, { data: createRelayLogsJobRelayPayload(jobRelay, upstream.url) });
+    expect(created.status(), await created.text()).toBe(201);
+    try {
+      // Created inside the try, so a failure here still deletes the relay.
+      const key = await request.post(VK_API, { data: createGrantedKeyPayload(`${jobRelay}-key`, jobRelay, teamId) });
+      expect(key.ok(), await key.text()).toBeTruthy();
+      const keyBody = await key.json();
+      vkIds.push(keyBody.virtual_key.id);
+      const start = await request.post(`/relay/${jobRelay}/v1/jobs`, {
+        headers: { "x-bf-vk": keyBody.virtual_key.value, "Content-Type": "application/json" },
+        data: { document: "invoice.pdf" },
+      });
+      expect(start.status(), await start.text()).toBe(200);
+
+      // The sweeper polls the job within a tick or two, finds it done and writes one job row.
+      let jobRow: RelayLogRow | undefined;
+      await expect
+        .poll(
+          async () => {
+            const res = await request.get(`${RELAY_LOGS_API}?relay_names=${encodeURIComponent(jobRelay)}&kinds=job&limit=5`);
+            jobRow = ((await res.json()).logs ?? [])[0];
+            return jobRow?.job_id;
+          },
+          { timeout: 60_000, message: "the job settles into one job row" },
+        )
+        .toBe(JOB_ID);
+      expect(jobRow!.cost).toBeCloseTo(JOB_PAGES * RATE_PER_UNIT, 9);
+      expect(jobRow!.job_debug?.last_status, JSON.stringify(jobRow)).toBe("SUCCEEDED");
+
+      await page.goto({ relay_names: jobRelay, kinds: ["job"] });
+      await page.openRow(jobRelay, { logId: jobRow!.id });
+      await page.openMoreDetails();
+      // One status check found this one-step job done. The count stays in the data but is not shown,
+      // as batch and video jobs show none.
+      expect(jobRow!.job_debug?.polls, JSON.stringify(jobRow)).toBe(1);
+      await expect(page.sheet.getByTestId("relay-log-job-polls")).toHaveCount(0);
+      await expect(page.sheet.getByTestId("relay-log-job-last-status")).toContainText("SUCCEEDED");
+      // The settled time as the browser shows it, in its own time zone.
+      const settled = await page.page.evaluate((iso) => {
+        const d = new Date(iso);
+        const p = (n: number) => String(n).padStart(2, "0");
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours() % 12 || 12)}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+      }, jobRow!.job_debug!.settled_at);
+      await expect(page.sheet.getByTestId("relay-log-job-settled-at")).toContainText(settled);
+      await expect(page.sheet).not.toContainText(/why it ended unpriced/i);
+    } finally {
+      const rows = await fetchRows(request, jobRelay).catch(() => [] as RelayLogRow[]);
+      if (rows.length) await request.delete(RELAY_LOGS_API, { data: { ids: rows.map((r) => r.id) } }).catch(() => undefined);
+      await request.delete(`${RELAYS_API}/${jobRelay}`).catch(() => undefined);
+    }
+  });
+
+  test("shows an unpriced job's reason in words, in the list and in its details", async ({ relayLogsPage: page, request }) => {
+    const unpricedRelay = `e2e-relay-unpriced-${Date.now()}`;
+    const created = await request.post(RELAYS_API, { data: createRelayLogsUnpricedJobRelayPayload(unpricedRelay, upstream.url) });
+    expect(created.status(), await created.text()).toBe(201);
+    try {
+      const key = await request.post(VK_API, { data: createGrantedKeyPayload(`${unpricedRelay}-key`, unpricedRelay, teamId) });
+      expect(key.ok(), await key.text()).toBeTruthy();
+      const keyBody = await key.json();
+      vkIds.push(keyBody.virtual_key.id);
+      const start = await request.post(`/relay/${unpricedRelay}/v1/jobs`, {
+        headers: { "x-bf-vk": keyBody.virtual_key.value, "Content-Type": "application/json" },
+        data: { document: "invoice.pdf" },
+      });
+      expect(start.status(), await start.text()).toBe(200);
+
+      // The poll reply has no page_count, so the finished job cannot be priced.
+      let jobRow: RelayLogRow | undefined;
+      await expect
+        .poll(
+          async () => {
+            const res = await request.get(`${RELAY_LOGS_API}?relay_names=${encodeURIComponent(unpricedRelay)}&kinds=job&limit=5`);
+            jobRow = ((await res.json()).logs ?? [])[0];
+            return jobRow?.job_id;
+          },
+          { timeout: 60_000, message: "the job settles into one unpriced job row" },
+        )
+        .toBe(JOB_ID);
+      expect(jobRow!.cost ?? null, JSON.stringify(jobRow)).toBeNull();
+
+      await page.goto({ relay_names: unpricedRelay, kinds: ["job"] });
+      // The internal code (relay_job_no_usage) is shown as its reason.
+      await expect(page.rowsFor(unpricedRelay).first()).toContainText(NO_USAGE_JOB_REASON);
+      await expect(page.rowsFor(unpricedRelay).first()).not.toContainText("relay_job_no_usage");
+      await page.openRow(unpricedRelay, { logId: jobRow!.id });
+      await expect(page.sheet).toContainText(NO_USAGE_JOB_REASON);
+      await expect(page.sheet).not.toContainText("relay_job_no_usage");
+    } finally {
+      const rows = await fetchRows(request, unpricedRelay).catch(() => [] as RelayLogRow[]);
+      if (rows.length) await request.delete(RELAY_LOGS_API, { data: { ids: rows.map((r) => r.id) } }).catch(() => undefined);
+      await request.delete(`${RELAYS_API}/${unpricedRelay}`).catch(() => undefined);
+    }
+  });
+
+  test("shows why a start call's job was not tracked in its details", async ({ relayLogsPage: page, request }) => {
+    const untrackedRelay = `e2e-relay-untracked-${Date.now()}`;
+    const created = await request.post(RELAYS_API, { data: createRelayLogsUntrackedJobRelayPayload(untrackedRelay, upstream.url) });
+    expect(created.status(), await created.text()).toBe(201);
+    try {
+      const key = await request.post(VK_API, { data: createGrantedKeyPayload(`${untrackedRelay}-key`, untrackedRelay, teamId) });
+      expect(key.ok(), await key.text()).toBeTruthy();
+      const keyBody = await key.json();
+      vkIds.push(keyBody.virtual_key.id);
+      // The upstream's /v1/search reply has no JobId, so the start call is billed its fee and no job is tracked.
+      const start = await request.post(`/relay/${untrackedRelay}/v1/search`, {
+        headers: { "x-bf-vk": keyBody.virtual_key.value, "Content-Type": "application/json" },
+        data: { document: "invoice.pdf" },
+      });
+      expect(start.status(), await start.text()).toBe(200);
+
+      let startRow: RelayLogRow | undefined;
+      await expect
+        .poll(
+          async () => {
+            startRow = (await fetchRows(request, untrackedRelay))[0];
+            return startRow?.job_status;
+          },
+          { timeout: 15_000, message: "the start call's row is written as untracked" },
+        )
+        .toBe("untracked");
+
+      await page.goto({ relay_names: untrackedRelay });
+      await page.openRow(untrackedRelay, { logId: startRow!.id });
+      await page.openMoreDetails();
+      await expect(page.sheet.getByTestId("relay-log-job-untracked")).toContainText(UNTRACKED_JOB_REASON);
+    } finally {
+      const rows = await fetchRows(request, untrackedRelay).catch(() => [] as RelayLogRow[]);
+      if (rows.length) await request.delete(RELAY_LOGS_API, { data: { ids: rows.map((r) => r.id) } }).catch(() => undefined);
+      await request.delete(`${RELAYS_API}/${untrackedRelay}`).catch(() => undefined);
+    }
+  });
 
   test("lists one row per relay call with its route, status, cost and billing", async ({ relayLogsPage: page }) => {
     await page.goto({ relay_names: relayName });

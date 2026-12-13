@@ -975,6 +975,134 @@ test_template "mcp tokenExchange: id_jag needs resourceClientId, not clientId" \
   --set 'bifrost.mcp.clientConfigs[0].tokenExchange.profile=id_jag' \
   --set 'bifrost.mcp.clientConfigs[0].tokenExchange.resourceClientId=bifrost-client'
 
+# client_credentials and aws_sigv4 render under their config.schema.json keys, and the values schema
+# plus the template guards refuse what config.schema.json refuses.
+CC_CLIENT=(
+  --set bifrost.mcp.enabled=true
+  --set 'bifrost.mcp.clientConfigs[0].name=cc'
+  --set 'bifrost.mcp.clientConfigs[0].connectionType=http'
+  --set 'bifrost.mcp.clientConfigs[0].httpConfig.url=https://mcp.example.com/mcp'
+  --set 'bifrost.mcp.clientConfigs[0].authType=client_credentials'
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.clientId=bifrost-app'
+)
+check_config "mcp clientCredentials: the block renders under client_credentials" \
+  'c = cfg["mcp"]["client_configs"][0]["client_credentials"]
+assert c == {"client_id": "bifrost-app", "client_secret": "env.CC_SECRET", "token_url": "https://auth.example.com/token", "scopes": ["read"]}, c' \
+  "${CC_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.clientSecret=env.CC_SECRET' \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.tokenUrl=https://auth.example.com/token' \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.scopes[0]=read'
+check_config "mcp clientCredentials: a blank secret beside a key is not rendered" \
+  'c = cfg["mcp"]["client_configs"][0]["client_credentials"]
+assert "client_secret" not in c and c["private_key"] == "env.CC_KEY", c' \
+  "${CC_CLIENT[@]}" \
+  --set-string 'bifrost.mcp.clientConfigs[0].clientCredentials.clientSecret= ' \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.privateKey=env.CC_KEY'
+check_config "mcp clientCredentials: an explicitly empty resource renders as empty" \
+  'c = cfg["mcp"]["client_configs"][0]["client_credentials"]
+assert c.get("resource") == "", c' \
+  "${CC_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.clientSecret=env.CC_SECRET' \
+  --set-string 'bifrost.mcp.clientConfigs[0].clientCredentials.resource='
+check_config "mcp clientCredentials: audience renders into audience" \
+  'c = cfg["mcp"]["client_configs"][0]["client_credentials"]
+assert c.get("audience") == "https://api.example.com/mcp", c' \
+  "${CC_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.clientSecret=env.CC_SECRET' \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.audience=https://api.example.com/mcp'
+check_config "mcp clientCredentials: an omitted resource is left out" \
+  'c = cfg["mcp"]["client_configs"][0]["client_credentials"]
+assert "resource" not in c, c' \
+  "${CC_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.clientSecret=env.CC_SECRET'
+expect_render_failure "mcp clientCredentials: schema requires the block for its auth type" "clientCredentials" \
+  --set bifrost.mcp.enabled=true \
+  --set 'bifrost.mcp.clientConfigs[0].name=cc' \
+  --set 'bifrost.mcp.clientConfigs[0].connectionType=http' \
+  --set 'bifrost.mcp.clientConfigs[0].httpConfig.url=https://mcp.example.com/mcp' \
+  --set 'bifrost.mcp.clientConfigs[0].authType=client_credentials'
+expect_render_failure "mcp clientCredentials: schema refuses a secret and a key together" "clientCredentials': 'not' failed" \
+  "${CC_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.clientSecret=env.CC_SECRET' \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.privateKey=env.CC_KEY'
+expect_render_failure "mcp clientCredentials: schema requires a secret or a key" "anyOf" \
+  "${CC_CLIENT[@]}"
+expect_render_failure "mcp clientCredentials: schema refuses the block on another auth type" "clientConfigs/0': 'not' failed" \
+  "${CC_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.clientSecret=env.CC_SECRET' \
+  --set 'bifrost.mcp.clientConfigs[0].authType=headers'
+expect_render_failure "mcp clientCredentials: schema refuses authMethod with a private key" "missing property 'clientSecret'" \
+  "${CC_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.privateKey=env.CC_KEY' \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.authMethod=client_secret_post'
+for opt in keyId=k1 signingAlgorithm=RS256 assertionAudience=https://auth.example.com; do
+  expect_render_failure "mcp clientCredentials: schema refuses ${opt%%=*} with a client secret" "missing property 'privateKey'" \
+    "${CC_CLIENT[@]}" \
+    --set 'bifrost.mcp.clientConfigs[0].clientCredentials.clientSecret=env.CC_SECRET' \
+    --set "bifrost.mcp.clientConfigs[0].clientCredentials.${opt}"
+done
+test_template "mcp clientCredentials: an empty authMethod and signingAlgorithm leave a private key valid" \
+  "${CC_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.privateKey=env.CC_KEY' \
+  --set-string 'bifrost.mcp.clientConfigs[0].clientCredentials.authMethod=' \
+  --set-string 'bifrost.mcp.clientConfigs[0].clientCredentials.signingAlgorithm='
+expect_render_failure "mcp clientCredentials: refused on stdio" "value must be one of 'none', 'headers', 'oauth'" \
+  "${CC_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.clientSecret=env.CC_SECRET' \
+  --set 'bifrost.mcp.clientConfigs[0].connectionType=stdio' \
+  --set 'bifrost.mcp.clientConfigs[0].stdioConfig.command=npx'
+expect_render_failure "mcp clientCredentials: refused on openapi" "value must be one of 'none', 'headers', 'per_user_headers', 'aws_sigv4'" \
+  "${CC_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.clientSecret=env.CC_SECRET' \
+  --set 'bifrost.mcp.clientConfigs[0].connectionType=openapi' \
+  --set 'bifrost.mcp.clientConfigs[0].openapiConfig.specUrl=https://api.example.com/openapi.json'
+
+SIGV4_CLIENT=(
+  --set bifrost.mcp.enabled=true
+  --set 'bifrost.mcp.clientConfigs[0].name=sigv4'
+  --set 'bifrost.mcp.clientConfigs[0].connectionType=http'
+  --set 'bifrost.mcp.clientConfigs[0].httpConfig.url=https://gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp'
+  --set 'bifrost.mcp.clientConfigs[0].authType=aws_sigv4'
+  --set 'bifrost.mcp.clientConfigs[0].awsSigV4.region=us-east-1'
+)
+check_config "mcp awsSigV4: the block renders under aws_sigv4" \
+  'c = cfg["mcp"]["client_configs"][0]["aws_sigv4"]
+assert c == {"region": "us-east-1", "service": "aws-mcp", "role_arn": "arn:aws:iam::123456789012:role/gateway", "external_id": "env.EXT_ID", "session_name": "bifrost-mcp"}, c' \
+  "${SIGV4_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].awsSigV4.service=aws-mcp' \
+  --set 'bifrost.mcp.clientConfigs[0].awsSigV4.roleArn=arn:aws:iam::123456789012:role/gateway' \
+  --set 'bifrost.mcp.clientConfigs[0].awsSigV4.externalId=env.EXT_ID' \
+  --set 'bifrost.mcp.clientConfigs[0].awsSigV4.sessionName=bifrost-mcp'
+check_config "mcp awsSigV4: an empty sessionName is the documented default and is not rendered" \
+  'c = cfg["mcp"]["client_configs"][0]["aws_sigv4"]
+assert c == {"region": "us-east-1", "role_arn": "arn:aws:iam::123456789012:role/gateway"}, c' \
+  "${SIGV4_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].awsSigV4.roleArn=arn:aws:iam::123456789012:role/gateway' \
+  --set-string 'bifrost.mcp.clientConfigs[0].awsSigV4.sessionName='
+test_template "mcp awsSigV4: allowed on openapi" \
+  "${SIGV4_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].connectionType=openapi' \
+  --set 'bifrost.mcp.clientConfigs[0].openapiConfig.specUrl=https://api.example.com/openapi.json'
+expect_render_failure "mcp awsSigV4: schema requires the block for its auth type" "awsSigV4" \
+  --set bifrost.mcp.enabled=true \
+  --set 'bifrost.mcp.clientConfigs[0].name=sigv4' \
+  --set 'bifrost.mcp.clientConfigs[0].connectionType=http' \
+  --set 'bifrost.mcp.clientConfigs[0].httpConfig.url=https://gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp' \
+  --set 'bifrost.mcp.clientConfigs[0].authType=aws_sigv4'
+expect_render_failure "mcp awsSigV4: schema refuses the block on another auth type" "clientConfigs/0': 'not' failed" \
+  "${SIGV4_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].authType=headers'
+expect_render_failure "mcp awsSigV4: schema refuses externalId without roleArn" "properties 'roleArn' required" \
+  "${SIGV4_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].awsSigV4.externalId=ext'
+expect_render_failure "mcp awsSigV4: schema refuses a roleArn that is not a role" "awsSigV4/roleArn'" \
+  "${SIGV4_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].awsSigV4.roleArn=arn:aws:iam::123456789012:user/alice'
+expect_render_failure "mcp awsSigV4: refused on stdio" "value must be one of 'none', 'headers', 'oauth'" \
+  "${SIGV4_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].connectionType=stdio' \
+  --set 'bifrost.mcp.clientConfigs[0].stdioConfig.command=npx'
+
 # connection_type "openapi" builds an MCP server from an OpenAPI/Swagger document. Every
 # openapiConfig field must render under its config.schema.json key, and the values schema plus
 # the template guards must refuse what config.schema.json refuses.
@@ -1101,6 +1229,37 @@ expect_render_failure "scim: schema rejects a crossAppAccess accessTokenTtl unde
 expect_render_failure "scim: schema rejects a URL in tokenExchangeHosts" "tokenExchangeHosts" \
   "${OKTA_SCIM[@]}" \
   --set 'bifrost.scim.config.tokenExchangeHosts[0]=https://auth.example.com'
+
+# minSessionDuration is the shared session floor; every provider's schema branch must accept it
+# and pass it through, and the chart renders scim_config even with SCIM disabled.
+scim_provider_args() {
+  case $1 in
+    okta) echo "--set bifrost.scim.config.issuerUrl=https://acme.okta.com/oauth2/default" ;;
+    entra) echo "--set bifrost.scim.config.tenantId=00000000-0000-0000-0000-000000000000" ;;
+    keycloak) echo "--set bifrost.scim.config.serverUrl=https://keycloak.company.com --set bifrost.scim.config.realm=bifrost" ;;
+    zitadel) echo "--set bifrost.scim.config.domain=acme.zitadel.cloud" ;;
+    google) echo "--set bifrost.scim.config.domain=company.com" ;;
+    sailpoint) echo "--set bifrost.scim.config.product=isc --set bifrost.scim.config.tenant=acme" ;;
+    generic) echo "--set bifrost.scim.config.issuerUrl=https://idp.company.com" ;;
+  esac
+}
+for provider in okta entra keycloak zitadel google sailpoint generic; do
+  # shellcheck disable=SC2046 # the provider args are split into separate --set flags on purpose
+  check_config "scim: $provider renders minSessionDuration" \
+    'assert cfg["scim_config"]["config"]["minSessionDuration"] == "8h", "minSessionDuration changed: %r" % cfg["scim_config"]["config"].get("minSessionDuration")' \
+    --set bifrost.scim.enabled=true --set bifrost.scim.provider="$provider" \
+    --set bifrost.scim.config.clientId=bifrost --set bifrost.scim.config.clientSecret=env.SCIM_CLIENT_SECRET \
+    $(scim_provider_args "$provider") \
+    --set bifrost.scim.config.minSessionDuration=8h
+done
+check_config "scim: minSessionDuration renders with SCIM disabled" \
+  'assert cfg["scim_config"]["enabled"] is False, "scim_config.enabled changed: %r" % cfg["scim_config"].get("enabled")
+assert cfg["scim_config"]["config"]["minSessionDuration"] == "1d", "minSessionDuration changed: %r" % cfg["scim_config"]["config"].get("minSessionDuration")' \
+  --set bifrost.scim.enabled=false --set bifrost.scim.provider=okta \
+  --set bifrost.scim.config.minSessionDuration=1d
+expect_render_failure "scim: schema rejects a malformed minSessionDuration" "does not match pattern" \
+  "${OKTA_SCIM[@]}" \
+  --set bifrost.scim.config.minSessionDuration=soon
 
 # Workload identity's additional trusted issuers ride on the SSO provider's config, keyed by
 # name: the chart passes them through as declared, and the values schema refuses an issuer the
@@ -1513,6 +1672,119 @@ expect_render_failure "gateways: Claude Code requires issuerUrl" "issuerUrl is r
 expect_render_failure "gateways: enabled telemetry needs a destination" "destinations" \
   --set "$GW.issuerUrl=https://bifrost.example.com" --set "$GW.gateways.claudeCode.enabled=true" \
   --set "$GW.gateways.claudeCode.telemetry.enabled=true"
+
+# pgvector renders its own Postgres connection: the external block when enabled,
+# otherwise the chart's PostgreSQL, and refuses to render with neither.
+echo ""
+echo -e "${CYAN}🧭 Testing pgvector vector store...${NC}"
+echo "---------------------------------------------------"
+check_config "pgvector: falls back to the chart's PostgreSQL" \
+  'vs = cfg["vector_store"]
+assert vs["enabled"] is True and vs["type"] == "pgvector", "vector_store: %r" % vs
+c = vs["config"]
+assert c["host"].endswith("-postgresql") and c["port"] == "5432" and c["db_name"] == "bifrost", "config: %r" % c
+assert c["user"] == "bifrost" and c["password"] == "testpass" and c["ssl_mode"] == "disable", "config: %r" % c' \
+  --set storage.mode=postgres --set postgresql.enabled=true \
+  --set postgresql.auth.password=testpass --set vectorStore.enabled=true --set vectorStore.type=pgvector
+check_config "pgvector: the README fresh-install example renders on the bundled pgvector image" \
+  'c = cfg["vector_store"]["config"]
+assert c["host"].endswith("-postgresql") and c["db_name"] == "bifrost", "config: %r" % c' \
+  --set storage.mode=postgres --set postgresql.enabled=true \
+  --set postgresql.image.repository=pgvector/pgvector --set postgresql.image.tag=0.8.0-pg16 \
+  --set vectorStore.enabled=true --set vectorStore.type=pgvector
+check_config "pgvector: renders an external database with a secret password and pool settings" \
+  'c = cfg["vector_store"]["config"]
+assert c["host"] == "vec.db" and c["db_name"] == "vectors" and c["user"] == "vec" and c["ssl_mode"] == "require", "config: %r" % c
+assert c["password"] == "env.BIFROST_PGVECTOR_PASSWORD", "password: %r" % c.get("password")
+assert c["max_open_conns"] == 20 and c["statement_timeout"] == "30s", "pool: %r" % c' \
+  --set storage.mode=sqlite --set vectorStore.enabled=true --set vectorStore.type=pgvector \
+  --set vectorStore.pgvector.external.enabled=true --set vectorStore.pgvector.external.host=vec.db \
+  --set vectorStore.pgvector.external.user=vec --set vectorStore.pgvector.external.database=vectors \
+  --set vectorStore.pgvector.external.existingSecret=vecsecret \
+  --set vectorStore.pgvector.maxOpenConns=20 --set vectorStore.pgvector.statementTimeout=30s
+check_config "pgvector: shares the external PostgreSQL's password command" \
+  'c = cfg["vector_store"]["config"]
+assert c["host"] == "pg.db" and c["password_command"] == {"command": "aws"} and "password" not in c, "config: %r" % c' \
+  --set vectorStore.enabled=true --set vectorStore.type=pgvector \
+  --set postgresql.external.enabled=true --set postgresql.external.host=pg.db \
+  --set postgresql.external.database=bifrost --set postgresql.external.sslMode=require \
+  --set postgresql.external.passwordCommand.command=aws
+# helm upgrade --reuse-values keeps the old release's values, which predate the
+# vectorStore.pgvector block; enabling pgvector on such a release must still render.
+check_config "pgvector: renders when vectorStore.pgvector is missing (helm upgrade --reuse-values)" \
+  'c = cfg["vector_store"]["config"]
+assert c["host"].endswith("-postgresql") and c["db_name"] == "bifrost", "config: %r" % c' \
+  --set storage.mode=postgres --set postgresql.enabled=true \
+  --set vectorStore.enabled=true --set vectorStore.type=pgvector --set vectorStore.pgvector=null
+expect_render_failure "pgvector: refused with no PostgreSQL to connect to" "vectorStore.type pgvector needs a PostgreSQL database" \
+  --set storage.mode=sqlite --set vectorStore.enabled=true --set vectorStore.type=pgvector
+expect_render_failure "pgvector: refused when the external database has no host" "vectorStore.pgvector.external.host is required" \
+  --set vectorStore.enabled=true --set vectorStore.type=pgvector \
+  --set vectorStore.pgvector.external.enabled=true --set vectorStore.pgvector.external.user=u \
+  --set vectorStore.pgvector.external.database=d
+
+# License-check RBAC (rbac.licenseCheck.create). These are the chart's only
+# cluster-scoped objects, so the tests pin both the switch and the exact grant.
+echo ""
+echo -e "${CYAN}🪪 Validating License-check RBAC Rendering...${NC}"
+echo "----------------------------------------------"
+
+# check_docs renders the chart and runs a Python assertion against every rendered
+# document, available to the assertion as `docs`. `by_kind(kind)` returns the
+# documents of one kind.
+check_docs() {
+  local test_name=$1
+  local assertion=$2
+  shift 2
+  if ! helm template bifrost ./helm-charts/bifrost --set image.tag=v1.0.0 "$@" \
+    > /tmp/helm-template-output.yaml 2>&1; then
+    report_result "$test_name" 1
+    echo -e "${YELLOW}  Error output:${NC}"
+    head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+    return
+  fi
+  local reason
+  reason=$(ASSERTION="$assertion" python3 -c '
+import os, yaml
+docs = [d for d in yaml.safe_load_all(open("/tmp/helm-template-output.yaml")) if d]
+def by_kind(kind):
+    return [d for d in docs if d.get("kind") == kind]
+try:
+    exec(os.environ["ASSERTION"])
+except AssertionError as e:
+    print(e or "assertion failed")
+except Exception as e:
+    print("%s: %s" % (type(e).__name__, e))
+' 2>&1 || true)
+  if [ -z "$reason" ]; then
+    report_result "$test_name" 0
+  else
+    report_result "$test_name" 1
+    echo -e "${YELLOW}  $reason${NC}"
+  fi
+}
+
+check_docs "licenseCheck: create=false renders no ClusterRole or ClusterRoleBinding" \
+  'found = by_kind("ClusterRole") + by_kind("ClusterRoleBinding")
+assert not found, "cluster-scoped RBAC rendered with create=false: %r" % [d["metadata"]["name"] for d in found]' \
+  --set rbac.licenseCheck.create=false
+check_docs "licenseCheck: default ClusterRole grants only get on kube-system and clusterversions/version" \
+  'roles = by_kind("ClusterRole")
+assert len(roles) == 1, "expected one ClusterRole, got %d" % len(roles)
+assert roles[0]["rules"] == [
+    {"apiGroups": [""], "resources": ["namespaces"], "resourceNames": ["kube-system"], "verbs": ["get"]},
+    {"apiGroups": ["config.openshift.io"], "resources": ["clusterversions"], "resourceNames": ["version"], "verbs": ["get"]},
+], "rules: %r" % roles[0]["rules"]'
+check_docs "licenseCheck: ClusterRoleBinding binds the release ServiceAccount in the release namespace" \
+  'role, bindings = by_kind("ClusterRole")[0], by_kind("ClusterRoleBinding")
+assert len(bindings) == 1, "expected one ClusterRoleBinding, got %d" % len(bindings)
+assert bindings[0]["subjects"] == [{"kind": "ServiceAccount", "name": "bifrost", "namespace": "bf-ns"}], "subjects: %r" % bindings[0]["subjects"]
+assert bindings[0]["roleRef"] == {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": role["metadata"]["name"]}, "roleRef: %r" % bindings[0]["roleRef"]' \
+  --namespace bf-ns
+check_docs "licenseCheck: binding follows a custom serviceAccount.name" \
+  'subjects = by_kind("ClusterRoleBinding")[0]["subjects"]
+assert subjects == [{"kind": "ServiceAccount", "name": "gateway-sa", "namespace": "bf-ns"}], "subjects: %r" % subjects' \
+  --namespace bf-ns --set serviceAccount.name=gateway-sa
 
 # Cleanup
 rm -f /tmp/helm-template-output.yaml
