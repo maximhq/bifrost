@@ -12389,6 +12389,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
                   "  var error = pm.response.json().error || {};",
+                  "  if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
                   "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -12630,6 +12631,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
                   "  var error = pm.response.json().error || {};",
+                  "  if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
                   "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -13109,6 +13111,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
                   "  var error = pm.response.json().error || {};",
+                  "  if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
                   "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -13583,6 +13586,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
                   "  var error = pm.response.json().error || {};",
+                  "  if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
                   "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -13631,6 +13635,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
                   "  var error = pm.response.json().error || {};",
+                  "  if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
                   "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -13663,6 +13668,52 @@
             "body": {
               "mode": "raw",
               "raw": "{\"model\":\"wrong-key-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-discover-key-b",
+          "name": "discover-key-b [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"discover-key-b [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/vllm/keys/vllm-served-names-k2-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "vllm",
+                "keys",
+                "vllm-served-names-k2-{{run_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"vllm-served-names-k2-{{run_id}}\",\"name\":\"catwiring-mc-vllm-served-names-k2-{{run_id}}\",\"models\":[\"*\"],\"weight\":1,\"vllm_key_config\":{\"url\":\"{{vllm_fixture_url}}\",\"model_name\":\"alias-b\"},\"aliases\":{}}"
             }
           }
         },
@@ -13708,7 +13759,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"id\":\"vllm-served-names-k1-{{run_id}}\",\"name\":\"catwiring-mc-vllm-served-names-k1-{{run_id}}\",\"models\":[\"*\"],\"weight\":1,\"vllm_key_config\":{\"url\":\"{{vllm_fixture_url}}/warming\",\"model_name\":\"alias-a\"}}"
+              "raw": "{\"id\":\"vllm-served-names-k1-{{run_id}}\",\"name\":\"catwiring-mc-vllm-served-names-k1-{{run_id}}\",\"models\":[\"*\"],\"weight\":1,\"vllm_key_config\":{\"url\":\"{{vllm_fixture_url}}/warming\",\"model_name\":\"alias-a\"},\"aliases\":{}}"
             }
           }
         },
@@ -13737,7 +13788,7 @@
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
                   "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
-                  "  var expected = [\"only-b\",\"shared-vllm\"];",
+                  "  var expected = [\"alias-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -13810,7 +13861,7 @@
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
                   "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
-                  "  var expected = [\"only-b\",\"shared-vllm\"];",
+                  "  var expected = [\"alias-b\"];",
                   "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
                   "}",
                   "var ok = true, errMsg = '';",
@@ -13925,6 +13976,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
                   "  var error = pm.response.json().error || {};",
+                  "  if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
                   "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
                   "}",
                   "var ok = true, errMsg = '';",

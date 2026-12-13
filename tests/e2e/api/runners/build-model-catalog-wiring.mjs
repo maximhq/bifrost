@@ -575,6 +575,7 @@ function vllmServedNamesScenario() {
   const unresolved = [
     "if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
     "var error = pm.response.json().error || {};",
+    "if ('type' in error) { throw new Error('unexpected error.type: ' + pm.response.text()); }",
     "if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
   ];
   // The exact catalog assertions above exclude unlisted-b. Only the regex
@@ -622,11 +623,14 @@ function vllmServedNamesScenario() {
   route("reject-sibling-served-name-from-key-b", "wrong-key-b", unresolved);
 
   // Key B has a catalog while key A can serve requests but has no inventory yet.
-  const warmingKey = key("alias-a");
+  const keyBPath = ["api", "providers", "vllm", "keys", keyId(sid, "k2")];
+  add("discover-key-b", "PUT", keyBPath, key("alias-b", { keySlot: "k2", aliases: {} }),
+    (name) => mutationTest(name, [200], cleanupName));
+  const warmingKey = key("alias-a", { aliases: {} });
   warmingKey.vllm_key_config.url += "/warming";
   add("warm-key-a", "PUT", keyPath, warmingKey, (name) => mutationTest(name, [200], cleanupName));
-  assertNames("partial-discovery-in-catalog", ["api", "models"], "models", ["only-b", sharedAlias]);
-  assertNames("partial-discovery-in-details", ["api", "models", "details"], "models", ["only-b", sharedAlias]);
+  assertNames("partial-discovery-in-catalog", ["api", "models"], "models", ["alias-b"]);
+  assertNames("partial-discovery-in-details", ["api", "models", "details"], "models", ["alias-b"]);
   route("route-configured-name-during-discovery", "alias-a", [
     ...inferenceAssertLines("alias-a"),
     "var routing = (body.extra_fields || {}).routing_info || {};",
