@@ -1546,8 +1546,8 @@ func TestMCPGateway_StructuredContentFitsCallersVersion(t *testing.T) {
 		{name: "array_beside_image", tool: structuredTool{list, `{"content":[{"type":"image","data":"QUJD","mimeType":"image/png"}],"structuredContent":[1]}`}, modern: `[1]`, legacyText: []string{"[1]"}, modernText: []string{}},
 
 		// A rewritten result is rebuilt from its text.
-		{name: "rewritten_object", tool: structuredTool{object, `{"content":[],"structuredContent":{"v":1}}`}, rewrite: `{"v":2}`, legacy: `{"v":2}`, modern: `{"v":2}`, legacyText: []string{`{"v":2}`}},
-		{name: "rewritten_array", tool: structuredTool{list, `{"content":[],"structuredContent":[1]}`}, rewrite: `[2]`, modern: `[2]`, legacyText: []string{`[2]`}},
+		{name: "rewritten_object", tool: structuredTool{object, `{"content":[],"structuredContent":{"v":1}}`}, rewrite: `{"v":9007199254740993}`, legacy: `{"v":9007199254740993}`, modern: `{"v":9007199254740993}`, legacyText: []string{`{"v":9007199254740993}`}},
+		{name: "rewritten_array", tool: structuredTool{list, `{"content":[],"structuredContent":[1]}`}, rewrite: `[9007199254740993]`, modern: `[9007199254740993]`, legacyText: []string{`[9007199254740993]`}},
 		{name: "rewritten_null", tool: structuredTool{nullableList, `{"content":[],"structuredContent":[1]}`}, rewrite: `null`, modern: `null`, legacyText: []string{`null`}},
 		// An array does not fit an object schema on any version.
 		{name: "rewritten_object_to_array", tool: structuredTool{object, `{"content":[],"structuredContent":{"v":1}}`}, rewrite: `[2]`, legacyText: []string{`[2]`, mismatch}, legacyErr: true, modernErr: true},
@@ -1794,7 +1794,7 @@ func TestGatewayToolResult_RebuiltFileIsBareBase64(t *testing.T) {
 func TestGatewayToolResult_StructuredContentForDeclaredSchema(t *testing.T) {
 	schema := json.RawMessage(`{"type":"object"}`)
 	jsonText := &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr(`{"total":3}`)}}
-	assert.Equal(t, map[string]any{"total": float64(3)}, gatewayToolResult(jsonText, schema, true).StructuredContent)
+	assert.Equal(t, map[string]any{"total": json.Number("3")}, gatewayToolResult(jsonText, schema, true).StructuredContent)
 	assert.Nil(t, gatewayToolResult(jsonText, nil, true).StructuredContent, "no schema, no structured content")
 	plain := &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("[redacted]")}}
 	rewritten := gatewayToolResult(plain, schema, true)

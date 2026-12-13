@@ -645,6 +645,9 @@ func dropNonObjectStructuredContent(result *mcp.CallToolResult) {
 	}
 }
 
+// exactNumbersJSON decodes numbers as written: a float64 would round large integers.
+var exactNumbersJSON = sonic.Config{UseNumber: true}.Froze()
+
 // gatewayToolResult is what /mcp answers for a tool message: the upstream's own result while no plugin
 // has rewritten the message, else a result rebuilt from it. isError always follows the message.
 // structuredContent other than an object is sent only when anyStructured is set.
@@ -683,7 +686,7 @@ func gatewayToolResult(message *schemas.ChatMessage, outputSchema json.RawMessag
 			}
 		}
 		var structured any
-		isJSON := sonic.UnmarshalString(text.String(), &structured) == nil
+		isJSON := exactNumbersJSON.UnmarshalFromString(text.String(), &structured) == nil
 		_, isObject := structured.(map[string]any)
 		objectOnly := isObjectSchema(outputSchema)
 		switch {

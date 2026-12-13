@@ -8749,10 +8749,10 @@ const SHAPE_TOOLS = [
   { name: "list_branches", outputSchema: NULLABLE_LIST, reply: { content: [{ type: "text", text: JSON.stringify(BRANCHES) }], structuredContent: BRANCHES } },
   { name: "list_tags", outputSchema: NULLABLE_LIST, reply: { content: [], structuredContent: ["v1"] } },
 ];
-// schemaTypesAre checks each tool's output schema type, null for a tool listed with no output schema.
-const schemaTypesAre = (want) => A.custom(`output schema types are ${displayLit(want)}`, [LISTED,
+// schemaTypesAre checks that each tool is listed and what its output schema type is, null for no output schema.
+const schemaTypesAre = (want, names = SHAPE_TOOLS.map((t) => `alpha-${t.name}`)) => A.custom(`output schema types are ${displayLit(want)}`, [LISTED,
   "var tools = pm.response.json().result.tools;",
-  `var got = ${lit(SHAPE_TOOLS.map((t) => t.name))}.map(function (name) { var t = listed(tools, 'alpha-' + name) || {}; return t.outputSchema === undefined ? null : t.outputSchema.type; });`,
+  `var got = ${lit(names)}.map(function (name) { var t = listed(tools, name); pm.expect(t, name + ' is listed, body: ' + pm.response.text()).to.be.an('object'); return t.outputSchema === undefined ? null : t.outputSchema.type; });`,
   `pm.expect(got, 'body: ' + pm.response.text()).to.eql(${lit(want)});`,
 ]);
 // shapedResult checks the text blocks and structuredContent exactly; structured undefined means the field is absent.
@@ -14215,6 +14215,18 @@ const PUD92 = folder("PUD-92 Code mode catalogue for a per-user discovery client
   pudVKDelete("PUD-92", "pud92", "a"), pudVKDelete("PUD-92", "pud92", "b"), pudVKDelete("PUD-92", "pud92", "c"),
 ]);
 
+const PUD93 = folder("PUD-93 A caller's own output schemas fit its protocol version", `Setup: ${HDOOR_TEXT("pud93")}, speaking 2026-07-28; key-a sees its own echo_tool (output schema type object) and add_tool (type array); VK-A signed in with key-a and listing on 2025-06-18, 2025-11-25 and then 2026-07-28.`, [
+  ...hdoor("PUD-93", "pud93"),
+  setVersions("PUD-93", "pud93", ALL_VERSIONS),
+  overlay("PUD-93", "pud93", "key-a", [{ name: "echo_tool", outputSchema: { type: "object" } }, { name: "add_tool", outputSchema: { type: "array" } }], "setup: key-a sees echo_tool and add_tool with its own output schemas"),
+  pudVK("PUD-93", "pud93", "a"),
+  ...signInH("PUD-93", "pud93", "a"),
+  ...["2025-06-18", "2025-11-25"].map((version) => gwList("PUD-93", `VK-A's gw-list on ${version} has both tools and only the object output schema`, [vkOf("pud93", "a"), { key: "MCP-Protocol-Version", value: version }], ["pud93-add_tool", "pud93-echo_tool"], [schemaTypesAre(["object", null], ["pud93-echo_tool", "pud93-add_tool"])])),
+  modernRpc("PUD-93", "VK-A's tools/list on 2026-07-28 has both tools and both output schemas", "tools/list", {}, [A.status(200), gwNames(["pud93-add_tool", "pud93-echo_tool"]), schemaTypesAre(["object", "array"], ["pud93-echo_tool", "pud93-add_tool"])], { headers: [vkOf("pud93", "a")] }),
+  deleteClient("PUD-93", "pud93-h"),
+  pudVKDelete("PUD-93", "pud93", "a"),
+]);
+
 // ================================================================ BMC: Bifrost MCP on /v1/mcp
 
 // The Bifrost MCP serves the gateway's own HTTP API as tools on /v1/mcp, one per operation in its OpenAPI spec,
@@ -15307,7 +15319,7 @@ const collection = {
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
-    section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, GO37]),
+    section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, PUD93, GO37]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
     section("BMC Bifrost MCP on /v1/mcp", "Bifrost's own HTTP API as MCP tools on /v1/mcp: protocol, who may call it, what is served and how it is annotated, tool calls, what a call carries, settings, and the required bifrost_url.", [BMC01, BMC02, BMC03, BMC04, BMC05, BMC06, BMC07, BMC08]),
     section("WMG Warp and the Bifrost MCP", "Warp while it is not coupled to the Bifrost MCP: it offers no management tool and runs no write, whatever its settings allow. The coupled cases (WMG_COUPLED) return here when it is.", [WMG12]),
