@@ -19,8 +19,13 @@ func TestToAnthropicListModelsResponseContextLengthFallback(t *testing.T) {
 			{ID: "anthropic/both", ContextLength: &ctxLen, MaxInputTokens: &maxIn},
 			{ID: "anthropic/neither"},
 			{ID: "anthropic/zero-context", ContextLength: &zero},
+			{ID: "anthropic/dup"},
+			{ID: "mistral/dup", ContextLength: &ctxLen},
 		},
 	})
+	if got := resp.Data[4].MaxInputTokens; got == nil || *got != ctxLen {
+		t.Fatalf("duplicate row must fill a missing limit: want %d, got %v", ctxLen, got)
+	}
 	if got := resp.Data[0].MaxInputTokens; got == nil || *got != ctxLen {
 		t.Fatalf("context_length only: want %d, got %v", ctxLen, got)
 	}
