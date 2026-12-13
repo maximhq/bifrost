@@ -1586,3 +1586,87 @@ func TestToolSearch_InlineFallbackKeepsToolFlags(t *testing.T) {
 	assert.Equal(t, "tool_search", out.Tools[0].Name)
 	require.NotNil(t, out.Tools[0].CacheControl, "the search's cache_control breakpoint was lost")
 }
+
+// toolSearchTurnBody is an /anthropic/v1/messages request whose assistant turn is
+// assistantContent, followed by followUp (a user message, or "" for none).
+func toolSearchTurnBody(assistantContent, followUp string) string {
+	if followUp != "" {
+		followUp = "," + followUp
+	}
+	return `{"model":"claude-sonnet-4-6","max_tokens":1024,
+"tools":[{"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"},
+{"name":"kubectl","input_schema":{"type":"object","properties":{"args":{"type":"string"}}}}],
+"messages":[{"role":"user","content":"check the pods"},
+{"role":"assistant","content":` + assistantContent + `}` + followUp + `]}`
+}
+
+func toolSearchRequestRoundTrip(t *testing.T, body string) []AnthropicMessage {
+	t.Helper()
+	var req AnthropicMessageRequest
+	require.NoError(t, json.Unmarshal([]byte(body), &req))
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	neutral := req.ToBifrostResponsesRequest(ctx)
+	out, err := ToAnthropicResponsesRequest(ctx, neutral)
+	require.NoError(t, err)
+	return out.Messages
+}
+
+func assistantBlockTypes(messages []AnthropicMessage) []string {
+	var types []string
+	for _, m := range messages {
+		if m.Role != AnthropicMessageRoleAssistant {
+			continue
+		}
+		for _, b := range m.Content.ContentBlocks {
+			types = append(types, string(b.Type))
+		}
+	}
+	return types
+}
+
+// A finished tool search that the model emitted after a client tool_use must be
+// rebuilt ahead of that tool_use. Leaving the search pair after the call means the
+// assistant turn does not end on the tool_use, and Anthropic rejects the next
+// request: "tool_use ids were found without tool_result blocks immediately after".
+// The search-first order already ends on the client call and must stay there (#10623).
+func TestToolSearch_ClientToolBeforeSearchEndsTurnOnToolUse(t *testing.T) {
+	t.Parallel()
+	const (
+		thinking   = `{"type":"thinking","thinking":"check the pods, then search","signature":"sig"}`
+		clientUse  = `{"type":"tool_use","id":"toolu_01Qn","name":"kubectl","input":{"args":"get pods"}}`
+		searchUse  = `{"type":"server_tool_use","id":"` + tsServerToolUseID + `","name":"tool_search_tool_bm25","input":{"query":"pod crashloop"}}`
+		searchDone = `{"type":"tool_search_tool_result","tool_use_id":"` + tsServerToolUseID + `","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"` + tsDiscoveredTool + `"}]}}`
+		clientDone = `{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01Qn","content":"CrashLoopBackOff"}]}`
+	)
+	cases := []struct {
+		name      string
+		assistant string
+		want      string
+	}{
+		{
+			name:      "client tool before the search",
+			assistant: "[" + thinking + "," + clientUse + "," + searchUse + "," + searchDone + "]",
+			want:      "thinking,server_tool_use,tool_search_tool_result,tool_use",
+		},
+		{
+			name:      "search before the client tool",
+			assistant: "[" + thinking + "," + searchUse + "," + searchDone + "," + clientUse + "]",
+			want:      "thinking,server_tool_use,tool_search_tool_result,tool_use",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msgs := toolSearchRequestRoundTrip(t, toolSearchTurnBody(tc.assistant, clientDone))
+			require.GreaterOrEqual(t, len(msgs), 2)
+			got := strings.Join(assistantBlockTypes(msgs), ",")
+			assert.Equal(t, tc.want, got, "assistant blocks: %s", mustJSON(t, msgs))
+			last := msgs[len(msgs)-1]
+			assert.Equal(t, AnthropicMessageRoleUser, last.Role)
+			require.NotEmpty(t, last.Content.ContentBlocks)
+			assert.Equal(t, AnthropicContentBlockTypeToolResult, last.Content.ContentBlocks[0].Type)
+			require.NotNil(t, last.Content.ContentBlocks[0].ToolUseID)
+			assert.Equal(t, "toolu_01Qn", *last.Content.ContentBlocks[0].ToolUseID)
+		})
+	}
+}
