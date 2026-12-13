@@ -610,8 +610,8 @@ function folderD() {
     write("D27 OpenAI SDK route write", "openai", sdkChat("D27: reply with one word: ready.", { n: 1 }), [H.key("d27")], { save: "d27" }),
     hit("D27 the same request hits", "openai", sdkChat("D27: reply with one word: ready.", { n: 1 }), [H.key("d27")], { same: "d27" }),
     miss("D27 n changed misses", "openai", sdkChat("D27: reply with one word: ready.", { n: 2 }), [H.key("d27")], { distinct: ["d27"] }),
-    write("D27 OpenAI SDK route stream write", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { save: "d27s", stream: { done: true, finalOnly: true } }),
-    hit("D27 the same stream hits", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { same: "d27s", stream: { done: true, finalOnly: true } }),
+    write("D27 OpenAI SDK route stream write", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { save: "d27s", stream: { done: true, finalOnly: true, save: "d27s" } }),
+    hit("D27 the same stream hits", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { same: "d27s", stream: { done: true, finalOnly: true, compare: "d27s" } }),
     miss("D27 the stream with n changed misses", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 2 }), [H.key("d27s")], { distinct: ["d27s"], stream: { done: true, finalOnly: true } }),
     putPlugin("D cleanup: direct baseline", DIRECT()),
   ]);
