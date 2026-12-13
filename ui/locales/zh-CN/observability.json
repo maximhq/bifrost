@@ -1252,6 +1252,7 @@
 		"filters": "筛选",
 		"hideFilters": "隐藏筛选",
 		"noResults": "无结果",
+		"unassigned": "未分配",
 		"searchOrAddAStopReason": "搜索或添加停止原因",
 		"toolCalls": "工具调用",
 		"searchOrAddAFunctionName": "搜索或添加函数名",

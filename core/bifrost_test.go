@@ -870,6 +870,76 @@ func TestCustomProviderDoesNotSendDoneMarkerEndsParkedStream(t *testing.T) {
 	}
 }
 
+// A keyless custom provider builds no key pool, and file content walks the key list, so an
+// empty list meant the provider made no call and returned no response and no error; the HTTP
+// handler then dereferenced the nil response and panicked. The provider must make the call
+// with no credential, as inference on a keyless provider does.
+func TestKeylessCustomProviderFileContentReachesUpstream(t *testing.T) {
+	var gotPath, gotAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/jsonl")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+
+	const customProvider = schemas.ModelProvider("keyless-openai")
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(customProvider, 1, 1, server.URL)
+	account.configs[customProvider].NetworkConfig.MaxRetries = 0
+	account.SetCustomProviderConfig(customProvider, &schemas.CustomProviderConfig{
+		BaseProviderType: schemas.OpenAI,
+		IsKeyLess:        true,
+	})
+	account.SetKeysForProvider(customProvider, nil)
+
+	client := newStreamTestClient(t, account)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bifrostErr := client.FileContentRequest(ctx, &schemas.BifrostFileContentRequest{
+		Provider: customProvider,
+		FileID:   "file-abc",
+	})
+	if bifrostErr != nil {
+		t.Fatalf("file content failed: %v", bifrostErr.Error.Message)
+	}
+	if resp == nil {
+		t.Fatal("file content returned no response and no error")
+	}
+	if string(resp.Content) != `{"ok":true}` || resp.ContentType != "application/jsonl" {
+		t.Errorf("got content %q type %q, want the upstream body", resp.Content, resp.ContentType)
+	}
+	if gotPath != "/v1/files/file-abc/content" {
+		t.Errorf("upstream path %q, want /v1/files/file-abc/content", gotPath)
+	}
+	if gotAuth != "" {
+		t.Errorf("a keyless provider sent Authorization %q", gotAuth)
+	}
+}
+
+type nilFileContentProvider struct{ stubProvider }
+
+func (nilFileContentProvider) FileContent(_ *schemas.BifrostContext, _ []schemas.Key, _ *schemas.BifrostFileContentRequest) (*schemas.BifrostFileContentResponse, *schemas.BifrostError) {
+	return nil, nil
+}
+
+// A provider that returns no file content and no error must surface as an error: every caller
+// reads the content fields of a successful response.
+func TestHandleProviderRequest_FileContentNilResponseIsError(t *testing.T) {
+	msg := &ChannelMessage{
+		Context: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
+		BifrostRequest: schemas.BifrostRequest{
+			RequestType:        schemas.FileContentRequest,
+			FileContentRequest: &schemas.BifrostFileContentRequest{Provider: schemas.OpenAI, FileID: "file-abc"},
+		},
+	}
+	provider := nilFileContentProvider{stubProvider{key: schemas.OpenAI}}
+	resp, bifrostErr := (&Bifrost{}).handleProviderRequest(provider, &schemas.ProviderConfig{}, msg, schemas.Key{}, nil)
+	if bifrostErr == nil {
+		t.Fatalf("want an error for a nil file content response, got response %+v", resp)
+	}
+}
+
 // TestExecuteRequestWithRetries_529RetriesSameKeyWithoutRotation pins the behavior behind the
 // transient classification. TestClassifyFailure_StatusOnly only proves 529 is *classified* as
 // transient; this proves executeRequestWithRetries acts on that classification (retry on the

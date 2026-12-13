@@ -664,6 +664,18 @@ func isFileRequestType(reqType schemas.RequestType) bool {
 	return reqType == schemas.FileUploadRequest || reqType == schemas.FileListRequest || reqType == schemas.FileRetrieveRequest || reqType == schemas.FileDeleteRequest || reqType == schemas.FileContentRequest
 }
 
+// passesKeyListToProvider reports whether the request type hands the whole key list to the provider,
+// which walks it itself: every batch, file, container and cached content operation except the ones
+// that create, which pick one key.
+func passesKeyListToProvider(reqType schemas.RequestType) bool {
+	switch reqType {
+	case schemas.BatchCreateRequest, schemas.FileUploadRequest, schemas.ContainerCreateRequest,
+		schemas.ContainerFileCreateRequest, schemas.CachedContentCreateRequest:
+		return false
+	}
+	return isBatchRequestType(reqType) || isFileRequestType(reqType) || isContainerRequestType(reqType) || isCachedContentRequestType(reqType)
+}
+
 // isKeyScopedLookupRequest reports whether the request addresses one stored object by id through a single-key provider call;
 // core tries each key in turn because the object lives on whichever key created it.
 func isKeyScopedLookupRequest(br *schemas.BifrostRequest) bool {

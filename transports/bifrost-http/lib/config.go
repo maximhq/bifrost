@@ -9277,7 +9277,8 @@ func (c *Config) SetHeaderMatcher(m *HeaderMatcher) {
 }
 
 // GetMCPHeaderCombinedAllowlist returns the combined allowlist for MCP headers across all MCP
-// clients: the view rebuilt whenever a client changes, so a request reads one pointer. The list is
+// clients: every entry a client lists, and "*" once, last, when any client allows every header. It
+// is the view rebuilt whenever a client changes, so a request reads one pointer. The list is
 // shared; callers must not change it.
 func (c *Config) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
 	if allowlist := c.mcpHeaderAllowlist.Load(); allowlist != nil {
@@ -9287,20 +9288,21 @@ func (c *Config) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
 }
 
 // rebuildMCPHeaderAllowlist recomputes the MCP header allowlist view from the live store's MCP
-// clients: a client allowing every header allows every header, otherwise the clients' lists join.
+// clients: the clients' lists join, and a client allowing every header adds "*" once, last, so the
+// headers other clients name explicitly stay visible.
 func (c *Config) rebuildMCPHeaderAllowlist() {
 	allowlist := schemas.WhiteList{}
 	unrestricted := false
 	c.LiveStore.Collections.MCPClients.Range(func(client *registry.MCPClient) bool {
 		if client.Config.AllowedExtraHeaders.IsUnrestricted() {
 			unrestricted = true
-			return false
+			return true
 		}
 		allowlist = append(allowlist, client.Config.AllowedExtraHeaders...)
 		return true
 	})
 	if unrestricted {
-		allowlist = schemas.WhiteList{"*"}
+		allowlist = append(allowlist, "*")
 	}
 	c.mcpHeaderAllowlist.Store(&allowlist)
 }
