@@ -3,15 +3,17 @@ import { createServer } from "node:http";
 // Emulate vLLM started with --served-model-name alias-a alias-b.
 const servedNames = ["alias-a", "alias-b"];
 const server = createServer(async (req, res) => {
-  if (req.method === "GET" && req.url === "/v1/models") {
+  const warming = req.url.startsWith("/warming/");
+  const path = warming ? req.url.slice("/warming".length) : req.url;
+  if (req.method === "GET" && path === "/v1/models") {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
       object: "list",
-      data: servedNames.map((id) => ({ id, object: "model", owned_by: "vllm" })),
+      data: warming ? [] : servedNames.map((id) => ({ id, object: "model", owned_by: "vllm" })),
     }));
     return;
   }
-  if (req.method === "POST" && req.url === "/v1/chat/completions") {
+  if (req.method === "POST" && path === "/v1/chat/completions") {
     try {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);

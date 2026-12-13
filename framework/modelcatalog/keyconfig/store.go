@@ -46,6 +46,11 @@ func (e KeyEntry) AllowsVLLMModel(model string) bool {
 		e.Aliases.MatchesVLLMServedName(model, e.vllmModelName)
 }
 
+// HasVLLMServedName reports whether the key is pinned to a single served model.
+func (e KeyEntry) HasVLLMServedName() bool {
+	return e.vllmModelName != ""
+}
+
 // AliasOwner identifies which key owns an alias and carries its AliasConfig.
 // Routing uses KeyID to pick credentials; Config carries the deployment /
 // region overrides that must be applied alongside.

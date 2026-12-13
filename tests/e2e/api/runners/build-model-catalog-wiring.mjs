@@ -620,6 +620,20 @@ function vllmServedNamesScenario() {
   route("route-shared-alias-on-key-b", sharedAlias, resolvedKey("k2", "alias-b"), "k2");
   route("reject-sibling-served-name-from-key-a", "wrong-key-a", unresolved);
   route("reject-sibling-served-name-from-key-b", "wrong-key-b", unresolved);
+
+  // Key B has a catalog while key A can serve requests but has no inventory yet.
+  const warmingKey = key("alias-a");
+  warmingKey.vllm_key_config.url += "/warming";
+  add("warm-key-a", "PUT", keyPath, warmingKey, (name) => mutationTest(name, [200], cleanupName));
+  assertNames("partial-discovery-in-catalog", ["api", "models"], "models", ["only-b", sharedAlias]);
+  assertNames("partial-discovery-in-details", ["api", "models", "details"], "models", ["only-b", sharedAlias]);
+  route("route-configured-name-during-discovery", "alias-a", [
+    ...inferenceAssertLines("alias-a"),
+    "var routing = (body.extra_fields || {}).routing_info || {};",
+    `var expectedKey = pm.variables.replaceIn(${JSON.stringify(keyName(sid, "k1"))});`,
+    "if (routing.provider !== 'vllm' || routing.key !== expectedKey) { throw new Error('expected vllm key ' + expectedKey + ', got ' + JSON.stringify(routing)); }",
+  ]);
+  route("reject-unknown-name-during-discovery", "alias-c", unresolved);
   return {
     name: "vLLM configured served model names (#10831)",
     description: "The local upstream lists alias-a and alias-b. Filtered discovery follows the configured model_name and alias allow/block lists after key updates. Unfiltered discovery exposes both upstream names. Two sibling keys each resolve the shared alias to their own served name.",

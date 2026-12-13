@@ -418,8 +418,8 @@ func (mc *ModelCatalog) computeProvidersForModel(model string) []schemas.ModelPr
 	return providers
 }
 
-// vllmAllowsUnlistedModel preserves resolution of names that cannot be
-// enumerated from regex entries and wildcard keys without an inventory.
+// vllmAllowsUnlistedModel resolves configured names and pattern matches
+// independently of discovery. Unpinned wildcards require an empty inventory.
 // The same key must grant the fallback and satisfy its served-name rule.
 func (mc *ModelCatalog) vllmAllowsUnlistedModel(model string) bool {
 	wildcard := false
@@ -427,7 +427,8 @@ func (mc *ModelCatalog) vllmAllowsUnlistedModel(model string) bool {
 		if !entry.AllowsVLLMModel(model) {
 			continue
 		}
-		if entry.Allowed.Contains(model) || entry.Aliases.ResolveConfig(model) != nil {
+		// A sibling key can publish its inventory before this key finishes discovery.
+		if entry.HasVLLMServedName() || entry.Allowed.Contains(model) || entry.Aliases.ResolveConfig(model) != nil {
 			return true
 		}
 		wildcard = wildcard || entry.Allowed.IsUnrestricted()

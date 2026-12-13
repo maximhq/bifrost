@@ -72,6 +72,29 @@ func TestGetModelsForProvider_VLLMServedName(t *testing.T) {
 	}
 }
 
+func TestGetProvidersForModel_VLLMPartialDiscovery(t *testing.T) {
+	mc := catalogForTest(t, nil)
+	mc.SetKeyConfigForProvider(schemas.VLLM, []schemas.Key{
+		{ID: "a", Models: schemas.WhiteList{"*"}, VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "alias-a"}},
+		{ID: "b", Models: schemas.WhiteList{"*"}, VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "alias-b"}},
+	})
+	if !slices.Contains(mc.GetProvidersForModel("alias-a"), schemas.VLLM) {
+		t.Fatal("configured alias-a did not resolve before discovery")
+	}
+
+	// Each key publishes its filtered and unfiltered responses independently.
+	mc.UpsertLive(schemas.VLLM, "b", false, []string{"alias-b"})
+	if !slices.Contains(mc.GetProvidersForModel("alias-a"), schemas.VLLM) {
+		t.Error("key b's filtered response revoked key a's configured name")
+	}
+	if got, want := mc.GetModelsForProvider(schemas.VLLM), []string{"alias-b"}; !slices.Equal(got, want) {
+		t.Errorf("partial catalog = %v, want %v", got, want)
+	}
+	if slices.Contains(mc.GetProvidersForModel("unlisted"), schemas.VLLM) {
+		t.Error("configured wildcard keys resolved an unrelated name")
+	}
+}
+
 func TestGetModelsForProvider_VLLMDatasheetFallbackAfterFiltering(t *testing.T) {
 	pricingPath := filepath.Join(t.TempDir(), "pricing.json")
 	pricingJSON := []byte(`{
