@@ -790,6 +790,8 @@
 			"storedSecurely": "Sicher gespeichert. Zum Aktualisieren bearbeiten.",
 			"sessionRouting": "Sitzungsrouting",
 			"sessionRoutingHelp": "Sendet den prompt_cache_key jeder Anfrage als session_id an Gemini-Modelle. Vertex leitet Anfragen mit derselben Sitzungs-ID an dieselbe Replik weiter, damit deren impliziter Cache wiederverwendet wird. Aktiviere diese Option nur, wenn Google das Sitzungsrouting für das Projekt dieses Schlüssels aktiviert hat.",
+			"nativeStructuredOutput": "Native strukturierte Ausgaben",
+			"nativeStructuredOutputHelp": "Sendet Antwortformate für Claude als native strukturierte Ausgaben statt über ein synthetisches Tool. Erst aktivieren, wenn die Organisationsrichtlinie Ihrer GCP-Organisation strukturierte Ausgaben für Claude erlaubt.",
 			"cloudflareAccountIdHelp": "Das Cloudflare-Konto, in dem Workers AI ausgeführt wird.",
 			"oauthTab": "OAuth (ausgestelltes Token)",
 			"oauthHelp": "Bifrost fordert beim Token-Endpunkt ein Zugriffstoken an, sendet es als Bearer-Token, speichert es pro Anmeldedatensatz zwischen und erneuert es vor Ablauf. Verwende diese Option für Upstreams, die kurzlebige Tokens statt eines statischen Schlüssels ausstellen.",

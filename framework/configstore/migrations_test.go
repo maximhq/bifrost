@@ -2597,6 +2597,38 @@ func TestMigrationAddMCPClientDescriptionColumn(t *testing.T) {
 	require.NoError(t, migrationAddMCPClientDescriptionColumn(ctx, db, testMigrationLogger))
 }
 
+// TestMigrationAddVertexUseNativeStructuredOutputColumn pins that the column is added to an existing key
+// table, that a pre-existing Vertex key reads back with the flag off, and that a re-run is a no-op.
+func TestMigrationAddVertexUseNativeStructuredOutputColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+	require.NoError(t, db.AutoMigrate(&tables.TableKey{}))
+	require.NoError(t, mg.DropColumn(&tables.TableKey{}, "vertex_use_native_structured_output"))
+	require.False(t, mg.HasColumn(&tables.TableKey{}, "vertex_use_native_structured_output"))
+	now := time.Now()
+	require.NoError(t, db.Exec(
+		`INSERT INTO config_keys (name, key_id, provider_id, provider, value, vertex_project_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"existing", "existing", 1, "vertex", "", "proj", now, now).Error)
+
+	require.NoError(t, migrationAddVertexUseNativeStructuredOutputColumn(ctx, db, testMigrationLogger))
+
+	require.True(t, mg.HasColumn(&tables.TableKey{}, "vertex_use_native_structured_output"))
+	var row tables.TableKey
+	require.NoError(t, db.Where("key_id = ?", "existing").First(&row).Error)
+	require.NotNil(t, row.VertexKeyConfig)
+	assert.False(t, row.VertexKeyConfig.UseNativeStructuredOutput, "existing keys must keep the synthetic tool")
+
+	// Idempotent: a re-run on an already-migrated schema is a no-op.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_vertex_use_native_structured_output_column").Error)
+	require.NoError(t, migrationAddVertexUseNativeStructuredOutputColumn(ctx, db, testMigrationLogger))
+}
+
 // TestMigrationAddMCPClientPendingVerificationColumnBoundsLockWait pins that on postgres the
 // pending_verification column's ALTER on config_mcp_clients gives up on a held lock instead of
 // queueing every later query on the table behind it.

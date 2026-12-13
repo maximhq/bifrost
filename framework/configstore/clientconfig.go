@@ -990,6 +990,7 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 			vertexConfig.AuthCredentials = *key.VertexKeyConfig.AuthCredentials.Redacted()
 			vertexConfig.ForceSingleRegion = key.VertexKeyConfig.ForceSingleRegion
 			vertexConfig.UseSessionRouting = key.VertexKeyConfig.UseSessionRouting
+			vertexConfig.UseNativeStructuredOutput = key.VertexKeyConfig.UseNativeStructuredOutput
 			vertexConfig.AWSWorkloadIdentity = key.VertexKeyConfig.AWSWorkloadIdentity.Redacted()
 			redactedConfig.Keys[i].VertexKeyConfig = vertexConfig
 		}

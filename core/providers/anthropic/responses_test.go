@@ -397,6 +397,103 @@ func TestToAnthropicResponsesRequest_StructuredOutput_NativeOutputConfig_Anthrop
 	}
 }
 
+// TestBuildAnthropicResponsesRequestBody_VertexNativeStructuredOutput is the Responses counterpart.
+// Claude rejects an assistant prefill and a message document with citations alongside native structured
+// outputs, so an opted-in Vertex request whose converted messages carry either keeps the synthetic tool,
+// built exactly as it is without the opt-in. A cited document inside a tool result is accepted natively.
+// Anthropic direct drops the schema beside citations as before.
+func TestBuildAnthropicResponsesRequestBody_VertexNativeStructuredOutput(t *testing.T) {
+	citedBlock := schemas.ResponsesMessageContentBlock{
+		Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+		ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileData: schemas.Ptr("Budget: $4.2M."), Filename: schemas.Ptr("budget.txt"), FileType: schemas.Ptr("text/plain")},
+		Citations:                             &schemas.Citations{Enabled: new(true)},
+	}
+	cited := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{citedBlock}},
+	}
+	plain := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
+	}
+	prefill := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("{")},
+	}
+	emptyUser := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("")},
+	}
+	emptyAssistant := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("")},
+	}
+	call := schemas.ResponsesMessage{
+		Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_1"), Name: schemas.Ptr("read_budget"), Arguments: schemas.Ptr("{}")},
+	}
+	citedOutput := schemas.ResponsesMessage{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_1"), Output: &schemas.ResponsesToolMessageOutputStruct{
+			ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{citedBlock},
+		}},
+	}
+	for _, tc := range []struct {
+		name      string
+		provider  schemas.ModelProvider
+		model     string
+		optIn     bool
+		input     []schemas.ResponsesMessage
+		noPrefill bool
+		forceTool bool
+		want      string
+	}{
+		{name: "vertex opt-in", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain}, want: "native"},
+		{name: "vertex opt-in with citations keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{cited}, want: "tool"},
+		{name: "vertex opt-in on opus 4.1 keeps the tool", provider: schemas.Vertex, model: "claude-opus-4-1", optIn: true, input: []schemas.ResponsesMessage{plain}, want: "tool"},
+		{name: "vertex opt-in with an assistant prefill keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-4-5", optIn: true, input: []schemas.ResponsesMessage{plain, prefill}, want: "tool"},
+		{name: "vertex opt-in with a prefill the model trims goes native", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain, prefill}, noPrefill: true, want: "native"},
+		{name: "vertex opt-in re-send after a schema rejection keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain}, forceTool: true, want: "tool"},
+		{name: "vertex opt-in with a prefill before an empty user turn keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-4-5", optIn: true, input: []schemas.ResponsesMessage{plain, prefill, emptyUser}, want: "tool"},
+		{name: "vertex opt-in with an empty assistant turn goes native", provider: schemas.Vertex, model: "claude-sonnet-4-5", optIn: true, input: []schemas.ResponsesMessage{plain, emptyAssistant}, want: "native"},
+		{name: "vertex opt-in with citations in a tool output goes native", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain, call, citedOutput}, want: "native"},
+		{name: "vertex without the opt-in", provider: schemas.Vertex, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{plain}, want: "tool"},
+		{name: "vertex without the opt-in with citations", provider: schemas.Vertex, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{cited}, want: "tool"},
+		{name: "anthropic", provider: schemas.Anthropic, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{plain}, want: "native"},
+		{name: "anthropic with citations drops the schema", provider: schemas.Anthropic, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{cited}, want: "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			build := func(optIn bool) []byte {
+				req := &schemas.BifrostResponsesRequest{
+					Provider: tc.provider,
+					Model:    tc.model,
+					Input:    tc.input,
+					Params:   &schemas.ResponsesParameters{Text: makeResponsesTextFormat("my_schema")},
+				}
+				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+				if tc.noPrefill {
+					ctx.SetValue(schemas.BifrostContextKeySupportsAssistantPrefill, false)
+				}
+				if tc.forceTool {
+					ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputForceTool)
+				}
+				body, bifrostErr := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{
+					Provider: tc.provider, Model: tc.model, NativeStructuredOutput: optIn,
+				})
+				if bifrostErr != nil {
+					t.Fatalf("build failed: %s", bifrostErr.GetErrorString())
+				}
+				return body
+			}
+			body := build(tc.optIn)
+			requireStructuredOutputShape(t, body, "bf_so_my_schema", tc.want)
+			if off := build(false); tc.optIn && tc.want == "tool" && string(off) != string(body) {
+				t.Errorf("an opted-in request that keeps the tool must be built as it is without the opt-in\nopt-in:  %s\nopt-out: %s", body, off)
+			}
+		})
+	}
+}
+
 // makeContextManagementReq builds a minimal BifrostResponsesRequest for the
 // ContextManagement conversion tests below.
 func makeContextManagementReq(params *schemas.ResponsesParameters) *schemas.BifrostResponsesRequest {

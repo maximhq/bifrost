@@ -778,6 +778,8 @@
 			"storedSecurely": "Stocké de manière sécurisée. Modifiez pour mettre à jour.",
 			"sessionRouting": "Routage de session",
 			"sessionRoutingHelp": "Envoie le prompt_cache_key de chaque requête aux modèles Gemini comme session_id. Vertex achemine les requêtes avec le même ID de session vers une même réplique, qui réutilise ainsi son cache implicite. Activez cette option uniquement si Google a activé le routage de session pour le projet associé à cette clé.",
+			"nativeStructuredOutput": "Sorties structurées natives",
+			"nativeStructuredOutputHelp": "Envoie les formats de réponse de Claude sous forme de sorties structurées natives plutôt que via un outil synthétique. N'activez cette option qu'une fois que la règle d'administration de votre organisation GCP autorise les sorties structurées de Claude.",
 			"cloudflareAccountIdHelp": "Compte Cloudflare qui exécute Workers AI.",
 			"oauthTab": "OAuth (jeton généré)",
 			"oauthHelp": "Bifrost demande un jeton d’accès au point de terminaison de jetons, l’envoie comme jeton Bearer, le met en cache par identifiant et le renouvelle avant son expiration. À utiliser avec les services qui émettent des jetons de courte durée plutôt qu’une clé statique.",

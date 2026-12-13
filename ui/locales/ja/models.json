@@ -790,6 +790,8 @@
 			"storedSecurely": "安全に保存されています。編集して更新してください。",
 			"sessionRouting": "セッションルーティング",
 			"sessionRoutingHelp": "各リクエストの prompt_cache_key を Gemini モデルに session_id として送信します。Vertex は同じセッション ID のリクエストを同じレプリカにルーティングするため、暗黙的キャッシュを再利用できます。このキーのプロジェクトで Google がセッションルーティングを有効にしている場合のみ有効にしてください。",
+			"nativeStructuredOutput": "ネイティブ構造化出力",
+			"nativeStructuredOutputHelp": "Claude のレスポンス形式を、合成ツールではなくネイティブの構造化出力として送信します。GCP 組織のポリシーで Claude の構造化出力が許可されてから有効にしてください。",
 			"cloudflareAccountIdHelp": "Workers AI を実行する Cloudflare アカウントです。",
 			"oauthTab": "OAuth（発行トークン）",
 			"oauthHelp": "Bifrost はトークンエンドポイントからアクセストークンを取得し、Bearer として送信します。資格情報ごとにキャッシュし、有効期限前に更新します。固定キーではなく短命トークンを発行するアップストリームで使用してください。",

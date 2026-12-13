@@ -790,6 +790,8 @@
 			"storedSecurely": "已安全儲存。編輯即可更新。",
 			"sessionRouting": "工作階段路由",
 			"sessionRoutingHelp": "將每個請求的 prompt_cache_key 作為 session_id 傳給 Gemini 模型。Vertex 會將具有相同工作階段 ID 的請求路由至同一個副本，以重用其隱式快取。只有在 Google 已為此金鑰所屬專案啟用工作階段路由時才開啟。",
+			"nativeStructuredOutput": "原生結構化輸出",
+			"nativeStructuredOutputHelp": "將 Claude 的回應格式以原生結構化輸出傳送，而非透過合成工具。請在 GCP 機構政策允許 Claude 結構化輸出後再啟用。",
 			"cloudflareAccountIdHelp": "執行 Workers AI 的 Cloudflare 帳戶。",
 			"oauthTab": "OAuth（簽發的權杖）",
 			"oauthHelp": "Bifrost 會向權杖端點要求存取權杖，以 bearer 權杖形式傳送，依憑證快取，並在到期前更新。適用於簽發短效權杖而非固定金鑰的上游服務。",
