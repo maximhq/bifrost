@@ -294,6 +294,40 @@ const server = http.createServer((req, res) => {
 			completion.choices[0].message.content = marker ? JSON.stringify({ tier: marker.tier }) : "no idea";
 			return send(200, {}, JSON.stringify(completion));
 		}
+		// A live model cannot reliably be prompted to return refusal fragments.
+		if (parsed.stream === true && path === "/v1/chat/completions" && model === "upstream-refusal") {
+			const choices = [
+				{ delta: { role: "assistant", refusal: "Not" }, finish_reason: null },
+				{ delta: { refusal: " available." }, finish_reason: null },
+				{ delta: {}, finish_reason: "stop" },
+			];
+			res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+			for (const choice of choices) {
+				const chunk = { id: "chatcmpl-refusal", object: "chat.completion.chunk", created: 1, model, choices: [{ index: 0, ...choice }] };
+				res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+			}
+			return res.end("data: [DONE]\n\n");
+		}
+		if (parsed.stream === true && path === "/v1/responses" && model === "gpt-5-pro" && JSON.stringify(parsed.input || []).includes("refusal fixture")) {
+			const msg = { id: "msg_refusal", role: "assistant", type: "message", status: "in_progress", content: [] };
+			const response = { id: "resp_refusal", object: "response", created_at: 1, model, status: "in_progress", output: [] };
+			const at = { item_id: msg.id, output_index: 0, content_index: 0 };
+			const part = { type: "refusal", refusal: "Not available." };
+			const item = { ...msg, status: "completed", content: [part] };
+			const events = [
+				{ type: "response.created", response },
+				{ type: "response.output_item.added", output_index: 0, item: msg },
+				{ type: "response.content_part.added", ...at, part: { type: "refusal", refusal: "" } },
+				{ type: "response.refusal.delta", ...at, delta: "Not" },
+				{ type: "response.refusal.delta", ...at, delta: " available." },
+				{ type: "response.refusal.done", ...at, refusal: part.refusal },
+				{ type: "response.content_part.done", ...at, part },
+				{ type: "response.output_item.done", output_index: 0, item },
+				{ type: "response.completed", response: { ...response, status: "completed", output: [item] } },
+			];
+			res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+			return res.end(events.map((event, sequence_number) => `event: ${event.type}\ndata: ${JSON.stringify({ ...event, sequence_number })}\n\n`).join(""));
+		}
 		if (model === "upstream-fixed-length-short" || model === "upstream-fixed-length-ok") {
 			// finish_reason makes this semantically complete even without [DONE].
 			// Only the transport's Content-Length check can reject the short body.
