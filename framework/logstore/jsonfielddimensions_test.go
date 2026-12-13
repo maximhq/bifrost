@@ -28,13 +28,15 @@ func seedJSONFieldDimensionFixtures(t *testing.T, ctx context.Context, store Log
 	t.Helper()
 
 	clean := &Log{
-		ID: "log-clean", Timestamp: base, Object: "chat_completion", Provider: "openai", Model: "gpt-4o",
+		MetadataParsed: map[string]interface{}{"user": "alice"},
+		ID:             "log-clean", Timestamp: base, Object: "chat_completion", Provider: "openai", Model: "gpt-4o",
 		Status: "success", Cost: new(0.01), TotalTokens: 15, CreatedAt: base,
 	}
 	require.NoError(t, store.Create(ctx, clean))
 
 	rateLimited := &Log{
-		ID: "log-rate-limited", Timestamp: base.Add(time.Second), Object: "chat_completion", Provider: "openai", Model: "gpt-4o",
+		MetadataParsed: map[string]interface{}{"user": "alice"},
+		ID:             "log-rate-limited", Timestamp: base.Add(time.Second), Object: "chat_completion", Provider: "openai", Model: "gpt-4o",
 		Status: "error", Cost: new(0.02), TotalTokens: 10, CreatedAt: base.Add(time.Second),
 		ErrorDetailsParsed: &schemas.BifrostError{
 			StatusCode: new(429),
@@ -44,7 +46,8 @@ func seedJSONFieldDimensionFixtures(t *testing.T, ctx context.Context, store Log
 	require.NoError(t, store.Create(ctx, rateLimited))
 
 	authFailed := &Log{
-		ID: "log-auth-failed", Timestamp: base.Add(2 * time.Second), Object: "chat_completion", Provider: "anthropic", Model: "claude-sonnet-5",
+		MetadataParsed: map[string]interface{}{"user": "bob"},
+		ID:             "log-auth-failed", Timestamp: base.Add(2 * time.Second), Object: "chat_completion", Provider: "anthropic", Model: "claude-sonnet-5",
 		Status: "error", Cost: new(0.0), TotalTokens: 5, CreatedAt: base.Add(2 * time.Second),
 		ErrorDetailsParsed: &schemas.BifrostError{
 			StatusCode: new(401),
@@ -54,7 +57,8 @@ func seedJSONFieldDimensionFixtures(t *testing.T, ctx context.Context, store Log
 	require.NoError(t, store.Create(ctx, authFailed))
 
 	retried := &Log{
-		ID: "log-retried", Timestamp: base.Add(3 * time.Second), Object: "chat_completion", Provider: "openai", Model: "gpt-4o",
+		MetadataParsed: map[string]interface{}{"user": 42},
+		ID:             "log-retried", Timestamp: base.Add(3 * time.Second), Object: "chat_completion", Provider: "openai", Model: "gpt-4o",
 		Status: "success", Cost: new(0.03), TotalTokens: 20, CreatedAt: base.Add(3 * time.Second),
 		NumberOfRetries: 1,
 		AttemptTrailParsed: []schemas.KeyAttemptRecord{
@@ -87,7 +91,8 @@ func seedJSONFieldDimensionFixtures(t *testing.T, ctx context.Context, store Log
 	// which this fixture takes as a real guarantee rather than something to
 	// work around.
 	malformed := &Log{
-		ID: "log-malformed", Timestamp: base.Add(5 * time.Second), Object: "chat_completion", Provider: "openai", Model: "gpt-4o",
+		MetadataParsed: map[string]interface{}{"user": ""},
+		ID:             "log-malformed", Timestamp: base.Add(5 * time.Second), Object: "chat_completion", Provider: "openai", Model: "gpt-4o",
 		Status: "error", Cost: new(0.0), TotalTokens: 1, CreatedAt: base.Add(5 * time.Second),
 		ErrorDetails:   "{not valid json",
 		GuardrailDebug: "{not valid json",
@@ -119,7 +124,6 @@ func rankingByID(res *DimensionRankingResult) map[string]DimensionRankingWithTre
 // dialect-specific SQL fragments behind each dimension agree with each other,
 // not just that each one individually looks plausible.
 func TestJSONFieldDimensionRankings_ThreeWayParity(t *testing.T) {
-	ch := trySetupClickHouseStore(t)
 	pgDB := trySetupPostgresDB(t)
 	var pg *RDBLogStore
 	if pgDB != nil {
@@ -142,13 +146,16 @@ func TestJSONFieldDimensionRankings_ThreeWayParity(t *testing.T) {
 	} else {
 		t.Log("Postgres not available, skipping its leg of the parity check")
 	}
-	if ch != nil {
-		backends["clickhouse"] = ch
-	}
 
 	ctx := context.Background()
 	base := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
 
+	// An unavailable ClickHouse should skip only its own leg.
+	t.Run("clickhouse", func(t *testing.T) {
+		store := trySetupClickHouseStore(t)
+		seedJSONFieldDimensionFixtures(t, ctx, store, base)
+		assertJSONFieldDimensionRankings(t, ctx, store, base)
+	})
 	for name, store := range backends {
 		t.Run(name, func(t *testing.T) {
 			seedJSONFieldDimensionFixtures(t, ctx, store, base)
@@ -178,6 +185,20 @@ func TestJSONFieldDimensionRankings_SQLite(t *testing.T) {
 func assertJSONFieldDimensionRankings(t *testing.T, ctx context.Context, store LogStore, base time.Time) {
 	t.Helper()
 	filters := jsonFieldDimensionWindow(base)
+
+	t.Run("metadata_user combines successful and failed requests and skips missing or empty users", func(t *testing.T) {
+		require.True(t, ValidRankingDimensions[RankingDimensionMetadataUser])
+		res, err := store.GetDimensionRankings(ctx, filters, RankingDimensionMetadataUser)
+		require.NoError(t, err)
+		require.Len(t, res.Rankings, 2)
+		assert.EqualValues(t, 1, rankingByID(res)["bob"].TotalRequests)
+		row := res.Rankings[0]
+		assert.Equal(t, "alice", row.ID)
+		assert.Equal(t, "alice", row.Name)
+		assert.EqualValues(t, 2, row.TotalRequests)
+		assert.EqualValues(t, 25, row.TotalTokens)
+		assert.InDelta(t, 0.03, row.TotalCost, 0.00001)
+	})
 
 	t.Run("error_type excludes non-error rows and groups by nested error.type", func(t *testing.T) {
 		res, err := store.GetDimensionRankings(ctx, filters, RankingDimensionErrorType)

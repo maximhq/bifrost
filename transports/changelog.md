@@ -1,3 +1,4 @@
+[feat]: add metadata user rankings to the dashboard and dimension rankings API
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security

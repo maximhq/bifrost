@@ -74,6 +74,8 @@
 		"modelRouter": "라우터"
 	},
 	"dashboard": {
+		"governanceUser": "거버넌스 사용자",
+		"metadataUser": "메타데이터 사용자 (x-bf-dim-user)",
 		"tabs": {
 			"overview": "개요",
 			"providerUsage": "공급자 사용량",

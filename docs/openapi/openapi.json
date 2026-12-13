@@ -114713,8 +114713,8 @@
         "x-mint": {
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Dashboard:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
-        "summary": "Get rankings by governance dimension",
-        "description": "Returns the entities of one governance dimension ranked by spend, tokens\nand request volume, with trend percentages versus the previous comparable\nperiod. Requests carrying no value for the dimension are reported under an\n`Unassigned` entry rather than dropped, so the rows reconcile with real\ntraffic.\n\nNote that the accepted `dimension` values differ from the ones the\n`/by-dimension` histogram endpoints take: rankings use `project` where the\nhistograms use `project_id`.\n",
+        "summary": "Get rankings by dimension",
+        "description": "Returns usage and trends by dimension. Use `user` for governance users\nor `metadata_user` for the caller label in `metadata.user` (for example,\nfrom `x-bf-dim-user`). The latter skips missing, empty and non-string\nvalues. Caller labels are self-reported and do not establish identity.\n\nNote that the accepted `dimension` values differ from the ones the\n`/by-dimension` histogram endpoints take: rankings use `project` where the\nhistograms use `project_id`.\n",
         "tags": [
           "Logging"
         ],
@@ -114723,7 +114723,7 @@
             "name": "dimension",
             "in": "query",
             "required": true,
-            "description": "The governance dimension to rank by.",
+            "description": "The dimension to rank by.",
             "schema": {
               "type": "string",
               "description": "Entity used to group dimension rankings",
@@ -114733,6 +114733,7 @@
                 "business_unit",
                 "project",
                 "user",
+                "metadata_user",
                 "virtual_key",
                 "app",
                 "user_agent",
@@ -115220,6 +115221,7 @@
                         "business_unit",
                         "project",
                         "user",
+                        "metadata_user",
                         "virtual_key",
                         "app",
                         "user_agent",
@@ -115554,7 +115556,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Logs:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Get consolidated dashboard data",
-        "description": "Returns every metric shown on the workspace dashboard in a single\nresponse: overview totals and histograms, provider usage, model rankings,\ndimension rankings (team, user, virtual key, customer, business unit), and\nMCP usage. Intended for external integrations that want the full dashboard\nin one call rather than orchestrating the individual endpoints.\n\nAccepts the same LLM filter parameters as the histogram and rankings\nendpoints, plus the MCP filter parameters (`tool_names`, `server_labels`)\nwhich apply to the `mcp` section. Filters are applied once and every\nsection is computed against the same time window and bucket size. The\nrequest fails as a whole if any section cannot be computed, so the payload\nis always complete.\n",
+        "description": "Returns every metric shown on the workspace dashboard in a single\nresponse: overview totals and histograms, provider usage, model rankings,\ndimension rankings (including governance and metadata users), and\nMCP usage. Intended for external integrations that want the full dashboard\nin one call rather than orchestrating the individual endpoints.\n\nAccepts the same LLM filter parameters as the histogram and rankings\nendpoints, plus the MCP filter parameters (`tool_names`, `server_labels`)\nwhich apply to the `mcp` section. Filters are applied once and every\nsection is computed against the same time window and bucket size. The\nrequest fails as a whole if any section cannot be computed, so the payload\nis always complete.\n",
         "tags": [
           "Logging"
         ],
@@ -116567,7 +116569,7 @@
                     },
                     "dimension_rankings": {
                       "type": "object",
-                      "description": "Ranking tables keyed by dimension (`team`, `user`, `virtual_key`,\n`customer`, `business_unit`, `project`, `app`, `user_agent`); each\nvalue is that dimension's rankings.\n",
+                      "description": "Ranking tables keyed by dimension (`team`, `user`, `metadata_user`, `virtual_key`,\n`customer`, `business_unit`, `project`, `app`, `user_agent`); each\nvalue is that dimension's rankings.\n",
                       "additionalProperties": {
                         "type": "object",
                         "description": "Dimension values ranked by usage with trend comparison",
@@ -116634,6 +116636,7 @@
                               "business_unit",
                               "project",
                               "user",
+                              "metadata_user",
                               "virtual_key",
                               "app",
                               "user_agent",
