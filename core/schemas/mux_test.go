@@ -6,6 +6,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestToChatMessages_PreservesDeveloperRole(t *testing.T) {
@@ -785,6 +788,171 @@ func TestToChatRequest_PreservesStringToolChoiceAutoAndNone(t *testing.T) {
 			}
 			if *chatReq.Params.ToolChoice.ChatToolChoiceStr != choice {
 				t.Fatalf("expected tool choice %q, got %q", choice, *chatReq.Params.ToolChoice.ChatToolChoiceStr)
+			}
+		})
+	}
+}
+
+// TestToBifrostResponsesStreamResponse_Refusal checks the serialized lifecycle after reasoning.
+func TestToBifrostResponsesStreamResponse_Refusal(t *testing.T) {
+	state := AcquireChatToResponsesStreamState()
+	defer ReleaseChatToResponsesStreamState(state)
+
+	var events []gjson.Result
+	for _, raw := range []string{
+		`{"id":"chat","choices":[{"delta":{"role":"assistant","reasoning":"thinking","refusal":""}}]}`,
+		`{"choices":[{"delta":{"refusal":"不能"}}]}`,
+		`{"choices":[{"delta":{"refusal":" help."},"finish_reason":"length"}],"usage":{"total_tokens":7}}`,
+	} {
+		for _, event := range convertChatChunk(t, state, raw) {
+			wire, err := Marshal(event.WithDefaults())
+			require.NoError(t, err)
+			require.Equal(t, len(events), event.SequenceNumber)
+			events = append(events, gjson.ParseBytes(wire))
+		}
+	}
+
+	var types []string
+	for _, event := range events {
+		types = append(types, event.Get("type").String())
+	}
+	require.Equal(t, []string{
+		"response.created", "response.in_progress", "response.output_item.added",
+		"response.reasoning_summary_text.delta", "response.output_item.done",
+		"response.output_item.added", "response.content_part.added", "response.refusal.delta",
+		"response.refusal.delta", "response.refusal.done", "response.content_part.done",
+		"response.output_item.done", "response.incomplete",
+	}, types)
+	id := events[5].Get("item.id").String()
+	require.NotEmpty(t, id)
+	for _, event := range events[6:11] {
+		require.Equal(t, id, event.Get("item_id").String())
+		require.Equal(t, "1", event.Get("output_index").Raw)
+		require.Equal(t, "0", event.Get("content_index").Raw)
+	}
+	require.JSONEq(t, `{"type":"refusal","refusal":""}`, events[6].Get("part").Raw)
+	require.Equal(t, "不能", events[7].Get("delta").String())
+	require.Equal(t, " help.", events[8].Get("delta").String())
+	require.False(t, events[7].Get("refusal").Exists())
+	require.Equal(t, "不能 help.", events[9].Get("refusal").String())
+	require.JSONEq(t, `{"type":"refusal","refusal":"不能 help."}`, events[10].Get("part").Raw)
+	item := events[11].Get("item")
+	require.Equal(t, id, item.Get("id").String())
+	require.Equal(t, "incomplete", item.Get("status").String())
+	require.JSONEq(t, "["+events[10].Get("part").Raw+"]", item.Get("content").Raw)
+	require.JSONEq(t, item.Raw, events[12].Get("response.output.1").Raw)
+	require.Equal(t, "7", events[12].Get("response.usage.total_tokens").Raw)
+}
+
+func convertChatChunk(t *testing.T, state *ChatToResponsesStreamState, raw string) []*BifrostResponsesStreamResponse {
+	t.Helper()
+	var chunk BifrostChatResponse
+	require.NoError(t, Unmarshal([]byte(raw), &chunk))
+	return chunk.ToBifrostResponsesStreamResponse(state)
+}
+
+// TestToBifrostResponsesStreamResponse_RefusalWithText covers both part orders and closure before a tool.
+func TestToBifrostResponsesStreamResponse_RefusalWithText(t *testing.T) {
+	for _, first := range []string{"text", "refusal"} {
+		t.Run(first, func(t *testing.T) {
+			state := AcquireChatToResponsesStreamState()
+			defer ReleaseChatToResponsesStreamState(state)
+			push := func(raw string) []*BifrostResponsesStreamResponse { return convertChatChunk(t, state, raw) }
+			start := `{"choices":[{"delta":{"content":"A"}}]}`
+			next := `{"choices":[{"delta":{"refusal":"B"}}]}`
+			if first == "refusal" {
+				start, next = next, start
+			}
+			initial, second := push(start), push(next)
+			require.Len(t, initial, 3)
+			require.Len(t, second, 2)
+			require.Equal(t, Ptr(0), initial[2].ContentIndex)
+			require.Equal(t, Ptr(1), second[1].ContentIndex)
+			events := push(`{"choices":[{"delta":{"tool_calls":[{"id":"text","index":0,"function":{"name":"run","arguments":"{}"}}]}}]}`)
+			require.Len(t, events, 7)
+			require.Equal(t, ResponsesStreamResponseTypeOutputItemDone, events[4].Type)
+			require.Equal(t, ResponsesStreamResponseTypeOutputItemAdded, events[5].Type)
+			require.Empty(t, push(`{"choices":[{"delta":{"refusal":"late"}}]}`))
+			terminal := push(`{"choices":[{"delta":null,"finish_reason":"tool_calls"}]}`)
+			output := terminal[len(terminal)-1].Response.Output
+			require.Len(t, output, 2)
+			require.Equal(t, initial[0].Item.ID, output[0].ID)
+			wire, err := Marshal(output[0])
+			require.NoError(t, err)
+			parts := gjson.GetBytes(wire, "content").Array()
+			require.Len(t, parts, 2)
+			text, refusal := parts[0], parts[1]
+			if first == "refusal" {
+				text, refusal = refusal, text
+			}
+			require.Equal(t, "A", text.Get("text").String())
+			require.JSONEq(t, `{"type":"refusal","refusal":"B"}`, refusal.Raw)
+		})
+	}
+}
+
+// TestToBifrostResponsesStreamResponse_RefusalAfterTool checks the message slot and the next stream.
+func TestToBifrostResponsesStreamResponse_RefusalAfterTool(t *testing.T) {
+	for _, reasoning := range []bool{false, true} {
+		state := AcquireChatToResponsesStreamState()
+		if reasoning {
+			convertChatChunk(t, state, `{"choices":[{"delta":{"reasoning":"first"}}]}`)
+		}
+		tool := convertChatChunk(t, state, `{"choices":[{"delta":{"tool_calls":[{"id":"call","index":0,"function":{"name":"run","arguments":"{}"}}]}}]}`)
+		events := convertChatChunk(t, state, `{"choices":[{"delta":{"refusal":"sorry"},"finish_reason":"stop"}]}`)
+		ReleaseChatToResponsesStreamState(state)
+		require.NotEmpty(t, events)
+		output := events[len(events)-1].Response.Output
+		for _, event := range append(tool, events...) {
+			if event.Type == ResponsesStreamResponseTypeOutputItemAdded {
+				require.Less(t, *event.OutputIndex, len(output))
+				require.Equal(t, event.Item.ID, output[*event.OutputIndex].ID)
+			}
+		}
+		state = AcquireChatToResponsesStreamState()
+		next := convertChatChunk(t, state, `{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`)
+		ReleaseChatToResponsesStreamState(state)
+		require.Len(t, next, 7)
+		require.Equal(t, Ptr(0), next[2].ContentIndex)
+		require.Len(t, next[6].Response.Output[0].Content.ContentBlocks, 1)
+	}
+}
+
+// TestToBifrostChatResponse_Refusal distinguishes fragments from the done snapshot.
+func TestToBifrostChatResponse_Refusal(t *testing.T) {
+	for _, test := range []struct{ event, want string }{
+		{`{"type":"response.refusal.delta","delta":"new"}`, "new"},
+		{`{"type":"response.refusal.delta","refusal":"legacy"}`, "legacy"},
+		{`{"type":"response.refusal.delta","delta":"new","refusal":"legacy"}`, "new"},
+		{`{"type":"response.refusal.done","refusal":"full"}`, ""},
+	} {
+		var event BifrostResponsesStreamResponse
+		require.NoError(t, Unmarshal([]byte(test.event), &event))
+		wire, err := Marshal(event.ToBifrostChatResponse())
+		require.NoError(t, err)
+		require.Equal(t, test.want, gjson.GetBytes(wire, "choices.0.delta.refusal").String(), test.event)
+	}
+}
+
+// BenchmarkChatStreamMessage measures the complete lifecycle, including pooled state.
+func BenchmarkChatStreamMessage(b *testing.B) {
+	for _, field := range []string{"text", "refusal"} {
+		b.Run(field, func(b *testing.B) {
+			delta := &ChatStreamResponseChoiceDelta{}
+			if field == "text" {
+				delta.Content = Ptr("hello")
+			} else {
+				delta.Refusal = Ptr("sorry")
+			}
+			chunk := BifrostChatResponse{Choices: []BifrostResponseChoice{{
+				ChatStreamResponseChoice: &ChatStreamResponseChoice{Delta: delta},
+			}}}
+			stop := BifrostChatResponse{Choices: []BifrostResponseChoice{{FinishReason: Ptr("stop")}}}
+			for b.Loop() {
+				state := AcquireChatToResponsesStreamState()
+				chunk.ToBifrostResponsesStreamResponse(state)
+				stop.ToBifrostResponsesStreamResponse(state)
+				ReleaseChatToResponsesStreamState(state)
 			}
 		})
 	}

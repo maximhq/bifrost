@@ -28,6 +28,58 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+// TestBedrockStreamChatRefusal keeps the existing text block aligned across both Bedrock adapters.
+func TestBedrockStreamChatRefusal(t *testing.T) {
+	text := &schemas.ChatStreamResponseChoiceDelta{Content: schemas.Ptr("hello")}
+	refusal := &schemas.ChatStreamResponseChoiceDelta{Refusal: schemas.Ptr("unavailable")}
+	for _, test := range []struct {
+		name   string
+		deltas []*schemas.ChatStreamResponseChoiceDelta
+	}{
+		{"refusal first", []*schemas.ChatStreamResponseChoiceDelta{refusal, text}},
+		{"text first", []*schemas.ChatStreamResponseChoiceDelta{text, refusal}},
+		{"refusal only", []*schemas.ChatStreamResponseChoiceDelta{refusal}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			state := schemas.AcquireChatToResponsesStreamState()
+			defer schemas.ReleaseChatToResponsesStreamState(state)
+			var converse, invoke []string
+			for index, delta := range test.deltas {
+				choice := schemas.BifrostResponseChoice{ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: delta}}
+				if index == len(test.deltas)-1 {
+					choice.FinishReason = schemas.Ptr("stop")
+				}
+				chat := schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{choice}}
+				for _, event := range chat.ToBifrostResponsesStreamResponse(state) {
+					event.ExtraFields.ConvertedRequestType = schemas.ChatCompletionRequest
+					out, err := ToBedrockConverseStreamResponse(event)
+					require.NoError(t, err)
+					if out != nil && out.Delta != nil {
+						converse = append(converse, fmt.Sprintf("%s:%d", *out.Delta.Text, *out.ContentBlockIndex))
+					}
+					if out != nil && out.ContentBlockStop {
+						converse = append(converse, fmt.Sprintf("stop:%d", *out.ContentBlockIndex))
+					}
+					raw, err := toAnthropicInvokeStreamBytes(nil, event)
+					require.NoError(t, err)
+					for _, frame := range raw {
+						if kind, ok := strings.CutPrefix(gjson.GetBytes(frame, "type").String(), "content_block_"); ok {
+							invoke = append(invoke, kind+":"+gjson.GetBytes(frame, "index").Raw)
+						}
+					}
+				}
+			}
+			if len(test.deltas) == 1 {
+				assert.Empty(t, converse)
+				assert.Empty(t, invoke)
+			} else {
+				assert.Equal(t, []string{"hello:0", "stop:0"}, converse)
+				assert.Equal(t, []string{"start:0", "delta:0", "stop:0"}, invoke)
+			}
+		})
+	}
+}
+
 // anthropicToolMap builds an Anthropic-native tool map as it would arrive on the wire
 // (i.e. the shape convertAnthropicTools reads out of the untyped r.Tools field).
 func anthropicToolMap(name string, cacheControl map[string]interface{}) map[string]interface{} {
