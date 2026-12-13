@@ -519,21 +519,34 @@ function vllmKeyFilterScenario() {
   add("provider-catalog", "GET", ["api", "models"], null, (name) => pollTest(name, [
     "if (pm.response.code !== 200) { throw new Error(pm.response.text()); }",
     "var names = pm.response.json().models.map(function (row) { return row.name; });",
-    "if (names.indexOf('only-a') < 0 || names.indexOf('only-b') < 0) { throw new Error('waiting for both keys, got ' + JSON.stringify(names)); }",
+    "if (!['only-a', 'only-b', 'shared-vllm'].every(function (alias) { return names.indexOf(alias) >= 0; })) { throw new Error('waiting for all aliases, got ' + JSON.stringify(names)); }",
   ], cleanupName), [{ key: "provider", value: "vllm" }, { key: "limit", value: "1000" }]);
 
-  const keyA = keyId(sid, "key-a");
   for (const [tag, path] of [["catalog", ["api", "models"]], ["details", ["api", "models", "details"]]]) {
-    add(tag + "-filtered-to-key-a", "GET", path, null, (name) => [
-      `pm.test(${JSON.stringify(name)}, function () {`,
-      "if (pm.response.code !== 200) { throw new Error(pm.response.text()); }",
-      "var rows = pm.response.json().models;",
-      "var names = rows.map(function (row) { return row.name; });",
-      "if (names.indexOf('only-a') < 0 || names.indexOf('shared-vllm') < 0 || names.indexOf('only-b') >= 0) { throw new Error('unexpected key-A model list: ' + JSON.stringify(names)); }",
-      `var keyA = pm.variables.replaceIn(${JSON.stringify(keyA)});`,
-      "if (rows.some(function (row) { var keys = row.accessible_by_keys || []; return keys.length !== 1 || keys[0] !== keyA; })) { throw new Error('unexpected key attribution: ' + JSON.stringify(rows)); }",
-      "});",
-    ], [{ key: "provider", value: "vllm" }, { key: "keys", value: keyA }, { key: "limit", value: "1000" }]);
+    for (const sides of [["a"], ["b"], ["a", "b"]]) {
+      const keys = sides.map((side) => keyId(sid, "key-" + side)).join(",");
+      add(tag + "-filtered-to-key-" + sides.join("-"), "GET", path, null, (name) => [
+        `pm.test(${JSON.stringify(name)}, function () {`,
+        "if (pm.response.code !== 200) { throw new Error(pm.response.text()); }",
+        "var rows = pm.response.json().models;",
+        `var selected = pm.variables.replaceIn(${JSON.stringify(keys)}).split(",");`,
+        "function checkAlias(alias, expected) {",
+        "  var matches = rows.filter(function (row) { return row.name === alias; });",
+        "  pm.expect(matches.length, alias).to.equal(expected.length ? 1 : 0);",
+        "  if (expected.length) { pm.expect(matches[0].accessible_by_keys, alias).to.have.members(expected); }",
+        "}",
+        "checkAlias('shared-vllm', selected);",
+        ...["a", "b"].map((side) => {
+          const index = sides.indexOf(side);
+          return `checkAlias('only-${side}', ${index < 0 ? "[]" : `[selected[${index}]]`});`;
+        }),
+        "rows.forEach(function (row) {",
+        "  pm.expect(row.accessible_by_keys, row.name).to.be.an('array').that.is.not.empty;",
+        "  pm.expect(selected, row.name).to.include.members(row.accessible_by_keys);",
+        "});",
+        "});",
+      ], [{ key: "provider", value: "vllm" }, { key: "keys", value: keys }, { key: "limit", value: "1000" }]);
+    }
   }
 
   return {
