@@ -115,6 +115,29 @@ Use `password_command` for short-lived database credentials such as AWS RDS IAM 
 }
 ```
 
+Hosted PostgreSQL services usually provide a connection URL, while a PostgreSQL store takes separate fields. Copy each part of the URL into the matching field, and copy its `sslmode` parameter into `ssl_mode`. Both `port` and `ssl_mode` are required fields: when the URL has no port, use `5432`, and when it has no `sslmode`, set the mode the service requires. When the service offers both a direct and a pooled endpoint, use the direct one, because Bifrost migrations [need session affinity](/quickstart/gateway/setting-up#postgresql-utf8-requirement).
+
+For example, a [Prisma Postgres](https://www.prisma.io/postgres) URL of the form `postgres://<user>:<password>@db.prisma.io:5432/postgres?sslmode=require` maps to:
+
+```json
+{
+  "config_store": {
+    "enabled": true,
+    "type": "postgres",
+    "config": {
+      "host": "db.prisma.io",
+      "port": "5432",
+      "user": "env.PG_USER",
+      "password": "env.PG_PASSWORD",
+      "db_name": "postgres",
+      "ssl_mode": "require"
+    }
+  }
+}
+```
+
+The same `config` object works for `logs_store`, and both stores can share one database.
+
 ### Disabled (file-only mode)
 
 Use this when you want Bifrost to read all configuration from `config.json` only - no configuration database and no configuration Web UI/API.
