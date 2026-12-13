@@ -217,6 +217,7 @@ func TestRelayProviderUserAgent(t *testing.T) {
 	}{
 		{name: "no caller User-Agent gets the provider User-Agent", enabled: true, headers: map[string]string{}, want: "bifrost/v9.9.9"},
 		{name: "a caller User-Agent is forwarded as is", enabled: true, headers: map[string]string{"user-agent": "sdk/1.0"}, want: "sdk/1.0"},
+		{name: "a caller sending Go's default gets the provider User-Agent", enabled: true, headers: map[string]string{"user-agent": "Go-http-client/1.1"}, want: "bifrost/v9.9.9"},
 		{name: "turned off sends the library default", enabled: false, headers: map[string]string{}, want: "Go-http-client/1.1"},
 	}
 	for i, tc := range cases {

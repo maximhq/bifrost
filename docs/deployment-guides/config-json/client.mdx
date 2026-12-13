@@ -283,13 +283,13 @@ The max MCP protocol version is set under `mcp`, not `client`: use `mcp.max_prot
 
 ## Provider User-Agent
 
-Requests to provider APIs carry a `bifrost/<version>` User-Agent, so a provider can tell the traffic comes from Bifrost. A provider that sets its own User-Agent keeps it. The same applies to [relay](/relays/configuration) requests (`/relay/*`) whose caller sends no User-Agent.
+HTTP requests to provider APIs and [relay](/relays/configuration) requests (`/relay/*`) carry a `bifrost/<version>` User-Agent, so a provider can tell the traffic comes from Bifrost. A User-Agent the request already has is kept, for example one a provider sets itself, one from `extra_headers`, or one the caller sends. The exception is Go's default `Go-http-client/1.1` on relay requests and most Bedrock requests, which Bifrost sends with Go's own HTTP client: there it counts as no User-Agent and is replaced.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `disable_provider_user_agent` | boolean | `false` | Send the HTTP library's default User-Agent to providers and relays instead of `bifrost/<version>` |
 
-Provider clients read this setting when they are built, so a change takes effect after a restart. It covers provider API calls and relay requests only. Remote files Bifrost downloads to pass inline to a provider are sent with their own `bifrost-fetch/1` User-Agent, which this setting does not change; MCP connections, webhooks, OAuth discovery, pricing sync and OTel export use their own clients.
+Bifrost reads this setting at startup, so a change takes effect after a restart. It covers HTTP requests to provider APIs and relay requests only. Remote files Bifrost downloads to pass inline to a provider are sent with their own `bifrost-fetch/1` User-Agent, which this setting does not change. Provider sign-in token requests (OAuth and workload identity exchanges) and WebSocket connections to providers (realtime over WebSocket, Gemini Live and speech sessions) do not carry `bifrost/<version>`, and MCP connections, webhooks, OAuth discovery, pricing sync and OTel export use their own clients.
 
 ---
 

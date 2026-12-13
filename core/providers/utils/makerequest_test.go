@@ -1288,6 +1288,11 @@ func TestProviderUserAgent(t *testing.T) {
 				r.Header.Set("User-Agent", "caller-app/1.0")
 				return r
 			}, want: "caller-app/1.0"},
+			// Go's own default is what net/http sends for no value, so it counts as unset.
+			{name: "net/http explicit Go default replaced", edit: func(r *http.Request) *http.Request {
+				r.Header.Set("User-Agent", netHTTPDefaultUserAgent)
+				return r
+			}, want: want},
 			// net/http omits the header when the value is empty, so an explicit
 			// empty value is a deliberate opt-out.
 			{name: "net/http empty value preserved", edit: func(r *http.Request) *http.Request {
@@ -1306,6 +1311,23 @@ func TestProviderUserAgent(t *testing.T) {
 					t.Errorf("User-Agent = %q, want %q", got, tc.want)
 				}
 			})
+		}
+	})
+
+	// Sign-in token clients opt out of a default User-Agent, so token exchanges never
+	// carry the provider User-Agent.
+	t.Run("sign-in client sends none", func(t *testing.T) {
+		setProviderUserAgentForTest(t, "v9.9.9", true)
+		var got atomic.Value
+		srv := netHTTPUserAgentServer(t, &got)
+		client := NewProviderHTTPClient(nil, schemas.DefaultNetworkConfig, testLogger{})
+		resp, err := client.Post(srv.URL, "application/x-www-form-urlencoded", nil)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		resp.Body.Close()
+		if ua := got.Load().(string); ua != "" {
+			t.Errorf("User-Agent = %q, want none", ua)
 		}
 	})
 
