@@ -74,8 +74,6 @@
 		"modelRouter": "ルーター"
 	},
 	"dashboard": {
-		"governanceUser": "ガバナンスユーザー",
-		"metadataUser": "メタデータユーザー (x-bf-dim-user)",
 		"tabs": {
 			"overview": "概要",
 			"providerUsage": "プロバイダー使用",
