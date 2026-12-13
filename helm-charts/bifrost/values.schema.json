@@ -6893,7 +6893,7 @@
                   },
                   "type": {
                     "type": "string",
-                    "enum": ["s3", "gcs", "azure"]
+                    "enum": ["s3", "gcs", "r2", "azure"]
                   },
                   "bucket": {
                     "anyOf": [
