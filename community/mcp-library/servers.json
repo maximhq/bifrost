@@ -2537,6 +2537,27 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "Mint",
+      "description": "Generate and revise textured 3D models (GLB), playable 3D worlds, PBR materials, asset packs, animations, and audio from AI agents, plus search 8,500+ free CC0 3D models.",
+      "category": "Design",
+      "connection_type": "http",
+      "connection_url": "https://mcp.mint.gg/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://mcp.mint.gg/docs",
+      "publisher": "Mint",
+      "tags": [
+        "3d",
+        "glb",
+        "models",
+        "worlds",
+        "pbr",
+        "materials",
+        "creative",
+        "game-dev"
+      ],
+      "icon_url": "https://mcp.mint.gg/brand/mint_icon_mint.png"
     }
   ]
 }
