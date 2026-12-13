@@ -1,6 +1,7 @@
 // Governance types that match the Go backend structures
 
 import { ModelProviderName, RequestType } from "./config";
+import type { RelayGrant } from "./relays";
 
 /** Window settings the reset duration cannot express. Only valid on "1Q". */
 export interface BudgetResetConfig {
@@ -54,6 +55,9 @@ export interface Team {
 	rate_limit_id?: string;
 	// Team-wide: applies to all team budgets and the team rate limit
 	calendar_aligned?: boolean;
+	// The team's own content-logging decision: absent/null inherits, true forces content off, false
+	// forces it on. Outranks the virtual key and provider key.
+	disable_content_logging?: boolean | null;
 	// Number of virtual keys assigned to this team (server-computed via a
 	// correlated subquery; the list endpoints report this instead of embedding
 	// the virtual keys themselves)
@@ -105,6 +109,7 @@ export interface VirtualKey {
 	provider_configs?: VirtualKeyProviderConfig[];
 	mcp_configs?: VirtualKeyMCPConfig[];
 	agent_grants?: VirtualKeyAgentGrant[];
+	relay_configs?: RelayGrant[];
 	// Virtual MCPs this key is assigned to. Populated by the single-VK GET, not the list.
 	virtual_mcp_ids?: number[];
 	team_id?: string;
@@ -122,6 +127,9 @@ export interface VirtualKey {
 	// Tri-state: absent/null inherits client.disable_content_logging, true forces content off for
 	// this key's traffic, false forces it on for the log store.
 	disable_content_logging?: boolean | null;
+	// Custom key/value attribution (cost center, owner, ...). Snapshotted onto each log row, so logs
+	// can be filtered by it. Absent when the key has none.
+	metadata?: Record<string, string>;
 	created_at: string;
 	updated_at: string;
 	// The third owner a key can have, alongside a team and a customer. Business units are an
@@ -179,6 +187,7 @@ export interface VirtualKeyMCPConfig {
 	mcp_client_id?: number;
 	mcp_client?: {
 		id: number;
+		client_id?: string;
 		name: string;
 		connection_type: string;
 		connection_string?: string;
@@ -246,6 +255,7 @@ export interface CreateVirtualKeyRequest {
 	provider_configs?: VirtualKeyProviderConfigRequest[];
 	mcp_configs?: VirtualKeyMCPConfigRequest[];
 	agent_grants?: { agent_name: string }[];
+	relay_configs?: RelayGrant[];
 	team_id?: string;
 	customer_id?: string;
 	// Third owner, mutually exclusive with team_id and customer_id (enterprise).
@@ -257,6 +267,7 @@ export interface CreateVirtualKeyRequest {
 	allow_all_providers?: boolean; // When true, all providers are allowed
 	expires_at?: string; // RFC3339 UTC timestamp; omit for a key that never expires
 	disable_content_logging?: boolean; // Omit to inherit the client setting; true forces content off, false forces it on
+	metadata?: Record<string, string>; // Custom key/value attribution; omit for none
 	delete_after_expire?: boolean; // Omit to inherit client.delete_expired_virtual_keys; true/false override it; requires expires_at
 }
 
@@ -266,6 +277,7 @@ export interface UpdateVirtualKeyRequest {
 	provider_configs?: VirtualKeyProviderConfigUpdateRequest[];
 	mcp_configs?: VirtualKeyMCPConfigRequest[];
 	agent_grants?: { agent_name: string }[];
+	relay_configs?: RelayGrant[];
 	team_id?: string | null;
 	customer_id?: string | null;
 	// Third owner, mutually exclusive with team_id and customer_id (enterprise); null clears it.
@@ -278,6 +290,7 @@ export interface UpdateVirtualKeyRequest {
 	reset_budget_usage?: boolean;
 	expires_at?: string; // RFC3339 UTC timestamp sets a new expiry, "" clears it, omit to leave unchanged
 	disable_content_logging?: boolean | null; // null clears back to inherit, true/false set it, omit to leave unchanged
+	metadata?: Record<string, string>; // Replaces the metadata as a whole: {} clears it, omit to leave unchanged
 	delete_after_expire?: boolean | null; // null clears back to inherit, true/false set it, omit to leave unchanged; a value requires an expiry
 }
 
@@ -289,6 +302,7 @@ export interface BulkRotateVirtualKeysResponse {
 	message: string;
 	virtual_keys: VirtualKey[];
 	errors?: Record<string, string>;
+	loaded?: Record<string, boolean>; // per rotated key: false when saved but not loaded into memory
 }
 
 export interface CreateTeamRequest {
@@ -297,6 +311,7 @@ export interface CreateTeamRequest {
 	budgets?: CreateBudgetRequest[]; // Multi-budget: each must have a unique reset_duration
 	rate_limit?: CreateRateLimitRequest;
 	calendar_aligned?: boolean; // Team-wide: applies to all team budgets and the team rate limit
+	disable_content_logging?: boolean; // Omit to inherit; true forces content off, false forces it on
 }
 
 export interface UpdateTeamRequest {
@@ -307,6 +322,7 @@ export interface UpdateTeamRequest {
 	calendar_aligned?: boolean;
 	/** Zero current usage on the reconciled budgets. The reset window is unchanged. */
 	reset_budget_usage?: boolean;
+	disable_content_logging?: boolean | null; // null clears back to inherit, true/false set it, omit to leave unchanged
 }
 
 export interface CreateCustomerRequest {
@@ -361,6 +377,20 @@ export interface ResetUsageRequest {
 }
 
 // Query params
+/** Virtual key list sort columns. The budget_* and rate_limit_* values sort by usage the server resolves. */
+export type VirtualKeySortBy =
+	| "name"
+	| "budget_used"
+	| "budget_spent"
+	| "budget_limit"
+	| "rate_limit_used"
+	| "rate_limit_tokens"
+	| "rate_limit_requests"
+	| "rate_limit_token_limit"
+	| "rate_limit_request_limit"
+	| "created_at"
+	| "status";
+
 export interface GetVirtualKeysParams {
 	limit?: number;
 	offset?: number;
@@ -374,9 +404,11 @@ export interface GetVirtualKeysParams {
 	exclude_access_profile_managed_virtual?: boolean;
 	exclude_assigned_virtual_keys?: boolean;
 	for_user_assignment?: boolean;
-	sort_by?: "name" | "budget_spent" | "created_at" | "status";
+	sort_by?: VirtualKeySortBy;
 	order?: "asc" | "desc";
 	export?: boolean;
+	/** Exact-match metadata filters, sent as metadata_<key>=<value> and AND-ed server-side. */
+	metadata?: Record<string, string>;
 }
 
 // Response types
@@ -393,6 +425,8 @@ export interface GetTeamsParams {
 	offset?: number;
 	search?: string;
 	customer_id?: string;
+	sort_by?: string;
+	order?: "asc" | "desc";
 }
 
 export interface GetTeamsResponse {
@@ -407,6 +441,8 @@ export interface GetCustomersParams {
 	limit?: number;
 	offset?: number;
 	search?: string;
+	sort_by?: string;
+	order?: "asc" | "desc";
 }
 
 export interface GetCustomersResponse {
@@ -601,6 +637,14 @@ export interface PricingOverridePatch {
 	cache_creation_input_token_cost_ultrafast?: number;
 	cache_creation_input_token_cost_fast?: number;
 	cache_creation_input_token_cost_above_1hr_fast?: number;
+	cache_creation_input_token_cost_above_12hr?: number;
+	cache_creation_input_token_cost_above_12hr_above_272k_tokens?: number;
+	cache_creation_input_token_cost_above_12hr_priority?: number;
+	cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority?: number;
+	cache_creation_input_token_cost_above_12hr_flex?: number;
+	cache_creation_input_token_cost_above_12hr_above_272k_tokens_flex?: number;
+	cache_creation_input_token_cost_above_12hr_ultrafast?: number;
+	cache_creation_input_token_cost_above_12hr_above_272k_tokens_ultrafast?: number;
 	cache_read_input_token_cost_fast?: number;
 	// Image
 	input_cost_per_image_token?: number;
@@ -652,6 +696,20 @@ export interface PricingOverridePatch {
 	output_cost_per_video_per_second_1024p?: number;
 	output_cost_per_video_per_second_1080p?: number;
 	output_cost_per_video_per_second_4k?: number;
+	output_cost_per_video_token?: number;
+	// Azure Voice Live
+	input_cost_per_token_voice_live?: number;
+	output_cost_per_token_voice_live?: number;
+	cache_read_input_token_cost_voice_live?: number;
+	input_cost_per_audio_token_voice_live?: number;
+	output_cost_per_audio_token_voice_live?: number;
+	input_cost_per_standard_speech_audio_token_voice_live?: number;
+	output_cost_per_standard_speech_audio_token_voice_live?: number;
+	input_cost_per_custom_speech_audio_token_voice_live?: number;
+	output_cost_per_custom_speech_audio_token_voice_live?: number;
+	// Realtime avatar
+	output_cost_per_avatar_second?: number;
+	output_cost_per_custom_avatar_second?: number;
 	// Other
 	web_search_cost_per_request?: number;
 	input_cost_per_query?: number;

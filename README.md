@@ -30,6 +30,38 @@ npx -y @maximhq/bifrost
 docker run -p 8080:8080 maximhq/bifrost
 ```
 
+Or deploy to the cloud in one click. Railway, Render, DigitalOcean, Koyeb and Heroku host the gateway and PostgreSQL for you; AWS, GCP and Azure open Cloud Shell and deploy ECS + RDS, Cloud Run + Cloud SQL or Container Instances + Flexible Server into your account with Terraform; Fly.io runs one line from your terminal (see [deploy/](deploy/README.md)):
+
+[![Deploy on Railway](https://img.shields.io/badge/Deploy%20on-Railway-7B2FBE?style=for-the-badge&logo=railway&logoColor=white)](https://railway.com/new/template/blue-dark?utm_medium=integration&utm_source=button&utm_campaign=bifrost)
+[![Deploy to Render](https://img.shields.io/badge/Deploy%20to-Render-1A1A1A?style=for-the-badge&logo=render&logoColor=white)](https://render.com/deploy?repo=https://github.com/maximhq/bifrost)
+[![Deploy to DO](https://img.shields.io/badge/Deploy%20to-DigitalOcean-0080FF?style=for-the-badge&logo=digitalocean&logoColor=white)](https://cloud.digitalocean.com/apps/new?repo=https://github.com/maximhq/bifrost/tree/main)
+[![Deploy to Koyeb](https://img.shields.io/badge/Deploy%20to-Koyeb-121212?style=for-the-badge&logo=koyeb&logoColor=white)](https://app.koyeb.com/deploy?type=docker&image=docker.io%2Fmaximhq%2Fbifrost%3Alatest&name=bifrost&service_type=web&instance_type=small&region=fra&ports=8080%3Bhttp%3B%2F&env[APP_HOST]=0.0.0.0&env[BIFROST_CONFIG_B64]=ewogICIkc2NoZW1hIjogImh0dHBzOi8vd3d3LmdldGJpZnJvc3QuYWkvc2NoZW1hIiwKICAiZW5jcnlwdGlvbl9rZXkiOiAiZW52LkJJRlJPU1RfRU5DUllQVElPTl9LRVkiLAogICJzZXR1cF90b2tlbiI6ICJlbnYuQklGUk9TVF9TRVRVUF9UT0tFTiIsCiAgImNsaWVudCI6IHsKICAgICJlbmZvcmNlX2F1dGhfb25faW5mZXJlbmNlIjogdHJ1ZQogIH0sCiAgImNvbmZpZ19zdG9yZSI6IHsKICAgICJlbmFibGVkIjogdHJ1ZSwKICAgICJ0eXBlIjogInBvc3RncmVzIiwKICAgICJjb25maWciOiB7CiAgICAgICJob3N0IjogImVudi5QR19IT1NUIiwKICAgICAgInBvcnQiOiAiZW52LlBHX1BPUlQiLAogICAgICAidXNlciI6ICJlbnYuUEdfVVNFUiIsCiAgICAgICJwYXNzd29yZCI6ICJlbnYuUEdfUEFTU1dPUkQiLAogICAgICAiZGJfbmFtZSI6ICJlbnYuUEdfREFUQUJBU0UiLAogICAgICAic3NsX21vZGUiOiAiZW52LlBHX1NTTF9NT0RFIgogICAgfQogIH0sCiAgImxvZ3Nfc3RvcmUiOiB7CiAgICAiZW5hYmxlZCI6IHRydWUsCiAgICAidHlwZSI6ICJwb3N0Z3JlcyIsCiAgICAiY29uZmlnIjogewogICAgICAiaG9zdCI6ICJlbnYuUEdfSE9TVCIsCiAgICAgICJwb3J0IjogImVudi5QR19QT1JUIiwKICAgICAgInVzZXIiOiAiZW52LlBHX1VTRVIiLAogICAgICAicGFzc3dvcmQiOiAiZW52LlBHX1BBU1NXT1JEIiwKICAgICAgImRiX25hbWUiOiAiZW52LlBHX0RBVEFCQVNFIiwKICAgICAgInNzbF9tb2RlIjogImVudi5QR19TU0xfTU9ERSIKICAgIH0KICB9Cn0K&env[BIFROST_ENCRYPTION_KEY]=CHANGE_ME_LONG_RANDOM_STRING&env[BIFROST_SETUP_TOKEN]=CHANGE_ME_RANDOM_STRING&env[DATABASE_URL]=CHANGE_ME_postgres%3A%2F%2Fuser%3Apassword%40host%3A5432%2Fdb%3Fsslmode%3Drequire)
+[![Deploy to Heroku](https://img.shields.io/badge/Deploy%20to-Heroku-430098?style=for-the-badge&logo=heroku&logoColor=white)](https://heroku.com/deploy?template=https://github.com/maximhq/bifrost)
+[![Deploy on Fly.io](https://img.shields.io/badge/Deploy%20on-Fly.io-5D3FD3?style=for-the-badge&logo=flydotio&logoColor=white)](https://docs.getbifrost.ai/deployment-guides/fly#one-click-deploy)
+[![Deploy on AWS](https://img.shields.io/badge/Deploy%20on-AWS-FF9900?style=for-the-badge&logo=amazonwebservices&logoColor=white)](https://console.aws.amazon.com/cloudshell/home)
+[![Deploy on GCP](https://img.shields.io/badge/Deploy%20on-GCP-4285F4?style=for-the-badge&logo=googlecloud&logoColor=white)](https://shell.cloud.google.com/?show=terminal)
+[![Deploy on Azure](https://img.shields.io/badge/Deploy%20on-Azure-0078D4?style=for-the-badge&logo=microsoftazure&logoColor=white)](https://shell.azure.com)
+
+The AWS, GCP and Azure buttons open Cloud Shell; paste the matching line there to run the deployment. Terraform state stays in the clone, so choose persistent storage when Cloud Shell offers it (Azure: run from `~/clouddrive`); an ephemeral session loses the state while the cloud resources remain. The state file holds the database password, the encryption key and the setup token, so restrict who can read that storage (the Cloud Shell file share or storage account, or the remote backend) before you apply. To use a remote backend instead, clone first, add the backend block to the example under `terraform/examples/`, then run that platform's `bifrost/deploy/<platform>/deploy.sh` directly rather than the one-liner. Each guide explains this.
+
+```bash
+# AWS CloudShell: ECS Fargate + RDS + ALB
+( git -C bifrost pull --ff-only || git clone --depth 1 https://github.com/maximhq/bifrost ) && bifrost/deploy/aws/deploy.sh
+# Google Cloud Shell: Cloud Run + Cloud SQL
+( git -C bifrost pull --ff-only || git clone --depth 1 https://github.com/maximhq/bifrost ) && bifrost/deploy/gcp/deploy.sh
+# Azure Cloud Shell: Container Instances + PostgreSQL Flexible Server
+( git -C bifrost pull --ff-only || git clone --depth 1 https://github.com/maximhq/bifrost ) && bifrost/deploy/azure/deploy.sh
+```
+
+After any cloud deployment, use its URL wherever the steps below say `http://localhost:8080`; the setup token each path prints is what the first admin account is created with (Render and Railway generate it as the `BIFROST_SETUP_TOKEN` environment variable, shown in the service's environment settings). The AWS and Azure endpoints are plain HTTP until you add TLS, so follow the guide's "Before you open the dashboard" step before creating the admin account or pasting provider keys. Cloud deployments require a virtual key on inference routes, so Step 3 becomes the request below. Put TLS in front before you enter any credential, as each guide describes, and use that HTTPS URL. Narrowing `allowed_cidr` (on AWS and the Kubernetes paths; it does not restrict the Azure Container Instances endpoint) limits who can connect but encrypts nothing, so it adds to TLS rather than replacing it.
+
+```bash
+curl -X POST https://<your-deployment>/v1/chat/completions \
+  -H "Authorization: Bearer <virtual key>" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "openai/gpt-4o-mini", "messages": [{"role": "user", "content": "Hello, Bifrost!"}]}'
+```
+
 **Step 2:** Configure via Web UI
 
 ```bash

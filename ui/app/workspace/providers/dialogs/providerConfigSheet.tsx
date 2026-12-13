@@ -1,3 +1,4 @@
+import { SafeguardClassifierForm } from "../fragments/safeguardClassifierForm";
 import Provider from "@/components/provider";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -10,13 +11,18 @@ import {
 	GovernanceFormFragment,
 	InjectedToolsFormFragment,
 	OpenAIConfigFormFragment,
+	PassthroughFormFragment,
 	PricingFormFragment,
 	ProxyFormFragment,
 } from "../fragments";
+import { sendsTypesafeHeaders } from "../fragments/betaHeadersFormFragment";
 import { DebuggingFormFragment } from "../fragments/debuggingFormFragment";
 import { PromptCacheFormFragment } from "../fragments/promptCacheFormFragment";
 import { NetworkFormFragment } from "../fragments/networkFormFragment";
 import { PerformanceFormFragment } from "../fragments/performanceFormFragment";
+import type { TFunction } from "i18next";
+import { useTranslation } from "react-i18next";
+import { passthroughRoutePrefix } from "../fragments/passthroughForm.utils";
 
 interface Props {
 	show: boolean;
@@ -26,73 +32,105 @@ interface Props {
 
 const ANTHROPIC_FAMILY_PROVIDERS = ["anthropic", "vertex", "bedrock", "bedrock_mantle", "azure"];
 
-const availableTabs = (hasCustomProviderConfig: boolean, hasGovernanceAccess: boolean, isOpenAI: boolean, isAnthropicFamily: boolean) => {
+// Providers whose openai_config (disable_store) is honoured, mapped to their config tab label.
+const OPENAI_CONFIG_TAB_LABELS: Record<string, string> = {
+	openai: "OpenAI Config",
+	fireworks: "OpenAI Config",
+};
+
+export const availableTabs = (
+	hasCustomProviderConfig: boolean,
+	hasGovernanceAccess: boolean,
+	openAIConfigTabLabel: string | undefined,
+	hasBetaHeaders: boolean,
+	hasPassthrough: boolean,
+	t: TFunction<"models">,
+	canUpdateProvider: boolean,
+) => {
 	const tabs = [];
 	if (hasCustomProviderConfig) {
 		tabs.push({
 			id: "api-structure",
-			label: "API Structure",
+			label: t("providers.apiStructure"),
 		});
 	}
 	tabs.push({
 		id: "network",
-		label: "Network",
+		label: t("providers.networkTab"),
 	});
 	tabs.push({
 		id: "proxy",
-		label: "Proxy",
+		label: t("providers.proxy"),
 	});
 	tabs.push({
 		id: "performance",
-		label: "Performance",
+		label: t("providers.performance"),
 	});
 	if (hasGovernanceAccess) {
 		tabs.push({
 			id: "governance",
-			label: "Governance",
+			label: t("providers.governance"),
 		});
 	}
-	if (isAnthropicFamily) {
+	if (hasBetaHeaders) {
 		tabs.push({
 			id: "beta-headers",
-			label: "Beta Headers",
+			label: t("providers.betaHeadersTab"),
 		});
 	}
+	if (canUpdateProvider) tabs.push({ id: "safeguards", label: t("providers.safeguardsClassifier") });
 	tabs.push({
 		id: "prompt-cache",
-		label: "Prompt Caching",
+		label: t("providers.promptCaching"),
 	});
 	tabs.push({
 		id: "pricing",
-		label: "Pricing",
+		label: t("modelCatalog.pricing"),
 	});
 	tabs.push({
-		id: "web-search",
-		label: "Web Search",
+		id: "tools",
+		label: t("providers.tools"),
 	});
+	if (hasPassthrough) {
+		tabs.push({
+			id: "passthrough",
+			label: t("providers.allowedRequests.types.passthrough"),
+		});
+	}
 	tabs.push({
 		id: "debugging",
-		label: "Debugging",
+		label: t("providers.debuggingTab"),
 	});
-	if (isOpenAI) {
+	if (openAIConfigTabLabel) {
 		tabs.push({
 			id: "openai-config",
-			label: "OpenAI Config",
+			label: t("providers.openaiConfig"),
 		});
 	}
 	return tabs;
 };
 
 export default function ProviderConfigSheet({ show, onCancel, provider }: Props) {
+	const { t } = useTranslation("models");
 	const [selectedTab, setSelectedTab] = useState<string | undefined>(undefined);
+	const canUpdateProvider = useRbac(RbacResource.ModelProvider, RbacOperation.Update);
 	const hasGovernanceAccess = useRbac(RbacResource.Governance, RbacOperation.View);
 	const hasCustomProviderConfig = !!provider.custom_provider_config;
-	const isOpenAI = provider.name === "openai";
-	const isAnthropicFamily = ANTHROPIC_FAMILY_PROVIDERS.includes(provider.name.toLowerCase());
+	const openAIConfigTabLabel = OPENAI_CONFIG_TAB_LABELS[provider.name];
+	const hasBetaHeaders = ANTHROPIC_FAMILY_PROVIDERS.includes(provider.name.toLowerCase()) || sendsTypesafeHeaders(provider);
+	const hasPassthrough = passthroughRoutePrefix(provider) !== undefined;
 
 	const tabs = useMemo(() => {
-		return availableTabs(hasCustomProviderConfig, hasGovernanceAccess, isOpenAI, isAnthropicFamily);
-	}, [hasCustomProviderConfig, hasGovernanceAccess, isOpenAI, isAnthropicFamily]);
+		return availableTabs(
+			hasCustomProviderConfig,
+			hasGovernanceAccess,
+			openAIConfigTabLabel,
+			hasBetaHeaders,
+			hasPassthrough,
+			t,
+			canUpdateProvider,
+		);
+	}, [hasCustomProviderConfig, hasGovernanceAccess, openAIConfigTabLabel, hasBetaHeaders, hasPassthrough, t, canUpdateProvider]);
 
 	useEffect(() => {
 		setSelectedTab((previousTab) => {
@@ -111,14 +149,14 @@ export default function ProviderConfigSheet({ show, onCancel, provider }: Props)
 				if (!open) onCancel();
 			}}
 		>
-			<SheetContent className="p-0 pt-4 sm:max-w-[50%]">
+			<SheetContent resizeKey="provider-config" className="p-0 pt-4 sm:max-w-[50%]">
 				<SheetHeader className="flex flex-col items-start py-4" headerClassName="mb-0 sticky -top-4 bg-card z-10 px-4 md:px-8">
 					<SheetTitle>
 						<div className="font-lg flex items-center gap-2">
 							<div className="flex items-center">
 								<Provider provider={provider.name} size={24} className="mt-0" />
 							</div>
-							Provider configuration
+							{t("providers.configurationTitle")}
 						</div>
 					</SheetTitle>
 				</SheetHeader>
@@ -162,14 +200,22 @@ export default function ProviderConfigSheet({ show, onCancel, provider }: Props)
 							<TabsContent value="beta-headers">
 								<BetaHeadersFormFragment provider={provider} />
 							</TabsContent>
+							{canUpdateProvider && (
+								<TabsContent value="safeguards">
+									<SafeguardClassifierForm provider={provider} />
+								</TabsContent>
+							)}
 							<TabsContent value="prompt-cache">
 								<PromptCacheFormFragment provider={provider} />
 							</TabsContent>
 							<TabsContent value="pricing">
 								<PricingFormFragment provider={provider} />
 							</TabsContent>
-							<TabsContent value="web-search">
+							<TabsContent value="tools">
 								<InjectedToolsFormFragment provider={provider} />
+							</TabsContent>
+							<TabsContent value="passthrough">
+								<PassthroughFormFragment provider={provider} />
 							</TabsContent>
 							<TabsContent value="debugging">
 								<DebuggingFormFragment provider={provider} />

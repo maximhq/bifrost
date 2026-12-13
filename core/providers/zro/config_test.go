@@ -46,7 +46,7 @@ func TestZroStreamingOverride(t *testing.T) {
 		_, _ = w.Write([]byte(`{"error":{"message":"test rejection","type":"invalid_request_error"}}`))
 	}))
 	defer server.Close()
-	p, err := NewZroProvider(&schemas.ProviderConfig{CustomProviderConfig: &schemas.CustomProviderConfig{CustomProviderKey: "custom-zro"}}, nil)
+	p, err := NewZroProvider(&schemas.ProviderConfig{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func TestZroStreamingOverride(t *testing.T) {
 	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	ctx.SetValue(schemas.BifrostContextKeyURLPath, "/custom/chat")
-	_, apiErr := p.ChatCompletionStream(ctx, nil, nil, schemas.Key{}, &schemas.BifrostChatRequest{Model: "test-model"})
+	_, apiErr := p.ChatCompletionStream(ctx, nil, nil, schemas.Key{}, &schemas.BifrostChatRequest{Model: "test-model", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Hello")}}}})
 	if apiErr == nil {
 		t.Fatal("expected fixture rejection")
 	}
@@ -72,49 +72,35 @@ func TestZroStreamingOverride(t *testing.T) {
 
 // TestZroConfigIsolation checks that retained configuration cannot mutate provider headers.
 func TestZroConfigIsolation(t *testing.T) {
-	cfg := &schemas.ProviderConfig{CustomProviderConfig: &schemas.CustomProviderConfig{CustomProviderKey: "custom-zro"}, NetworkConfig: schemas.NetworkConfig{ExtraHeaders: map[string]string{"X-Test": "original"}}}
+	cfg := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{ExtraHeaders: map[string]schemas.SecretVar{"X-Test": *schemas.NewSecretVar("original")}}}
 	p, err := NewZroProvider(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.NetworkConfig.ExtraHeaders["X-Test"] = "changed"
-	if p.networkConfig.ExtraHeaders["X-Test"] != "original" {
+	cfg.NetworkConfig.ExtraHeaders["X-Test"] = *schemas.NewSecretVar("changed")
+	header := p.networkConfig.ExtraHeaders["X-Test"]
+	if header.GetValue() != "original" {
 		t.Error("provider shares headers with retained configuration")
 	}
-	if p.GetProviderKey() != schemas.ModelProvider("custom-zro") {
-		t.Error("custom provider identity was lost")
-	}
-	_, unsupported := p.TextCompletion(nil, schemas.Key{}, nil)
-	if unsupported.ExtraFields.RoutingInfo.Provider != schemas.ModelProvider("custom-zro") {
-		t.Error("unsupported operation lost custom provider identity")
-	}
-	defaultProvider, err := NewZroProvider(&schemas.ProviderConfig{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if defaultProvider.GetProviderKey() != schemas.Zro {
-		t.Error("default provider identity must remain zro")
+	if p.GetProviderKey() != schemas.Zro {
+		t.Error("provider identity must remain zro")
 	}
 }
 
 // TestZroNewOperationsUnsupported preserves unsupported-operation metadata for the new provider interface methods.
 func TestZroNewOperationsUnsupported(t *testing.T) {
-	for _, name := range []schemas.ModelProvider{schemas.Zro, "custom-zro"} {
-		t.Run(string(name), func(t *testing.T) {
-			p, err := NewZroProvider(&schemas.ProviderConfig{CustomProviderConfig: &schemas.CustomProviderConfig{CustomProviderKey: string(name)}}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, decisionErr := p.Decision(nil, schemas.Key{}, nil)
-			_, retrieveErr := p.ModelRetrieve(nil, schemas.Key{}, nil)
-			for requestType, apiErr := range map[schemas.RequestType]*schemas.BifrostError{schemas.DecisionRequest: decisionErr, schemas.ModelRetrieveRequest: retrieveErr} {
-				if apiErr == nil || apiErr.Error == nil || apiErr.Error.Code == nil {
-					t.Fatalf("expected unsupported operation for %s, got %v", requestType, apiErr)
-				}
-				if *apiErr.Error.Code != "unsupported_operation" || apiErr.ExtraFields.RequestType != requestType || apiErr.ExtraFields.RoutingInfo.Provider != name {
-					t.Fatalf("incorrect unsupported-operation metadata: %+v", apiErr)
-				}
-			}
-		})
+	p, err := NewZroProvider(&schemas.ProviderConfig{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, decisionErr := p.Decision(nil, schemas.Key{}, nil)
+	_, retrieveErr := p.ModelRetrieve(nil, schemas.Key{}, nil)
+	for requestType, apiErr := range map[schemas.RequestType]*schemas.BifrostError{schemas.DecisionRequest: decisionErr, schemas.ModelRetrieveRequest: retrieveErr} {
+		if apiErr == nil || apiErr.Error == nil || apiErr.Error.Code == nil {
+			t.Fatalf("expected unsupported operation for %s, got %v", requestType, apiErr)
+		}
+		if *apiErr.Error.Code != "unsupported_operation" || apiErr.ExtraFields.RequestType != requestType || apiErr.ExtraFields.RoutingInfo.Provider != schemas.Zro {
+			t.Fatalf("incorrect unsupported-operation metadata: %+v", apiErr)
+		}
 	}
 }

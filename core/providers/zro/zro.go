@@ -17,7 +17,6 @@ import (
 
 // ZroProvider implements the Provider interface for Zro's API.
 type ZroProvider struct {
-	providerKey         schemas.ModelProvider // Effective identity, including custom aliases
 	logger              schemas.Logger        // Logger for provider operations
 	client              *fasthttp.Client      // HTTP client for unary API requests (ReadTimeout bounds overall response)
 	streamingClient     *fasthttp.Client      // HTTP client for streaming API requests (no ReadTimeout; idle governed by NewIdleTimeoutReader)
@@ -41,10 +40,6 @@ func NewZroProvider(config *schemas.ProviderConfig, logger schemas.Logger) (*Zro
 	}
 	networkConfig.BaseURL = strings.TrimRight(networkConfig.BaseURL, "/")
 	networkConfig.ExtraHeaders = maps.Clone(networkConfig.ExtraHeaders)
-	providerKey := schemas.Zro
-	if config.CustomProviderConfig != nil && config.CustomProviderConfig.CustomProviderKey != "" {
-		providerKey = schemas.ModelProvider(config.CustomProviderConfig.CustomProviderKey)
-	}
 
 	requestTimeout := time.Second * time.Duration(config.NetworkConfig.DefaultRequestTimeoutInSeconds)
 	client := &fasthttp.Client{
@@ -64,7 +59,6 @@ func NewZroProvider(config *schemas.ProviderConfig, logger schemas.Logger) (*Zro
 	streamingClient := providerUtils.BuildStreamingClient(client)
 
 	return &ZroProvider{
-		providerKey:         providerKey,
 		logger:              logger,
 		client:              client,
 		streamingClient:     streamingClient,
@@ -76,7 +70,7 @@ func NewZroProvider(config *schemas.ProviderConfig, logger schemas.Logger) (*Zro
 
 // GetProviderKey returns the provider identifier for Zro.
 func (provider *ZroProvider) GetProviderKey() schemas.ModelProvider {
-	return provider.providerKey
+	return schemas.Zro
 }
 
 // ListModels performs a list models request to Zro's API.

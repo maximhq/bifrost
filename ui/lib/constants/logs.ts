@@ -1,9 +1,13 @@
+import type { TFunction } from "i18next";
+import i18n from "@/lib/i18n";
 // Known provider names array - centralized definition
+import { withBasePath } from "@/lib/utils/basePath";
 export const KnownProvidersNames = [
 	"anthropic",
 	"azure",
 	"bedrock",
 	"bedrock_mantle",
+	"sagemaker",
 	"cerebras",
 	"cohere",
 	"deepseek",
@@ -30,10 +34,17 @@ export const KnownProvidersNames = [
 	"fireworks",
 	"sarvam",
 	"wafer",
+	"minimax",
+	"byteplus",
+	"machgen",
+	"baseten",
+	"kimchi",
 	"zro",
 	"databricks",
+	"cloudflare",
 	"github-copilot",
 	"typesafe",
+	"soniox",
 ] as const;
 
 // Local Provider type derived from KNOWN_PROVIDERS constant
@@ -45,8 +56,7 @@ export const ProviderNames: readonly ProviderName[] = KnownProvidersNames;
 // "Add Provider" picker and the first-party-integration nudge so users cannot configure
 // them from the UI. Everything else (types, schemas, icons, labels) still resolves, so a
 // provider configured via config.json continues to render correctly.
-// TODO: remove "github-copilot" once the integration has been tested and released.
-export const HiddenProviders: ReadonlySet<ProviderName> = new Set<ProviderName>(["github-copilot"]);
+export const HiddenProviders: ReadonlySet<ProviderName> = new Set<ProviderName>([]);
 
 // Known providers that users can add from the UI.
 export const VisibleProviderNames: readonly ProviderName[] = KnownProvidersNames.filter((name) => !HiddenProviders.has(name));
@@ -70,9 +80,23 @@ export const EmbeddingSupportedProviders: readonly ProviderName[] = [
 	"vertex",
 	"vllm",
 	"databricks",
+	"cloudflare",
+	"byteplus",
+	"baseten",
+	"kimchi",
+	"github-copilot",
 ] as const;
 
+// Built-in providers whose Bifrost implementation rejects chat requests (Chat
+// Completions and Responses). Also checked against a custom provider's base type,
+// since the base decides what the provider can serve.
+export const ChatUnsupportedProviders: readonly ProviderName[] = ["elevenlabs", "machgen", "runway", "soniox", "typesafe"] as const;
+
 export const Statuses = ["success", "error", "processing", "cancelled"] as const;
+
+// MCP logs also have input_required: the server asked the caller for input, and the retry is its own row.
+export const MCPStatuses = [...Statuses, "input_required"] as const;
+export type MCPStatus = (typeof MCPStatuses)[number];
 
 export const RequestTypes = [
 	"list_models",
@@ -93,6 +117,7 @@ export const RequestTypes = [
 	"decisions",
 	"speech",
 	"speech_stream",
+	"speech.session",
 	"transcription",
 	"transcription_stream",
 	"image_generation",
@@ -145,6 +170,7 @@ export const RequestTypes = [
 	"live",
 	"live.session",
 	"live_content",
+	"live_sideband",
 ] as const;
 
 export const ProviderLabels: Record<ProviderName, string> = {
@@ -153,6 +179,7 @@ export const ProviderLabels: Record<ProviderName, string> = {
 	azure: "Azure",
 	bedrock: "AWS Bedrock",
 	bedrock_mantle: "AWS Bedrock Mantle",
+	sagemaker: "AWS SageMaker",
 	cohere: "Cohere",
 	deepseek: "DeepSeek",
 	vertex: "Vertex AI",
@@ -178,10 +205,17 @@ export const ProviderLabels: Record<ProviderName, string> = {
 	fireworks: "Fireworks AI",
 	sarvam: "Sarvam AI",
 	wafer: "Wafer",
+	minimax: "MiniMax",
+	byteplus: "BytePlus",
+	machgen: "MachGen",
+	baseten: "Baseten",
+	kimchi: "Kimchi",
 	zro: "Zro",
 	databricks: "Databricks",
+	cloudflare: "Cloudflare",
 	"github-copilot": "GitHub Copilot",
 	typesafe: "TypeSafe",
+	soniox: "Soniox",
 } as const;
 
 // Helper function to get provider label, supporting custom providers
@@ -212,22 +246,30 @@ export interface ClientApp {
 // every release, so never match on an exact string. Identifiers are best-effort
 // and meant to be extended as new clients appear.
 const userAgentAppMatchers: { identifiers: string[]; app: ClientApp }[] = [
-	{ identifiers: ["bifrost-warp"], app: { name: "Warp", icon: "/images/warp.svg" } },
-	{ identifiers: ["chatgpt-web"], app: { name: "ChatGPT Web", icon: "/images/openai.png" } },
-	{ identifiers: ["claude-chat-web", "claude-web"], app: { name: "Claude Chat Web", icon: "/images/claude-desktop.png" } },
-	{ identifiers: ["claude-desktop"], app: { name: "Claude Desktop", icon: "/images/claude-desktop.png" } },
-	{ identifiers: ["claude-cowork"], app: { name: "Claude Cowork", icon: "/images/claude-desktop.png" } },
-	{ identifiers: ["claude-code", "claude-cli", "claude-vscode"], app: { name: "Claude Code", icon: "/images/claude-code.png" } },
-	{ identifiers: ["codex-cli", "codex-tui"], app: { name: "Codex CLI", icon: "/images/codex.png" } },
-	{ identifiers: ["codex-desktop"], app: { name: "Codex Desktop", icon: "/images/codex.png" } },
-	{ identifiers: ["codex"], app: { name: "Codex Desktop", icon: "/images/codex.png" } },
-	{ identifiers: ["cursor"], app: { name: "Cursor", icon: "/images/cursor.png" } },
-	{ identifiers: ["kilo"], app: { name: "Kilo Code", icon: "/images/kilo-code.png" } },
-	{ identifiers: ["roo"], app: { name: "Roo Code", icon: "/images/roo-code.png" } },
-	{ identifiers: ["cline"], app: { name: "Cline", icon: "/images/cline.png" } },
-	{ identifiers: ["opencode"], app: { name: "OpenCode", icon: "/images/opencode.png" } },
-	{ identifiers: ["windsurf"], app: { name: "Windsurf", icon: "/images/windsurf.png" } },
-	{ identifiers: ["gemini", "geminicli"], app: { name: "Gemini CLI", icon: "/images/gemini-cli.png" } },
+	{ identifiers: ["bifrost-warp"], app: { name: "Warp", icon: withBasePath("/images/warp.svg") } },
+	{ identifiers: ["chatgpt-web"], app: { name: "ChatGPT Web", icon: withBasePath("/images/openai.png") } },
+	{ identifiers: ["claude-chat-web", "claude-web"], app: { name: "Claude Chat Web", icon: withBasePath("/images/claude-desktop.png") } },
+	{ identifiers: ["claude-desktop"], app: { name: "Claude Desktop", icon: withBasePath("/images/claude-desktop.png") } },
+	{ identifiers: ["claude-cowork"], app: { name: "Claude Cowork", icon: withBasePath("/images/claude-desktop.png") } },
+	{
+		identifiers: ["claude-code", "claude-cli", "claude-vscode"],
+		app: { name: "Claude Code", icon: withBasePath("/images/claude-code.png") },
+	},
+	{ identifiers: ["codex-cli", "codex-tui"], app: { name: "Codex CLI", icon: withBasePath("/images/codex.png") } },
+	{ identifiers: ["codex-desktop"], app: { name: "Codex Desktop", icon: withBasePath("/images/codex.png") } },
+	{ identifiers: ["codex"], app: { name: "Codex Desktop", icon: withBasePath("/images/codex.png") } },
+	{ identifiers: ["cursor"], app: { name: "Cursor", icon: withBasePath("/images/cursor.png") } },
+	{ identifiers: ["kilo"], app: { name: "Kilo Code", icon: withBasePath("/images/kilo-code.png") } },
+	{ identifiers: ["roo"], app: { name: "Roo Code", icon: withBasePath("/images/roo-code.png") } },
+	{ identifiers: ["cline"], app: { name: "Cline", icon: withBasePath("/images/cline.png") } },
+	{ identifiers: ["opencode"], app: { name: "OpenCode", icon: withBasePath("/images/opencode.png") } },
+	{ identifiers: ["windsurf"], app: { name: "Windsurf", icon: withBasePath("/images/windsurf.png") } },
+	{ identifiers: ["antigravity-cli"], app: { name: "Antigravity CLI", icon: withBasePath("/images/harness/antigravity.svg") } },
+	{
+		identifiers: ["antigravity-desktop", "antigravity/"],
+		app: { name: "Antigravity Desktop", icon: withBasePath("/images/harness/antigravity.svg") },
+	},
+	{ identifiers: ["gemini", "geminicli"], app: { name: "Gemini CLI", icon: withBasePath("/images/gemini-cli.png") } },
 	{ identifiers: ["qwencode", "qwen"], app: { name: "Qwen Code" } },
 ];
 
@@ -263,6 +305,8 @@ export const logAppDisplayName = (app: ClientApp, userAgent?: string | null): st
 	if ((app.name === "Unknown" || app.name === "Other") && userAgent?.trim()) {
 		return userAgent.trim();
 	}
+	if (app.name === "Unknown") return i18n.t("logs.detail.unknown", { ns: "observability" });
+	if (app.name === "Other") return i18n.t("labels.other", { ns: "observability" });
 	return app.name;
 };
 
@@ -278,6 +322,7 @@ export const StatusBarColors = {
 	error: "bg-chart-error",
 	processing: "bg-blue-500",
 	cancelled: "bg-gray-400",
+	input_required: "bg-amber-500",
 } as const;
 
 export const RequestTypeLabels = {
@@ -314,6 +359,7 @@ export const RequestTypeLabels = {
 
 	speech: "Speech",
 	speech_stream: "Speech Stream",
+	"speech.session": "Speech Session",
 
 	transcription: "Transcription",
 	transcription_stream: "Transcription Stream",
@@ -370,7 +416,13 @@ export const RequestTypeLabels = {
 	live: "Live",
 	"live.session": "Live Session",
 	live_content: "Live Recording",
+	live_sideband: "Live Sideband",
 } as const;
+
+export function getRequestTypeLabel(type: string, t: TFunction<"observability">): string {
+	const label = RequestTypeLabels[type as keyof typeof RequestTypeLabels];
+	return label ? t(`requestTypes.${type.replaceAll(".", "_")}`, { defaultValue: label }) : type;
+}
 
 export const RequestTypeColors = {
 	"chat.completion": "bg-blue-100 text-blue-800",
@@ -408,6 +460,7 @@ export const RequestTypeColors = {
 
 	speech: "bg-purple-100 text-purple-800",
 	speech_stream: "bg-pink-100 text-pink-800",
+	"speech.session": "bg-sky-100 text-sky-800",
 
 	transcription: "bg-orange-100 text-orange-800",
 	transcription_stream: "bg-lime-100 text-lime-800",
@@ -465,6 +518,7 @@ export const RequestTypeColors = {
 	live: "bg-violet-100 text-violet-800",
 	"live.session": "bg-violet-100 text-violet-800",
 	live_content: "bg-blue-100 text-blue-800",
+	live_sideband: "bg-blue-100 text-blue-800",
 } as const;
 
 export const RoutingEngineUsedLabels = {
@@ -475,6 +529,11 @@ export const RoutingEngineUsedLabels = {
 	"session-affinity": "Session",
 	core: "Core",
 } as const;
+
+export function getRoutingEngineLabel(engine: string, t: TFunction<"observability">): string {
+	const label = RoutingEngineUsedLabels[engine as keyof typeof RoutingEngineUsedLabels];
+	return label ? t(`routingEngineLabels.${engine.replaceAll("-", "_")}`, { defaultValue: label }) : engine;
+}
 
 export const RoutingEngineUsedColors = {
 	"routing-rule": "bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-300",
@@ -492,3 +551,10 @@ export const ComplexityTierColors = {
 } as const;
 
 export type Status = (typeof Statuses)[number];
+
+/**
+ * Filter value for the team, customer, business unit, user, virtual key and project filters that
+ * matches entries with no owner on that dimension: the rows the dashboard rankings count as
+ * "Unassigned", which use this same id.
+ */
+export const UNASSIGNED_FILTER_ID = "unassigned";

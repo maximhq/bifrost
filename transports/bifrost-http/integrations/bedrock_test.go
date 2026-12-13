@@ -14,16 +14,40 @@ import (
 	"github.com/bytedance/sonic"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/kvstore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
+
+func TestDocumentCitationsConverseRouteRoundTrip(t *testing.T) {
+	for _, route := range []RouteConfig{
+		createBedrockConverseRouteConfig("/bedrock", &mockHandlerStore{}),
+		createBedrockConverseStreamRouteConfig("/bedrock", &mockHandlerStore{}),
+	} {
+		t.Run(route.Path, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			in := &bedrock.BedrockConverseRequest{ModelID: "global.anthropic.claude-haiku-5-5"}
+			require.NoError(t, sonic.Unmarshal([]byte(`{"messages":[{"role":"user","content":[{"document":{"name":"pack","source":{"content":[{"text":"Budget: $4.2M."}]},"citations":{"enabled":true}}},{"text":"Cite it."}]}]}`), in))
+			req, err := route.RequestConverter(ctx, in)
+			require.NoError(t, err)
+			req.ResponsesRequest.Params.Reasoning = &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("none")}
+			req.ResponsesRequest.Params.MaxOutputTokens = schemas.Ptr(128)
+			out, err := bedrock.ToBedrockResponsesRequest(ctx, req.ResponsesRequest)
+			require.NoError(t, err)
+			wire, err := providerUtils.MarshalSorted(out)
+			require.NoError(t, err)
+			require.Equal(t, "Budget: $4.2M.", gjson.GetBytes(wire, "messages.0.content.0.document.source.content.0.text").Str)
+			require.True(t, gjson.GetBytes(wire, "messages.0.content.0.document.citations.enabled").Bool())
+		})
+	}
+}
 
 // mockHandlerStore implements lib.HandlerStore for testing
 type mockHandlerStore struct {
@@ -31,6 +55,13 @@ type mockHandlerStore struct {
 	availableProviders         []schemas.ModelProvider
 	mcpHeaderCombinedAllowlist schemas.WhiteList
 	modelCatalog               *modelcatalog.ModelCatalog
+	customProviders            map[schemas.ModelProvider]mockCustomProvider
+}
+
+// mockCustomProvider is what GetCustomProviderPassthrough reports for one custom provider.
+type mockCustomProvider struct {
+	base        schemas.ModelProvider
+	passthrough bool
 }
 
 func (m *mockHandlerStore) GetHeaderMatcher() *lib.HeaderMatcher {
@@ -49,7 +80,7 @@ func (m *mockHandlerStore) GetAsyncJobResultTTL() int {
 	return 3600
 }
 
-func (m *mockHandlerStore) GetKVStore() *kvstore.Store {
+func (m *mockHandlerStore) GetSharedTables() *lib.SharedTables {
 	return nil
 }
 
@@ -69,6 +100,14 @@ func (m *mockHandlerStore) ShouldAllowDirectKeys() bool {
 	return false
 }
 
+func (m *mockHandlerStore) ShouldSendExtraFieldsInHeaders() bool {
+	return false
+}
+
+func (m *mockHandlerStore) ShouldCaptureClientIP() bool {
+	return false
+}
+
 func (m *mockHandlerStore) IsProviderConfigured(provider schemas.ModelProvider) bool {
 	for _, p := range m.availableProviders {
 		if p == provider {
@@ -76,6 +115,11 @@ func (m *mockHandlerStore) IsProviderConfigured(provider schemas.ModelProvider) 
 		}
 	}
 	return false
+}
+
+func (m *mockHandlerStore) GetCustomProviderPassthrough(provider schemas.ModelProvider) (schemas.ModelProvider, bool, bool) {
+	custom, ok := m.customProviders[provider]
+	return custom.base, custom.passthrough, ok
 }
 
 func (m *mockHandlerStore) GetMCPExternalServerURL() string {
@@ -93,23 +137,23 @@ func (m *mockHandlerStore) GetModelCatalog() *modelcatalog.ModelCatalog {
 // Ensure mockHandlerStore implements lib.HandlerStore
 var _ lib.HandlerStore = (*mockHandlerStore)(nil)
 
-func TestGenericRouter_MarkDeprecatedListModelsResponseUsesCatalog(t *testing.T) {
+func TestGenericRouter_ModelCatalogMarksDeprecatedListModels(t *testing.T) {
 	pricingPath := filepath.Join(t.TempDir(), "pricing.json")
 	pricingJSON := []byte(`{
 		"deprecated-model": {"provider":"openai","mode":"chat","base_model":"deprecated-model","is_deprecated":true},
 		"current-model": {"provider":"openai","mode":"chat","base_model":"current-model"}
 	}`)
 	require.NoError(t, os.WriteFile(pricingPath, pricingJSON, 0o600))
-	ds := datasheet.New(nil, nil, datasheet.Config{URL: "file://" + pricingPath})
+	ds := datasheetForTest(t, nil, nil, datasheet.Config{URL: "file://" + pricingPath})
 	require.NoError(t, ds.LoadFromURLIntoMemory(t.Context()))
-	router := NewGenericRouter(nil, &mockHandlerStore{modelCatalog: modelcatalog.NewTestCatalogWithDatasheet(ds)}, nil, nil, nil, nil)
+	router := NewGenericRouter(nil, &mockHandlerStore{modelCatalog: catalogWithDatasheetForTest(t, ds)}, nil, nil, nil, nil)
 	resp := &schemas.BifrostListModelsResponse{Data: []schemas.Model{
 		{ID: "openai/deprecated-model"},
 		{ID: "openai/current-model"},
 		{ID: "openai/provider-deprecated", IsDeprecated: true},
 	}}
 
-	router.markDeprecatedListModelsResponse(resp)
+	router.modelCatalog().EnrichListModelsResponse(resp)
 
 	// No models are removed; deprecated ones are flagged instead.
 	require.Len(t, resp.Data, 3)
@@ -550,7 +594,7 @@ func Test_handleStreamingBedrockUnknownErrorResponseFallsBackToEventStreamExcept
 				}
 			},
 		},
-	}, stream, rec.cancel)
+	}, "", stream, rec.cancel)
 
 	body, err := io.ReadAll(ctx.Response.BodyStream())
 	require.NoError(t, err)
@@ -1401,6 +1445,64 @@ func Test_createBedrockInvokeRouteConfig_MarksAnthropicInvokeIngress(t *testing.
 			assert.True(t, marked, "the InvokeModel-shaped ingress must mark the context so the Bedrock provider can route thinking requests to InvokeModel upstream")
 		})
 	}
+}
+
+// Test_createBedrockInvokeRoutes_CarrySafeguards checks that both invoke routes hand a
+// top-level safeguards array (Claude Code's auto-mode classifier request in Bedrock mode)
+// to the provider and return the verdicts.
+func Test_createBedrockInvokeRoutes_CarrySafeguards(t *testing.T) {
+	body := `{"anthropic_version":"bedrock-2023-05-31","max_tokens":64,` +
+		`"anthropic_beta":["dangerous-tool-use-2026-09-03"],` +
+		`"safeguards":[{"type":"dangerous_tool_use","classifier_context":{}}],` +
+		`"messages":[{"role":"user","content":"hi"}]}`
+	verdicts := json.RawMessage(`[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{}}}]`)
+
+	invoke := createBedrockInvokeRouteConfig("/bedrock", &mockHandlerStore{})
+	stream := createBedrockInvokeWithResponseStreamRouteConfig("/bedrock", &mockHandlerStore{})
+	for _, tc := range []struct {
+		name  string
+		route RouteConfig
+	}{
+		{name: "invoke", route: invoke},
+		{name: "invoke-with-response-stream", route: stream},
+	} {
+		t.Run(tc.name+" request keeps safeguards", func(t *testing.T) {
+			req := &bedrock.BedrockInvokeRequest{}
+			require.NoError(t, sonic.Unmarshal([]byte(body), req))
+			req.ModelID = "bedrock/global.anthropic.claude-sonnet-5"
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.ResponsesRequest)
+
+			bifrostReq, err := tc.route.RequestConverter(ctx, req)
+			require.NoError(t, err)
+			require.NotNil(t, bifrostReq.ResponsesRequest)
+			require.NotNil(t, bifrostReq.ResponsesRequest.Params)
+			assert.Contains(t, bifrostReq.ResponsesRequest.Params.ExtraParams, "safeguards", "safeguards must reach the provider")
+		})
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	t.Run("invoke response carries safeguard_results", func(t *testing.T) {
+		out, err := invoke.ResponsesResponseConverter(ctx, &schemas.BifrostResponsesResponse{
+			Model:            "global.anthropic.claude-sonnet-5",
+			SafeguardResults: verdicts,
+		})
+		require.NoError(t, err)
+		raw, err := sonic.Marshal(out)
+		require.NoError(t, err)
+		assert.JSONEq(t, string(verdicts), gjson.GetBytes(raw, "safeguard_results").Raw, "body=%s", raw)
+	})
+	t.Run("invoke-with-response-stream message_delta carries safeguard_results", func(t *testing.T) {
+		_, out, err := stream.StreamConfig.ResponsesStreamResponseConverter(ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:     schemas.ResponsesStreamResponseTypeCompleted,
+			Response: &schemas.BifrostResponsesResponse{Model: "global.anthropic.claude-sonnet-5", SafeguardResults: verdicts},
+		})
+		require.NoError(t, err)
+		event, ok := out.(*bedrock.BedrockStreamEvent)
+		require.True(t, ok, "got %T", out)
+		require.NotEmpty(t, event.InvokeModelRawChunks)
+		assert.JSONEq(t, string(verdicts), gjson.GetBytes(event.InvokeModelRawChunks[0], "delta.safeguard_results").Raw, "chunk=%s", event.InvokeModelRawChunks[0])
+	})
 }
 
 // Test_bedrockPreCallback_ReadsInvokeGuardrailHeaders pins the InvokeModel ingress half of

@@ -12,6 +12,7 @@ import (
 	"io"
 	"iter"
 	"maps"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,6 +29,7 @@ import (
 	a2agrpc "github.com/a2aproject/a2a-go/v2/a2agrpc/v1"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/google/uuid"
+	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 	"golang.org/x/mod/semver"
 	"golang.org/x/sync/singleflight"
@@ -47,6 +49,7 @@ const (
 	maxExtensionURICount     = 32
 	maxExtensionURILength    = 2048
 	oauthFetchTimeout        = 2 * time.Minute
+	maxOAuthCacheEntries     = 5000 // Bounds OAuth credentials cached per manager (about 12 MB at 2.5 KB per entry).
 )
 
 // upstreamHTTPStatusError preserves the upstream HTTP status that the SDK client
@@ -86,6 +89,7 @@ var agentNamePattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 var (
 	ErrNotFound            = errors.New("agent registration not found")
 	ErrInvalidRegistration = errors.New("invalid agent registration")
+	ErrRegistrationLookup  = errors.New("agent registration lookup failed")
 	errAgentCardTooLarge   = errors.New("upstream agent card exceeds 1 MiB size limit")
 )
 
@@ -138,9 +142,11 @@ type upstreamCandidate struct {
 }
 
 type clientGeneration struct {
-	card       *a2a.AgentCard
-	candidates []upstreamCandidate
-	active     int
+	card          *a2a.AgentCard
+	candidates    []upstreamCandidate
+	active        int
+	networkPolicy *outboundPolicy
+	closeHTTP     func()
 
 	mu        sync.Mutex
 	cond      *sync.Cond
@@ -226,6 +232,9 @@ func (g *clientGeneration) destroyLocked() {
 		return
 	}
 	g.destroyed = true
+	if g.closeHTTP != nil {
+		g.closeHTTP()
+	}
 	for _, candidate := range g.candidates {
 		_ = candidate.client.Destroy()
 	}
@@ -277,7 +286,8 @@ type runtimeConfig struct {
 	runtimeAuth                            *schemas.UpstreamAuth
 	forwardAcceptedCredential              bool
 	forwardAcceptedCredentialOverridesAuth bool
-	extensionURIs                          []string
+	credentialOrigins                      []string
+	requirePublicTarget                    bool
 }
 
 func upstreamCredentialID(agentName, phase string) string {
@@ -292,7 +302,8 @@ func runtimeConfigFromRegistration(reg schemas.AgentRegistration) runtimeConfig 
 		runtimeAuth:                            reg.RuntimeAuth,
 		forwardAcceptedCredential:              reg.ForwardAcceptedCredential,
 		forwardAcceptedCredentialOverridesAuth: reg.ForwardAcceptedCredentialOverridesAuth,
-		extensionURIs:                          slices.Clone(reg.ExtensionURIs),
+		credentialOrigins:                      slices.Clone(reg.CredentialOrigins),
+		requirePublicTarget:                    reg.RequirePublicTarget,
 	}
 }
 
@@ -360,6 +371,7 @@ type oauthToken struct {
 // decision, and generates the gateway-facing agent card. Mutations are serialized
 // so persistence and the published runtime cannot diverge.
 type Manager struct {
+	rawCaptures        schemas.A2ARawCaptureManager
 	store              Store
 	logger             schemas.Logger
 	httpClient         *http.Client
@@ -372,8 +384,10 @@ type Manager struct {
 	oauthFetches       singleflight.Group
 	// externalURLFn overrides externalURL when set; see
 	// ManagerConfig.ExternalURLProvider.
-	externalURLFn func() string
-	authPolicy    schemas.AgentGatewayAuthPolicy
+	externalURLFn      func() string
+	rawCaptureFn       func() bool
+	privateAllowlistFn func() []string
+	authPolicy         schemas.AgentGatewayAuthPolicy
 	// grpcBaseDomain and grpcPort mirror ManagerConfig; see its documentation.
 	grpcBaseDomain string
 	grpcPort       int
@@ -405,7 +419,6 @@ type Manager struct {
 type CreateRequest struct {
 	Name                                   string                `json:"name"`
 	AgentCardURL                           string                `json:"agent_card_url"`
-	Tenant                                 string                `json:"tenant,omitempty"`
 	Enabled                                *bool                 `json:"enabled,omitempty"`
 	AllowByDefault                         bool                  `json:"allow_by_default"`
 	ForwardAcceptedCredential              bool                  `json:"forward_accepted_credential"`
@@ -413,7 +426,7 @@ type CreateRequest struct {
 	DiscoveryAuth                          *schemas.UpstreamAuth `json:"discovery_auth,omitempty"`
 	RuntimeAuth                            *schemas.UpstreamAuth `json:"runtime_auth,omitempty"`
 	VirtualKeyIDs                          []string              `json:"virtual_key_ids,omitempty"`
-	ExtensionURIs                          []string              `json:"extension_uris,omitempty"`
+	CredentialOrigins                      []string              `json:"credential_origins,omitempty"`
 }
 
 type InspectRequest struct {
@@ -435,10 +448,10 @@ type InspectedSecurityScheme struct {
 }
 
 type InspectedAgentInterface struct {
+	Tenant          string `json:"tenant,omitempty"`
 	URL             string `json:"url"`
 	ProtocolBinding string `json:"protocol_binding"`
 	ProtocolVersion string `json:"protocol_version"`
-	Tenant          string `json:"tenant,omitempty"`
 }
 
 type InspectedAgentSkill struct {
@@ -460,6 +473,7 @@ type InspectedAgentExtension struct {
 }
 
 type InspectResponse struct {
+	Card                 *a2a.AgentCard            `json:"card,omitempty"`
 	Name                 string                    `json:"name,omitempty"`
 	Description          string                    `json:"description,omitempty"`
 	Version              string                    `json:"version,omitempty"`
@@ -485,7 +499,6 @@ type InspectResponse struct {
 // placeholder preserves the stored secret instead of overwriting it.
 type UpdateRequest struct {
 	AgentCardURL                           *string               `json:"agent_card_url"`
-	Tenant                                 string                `json:"tenant,omitempty"`
 	Enabled                                *bool                 `json:"enabled"`
 	AllowByDefault                         bool                  `json:"allow_by_default"`
 	ForwardAcceptedCredential              bool                  `json:"forward_accepted_credential"`
@@ -493,7 +506,7 @@ type UpdateRequest struct {
 	DiscoveryAuth                          *schemas.UpstreamAuth `json:"discovery_auth,omitempty"`
 	RuntimeAuth                            *schemas.UpstreamAuth `json:"runtime_auth,omitempty"`
 	VirtualKeyIDs                          []string              `json:"virtual_key_ids,omitempty"`
-	ExtensionURIs                          []string              `json:"extension_uris,omitempty"`
+	CredentialOrigins                      []string              `json:"credential_origins,omitempty"`
 }
 
 // ManagerConfig configures optional Manager behavior.
@@ -516,6 +529,9 @@ type ManagerConfig struct {
 	// matching how MCP reads the same setting per request. The constructor's
 	// externalURL argument remains the fallback when unset.
 	ExternalURLProvider func() string
+	RawCaptureProvider  func() bool
+	// PrivateAllowlistProvider returns operator-approved private destinations.
+	PrivateAllowlistProvider func() []string
 }
 
 // externalBaseURL returns the public base URL used for gateway-facing URLs
@@ -554,6 +570,8 @@ func NewManager(ctx context.Context, store Store, logger schemas.Logger, externa
 		logger:             logger,
 		externalURL:        strings.TrimRight(externalURL, "/"),
 		externalURLFn:      config.ExternalURLProvider,
+		rawCaptureFn:       config.RawCaptureProvider,
+		privateAllowlistFn: config.PrivateAllowlistProvider,
 		httpClient:         client,
 		pushDeliveryClient: newPushDeliveryClient(config.AllowPrivatePushCallbacks),
 		pushRelayID:        uuid.NewString(),
@@ -680,6 +698,7 @@ func (m *Manager) closeInBackground(runtime *runtimeAgent) {
 // published, so an unreachable agent can still be registered ahead of time.
 func (m *Manager) Create(ctx context.Context, req CreateRequest) (schemas.AgentRegistrationView, error) {
 	reg, err := normalize(req)
+	reg.RequirePublicTarget = requiresPublicTargets(ctx)
 	if err != nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 	}
@@ -716,6 +735,69 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (schemas.AgentR
 	return reg.Redacted(), nil
 }
 
+// preserveMaskedAuth replaces masked credential placeholders in submitted with
+// the stored values they stand for. The management API returns credentials
+// masked, so a form that echoes a saved agent back carries placeholders.
+func preserveMaskedAuth(submitted, stored *schemas.UpstreamAuth) (*schemas.UpstreamAuth, error) {
+	if submitted == nil {
+		return nil, nil
+	}
+	for name, value := range submitted.Headers {
+		if !value.IsMaskedPlaceholder() {
+			continue
+		}
+		if stored == nil {
+			return nil, fmt.Errorf("cannot preserve missing upstream auth header %q", name)
+		}
+		storedValue, ok := stored.Headers[name]
+		if !ok {
+			return nil, fmt.Errorf("cannot preserve missing upstream auth header %q", name)
+		}
+		submitted.Headers[name] = storedValue
+	}
+	// Only a masked placeholder means "keep the stored credential"; an
+	// env/vault reference is a new value and is written as submitted.
+	if submitted.OAuth != nil {
+		if stored == nil || stored.OAuth == nil {
+			if submitted.OAuth.ClientID.IsMaskedPlaceholder() || submitted.OAuth.ClientSecret.IsMaskedPlaceholder() {
+				return nil, errors.New("cannot preserve missing upstream OAuth credentials")
+			}
+		} else {
+			if submitted.OAuth.ClientID.IsMaskedPlaceholder() {
+				submitted.OAuth.ClientID = stored.OAuth.ClientID
+			}
+			if submitted.OAuth.ClientSecret.IsMaskedPlaceholder() {
+				submitted.OAuth.ClientSecret = stored.OAuth.ClientSecret
+			}
+		}
+	}
+	if submitted.TLS != nil {
+		var storedTLS schemas.UpstreamTLSConfig
+		if stored != nil && stored.TLS != nil {
+			storedTLS = *stored.TLS
+		}
+		if submitted.TLS.CACertPEM.IsMaskedPlaceholder() {
+			if storedTLS.CACertPEM == nil {
+				return nil, errors.New("cannot preserve missing upstream TLS CA certificate")
+			}
+			submitted.TLS.CACertPEM = storedTLS.CACertPEM
+		}
+		if submitted.TLS.ClientCertPEM.IsMaskedPlaceholder() {
+			if storedTLS.ClientCertPEM == nil {
+				return nil, errors.New("cannot preserve missing upstream TLS client certificate")
+			}
+			submitted.TLS.ClientCertPEM = storedTLS.ClientCertPEM
+		}
+		if submitted.TLS.ClientKeyPEM.IsMaskedPlaceholder() {
+			if storedTLS.ClientKeyPEM == nil {
+				return nil, errors.New("cannot preserve missing upstream TLS client key")
+			}
+			submitted.TLS.ClientKeyPEM = storedTLS.ClientKeyPEM
+		}
+	}
+	return submitted, nil
+}
+
 // Update replaces a registration under the mutation lock. It requires the full
 // body, carries forward stored secrets when the caller echoes back a masked
 // credential, preserves the original creation time, and, only when the new state
@@ -734,53 +816,19 @@ func (m *Manager) Update(ctx context.Context, name string, req UpdateRequest) (s
 	if req.AgentCardURL == nil || req.Enabled == nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(errors.New("agent_card_url and enabled are required"))
 	}
-	preserveAuth := func(submitted, stored *schemas.UpstreamAuth) (*schemas.UpstreamAuth, error) {
-		if submitted == nil {
-			return nil, nil
-		}
-		for name, value := range submitted.Headers {
-			if value.GetValue() != "<REDACTED>" {
-				continue
-			}
-			if stored == nil {
-				return nil, fmt.Errorf("cannot preserve missing upstream auth header %q", name)
-			}
-			storedValue, ok := stored.Headers[name]
-			if !ok {
-				return nil, fmt.Errorf("cannot preserve missing upstream auth header %q", name)
-			}
-			submitted.Headers[name] = storedValue
-		}
-		// Only a masked placeholder means "keep the stored credential"; an
-		// env/vault reference is a new value and is written as submitted.
-		if submitted.OAuth != nil {
-			if stored == nil || stored.OAuth == nil {
-				if submitted.OAuth.ClientID.IsMaskedPlaceholder() || submitted.OAuth.ClientSecret.IsMaskedPlaceholder() {
-					return nil, errors.New("cannot preserve missing upstream OAuth credentials")
-				}
-			} else {
-				if submitted.OAuth.ClientID.IsMaskedPlaceholder() {
-					submitted.OAuth.ClientID = stored.OAuth.ClientID
-				}
-				if submitted.OAuth.ClientSecret.IsMaskedPlaceholder() {
-					submitted.OAuth.ClientSecret = stored.OAuth.ClientSecret
-				}
-			}
-		}
-		return submitted, nil
-	}
-	discoveryAuth, err := preserveAuth(req.DiscoveryAuth, existing.DiscoveryAuth)
+	discoveryAuth, err := preserveMaskedAuth(req.DiscoveryAuth, existing.DiscoveryAuth)
 	if err != nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 	}
-	runtimeAuth, err := preserveAuth(req.RuntimeAuth, existing.RuntimeAuth)
+	runtimeAuth, err := preserveMaskedAuth(req.RuntimeAuth, existing.RuntimeAuth)
 	if err != nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 	}
-	reg, err := normalize(CreateRequest{Name: name, AgentCardURL: *req.AgentCardURL, Tenant: req.Tenant, Enabled: req.Enabled, AllowByDefault: req.AllowByDefault, ForwardAcceptedCredential: req.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: req.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: discoveryAuth, RuntimeAuth: runtimeAuth, VirtualKeyIDs: req.VirtualKeyIDs, ExtensionURIs: req.ExtensionURIs})
+	reg, err := normalize(CreateRequest{Name: name, AgentCardURL: *req.AgentCardURL, Enabled: req.Enabled, AllowByDefault: req.AllowByDefault, ForwardAcceptedCredential: req.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: req.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: discoveryAuth, RuntimeAuth: runtimeAuth, VirtualKeyIDs: req.VirtualKeyIDs, CredentialOrigins: req.CredentialOrigins})
 	if err != nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 	}
+	reg.RequirePublicTarget = requiresPublicTargets(ctx)
 	reg.CreatedAt = existing.CreatedAt
 	var replacement *runtimeAgent
 	if reg.Enabled {
@@ -812,14 +860,33 @@ func (m *Manager) Update(ctx context.Context, name string, req UpdateRequest) (s
 	return reg.Redacted(), nil
 }
 
-func (m *Manager) Inspect(ctx context.Context, req InspectRequest) (InspectResponse, error) {
+// Inspect fetches and validates an agent card without registering it. When name
+// is set the request refetches that saved agent's card, so masked credential
+// placeholders the management API returned are replaced with the stored values.
+// Restoring stored credentials is an edit of that agent, which is why the HTTP
+// route carrying the name requires update permission and the nameless route,
+// used before an agent exists, never restores anything.
+func (m *Manager) Inspect(ctx context.Context, name string, req InspectRequest) (InspectResponse, error) {
 	if err := validateAgentCardURL(req.AgentCardURL); err != nil {
-		return InspectResponse{}, err
+		return InspectResponse{}, invalidRegistrationError(err)
 	}
-	if err := validateUpstreamAuth(req.DiscoveryAuth); err != nil {
-		return InspectResponse{}, err
+	auth := req.DiscoveryAuth
+	if name != "" {
+		existing, err := m.store.GetAgentRegistration(ctx, name)
+		if err != nil {
+			// The store's own error stays in the chain, so a missing agent is
+			// still recognizable as not found.
+			return InspectResponse{}, fmt.Errorf("%w: %w", ErrRegistrationLookup, err)
+		}
+		if auth, err = preserveMaskedAuth(auth, existing.DiscoveryAuth); err != nil {
+			return InspectResponse{}, invalidRegistrationError(err)
+		}
 	}
-	card, capabilities, err := m.resolveCardForInspection(ctx, req.AgentCardURL, req.DiscoveryAuth, upstreamCredentialID(req.AgentCardURL, "discovery"))
+	// Validate after restoring, since a masked certificate is not valid PEM.
+	if err := validateUpstreamAuth(auth); err != nil {
+		return InspectResponse{}, invalidRegistrationError(err)
+	}
+	card, capabilities, err := m.resolveCardForInspection(ctx, req.AgentCardURL, auth, upstreamCredentialID(req.AgentCardURL, "discovery"))
 	if err != nil {
 		return InspectResponse{}, err
 	}
@@ -828,6 +895,7 @@ func (m *Manager) Inspect(ctx context.Context, req InspectRequest) (InspectRespo
 
 func inspectCard(card *a2a.AgentCard, capabilities map[string]bool) InspectResponse {
 	response := InspectResponse{
+		Card:                 card,
 		Name:                 card.Name,
 		Description:          card.Description,
 		Version:              card.Version,
@@ -1040,7 +1108,7 @@ func (m *Manager) CardHandler(name, requestOrigin string) (http.Handler, bool) {
 				opErr = err
 				return nil, err
 			}
-			card, err = gatewayCardWithExtensions(card, externalURL, name, m.authPolicy, m.pushEnabled(), r.config.extensionURIs, m.grpcInterfaceURL(name))
+			card, err = gatewayCardWithExtensions(card, externalURL, name, m.authPolicy, m.pushEnabled(), m.grpcInterfaceURL(name))
 			if err != nil {
 				opErr = err
 				return nil, err
@@ -1067,7 +1135,20 @@ func (m *Manager) CardHandler(name, requestOrigin string) (http.Handler, bool) {
 					status = *gateErr.StatusCode
 				}
 			}
-			http.Error(w, http.StatusText(status), status)
+			message := http.StatusText(status)
+			var blocked *network.PrivateTargetNotAllowedError
+			if errors.As(opErr, &blocked) {
+				message = "Agent card unavailable: the upstream destination is blocked by the Agent Gateway private network policy. Ask your Bifrost administrator to allow it in Agent Settings."
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_ = json.NewEncoder(w).Encode(&schemas.BifrostError{
+					IsBifrostError: true,
+					StatusCode:     &status,
+					Error:          &schemas.ErrorField{Message: message},
+				})
+				return
+			}
+			http.Error(w, message, status)
 			return
 		}
 		if response == nil || response.ResponseBody == nil {
@@ -1188,17 +1269,18 @@ func (m *Manager) transportPanicHandler(name string) func(any) error {
 // upstream reachability is proven, so it is used both for registration-time
 // validation and for lazy or refreshed client construction.
 func (m *Manager) buildGeneration(ctx context.Context, config runtimeConfig) (*clientGeneration, error) {
+	ctx = WithPublicTargetsOnly(ctx, config.requirePublicTarget)
 	card, err := m.resolveCard(ctx, config.agentCardURL, config.discoveryAuth, upstreamCredentialID(config.name, "discovery"))
 	if err != nil {
 		return nil, err
 	}
-	if _, err = allowedExtensions(card.Capabilities.Extensions, extensionSet(config.extensionURIs)); err != nil {
+	if _, err = allowedExtensions(card.Capabilities.Extensions); err != nil {
 		return nil, err
 	}
 	if err = validateAuthCardMatch(card, config.runtimeAuth); err != nil {
 		return nil, err
 	}
-	httpClient, err := m.clientFor(config.runtimeAuth, nil, true)
+	httpClient, err := m.clientForContext(ctx, config.runtimeAuth, nil, true)
 	if err != nil {
 		return nil, fmt.Errorf("configure upstream HTTP client: %w", err)
 	}
@@ -1216,6 +1298,11 @@ func (m *Manager) buildGeneration(ctx context.Context, config runtimeConfig) (*c
 	var candidates []upstreamCandidate
 	var candidateErrors []error
 	for _, iface := range interfaces {
+		endpoint, parseErr := runtimeInterfaceURL(iface.URL)
+		if parseErr != nil || !permitsCredentialOrigin(config.agentCardURL, config.credentialOrigins, endpoint) {
+			candidateErrors = append(candidateErrors, gatewayPolicyError("upstream runtime origin is not permitted by credential_origins"))
+			continue
+		}
 		candidateCard := *card
 		candidateCard.SupportedInterfaces = []*a2a.AgentInterface{iface}
 		selectedTransport := ""
@@ -1240,7 +1327,19 @@ func (m *Manager) buildGeneration(ctx context.Context, config runtimeConfig) (*c
 				if grpcErr != nil {
 					return nil, grpcErr
 				}
-				conn, grpcErr := grpc.NewClient(target, grpc.WithTransportCredentials(creds))
+				policy := httpClient.Transport.(*credentialTransport).networkPolicy
+				// Preserve the hostname until the guarded dialer resolves it. The
+				// SDK's DNS resolver would otherwise discard hostname permissions.
+				conn, grpcErr := grpc.NewClient("passthrough:///"+target, grpc.WithTransportCredentials(creds), grpc.WithNoProxy(), grpc.WithContextDialer(func(dialCtx context.Context, addr string) (net.Conn, error) {
+					if !m.policyCurrent(policy) {
+						return nil, gatewayPolicyError("Agent Gateway network permissions changed")
+					}
+					proxy, err := network.DefaultProxyFunc(network.ClientPurposeAPI)(&http.Request{URL: &url.URL{Scheme: "https", Host: addr}})
+					if err != nil {
+						return nil, err
+					}
+					return policy.dial.DialContext(dialCtx, "tcp", addr, proxy)
+				}))
 				if grpcErr != nil {
 					return nil, grpcErr
 				}
@@ -1255,9 +1354,26 @@ func (m *Manager) buildGeneration(ctx context.Context, config runtimeConfig) (*c
 		candidates = append(candidates, upstreamCandidate{client: client, transport: selectedTransport})
 	}
 	if len(candidates) == 0 {
+		httpClient.CloseIdleConnections()
 		return nil, fmt.Errorf("create upstream SDK client: %w", errors.Join(candidateErrors...))
 	}
-	return newCandidateGeneration(card, candidates), nil
+	generation := newCandidateGeneration(card, candidates)
+	policy := httpClient.Transport.(*credentialTransport).networkPolicy
+	if !m.policyCurrent(policy) {
+		generation.retire()
+		httpClient.CloseIdleConnections()
+		return nil, gatewayPolicyError("Agent Gateway network permissions changed during initialization")
+	}
+	generation.networkPolicy = &policy
+	generation.closeHTTP = httpClient.CloseIdleConnections
+	transport := httpClient.Transport.(*credentialTransport)
+	cardURL, _ := validatedHTTPURL(config.agentCardURL)
+	defaultOrigin := canonicalOrigin(cardURL)
+	transport.allowedOrigin = func(target *url.URL) bool {
+		origin := canonicalOrigin(target)
+		return origin == defaultOrigin || slices.Contains(config.credentialOrigins, origin)
+	}
+	return generation, nil
 }
 
 // acquire returns a lease on a usable client generation, lazily building one on
@@ -1271,6 +1387,13 @@ func (r *runtimeAgent) acquire(ctx context.Context, manager *Manager) (*generati
 		if r.closed {
 			r.mu.Unlock()
 			return nil, ErrNotFound
+		}
+		if r.generation != nil && r.generation.networkPolicy != nil && !manager.policyCurrent(*r.generation.networkPolicy) {
+			old := r.generation
+			r.generation = nil
+			r.mu.Unlock()
+			old.retire()
+			continue
 		}
 		if r.generation != nil {
 			lease, ok := r.generation.acquire()
@@ -1436,6 +1559,15 @@ func finishClose(generation *clientGeneration, attempt *initializationAttempt) {
 	}
 }
 
+// UpstreamError identifies an agent discovery failure originating outside the gateway.
+type UpstreamError struct{ cause error }
+
+// Error preserves the discovery failure message for management clients.
+func (e *UpstreamError) Error() string { return e.cause.Error() }
+
+// Unwrap preserves the underlying failure for cancellation and policy checks.
+func (e *UpstreamError) Unwrap() error { return e.cause }
+
 // resolveCard fetches and parses the upstream agent card itself rather than
 // through the SDK resolver, because the gateway must apply its own protections:
 // the discovery credential is injected by transport, redirects are not followed,
@@ -1453,7 +1585,7 @@ func (contextWithoutValues) Value(any) any { return nil }
 func (m *Manager) resolveCardForInspection(ctx context.Context, agentCardURL string, auth *schemas.UpstreamAuth, credentialID string) (*a2a.AgentCard, map[string]bool, error) {
 	// Discovery is an administrative operation. Preserve cancellation and
 	// deadlines without letting caller identity select a per-user credential.
-	requestCtx := schemas.NewBifrostContext(contextWithoutValues{ctx}, schemas.NoDeadline)
+	requestCtx := schemas.NewBifrostContext(WithPublicTargetsOnly(contextWithoutValues{ctx}, requiresPublicTargets(ctx)), schemas.NoDeadline)
 	headers, err := m.resolveAuthHeaders(requestCtx, auth, credentialID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve upstream agent card authentication: %w", err)
@@ -1462,39 +1594,45 @@ func (m *Manager) resolveCardForInspection(ctx context.Context, agentCardURL str
 	if err != nil {
 		return nil, nil, fmt.Errorf("create upstream agent card request: %w", err)
 	}
-	client, err := m.clientFor(auth, headers, false)
+	client, err := m.clientForContext(ctx, auth, headers, false)
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure upstream agent card client: %w", err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, nil, fmt.Errorf("fetch upstream agent card: %w", err)
+		var blocked *network.PrivateTargetNotAllowedError
+		var policyError gatewayPolicyError
+		if errors.As(err, &blocked) || errors.As(err, &policyError) {
+			return nil, nil, fmt.Errorf("fetch upstream agent card: %w", err)
+		}
+		return nil, nil, &UpstreamError{cause: fmt.Errorf("fetch upstream agent card: %w", err)}
 	}
 	defer resp.Body.Close()
+	defer client.CloseIdleConnections()
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("fetch upstream agent card: unexpected HTTP status %s", resp.Status)
+		return nil, nil, &UpstreamError{cause: fmt.Errorf("fetch upstream agent card: unexpected HTTP status %s", resp.Status)}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAgentCardResponseSize+1))
 	if err != nil {
-		return nil, nil, fmt.Errorf("read upstream agent card: %w", err)
+		return nil, nil, &UpstreamError{cause: fmt.Errorf("read upstream agent card: %w", err)}
 	}
 	if len(body) > maxAgentCardResponseSize {
-		return nil, nil, errAgentCardTooLarge
+		return nil, nil, &UpstreamError{cause: errAgentCardTooLarge}
 	}
 	capabilities, err := inspectBooleanCapabilities(body)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse upstream agent card capabilities: %w", err)
+		return nil, nil, &UpstreamError{cause: fmt.Errorf("parse upstream agent card capabilities: %w", err)}
 	}
 	body, err = normalizeAgentCardSecurityJSON(body)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse upstream agent card security: %w", err)
+		return nil, nil, &UpstreamError{cause: fmt.Errorf("parse upstream agent card security: %w", err)}
 	}
 	card := new(a2a.AgentCard)
 	if err = json.Unmarshal(body, card); err != nil {
-		return nil, nil, fmt.Errorf("parse upstream agent card: %w", err)
+		return nil, nil, &UpstreamError{cause: fmt.Errorf("parse upstream agent card: %w", err)}
 	}
 	if err = validateStrictV1Interfaces(card, agentCardURL); err != nil {
-		return nil, nil, err
+		return nil, nil, &UpstreamError{cause: err}
 	}
 	return card, capabilities, nil
 }
@@ -1746,6 +1884,15 @@ func upstreamTLSConfig(auth *schemas.UpstreamAuth) (*tls.Config, error) {
 // sanitization are applied per credential. Card discovery disables redirect
 // following so a redirect cannot carry the upstream credential to another host.
 func (m *Manager) clientFor(auth *schemas.UpstreamAuth, headers http.Header, followRedirects bool) (*http.Client, error) {
+	return m.clientForContext(context.Background(), auth, headers, followRedirects)
+}
+
+// clientForContext builds a credentialed client under the caller's destination policy.
+func (m *Manager) clientForContext(ctx context.Context, auth *schemas.UpstreamAuth, headers http.Header, followRedirects bool) (*http.Client, error) {
+	policy, err := m.outboundPolicy(ctx)
+	if err != nil {
+		return nil, err
+	}
 	client := *m.httpClient
 	base := client.Transport
 	if base == nil {
@@ -1758,24 +1905,24 @@ func (m *Manager) clientFor(auth *schemas.UpstreamAuth, headers http.Header, fol
 			return nil, err
 		}
 		clone.TLSClientConfig = tlsConfig
-		base = clone
+		base = m.configureOutboundTransport(clone, policy)
 	} else if auth != nil && auth.TLS != nil {
 		return nil, errors.New("upstream TLS configuration requires an *http.Transport")
 	}
-	client.Transport = &credentialTransport{base: base, headers: headers}
+	client.Transport = &credentialTransport{base: base, headers: headers, networkPolicy: policy, policyValid: func() bool { return m.policyCurrent(policy) }}
 	if !followRedirects {
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	} else {
 		configuredCheckRedirect := client.CheckRedirect
 		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 			if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
-				return errors.New("upstream redirect must remain on the original origin")
+				return gatewayPolicyError("upstream redirect must remain on the original origin")
 			}
 			if configuredCheckRedirect != nil {
 				return configuredCheckRedirect(req, via)
 			}
 			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
+				return gatewayPolicyError("stopped after 10 redirects")
 			}
 			return nil
 		}
@@ -1787,7 +1934,7 @@ func sameOrigin(left, right *url.URL) bool {
 	return strings.EqualFold(left.Scheme, right.Scheme) && strings.EqualFold(left.Host, right.Host)
 }
 
-func (m *Manager) resolveAuthHeaders(ctx *schemas.BifrostContext, auth *schemas.UpstreamAuth, credentialID string) (http.Header, error) {
+func (m *Manager) resolveAuthHeaders(ctx context.Context, auth *schemas.UpstreamAuth, credentialID string) (http.Header, error) {
 	headers := make(http.Header, len(authHeaders(auth))+1)
 	for name, value := range authHeaders(auth) {
 		headers.Set(name, value.GetValue())
@@ -1827,12 +1974,36 @@ func oauthConfigFingerprint(oauth *schemas.UpstreamOAuthConfig) [sha256.Size]byt
 func (m *Manager) oauthAccessToken(ctx context.Context, credentialID string, auth *schemas.UpstreamAuth) (string, error) {
 	oauth := auth.OAuth
 	fingerprint := oauthConfigFingerprint(oauth)
+	policy, err := m.outboundPolicy(ctx)
+	if err != nil {
+		return "", err
+	}
+	fingerprint = sha256.Sum256(append(fingerprint[:], policy.fingerprint[:]...))
 	m.oauthMu.Lock()
 	if m.oauthTokens == nil {
 		m.oauthTokens = make(map[string]oauthToken)
 	}
 	if m.oauthFingerprints == nil {
 		m.oauthFingerprints = make(map[string][sha256.Size]byte)
+	}
+	if _, exists := m.oauthFingerprints[credentialID]; !exists && len(m.oauthFingerprints) >= maxOAuthCacheEntries {
+		// Only new credential IDs at capacity scan the cache. Ordinary token hits
+		// stay O(1), while expired credentials are preferred over live entries.
+		for id, token := range m.oauthTokens {
+			if time.Until(token.expiresAt) <= 30*time.Second {
+				delete(m.oauthTokens, id)
+				if m.oauthFingerprints[id] == token.fingerprint {
+					delete(m.oauthFingerprints, id)
+				}
+			}
+		}
+		if len(m.oauthFingerprints) >= maxOAuthCacheEntries {
+			for id := range m.oauthFingerprints {
+				delete(m.oauthFingerprints, id)
+				delete(m.oauthTokens, id)
+				break
+			}
+		}
 	}
 	m.oauthFingerprints[credentialID] = fingerprint
 	cached, ok := m.oauthTokens[credentialID]
@@ -1852,8 +2023,14 @@ func (m *Manager) oauthAccessToken(ctx context.Context, credentialID string, aut
 
 		fetchCtx, cancel := context.WithTimeout(context.Background(), oauthFetchTimeout)
 		defer cancel()
-		token, expiresAt, err := m.fetchOAuthAccessToken(fetchCtx, auth)
+		token, expiresAt, err := m.fetchOAuthAccessToken(WithPublicTargetsOnly(fetchCtx, requiresPublicTargets(ctx)), auth)
 		if err != nil {
+			m.oauthMu.Lock()
+			if m.oauthFingerprints[credentialID] == fingerprint {
+				delete(m.oauthFingerprints, credentialID)
+				delete(m.oauthTokens, credentialID)
+			}
+			m.oauthMu.Unlock()
 			return nil, err
 		}
 		m.oauthMu.Lock()
@@ -1882,7 +2059,7 @@ func (m *Manager) fetchOAuthAccessToken(ctx context.Context, auth *schemas.Upstr
 		if discoveryURL == "" {
 			discoveryURL = strings.TrimRight(oauth.ProviderURL, "/") + "/.well-known/oauth-authorization-server"
 		}
-		discoveryClient, err := m.clientFor(auth, nil, false)
+		discoveryClient, err := m.clientForContext(ctx, auth, nil, false)
 		if err != nil {
 			return "", time.Time{}, err
 		}
@@ -1895,6 +2072,7 @@ func (m *Manager) fetchOAuthAccessToken(ctx context.Context, auth *schemas.Upstr
 			return "", time.Time{}, fmt.Errorf("discover OAuth token endpoint: %w", err)
 		}
 		defer resp.Body.Close()
+		defer discoveryClient.CloseIdleConnections()
 		if resp.StatusCode != http.StatusOK {
 			return "", time.Time{}, fmt.Errorf("discover OAuth token endpoint: unexpected HTTP status %s", resp.Status)
 		}
@@ -1924,9 +2102,12 @@ func (m *Manager) fetchOAuthAccessToken(ctx context.Context, auth *schemas.Upstr
 	if oauth.Resource != "" {
 		form.Set("resource", oauth.Resource)
 	}
-	tokenClient, err := m.clientFor(auth, nil, false)
+	tokenClient, err := m.clientForContext(ctx, auth, nil, false)
 	if err != nil {
 		return "", time.Time{}, err
+	}
+	if transport, ok := tokenClient.Transport.(*credentialTransport); ok {
+		transport.acceptAny2xx = true
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -1938,7 +2119,8 @@ func (m *Manager) fetchOAuthAccessToken(ctx context.Context, auth *schemas.Upstr
 		return "", time.Time{}, fmt.Errorf("acquire OAuth access token: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	defer tokenClient.CloseIdleConnections()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return "", time.Time{}, fmt.Errorf("acquire OAuth access token: unexpected HTTP status %s", resp.Status)
 	}
 	var tokenResponse struct {
@@ -2006,22 +2188,12 @@ func normalize(req CreateRequest) (schemas.AgentRegistration, error) {
 			return schemas.AgentRegistration{}, errors.New("duplicate virtual key ID: " + id)
 		}
 	}
-	extensions := slices.Clone(req.ExtensionURIs)
-	sort.Strings(extensions)
-	if len(extensions) > maxExtensionURICount {
-		return schemas.AgentRegistration{}, fmt.Errorf("extension_uris cannot contain more than %d entries", maxExtensionURICount)
-	}
-	for i, uri := range extensions {
-		parsed, parseErr := url.ParseRequestURI(uri)
-		if parseErr != nil || parsed.Scheme == "" || len(uri) > maxExtensionURILength {
-			return schemas.AgentRegistration{}, errors.New("extension_uris must contain absolute URIs no longer than 2048 bytes")
-		}
-		if i > 0 && extensions[i-1] == uri {
-			return schemas.AgentRegistration{}, errors.New("duplicate extension URI: " + uri)
-		}
+	origins, err := ValidateCredentialOrigins(req.CredentialOrigins)
+	if err != nil {
+		return schemas.AgentRegistration{}, err
 	}
 	now := time.Now().UTC()
-	return schemas.AgentRegistration{Name: name, AgentCardURL: req.AgentCardURL, Tenant: req.Tenant, Enabled: enabled, AllowByDefault: req.AllowByDefault, ForwardAcceptedCredential: req.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: req.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: req.DiscoveryAuth, RuntimeAuth: req.RuntimeAuth, ExtensionURIs: extensions, VirtualKeyIDs: ids, CreatedAt: now, UpdatedAt: now}, nil
+	return schemas.AgentRegistration{CredentialOrigins: origins, Name: name, AgentCardURL: req.AgentCardURL, Enabled: enabled, AllowByDefault: req.AllowByDefault, ForwardAcceptedCredential: req.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: req.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: req.DiscoveryAuth, RuntimeAuth: req.RuntimeAuth, VirtualKeyIDs: ids, CreatedAt: now, UpdatedAt: now}, nil
 }
 
 func validateUpstreamAuth(auth *schemas.UpstreamAuth) error {
@@ -2077,8 +2249,19 @@ func validateUpstreamAuth(auth *schemas.UpstreamAuth) error {
 // mutated. It also converts non-protocol upstream POST errors into a typed status
 // error so stale-interface recovery can react to them.
 type credentialTransport struct {
-	base    http.RoundTripper
-	headers http.Header
+	base          http.RoundTripper
+	headers       http.Header
+	networkPolicy outboundPolicy
+	policyValid   func() bool
+	allowedOrigin func(*url.URL) bool
+	acceptAny2xx  bool // only set by fetchOAuthAccessToken; A2A clients keep 200-only
+}
+
+func (t *credentialTransport) acceptsStatus(code int) bool {
+	if t.acceptAny2xx {
+		return code >= http.StatusOK && code < http.StatusMultipleChoices
+	}
+	return code == http.StatusOK
 }
 
 // RoundTrip sanitizes and credentials the outbound request. For HTTP+JSON, a
@@ -2086,6 +2269,12 @@ type credentialTransport struct {
 // can decode errors such as TaskNotFound. Other non-OK POST responses are closed
 // and converted to upstreamHTTPStatusError for stale-interface recovery.
 func (t *credentialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.policyValid != nil && !t.policyValid() {
+		return nil, gatewayPolicyError("Agent Gateway network permissions changed; retry the request")
+	}
+	if t.allowedOrigin != nil && !t.allowedOrigin(req.URL) {
+		return nil, gatewayPolicyError("upstream runtime origin is not permitted by credential_origins")
+	}
 	clone := req.Clone(req.Context())
 	managed := t.headers.Clone()
 	if managed == nil {
@@ -2095,9 +2284,41 @@ func (t *credentialTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		managed[http.CanonicalHeaderKey("x-bf-vk")] = slices.Clone(values)
 	}
 	clone.Header = sanitizeUpstreamHeaders(req.Header, managed)
+	capture := schemas.GetA2ARawCapture(clone.Context())
+	if capture != nil {
+		capture.Reset()
+		if clone.Body != nil {
+			clone.Body = &captureReadCloser{ReadCloser: clone.Body, capture: capture, request: true, expected: clone.ContentLength}
+		}
+		if getBody := clone.GetBody; getBody != nil {
+			// HTTP transport retries recreate the body instead of reading the original wrapper.
+			clone.GetBody = func() (io.ReadCloser, error) {
+				body, err := getBody()
+				if err != nil {
+					return nil, err
+				}
+				capture.Reset()
+				return &captureReadCloser{ReadCloser: body, capture: capture, request: true, expected: clone.ContentLength}, nil
+			}
+		}
+	}
 	resp, err := t.base.RoundTrip(clone)
-	if err == nil && resp != nil && resp.StatusCode != http.StatusOK && clone.Method == http.MethodPost && !isHTTPJSONErrorResponse(clone, resp) {
-		resp.Body.Close()
+	if capture != nil && resp != nil && resp.Body != nil {
+		resp.Body = &captureReadCloser{ReadCloser: resp.Body, capture: capture, expected: resp.ContentLength}
+	}
+	if err == nil && resp != nil && !t.acceptsStatus(resp.StatusCode) && clone.Method == http.MethodPost && !isHTTPJSONErrorResponse(clone, resp) {
+		if capture != nil {
+			// Closing the HTTP body interrupts a stalled read. Capture must not
+			// delay a status-only SDK error indefinitely just to record its body.
+			var closeOnce sync.Once
+			closeBody := func() { closeOnce.Do(func() { _ = resp.Body.Close() }) }
+			timer := time.AfterFunc(time.Second, closeBody)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, (1<<20)+1))
+			timer.Stop()
+			closeBody()
+		} else {
+			resp.Body.Close()
+		}
 		return nil, &upstreamHTTPStatusError{StatusCode: resp.StatusCode, Status: resp.Status}
 	}
 	if err == nil && resp != nil {
@@ -2106,9 +2327,20 @@ func (t *credentialTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	return resp, err
 }
 
+// isHTTPJSONErrorResponse preserves native A2A errors for either supported JSON
+// media type so protocol failures cannot trigger endpoint refresh or replay.
 func isHTTPJSONErrorResponse(req *http.Request, resp *http.Response) bool {
 	transport, _ := req.Context().Value(schemas.BifrostContextKeyA2AUpstreamTransport).(string)
-	return transport == string(a2a.TransportProtocolHTTPJSON) && strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json")
+	if transport != string(a2a.TransportProtocolHTTPJSON) {
+		return false
+	}
+	contentType := resp.Header.Get("Content-Type")
+	switch contentType {
+	case "application/json", "application/a2a+json":
+		return true
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	return err == nil && (mediaType == "application/json" || mediaType == "application/a2a+json")
 }
 
 // maxWrappedStreamErrorBody bounds how much of an upstream JSON error reply is
@@ -2225,7 +2457,7 @@ const (
 // scheme. When authentication is enforced the Bifrost scheme is added to every
 // upstream requirement, combining both identities rather than offering the
 // gateway credential as a weaker alternative.
-func gatewayCardWithExtensions(upstream *a2a.AgentCard, externalURL, id string, policy schemas.AgentGatewayAuthPolicy, pushSupported bool, allowedExtensionURIs []string, grpcURL string) (*a2a.AgentCard, error) {
+func gatewayCardWithExtensions(upstream *a2a.AgentCard, externalURL, id string, policy schemas.AgentGatewayAuthPolicy, pushSupported bool, grpcURL string) (*a2a.AgentCard, error) {
 	card := *upstream
 	card.SupportedInterfaces = nil
 	if externalURL != "" {
@@ -2247,8 +2479,8 @@ func gatewayCardWithExtensions(upstream *a2a.AgentCard, externalURL, id string, 
 	// upstream does not offer it. Push notifications are advertised only when the
 	// gateway's durable relay is operational and the upstream can push at all,
 	// because the two-hop path needs both. Extensions are retained only when the
-	// registration explicitly allows them and their declarations are safe to relay.
-	extensions, err := allowedExtensions(upstream.Capabilities.Extensions, extensionSet(allowedExtensionURIs))
+	// upstream card declares them and their declarations are safe to relay.
+	extensions, err := allowedExtensions(upstream.Capabilities.Extensions)
 	if err != nil {
 		return nil, err
 	}
@@ -2314,19 +2546,16 @@ func cloneSecuritySchemes(source a2a.NamedSecuritySchemes) a2a.NamedSecuritySche
 	return cloned
 }
 
-func extensionSet(uris []string) map[string]struct{} {
-	result := make(map[string]struct{}, len(uris))
-	for _, uri := range uris {
-		result[uri] = struct{}{}
+// allowedExtensions validates extensions declared by the current upstream card.
+func allowedExtensions(upstream []a2a.AgentExtension) ([]a2a.AgentExtension, error) {
+	if len(upstream) > maxExtensionURICount {
+		return nil, errors.New("upstream agent declares more than 32 extensions")
 	}
-	return result
-}
-
-func allowedExtensions(upstream []a2a.AgentExtension, allowed map[string]struct{}) ([]a2a.AgentExtension, error) {
 	result := make([]a2a.AgentExtension, 0, len(upstream))
 	seen := make(map[string]struct{}, len(upstream))
 	for _, extension := range upstream {
-		if extension.URI == "" {
+		parsed, parseErr := url.ParseRequestURI(extension.URI)
+		if parseErr != nil || parsed.Scheme == "" || len(extension.URI) > maxExtensionURILength {
 			if extension.Required {
 				return nil, errors.New("upstream agent requires an extension without a URI")
 			}
@@ -2336,12 +2565,6 @@ func allowedExtensions(upstream []a2a.AgentExtension, allowed map[string]struct{
 			return nil, fmt.Errorf("upstream agent declares duplicate extension %q", extension.URI)
 		}
 		seen[extension.URI] = struct{}{}
-		if _, ok := allowed[extension.URI]; !ok {
-			if extension.Required {
-				return nil, fmt.Errorf("upstream agent requires denied extension %q", extension.URI)
-			}
-			continue
-		}
 		encoded, err := json.Marshal(extension.Params)
 		if err != nil || len(encoded) > maxExtensionPayloadSize {
 			if extension.Required {
@@ -2370,7 +2593,7 @@ func (h *proxyRequestHandler) validateExtensions(ctx context.Context, payload an
 	}
 	defer lease.release()
 
-	advertised, err := allowedExtensions(lease.generation.card.Capabilities.Extensions, extensionSet(h.config.extensionURIs))
+	advertised, err := allowedExtensions(lease.generation.card.Capabilities.Extensions)
 	if err != nil {
 		return a2a.NewError(a2a.ErrExtensionSupportRequired, err.Error())
 	}
@@ -2435,7 +2658,8 @@ func (h *proxyRequestHandler) upstreamContext(ctx context.Context) (context.Cont
 	if !ok {
 		bifrostCtx = schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	}
-	headers, err := h.manager.resolveAuthHeaders(bifrostCtx, h.config.runtimeAuth, upstreamCredentialID(h.config.name, "runtime"))
+	authCtx := WithPublicTargetsOnly(bifrostCtx, h.config.requirePublicTarget)
+	headers, err := h.manager.resolveAuthHeaders(authCtx, h.config.runtimeAuth, upstreamCredentialID(h.config.name, "runtime"))
 	if err != nil {
 		return nil, err
 	}
@@ -3017,6 +3241,7 @@ func describeSendMessageResult(result a2a.SendMessageResult) *schemas.BifrostA2A
 		if value != nil {
 			resp.BifrostA2ASendMessageResponse.TaskID = string(value.ID)
 			resp.BifrostA2ASendMessageResponse.ContextID = string(value.ContextID)
+			resp.BifrostA2ASendMessageResponse.State = string(value.Status.State)
 		}
 	}
 	return resp
@@ -3103,7 +3328,7 @@ func (h *proxyRequestHandler) GetExtendedAgentCard(ctx context.Context, req *a2a
 		if requestOrigin, _ := ctx.Value(schemas.BifrostContextKeyA2ARequestOrigin).(string); requestOrigin != "" {
 			externalURL = requestOrigin
 		}
-		return gatewayCardWithExtensions(card, externalURL, h.config.name, h.manager.authPolicy, h.manager.pushEnabled(), h.config.extensionURIs, h.manager.grpcInterfaceURL(h.config.name))
+		return gatewayCardWithExtensions(card, externalURL, h.config.name, h.manager.authPolicy, h.manager.pushEnabled(), h.manager.grpcInterfaceURL(h.config.name))
 	}, func(*a2a.AgentCard) *schemas.BifrostA2AResponse {
 		return &schemas.BifrostA2AResponse{BifrostA2AGetAgentCardResponse: &schemas.BifrostA2AGetAgentCardResponse{}}
 	})

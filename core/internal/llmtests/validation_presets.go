@@ -490,12 +490,28 @@ func ModifyExpectationsForProvider(expectations ResponseExpectations, provider s
 		expectations.ShouldHaveUsageStats = true
 		expectations.ShouldHaveLatency = true
 
-	case schemas.Zro:
+	case schemas.MiniMax:
+		expectations.ShouldHaveUsageStats = true
+		expectations.ShouldHaveLatency = true
+
+	case schemas.BytePlus:
+		expectations.ShouldHaveUsageStats = true
+		expectations.ShouldHaveLatency = true
+
+	case schemas.Baseten:
+		expectations.ShouldHaveUsageStats = true
+		expectations.ShouldHaveLatency = true
+
+	case schemas.Kimchi, schemas.Zro:
 		expectations.ShouldHaveUsageStats = true
 		expectations.ShouldHaveLatency = true
 
 	case schemas.Databricks:
 		// Both Databricks surfaces return the OpenAI-shaped usage object.
+		expectations.ShouldHaveUsageStats = true
+		expectations.ShouldHaveLatency = true
+
+	case schemas.Cloudflare:
 		expectations.ShouldHaveUsageStats = true
 		expectations.ShouldHaveLatency = true
 

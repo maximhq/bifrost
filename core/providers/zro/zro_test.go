@@ -26,7 +26,7 @@ func TestZro(t *testing.T) {
 
 	testConfig := llmtests.ComprehensiveTestConfig{
 		Provider:       schemas.Zro,
-		ChatModel:      "zro/deepseek-v4-flash-0731",
+		ChatModel:      "zro/deepseek-v4.1-flash",
 		TextModel:      "", // Zro doesn't support text completion
 		EmbeddingModel: "", // Zro doesn't support embedding
 		Scenarios: llmtests.TestScenarios{

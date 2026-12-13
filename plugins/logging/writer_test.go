@@ -3,16 +3,22 @@ package logging
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/mattn/go-sqlite3"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/postgresconn"
 )
@@ -90,7 +96,7 @@ func TestProcessBatchConnectionErrorDoesNotFanOutPerRow(t *testing.T) {
 		LogStore: newTestStore(t),
 		fail:     func(int) error { return fmt.Errorf("write logs: %w", connRefused) },
 	}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -117,6 +123,64 @@ func TestProcessBatchConnectionErrorDoesNotFanOutPerRow(t *testing.T) {
 	}
 }
 
+// TestProcessBatchSQLiteBusyRetriesWholeBatch pins the writer's handling of a
+// contended SQLite writer lock. SQLITE_BUSY (or SQLITE_LOCKED) says nothing
+// about the rows in the batch, so the batch must be retried whole with the
+// backoff and land once the lock clears. Fanning out into per-row inserts
+// instead turns one lock wait into one per row (each up to busy_timeout), which
+// is what put the SQLite writer minutes behind under a parallel load.
+func TestProcessBatchSQLiteBusyRetriesWholeBatch(t *testing.T) {
+	for name, busyErr := range map[string]error{
+		"busy":   sqlite3.Error{Code: sqlite3.ErrBusy},
+		"locked": sqlite3.Error{Code: sqlite3.ErrLocked},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var attempts atomic.Int32
+			store := &failingBatchStore{
+				LogStore: newTestStore(t),
+				fail: func(int) error {
+					if attempts.Add(1) == 1 {
+						return fmt.Errorf("write logs: %w", busyErr)
+					}
+					return nil
+				},
+			}
+			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+			if err != nil {
+				t.Fatalf("Init() error = %v", err)
+			}
+			t.Cleanup(func() { _ = plugin.Cleanup() })
+
+			const N = 20
+			batch := make([]*writeQueueEntry, 0, N)
+			for i := 0; i < N; i++ {
+				batch = append(batch, &writeQueueEntry{log: makeTestLog(fmt.Sprintf("busy-%s-%d", name, i))})
+			}
+			if unwritten := plugin.processBatch(context.Background(), batch); len(unwritten) != 0 {
+				t.Fatalf("expected every entry written, %d handed back", len(unwritten))
+			}
+
+			sizes := store.sizes()
+			for _, size := range sizes {
+				if size != N {
+					t.Fatalf("SQLite %s fanned out to a %d-row insert; attempts were %v", name, size, sizes)
+				}
+			}
+			if len(sizes) != 2 {
+				t.Fatalf("expected one failed whole-batch attempt and one successful retry, got attempts %v", sizes)
+			}
+			if dropped := plugin.droppedRequests.Load(); dropped != 0 {
+				t.Fatalf("expected 0 dropped requests, got %d", dropped)
+			}
+			for i := 0; i < N; i++ {
+				if _, err := store.FindByID(context.Background(), fmt.Sprintf("busy-%s-%d", name, i)); err != nil {
+					t.Fatalf("row %d missing after retry: %v", i, err)
+				}
+			}
+		})
+	}
+}
+
 // TestProcessBatchUnknownErrorStillFallsBackPerRow guards the existing
 // behaviour for errors the writer cannot classify: a bad row in the batch is
 // isolated by retrying each row alone, so one poisoned entry never drops the
@@ -131,7 +195,7 @@ func TestProcessBatchUnknownErrorStillFallsBackPerRow(t *testing.T) {
 			return nil
 		},
 	}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -181,7 +245,7 @@ func TestProcessBatchStatementTimeoutSplitsBatch(t *testing.T) {
 			return nil
 		},
 	}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -228,7 +292,7 @@ func TestProcessBatchStatementTimeoutSingleRowDropped(t *testing.T) {
 		LogStore: newTestStore(t),
 		fail:     func(int) error { return sqlStateErr("57014") },
 	}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -261,7 +325,7 @@ func TestProcessBatchCancelledContextHandsBatchBack(t *testing.T) {
 		LogStore: newTestStore(t),
 		fail:     func(int) error { return connRefused },
 	}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -305,7 +369,7 @@ func TestProcessBatchCancelledAgentContextHandsBatchBack(t *testing.T) {
 		LogStore:  newTestStore(t),
 		agentFail: func(int) error { return context.Canceled },
 	}
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -383,7 +447,7 @@ func TestCleanupInterruptsBlockedAgentFlushAndDrainsIt(t *testing.T) {
 	plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{
 		MaxBatchSize:  N,
 		BatchInterval: "10ms",
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -427,7 +491,7 @@ func TestCleanupInterruptsBlockedFlushAndDrainsIt(t *testing.T) {
 	plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{
 		MaxBatchSize:  N,
 		BatchInterval: "10ms",
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -529,7 +593,7 @@ func TestBatchWriterPausesWhileMigrationLockHeld(t *testing.T) {
 		MaxBatchSize:       batch,
 		BatchInterval:      "10ms",
 		WriteQueueCapacity: capacity,
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -579,7 +643,7 @@ func TestBatchWriterForcedFlushAfterMaxPause(t *testing.T) {
 	plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{
 		MaxBatchSize:  N,
 		BatchInterval: "10ms",
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -607,7 +671,7 @@ func TestCleanupDuringMigrationPauseStillDrains(t *testing.T) {
 		MaxBatchSize:       batch,
 		BatchInterval:      "10ms",
 		WriteQueueCapacity: queued,
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -649,7 +713,7 @@ func TestBatchWriterGateFalseWritesAsUsual(t *testing.T) {
 			plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{
 				MaxBatchSize:  N,
 				BatchInterval: "10ms",
-			}}, testLogger{}, mk(inner), nil, nil, nil)
+			}}, testLogger{}, mk(inner), nil, livestoretest.Loaded(t), nil, nil)
 			if err != nil {
 				t.Fatalf("Init() error = %v", err)
 			}
@@ -682,7 +746,7 @@ func TestBatchWriterKeepsWritingAfterPauseCapUntilLockClears(t *testing.T) {
 	plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{
 		MaxBatchSize:  batch,
 		BatchInterval: "10ms",
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -756,7 +820,7 @@ func newUsageGatedPlugin(t *testing.T) (*LoggerPlugin, *usageGatedStore) {
 	plugin, err := Init(context.Background(), &Config{Writer: &logstore.WriterConfig{
 		MaxBatchSize:  2,
 		BatchInterval: "10ms",
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -943,7 +1007,7 @@ func TestBatchWriterGateUnderSteadyLoadPostgres(t *testing.T) {
 	plugin, err := Init(ctx, &Config{Writer: &logstore.WriterConfig{
 		MaxBatchSize:  50,
 		BatchInterval: "500ms",
-	}}, testLogger{}, store, nil, nil, nil)
+	}}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1030,4 +1094,1847 @@ func TestBatchWriterGateUnderSteadyLoadPostgres(t *testing.T) {
 		t.Fatalf("expected zero drops end to end, got dropped=%d droppedDuringMaintenance=%d", d, m)
 	}
 	t.Logf("%d logs enqueued at 100/s, %d written before the pause, all %d landed after the lock cleared with 0 drops", total, atPause, total)
+}
+
+// evictablePending builds a pending entry whose idle clock is already past
+// pendingLogTTL, so the next cleanupStalePendingLogs sweep evicts it.
+func evictablePending(id, input string) *PendingLogData {
+	stale := time.Now().Add(-pendingLogTTL - time.Minute)
+	pending := &PendingLogData{
+		RequestID: id,
+		Timestamp: time.Now().Add(-2 * time.Hour),
+		Status:    "processing",
+		CreatedAt: stale,
+		InitialData: &InitialLogData{
+			Object:   "chat.completion",
+			Provider: "openai",
+			Model:    "gpt-4o",
+			InputHistory: []schemas.ChatMessage{{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: &input},
+			}},
+		},
+	}
+	pending.LastActivity.Store(stale.UnixNano())
+	return pending
+}
+
+// evictionChatResult is a successful non-streaming chat response with usage and
+// an assistant message, used to finish an evicted request.
+func evictionChatResult(output string) *schemas.BifrostResponse {
+	finish := "stop"
+	return &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			Choices: []schemas.BifrostResponseChoice{{
+				Index:        0,
+				FinishReason: &finish,
+				ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
+					Message: &schemas.ChatMessage{
+						Role:    schemas.ChatMessageRoleAssistant,
+						Content: &schemas.ChatMessageContent{ContentStr: &output},
+					},
+				},
+			}},
+			Usage: &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType:            schemas.ChatCompletionRequest,
+				Provider:               schemas.OpenAI,
+				OriginalModelRequested: "gpt-4o",
+				ResolvedModelUsed:      "gpt-4o",
+			},
+		},
+	}
+}
+
+func evictionRequestCtx(id string) *schemas.BifrostContext {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, id)
+	return ctx
+}
+
+// TestPersistEvictedPartialSkipsEntryAlreadyTaken: eviction must own the pending
+// entry before persisting anything. When PostLLMHook has already taken the entry
+// (the completion will insert the full row), eviction writes neither a partial
+// row nor a marker, otherwise the partial could land first and the completed
+// IfNotExists insert would no-op, leaving the row stuck in "processing".
+func TestPersistEvictedPartialSkipsEntryAlreadyTaken(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	pending := evictablePending("req-taken", "input")
+	plugin.pendingLogsEntries.Store("req-taken", pending)
+	// PostLLMHook won the entry between the sweep's Range and the eviction.
+	plugin.pendingLogsEntries.Delete("req-taken")
+
+	plugin.persistEvictedPartial("req-taken", pending)
+	if _, marked := plugin.evictedPartials.Load("req-taken"); marked {
+		t.Fatal("expected no eviction marker for an entry PostLLMHook already took")
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	if _, err := store.FindByID(context.Background(), "req-taken"); err == nil {
+		t.Fatal("expected no partial row for an entry PostLLMHook already took")
+	}
+}
+
+// TestConcurrentEvictionAndCompletionKeepsEveryLog races the stale sweep against
+// terminal PostLLMHook calls for the same requests: whichever side wins each
+// entry, every request must end as a single success row with its input.
+func TestConcurrentEvictionAndCompletionKeepsEveryLog(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	const n = 300
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("race-%d", i)
+		plugin.pendingLogsEntries.Store(id, evictablePending(id, "input-"+id))
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		plugin.cleanupStalePendingLogs()
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < n; i++ {
+			id := fmt.Sprintf("race-%d", i)
+			if _, _, err := plugin.PostLLMHook(evictionRequestCtx(id), evictionChatResult("out"), nil); err != nil {
+				t.Errorf("PostLLMHook(%s) error = %v", id, err)
+			}
+		}
+	}()
+	wg.Wait()
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("race-%d", i)
+		row, err := store.FindByID(context.Background(), id)
+		if err != nil {
+			t.Fatalf("FindByID(%s) error = %v (log lost)", id, err)
+		}
+		if row.Status != "success" {
+			t.Fatalf("%s: expected success, got %q", id, row.Status)
+		}
+		if len(row.InputHistoryParsed) != 1 {
+			t.Fatalf("%s: expected input preserved, got %d messages", id, len(row.InputHistoryParsed))
+		}
+	}
+	if dropped := plugin.droppedRequests.Load(); dropped != 0 {
+		t.Fatalf("expected 0 dropped requests, got %d", dropped)
+	}
+}
+
+// TestEvictionWithoutQueuedPartialKeepsPendingEntry: when the write queue is
+// full the partial insert cannot be queued. The pending entry must stay in
+// memory (no marker, nothing counted as dropped yet) so the next sweep retries
+// the insert or a completion still writes the full row; otherwise the input
+// would be gone with no copy anywhere.
+func TestEvictionWithoutQueuedPartialKeepsPendingEntry(t *testing.T) {
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), store: newTestStore(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 1)}
+	plugin.writeQueue <- &writeQueueEntry{}
+
+	pending := evictablePending("req-full", "input")
+	plugin.pendingLogsEntries.Store("req-full", pending)
+	plugin.persistEvictedPartial("req-full", pending)
+
+	if _, marked := plugin.evictedPartials.Load("req-full"); marked {
+		t.Fatal("expected no eviction marker when the partial insert was not queued")
+	}
+	if _, kept := plugin.pendingLogsEntries.Load("req-full"); !kept {
+		t.Fatal("expected the pending entry kept for a retry when the partial insert was not queued")
+	}
+	if got := plugin.droppedRequests.Load(); got != 0 {
+		t.Fatalf("expected nothing counted as dropped while a retry is pending, got %d", got)
+	}
+
+	// The queue drains; the next sweep persists the partial and records the marker.
+	<-plugin.writeQueue
+	plugin.persistEvictedPartial("req-full", pending)
+	if _, marked := plugin.evictedPartials.Load("req-full"); !marked {
+		t.Fatal("expected the retried eviction to record the marker")
+	}
+	if _, kept := plugin.pendingLogsEntries.Load("req-full"); kept {
+		t.Fatal("expected the pending entry released once the partial was queued")
+	}
+	queued := <-plugin.writeQueue
+	// Queued rows are serialized, so the input is in its column, not the parsed field.
+	if queued.log == nil || queued.log.ID != "req-full" || !strings.Contains(queued.log.InputHistory, "input") {
+		t.Fatalf("expected the queued partial to carry the input, got %+v", queued.log)
+	}
+}
+
+// TestEvictionGivesUpAfterRepeatedQueueFailures: retries are capped so a queue
+// that stays full cannot pin evicted entries in memory forever; after the last
+// attempt the entry is dropped and counted.
+func TestEvictionGivesUpAfterRepeatedQueueFailures(t *testing.T) {
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), store: newTestStore(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 1)}
+	plugin.writeQueue <- &writeQueueEntry{}
+
+	pending := evictablePending("req-stuck", "input")
+	plugin.pendingLogsEntries.Store("req-stuck", pending)
+	for i := 0; i < maxEvictionAttempts; i++ {
+		plugin.persistEvictedPartial("req-stuck", pending)
+	}
+
+	if _, kept := plugin.pendingLogsEntries.Load("req-stuck"); kept {
+		t.Fatalf("expected the entry dropped after %d failed attempts", maxEvictionAttempts)
+	}
+	if got := plugin.droppedRequests.Load(); got != 1 {
+		t.Fatalf("expected exactly one drop counted when giving up, got %d", got)
+	}
+	if _, marked := plugin.evictedPartials.Load("req-stuck"); marked {
+		t.Fatal("expected no marker for an entry that was never persisted")
+	}
+}
+
+// TestEvictionKeepsVirtualKeyHiddenPolicy: with retain_content_in_object_storage
+// on, a virtual key that disables content logging still has its input captured
+// (for hidden storage). Eviction must keep that decision instead of stamping the
+// global, visible policy on the partial row.
+func TestEvictionKeepsVirtualKeyHiddenPolicy(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{RetainContentInObjectStorage: true}), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	plugin.objectStorageEnabled = true
+
+	ctx := evictionRequestCtx("req-vk-hidden")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceDisableContentLogging, true)
+	if _, _, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4o",
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: strPtrLogging("secret prompt")}}},
+			Params:   &schemas.ChatParameters{},
+		},
+	}); err != nil {
+		t.Fatalf("PreLLMHook() error = %v", err)
+	}
+	pendingVal, ok := plugin.pendingLogsEntries.Load("req-vk-hidden")
+	if !ok {
+		t.Fatal("expected pending entry after PreLLMHook")
+	}
+	pending := pendingVal.(*PendingLogData)
+	if len(pending.InitialData.InputHistory) != 1 {
+		t.Fatalf("expected input captured for hidden storage, got %d messages", len(pending.InitialData.InputHistory))
+	}
+	stale := time.Now().Add(-pendingLogTTL - time.Minute)
+	pending.CreatedAt = stale
+	pending.LastActivity.Store(stale.UnixNano())
+
+	plugin.cleanupStalePendingLogs()
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), "req-vk-hidden")
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if !row.ContentHidden {
+		t.Fatal("expected the partial row to keep the virtual key's hidden decision")
+	}
+	if len(row.InputHistoryParsed) != 1 {
+		t.Fatalf("expected hidden input retained on the partial row, got %d messages", len(row.InputHistoryParsed))
+	}
+}
+
+func strPtrLogging(s string) *string { return &s }
+
+// chunkCountingTracer records streaming chunks handed to the accumulator and
+// reports its trace as alive.
+type chunkCountingTracer struct {
+	schemas.NoOpTracer
+	chunks atomic.Int64
+}
+
+func (c *chunkCountingTracer) ProcessStreamingChunk(_ *schemas.BifrostContext, _ string, _ bool, _ *schemas.BifrostResponse, _ *schemas.BifrostError) *schemas.StreamAccumulatorResult {
+	c.chunks.Add(1)
+	return nil
+}
+
+func (c *chunkCountingTracer) GetSpanHandleByID(_ string, _ *string) schemas.SpanHandle {
+	return struct{}{}
+}
+
+// TestResumedStreamChunksAccumulateAfterEviction: once a stream's pending entry
+// has been evicted, its later non-final chunks must still reach the accumulator
+// (without probing the DB) so the final reconcile carries the resumed output.
+func TestResumedStreamChunksAccumulateAfterEviction(t *testing.T) {
+	spy := &fallbackSpyStore{LogStore: newTestStore(t)}
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, spy, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	plugin.evictedPartials.Store("req-resumed", time.Now())
+
+	tracer := &chunkCountingTracer{}
+	chunk := &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ChatCompletionStreamRequest, Provider: schemas.OpenAI},
+		},
+	}
+	for i := 0; i < 3; i++ {
+		ctx := evictionRequestCtx("req-resumed")
+		ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
+		ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-resumed")
+		if _, _, err := plugin.PostLLMHook(ctx, chunk, nil); err != nil {
+			t.Fatalf("PostLLMHook() chunk %d error = %v", i, err)
+		}
+	}
+	if got := tracer.chunks.Load(); got != 3 {
+		t.Fatalf("expected 3 resumed chunks accumulated after eviction, got %d", got)
+	}
+	if got := spy.presentCalls.Load(); got != 0 {
+		t.Fatalf("expected no DB probe for non-final chunks, got %d", got)
+	}
+	if _, marked := plugin.evictedPartials.Load("req-resumed"); !marked {
+		t.Fatal("expected the eviction marker kept until the terminal chunk")
+	}
+}
+
+// blockingPresenceStore blocks IsLogEntryPresent until its context ends, like a
+// store that has stopped answering.
+type blockingPresenceStore struct {
+	logstore.LogStore
+}
+
+func (s *blockingPresenceStore) IsLogEntryPresent(ctx context.Context, _ string) (bool, error) {
+	<-ctx.Done()
+	return false, ctx.Err()
+}
+
+// TestEvictedPartialProbeIsBounded: the DB probe on the terminal no-pending path
+// runs synchronously inside the hook, so a store that never answers must not
+// hold the response.
+func TestEvictedPartialProbeIsBounded(t *testing.T) {
+	prev := evictedPartialProbeTimeout
+	evictedPartialProbeTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { evictedPartialProbeTimeout = prev })
+
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, &blockingPresenceStore{LogStore: newTestStore(t)}, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = plugin.PostLLMHook(evictionRequestCtx("req-slow-probe"), evictionChatResult("out"), nil)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("PostLLMHook blocked on the presence probe instead of bounding it")
+	}
+}
+
+// TestEvictionPersistsMediaInputs: the partial row must carry every captured
+// input kind, not only chat and embedding history, or a late completion of a
+// speech/transcription/image/video request loses its input for good.
+func TestEvictionPersistsMediaInputs(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	pending := evictablePending("req-speech", "")
+	pending.InitialData.Object = "audio.speech"
+	pending.InitialData.InputHistory = nil
+	pending.InitialData.SpeechInput = &schemas.SpeechInput{Input: "read this aloud"}
+	plugin.pendingLogsEntries.Store("req-speech", pending)
+
+	plugin.cleanupStalePendingLogs()
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), "req-speech")
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status != "processing" {
+		t.Fatalf("expected processing partial, got %q", row.Status)
+	}
+	if row.SpeechInputParsed == nil || row.SpeechInputParsed.Input != "read this aloud" {
+		t.Fatalf("expected speech input preserved on the partial row, got %+v", row.SpeechInputParsed)
+	}
+}
+
+// seedProcessingRow inserts a partial "processing" row (input only) that mimics
+// what cleanupStalePendingLogs persists before evicting an idle pending entry.
+func seedProcessingRow(t *testing.T, store logstore.LogStore, id string, origTimestamp time.Time) {
+	t.Helper()
+	content := "hello from input"
+	pending := &PendingLogData{
+		RequestID: id,
+		Timestamp: origTimestamp,
+		InitialData: &InitialLogData{
+			Object:   "chat.completion",
+			Provider: "openai",
+			Model:    "gpt-4o",
+			InputHistory: []schemas.ChatMessage{{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: &content},
+			}},
+		},
+	}
+	partial := buildInitialLogEntry(pending)
+	partial.CreatedAt = time.Now().UTC()
+	if err := store.CreateIfNotExists(context.Background(), partial); err != nil {
+		t.Fatalf("seed CreateIfNotExists() error = %v", err)
+	}
+}
+
+// TestCleanupStalePendingPersistsPartialRow verifies the persist-before-evict
+// half of the durability fallback: a stale LLM pending entry is written to the
+// DB as a "processing" row (input preserved, CreatedAt reset to now, original
+// Timestamp kept) before it is dropped from memory.
+func TestCleanupStalePendingPersistsPartialRow(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	origTimestamp := time.Now().Add(-2 * time.Hour)
+	stale := time.Now().Add(-pendingLogTTL - time.Minute)
+	content := "input that must survive eviction"
+	pending := &PendingLogData{
+		RequestID: "req-evicted",
+		Timestamp: origTimestamp,
+		Status:    "processing",
+		CreatedAt: stale,
+		InitialData: &InitialLogData{
+			Object:   "chat.completion",
+			Provider: "openai",
+			Model:    "gpt-4o",
+			InputHistory: []schemas.ChatMessage{{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: &content},
+			}},
+		},
+	}
+	pending.LastActivity.Store(stale.UnixNano())
+	plugin.pendingLogsEntries.Store("req-evicted", pending)
+
+	plugin.cleanupStalePendingLogs()
+
+	if _, ok := plugin.pendingLogsEntries.Load("req-evicted"); ok {
+		t.Fatal("expected stale pending entry to be removed from memory")
+	}
+
+	// Flush the async write queue.
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), "req-evicted")
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status != "processing" {
+		t.Fatalf("expected status processing, got %q", row.Status)
+	}
+	if row.Provider != "openai" || row.Model != "gpt-4o" {
+		t.Fatalf("expected input fields preserved, got provider=%q model=%q", row.Provider, row.Model)
+	}
+	if len(row.InputHistoryParsed) != 1 {
+		t.Fatalf("expected input history preserved, got %d messages", len(row.InputHistoryParsed))
+	}
+	// Timestamp keeps the original request time; CreatedAt is reset to ~now so the
+	// processing-row Flush window restarts.
+	if !row.Timestamp.Equal(origTimestamp.UTC()) {
+		t.Fatalf("expected original timestamp %v, got %v", origTimestamp.UTC(), row.Timestamp)
+	}
+	if row.CreatedAt.Before(time.Now().Add(-5 * time.Minute)) {
+		t.Fatalf("expected CreatedAt reset to ~now, got %v", row.CreatedAt)
+	}
+}
+
+// TestPostLLMHookReconcilesEvictedPartialRowSuccess verifies the finish half: a
+// successful response whose in-memory pending was already evicted reconciles
+// output onto the persisted partial row via UPDATE, preserving the input.
+func TestPostLLMHookReconcilesEvictedPartialRowSuccess(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	const id = "req-reconcile-success"
+	origTimestamp := time.Now().Add(-90 * time.Minute)
+	seedProcessingRow(t, store, id, origTimestamp)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, id)
+
+	finish := "stop"
+	usage := &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}
+	result := &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			Choices: []schemas.BifrostResponseChoice{{Index: 0, FinishReason: &finish}},
+			Usage:   usage,
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType:            schemas.ChatCompletionRequest,
+				Provider:               schemas.OpenAI,
+				OriginalModelRequested: "gpt-4o",
+				ResolvedModelUsed:      "gpt-4o",
+			},
+		},
+	}
+
+	if _, _, err := plugin.PostLLMHook(ctx, result, nil); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), id)
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status != "success" {
+		t.Fatalf("expected status success after reconcile, got %q", row.Status)
+	}
+	if row.TotalTokens != 15 {
+		t.Fatalf("expected total tokens 15 from reconciled output, got %d", row.TotalTokens)
+	}
+	// Input from the partial row must be preserved (UPDATE writes non-zero output
+	// fields only, leaving input columns intact).
+	if len(row.InputHistoryParsed) != 1 {
+		t.Fatalf("expected input history preserved through reconcile, got %d messages", len(row.InputHistoryParsed))
+	}
+}
+
+// TestPostLLMHookReconcilesEvictedPartialRowError verifies the error variant of
+// the reconcile path: a terminal error with no in-memory pending updates the
+// persisted partial row to status=error with error details.
+func TestPostLLMHookReconcilesEvictedPartialRowError(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	const id = "req-reconcile-error"
+	seedProcessingRow(t, store, id, time.Now().Add(-90*time.Minute))
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, id)
+
+	statusCode := 500
+	bifrostErr := &schemas.BifrostError{
+		IsBifrostError: true,
+		StatusCode:     &statusCode,
+		Error:          &schemas.ErrorField{Message: "provider failed late"},
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			RequestType:            schemas.ChatCompletionRequest,
+			Provider:               schemas.OpenAI,
+			OriginalModelRequested: "gpt-4o",
+			ResolvedModelUsed:      "gpt-4o",
+		},
+	}
+
+	if _, _, err := plugin.PostLLMHook(ctx, nil, bifrostErr); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), id)
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status != "error" {
+		t.Fatalf("expected status error after reconcile, got %q", row.Status)
+	}
+	if row.ErrorDetails == "" && row.ErrorDetailsParsed == nil {
+		t.Fatal("expected error details persisted on reconciled row")
+	}
+	if len(row.InputHistoryParsed) != 1 {
+		t.Fatalf("expected input history preserved through reconcile, got %d messages", len(row.InputHistoryParsed))
+	}
+}
+
+// fallbackSpyStore counts the DB-fallback probe (IsLogEntryPresent) so we can
+// assert the terminal-call guard prevents per-chunk DB hits.
+type fallbackSpyStore struct {
+	logstore.LogStore
+	presentCalls atomic.Int64
+}
+
+func (s *fallbackSpyStore) IsLogEntryPresent(ctx context.Context, id string) (bool, error) {
+	s.presentCalls.Add(1)
+	// Report absent so the fallback falls through to existing behavior; this test
+	// only cares about whether the probe is invoked.
+	return false, nil
+}
+
+// TestPostLLMHookNoDBProbeOnNonFinalChunk verifies that a non-final streaming
+// chunk with no in-memory pending does NOT probe the DB (avoiding the per-chunk
+// hammering that caused the original warning storm), while a terminal call does.
+func TestPostLLMHookNoDBProbeOnNonFinalChunk(t *testing.T) {
+	spy := &fallbackSpyStore{LogStore: newTestStore(t)}
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, spy, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	streamResult := &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.ChatCompletionStreamRequest,
+				Provider:    schemas.OpenAI,
+			},
+		},
+	}
+
+	// Non-final chunk: no StreamEndIndicator set => IsFinalChunk == false.
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-stream-nopending")
+	if _, _, err := plugin.PostLLMHook(ctx, streamResult, nil); err != nil {
+		t.Fatalf("PostLLMHook() non-final error = %v", err)
+	}
+	if got := spy.presentCalls.Load(); got != 0 {
+		t.Fatalf("expected no DB probe on non-final chunk, got %d calls", got)
+	}
+
+	// Final chunk: StreamEndIndicator set => terminal call => DB probe runs.
+	finalCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	finalCtx.SetValue(schemas.BifrostContextKeyRequestID, "req-stream-nopending")
+	finalCtx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	if _, _, err := plugin.PostLLMHook(finalCtx, streamResult, nil); err != nil {
+		t.Fatalf("PostLLMHook() final error = %v", err)
+	}
+	if got := spy.presentCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly one DB probe on the final chunk, got %d calls", got)
+	}
+}
+
+// slowStore wraps a LogStore and injects latency into the batched write paths so
+// inserts and updates back up in the writeQueue/batch — the worst case for the
+// evict→persist→reconcile ordering guarantee.
+type slowStore struct {
+	logstore.LogStore
+	delay time.Duration
+}
+
+func (s *slowStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	time.Sleep(s.delay)
+	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+func (s *slowStore) BatchUpdate(ctx context.Context, entries []*logstore.Log) error {
+	time.Sleep(s.delay)
+	return s.LogStore.BatchUpdate(ctx, entries)
+}
+
+// TestBulkEvictReconcileIntegritySQLite is the end-to-end stress test: a large
+// batch of requests is evicted (bulk partial-row inserts) and then finished (bulk
+// reconcile updates) against a deliberately slow store so the two write lanes back
+// up and interleave. It asserts that EVERY request ends up with a single row whose
+// input (from the partial) AND output (from the reconcile) are intact, the final
+// status is correct, and nothing was dropped — proving the ordering guarantee holds
+// under load on sqlite.
+func TestBulkEvictReconcileIntegritySQLite(t *testing.T) {
+	base := newTestStore(t)
+	slow := &slowStore{LogStore: base, delay: 3 * time.Millisecond}
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, slow, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	const N = 800
+	origTimestamp := time.Now().Add(-2 * time.Hour)
+	stale := time.Now().Add(-pendingLogTTL - time.Minute)
+
+	// Phase 1: seed N pending entries that are all past the idle TTL, then evict
+	// them in one sweep — this bulk-enqueues N partial "processing" inserts.
+	for i := 0; i < N; i++ {
+		id := fmt.Sprintf("bulk-%d", i)
+		content := "input-" + id
+		pending := &PendingLogData{
+			RequestID: id,
+			Timestamp: origTimestamp,
+			Status:    "processing",
+			CreatedAt: stale,
+			InitialData: &InitialLogData{
+				Object:   "chat.completion",
+				Provider: "openai",
+				Model:    "gpt-4o",
+				InputHistory: []schemas.ChatMessage{{
+					Role:    schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{ContentStr: &content},
+				}},
+			},
+		}
+		pending.LastActivity.Store(stale.UnixNano())
+		plugin.pendingLogsEntries.Store(id, pending)
+	}
+	plugin.cleanupStalePendingLogs()
+
+	// Phase 2: finish all N requests with no in-memory pending (the entries were
+	// just evicted) — this bulk-enqueues N reconcile updates while the inserts are
+	// still draining through the slow store.
+	finish := "stop"
+	for i := 0; i < N; i++ {
+		id := fmt.Sprintf("bulk-%d", i)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, id)
+		result := &schemas.BifrostResponse{
+			ChatResponse: &schemas.BifrostChatResponse{
+				Choices: []schemas.BifrostResponseChoice{{Index: 0, FinishReason: &finish}},
+				Usage:   &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+				ExtraFields: schemas.BifrostResponseExtraFields{
+					RequestType:            schemas.ChatCompletionRequest,
+					Provider:               schemas.OpenAI,
+					OriginalModelRequested: "gpt-4o",
+					ResolvedModelUsed:      "gpt-4o",
+				},
+			},
+		}
+		if _, _, err := plugin.PostLLMHook(ctx, result, nil); err != nil {
+			t.Fatalf("PostLLMHook(%s) error = %v", id, err)
+		}
+	}
+
+	// Phase 3: drain the queue fully.
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	// Phase 4: every request must have exactly one row with input + output intact.
+	for i := 0; i < N; i++ {
+		id := fmt.Sprintf("bulk-%d", i)
+		row, err := base.FindByID(context.Background(), id)
+		if err != nil {
+			t.Fatalf("FindByID(%s) error = %v (log lost)", id, err)
+		}
+		if row.Status != "success" {
+			t.Fatalf("%s: expected reconciled status success, got %q", id, row.Status)
+		}
+		if row.TotalTokens != 15 {
+			t.Fatalf("%s: expected output tokens 15, got %d", id, row.TotalTokens)
+		}
+		if len(row.InputHistoryParsed) != 1 {
+			t.Fatalf("%s: expected input preserved through reconcile, got %d messages", id, len(row.InputHistoryParsed))
+		}
+		if !row.Timestamp.Equal(origTimestamp.UTC()) {
+			t.Fatalf("%s: expected original timestamp preserved, got %v", id, row.Timestamp)
+		}
+	}
+	if dropped := plugin.droppedRequests.Load(); dropped != 0 {
+		t.Fatalf("expected 0 dropped requests, got %d", dropped)
+	}
+}
+
+// TestProcessBatchAppliesInsertsBeforeUpdates pins the ordering the reconcile
+// path relies on: within one batch the partial-row insert runs before the
+// update even when the update was queued first.
+func TestProcessBatchAppliesInsertsBeforeUpdates(t *testing.T) {
+	store := newTestStore(t)
+	plugin := &LoggerPlugin{ctx: context.Background(), store: store, logger: testLogger{}}
+
+	partial := buildInitialLogEntry(evictablePending("order-1", "input first"))
+	partial.CreatedAt = time.Now().UTC()
+	update := &logstore.Log{ID: "order-1", Status: "success", TotalTokens: 15}
+
+	if left := plugin.processBatch(context.Background(), []*writeQueueEntry{{logUpdate: update}, {log: partial}}); len(left) != 0 {
+		t.Fatalf("expected no unwritten entries, got %d", len(left))
+	}
+
+	row, err := store.FindByID(context.Background(), "order-1")
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status != "success" || row.TotalTokens != 15 {
+		t.Fatalf("expected update applied after insert, got status=%q tokens=%d", row.Status, row.TotalTokens)
+	}
+	if len(row.InputHistoryParsed) != 1 {
+		t.Fatalf("expected input from the insert preserved, got %d messages", len(row.InputHistoryParsed))
+	}
+}
+
+// TestReconcileLeavesPartialMetadataIntact guards the metadata column: the
+// stub has no request metadata, and a load-balancer attempt on the finishing
+// context must not replace what the partial row recorded.
+func TestReconcileLeavesPartialMetadataIntact(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	const id = "req-meta"
+	partial := buildInitialLogEntry(evictablePending(id, "input"))
+	partial.CreatedAt = time.Now().UTC()
+	partial.MetadataParsed = map[string]interface{}{"x": "y"}
+	if err := store.CreateIfNotExists(context.Background(), partial); err != nil {
+		t.Fatalf("seed error = %v", err)
+	}
+
+	ctx := evictionRequestCtx(id)
+	ctx.SetValue(schemas.BifrostContextKeyLoadBalancerAttempt, map[string]string{schemas.LoadBalancerMetadataPrefix + "node": "a"})
+	if _, _, err := plugin.PostLLMHook(ctx, evictionChatResult("late output"), nil); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), id)
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status != "success" {
+		t.Fatalf("expected reconciled status success, got %q", row.Status)
+	}
+	if got := row.MetadataParsed["x"]; got != "y" {
+		t.Fatalf("expected partial metadata preserved, got %v", row.MetadataParsed)
+	}
+}
+
+// TestReconcileKeepsInputContentSummary guards content_summary: an output-only
+// update must not regenerate the row's summary from the output alone.
+func TestReconcileKeepsInputContentSummary(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	const id = "req-summary"
+	seedProcessingRow(t, store, id, time.Now().Add(-time.Hour))
+	before, err := store.FindByID(context.Background(), id)
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if !strings.Contains(before.ContentSummary, "hello from input") {
+		t.Fatalf("expected input-derived summary on the partial row, got %q", before.ContentSummary)
+	}
+
+	if _, _, err := plugin.PostLLMHook(evictionRequestCtx(id), evictionChatResult("late output"), nil); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	after, err := store.FindByID(context.Background(), id)
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if after.Status != "success" || after.OutputMessage == "" {
+		t.Fatalf("expected reconciled output, got status=%q output=%q", after.Status, after.OutputMessage)
+	}
+	if after.ContentSummary != before.ContentSummary {
+		t.Fatalf("expected content summary unchanged %q, got %q", before.ContentSummary, after.ContentSummary)
+	}
+}
+
+// TestEvictionHonoursGlobalContentPolicy: with content logging disabled, the
+// partial row persisted at eviction carries no input and is marked hidden.
+func TestEvictionHonoursGlobalContentPolicy(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	plugin.pendingLogsEntries.Store("req-hidden", evictablePending("req-hidden", "secret input"))
+	plugin.cleanupStalePendingLogs()
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), "req-hidden")
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status != "processing" {
+		t.Fatalf("expected processing partial, got %q", row.Status)
+	}
+	if row.InputHistory != "" || len(row.InputHistoryParsed) != 0 {
+		t.Fatalf("expected no input persisted under disabled content logging, got %q", row.InputHistory)
+	}
+	if !row.ContentHidden {
+		t.Fatal("expected partial row marked content hidden")
+	}
+}
+
+// TestEvictionDropsProvisionalInput: input captured before the virtual key's
+// content decision was known is never persisted by eviction, even when the
+// global policy allows content.
+func TestEvictionDropsProvisionalInput(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	pending := evictablePending("req-provisional", "undecided input")
+	pending.ProvisionalInput = true
+	plugin.pendingLogsEntries.Store("req-provisional", pending)
+	plugin.cleanupStalePendingLogs()
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), "req-provisional")
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.InputHistory != "" || len(row.InputHistoryParsed) != 0 {
+		t.Fatalf("expected provisional input dropped at eviction, got %q", row.InputHistory)
+	}
+	if row.ContentHidden {
+		t.Fatal("expected row visible under the global policy")
+	}
+}
+
+// TestReconcileCallbackReceivesFullRow: subscribers get the full row, not the
+// output-only update entry.
+func TestReconcileCallbackReceivesFullRow(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	const id = "req-callback"
+	seedProcessingRow(t, store, id, time.Now().Add(-time.Hour))
+
+	got := make(chan *logstore.Log, 1)
+	unsubscribe := plugin.SubscribeLogCallback(func(_ context.Context, entry *logstore.Log) {
+		select {
+		case got <- entry:
+		default:
+		}
+	})
+	defer unsubscribe()
+
+	if _, _, err := plugin.PostLLMHook(evictionRequestCtx(id), evictionChatResult("late output"), nil); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	select {
+	case entry := <-got:
+		if entry.ID != id || entry.Provider != "openai" || entry.Model != "gpt-4o" || entry.Timestamp.IsZero() {
+			t.Fatalf("expected full row in callback, got id=%q provider=%q model=%q ts=%v", entry.ID, entry.Provider, entry.Model, entry.Timestamp)
+		}
+		if entry.Status != "success" || len(entry.InputHistoryParsed) != 1 {
+			t.Fatalf("expected reconciled row with input, got status=%q messages=%d", entry.Status, len(entry.InputHistoryParsed))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the reconcile callback")
+	}
+}
+
+// TestEvictedPartialMarkerExpires: stale markers are pruned, and a finish after
+// that still reconciles through the DB probe while the row exists.
+func TestEvictedPartialMarkerExpires(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	plugin.evictedPartials.Store("req-old", time.Now().Add(-pendingLogTTL-time.Minute))
+	plugin.evictedPartials.Store("req-fresh", time.Now())
+	plugin.cleanupStalePendingLogs()
+	if _, ok := plugin.evictedPartials.Load("req-old"); ok {
+		t.Fatal("expected stale marker pruned")
+	}
+	if _, ok := plugin.evictedPartials.Load("req-fresh"); !ok {
+		t.Fatal("expected fresh marker kept")
+	}
+
+	seedProcessingRow(t, store, "req-old", time.Now().Add(-time.Hour))
+	if _, _, err := plugin.PostLLMHook(evictionRequestCtx("req-old"), evictionChatResult("late output"), nil); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	row, err := store.FindByID(context.Background(), "req-old")
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status != "success" {
+		t.Fatalf("expected reconcile via DB probe after marker expiry, got %q", row.Status)
+	}
+}
+
+// TestPersistCompletedEntryBypassesInject: with a live trace on the context the
+// normal path parks entries for Inject; a reconcile must write directly, since
+// Inject re-enqueues as an insert that would no-op against the partial row.
+func TestPersistCompletedEntryBypassesInject(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	const id = "req-traced"
+	seedProcessingRow(t, store, id, time.Now().Add(-time.Hour))
+
+	ctx := evictionRequestCtx(id)
+	ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
+	if _, _, err := plugin.PostLLMHook(ctx, evictionChatResult("late output"), nil); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+	if _, parked := plugin.pendingLogsToInject.Load("trace-1"); parked {
+		t.Fatal("expected reconcile to bypass the Inject parking slot")
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	row, err := store.FindByID(context.Background(), id)
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status != "success" || row.TotalTokens != 15 {
+		t.Fatalf("expected output reconciled despite live trace, got status=%q tokens=%d", row.Status, row.TotalTokens)
+	}
+}
+
+// TestEnqueueLogUpdateDropsWhenQueueFull: a full write queue drops the update
+// and counts it, never blocking the request goroutine.
+func TestEnqueueLogUpdateDropsWhenQueueFull(t *testing.T) {
+	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 1)}
+	plugin.writeQueue <- &writeQueueEntry{}
+
+	plugin.enqueueLogUpdate(&logstore.Log{ID: "req-full"}, nil)
+
+	if got := plugin.droppedRequests.Load(); got != 1 {
+		t.Fatalf("expected 1 dropped request, got %d", got)
+	}
+	if len(plugin.writeQueue) != 1 {
+		t.Fatalf("expected queue untouched, got %d entries", len(plugin.writeQueue))
+	}
+}
+
+// TestEvictionPersistsRequestMetadata: the partial row must carry the request
+// metadata captured in PreLLMHook (logging headers, isAsyncRequest); the
+// reconcile deliberately writes none, so eviction is its only source.
+func TestEvictionPersistsRequestMetadata(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	pending := evictablePending("req-meta-evict", "input")
+	pending.InitialData.Metadata = map[string]any{"x-team": "payments", "isAsyncRequest": true}
+	plugin.pendingLogsEntries.Store("req-meta-evict", pending)
+	plugin.cleanupStalePendingLogs()
+
+	if _, _, err := plugin.PostLLMHook(evictionRequestCtx("req-meta-evict"), evictionChatResult("late"), nil); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), "req-meta-evict")
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status != "success" {
+		t.Fatalf("expected reconciled status success, got %q", row.Status)
+	}
+	if got := row.MetadataParsed["x-team"]; got != "payments" {
+		t.Fatalf("expected request metadata preserved through eviction and reconcile, got %v", row.MetadataParsed)
+	}
+	if got, _ := row.MetadataParsed["isAsyncRequest"].(bool); !got {
+		t.Fatalf("expected isAsyncRequest preserved, got %v", row.MetadataParsed)
+	}
+}
+
+// staleReadStore returns rows without their output, like a hybrid store whose
+// stored object has not yet received the reconcile's merge upload.
+type staleReadStore struct {
+	logstore.LogStore
+}
+
+func (s *staleReadStore) FindByID(ctx context.Context, id string) (*logstore.Log, error) {
+	row, err := s.LogStore.FindByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	row.OutputMessage = ""
+	row.OutputMessageParsed = nil
+	return row, nil
+}
+
+// TestReconcileCallbackCarriesWrittenOutput: subscribers must see the completed
+// response even when the re-read row's offloaded content lags behind the update.
+func TestReconcileCallbackCarriesWrittenOutput(t *testing.T) {
+	base := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, &staleReadStore{LogStore: base}, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	seedProcessingRow(t, base, "req-stale-cb", time.Now().Add(-time.Hour))
+
+	got := make(chan *logstore.Log, 1)
+	defer plugin.SubscribeLogCallback(func(_ context.Context, entry *logstore.Log) {
+		select {
+		case got <- entry:
+		default:
+		}
+	})()
+
+	if _, _, err := plugin.PostLLMHook(evictionRequestCtx("req-stale-cb"), evictionChatResult("the late answer"), nil); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	select {
+	case entry := <-got:
+		if !strings.Contains(entry.OutputMessage, "the late answer") {
+			t.Fatalf("expected the written output on the notified row, got %q", entry.OutputMessage)
+		}
+		if entry.OutputMessageParsed == nil || entry.OutputMessageParsed.Content == nil || entry.OutputMessageParsed.Content.ContentStr == nil || *entry.OutputMessageParsed.Content.ContentStr != "the late answer" {
+			t.Fatalf("expected parsed output on the notified row, got %+v", entry.OutputMessageParsed)
+		}
+		if len(entry.InputHistoryParsed) != 1 || entry.Provider != "openai" {
+			t.Fatalf("expected the re-read input and identity kept, got %d messages provider=%q", len(entry.InputHistoryParsed), entry.Provider)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the reconcile callback")
+	}
+}
+
+// TestReconcileAppliesFinalVisibility: the partial row is saved with the policy
+// known at eviction (hidden here), and the virtual key's decision arriving at
+// completion allows content. The reconcile must be able to write that final
+// "visible" decision, not only flip a row to hidden.
+func TestReconcileAppliesFinalVisibility(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	pending := evictablePending("req-visible-late", "input")
+	pending.ContentPolicy = &contentPolicy{storeContent: true, hidden: true}
+	plugin.pendingLogsEntries.Store("req-visible-late", pending)
+	plugin.cleanupStalePendingLogs()
+
+	ctx := evictionRequestCtx("req-visible-late")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceDisableContentLogging, false)
+	if _, _, err := plugin.PostLLMHook(ctx, evictionChatResult("allowed answer"), nil); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), "req-visible-late")
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status != "success" {
+		t.Fatalf("expected reconciled status success, got %q", row.Status)
+	}
+	if row.ContentHidden {
+		t.Fatal("expected the completion's visible decision applied to the row")
+	}
+}
+
+// TestProcessBatchOmitsBinaryBodies pins that body columns holding binary data
+// (an audio passthrough response, a multipart upload, a Bedrock event stream)
+// are stored as a size placeholder instead of raw bytes, and that a text
+// preview cut inside a multi-byte character keeps its text with the partial
+// character dropped. Raw NUL bytes and invalid UTF-8 are what Postgres rejects
+// with SQLSTATE 22021, failing the whole batch INSERT. The rows go through the
+// enqueue path, which is where the writer prepares them.
+func TestProcessBatchOmitsBinaryBodies(t *testing.T) {
+	store := newTestStore(t)
+	plugin := &LoggerPlugin{ctx: context.Background(), store: store, logger: testLogger{},
+		writeQueue: make(chan *writeQueueEntry, 2), writerConfig: (&logstore.WriterConfig{}).WithDefaults()}
+
+	audio := "ID3\x03\x00\x00\x00\x00\xff\xfb\x90"
+	multipart := "--b\r\nContent-Type: audio/wav\r\n\r\nRIFF\x24\x00\x00\x00WAVE\r\n--b--"
+	cutPreview := `{"text":"caf` + "\xc3"
+	eventStream := "\x00\x00\x00\x8a\x00\x00\x00\x52event"
+
+	insert := &logstore.Log{ID: "binary-insert", Timestamp: time.Now().UTC(), CreatedAt: time.Now().UTC(), Provider: "openai", Model: "whisper-1", Status: "success", Object: "audio.transcription",
+		RawRequest: multipart, RawResponse: cutPreview, PassthroughRequestBody: `{"ok":true}`, PassthroughResponseBody: audio}
+	update := &logstore.Log{ID: "binary-insert", RawResponse: eventStream}
+
+	if !plugin.tryEnqueueLogEntry(insert, nil) {
+		t.Fatal("expected the insert to be queued")
+	}
+	plugin.enqueueLogUpdate(update, nil)
+	if left := plugin.processBatch(context.Background(), []*writeQueueEntry{<-plugin.writeQueue, <-plugin.writeQueue}); len(left) != 0 {
+		t.Fatalf("expected no unwritten entries, got %d", len(left))
+	}
+	row, err := store.FindByID(context.Background(), "binary-insert")
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if want := fmt.Sprintf("<binary content omitted: %d bytes>", len(audio)); row.PassthroughResponseBody != want {
+		t.Errorf("passthrough_response_body = %q, want %q", row.PassthroughResponseBody, want)
+	}
+	if want := fmt.Sprintf("<binary content omitted: %d bytes>", len(multipart)); row.RawRequest != want {
+		t.Errorf("raw_request = %q, want %q", row.RawRequest, want)
+	}
+	if want := fmt.Sprintf("<binary content omitted: %d bytes>", len(eventStream)); row.RawResponse != want {
+		t.Errorf("raw_response after update = %q, want %q", row.RawResponse, want)
+	}
+	if row.PassthroughRequestBody != `{"ok":true}` {
+		t.Errorf("text passthrough_request_body changed: %q", row.PassthroughRequestBody)
+	}
+}
+
+// TestOmitBinaryBody pins the text/binary decision.
+func TestOmitBinaryBody(t *testing.T) {
+	for _, c := range []struct{ name, in, want string }{
+		{"empty", "", ""},
+		{"json", `{"a":"b"}`, `{"a":"b"}`},
+		{"multibyte_text", "café ☕", "café ☕"},
+		{"preview_cut_mid_rune", "caf\xc3", "caf"},
+		{"preview_cut_mid_4byte_rune", "a\xf0\x9f\x98", "a"},
+		{"nul_byte", "a\x00b", "<binary content omitted: 3 bytes>"},
+		{"invalid_byte", "a\xffb", "<binary content omitted: 3 bytes>"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := omitBinaryBody(c.in); got != c.want {
+				t.Fatalf("omitBinaryBody(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// deferredGuardrailRow builds a row through storeOrEnqueueEntry for a request
+// whose output-monitor guardrail result is still pending. The request already
+// carries input-phase guardrail state, which the result must supersede.
+func deferredGuardrailRow(t *testing.T, plugin *LoggerPlugin) (*logstore.Log, *schemas.DeferredGuardrailResult) {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	deferred := schemas.NewDeferredGuardrailResult()
+	ctx.SetValue(schemas.BifrostContextKeyDeferredGuardrail, deferred)
+	schemas.SetRedactionDataOnContext(ctx, schemas.RedactionData{
+		ReversibleMappings: schemas.RedactionMapsByPhase{Input: map[string]string{"[EMAIL_1]": "alex@example.com"}},
+	})
+	entry := &logstore.Log{
+		ID:                   "req-monitor",
+		GuardrailDebugParsed: &schemas.BifrostGuardrailMetadata{Detections: []schemas.BifrostGuardrailDetection{{Phase: "input"}}},
+	}
+	plugin.storeOrEnqueueEntry(ctx, entry, nil)
+	return entry, deferred
+}
+
+// monitorGuardrailResult is a complete request guardrail state: the input
+// detection and mapping plus what the output-monitor evaluation added.
+func monitorGuardrailResult() (*schemas.BifrostGuardrailMetadata, schemas.RedactionData) {
+	metadata := &schemas.BifrostGuardrailMetadata{Detections: []schemas.BifrostGuardrailDetection{{Phase: "input"}, {Phase: "output", RuleName: "monitor"}}}
+	redaction := schemas.RedactionData{ReversibleMappings: schemas.RedactionMapsByPhase{
+		Input:  map[string]string{"[EMAIL_1]": "alex@example.com"},
+		Output: map[string]string{"[EMAIL_2]": "sam@example.com"},
+	}}
+	return metadata, redaction
+}
+
+// TestDeferredGuardrailRowWaitsForResult verifies a row with a pending
+// output-monitor result reaches the writer only once the result lands, carrying
+// the result's guardrail metadata and redaction data in place of what it was
+// built with.
+func TestDeferredGuardrailRowWaitsForResult(t *testing.T) {
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+	_, deferred := deferredGuardrailRow(t, plugin)
+	if len(plugin.writeQueue) != 0 {
+		t.Fatal("row was written before its guardrail result landed")
+	}
+
+	metadata, redaction := monitorGuardrailResult()
+	deferred.Complete(metadata, redaction, nil)
+	if len(plugin.writeQueue) != 1 {
+		t.Fatalf("expected the row to be written once after the result, got %d writes", len(plugin.writeQueue))
+	}
+	written := (<-plugin.writeQueue).log
+	if written.DeferredGuardrail != nil {
+		t.Fatal("written row still references the pending result")
+	}
+	// Queued rows are serialized and drop their parsed fields; read the guardrail
+	// result back from its column.
+	if err := written.DeserializeFields(); err != nil {
+		t.Fatalf("DeserializeFields() error = %v", err)
+	}
+	if written.GuardrailDebugParsed == nil || len(written.GuardrailDebugParsed.Detections) != 2 {
+		t.Fatalf("expected input and output detections, got %+v", written.GuardrailDebugParsed.Detections)
+	}
+	if written.RedactionData == nil || written.RedactionData.ReversibleMappings.Output["[EMAIL_2]"] != "sam@example.com" ||
+		written.RedactionData.ReversibleMappings.Input["[EMAIL_1]"] != "alex@example.com" {
+		t.Fatalf("expected the result's input and output mappings, got %+v", written.RedactionData)
+	}
+}
+
+// TestDeferredGuardrailRowAppendsMonitorPluginLogs verifies the evaluation's
+// plugin log lines land on the row after the request's own, under the same
+// plugin group, and that a row with no request plugin logs still gets them.
+func TestDeferredGuardrailRowAppendsMonitorPluginLogs(t *testing.T) {
+	monitorLogs := []schemas.PluginLogEntry{{PluginName: "guardrails", Level: schemas.LogLevelInfo, Message: "[output-monitor] completed", Timestamp: 2}}
+	for name, requestLogs := range map[string][]schemas.PluginLogEntry{
+		"with request logs": {{PluginName: "guardrails", Level: schemas.LogLevelInfo, Message: "[input] evaluated", Timestamp: 1}},
+		"without":           nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			deferred := schemas.NewDeferredGuardrailResult()
+			ctx.SetValue(schemas.BifrostContextKeyDeferredGuardrail, deferred)
+			plugin.storeOrEnqueueEntry(ctx, &logstore.Log{ID: "req-monitor-logs", PluginLogs: serializePluginLogs(requestLogs)}, nil)
+
+			metadata, redaction := monitorGuardrailResult()
+			deferred.Complete(metadata, redaction, monitorLogs)
+			written := (<-plugin.writeQueue).log
+			var grouped map[string][]schemas.PluginLogEntry
+			if err := json.Unmarshal([]byte(written.PluginLogs), &grouped); err != nil {
+				t.Fatalf("plugin logs are not valid JSON: %q", written.PluginLogs)
+			}
+			want := append(append([]schemas.PluginLogEntry{}, requestLogs...), monitorLogs...)
+			if !reflect.DeepEqual(grouped["guardrails"], want) {
+				t.Fatalf("expected request lines then monitor lines %+v, got %+v", want, grouped["guardrails"])
+			}
+		})
+	}
+}
+
+// TestDeferredGuardrailRowWrittenDuringShutdown verifies a held row whose result
+// lands after Cleanup has stopped new producers is still written, and that the
+// shutdown release writes a still-held row even though the writer is closing.
+func TestDeferredGuardrailRowWrittenDuringShutdown(t *testing.T) {
+	t.Run("result lands while closing", func(t *testing.T) {
+		plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+		_, deferred := deferredGuardrailRow(t, plugin)
+		plugin.closed.Store(true)
+		metadata, redaction := monitorGuardrailResult()
+		deferred.Complete(metadata, redaction, nil)
+		if len(plugin.writeQueue) != 1 {
+			t.Fatalf("expected the held row to be written after closing, got %d writes", len(plugin.writeQueue))
+		}
+	})
+	t.Run("release while closing", func(t *testing.T) {
+		plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+		deferredGuardrailRow(t, plugin)
+		plugin.closed.Store(true)
+		plugin.releaseHeldGuardrailRows()
+		if len(plugin.writeQueue) != 1 {
+			t.Fatalf("expected the release to write the held row after closing, got %d writes", len(plugin.writeQueue))
+		}
+	})
+}
+
+// TestDeferredGuardrailHiddenRowGetsNoRedactionData verifies the result follows
+// the row's content policy: a row whose content is hidden carries no mappings.
+func TestDeferredGuardrailHiddenRowGetsNoRedactionData(t *testing.T) {
+	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2), live: livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true})}
+	_, deferred := deferredGuardrailRow(t, plugin)
+
+	metadata, redaction := monitorGuardrailResult()
+	deferred.Complete(metadata, redaction, nil)
+	written := (<-plugin.writeQueue).log
+	if written.RedactionData != nil {
+		t.Fatalf("hidden row must not carry redaction mappings, got %+v", written.RedactionData)
+	}
+	if err := written.DeserializeFields(); err != nil {
+		t.Fatalf("DeserializeFields() error = %v", err)
+	}
+	if written.GuardrailDebugParsed == nil || len(written.GuardrailDebugParsed.Detections) != 2 {
+		t.Fatalf("detections are recorded regardless of content policy, got %+v", written.GuardrailDebugParsed.Detections)
+	}
+}
+
+// TestReleaseHeldGuardrailRowsWritesRowOnce verifies shutdown writes a held row
+// as it was built and a result landing afterwards does not write it again.
+func TestReleaseHeldGuardrailRowsWritesRowOnce(t *testing.T) {
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+	entry, deferred := deferredGuardrailRow(t, plugin)
+
+	plugin.releaseHeldGuardrailRows()
+	if len(plugin.writeQueue) != 1 {
+		t.Fatalf("expected the held row to be written on release, got %d writes", len(plugin.writeQueue))
+	}
+	metadata, redaction := monitorGuardrailResult()
+	deferred.Complete(metadata, redaction, nil)
+	if len(plugin.writeQueue) != 1 {
+		t.Fatalf("a result after release must not write the row again, got %d writes", len(plugin.writeQueue))
+	}
+	written := (<-plugin.writeQueue).log
+	if err := written.DeserializeFields(); err != nil {
+		t.Fatalf("DeserializeFields() error = %v", err)
+	}
+	if written != entry || written.GuardrailDebugParsed == nil || len(written.GuardrailDebugParsed.Detections) != 1 {
+		t.Fatalf("released row must be written as built, got %+v", written.GuardrailDebugParsed)
+	}
+}
+
+// relayPendingForEviction stores a stale pending relay entry the way PreRelayHook builds one.
+func relayPendingForEviction(t *testing.T, plugin *LoggerPlugin, requestID string, idle time.Duration) *pendingRelayLog {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
+	ctx.SetValue(schemas.BifrostContextKeySessionID, "sess-1")
+	ctx.SetValue(schemas.BifrostContextKeyParentRequestID, "parent-1")
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"x-bf-agent-correlation-id": "agent-1"})
+	_, _, err := plugin.PreRelayHook(ctx, &schemas.BifrostRelayRequest{
+		RelayName: "tavily", Method: "POST", Path: "/search", RawQuery: "q=private", RoutePath: "/search", Billable: true, Streams: true, Body: []byte(`{"query":"x"}`),
+	})
+	if err != nil {
+		t.Fatalf("PreRelayHook() error = %v", err)
+	}
+	val, ok := plugin.pendingEndpointLogs.Load(requestID)
+	if !ok {
+		t.Fatal("expected a pending relay entry")
+	}
+	pending := val.(*pendingRelayLog)
+	stale := time.Now().Add(-idle)
+	pending.entry.Timestamp = stale
+	pending.lastActivity.Store(stale.UnixNano())
+	return pending
+}
+
+// TestCleanupStalePendingPersistsRelayPartialRow pins the relay half of the eviction: an idle
+// pending relay entry is written as a processing row that keeps its request side, as an LLM
+// entry is, instead of being dropped.
+func TestCleanupStalePendingPersistsRelayPartialRow(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	pending := relayPendingForEviction(t, plugin, "relay-evicted", pendingLogTTL+time.Minute)
+
+	plugin.cleanupStalePendingLogs()
+	if _, ok := plugin.pendingEndpointLogs.Load("relay-evicted"); ok {
+		t.Fatal("expected the stale pending relay entry to be taken")
+	}
+	if _, ok := plugin.evictedRelayPartials.Load("relay-evicted"); !ok {
+		t.Fatal("expected an eviction marker for the request")
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	row, err := store.FindRelayLog(context.Background(), pending.entry.ID)
+	if err != nil {
+		t.Fatalf("FindRelayLog() error = %v", err)
+	}
+	if row.Status != "processing" {
+		t.Fatalf("expected status processing, got %q", row.Status)
+	}
+	if row.RoutePath != "/search" || !row.Billable || row.Path != "/search?q=private" {
+		t.Fatalf("expected the request side preserved, got route=%q billable=%v path=%q", row.RoutePath, row.Billable, row.Path)
+	}
+	if row.RequestBody == nil || *row.RequestBody != `{"query":"x"}` {
+		t.Fatal("expected the captured request body preserved")
+	}
+	// The correlation is captured at the pre-hook, as an LLM partial row carries it.
+	if row.SessionID == nil || *row.SessionID != "sess-1" || row.ParentRequestID == nil || *row.ParentRequestID != "parent-1" || row.AgentCorrelationID == nil || *row.AgentCorrelationID != "agent-1" {
+		t.Fatalf("expected the correlation on the partial row, got session=%v parent=%v agent=%v", row.SessionID, row.ParentRequestID, row.AgentCorrelationID)
+	}
+	if row.CreatedAt.Before(time.Now().Add(-5 * time.Minute)) {
+		t.Fatalf("expected CreatedAt reset to ~now so the flush window restarts, got %v", row.CreatedAt)
+	}
+}
+
+// TestRelayStreamActivityKeepsPendingEntry pins that a stream still forwarding chunks is never
+// reaped: core/relay refreshes the activity slot the sweep reads.
+func TestRelayStreamActivityKeepsPendingEntry(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	pending := relayPendingForEviction(t, plugin, "relay-live", pendingLogTTL+time.Hour)
+	pending.lastActivity.Store(time.Now().UnixNano()) // a chunk just went by
+	plugin.cleanupStalePendingLogs()
+	if _, ok := plugin.pendingEndpointLogs.Load("relay-live"); !ok {
+		t.Fatal("a stream with recent activity must keep its pending entry")
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+}
+
+// TestRelayEvictionWithoutQueuedPartialKeepsPendingEntry pins that a full write queue keeps the
+// entry for the next sweep instead of losing it, as the LLM eviction does.
+func TestRelayEvictionWithoutQueuedPartialKeepsPendingEntry(t *testing.T) {
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry)}
+	pending := relayPendingForEviction(t, plugin, "relay-full", pendingLogTTL+time.Minute)
+	plugin.cleanupStalePendingLogs()
+	val, ok := plugin.pendingEndpointLogs.Load("relay-full")
+	if !ok {
+		t.Fatal("expected the pending entry kept when nothing was persisted")
+	}
+	if val.(*pendingRelayLog) != pending || pending.evictionAttempts != 1 {
+		t.Fatalf("expected the same entry with one attempt recorded, got attempts=%d", pending.evictionAttempts)
+	}
+	if _, marked := plugin.evictedRelayPartials.Load("relay-full"); marked {
+		t.Fatal("no marker may exist for a partial that was not queued")
+	}
+}
+
+// TestPostRelayHookReconcilesEvictedPartialRow pins the finish half: a reply whose pending entry
+// was evicted updates the persisted processing row instead of inserting a bare second row, so the
+// request side and the outcome end up on one row.
+func TestPostRelayHookReconcilesEvictedPartialRow(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	pending := relayPendingForEviction(t, plugin, "relay-late", pendingLogTTL+time.Minute)
+	plugin.cleanupStalePendingLogs()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "relay-late")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, "prod")
+	_, _, err = plugin.PostRelayHook(ctx, &schemas.BifrostRelayResponse{
+		StatusCode: 200, Latency: 120, BytesOut: 42, Streamed: true, Body: []byte(`{"ok":true}`),
+		Usage: &schemas.RelayUsage{Cost: 0.033, Units: schemas.Ptr(4.0), BilledUnits: schemas.Ptr(4.0)},
+	}, nil)
+	if err != nil {
+		t.Fatalf("PostRelayHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	page, err := store.SearchRelayLogs(context.Background(), logstore.RelayLogFilters{RequestID: "relay-late"}, logstore.PaginationOptions{Limit: 10})
+	if err != nil {
+		t.Fatalf("SearchRelayLogs() error = %v", err)
+	}
+	if len(page.Logs) != 1 {
+		t.Fatalf("expected one row for the request, got %d", len(page.Logs))
+	}
+	row := page.Logs[0]
+	if row.ID != pending.entry.ID {
+		t.Fatalf("expected the partial row reconciled, got a different row %s", row.ID)
+	}
+	if row.Status != "success" || row.StatusCode != 200 || row.Path != "/search?q=private" || row.RoutePath != "/search" {
+		t.Fatalf("expected the outcome on the partial row with its request side intact, got status=%q code=%d path=%q route=%q", row.Status, row.StatusCode, row.Path, row.RoutePath)
+	}
+	if row.Cost == nil || *row.Cost != 0.033 || row.VirtualKeyID == nil || *row.VirtualKeyID != "vk-1" {
+		t.Fatal("expected cost and attribution on the reconciled row")
+	}
+	if row.ResponseBody == nil || *row.ResponseBody != `{"ok":true}` || row.RequestBody == nil {
+		t.Fatal("expected both bodies on the reconciled row")
+	}
+	if _, marked := plugin.evictedRelayPartials.Load("relay-late"); marked {
+		t.Fatal("the marker is consumed by the finish")
+	}
+}
+
+// TestInjectReconcilesEvictedRelayRow pins that a reconciled row parked for its trace is still
+// written as an update once the trace ends, with the backfilled latency, never as a second row.
+func TestInjectReconcilesEvictedRelayRow(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	pending := relayPendingForEviction(t, plugin, "relay-traced", pendingLogTTL+time.Minute)
+	plugin.cleanupStalePendingLogs()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "relay-traced")
+	ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-relay")
+	_, _, err = plugin.PostRelayHook(ctx, &schemas.BifrostRelayResponse{StatusCode: 200, Latency: 120}, nil)
+	if err != nil {
+		t.Fatalf("PostRelayHook() error = %v", err)
+	}
+	if _, parked := plugin.pendingRelayLogsToInject.Load("trace-relay"); !parked {
+		t.Fatal("expected the reconcile parked for the trace")
+	}
+	plugin.injectRelayEntries(&schemas.Trace{RootSpan: &schemas.Span{Attributes: map[string]any{
+		schemas.AttrBifrostUpstreamDurationMs: 90.0, schemas.AttrBifrostOverheadDurationMs: 10.0,
+	}}}, "trace-relay")
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	page, err := store.SearchRelayLogs(context.Background(), logstore.RelayLogFilters{RequestID: "relay-traced"}, logstore.PaginationOptions{Limit: 10})
+	if err != nil {
+		t.Fatalf("SearchRelayLogs() error = %v", err)
+	}
+	if len(page.Logs) != 1 || page.Logs[0].ID != pending.entry.ID {
+		t.Fatalf("expected the partial row alone, got %d rows", len(page.Logs))
+	}
+	if page.Logs[0].UpstreamLatency == nil || *page.Logs[0].UpstreamLatency != 90 || page.Logs[0].Status != "success" {
+		t.Fatalf("expected the trace's upstream figure on the reconciled row, got %+v", page.Logs[0])
+	}
+}
+
+// TestPostRelayHookReconcilesEvictedPartialRowError pins the reply-less finish: an upstream failure
+// after eviction reconciles onto the partial row and keeps what only the partial knew (streamed,
+// route, relay name), as a one-shot row for the same call would carry them.
+func TestPostRelayHookReconcilesEvictedPartialRowError(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	pending := relayPendingForEviction(t, plugin, "relay-late-err", pendingLogTTL+time.Minute)
+	plugin.cleanupStalePendingLogs()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "relay-late-err")
+	_, _, err = plugin.PostRelayHook(ctx, nil, &schemas.BifrostError{StatusCode: schemas.Ptr(502), Error: &schemas.ErrorField{Message: "connection refused"}, ExtraFields: schemas.BifrostErrorExtraFields{Latency: 30}})
+	if err != nil {
+		t.Fatalf("PostRelayHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	row, err := store.FindRelayLog(context.Background(), pending.entry.ID)
+	if err != nil {
+		t.Fatalf("FindRelayLog() error = %v", err)
+	}
+	if row.Status != "error" || row.StatusCode != 502 {
+		t.Fatalf("expected the error on the partial row, got status=%q code=%d", row.Status, row.StatusCode)
+	}
+	if !row.Streamed || row.RoutePath != "/search" || row.RelayName != "tavily" {
+		t.Fatalf("expected streamed, route and relay kept from the partial, got streamed=%v route=%q relay=%q", row.Streamed, row.RoutePath, row.RelayName)
+	}
+	if row.ErrorDetailsParsed == nil || row.ErrorDetailsParsed.Error.Message != "connection refused" {
+		t.Fatal("expected the error details on the reconciled row")
+	}
+}
+
+// TestRelayEvictionRetryLeavesPendingEntryIntact pins that a sweep whose partial could not be
+// queued does not damage the entry it keeps: a later finish still writes the captured body.
+func TestRelayEvictionRetryLeavesPendingEntryIntact(t *testing.T) {
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), ctx: context.Background(), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry)}
+	pending := relayPendingForEviction(t, plugin, "relay-intact", pendingLogTTL+time.Minute)
+	plugin.cleanupStalePendingLogs()
+	if pending.entry.RequestBody == nil || pending.entry.Status != "processing" && pending.entry.Status != logStatusProcessing {
+		t.Fatal("the pending entry must keep its captured body after a failed eviction")
+	}
+	if pending.entry.Path != "/search?q=private" {
+		t.Fatalf("the pending entry's path must be untouched, got %q", pending.entry.Path)
+	}
+	if !pending.entry.CreatedAt.IsZero() {
+		t.Fatal("CreatedAt must not be reset on the kept entry")
+	}
+}
+
+// TestQueuedLogIsSerializedAndReleased pins that a queued row carries its payload
+// in the serialized columns rather than the parsed fields, that the queue counts
+// its real size, and that the store still writes the same content.
+func TestQueuedLogIsSerializedAndReleased(t *testing.T) {
+	store := newTestStore(t)
+	plugin := &LoggerPlugin{ctx: context.Background(), store: store, logger: testLogger{},
+		writeQueue: make(chan *writeQueueEntry, 1), writerConfig: (&logstore.WriterConfig{}).WithDefaults()}
+	content := "hello from the write queue"
+	entry := &logstore.Log{ID: "serialized-row", Timestamp: time.Now().UTC(), Provider: "openai", Model: "gpt-4o", Status: "success", Object: "chat.completion",
+		InputHistoryParsed: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &content}}}}
+
+	if !plugin.tryEnqueueLogEntry(entry, nil) {
+		t.Fatal("expected the row to be queued")
+	}
+	queued := <-plugin.writeQueue
+	if queued.log.InputHistoryParsed != nil {
+		t.Fatal("expected the parsed input released once the row was queued")
+	}
+	if !strings.Contains(queued.log.InputHistory, content) {
+		t.Fatalf("expected the serialized input to hold the content, got %q", queued.log.InputHistory)
+	}
+	if want := int64(estimateLogEntrySize(queued.log)); queued.queuedBytes != want || plugin.queuedLogBytes.Load() != want {
+		t.Fatalf("queuedBytes = %d, queuedLogBytes = %d, want both %d", queued.queuedBytes, plugin.queuedLogBytes.Load(), want)
+	}
+
+	if left := plugin.processBatch(context.Background(), []*writeQueueEntry{queued}); len(left) != 0 {
+		t.Fatalf("expected no unwritten entries, got %d", len(left))
+	}
+	row, err := store.FindByID(context.Background(), "serialized-row")
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if len(row.InputHistoryParsed) != 1 || row.InputHistoryParsed[0].Content == nil || row.InputHistoryParsed[0].Content.ContentStr == nil || *row.InputHistoryParsed[0].Content.ContentStr != content {
+		t.Fatalf("expected the stored input to round-trip, got %+v", row.InputHistoryParsed)
+	}
+}
+
+// TestWriteQueueCapsQueuedBytes pins that the bytes of queued rows are capped at
+// max_batch_bytes, so a burst of large rows is dropped instead of piling up in
+// memory, and that a single row larger than the cap is still accepted when the
+// queue holds nothing else.
+func TestWriteQueueCapsQueuedBytes(t *testing.T) {
+	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 10), writerConfig: logstore.WriterConfig{MaxBatchBytes: 8 * 1024}}
+	row := func(id string, size int) *logstore.Log {
+		return &logstore.Log{ID: id, RawRequest: strings.Repeat("x", size)}
+	}
+
+	if !plugin.tryEnqueueLogEntry(row("a", 5000), nil) {
+		t.Fatal("expected the first row, under the cap, to be queued")
+	}
+	first := plugin.queuedLogBytes.Load()
+	if plugin.tryEnqueueLogEntry(row("b", 5000), nil) {
+		t.Fatal("expected the second row to be refused: together the rows exceed max_batch_bytes")
+	}
+	if got := plugin.queuedLogBytes.Load(); got != first {
+		t.Fatalf("queuedLogBytes = %d after a refused row, want %d", got, first)
+	}
+
+	// The batch writer takes the first row, which frees its bytes.
+	taken := <-plugin.writeQueue
+	plugin.queuedLogBytes.Add(-taken.queuedBytes)
+	if !plugin.tryEnqueueLogEntry(row("c", 20000), nil) {
+		t.Fatal("expected a row larger than the cap to be queued when nothing else is")
+	}
+	if plugin.tryEnqueueLogEntry(row("d", 10), nil) {
+		t.Fatal("expected a row behind an oversized one to be refused until it is taken")
+	}
+}
+
+// chunkRecordingStore records the row count of every BatchCreateIfNotExists call.
+type chunkRecordingStore struct {
+	logstore.LogStore
+	calls []int
+}
+
+func (s *chunkRecordingStore) BatchCreateIfNotExists(_ context.Context, entries []*logstore.Log) error {
+	s.calls = append(s.calls, len(entries))
+	return nil
+}
+
+// TestInsertLogsInByteChunks pins that log rows are written in INSERTs of at most
+// maxInsertChunkBytes of serialized rows, and that a row larger than that is
+// written on its own.
+func TestInsertLogsInByteChunks(t *testing.T) {
+	store := &chunkRecordingStore{}
+	plugin := &LoggerPlugin{store: store, logger: testLogger{}}
+	third := strings.Repeat("x", maxInsertChunkBytes/3)
+	var logs []*logstore.Log
+	for i := 0; i < 7; i++ {
+		// Each row is a third of the cap plus the estimate's fixed overhead, so two fit per INSERT.
+		logs = append(logs, &logstore.Log{ID: fmt.Sprintf("row-%d", i), RawRequest: third})
+	}
+	if err := plugin.insertLogsInByteChunks(context.Background(), logs); err != nil {
+		t.Fatalf("insertLogsInByteChunks() error = %v", err)
+	}
+	if want := []int{2, 2, 2, 1}; !reflect.DeepEqual(store.calls, want) {
+		t.Fatalf("INSERT row counts = %v, want %v", store.calls, want)
+	}
+
+	store.calls = nil
+	oversized := &logstore.Log{ID: "oversized", RawRequest: strings.Repeat("y", maxInsertChunkBytes+1)}
+	small := &logstore.Log{ID: "small", RawRequest: "z"}
+	if err := plugin.insertLogsInByteChunks(context.Background(), []*logstore.Log{small, oversized, small}); err != nil {
+		t.Fatalf("insertLogsInByteChunks() error = %v", err)
+	}
+	if want := []int{1, 1, 1}; !reflect.DeepEqual(store.calls, want) {
+		t.Fatalf("INSERT row counts = %v, want %v", store.calls, want)
+	}
+}
+
+// TestEstimateLogEntrySizeCountsPayloadColumns pins that the size estimate counts every column that
+// can carry a request-sized payload. A queued row is serialized, so a column the estimate skips lets a
+// large document (an OCR input, an edited image) through the queue's byte cap and into one oversized
+// INSERT chunk.
+func TestEstimateLogEntrySizeCountsPayloadColumns(t *testing.T) {
+	payload := strings.Repeat("x", 1<<20)
+	for name, row := range map[string]*logstore.Log{
+		"ocr_input":             {OCRInput: payload},
+		"image_edit_input":      {ImageEditInput: payload},
+		"image_variation_input": {ImageVariationInput: payload},
+		"live_session":          {LiveSession: payload},
+		"plugin_logs":           {PluginLogs: payload},
+		"redaction_mapping":     {RedactionMapping: payload},
+	} {
+		if got := estimateLogEntrySize(row); got < len(payload) {
+			t.Errorf("%s: estimate = %d, want at least the %d-byte column", name, got, len(payload))
+		}
+	}
+}
+
+// benchmarkChatRow builds a chat row with one user message of size bytes, as PostLLMHook hands it to
+// the writer: payloads in the parsed fields, columns still empty.
+func benchmarkChatRow(text *string) *logstore.Log {
+	return &logstore.Log{ID: "bench-row", Timestamp: time.Now().UTC(), Provider: "openai", Model: "gpt-4o", Status: "success", Object: "chat.completion",
+		InputHistoryParsed:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: text}}},
+		OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: text}}}
+}
+
+// BenchmarkEnqueueLogEntry measures what queuing a row costs its caller. "send_only" is the enqueue
+// on main, a channel send; "serialize_and_send" is tryEnqueueLogEntry, which now serializes the row
+// and drops its parsed payloads before the send.
+func BenchmarkEnqueueLogEntry(b *testing.B) {
+	for _, size := range []int{4 << 10, 1 << 20} {
+		text := strings.Repeat("x", size)
+		b.Run(fmt.Sprintf("send_only/%dKiB", size>>10), func(b *testing.B) {
+			queue := make(chan *writeQueueEntry, 1)
+			b.ReportAllocs()
+			for b.Loop() {
+				queue <- &writeQueueEntry{log: benchmarkChatRow(&text)}
+				<-queue
+			}
+		})
+		b.Run(fmt.Sprintf("serialize_and_send/%dKiB", size>>10), func(b *testing.B) {
+			plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 1), writerConfig: (&logstore.WriterConfig{}).WithDefaults()}
+			b.ReportAllocs()
+			for b.Loop() {
+				if !plugin.tryEnqueueLogEntry(benchmarkChatRow(&text), nil) {
+					b.Fatal("row not queued")
+				}
+				taken := <-plugin.writeQueue
+				plugin.queuedLogBytes.Add(-taken.queuedBytes)
+			}
+		})
+	}
+}
+
+// BenchmarkSerializeAtInsert measures the SerializeFields call GORM's BeforeCreate makes at insert.
+// "parsed_row" is a row as main queued it, which serializes there; "queued_row" is a row the writer
+// already serialized at enqueue, so the call has nothing left to marshal.
+func BenchmarkSerializeAtInsert(b *testing.B) {
+	for _, size := range []int{4 << 10, 1 << 20} {
+		text := strings.Repeat("x", size)
+		b.Run(fmt.Sprintf("parsed_row/%dKiB", size>>10), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := benchmarkChatRow(&text).SerializeFields(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		queued := benchmarkChatRow(&text)
+		if err := queued.SerializeFields(); err != nil {
+			b.Fatal(err)
+		}
+		logstore.ClearParsedPayload(queued)
+		b.Run(fmt.Sprintf("queued_row/%dKiB", size>>10), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				row := *queued
+				if err := row.SerializeFields(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

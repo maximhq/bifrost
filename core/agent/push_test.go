@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
@@ -26,6 +28,7 @@ type pushTimingTracer struct {
 	traces   []*schemas.Trace
 	active   map[string]*schemas.Trace
 	released []*schemas.Trace
+	contexts []*schemas.BifrostContext
 }
 
 func (t *pushTimingTracer) CreateTrace(_ string, requestID ...string) string {
@@ -47,6 +50,9 @@ func (t *pushTimingTracer) ReleaseTrace(trace *schemas.Trace) {
 }
 
 func (t *pushTimingTracer) StartSpanID(ctx context.Context, name string, kind schemas.SpanKind) (string, schemas.SpanHandle) {
+	if gateCtx, ok := ctx.(*schemas.BifrostContext); ok {
+		t.contexts = append(t.contexts, gateCtx)
+	}
 	traceID, _ := ctx.Value(schemas.BifrostContextKeyTraceID).(string)
 	trace := t.active[traceID]
 	if trace == nil {
@@ -312,6 +318,11 @@ func (s *memoryPushStore) SaveAgentPushConfig(_ context.Context, config *schemas
 	return nil
 }
 
+// PrepareAgentPushConfig returns a save that stores config as SaveAgentPushConfig does.
+func (s *memoryPushStore) PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error) {
+	return func(ctx context.Context) error { return s.SaveAgentPushConfig(ctx, config) }, nil
+}
+
 func (s *memoryPushStore) BindAgentPushConfigTask(_ context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error {
 	s.pushMu.Lock()
 	defer s.pushMu.Unlock()
@@ -332,6 +343,11 @@ func (s *memoryPushStore) GetAgentPushConfig(_ context.Context, agentName, taskI
 		return &config, nil
 	}
 	return nil, nil
+}
+
+// GetAgentPushConfigMetadata returns the config as GetAgentPushConfig does.
+func (s *memoryPushStore) GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
+	return s.GetAgentPushConfig(ctx, agentName, taskID, configID)
 }
 
 func (s *memoryPushStore) GetAgentPushConfigByIngressTokenHash(_ context.Context, agentName, hash string) (*schemas.AgentPushConfig, error) {
@@ -1325,4 +1341,341 @@ func TestPushDeliveryClientPrivateCallbacks(t *testing.T) {
 	require.NoError(t, err)
 	resp.Body.Close()
 	require.Equal(t, http.StatusFound, resp.StatusCode)
+}
+
+type recordedPushCallback struct {
+	headers http.Header
+	body    []byte
+}
+
+// TestPushDeliveryNativeProtocolLifecycle exercises native SDK CRUD, authenticated ingress, durable relay, and deletion together.
+func TestPushDeliveryNativeProtocolLifecycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	manager, _, store, upstream := pushGateway(t)
+	var mu sync.Mutex
+	deliveries := []recordedPushCallback{}
+	deliveryGate := make(chan struct{})
+	releaseDelivery := sync.OnceFunc(func() { close(deliveryGate) })
+	t.Cleanup(releaseDelivery)
+	// The public callback is injected so the finite test needs no externally hosted receiver.
+	manager.pushDeliveryClient = &http.Client{Transport: pushRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		select {
+		case <-deliveryGate:
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+		require.Equal(t, "https://callback.example/events", req.URL.String())
+		require.Equal(t, http.MethodPost, req.Method)
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		deliveries = append(deliveries, recordedPushCallback{headers: req.Header.Clone(), body: body})
+		mu.Unlock()
+		return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(bytes.NewReader(nil)), Header: http.Header{}}, nil
+	})}
+	protocol, ok := manager.ProtocolHandler("fixture")
+	require.True(t, ok)
+	mux := http.NewServeMux()
+	mux.Handle("/rpc", protocol)
+	mux.HandleFunc("/ingress", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		status, _ := manager.AcceptPushCallback(r.Context(), "fixture", r.Header.Get(PushNotificationTokenHeader), body)
+		w.WriteHeader(status)
+	})
+	gateway := httptest.NewServer(mux)
+	defer gateway.Close()
+	manager.externalURL = gateway.URL
+	client, err := a2aclient.NewFromEndpoints(ctx, []*a2a.AgentInterface{a2a.NewAgentInterface(gateway.URL+"/rpc", a2a.TransportProtocolJSONRPC)}, a2aclient.WithJSONRPCTransport(gateway.Client()))
+	require.NoError(t, err)
+	defer client.Destroy()
+	created, err := client.CreateTaskPushConfig(ctx, &a2a.PushConfig{TaskID: "task-1", ID: "cfg-1", URL: "https://callback.example/events", Token: "client-token", Auth: &a2a.PushAuthInfo{Scheme: "Bearer", Credentials: "client-credential"}})
+	require.NoError(t, err)
+	require.Equal(t, "https://callback.example/events", created.URL)
+	require.Empty(t, created.Token)
+	require.Empty(t, created.Auth.Credentials)
+	upstreamConfig := upstream.lastCreated(t)
+	require.Equal(t, gateway.URL+"/agents/a2a/fixture"+GatewayPushCallbackPathSuffix, upstreamConfig.URL)
+	require.NotEmpty(t, upstreamConfig.Token)
+	require.NotEqual(t, "client-token", upstreamConfig.Token)
+	require.Nil(t, upstreamConfig.Auth)
+	got, err := client.GetTaskPushConfig(ctx, &a2a.GetTaskPushConfigRequest{TaskID: "task-1", ID: "cfg-1"})
+	require.NoError(t, err)
+	require.Equal(t, created.URL, got.URL)
+	require.Empty(t, got.Token)
+	listed, err := client.ListTaskPushConfigs(ctx, &a2a.ListTaskPushConfigRequest{TaskID: "task-1"})
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	require.Empty(t, listed[0].Token)
+	// postIngress simulates the upstream agent presenting only its minted ingress token.
+	postIngress := func(token string, payload []byte, want int) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, gateway.URL+"/ingress", bytes.NewReader(payload))
+		require.NoError(t, err)
+		req.Header.Set(PushNotificationTokenHeader, token)
+		response, err := gateway.Client().Do(req)
+		require.NoError(t, err)
+		response.Body.Close()
+		require.Equal(t, want, response.StatusCode)
+	}
+	completed := pushEventPayload(t, "task-1")
+	artifact, err := json.Marshal(a2a.StreamResponse{Event: &a2a.TaskArtifactUpdateEvent{TaskID: "task-1", ContextID: "ctx-1", Artifact: &a2a.Artifact{ID: "artifact-1", Parts: []*a2a.Part{a2a.NewTextPart("checkpoint")}}}})
+	require.NoError(t, err)
+	for _, payload := range [][]byte{artifact, completed} {
+		postIngress(upstreamConfig.Token, payload, http.StatusAccepted)
+		postIngress(upstreamConfig.Token, payload, http.StatusAccepted)
+	}
+	for _, token := range []string{"", "wrong-token", "client-token"} {
+		postIngress(token, completed, http.StatusUnauthorized)
+	}
+	postIngress(upstreamConfig.Token, pushEventPayload(t, "other-task"), http.StatusBadRequest)
+	postIngress(upstreamConfig.Token, []byte("invalid-json"), http.StatusBadRequest)
+	postIngress(upstreamConfig.Token, make([]byte, maxPushPayloadSize+1), http.StatusRequestEntityTooLarge)
+	store.pushMu.Lock()
+	require.Len(t, store.deliveries, 2)
+	for _, delivery := range store.deliveries {
+		require.NotEqual(t, schemas.AgentPushDeliveryStatusDelivered, delivery.Status, "202 ingress acceptance must not claim receiver acknowledgement")
+	}
+	store.pushMu.Unlock()
+	releaseDelivery()
+	require.Eventually(t, func() bool {
+		store.pushMu.Lock()
+		defer store.pushMu.Unlock()
+		if len(store.deliveries) != 2 {
+			return false
+		}
+		for _, delivery := range store.deliveries {
+			if delivery.Status != schemas.AgentPushDeliveryStatusDelivered {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 10*time.Millisecond)
+	mu.Lock()
+	received := append([]recordedPushCallback(nil), deliveries...)
+	mu.Unlock()
+	require.Len(t, received, 2, "retransmitted events must produce one delivery each")
+	bodies := [][]byte{}
+	for _, delivery := range received {
+		require.Equal(t, "client-token", delivery.headers.Get(PushNotificationTokenHeader))
+		require.Equal(t, "Bearer client-credential", delivery.headers.Get("Authorization"))
+		require.Equal(t, "application/a2a+json", delivery.headers.Get("Content-Type"))
+		bodies = append(bodies, delivery.body)
+	}
+	require.ElementsMatch(t, [][]byte{artifact, completed}, bodies, "relay must preserve the exact upstream event bytes")
+	store.pushMu.Lock()
+	for _, delivery := range store.deliveries {
+		require.Equal(t, "fixture", delivery.AgentName)
+		require.Equal(t, "task-1", delivery.TaskID)
+		require.Equal(t, "cfg-1", delivery.ConfigID)
+		require.Equal(t, 1, delivery.Attempts)
+		require.Empty(t, delivery.LastError)
+	}
+	store.pushMu.Unlock()
+	require.NoError(t, client.DeleteTaskPushConfig(ctx, &a2a.DeleteTaskPushConfigRequest{TaskID: "task-1", ID: "cfg-1"}))
+	stored, err := store.GetAgentPushConfig(ctx, "fixture", "task-1", "cfg-1")
+	require.NoError(t, err)
+	require.Nil(t, stored)
+	upstream.mu.Lock()
+	require.Len(t, upstream.deleted, 1)
+	require.Equal(t, "cfg-1", upstream.deleted[0].ID)
+	upstream.mu.Unlock()
+	postIngress(upstreamConfig.Token, completed, http.StatusUnauthorized)
+	_, err = client.GetTaskPushConfig(ctx, &a2a.GetTaskPushConfigRequest{TaskID: "task-1", ID: "cfg-1"})
+	require.Error(t, err)
+	t.Log("5 native CRUD calls, 11 ingress requests, 2 authenticated deduplicated deliveries; exact event bodies and both credential hops verified")
+}
+
+// TestPushRelayReleasesOperationContexts catches idle-poll and delivery watcher
+// leaks without relying on process-wide goroutine counts or manager shutdown.
+func TestPushRelayReleasesOperationContexts(t *testing.T) {
+	for _, operation := range []string{"poll", "prune", "delivery", "poll-error", "prune-error"} {
+		t.Run(operation, func(t *testing.T) {
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			store := &pushMaintenanceStore{memoryPushStore: newMemoryPushStore()}
+			if strings.HasSuffix(operation, "-error") {
+				store.err = errors.New("database unavailable")
+			}
+			tracer := &pushTimingTracer{active: map[string]*schemas.Trace{}}
+			relay := newPushRelay(&Manager{ctx: parent, pushStore: store, tracer: tracer})
+			for range 20 {
+				switch operation {
+				case "poll", "poll-error":
+					relay.processDue()
+				case "prune", "prune-error":
+					relay.prune()
+				case "delivery":
+					// Missing config exercises the failed-delivery/outcome path.
+					relay.deliver(&schemas.AgentPushDelivery{ID: "missing-config", AgentName: "agent", TaskID: "task"}, time.Now().Add(time.Minute))
+				}
+				require.NotEmpty(t, tracer.contexts)
+				for _, ctx := range tracer.contexts {
+					require.ErrorIs(t, ctx.Err(), context.Canceled)
+				}
+				tracer.contexts = nil
+				require.NoError(t, parent.Err(), "operation cleanup must not cancel the manager")
+			}
+		})
+	}
+}
+
+// pushReferenceEnvVar names a gateway environment variable the push secret
+// tests plant; a caller value spelled "env.<name>" must never be replaced by
+// its contents on the way to the caller's callback.
+const pushReferenceEnvVar = "BIFROST_CORE_PUSH_SECRET_PROBE"
+
+// pushReferenceEnvValue is the gateway-owned value behind pushReferenceEnvVar.
+const pushReferenceEnvValue = "gateway-owned-core-env-secret"
+
+// recordingPushCallback is a downstream callback server that records the
+// secret-bearing headers of every delivery it receives.
+type recordingPushCallback struct {
+	server  *httptest.Server
+	mu      sync.Mutex
+	tokens  []string
+	authz   []string
+	request int
+}
+
+// newRecordingPushCallback starts a callback server that acknowledges every
+// delivery with 204 and records its token and Authorization headers.
+func newRecordingPushCallback(t *testing.T) *recordingPushCallback {
+	t.Helper()
+	c := &recordingPushCallback{}
+	c.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		c.mu.Lock()
+		c.request++
+		c.tokens = append(c.tokens, r.Header.Get(PushNotificationTokenHeader))
+		c.authz = append(c.authz, r.Header.Get("Authorization"))
+		c.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(c.server.Close)
+	return c
+}
+
+// snapshot returns copies of the recorded tokens and Authorization headers.
+func (c *recordingPushCallback) snapshot() (tokens, authz []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.tokens...), append([]string(nil), c.authz...)
+}
+
+// onlyPushDeliveryID returns the single queued delivery ID for one task.
+func onlyPushDeliveryID(t *testing.T, store *memoryPushStore, taskID string) string {
+	t.Helper()
+	store.pushMu.Lock()
+	defer store.pushMu.Unlock()
+	ids := []string{}
+	for id, delivery := range store.deliveries {
+		if delivery.TaskID == taskID {
+			ids = append(ids, id)
+		}
+	}
+	require.Len(t, ids, 1, "expected one queued delivery for %s", taskID)
+	return ids[0]
+}
+
+// TestPushRelayDeliversReferenceLookingSecretsLiterally pins that both A2A
+// registration forms (explicit push-config create and a push config embedded
+// in SendMessage) carry the caller's token and callback credentials to the
+// callback byte for byte, even when they are spelled like a gateway env
+// reference or carry quotes. Core never interprets caller secrets.
+func TestPushRelayDeliversReferenceLookingSecretsLiterally(t *testing.T) {
+	t.Setenv(pushReferenceEnvVar, pushReferenceEnvValue)
+	for _, secret := range []string{"env." + pushReferenceEnvVar, `"quoted-callback-secret"`, "plain-callback-secret"} {
+		t.Run("explicit create "+secret, func(t *testing.T) {
+			callback := newRecordingPushCallback(t)
+			m, handler, store, upstream := pushGateway(t)
+			_, err := handler.CreateTaskPushConfig(context.Background(), &a2a.PushConfig{
+				TaskID: "task-1",
+				ID:     "cfg-1",
+				URL:    callback.server.URL,
+				Token:  secret,
+				Auth:   &a2a.PushAuthInfo{Scheme: "Basic", Credentials: secret},
+			})
+			require.NoError(t, err)
+			status, err := m.AcceptPushCallback(context.Background(), "fixture", upstream.lastCreated(t).Token, pushEventPayload(t, "task-1"))
+			require.NoError(t, err)
+			require.Equal(t, http.StatusAccepted, status)
+			id := onlyPushDeliveryID(t, store, "task-1")
+			require.Eventually(t, func() bool { return store.deliveryStatus(id) == schemas.AgentPushDeliveryStatusDelivered }, 5*time.Second, 10*time.Millisecond)
+			tokens, authz := callback.snapshot()
+			require.Equal(t, []string{secret}, tokens)
+			require.Equal(t, []string{"Basic " + secret}, authz)
+		})
+		t.Run("embedded in send "+secret, func(t *testing.T) {
+			callback := newRecordingPushCallback(t)
+			m, handler, store, upstream := pushGateway(t)
+			var minted string
+			upstream.send = func(_ context.Context, req *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
+				minted = req.Config.PushConfig.Token
+				return &a2a.Task{ID: "task-emb", ContextID: "ctx-1", Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}, nil
+			}
+			_, err := handler.SendMessage(context.Background(), &a2a.SendMessageRequest{
+				Message: &a2a.Message{ID: "m1", Role: a2a.MessageRoleUser, Parts: []*a2a.Part{a2a.NewTextPart("hi")}},
+				Config: &a2a.SendMessageConfig{PushConfig: &a2a.PushConfig{
+					URL:   callback.server.URL,
+					Token: secret,
+					Auth:  &a2a.PushAuthInfo{Scheme: "Bearer", Credentials: secret},
+				}},
+			})
+			require.NoError(t, err)
+			require.NotEmpty(t, minted)
+			status, err := m.AcceptPushCallback(context.Background(), "fixture", minted, pushEventPayload(t, "task-emb"))
+			require.NoError(t, err)
+			require.Equal(t, http.StatusAccepted, status)
+			id := onlyPushDeliveryID(t, store, "task-emb")
+			require.Eventually(t, func() bool { return store.deliveryStatus(id) == schemas.AgentPushDeliveryStatusDelivered }, 5*time.Second, 10*time.Millisecond)
+			tokens, authz := callback.snapshot()
+			require.Equal(t, []string{secret}, tokens)
+			require.Equal(t, []string{"Bearer " + secret}, authz)
+		})
+	}
+}
+
+// TestPushRelayRefusesGatewayResolvedSecrets pins the relay's last line of
+// defense: when the store hands back a callback secret that was resolved from
+// a gateway env reference (a legacy row read by a resolving decoder), the
+// relay must refuse the delivery instead of sending the gateway's own value to
+// the caller's URL, and the recorded error must not contain the secret.
+func TestPushRelayRefusesGatewayResolvedSecrets(t *testing.T) {
+	t.Setenv(pushReferenceEnvVar, pushReferenceEnvValue)
+	callback := newRecordingPushCallback(t)
+	m, _, store, _ := pushGateway(t)
+	var resolvedToken, resolvedCredentials schemas.SecretVar
+	require.NoError(t, resolvedToken.Scan("env."+pushReferenceEnvVar))
+	require.NoError(t, resolvedCredentials.Scan("env."+pushReferenceEnvVar))
+	require.Equal(t, pushReferenceEnvValue, resolvedToken.GetValue(), "fixture: Scan resolves the env reference")
+	const ingressToken = "legacy-ingress-token"
+	require.NoError(t, store.SaveAgentPushConfig(context.Background(), &schemas.AgentPushConfig{
+		AgentName:        "fixture",
+		TaskID:           "task-legacy",
+		ConfigID:         "cfg-legacy",
+		URL:              callback.server.URL,
+		Token:            &resolvedToken,
+		AuthScheme:       "Bearer",
+		AuthCredentials:  &resolvedCredentials,
+		IngressTokenHash: hashPushIngressToken(ingressToken),
+	}))
+	status, err := m.AcceptPushCallback(context.Background(), "fixture", ingressToken, pushEventPayload(t, "task-legacy"))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, status)
+	id := onlyPushDeliveryID(t, store, "task-legacy")
+	require.Eventually(t, func() bool { return store.delivery(t, id).Attempts > 0 }, 5*time.Second, 10*time.Millisecond)
+
+	tokens, authz := callback.snapshot()
+	for _, value := range append(tokens, authz...) {
+		require.NotContains(t, value, pushReferenceEnvValue, "the gateway's env value reached the caller's callback")
+	}
+	delivery := store.delivery(t, id)
+	require.Equal(t, schemas.AgentPushDeliveryStatusDead, delivery.Status, "a delivery whose secret was resolved from a gateway reference must be refused permanently")
+	require.NotContains(t, delivery.LastError, pushReferenceEnvValue)
 }

@@ -60,13 +60,13 @@ Refer to [Provider Keys Management](https://docs.getbifrost.ai/api-reference/pro
 
 ## Chat Completions
 
-Use a Zro model identifier such as `zro/deepseek-v4-flash-0731`.
+Use a Zro model identifier such as `zro/deepseek-v4.1-flash`.
 
 ```bash
 curl -X POST http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "zro/deepseek-v4-flash-0731",
+    "model": "zro/deepseek-v4.1-flash",
     "messages": [{"role": "user", "content": "Hello"}]
   }'
 ```

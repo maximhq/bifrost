@@ -3,6 +3,7 @@ package logstore
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -14,6 +15,8 @@ const (
 	maxMCPToolInputPreviewRunes = 200
 	maxA2APayloadPreviewRunes   = 2048
 	a2aObjectSchemaVersion      = 1
+	maxRelayBodyPreviewRunes    = 2048
+	relayObjectSchemaVersion    = 1
 )
 
 // payloadFields lists the DB column names of large TEXT fields that are
@@ -116,6 +119,7 @@ func ExtractPayload(l *Log) map[string]string {
 	if l.Metadata != nil && *l.Metadata != "" {
 		m["metadata"] = *l.Metadata
 	}
+	putIfPresent(m, "safeguards", l.Safeguards)
 	m["provider"] = l.Provider
 	m["model"] = l.Model
 	m["status"] = l.Status
@@ -126,6 +130,8 @@ func ExtractPayload(l *Log) map[string]string {
 	putIfPresent(m, "virtual_key_name", l.VirtualKeyName)
 	putIfPresent(m, "user_id", l.UserID)
 	putIfPresent(m, "user_name", l.UserName)
+	putIfPresent(m, "user_email", l.UserEmail)
+	putIfPresent(m, "client_ip", l.ClientIP)
 	putIfPresent(m, "team_id", l.TeamID)
 	putIfPresent(m, "team_name", l.TeamName)
 	putIfPresent(m, "team_ids", l.TeamIDs)
@@ -255,7 +261,12 @@ func ClearPayload(l *Log) {
 	l.RoutingEngineLogs = ""
 	l.PluginLogs = ""
 
-	// Clear Parsed virtual fields so GORM's SerializeFields won't re-serialize them.
+	ClearParsedPayload(l)
+}
+
+// ClearParsedPayload clears the Parsed virtual fields so SerializeFields
+// won't re-serialize them over the TEXT columns.
+func ClearParsedPayload(l *Log) {
 	l.InputHistoryParsed = nil
 	l.ResponsesInputHistoryParsed = nil
 	l.OutputMessageParsed = nil
@@ -433,6 +444,55 @@ func MergePayloadFromJSON(l *Log, data []byte) error {
 	return nil
 }
 
+// payloadTextBytes is the size of l's payload columns, the large TEXT fields
+// listed in payloadFields. It is what a retained row costs in memory beyond a
+// fixed overhead, and it allocates nothing.
+func payloadTextBytes(l *Log) int64 {
+	if l == nil {
+		return 0
+	}
+	return int64(len(l.InputHistory) +
+		len(l.ResponsesInputHistory) +
+		len(l.OutputMessage) +
+		len(l.ResponsesOutput) +
+		len(l.EmbeddingInput) +
+		len(l.EmbeddingOutput) +
+		len(l.RerankOutput) +
+		len(l.OCRInput) +
+		len(l.OCROutput) +
+		len(l.Params) +
+		len(l.Tools) +
+		len(l.ToolCalls) +
+		len(l.SpeechInput) +
+		len(l.TranscriptionInput) +
+		len(l.ImageGenerationInput) +
+		len(l.ImageEditInput) +
+		len(l.ImageVariationInput) +
+		len(l.VideoGenerationInput) +
+		len(l.VideoEditInput) +
+		len(l.SpeechOutput) +
+		len(l.TranscriptionOutput) +
+		len(l.ImageGenerationOutput) +
+		len(l.ListModelsOutput) +
+		len(l.VideoGenerationOutput) +
+		len(l.VideoRetrieveOutput) +
+		len(l.VideoDownloadOutput) +
+		len(l.VideoListOutput) +
+		len(l.VideoDeleteOutput) +
+		len(l.LiveSession) +
+		len(l.CacheDebug) +
+		len(l.GuardrailDebug) +
+		len(l.RoutingMetadata) +
+		len(l.TokenUsage) +
+		len(l.ErrorDetails) +
+		len(l.RawRequest) +
+		len(l.RawResponse) +
+		len(l.PassthroughRequestBody) +
+		len(l.PassthroughResponseBody) +
+		len(l.RoutingEngineLogs) +
+		len(l.PluginLogs))
+}
+
 // ExtractPayloadFiltered is like ExtractPayload but omits fields present in
 // the excluded set. An empty/nil excluded map is equivalent to ExtractPayload.
 func ExtractPayloadFiltered(l *Log, excluded map[string]struct{}) map[string]string {
@@ -467,6 +527,8 @@ func MarshalPayload(payload map[string]string) ([]byte, error) {
 }
 
 type a2aPayloadV1 struct {
+	RawRequest    *string `json:"raw_request,omitempty"`
+	RawResponse   *string `json:"raw_response,omitempty"`
 	SchemaVersion int     `json:"schema_version"`
 	RequestBody   *string `json:"request_body,omitempty"`
 	ResponseBody  *string `json:"response_body,omitempty"`
@@ -476,9 +538,10 @@ type a2aPayloadV1 struct {
 func MarshalAgentLogPayload(l *AgentLog) ([]byte, error) {
 	return sonic.Marshal(a2aPayloadV1{
 		SchemaVersion: a2aObjectSchemaVersion,
-		RequestBody:   l.RequestBody,
-		ResponseBody:  l.ResponseBody,
-		EventBody:     l.EventBody,
+		RawRequest:    l.RawRequest, RawResponse: l.RawResponse,
+		RequestBody:  l.RequestBody,
+		ResponseBody: l.ResponseBody,
+		EventBody:    l.EventBody,
 	})
 }
 
@@ -490,6 +553,7 @@ func MergeAgentLogPayloadFromJSON(l *AgentLog, data []byte) error {
 	if payload.SchemaVersion != a2aObjectSchemaVersion {
 		return fmt.Errorf("logstore: unsupported A2A object schema version %d", payload.SchemaVersion)
 	}
+	l.RawRequest, l.RawResponse = payload.RawRequest, payload.RawResponse
 	l.RequestBody = payload.RequestBody
 	l.ResponseBody = payload.ResponseBody
 	l.EventBody = payload.EventBody
@@ -497,6 +561,7 @@ func MergeAgentLogPayloadFromJSON(l *AgentLog, data []byte) error {
 }
 
 func PrepareAgentLogDBEntry(l *AgentLog, objectKey string) {
+	l.RawRequest, l.RawResponse = nil, nil
 	if l.ContentHidden {
 		l.RequestBody = nil
 		l.ResponseBody = nil
@@ -518,7 +583,121 @@ func truncateStringPointer(value *string, maxRunes int) *string {
 }
 
 func AgentLogHasPayload(l *AgentLog) bool {
-	return l != nil && (l.RequestBody != nil || l.ResponseBody != nil || l.EventBody != nil)
+	return l != nil && (l.RequestBody != nil || l.ResponseBody != nil || l.EventBody != nil || l.RawRequest != nil || l.RawResponse != nil)
+}
+
+type relayPayloadV1 struct {
+	SchemaVersion int     `json:"schema_version"`
+	RequestBody   *string `json:"request_body,omitempty"`
+	ResponseBody  *string `json:"response_body,omitempty"`
+	// Set only for a hidden row: content with no body column, kept in the object alone.
+	Path         *string               `json:"path,omitempty"`
+	ErrorDetails *schemas.BifrostError `json:"error_details,omitempty"`
+}
+
+// relayMergePayloadV1 is what a relay reconcile queues: the bodies it carries, each with a flag
+// saying whether it was carried at all (a nil body with its flag set clears the stored one).
+type relayMergePayloadV1 struct {
+	SchemaVersion   int     `json:"schema_version"`
+	RequestBody     *string `json:"request_body,omitempty"`
+	SetRequestBody  bool    `json:"set_request_body,omitempty"`
+	ResponseBody    *string `json:"response_body,omitempty"`
+	SetResponseBody bool    `json:"set_response_body,omitempty"`
+	// Hidden content with no body column (see relayPayloadV1), replacing the stored copy when set.
+	Path         *string               `json:"path,omitempty"`
+	ErrorDetails *schemas.BifrostError `json:"error_details,omitempty"`
+}
+
+// Reserved keys of a relay row update (UpdateRelayLog) carrying hidden content that has no body
+// column: the full path with its query, and the error with its raw payloads. The hybrid store moves
+// them into the row's object; every store strips them before writing the row.
+const (
+	RelayRetainedPathUpdate         = "__retained_path"
+	RelayRetainedErrorDetailsUpdate = "__retained_error_details"
+)
+
+// takeRelayRetainedUpdates splits the reserved hidden-content keys off a relay row update. The
+// update map is returned as is when it holds neither, so the common reconcile copies nothing.
+func takeRelayRetainedUpdates(updates map[string]any) (*string, *schemas.BifrostError, map[string]any) {
+	pathValue, hasPath := updates[RelayRetainedPathUpdate]
+	errValue, hasErr := updates[RelayRetainedErrorDetailsUpdate]
+	if !hasPath && !hasErr {
+		return nil, nil, updates
+	}
+	rest := make(map[string]any, len(updates))
+	for k, v := range updates {
+		if k != RelayRetainedPathUpdate && k != RelayRetainedErrorDetailsUpdate {
+			rest[k] = v
+		}
+	}
+	path, _ := pathValue.(*string)
+	errDetails, _ := errValue.(*schemas.BifrostError)
+	return path, errDetails, rest
+}
+
+// MarshalRelayLogPayload serializes a Relay Logs row's full bodies for object storage.
+func MarshalRelayLogPayload(l *RelayLog) ([]byte, error) {
+	return sonic.Marshal(relayPayloadV1{
+		SchemaVersion: relayObjectSchemaVersion,
+		RequestBody:   l.RequestBody,
+		ResponseBody:  l.ResponseBody,
+		Path:          l.RetainedPath,
+		ErrorDetails:  relayObjectErrorDetails(l),
+	})
+}
+
+// relayObjectErrorDetails is the error a hidden row keeps in its object, since its database row
+// keeps none (PrepareRelayLogDBEntry), as an LLM row offloads error_details: the full error retained
+// with its raw payloads, else the sanitized one.
+func relayObjectErrorDetails(l *RelayLog) *schemas.BifrostError {
+	if l.RetainedErrorDetails != nil {
+		return l.RetainedErrorDetails
+	}
+	if l.ContentHidden {
+		return l.ErrorDetailsParsed
+	}
+	return nil
+}
+
+// MergeRelayLogPayloadFromJSON restores the full bodies read back from object storage.
+func MergeRelayLogPayloadFromJSON(l *RelayLog, data []byte) error {
+	var payload relayPayloadV1
+	if err := sonic.Unmarshal(data, &payload); err != nil {
+		return fmt.Errorf("logstore: unmarshal relay log payload: %w", err)
+	}
+	if payload.SchemaVersion != relayObjectSchemaVersion {
+		return fmt.Errorf("logstore: unsupported relay object schema version %d", payload.SchemaVersion)
+	}
+	l.RequestBody = payload.RequestBody
+	l.ResponseBody = payload.ResponseBody
+	// Kept so a reconcile merged over the object does not drop them; reads never surface them.
+	l.RetainedPath = payload.Path
+	l.RetainedErrorDetails = payload.ErrorDetails
+	return nil
+}
+
+// PrepareRelayLogDBEntry turns a Relay Logs row into its database form in hybrid mode: the
+// bodies shrink to a preview (or nothing, when content is hidden) and the row points at the
+// object holding them in full.
+func PrepareRelayLogDBEntry(l *RelayLog, objectKey string) {
+	if l.ContentHidden {
+		// A hidden row carries no content in the database, as an LLM row's ClearPayload leaves none:
+		// the error goes to the object with the bodies (relayObjectErrorDetails).
+		l.RequestBody = nil
+		l.ResponseBody = nil
+		l.ErrorDetails = ""
+		l.ErrorDetailsParsed = nil
+	} else {
+		l.RequestBody = truncateStringPointer(l.RequestBody, maxRelayBodyPreviewRunes)
+		l.ResponseBody = truncateStringPointer(l.ResponseBody, maxRelayBodyPreviewRunes)
+	}
+	l.PayloadReference = &objectKey
+}
+
+// RelayLogHasPayload reports whether a Relay Logs row carries content to offload: a body, or
+// hidden content retained without a body column (the query string, a raw error).
+func RelayLogHasPayload(l *RelayLog) bool {
+	return l != nil && (l.RequestBody != nil || l.ResponseBody != nil || l.RetainedPath != nil || l.RetainedErrorDetails != nil || (l.ContentHidden && l.ErrorDetailsParsed != nil))
 }
 
 // MarshalMCPToolLogPayload serializes a full MCP tool log for object storage.
@@ -536,7 +715,7 @@ func MarshalMCPToolLogPayload(l *MCPToolLog) ([]byte, error) {
 // MergeMCPToolLogPayloadFromJSON replaces an MCP tool log with the full object
 // storage copy while preserving DB-local hydration state.
 func MergeMCPToolLogPayloadFromJSON(l *MCPToolLog, data []byte) error {
-	hasObject := l.HasObject
+	hasObject, objectStoreID := l.HasObject, l.ObjectStoreID
 	virtualKey := l.VirtualKey
 	redactionMapping := l.RedactionMapping
 
@@ -548,7 +727,7 @@ func MergeMCPToolLogPayloadFromJSON(l *MCPToolLog, data []byte) error {
 		return err
 	}
 	*l = payload
-	l.HasObject = hasObject
+	l.HasObject, l.ObjectStoreID = hasObject, objectStoreID
 	l.VirtualKey = virtualKey
 	l.RedactionMapping = redactionMapping
 	return nil
@@ -603,6 +782,14 @@ func (l *Log) BuildInputContentSummary() string {
 		}
 	}
 
+	// Agent loops: no user text, so show the latest tool result or tool call.
+	if text := lastChatToolSummary(l.InputHistoryParsed); text != "" {
+		return text
+	}
+	if text := lastResponsesToolSummary(l.ResponsesInputHistoryParsed); text != "" {
+		return text
+	}
+
 	// Speech input
 	if l.SpeechInputParsed != nil && l.SpeechInputParsed.Input != "" {
 		return l.SpeechInputParsed.Input
@@ -629,6 +816,111 @@ func (l *Log) BuildInputContentSummary() string {
 	}
 
 	return ""
+}
+
+// formatToolCall renders a tool call as "name(args)", or just "name" when the
+// arguments are empty.
+func formatToolCall(b *strings.Builder, name, args string) {
+	if name == "" {
+		return
+	}
+	if b.Len() > 0 {
+		b.WriteByte('\n')
+	}
+	b.WriteString(name)
+	if args = strings.TrimSpace(args); args != "" {
+		b.WriteByte('(')
+		b.WriteString(args)
+		b.WriteByte(')')
+	}
+}
+
+// lastChatToolSummary returns the text of the last tool result, or the
+// "name(args)" calls of the last assistant message that carries tool calls,
+// whichever comes later in the history.
+func lastChatToolSummary(msgs []schemas.ChatMessage) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		msg := &msgs[i]
+		if msg.Role == schemas.ChatMessageRoleTool {
+			if text := extractChatMessageText(msg); text != "" {
+				return text
+			}
+			continue
+		}
+		if msg.Role != schemas.ChatMessageRoleAssistant || msg.ChatAssistantMessage == nil || len(msg.ToolCalls) == 0 {
+			continue
+		}
+		var b strings.Builder
+		for _, tc := range msg.ToolCalls {
+			if tc.Custom != nil && tc.Custom.Name != nil {
+				formatToolCall(&b, *tc.Custom.Name, tc.Custom.Input)
+			} else if tc.Function.Name != nil {
+				formatToolCall(&b, *tc.Function.Name, tc.Function.Arguments)
+			}
+		}
+		if b.Len() > 0 {
+			return b.String()
+		}
+	}
+	return ""
+}
+
+// lastResponsesToolSummary mirrors lastChatToolSummary for Responses API
+// function_call and function_call_output items.
+func lastResponsesToolSummary(msgs []schemas.ResponsesMessage) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		msg := &msgs[i]
+		if msg.Type == nil || msg.ResponsesToolMessage == nil {
+			continue
+		}
+		switch *msg.Type {
+		case schemas.ResponsesMessageTypeFunctionCallOutput, schemas.ResponsesMessageTypeCustomToolCallOutput:
+			if text := extractResponsesToolOutputText(msg.Output); text != "" {
+				return text
+			}
+		case schemas.ResponsesMessageTypeCustomToolCall:
+			if msg.Name == nil || msg.ResponsesCustomToolCall == nil {
+				continue
+			}
+			var b strings.Builder
+			formatToolCall(&b, *msg.Name, msg.ResponsesCustomToolCall.Input)
+			if b.Len() > 0 {
+				return b.String()
+			}
+		case schemas.ResponsesMessageTypeFunctionCall:
+			if msg.Name == nil {
+				continue
+			}
+			args := ""
+			if msg.Arguments != nil {
+				args = *msg.Arguments
+			}
+			var b strings.Builder
+			formatToolCall(&b, *msg.Name, args)
+			if b.Len() > 0 {
+				return b.String()
+			}
+		}
+	}
+	return ""
+}
+
+// extractResponsesToolOutputText returns a function_call_output's string
+// output, or the last text block when the output is block-shaped.
+func extractResponsesToolOutputText(output *schemas.ResponsesToolMessageOutputStruct) string {
+	if output == nil {
+		return ""
+	}
+	if output.ResponsesToolCallOutputStr != nil && *output.ResponsesToolCallOutputStr != "" {
+		return *output.ResponsesToolCallOutputStr
+	}
+	var lastText string
+	for _, block := range output.ResponsesFunctionToolCallOutputBlocks {
+		if block.Text != nil && *block.Text != "" {
+			lastText = *block.Text
+		}
+	}
+	return lastText
 }
 
 // extractChatMessageText returns the text content from a ChatMessage.
@@ -779,121 +1071,61 @@ func findLastUserResponsesMessageIndex(msgs []schemas.ResponsesMessage) int {
 	return -1
 }
 
-// BuildTags creates the S3 object tag map from a Log's index fields.
-// S3 allows max 10 tags per object; chosen for lifecycle rules and
-// S3 Metadata Tables queryability.
+// BuildTags returns the object tags for a log row, as configured for the logs table.
 func BuildTags(l *Log) map[string]string {
-	tags := make(map[string]string, 10)
-	if l.Provider != "" {
-		tags["provider"] = l.Provider
-	}
-	if l.Model != "" {
-		tags["model"] = truncateTag(l.Model, 256)
-	}
-	if l.Status != "" {
-		tags["status"] = l.Status
-	}
-	if l.Object != "" {
-		tags["object_type"] = l.Object
-	}
-	if l.VirtualKeyID != nil && *l.VirtualKeyID != "" {
-		tags["virtual_key_id"] = truncateTag(*l.VirtualKeyID, 256)
-	}
-	if l.SelectedKeyID != "" {
-		tags["selected_key_id"] = truncateTag(l.SelectedKeyID, 256)
-	}
-	if l.RoutingRuleID != nil && *l.RoutingRuleID != "" {
-		tags["routing_rule_id"] = truncateTag(*l.RoutingRuleID, 256)
-	}
-	if l.Stream {
-		tags["stream"] = "true"
-	} else {
-		tags["stream"] = "false"
-	}
-	tags["has_error"] = "false"
-	if l.Status == "error" {
-		tags["has_error"] = "true"
-	}
-	tags["date"] = l.Timestamp.UTC().Format("2006-01-02")
-	return tags
+	return applyObjectTags(currentObjectTags().logs, l)
 }
 
-// BuildMCPToolTags creates the object tag map from an MCP tool log's index
-// fields. S3 allows max 10 tags per object.
+// BuildMCPToolTags returns the object tags for an MCP tool log row.
 func BuildMCPToolTags(l *MCPToolLog) map[string]string {
-	tags := make(map[string]string, 6)
-	if l.ToolName != "" {
-		tags["tool_name"] = truncateTag(l.ToolName, 256)
-	}
-	if l.ServerLabel != "" {
-		tags["server_label"] = truncateTag(l.ServerLabel, 256)
-	}
-	if l.Status != "" {
-		tags["status"] = l.Status
-	}
-	if l.VirtualKeyID != nil && *l.VirtualKeyID != "" {
-		tags["virtual_key_id"] = truncateTag(*l.VirtualKeyID, 256)
-	}
-	tags["has_error"] = "false"
-	if l.Status == "error" {
-		tags["has_error"] = "true"
-	}
-	tags["date"] = l.Timestamp.UTC().Format("2006-01-02")
-	return tags
+	return applyObjectTags(currentObjectTags().mcp, l)
 }
 
+// BuildAgentLogTags returns the object tags for an agent log row.
 func BuildAgentLogTags(l *AgentLog) map[string]string {
-	tags := make(map[string]string, 7)
-	if l.AgentName != "" {
-		tags["agent_name"] = truncateTag(l.AgentName, 256)
-	}
-	if l.Operation != "" {
-		tags["operation"] = truncateTag(l.Operation, 256)
-	}
-	if l.RecordKind != "" {
-		tags["record_kind"] = truncateTag(l.RecordKind, 256)
-	}
-	if l.Status != "" {
-		tags["status"] = truncateTag(l.Status, 256)
-	}
-	if l.VirtualKeyID != nil && *l.VirtualKeyID != "" {
-		tags["virtual_key_id"] = truncateTag(*l.VirtualKeyID, 256)
-	}
-	tags["has_error"] = "false"
-	if l.Status == "error" {
-		tags["has_error"] = "true"
-	}
-	tags["date"] = l.Timestamp.UTC().Format("2006-01-02")
-	return tags
+	return applyObjectTags(currentObjectTags().agent, l)
 }
 
-// ObjectKey constructs the S3 object key for a log entry.
+// BuildRelayLogTags returns the object tags for a relay log row.
+func BuildRelayLogTags(l *RelayLog) map[string]string {
+	return applyObjectTags(currentObjectTags().relay, l)
+}
+
+// Object key suffixes. The suffix records how the object is encoded, so a
+// bucket can hold objects written before and after a format change.
+const (
+	jsonObjectExt    = ".json.gz"
+	parquetObjectExt = ".parquet"
+)
+
+// objectKey builds {prefix}/{dir}/YYYY/MM/DD/HH/{id}{ext}.
+func objectKey(prefix, dir string, timestamp time.Time, logID, ext string) string {
+	ts := timestamp.UTC()
+	return fmt.Sprintf("%s/%s/%04d/%02d/%02d/%02d/%s%s",
+		prefix, dir,
+		ts.Year(), ts.Month(), ts.Day(), ts.Hour(),
+		logID, ext,
+	)
+}
+
+// ObjectKey constructs the S3 object key for a JSON log entry.
 func ObjectKey(prefix string, timestamp time.Time, logID string) string {
-	ts := timestamp.UTC()
-	return fmt.Sprintf("%s/logs/%04d/%02d/%02d/%02d/%s.json.gz",
-		prefix,
-		ts.Year(), ts.Month(), ts.Day(), ts.Hour(),
-		logID,
-	)
+	return objectKey(prefix, "logs", timestamp, logID, jsonObjectExt)
 }
 
-// MCPToolObjectKey constructs the S3 object key for an MCP tool log entry.
+// MCPToolObjectKey constructs the S3 object key for a JSON MCP tool log entry.
 func MCPToolObjectKey(prefix string, timestamp time.Time, logID string) string {
-	ts := timestamp.UTC()
-	return fmt.Sprintf("%s/mcp-logs/%04d/%02d/%02d/%02d/%s.json.gz",
-		prefix,
-		ts.Year(), ts.Month(), ts.Day(), ts.Hour(),
-		logID,
-	)
+	return objectKey(prefix, "mcp-logs", timestamp, logID, jsonObjectExt)
 }
 
+// RelayLogObjectKey constructs the S3 object key for a JSON Relay Logs entry.
+func RelayLogObjectKey(prefix string, timestamp time.Time, logID string) string {
+	return objectKey(prefix, "relay-logs", timestamp, logID, jsonObjectExt)
+}
+
+// AgentLogObjectKey constructs the S3 object key for a JSON A2A log entry.
 func AgentLogObjectKey(prefix string, timestamp time.Time, logID string) string {
-	ts := timestamp.UTC()
-	return fmt.Sprintf("%s/agent-logs/%04d/%02d/%02d/%02d/%s.json.gz",
-		prefix,
-		ts.Year(), ts.Month(), ts.Day(), ts.Hour(),
-		logID,
-	)
+	return objectKey(prefix, "agent-logs", timestamp, logID, jsonObjectExt)
 }
 
 // PayloadFieldNames returns the list of DB column names that are payload fields.
@@ -926,12 +1158,12 @@ func fieldsNeedHydration(fields []string) bool {
 	return false
 }
 
-// ensureHydrationFields appends id, timestamp, has_object, and content_hidden
-// to the projection if not already present, so hydrateLog can function
+// ensureHydrationFields appends id, timestamp, has_object, content_hidden and
+// object_store_id to the projection if not already present, so hydrateLog can function
 // correctly. content_hidden must always be selected: a projection that omits
 // it would zero-value the flag and hydrate a hidden log.
 func ensureHydrationFields(fields []string) []string {
-	required := [4]string{"id", "timestamp", "has_object", "content_hidden"}
+	required := [5]string{"id", "timestamp", "has_object", "content_hidden", "object_store_id"}
 	have := make(map[string]struct{}, len(fields))
 	for _, f := range fields {
 		have[f] = struct{}{}
