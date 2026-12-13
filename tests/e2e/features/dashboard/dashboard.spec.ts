@@ -682,3 +682,40 @@ test.describe('Config-file-only mode', () => {
     await expect(page.getByTestId('config-store-documentation-link')).toBeVisible()
   })
 })
+
+test.describe('Dashboard user ranking sources', () => {
+  for (const governanceID of ['unassigned', 'governance-alice']) {
+    test(`selects the default for ${governanceID} and exports the selected source`, async ({ page }) => {
+      await page.route(
+        (url) => url.pathname.endsWith('/api/logs/rankings/by-dimension'),
+        async (route) => {
+          const params = new URL(route.request().url()).searchParams
+          const dimension = params.get('dimension')
+          const id = dimension === 'metadata_user' ? 'metadata-bob' : governanceID
+          const row = {
+            id, name: id, total_requests: 2, total_tokens: 25, total_cost: 0.03,
+            trend: { has_previous_period: false, requests_trend: 0, tokens_trend: null, cost_trend: null },
+          }
+          const rankings = params.get('all') === 'true' ? [row, { ...row, id: 'extra', name: 'extra' }] : [row]
+          await route.fulfill({ json: { dimension, rankings } })
+        },
+      )
+      await page.goto('/workspace/dashboard?tab=user-rankings')
+      const table = page.getByTestId('dashboard-user-rankings-table')
+      await expect(table).toContainText(governanceID === 'unassigned' ? 'metadata-bob' : governanceID)
+      await page.getByTestId('dashboard-user-rankings-user').click()
+      await expect(table).toContainText(governanceID)
+      await page.getByTestId('dashboard-user-rankings-metadata_user').click()
+      await expect(table).toContainText('metadata-bob')
+
+      const download = page.waitForEvent('download')
+      await page.getByTestId('dashboard-export-trigger').click()
+      await page.getByTestId('export-csv-item').hover()
+      await page.getByTestId('export-csv-current-tab').click()
+      const csv = readFileSync(await (await download).path(), 'utf8')
+      expect(csv).toContain('metadata-bob')
+      expect(csv).toContain('extra')
+      expect(csv).not.toContain(governanceID)
+    })
+  }
+})

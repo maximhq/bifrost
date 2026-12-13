@@ -74,6 +74,8 @@
 		"modelRouter": "Routeur"
 	},
 	"dashboard": {
+		"governanceUser": "Utilisateur de gouvernance",
+		"metadataUser": "Utilisateur des métadonnées (x-bf-dim-user)",
 		"tabs": {
 			"overview": "Vue d'ensemble",
 			"providerUsage": "Utilisation des fournisseurs",

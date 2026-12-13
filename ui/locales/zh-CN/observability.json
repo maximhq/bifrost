@@ -74,6 +74,8 @@
 		"modelRouter": "路由器"
 	},
 	"dashboard": {
+		"governanceUser": "治理用户",
+		"metadataUser": "元数据用户 (x-bf-dim-user)",
 		"tabs": {
 			"overview": "总览",
 			"providerUsage": "提供商用量",
