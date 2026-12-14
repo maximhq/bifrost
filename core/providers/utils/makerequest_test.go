@@ -1163,12 +1163,12 @@ func TestSetExtraHeaders_ResolvesSecretVarValues(t *testing.T) {
 	}
 }
 
-// setProviderUserAgentForTest sets the provider User-Agent for one test and restores
+// setBifrostUserAgentForTest sets the Bifrost User-Agent for one test and restores
 // the default afterwards.
-func setProviderUserAgentForTest(t testing.TB, version string, enabled bool) {
+func setBifrostUserAgentForTest(t testing.TB, version string, enabled bool) {
 	t.Helper()
-	network.SetProviderUserAgent(version, enabled)
-	t.Cleanup(func() { network.SetProviderUserAgent("dev", true) })
+	network.SetBifrostUserAgent(version, enabled)
+	t.Cleanup(func() { network.SetBifrostUserAgent("dev", true) })
 }
 
 // fasthttpUserAgentServer starts a fasthttp server on loopback that records the
@@ -1200,11 +1200,11 @@ func netHTTPUserAgentServer(t *testing.T, got *atomic.Value) *httptest.Server {
 	return srv
 }
 
-// TestProviderUserAgent checks that provider clients send bifrost/<version> when a
+// TestBifrostUserAgent checks that provider clients send bifrost/<version> when a
 // request has no User-Agent of its own, and leave every deliberate choice alone: a
 // value the provider sets per request (GitHub Copilot needs its own), a client Name,
 // and a client that opted out of a default. With the setting off, nothing changes.
-func TestProviderUserAgent(t *testing.T) {
+func TestBifrostUserAgent(t *testing.T) {
 	const want = "bifrost/v9.9.9"
 
 	// sendFasthttp builds the client the way providers do (ConfigureDialer), unless
@@ -1255,7 +1255,7 @@ func TestProviderUserAgent(t *testing.T) {
 	}
 
 	t.Run("enabled", func(t *testing.T) {
-		setProviderUserAgentForTest(t, "v9.9.9", true)
+		setBifrostUserAgentForTest(t, "v9.9.9", true)
 
 		fasthttpCases := []struct {
 			name        string
@@ -1315,9 +1315,9 @@ func TestProviderUserAgent(t *testing.T) {
 	})
 
 	// Sign-in token clients opt out of a default User-Agent, so token exchanges never
-	// carry the provider User-Agent.
+	// carry the Bifrost User-Agent.
 	t.Run("sign-in client sends none", func(t *testing.T) {
-		setProviderUserAgentForTest(t, "v9.9.9", true)
+		setBifrostUserAgentForTest(t, "v9.9.9", true)
 		var got atomic.Value
 		srv := netHTTPUserAgentServer(t, &got)
 		client := NewProviderHTTPClient(nil, schemas.DefaultNetworkConfig, testLogger{})
@@ -1331,9 +1331,9 @@ func TestProviderUserAgent(t *testing.T) {
 		}
 	})
 
-	// With disable_provider_user_agent set, the HTTP libraries' own defaults go out.
+	// With disable_bifrost_user_agent set, the HTTP libraries' own defaults go out.
 	t.Run("disabled", func(t *testing.T) {
-		setProviderUserAgentForTest(t, "v9.9.9", false)
+		setBifrostUserAgentForTest(t, "v9.9.9", false)
 
 		if got := sendFasthttp(t, &fasthttp.Client{}, "", false); got != "fasthttp" {
 			t.Errorf("fasthttp User-Agent = %q, want the library default %q", got, "fasthttp")
@@ -1346,25 +1346,25 @@ func TestProviderUserAgent(t *testing.T) {
 	// A client built while the setting was on keeps its Name: the value is read when
 	// provider clients are built, and changing it takes a restart.
 	t.Run("read when the client is built", func(t *testing.T) {
-		setProviderUserAgentForTest(t, "v9.9.9", true)
+		setBifrostUserAgentForTest(t, "v9.9.9", true)
 		client := ConfigureDialer(&fasthttp.Client{}, false)
-		network.SetProviderUserAgent("v9.9.9", false)
+		network.SetBifrostUserAgent("v9.9.9", false)
 		if client.Name != want {
 			t.Errorf("client.Name = %q, want %q", client.Name, want)
 		}
 	})
 }
 
-// BenchmarkProviderUserAgent measures a provider request on each egress path:
+// BenchmarkBifrostUserAgent measures a provider request on each egress path:
 // MakeRequestWithContext on a client built by ConfigureDialer, and DoHTTPRequest.
-func BenchmarkProviderUserAgent(b *testing.B) {
+func BenchmarkBifrostUserAgent(b *testing.B) {
 	for _, enabled := range []bool{true, false} {
 		name := "on"
 		if !enabled {
 			name = "off"
 		}
 		b.Run("fasthttp/"+name, func(b *testing.B) {
-			setProviderUserAgentForTest(b, "v9.9.9", enabled)
+			setBifrostUserAgentForTest(b, "v9.9.9", enabled)
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				b.Fatalf("listen: %v", err)
@@ -1393,7 +1393,7 @@ func BenchmarkProviderUserAgent(b *testing.B) {
 			}
 		})
 		b.Run("nethttp/"+name, func(b *testing.B) {
-			setProviderUserAgentForTest(b, "v9.9.9", enabled)
+			setBifrostUserAgentForTest(b, "v9.9.9", enabled)
 			srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 			b.Cleanup(srv.Close)
 			client := srv.Client()
@@ -1416,11 +1416,11 @@ func BenchmarkProviderUserAgent(b *testing.B) {
 	}
 }
 
-// BenchmarkProviderUserAgentPerRequest measures only the User-Agent work each request
+// BenchmarkBifrostUserAgentPerRequest measures only the User-Agent work each request
 // does. A fasthttp client carries the value as Client.Name from when it is built, so
 // that path does none; net/http requests go through SetUserAgentHTTP.
-func BenchmarkProviderUserAgentPerRequest(b *testing.B) {
-	setProviderUserAgentForTest(b, "v9.9.9", true)
+func BenchmarkBifrostUserAgentPerRequest(b *testing.B) {
+	setBifrostUserAgentForTest(b, "v9.9.9", true)
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://test.local/v1/chat/completions", nil)
 	if err != nil {
 		b.Fatalf("new request: %v", err)

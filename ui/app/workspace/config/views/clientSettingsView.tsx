@@ -126,7 +126,7 @@ export default function ClientSettingsView() {
 			localConfig.drop_excess_requests !== config.drop_excess_requests ||
 			localConfig.disable_db_pings_in_health !== config.disable_db_pings_in_health ||
 			localConfig.dump_errors_in_console_logs !== config.dump_errors_in_console_logs ||
-			!!localConfig.disable_provider_user_agent !== !!config.disable_provider_user_agent ||
+			!!localConfig.disable_bifrost_user_agent !== !!config.disable_bifrost_user_agent ||
 			localConfig.async_job_result_ttl !== config.async_job_result_ttl ||
 			JSON.stringify(localConfig.safeguards_classifier ?? null) !== JSON.stringify(config.safeguards_classifier ?? null) ||
 			(localConfig.extra_fields_placement ?? "body") !== (config.extra_fields_placement ?? "body") ||
@@ -420,22 +420,22 @@ export default function ClientSettingsView() {
 					onChange={(value) => setLocalConfig((prev) => ({ ...prev, safeguards_classifier: value }))}
 				/>
 
-				{/* Provider User-Agent */}
+				{/* Bifrost User-Agent */}
 				<div className="flex items-center justify-between space-x-2">
 					<div className="space-y-0.5">
-						<label htmlFor="provider-user-agent" className="text-sm font-medium">
-							{t("clientSettings.providerUserAgent")}
+						<label htmlFor="bifrost-user-agent" className="text-sm font-medium">
+							{t("clientSettings.bifrostUserAgent")}
 						</label>
 						<p className="text-muted-foreground text-sm">
-							<Trans t={t} i18nKey="clientSettings.providerUserAgentHelp" shouldUnescape components={{ code: <code /> }} />
+							<Trans t={t} i18nKey="clientSettings.bifrostUserAgentHelp" shouldUnescape components={{ code: <code /> }} />
 						</p>
 					</div>
 					<Switch
-						id="provider-user-agent"
-						data-testid="client-settings-provider-user-agent-switch"
+						id="bifrost-user-agent"
+						data-testid="client-settings-bifrost-user-agent-switch"
 						size="md"
-						checked={!localConfig.disable_provider_user_agent}
-						onCheckedChange={(checked) => handleConfigChange("disable_provider_user_agent", !checked)}
+						checked={!localConfig.disable_bifrost_user_agent}
+						onCheckedChange={(checked) => handleConfigChange("disable_bifrost_user_agent", !checked)}
 						disabled={!hasSettingsUpdateAccess}
 					/>
 				</div>
@@ -796,7 +796,14 @@ export default function ClientSettingsView() {
 				) : (
 					<Button
 						onClick={handleSave}
-						disabled={!completeClassifier(localConfig.safeguards_classifier) || !hasChanges || hasURLError || isLoading || isQueriesLoading || !hasSettingsUpdateAccess}
+						disabled={
+							!completeClassifier(localConfig.safeguards_classifier) ||
+							!hasChanges ||
+							hasURLError ||
+							isLoading ||
+							isQueriesLoading ||
+							!hasSettingsUpdateAccess
+						}
 						data-testid="client-settings-save-btn"
 					>
 						{isLoading ? t("saving") : t("saveChanges")}

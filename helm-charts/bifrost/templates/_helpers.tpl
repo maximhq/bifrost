@@ -498,8 +498,8 @@ false
 {{- if hasKey .Values.bifrost.client "dumpErrorsInConsoleLogs" }}
 {{- $_ := set $client "dump_errors_in_console_logs" .Values.bifrost.client.dumpErrorsInConsoleLogs }}
 {{- end }}
-{{- if hasKey .Values.bifrost.client "disableProviderUserAgent" }}
-{{- $_ := set $client "disable_provider_user_agent" .Values.bifrost.client.disableProviderUserAgent }}
+{{- if hasKey .Values.bifrost.client "disableBifrostUserAgent" }}
+{{- $_ := set $client "disable_bifrost_user_agent" .Values.bifrost.client.disableBifrostUserAgent }}
 {{- end }}
 {{- if .Values.bifrost.client.webhookConfig }}
 {{- $webhookConfig := dict }}

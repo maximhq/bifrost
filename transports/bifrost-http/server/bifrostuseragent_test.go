@@ -9,11 +9,11 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// TestApplyProviderUserAgentFollowsTheSetting pins the mapping Bootstrap applies:
-// disable_provider_user_agent false sends bifrost/<version> on provider requests, true
+// TestApplyBifrostUserAgentFollowsTheSetting pins the mapping Bootstrap applies:
+// disable_bifrost_user_agent false sends bifrost/<version> on provider requests, true
 // leaves the HTTP library's default.
-func TestApplyProviderUserAgentFollowsTheSetting(t *testing.T) {
-	t.Cleanup(func() { network.SetProviderUserAgent("dev", true) })
+func TestApplyBifrostUserAgentFollowsTheSetting(t *testing.T) {
+	t.Cleanup(func() { network.SetBifrostUserAgent("dev", true) })
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -37,9 +37,9 @@ func TestApplyProviderUserAgentFollowsTheSetting(t *testing.T) {
 		{"disabled", true, "fasthttp"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			applyProviderUserAgent("v9.9.9", tc.disabled)
+			applyBifrostUserAgent("v9.9.9", tc.disabled)
 			client := &fasthttp.Client{}
-			network.ApplyProviderUserAgent(client)
+			network.ApplyBifrostUserAgent(client)
 
 			got.Store("")
 			req := fasthttp.AcquireRequest()

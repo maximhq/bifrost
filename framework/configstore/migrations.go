@@ -639,7 +639,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"keep_virtual_key_otel_metric_labels"}, run: migrationKeepVirtualKeyOtelMetricLabels},
 	{IDs: []string{"add_model_router_modes"}, run: migrationAddModelRouterModes},
 	{IDs: []string{"add_model_router_meta_column"}, run: migrationAddModelRouterMetaColumn},
-	{IDs: []string{"add_disable_provider_user_agent_column"}, run: migrationAddDisableProviderUserAgentColumn},
+	{IDs: []string{"add_disable_bifrost_user_agent_column"}, run: migrationAddDisableBifrostUserAgentColumn},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 
@@ -16994,10 +16994,10 @@ func migrationAddRawRequestResponseModeColumn(ctx context.Context, db *gorm.DB, 
 	return nil
 }
 
-// migrationAddDisableProviderUserAgentColumn adds the disable_provider_user_agent column to config_client.
+// migrationAddDisableBifrostUserAgentColumn adds the disable_bifrost_user_agent column to config_client.
 // It defaults to false, so an existing row keeps sending the Bifrost User-Agent after an upgrade.
-func migrationAddDisableProviderUserAgentColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
-	migrationName := "add_disable_provider_user_agent_column"
+func migrationAddDisableBifrostUserAgentColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_disable_bifrost_user_agent_column"
 	logger.Info("[configstore] starting migration %s", migrationName)
 	defer logger.Info("[configstore] finished migration %s", migrationName)
 	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
@@ -17007,14 +17007,14 @@ func migrationAddDisableProviderUserAgentColumn(ctx context.Context, db *gorm.DB
 			if err := setMigrationLockTimeout(tx); err != nil {
 				return err
 			}
-			if err := addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "disable_provider_user_agent"); err != nil {
-				return fmt.Errorf("failed to add disable_provider_user_agent column: %w", err)
+			if err := addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "disable_bifrost_user_agent"); err != nil {
+				return fmt.Errorf("failed to add disable_bifrost_user_agent column: %w", err)
 			}
 			return nil
 		},
 		Rollback: func(tx *gorm.DB) error {
 			// Reversible: without the column the User-Agent is back on, the default.
-			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableClientConfig{}, "disable_provider_user_agent")
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableClientConfig{}, "disable_bifrost_user_agent")
 		},
 	}})
 	if err := m.Migrate(); err != nil {

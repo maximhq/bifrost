@@ -745,7 +745,7 @@ func (f *HTTPClientFactory) newFasthttpBaseClient(purpose ClientPurpose) *fastht
 	// User-Agent here. Other purposes (SCIM, API) are not provider calls and keep the
 	// library default.
 	if purpose == ClientPurposeInference {
-		ApplyProviderUserAgent(client)
+		ApplyBifrostUserAgent(client)
 	}
 
 	// Larger header buffers only for SCIM/OAuth, and only when a caller opted in via

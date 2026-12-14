@@ -440,11 +440,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	}
-	// disable_provider_user_agent is a plain bool that defaults to false, so a JSON null would decode
-	// as false and silently turn the provider User-Agent back on. Refuse it; omit the field to keep
+	// disable_bifrost_user_agent is a plain bool that defaults to false, so a JSON null would decode
+	// as false and silently turn the Bifrost User-Agent back on. Refuse it; omit the field to keep
 	// the stored value.
-	if raw, present := clientConfigFields["disable_provider_user_agent"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-		SendError(ctx, fasthttp.StatusBadRequest, "disable_provider_user_agent must be true or false")
+	if raw, present := clientConfigFields["disable_bifrost_user_agent"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		SendError(ctx, fasthttp.StatusBadRequest, "disable_bifrost_user_agent must be true or false")
 		return
 	}
 	// A JSON null would decode as 0 and silently reset the limit; an explicit 0 is the reset.
@@ -970,11 +970,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	updatedConfig.DumpErrorsInConsoleLogs = payload.ClientConfig.DumpErrorsInConsoleLogs
 	// Copied only when sent, so a partial save keeps a stored opt-out. The provider
 	// User-Agent is set once at startup, so a change takes a restart.
-	if _, present := clientConfigFields["disable_provider_user_agent"]; present {
-		if payload.ClientConfig.DisableProviderUserAgent != currentConfig.DisableProviderUserAgent {
-			restartReasons = append(restartReasons, "Provider User-Agent")
+	if _, present := clientConfigFields["disable_bifrost_user_agent"]; present {
+		if payload.ClientConfig.DisableBifrostUserAgent != currentConfig.DisableBifrostUserAgent {
+			restartReasons = append(restartReasons, "Bifrost User-Agent")
 		}
-		updatedConfig.DisableProviderUserAgent = payload.ClientConfig.DisableProviderUserAgent
+		updatedConfig.DisableBifrostUserAgent = payload.ClientConfig.DisableBifrostUserAgent
 	}
 
 	enforceAuthOnInference := currentConfig.EnforceAuthOnInference

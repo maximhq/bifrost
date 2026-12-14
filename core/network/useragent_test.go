@@ -8,12 +8,12 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// TestFactoryProviderUserAgent checks that the factory's inference client sends the
-// provider User-Agent, like ConfigureDialer gives provider-built clients, and that
+// TestFactoryBifrostUserAgent checks that the factory's inference client sends the
+// Bifrost User-Agent, like ConfigureDialer gives provider-built clients, and that
 // the other purposes (not provider calls) keep the library default.
-func TestFactoryProviderUserAgent(t *testing.T) {
-	SetProviderUserAgent("v9.9.9", true)
-	t.Cleanup(func() { SetProviderUserAgent("dev", true) })
+func TestFactoryBifrostUserAgent(t *testing.T) {
+	SetBifrostUserAgent("v9.9.9", true)
+	t.Cleanup(func() { SetBifrostUserAgent("dev", true) })
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -54,31 +54,31 @@ func TestFactoryProviderUserAgent(t *testing.T) {
 	}
 }
 
-// TestApplyProviderUserAgent checks which clients ApplyProviderUserAgent names.
-func TestApplyProviderUserAgent(t *testing.T) {
-	SetProviderUserAgent("v9.9.9", true)
-	t.Cleanup(func() { SetProviderUserAgent("dev", true) })
+// TestApplyBifrostUserAgent checks which clients ApplyBifrostUserAgent names.
+func TestApplyBifrostUserAgent(t *testing.T) {
+	SetBifrostUserAgent("v9.9.9", true)
+	t.Cleanup(func() { SetBifrostUserAgent("dev", true) })
 
 	plain := &fasthttp.Client{}
-	ApplyProviderUserAgent(plain)
+	ApplyBifrostUserAgent(plain)
 	if plain.Name != "bifrost/v9.9.9" {
 		t.Errorf("plain client Name = %q, want %q", plain.Name, "bifrost/v9.9.9")
 	}
 	named := &fasthttp.Client{Name: "provider-sdk/1.0"}
-	ApplyProviderUserAgent(named)
+	ApplyBifrostUserAgent(named)
 	if named.Name != "provider-sdk/1.0" {
 		t.Errorf("named client Name = %q, want it kept", named.Name)
 	}
 	optedOut := &fasthttp.Client{NoDefaultUserAgentHeader: true}
-	ApplyProviderUserAgent(optedOut)
+	ApplyBifrostUserAgent(optedOut)
 	if optedOut.Name != "" {
 		t.Errorf("opted-out client Name = %q, want it empty", optedOut.Name)
 	}
-	ApplyProviderUserAgent(nil) // must not panic
+	ApplyBifrostUserAgent(nil) // must not panic
 
-	SetProviderUserAgent("v9.9.9", false)
+	SetBifrostUserAgent("v9.9.9", false)
 	off := &fasthttp.Client{}
-	ApplyProviderUserAgent(off)
+	ApplyBifrostUserAgent(off)
 	if off.Name != "" {
 		t.Errorf("client Name with the setting off = %q, want it empty", off.Name)
 	}

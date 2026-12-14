@@ -616,7 +616,7 @@ func ConfigureRetry(client *fasthttp.Client) *fasthttp.Client {
 //  1. Sets up the stale-connection retry policy (see network.StaleConnectionRetryIfErr).
 //  2. Wraps the Dial function to enable TCP keepalive on all connections,
 //     proactively detecting dead connections before fasthttp tries to reuse them.
-//  3. Sets client.Name to the provider User-Agent (see network.ApplyProviderUserAgent).
+//  3. Sets client.Name to the Bifrost User-Agent (see network.ApplyBifrostUserAgent).
 //
 // Must be called AFTER ConfigureProxy (which may set client.Dial to a proxy
 // dialer), so the keepalive wrapper composes on top of the proxy connection.
@@ -636,7 +636,7 @@ func ConfigureDialer(client *fasthttp.Client, allowPrivateNetwork bool) *fasthtt
 	}
 	// Set once here rather than per request: fasthttp sends Name only when a request
 	// has no User-Agent of its own.
-	network.ApplyProviderUserAgent(client)
+	network.ApplyBifrostUserAgent(client)
 
 	return configureDialer(client, allowPrivateNetwork, func(ctx context.Context, network, host string) ([]net.IP, error) {
 		return net.DefaultResolver.LookupIP(ctx, network, host)
@@ -1794,13 +1794,13 @@ const internalHeaderPrefix = "x-bf-"
 // netHTTPDefaultUserAgent is what net/http sends when a request sets no User-Agent.
 const netHTTPDefaultUserAgent = "Go-http-client/1.1"
 
-// SetUserAgentHTTP sets the provider User-Agent (network.ProviderUserAgent) on a net/http
+// SetUserAgentHTTP sets the Bifrost User-Agent (network.BifrostUserAgent) on a net/http
 // request, the net/http counterpart of the Name ConfigureDialer gives fasthttp clients.
 // Only the library default is replaced: net/http omits the header when the value is
 // empty, so a present key other than the default is a deliberate choice and is kept.
-// When the provider User-Agent is turned off, the request is left untouched.
+// When the Bifrost User-Agent is turned off, the request is left untouched.
 func SetUserAgentHTTP(req *http.Request) {
-	ua := network.ProviderUserAgent()
+	ua := network.BifrostUserAgent()
 	if ua == "" {
 		return
 	}

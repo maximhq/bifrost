@@ -159,9 +159,9 @@ func TestFetchAndEncodeURL_ErrorsAreRedacted(t *testing.T) {
 }
 
 // TestFetchAndEncodeURL_KeepsFetchUserAgent pins that a remote file fetch sends its own
-// bifrost-fetch/1 User-Agent whether the provider User-Agent is on or off: the fetch sets
+// bifrost-fetch/1 User-Agent whether the Bifrost User-Agent is on or off: the fetch sets
 // it before DoHTTPRequest, which keeps any User-Agent other than the library default. The
-// docs for client.disable_provider_user_agent state this exception.
+// docs for client.disable_bifrost_user_agent state this exception.
 func TestFetchAndEncodeURL_KeepsFetchUserAgent(t *testing.T) {
 	var got atomic.Value
 	proxy := proxytest.ForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
@@ -169,11 +169,11 @@ func TestFetchAndEncodeURL_KeepsFetchUserAgent(t *testing.T) {
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write([]byte("PNGDATA"))
 	})
-	t.Cleanup(func() { network.SetProviderUserAgent("dev", true) })
+	t.Cleanup(func() { network.SetBifrostUserAgent("dev", true) })
 
 	for _, enabled := range []bool{true, false} {
-		t.Run(fmt.Sprintf("provider User-Agent enabled=%v", enabled), func(t *testing.T) {
-			network.SetProviderUserAgent("v9.9.9", enabled)
+		t.Run(fmt.Sprintf("Bifrost User-Agent enabled=%v", enabled), func(t *testing.T) {
+			network.SetBifrostUserAgent("v9.9.9", enabled)
 			got.Store("")
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()

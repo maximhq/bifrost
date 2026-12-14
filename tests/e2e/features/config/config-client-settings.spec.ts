@@ -252,11 +252,11 @@ test.describe('Client Settings', () => {
     )
   })
 
-  // The switch shows the User-Agent as on; the stored field is its opposite, disable_provider_user_agent.
-  test('should save and persist the provider User-Agent switch', async ({ configSettingsPage, request }) => {
-    const original = (await coreConfigApi.get(request)).client_config.disable_provider_user_agent ?? false
+  // The switch shows the User-Agent as on; the stored field is its opposite, disable_bifrost_user_agent.
+  test('should save and persist the Bifrost User-Agent switch', async ({ configSettingsPage, request }) => {
+    const original = (await coreConfigApi.get(request)).client_config.disable_bifrost_user_agent ?? false
     try {
-      const uaSwitch = configSettingsPage.providerUserAgentSwitch
+      const uaSwitch = configSettingsPage.bifrostUserAgentSwitch
       await expect(uaSwitch).toBeVisible()
       await expect(configSettingsPage.page.getByText('bifrost/<version>')).toBeVisible()
 
@@ -266,14 +266,14 @@ test.describe('Client Settings', () => {
           await configSettingsPage.saveSettings()
         }
         await expect
-          .poll(async () => (await coreConfigApi.get(request)).client_config.disable_provider_user_agent ?? false)
+          .poll(async () => (await coreConfigApi.get(request)).client_config.disable_bifrost_user_agent ?? false)
           .toBe(!sendUserAgent)
 
         await configSettingsPage.goto('client-settings')
         await expect(uaSwitch).toHaveAttribute('data-state', sendUserAgent ? 'checked' : 'unchecked')
       }
     } finally {
-      await coreConfigApi.updateClientConfig(request, { disable_provider_user_agent: original })
+      await coreConfigApi.updateClientConfig(request, { disable_bifrost_user_agent: original })
     }
   })
 

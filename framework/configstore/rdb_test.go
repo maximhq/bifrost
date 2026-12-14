@@ -8069,22 +8069,22 @@ func TestSafeguardsClassifierRollback(t *testing.T) {
 	}
 }
 
-func TestUpdateClientConfig_DisableProviderUserAgentRoundTrip(t *testing.T) {
+func TestUpdateClientConfig_DisableBifrostUserAgentRoundTrip(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
 	for _, disabled := range []bool{true, false} {
 		err := store.UpdateClientConfig(ctx, &ClientConfig{
-			EnableLogging:            new(true),
-			InitialPoolSize:          100,
-			LogRetentionDays:         30,
-			MaxRequestBodySizeMB:     50,
-			DisableProviderUserAgent: disabled,
+			EnableLogging:           new(true),
+			InitialPoolSize:         100,
+			LogRetentionDays:        30,
+			MaxRequestBodySizeMB:    50,
+			DisableBifrostUserAgent: disabled,
 		})
 		require.NoError(t, err)
 
 		result, err := store.GetClientConfig(ctx)
 		require.NoError(t, err)
-		assert.Equal(t, disabled, result.DisableProviderUserAgent)
+		assert.Equal(t, disabled, result.DisableBifrostUserAgent)
 	}
 }

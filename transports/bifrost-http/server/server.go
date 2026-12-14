@@ -3491,10 +3491,10 @@ func (s *BifrostHTTPServer) DialBootMCPClients(reconnect func(ctx context.Contex
 	}
 }
 
-// applyProviderUserAgent sets the provider User-Agent from the client config at startup:
-// "bifrost/<version>" unless disable_provider_user_agent is true.
-func applyProviderUserAgent(version string, disabled bool) {
-	network.SetProviderUserAgent(version, !disabled)
+// applyBifrostUserAgent sets the Bifrost User-Agent from the client config at startup:
+// "bifrost/<version>" unless disable_bifrost_user_agent is true.
+func applyBifrostUserAgent(version string, disabled bool) {
+	network.SetBifrostUserAgent(version, !disabled)
 }
 
 // Bootstrap initializes the Bifrost HTTP server with all necessary components.
@@ -3524,8 +3524,8 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		return fmt.Errorf("failed to load config %v", err)
 	}
 	// Set once, before bifrost.Init builds the provider clients: fasthttp clients read the
-	// User-Agent when they are built. Changing disable_provider_user_agent takes a restart.
-	applyProviderUserAgent(s.Version, s.Config.ClientSettings().DisableProviderUserAgent)
+	// User-Agent when they are built. Changing disable_bifrost_user_agent takes a restart.
+	applyBifrostUserAgent(s.Version, s.Config.ClientSettings().DisableBifrostUserAgent)
 	// The base path is resolved once, before any handler is built.
 	if err := s.ApplyBasePath(); err != nil {
 		return err

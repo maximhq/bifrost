@@ -197,9 +197,9 @@ func TestRelayProxyConfigFollowsProviderRule(t *testing.T) {
 }
 
 // Relay requests go through providerUtils.DoHTTPRequest, so a call whose caller sends no
-// User-Agent carries the provider User-Agent, a caller's own User-Agent is forwarded as is, and
-// turning the provider User-Agent off leaves the HTTP library default.
-func TestRelayProviderUserAgent(t *testing.T) {
+// User-Agent carries the Bifrost User-Agent, a caller's own User-Agent is forwarded as is, and
+// turning the Bifrost User-Agent off leaves the HTTP library default.
+func TestRelayBifrostUserAgent(t *testing.T) {
 	var got atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got.Store(r.Header.Get("User-Agent"))
@@ -207,7 +207,7 @@ func TestRelayProviderUserAgent(t *testing.T) {
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
 	t.Cleanup(upstream.Close)
-	t.Cleanup(func() { network.SetProviderUserAgent("dev", true) })
+	t.Cleanup(func() { network.SetBifrostUserAgent("dev", true) })
 
 	cases := []struct {
 		name    string
@@ -215,14 +215,14 @@ func TestRelayProviderUserAgent(t *testing.T) {
 		headers map[string]string
 		want    string
 	}{
-		{name: "no caller User-Agent gets the provider User-Agent", enabled: true, headers: map[string]string{}, want: "bifrost/v9.9.9"},
+		{name: "no caller User-Agent gets the Bifrost User-Agent", enabled: true, headers: map[string]string{}, want: "bifrost/v9.9.9"},
 		{name: "a caller User-Agent is forwarded as is", enabled: true, headers: map[string]string{"user-agent": "sdk/1.0"}, want: "sdk/1.0"},
-		{name: "a caller sending Go's default gets the provider User-Agent", enabled: true, headers: map[string]string{"user-agent": "Go-http-client/1.1"}, want: "bifrost/v9.9.9"},
+		{name: "a caller sending Go's default gets the Bifrost User-Agent", enabled: true, headers: map[string]string{"user-agent": "Go-http-client/1.1"}, want: "bifrost/v9.9.9"},
 		{name: "turned off sends the library default", enabled: false, headers: map[string]string{}, want: "Go-http-client/1.1"},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			network.SetProviderUserAgent("v9.9.9", tc.enabled)
+			network.SetBifrostUserAgent("v9.9.9", tc.enabled)
 			name := fmt.Sprintf("ua-%d", i)
 			cfg := bearerConfig(name, upstream.URL)
 			cfg.Routes = []schemas.RelayRouteConfig{{Method: "POST", Path: "/**"}}
