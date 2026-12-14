@@ -1118,7 +1118,7 @@ func (m *MockConfigStore) GetProtectedMCPLibrarySlugs(ctx context.Context) ([]st
 }
 
 // DeleteMCPClientConfig drops the client with this ID.
-func (m *MockConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) error {
+func (m *MockConfigStore) DeleteMCPClientConfig(ctx context.Context, id string, tx ...*gorm.DB) error {
 	filtered := make([]*schemas.MCPClientConfig, 0, len(m.mcpClients))
 	for _, client := range m.mcpClients {
 		if client == nil || client.ID != id {

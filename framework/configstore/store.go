@@ -348,7 +348,7 @@ type ConfigStore interface {
 	UpdateMCPClientConfigHash(ctx context.Context, clientID, oldHash, newHash string) (bool, error)
 	// UpdateMCPClientDiscovery writes only the discovery columns; safe from a background refresh.
 	UpdateMCPClientDiscovery(ctx context.Context, clientID string, discovery *schemas.MCPDiscovery) error
-	DeleteMCPClientConfig(ctx context.Context, id string) error
+	DeleteMCPClientConfig(ctx context.Context, id string, tx ...*gorm.DB) error
 
 	// MCP library catalog (synced + org-custom)
 	GetMCPLibraryPaginated(ctx context.Context, params MCPLibraryQueryParams) ([]tables.TableMCPLibrary, int64, error)
