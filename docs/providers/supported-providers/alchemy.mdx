@@ -196,6 +196,7 @@ curl -X POST http://localhost:8080/v1/decisions \
 How Bifrost maps the request:
 - `predicate`, `choice`, and `score` questions map to System One's `noul`, `choice`, and `score` question types.
 - Text, structured JSON, and message inputs are sent as the JSON `state`.
+- Inline `input_image` parts move into Alchemy's top-level `images` array, in order. An `images` array in `extra_params` is appended after them only when extra-params passthrough is on.
 - Up to 120 images can be included per request.
 
 ---
