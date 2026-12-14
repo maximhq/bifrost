@@ -425,9 +425,7 @@ function expandScenario(sc) {
   // provider delete follows it); jumping straight to the provider delete would
   // skip the VK and leak it.
   const hasVkScenario = sc.steps.some((s) => s.type === "createVK");
-  const hasRuleScenario = sc.steps.some((s) => s.type === "createRule");
-  const cleanupRule = `cleanup: delete routing rule [${sid}]`;
-  const cleanupTarget = hasRuleScenario ? cleanupRule : hasVkScenario ? cleanupVk : cleanupProvider;
+  const cleanupTarget = hasVkScenario ? cleanupVk : cleanupProvider;
   // A scenario may stand up more than one provider (e.g. governance LB across
   // providers). ref "self" is the scenario's primary provider; any other ref
   // gets its own run-scoped name. All created providers are torn down.
@@ -597,6 +595,7 @@ function expandScenario(sc) {
         if (step.pinKey) {
           headers.push({ key: "x-bf-api-key-id", value: keyId(step.pinKey) });
         }
+        if (step.expectServedBy == null && step.expectStatus === 200) throw new Error(`controlPlaneRoute: a 200 is judged by expectServedBy (${step.label})`);
         const prefix = step.prefix || "bedrock";
         if (prefix !== "bedrock" && prefix !== "bedrock_passthrough") throw new Error(`controlPlaneRoute: unknown prefix ${prefix}`);
         const lines = routeAssertLines(sid, step, jsNameOf);
@@ -657,27 +656,6 @@ function expandScenario(sc) {
         ];
         items.push(item(nextId("assert-fallback-row"), name, request("GET", url(["api", "logs"], query), null),
           events(pollPrerequest(step.waitSeconds), pollTest(name, lines, cleanupTarget))));
-        break;
-      }
-      case "createRule": {
-        // A global routing rule. Its CEL expression should match only this run's own model, so the
-        // rule cannot route another scenario's requests. Targets and fallbacks name providers by ref.
-        const name = uniq(step.label);
-        const body = {
-          name: `catwiring-rt-${sid}-{{run_id}}`,
-          cel_expression: step.cel,
-          targets: step.targets.map((tg) => ({ provider: nameOf(tg.providerRef), model: tg.model, weight: tg.weight ?? 1 })),
-          fallbacks: (step.fallbacks || []).map((f) => `${nameOf(f.providerRef)}/${f.model}`),
-          scope: "global",
-        };
-        const exec = [
-          `var cleanupReq = ${JSON.stringify(cleanupTarget)};`,
-          `pm.test(${JSON.stringify(name)}, function () { pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code); });`,
-          "if (pm.response.code === 200 || pm.response.code === 201) {",
-          `  pm.collectionVariables.set('ruleid_${sid}', ((pm.response.json() || {}).rule || {}).id || '');`,
-          "} else { pm.execution.setNextRequest(cleanupReq); }",
-        ];
-        items.push(item(nextId("create-rule"), name, request("POST", url(["api", "governance", "routing-rules"]), body), events(null, exec)));
         break;
       }
       case "deleteProvider": {
@@ -827,11 +805,6 @@ function expandScenario(sc) {
   }
 
   const cleanupItems = [];
-  if (hasRuleScenario) {
-    cleanupItems.push(item(`rt-${sid}-cleanup-rule`, cleanupRule,
-      request("DELETE", url(["api", "governance", "routing-rules", `{{ruleid_${sid}}}`]), null),
-      events(null, cleanupTest(cleanupRule))));
-  }
   if (hasVk) {
     cleanupItems.push(item(`rt-${sid}-cleanup-vk`, cleanupVk,
       request("DELETE", url(["api", "governance", "virtual-keys", `{{vkid_${sid}}}`]), null),
@@ -1044,17 +1017,21 @@ const SCENARIOS = [
   {
     id: "bedrock-control-plane-key-restriction",
     title: "Bedrock control plane: a virtual key's key restriction holds for an id a key aliases",
-    description: "GetInferenceProfile and ListInferenceProfiles under /bedrock and /bedrock_passthrough check the profile id as written, and so does the key restriction. The virtual key may use only knarrow and may describe the Sonnet profile; knarrow aliases that id to the Haiku profile, which the virtual key blacklists. Read through the alias, knarrow would not serve the id and the pick would fall to kwide, which carries all the weight (1 against 0); read literally, knarrow serves it, and AWS receives the id unchanged, so the profile comes back as asked with no alias routing headers. The listing names no model and stays within the restriction too. A blacklisted or unlisted profile is refused with the full governance message before AWS. Needs bedrock:GetInferenceProfile and bedrock:ListInferenceProfiles on the AWS credentials. Serial-only (global standard provider).",
+    description: "GetInferenceProfile, ListInferenceProfiles and ListFoundationModels under /bedrock and /bedrock_passthrough check the profile id as written, and so does the key restriction. The virtual key may use only knarrow and may describe the Sonnet profile; knarrow aliases that id to the Haiku profile, which the virtual key blacklists. Read through the alias, knarrow would not serve the id and the pick would fall to kwide, which carries all the weight (1 against 0); read literally, knarrow serves it, and AWS receives the id unchanged, so the profile comes back as asked with no alias routing headers. The listings name no model and stay within the restriction too, under both prefixes. The blacklisted profile is also in the allowlist, so only the blacklist refuses it; the unlisted profile is refused by the allowlist. Both refusals carry the full governance message and reach no AWS endpoint. Needs bedrock:GetInferenceProfile, bedrock:ListInferenceProfiles and bedrock:ListFoundationModels on the AWS credentials, and AWS_REGION set to a US region that serves the US cross-region profiles. Serial-only (global standard provider).",
     steps: [
       { type: "addProvider", providerType: "bedrock", keys: [
         key({ id: "kwide", models: ["*"], weight: 1 }),
         key({ id: "knarrow", models: ["*"], weight: 0, aliases: { [BEDROCK_CONTROL_PLANE_PROFILE]: BEDROCK_CONTROL_PLANE_BLOCKED } }),
       ] },
-      { type: "createVK", providerConfigs: [vkProvider({ keyIds: ["knarrow"], allowedModels: [BEDROCK_CONTROL_PLANE_PROFILE], blacklistedModels: [BEDROCK_CONTROL_PLANE_BLOCKED] })] },
+      { type: "createVK", providerConfigs: [vkProvider({ keyIds: ["knarrow"], allowedModels: [BEDROCK_CONTROL_PLANE_PROFILE, BEDROCK_CONTROL_PLANE_BLOCKED], blacklistedModels: [BEDROCK_CONTROL_PLANE_BLOCKED] })] },
       { type: "controlPlaneRoute", prefix: "bedrock", path: ["inference-profiles", BEDROCK_CONTROL_PLANE_PROFILE], expectServedBy: "knarrow", expectNoHeaderPrefix: "x-bifrost-routing-info-alias-", expectJson: { inferenceProfileId: BEDROCK_CONTROL_PLANE_PROFILE }, label: "/bedrock GetInferenceProfile: served by the only key the virtual key may use, the id sent as written (200)" },
       { type: "controlPlaneRoute", prefix: "bedrock_passthrough", path: ["inference-profiles", BEDROCK_CONTROL_PLANE_PROFILE], expectServedBy: "knarrow", expectNoHeaderPrefix: "x-bifrost-routing-info-alias-", expectJson: { inferenceProfileId: BEDROCK_CONTROL_PLANE_PROFILE }, label: "/bedrock_passthrough GetInferenceProfile: served by the only key the virtual key may use, the id sent as written (200)" },
       { type: "controlPlaneRoute", prefix: "bedrock", path: ["inference-profiles"], query: [{ key: "type", value: "SYSTEM_DEFINED" }], expectServedBy: "knarrow", label: "/bedrock ListInferenceProfiles: served by the only key the virtual key may use (200)" },
+      { type: "controlPlaneRoute", prefix: "bedrock_passthrough", path: ["inference-profiles"], query: [{ key: "type", value: "SYSTEM_DEFINED" }], expectServedBy: "knarrow", label: "/bedrock_passthrough ListInferenceProfiles: served by the only key the virtual key may use (200)" },
+      { type: "controlPlaneRoute", prefix: "bedrock", path: ["foundation-models"], query: [{ key: "byProvider", value: "anthropic" }], expectServedBy: "knarrow", label: "/bedrock ListFoundationModels: served by the only key the virtual key may use (200)" },
+      { type: "controlPlaneRoute", prefix: "bedrock_passthrough", path: ["foundation-models"], query: [{ key: "byProvider", value: "anthropic" }], expectServedBy: "knarrow", label: "/bedrock_passthrough ListFoundationModels: served by the only key the virtual key may use (200)" },
       { type: "controlPlaneRoute", prefix: "bedrock_passthrough", path: ["inference-profiles", BEDROCK_CONTROL_PLANE_BLOCKED], expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: `Model '${BEDROCK_CONTROL_PLANE_BLOCKED}' is not allowed for virtual key 'catwiring-rtvk-bedrock-control-plane-key-restriction-{{run_id}}'`, label: "/bedrock_passthrough GetInferenceProfile: the blacklisted alias target is refused before AWS (403)" },
+      { type: "controlPlaneRoute", prefix: "bedrock", path: ["inference-profiles", BEDROCK_CONTROL_PLANE_BLOCKED], expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: `Model '${BEDROCK_CONTROL_PLANE_BLOCKED}' is not allowed for virtual key 'catwiring-rtvk-bedrock-control-plane-key-restriction-{{run_id}}'`, label: "/bedrock GetInferenceProfile: the blacklisted alias target is refused before AWS (403)" },
       { type: "controlPlaneRoute", prefix: "bedrock", path: ["inference-profiles", BEDROCK_CONTROL_PLANE_UNLISTED], expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: `Model '${BEDROCK_CONTROL_PLANE_UNLISTED}' is not allowed for virtual key 'catwiring-rtvk-bedrock-control-plane-key-restriction-{{run_id}}'`, label: "/bedrock GetInferenceProfile: a profile outside the allowlist is refused before AWS (403)" },
       { type: "cleanup" },
     ],
@@ -1262,22 +1239,6 @@ const SCENARIOS = [
       { type: "addProvider", ref: "b", providerType: "openai", keys: [key({ id: "kb", models: ["catwiring-mce04-{{run_id}}"], aliases: { "catwiring-mce04-{{run_id}}": MODEL_B } })] },
       { type: "route", endpoint: "anthropic", model: "catwiring-mce04-{{run_id}}", bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["self", "b"], label: "/anthropic resolves the alias to one of the two providers (Messages-shaped 200)" },
       { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["[model-catalog]", "No provider specified for model catwiring-mce04-{{run_id}}, found 2 options in model catalog: [", "catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}", "catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}"], waitSeconds: 2, label: "trail: the catalog's candidates are exactly the two providers, not Anthropic" },
-      { type: "cleanup" },
-    ],
-  },
-  {
-    id: "rule-fallback-to-deleted-provider",
-    title: "A rule fallback whose provider was deleted is skipped with a trail warning",
-    description: "A rule matching this run's own alias targets A, whose key OpenAI refuses, with fallbacks [C, B]. C is deleted after the rule is saved. The request's trail warns that the C fallback does not name a known provider, and B serves as fallback 1.",
-    steps: [
-      { type: "addProvider", ref: "self", keys: [key({ id: "kbad", models: ["catwiring-rr16-{{run_id}}"], aliases: { "catwiring-rr16-{{run_id}}": MODEL_B }, badKey: true })] },
-      { type: "addProvider", ref: "b", keys: [key({ id: "kb", models: ["catwiring-rr16-{{run_id}}"], aliases: { "catwiring-rr16-{{run_id}}": MODEL_B } })] },
-      { type: "addProvider", ref: "c", keys: [key({ id: "kc", models: ["catwiring-rr16-{{run_id}}"], aliases: { "catwiring-rr16-{{run_id}}": MODEL_B } })] },
-      { type: "createRule", cel: "model == 'catwiring-rr16-{{run_id}}'", targets: [{ providerRef: "self", model: "catwiring-rr16-{{run_id}}" }], fallbacks: [{ providerRef: "c", model: "catwiring-rr16-{{run_id}}" }, { providerRef: "b", model: "catwiring-rr16-{{run_id}}" }], label: "create the rule: A, fallbacks [C, B]" },
-      { type: "deleteProvider", ref: "c", label: "delete provider C after saving the rule" },
-      { type: "route", model: "catwiring-rr16-{{run_id}}", bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: true, expectPrimaryProviderRef: "self", label: "the rule's A fails; B serves" },
-      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["fallback \"catwiring-rt-rule-fallback-to-deleted-provider-c-{{run_id}}/catwiring-rr16-{{run_id}}\" skipped: it does not name a known provider"], waitSeconds: 2, label: "trail: the deleted C fallback is skipped with a warning" },
-      { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "success", waitSeconds: 0, label: "B served as fallback 1" },
       { type: "cleanup" },
     ],
   },

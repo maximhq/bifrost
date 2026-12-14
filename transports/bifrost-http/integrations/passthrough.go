@@ -229,14 +229,14 @@ func NewBedrockPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.Handl
 
 // NewBedrockControlPlaneRouter serves the read-only Bedrock control-plane operations under the /bedrock
 // integration prefix: ListInferenceProfiles, GetInferenceProfile, ListFoundationModels and
-// GetFoundationModel. AWS SDK clients pointed at /bedrock (Claude Code in Bedrock mode, for one) call
-// them on the same base URL as the runtime APIs to discover models; without these routes the requests
-// fell through to the dashboard catch-all and got the UI's index.html with a 200.
+// GetFoundationModel. AWS SDK clients pointed at /bedrock call them on the same base URL as the runtime
+// APIs to discover models, so they are served here, ahead of the dashboard catch-all.
 //
 // The Get routes are catch-alls so an identifier with more than one segment (an ARN whose "/" a client
 // sent unencoded) gets the provider's JSON 400 instead of the dashboard; an ARN sent percent-encoded,
-// as AWS SDKs do, is one routing segment either way and gets the same 400. The Bedrock provider re-checks each request against its own allow-list before signing it
-// with the selected key and sending it to the control-plane host for the key's region.
+// as AWS SDKs do, is one routing segment either way and gets the same 400. The Bedrock provider
+// re-checks each request against its own allow-list before signing it with the selected key and
+// sending it to the control-plane host for the key's region.
 //
 // The routes are only mounted under /bedrock. The Bedrock runtime routes are also mounted under
 // /litellm, /langchain, /pydanticai and /cursor (CreateBedrockRouteConfigs), but those prefixes front

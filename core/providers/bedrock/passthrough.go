@@ -84,9 +84,8 @@ var bedrockPassthroughRoutes = []bedrockPassthroughRoute{
 }
 
 // The read-only control-plane operations (ListInferenceProfiles, GetInferenceProfile, ListFoundationModels,
-// GetFoundationModel) are allow-listed too: AWS SDK clients pointed at the /bedrock integration (Claude Code
-// in Bedrock mode, for one) call them on the same base URL as the runtime APIs to discover which models they
-// can use. They are the only GET operations, and are matched by matchBedrockControlPlaneRoute without
+// GetFoundationModel) are allow-listed too: AWS SDK clients pointed at the /bedrock integration call them on
+// the same base URL as the runtime APIs to discover which models they can use. They are the only GET operations, and are matched by matchBedrockControlPlaneRoute without
 // splitting the path. A Get identifier is one path segment: ARNs, which contain "/", are not accepted, the
 // same as the knowledge-base and guardrail rule above.
 var (
@@ -253,10 +252,8 @@ func filterBedrockListing(body []byte, listField, idField, arnField string, keep
 	kept.WriteByte('[')
 	n := 0
 	for _, entry := range entries.Array() {
-		if !keep(entry.Get(idField).String()) {
-			if arn := entry.Get(arnField).String(); arn == "" || !keep(arn) {
-				continue
-			}
+		if !keepBedrockListingEntry(entry, idField, arnField, keep) {
+			continue
 		}
 		if n > 0 {
 			kept.WriteByte(',')
@@ -266,6 +263,20 @@ func filterBedrockListing(body []byte, listField, idField, arnField string, keep
 	}
 	kept.WriteByte(']')
 	return providerUtils.SetRawJSONField(body, listField, kept.Bytes())
+}
+
+// keepBedrockListingEntry reports whether keep accepts an entry's id or, failing that, its ARN. An entry
+// that is not an object, or names neither, is dropped: an empty name would pass any access that allows the
+// provider at all.
+func keepBedrockListingEntry(entry gjson.Result, idField, arnField string, keep func(model string) bool) bool {
+	if !entry.IsObject() {
+		return false
+	}
+	if id := entry.Get(idField).String(); id != "" && keep(id) {
+		return true
+	}
+	arn := entry.Get(arnField).String()
+	return arn != "" && keep(arn)
 }
 
 // IsPassthroughStreamPath reports whether a request is an allow-listed operation whose AWS response is an

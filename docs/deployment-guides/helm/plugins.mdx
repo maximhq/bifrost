@@ -518,6 +518,9 @@ bifrost:
     name: "bifrost-encryption"
     key: "encryption-key"
 
+  client:
+    enforceAuthOnInference: true   # require a virtual key (or other credential) on inference requests
+
   plugins:
     telemetry:
       enabled: true
@@ -535,8 +538,6 @@ bifrost:
 
     governance:
       enabled: true
-      config:
-        is_vk_mandatory: true
 
     semanticCache:
       enabled: true

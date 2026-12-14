@@ -47,8 +47,10 @@ func (a *MyAccount) GetConfigForProvider(provider schemas.ModelProvider) (*schem
 	return &schemas.ProviderConfig{}, nil
 }
 
-// An Account also serves its MCP clients: GetConfiguredMCPClients, GetConfigForMCPClient and
-// GetConfigForMCPClientByName, as in the setup guide (an app with none returns none).
+// An Account also serves its MCP clients (GetConfiguredMCPClients, GetConfigForMCPClient and
+// GetConfigForMCPClientByName), its relays (GetConfiguredRelays and GetConfigForRelay) and its
+// agent registrations (GetConfiguredAgents and GetConfigForAgent), as in the setup guide (an app
+// with none returns none).
 ```
 
 ```go

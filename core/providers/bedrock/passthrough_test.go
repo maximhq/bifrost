@@ -672,6 +672,14 @@ func TestControlPlaneListFilterFailsClosed(t *testing.T) {
 	body, err = filter([]byte(`{"nextToken":"t"}`), func(string) bool { return false })
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"nextToken":"t"}`, string(body))
+	// An access that allows the provider at all accepts an empty name, so an entry without an id is judged
+	// by its ARN alone, and an entry that is not an object, or names nothing, is dropped.
+	allowsOnly := func(allowed string) func(string) bool {
+		return func(model string) bool { return model == "" || model == allowed }
+	}
+	body, err = filter([]byte(`{"inferenceProfileSummaries":[{"inferenceProfileArn":"arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc"},{"type":"APPLICATION"},"x",{"inferenceProfileId":"us.y"}]}`), allowsOnly("us.y"))
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"inferenceProfileSummaries":[{"inferenceProfileId":"us.y"}]}`, string(body))
 }
 
 // A control-plane id is forwarded as written, never resolved through a key alias, so an alias that shares its

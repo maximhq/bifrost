@@ -1,1 +1,2 @@
-- feat: initial release of the Bifrost migration CLI
+- feat: add the `routers` command, which moves `governance.routing_rules` and `governance.complexity_analyzer_config` in a config.json (Helm: `bifrost.governance.routingRules` and `complexityAnalyzerConfig` in a values file) into model routers, with the ids and priorities the gateway's upgrade gives them, removes `tier_boundaries` from the model routers the file declares, and writes the result to a new file
+- chore: upgrade core to v1.20.0 and refresh dependencies

@@ -539,11 +539,12 @@ bifrost:
     name: "bifrost-encryption"
     key: "encryption-key"
 
+  client:
+    enforceAuthOnInference: true   # require a virtual key (or other credential) on inference requests
+
   plugins:
     governance:
       enabled: true
-      config:
-        is_vk_mandatory: true
 
   governance:
     authConfig:

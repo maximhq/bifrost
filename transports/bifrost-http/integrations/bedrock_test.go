@@ -1559,8 +1559,7 @@ func Test_bedrockPreCallback_ReadsInvokeGuardrailHeaders(t *testing.T) {
 	}
 }
 
-// The Bedrock control-plane listings used to fall through to the dashboard catch-all and come back as the
-// UI's index.html with a 200 (#9531). They now match their own routes ahead of the catch-all, next to the
+// The Bedrock control-plane listings match their own routes ahead of a dashboard catch-all, next to the
 // /bedrock runtime routes, and nothing else under /bedrock changes owner.
 func TestBedrockControlPlaneRouterRegistersOnlyTheListings(t *testing.T) {
 	r := router.New()

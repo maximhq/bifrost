@@ -54,6 +54,22 @@ function guardsScriptFor(path, listen) {
 
 // A no-op chai-style chain, so pm.expect(...) assertions neither throw nor pass
 // judgement - these tests are about the code *outside* pm.test.
+// strictExpectChain is pm.expect for a test that must tell a failing check from a passing one:
+// to.equal compares and throws on a mismatch, and every other chained word is accepted unchecked.
+function strictExpectChain(actual, message) {
+  const chain = new Proxy(() => chain, {
+    get: (_, prop) =>
+      prop === "equal"
+        ? (want) => {
+            if (actual !== want) throw new Error(`${message || "expected"}: ${JSON.stringify(actual)} !== ${JSON.stringify(want)}`);
+            return chain;
+          }
+        : chain,
+    apply: () => chain,
+  });
+  return chain;
+}
+
 function expectChain() {
   const noop = () => chain;
   const chain = new Proxy(noop, {
@@ -65,7 +81,7 @@ function expectChain() {
 
 // Minimal Newman-alike sandbox. pm.test swallows assertion failures the way the
 // real runner does (a failed assertion is reported, it does not abort the script).
-function sandbox({ responseBody = "", responseCode = 200, variables = {} } = {}) {
+function sandbox({ responseBody = "", responseCode = 200, variables = {}, strictExpect = false } = {}) {
   const vars = { ...variables };
   const state = { skipped: false, tests: [] };
   const pm = {
@@ -93,7 +109,7 @@ function sandbox({ responseBody = "", responseCode = 200, variables = {} } = {})
         state.tests.push({ name, passed: false, err });
       }
     },
-    expect: expectChain,
+    expect: strictExpect ? strictExpectChain : expectChain,
     execution: {
       skipRequest: () => {
         state.skipped = true;
@@ -125,44 +141,58 @@ function test(name, fn) {
 
 const SPA_FALLBACK = "<!doctype html><html><body>bifrost</body></html>";
 
-// ── Governance - Complexity Analyzer / Update Complexity Analyzer Config ──────
-const complexityPrerequest = scriptFor(
-  "Governance - Complexity Analyzer / Update Complexity Analyzer Config",
-  "prerequest",
-);
+// ── Routing - Model Routers ───────────────────────────────────────────────────
+const routerFolder = collection.item.find((f) => f.name === "Routing - Model Routers");
+const routerRequest = (name) => routerFolder.item.find((i) => i.name === name);
+const routerStampPrerequest = scriptFor("Routing - Model Routers / Get Model Router (Before Create)", "prerequest");
+const routerCreateTest = scriptFor("Routing - Model Routers / Create Model Router", "test");
 
-test("complexity prerequest skips when the config variable was never captured", () => {
-  const ctx = run(complexityPrerequest, { variables: { complexity_config_json: "" } });
-  assert.strictEqual(ctx.state.skipped, true, "expected skipRequest()");
+// withVariables fills a raw body's {{name}} placeholders, as the runner does before it sends it.
+function withVariables(raw, vars) {
+  return raw.replace(/\{\{([^}]+)\}\}/g, (_, name) => vars[name]);
+}
+
+test("model router run values are stamped before the first request that reads the router", () => {
+  const { vars } = run(routerStampPrerequest);
+  assert.match(vars.router_id, /^e2e-model-router-\d+$/);
+  assert.match(vars.router_expected_name, /^TestModelRouter-\d+$/);
+  assert.strictEqual(Number(vars.router_priority_next), Number(vars.router_priority) + 1);
+  const order = routerFolder.item.map((i) => i.name);
+  assert.ok(order.indexOf("Get Model Router (Before Create)") < order.indexOf("Create Model Router"), "the stamp runs before the create");
+  const read = withVariables(routerRequest("Get Model Router (Before Create)").request.url.raw, { ...vars, base_url: "http://gw" });
+  const create = JSON.parse(withVariables(routerRequest("Create Model Router").request.body.raw, vars));
+  assert.strictEqual(read, `http://gw/api/routing/model-routers/${create.id}`, "the read before the create looks up the id the create sends");
 });
 
-test("complexity prerequest skips when the captured body is not JSON", () => {
-  const ctx = run(complexityPrerequest, {
-    variables: { complexity_config_json: SPA_FALLBACK },
-  });
-  assert.strictEqual(ctx.state.skipped, true, "expected skipRequest()");
+test("model router create and routing update send the stamped values from their body templates", () => {
+  const { vars } = run(routerStampPrerequest);
+  const create = JSON.parse(withVariables(routerRequest("Create Model Router").request.body.raw, vars));
+  assert.strictEqual(create.id, vars.router_id);
+  assert.strictEqual(create.name, vars.router_expected_name);
+  assert.strictEqual(create.routing.priority, Number(vars.router_priority));
+  assert.strictEqual(create.mode, "conditional");
+  const update = JSON.parse(withVariables(routerRequest("Update Model Router Routing").request.body.raw, vars));
+  assert.deepStrictEqual(update, { enabled: false, priority: Number(vars.router_priority) + 1 });
+  for (const name of ["Create Model Router", "Update Model Router Routing"]) {
+    assert.ok(!(routerRequest(name).event || []).some((e) => e.listen === "prerequest"), `${name} rewrites its body in a prerequest`);
+  }
 });
 
-test("complexity prerequest skips when the config has no keywords object", () => {
-  const ctx = run(complexityPrerequest, {
-    variables: { complexity_config_json: JSON.stringify({ tier_boundaries: {} }) },
-  });
-  assert.strictEqual(ctx.state.skipped, true, "expected skipRequest()");
+test("model router create fails on an id other than the one it sent, and keeps the stamped id either way", () => {
+  const variables = { router_id: "e2e-model-router-1" };
+  const other = run(routerCreateTest, { responseBody: JSON.stringify({ id: "server-picked" }), variables, strictExpect: true });
+  assert.deepStrictEqual(other.state.tests.map((t) => t.passed), [false], "an id the server picked fails the create");
+  assert.strictEqual(other.vars.router_id, "e2e-model-router-1");
+  const same = run(routerCreateTest, { responseBody: JSON.stringify({ id: "e2e-model-router-1" }), variables, strictExpect: true });
+  assert.deepStrictEqual(same.state.tests.map((t) => t.passed), [true], "the id it sent passes");
+  assert.strictEqual(same.vars.router_id, "e2e-model-router-1");
 });
 
-test("complexity prerequest still injects e2eprobe into a valid config", () => {
-  const ctx = run(complexityPrerequest, {
-    variables: {
-      complexity_config_json: JSON.stringify({
-        tier_boundaries: { simple: 1 },
-        keywords: { simple_keywords: ["hi"] },
-      }),
-    },
-  });
-  assert.strictEqual(ctx.state.skipped, false, "should not skip a valid config");
-  const body = JSON.parse(ctx.pm.request.body.raw);
-  assert.deepStrictEqual(body.keywords.simple_keywords, ["hi", "e2eprobe"]);
-  assert.deepStrictEqual(body.tier_boundaries, { simple: 1 });
+test("model router folder reads the router back after its updates, before it deletes it", () => {
+  const order = routerFolder.item.map((i) => i.name);
+  const readBack = order.indexOf("Get Model Router (After Update)");
+  assert.ok(readBack > order.indexOf("Update Model Router Targets") && readBack < order.indexOf("Delete Model Router"), JSON.stringify(order));
+  assert.strictEqual(routerRequest("Get Model Router (After Update)").request.method, "GET");
 });
 
 // ── Skills / Upload Skill File ────────────────────────────────────────────────
@@ -614,12 +644,18 @@ test("before-create requests are allowed a 404", () => {
     "Get Customer (Before Create)",
     "Get Team (Before Create)",
     "Get Virtual Key (Before Create)",
-    "Get Routing Rule (Before Create)",
+    "Get Model Router (Before Create)",
     "Get Model Config (Before Create)",
     "Get Plugin (Before Create)",
   ]) {
     assert.strictEqual(runGate({ requestName: name, code: 404, body: "{}" }), true, name);
   }
+});
+
+test("a read of the model router the folder deleted is allowed a 404, and only that", () => {
+  assert.strictEqual(runGate({ requestName: "Get Model Router (After Delete)", code: 404, body: "{}" }), true);
+  assert.strictEqual(runGate({ requestName: "Get Model Router (After Delete)", code: 500, body: "{}" }), false);
+  assert.strictEqual(runGate({ requestName: "Get Model Router (After Create)", code: 404, body: "{}" }), false);
 });
 
 test("MCP client requests are allowed a 404", () => {
@@ -1107,13 +1143,13 @@ test("routing-wiring: the Bedrock control-plane get fails on the wrong key, an a
   );
   assert.ok(get, "no /bedrock GetInferenceProfile request");
   const src = get.event.find((e) => e.listen === "test").script.exec.join("\n");
-  const judge = ({ key, id, headers = {} }) => {
+  const judge = ({ key, id, headers = {}, code = 200 }) => {
     const all = { "x-bifrost-routing-info-key": `catwiring-rt-bedrock-control-plane-key-restriction-${key}-r1`, ...headers };
     const results = [];
     const pm = {
       variables: { get: (k) => (k === "run_id" ? "r1" : undefined) },
       response: {
-        code: 200,
+        code,
         text: () => JSON.stringify({ inferenceProfileId: id }),
         json: () => ({ inferenceProfileId: id }),
         headers: { get: (k) => all[k], each: (fn) => Object.entries(all).forEach(([k, v]) => fn({ key: k, value: v })) },
@@ -1130,6 +1166,7 @@ test("routing-wiring: the Bedrock control-plane get fails on the wrong key, an a
   assert.strictEqual(judge({ key: "kwide", id: sonnet }), false, "served by the key outside the restriction");
   assert.strictEqual(judge({ key: "knarrow", id: "us.anthropic.claude-haiku-4-5-20251001-v1:0" }), false, "AWS answered for the alias target");
   assert.strictEqual(judge({ key: "knarrow", id: sonnet, headers: { "x-bifrost-routing-info-alias-model-id": "x" } }), false, "an alias routing header");
+  assert.strictEqual(judge({ key: "knarrow", id: sonnet, code: 403 }), false, "an error answer from the right key");
 });
 
 // routingWiringRequests lists every request of the routing-wiring collection, in order.
@@ -1217,6 +1254,31 @@ function streamExpect(actual, message) {
 const providerHarness = JSON.parse(readFileSync(join(here, "provider-harness.json"), "utf8"));
 const idleFolder = providerHarness.item.find((f) => f.name.includes("Stream idle timeout excludes consumer processing"));
 assert.ok(idleFolder, "stream idle regression folder missing");
+
+// A model router has no fallbacks of its own: each target carries them, and the router API refuses
+// an unknown field with a 400. Every provider-harness script that creates a router must put its
+// fallbacks on the targets.
+test("provider harness model routers carry their fallbacks on their targets", () => {
+  const offenders = [];
+  (function walk(items, trail) {
+    for (const item of items) {
+      const here = [...trail, item.name];
+      if (item.item) walk(item.item, here);
+      for (const event of item.event || []) {
+        const src = (event.script && event.script.exec || []).join("\n");
+        if (!src.includes("/api/routing/model-routers")) continue;
+        // A router body sets fallbacks beside its targets when a script assigns body.fallbacks, or
+        // writes fallbacks after the targets array in the body it sends or builds.
+        const routerLevel =
+          /\bbody\.fallbacks\s*=/.test(src) ||
+          /call\('(?:POST|PUT)', '\/api\/routing\/model-routers[^']*', \{[^\n]*?\}\]\s*,\s*fallbacks\s*:/.test(src) ||
+          /var body = \{[^\n]*?\}\]\s*,\s*fallbacks\s*:/.test(src);
+        if (routerLevel) offenders.push(here.join(" / "));
+      }
+    }
+  })(providerHarness.item, []);
+  assert.deepStrictEqual(offenders, [], "router-level fallbacks in:\n" + offenders.join("\n"));
+});
 function runStreamAssertion(index, responseBody, responseCode = 200, responseTime = 3000, contentType = "text/event-stream") {
   const ctx = sandbox({ responseBody, responseCode });
   ctx.pm.expect = streamExpect;
