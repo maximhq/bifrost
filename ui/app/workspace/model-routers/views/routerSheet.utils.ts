@@ -1,5 +1,5 @@
-import type { ModelRouter, ModelRouterRouting } from "@/lib/types/complexityRouter";
-import { RoutingRuleScope } from "@/lib/types/routingRules";
+import type { ModelRouter, ModelRouterRouting } from "@/lib/types/modelRouters";
+import { RoutingScope } from "@/lib/types/routing";
 import type { ModelRouterSheetFormSchema } from "@/lib/types/schemas";
 import type { RuleGroupType } from "react-querybuilder";
 import type { ConditionMode } from "./formParts";
@@ -55,7 +55,7 @@ export function routerSheetChanges(
 	baselineMode: ConditionMode,
 ): RouterSheetChanges {
 	const saved = baseline.routing;
-	const isGlobal = values.scope === RoutingRuleScope.Global;
+	const isGlobal = values.scope === RoutingScope.Global;
 	const scopeId = isGlobal ? "" : values.scope_id.trim();
 	const priority = Number(values.priority);
 	const celExpression = condition.celExpression.trim();

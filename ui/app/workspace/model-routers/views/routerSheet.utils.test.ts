@@ -1,4 +1,4 @@
-import type { ModelRouter, ModelRouterRouting } from "@/lib/types/complexityRouter";
+import type { ModelRouter, ModelRouterRouting } from "@/lib/types/modelRouters";
 import type { RuleGroupType } from "react-querybuilder";
 import { describe, expect, it } from "vitest";
 import {

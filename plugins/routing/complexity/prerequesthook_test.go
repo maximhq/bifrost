@@ -50,10 +50,10 @@ func newTierRouterFixtureWithConfig(t *testing.T, config *routing.Config) *routi
 func newTierRouterPlugin(t *testing.T, config *routing.Config, targets ...configstoreTables.TableModelRouterTarget) *routing.RoutingPlugin {
 	t.Helper()
 	logger := rules.NewMockLogger()
-	store, err := rules.NewTestRules(context.Background(), t.TempDir(), logger)
+	store, err := rules.NewTestStores(context.Background(), t.TempDir(), logger)
 	require.NoError(t, err)
 	t.Cleanup(store.Close)
-	plugin, err := routing.InitFromStore(context.Background(), config, logger, nil, store.Store, routing.NewMockGovernance())
+	plugin, err := routing.Init(context.Background(), config, logger, nil, store.Live(), routing.NewMockGovernance())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	testRuleStores.Store(plugin, store)

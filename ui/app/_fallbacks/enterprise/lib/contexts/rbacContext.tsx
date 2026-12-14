@@ -30,7 +30,6 @@ export enum RbacResource {
 	Teams = "Teams",
 	RBAC = "RBAC",
 	Governance = "Governance",
-	RoutingRules = "RoutingRules",
 	Routers = "Routers",
 	PromptRepository = "PromptRepository",
 	PromptDeploymentStrategy = "PromptDeploymentStrategy",

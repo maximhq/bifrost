@@ -62,16 +62,10 @@ const llmClassifierMaxCompletionTokens = 512
 func (p *RoutingPlugin) SetChatRequestExecutor(executor ChatRequestExecutor) {
 	if executor == nil {
 		p.chatRequestExecutor.Store(nil)
-		if p.llmClassifier != nil {
-			p.llmClassifier.SetChatFunc(nil)
-		}
 		p.forEachRouterClassifiers(func(rt *modelRouterRuntime) { rt.llm.SetChatFunc(nil) })
 		return
 	}
 	p.chatRequestExecutor.Store(&executor)
-	if p.llmClassifier != nil {
-		p.llmClassifier.SetChatFunc(p.classifyComplexityTextViaLLM)
-	}
 	p.forEachRouterClassifiers(func(rt *modelRouterRuntime) { rt.llm.SetChatFunc(p.classifyComplexityTextViaLLM) })
 }
 
