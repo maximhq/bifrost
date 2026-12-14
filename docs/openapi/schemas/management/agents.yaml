@@ -5,6 +5,8 @@ AgentCreateRequest:
       type: string
       pattern: ^[a-z0-9]+(?:-[a-z0-9]+)*$
       maxLength: 255
+      description: Served at `/agents/a2a/{name}`. Unique among agents; an update may change it, and the agent
+        keeps its ID, grants and push configurations.
     agent_card_url:
       type: string
       description: Absolute HTTP(S) Agent Card URL without URL user information.
@@ -114,6 +116,12 @@ AgentUpstreamTLSConfig:
 AgentUpdateRequest:
   type: object
   properties:
+    name:
+      type: string
+      pattern: ^[a-z0-9]+(?:-[a-z0-9]+)*$
+      maxLength: 255
+      description: Omit to keep the agent's name, or send a different name to rename the agent, which then
+        serves at `/agents/a2a/{name}` under the new name only. A name another agent holds answers 409.
     agent_card_url:
       type: string
       description: Absolute HTTP(S) Agent Card URL without URL user information.
@@ -155,8 +163,8 @@ AgentUpdateRequest:
   required:
   - agent_card_url
   - enabled
-  description: Full replacement. Omitted optional fields are cleared. Masked credential placeholders preserve
-    stored secrets.
+  description: Full replacement. Omitted optional fields are cleared, except `name`, which is kept when omitted.
+    Masked credential placeholders preserve stored secrets. The agent keeps its ID whatever `id` the body sends.
 AgentInspectRequest:
   type: object
   properties:
@@ -496,10 +504,20 @@ AgentInspectedSecurityScheme:
 AgentRegistrationView:
   type: object
   properties:
+    id:
+      type: string
+      format: uuid
+      readOnly: true
+      description: >
+        The agent's ID, assigned when it is registered and kept by every update and rename. The management
+        API addresses the agent by it, and grants and push configurations name the agent by it, so an agent
+        registered again under a deleted agent's name is a new agent with a new ID that no grant of the
+        deleted agent reaches.
     name:
       type: string
       pattern: ^[a-z0-9]+(?:-[a-z0-9]+)*$
       maxLength: 255
+      description: Served at `/agents/a2a/{name}`. Unique among agents; an update may change it.
     agent_card_url:
       type: string
       description: Absolute HTTP(S) Agent Card URL without URL user information.
@@ -540,6 +558,7 @@ AgentRegistrationView:
       type: string
       format: date-time
   required:
+  - id
   - name
   - agent_card_url
   - enabled
@@ -552,8 +571,13 @@ AgentRegistrationView:
 AgentPushConfigView:
   type: object
   properties:
+    agent_id:
+      type: string
+      format: uuid
+      description: ID of the agent the configuration belongs to.
     agent_name:
       type: string
+      description: The agent's current name.
     task_id:
       type: string
     config_id:
@@ -569,6 +593,7 @@ AgentPushConfigView:
       type: string
       format: date-time
   required:
+  - agent_id
   - agent_name
   - task_id
   - config_id

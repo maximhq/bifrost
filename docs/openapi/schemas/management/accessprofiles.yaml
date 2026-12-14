@@ -231,6 +231,18 @@ AccessProfileRelayGrant:
       description: ID of an existing relay.
   additionalProperties: false
 
+AccessProfileAgentGrant:
+  type: object
+  description: One agent, by ID, the holder may call at /agents/a2a/{name}.
+  required:
+    - agent_id
+  properties:
+    agent_id:
+      type: string
+      format: uuid
+      description: ID of an existing agent.
+  additionalProperties: false
+
 AccessProfile:
   type: object
   properties:
@@ -288,6 +300,11 @@ AccessProfile:
       type: array
       items:
         $ref: '#/AccessProfileVirtualMCPLink'
+    agent_grants:
+      type: array
+      description: Agents that holders of this profile may call. With none, the profile grants no agent.
+      items:
+        $ref: '#/AccessProfileAgentGrant'
     relay_configs:
       type: array
       description: Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.
@@ -392,6 +409,11 @@ CreateAccessProfileRequest:
       type: array
       items:
         $ref: '#/AccessProfileVirtualMCPLink'
+    agent_grants:
+      type: array
+      description: Agents that holders of this profile may call. Each agent_id must be the ID of an existing agent; a blank, duplicate or unknown agent_id is rejected with 400.
+      items:
+        $ref: '#/AccessProfileAgentGrant'
     relay_configs:
       type: array
       description: Relays that keys governed by this profile may call, and which of their routes. Each relay_id must be the ID of an existing relay and each route ID one of its routes.
@@ -482,6 +504,11 @@ UpdateAccessProfileRequest:
       type: array
       items:
         $ref: '#/AccessProfileVirtualMCPLink'
+    agent_grants:
+      type: array
+      description: Replaces the profile's agent access. Omit to leave it unchanged; [] clears it. Each agent_id must be the ID of an existing agent; a blank, duplicate or unknown agent_id is rejected with 400.
+      items:
+        $ref: '#/AccessProfileAgentGrant'
     relay_configs:
       type: array
       description: Replaces the profile's relay access. Omit to leave it unchanged; [] clears it. Each relay_id must be the ID of an existing relay and each route ID one of its routes.

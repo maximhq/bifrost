@@ -97,8 +97,8 @@ func (a *MyAccount) GetConfiguredAgents() ([]string, error) {
     return nil, nil
 }
 
-func (a *MyAccount) GetConfigForAgent(name string) (*schemas.AgentRegistration, error) {
-    return nil, fmt.Errorf("agent %s not configured", name)
+func (a *MyAccount) GetConfigForAgent(id string) (*schemas.AgentRegistration, error) {
+    return nil, fmt.Errorf("agent %s not configured", id)
 }
 
 // Main function implement to initialize bifrost and make a request
