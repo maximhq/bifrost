@@ -1476,6 +1476,72 @@ func TestToBedrockResponsesRequest_ToolChoiceNoneKeepsTools(t *testing.T) {
 	}
 }
 
+// tool_choice "none" must survive the history rebuild as well. When the request carries no
+// top-level tools, ensureResponsesToolConfigForConversation rebuilds toolConfig from the
+// function_call/function_call_output blocks in the input, and the native instruction is only
+// applied after that. Both the rebuilt definition and the instruction therefore have to be on
+// the same Converse body, otherwise an ordering regression would pass every supplied-tools case.
+func TestToBedrockResponsesRequest_ToolChoiceNoneAfterHistoryRebuild(t *testing.T) {
+	const model = "global.anthropic.claude-sonnet-4-6"
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	text := func(s string) *schemas.ResponsesMessageContent {
+		return &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr(s)}
+	}
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Bedrock,
+		Model:    model,
+		Input: []schemas.ResponsesMessage{
+			{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: text("Weather in Tokyo?")},
+			{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("call_1"), Name: schemas.Ptr("get_weather"), Arguments: schemas.Ptr(`{"city":"Tokyo"}`),
+			}},
+			{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("call_1"), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("sunny")},
+			}},
+			{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: text("Summarize that in one line.")},
+		},
+		Params: &schemas.ResponsesParameters{
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
+		},
+	}
+	out, err := ToBedrockResponsesRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+	}
+	if out.ToolConfig == nil || len(out.ToolConfig.Tools) == 0 {
+		t.Fatal("expected the tool definition to be rebuilt from the input history")
+	}
+	rebuilt := false
+	for _, tool := range out.ToolConfig.Tools {
+		if tool.ToolSpec != nil && tool.ToolSpec.Name == "get_weather" {
+			rebuilt = true
+		}
+	}
+	if !rebuilt {
+		t.Fatalf("rebuilt toolConfig does not carry get_weather: %+v", out.ToolConfig.Tools)
+	}
+	if out.ToolConfig.ToolChoice != nil {
+		t.Errorf("typed toolConfig.toolChoice must stay unset for none, got %+v", out.ToolConfig.ToolChoice)
+	}
+	if got := converseToolChoiceField(t, out); fmt.Sprint(got) != fmt.Sprint(map[string]any{"type": "none"}) {
+		t.Errorf("additionalModelRequestFields.tool_choice = %v, want map[type:none]", got)
+	}
+	var toolUses, toolResults int
+	for _, msg := range out.Messages {
+		for _, block := range msg.Content {
+			if block.ToolUse != nil {
+				toolUses++
+			}
+			if block.ToolResult != nil {
+				toolResults++
+			}
+		}
+	}
+	if toolUses != 1 || toolResults != 1 {
+		t.Errorf("history replay kept %d toolUse and %d toolResult blocks, want 1 and 1", toolUses, toolResults)
+	}
+}
+
 // With no tool definitions anywhere, Anthropic rejects tool_choice outright, so an
 // explicit "none" from a client that always sends it must not become a native field.
 func TestToBedrockResponsesRequest_ToolChoiceNoneWithoutTools(t *testing.T) {
