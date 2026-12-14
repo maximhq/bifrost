@@ -45,6 +45,9 @@ export const MATCH_ORDER = [
   // After huggingface, whose router serves Baseten-hosted models; ahead of anthropic and
   // openai, which Baseten rows name through the /anthropic route and OpenAI-only fields.
   "baseten",
+  // Ahead of openai, which Alchemy rows name in vendor-prefixed model ids like
+  // alchemy/openai/whisper-large-v3-turbo and in folder descriptions.
+  "alchemy",
   "vertex",
   "azure",
   "bedrock_mantle",
