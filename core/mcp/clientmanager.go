@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -660,7 +661,7 @@ func (m *MCPManager) AwaitReconnect(clientID string, budget time.Duration) (bool
 func (m *MCPManager) CloseAndMarkNeedsReauth(id string) (retErr error) {
 	finish, ok := m.beginExclusiveClientOp(id)
 	if !ok {
-		return fmt.Errorf("reconnect or connection credential update already in progress for MCP client %s", id)
+		return fmt.Errorf("mcp client %s: %w", id, ErrMCPClientBusy)
 	}
 	defer func() { finish(retErr) }()
 
@@ -714,7 +715,7 @@ func (m *MCPManager) ReconnectClient(id string) (retErr error) {
 	// Acquire per-client reconnect/update guard before reading config snapshot.
 	finish, ok := m.beginExclusiveClientOp(id)
 	if !ok {
-		return errReconnectInProgress
+		return ErrMCPClientBusy
 	}
 	defer func() { finish(retErr) }()
 	return m.reconnect(id, m.ctx)
@@ -728,7 +729,7 @@ func (m *MCPManager) reconnectFromChecker(id string) (retErr error) {
 	defer cancel()
 	finish, ok := m.beginClientOp(id, cancel, false)
 	if !ok {
-		return errReconnectInProgress
+		return ErrMCPClientBusy
 	}
 	defer func() { finish(retErr) }()
 	return m.reconnect(id, dialCtx)
@@ -1067,21 +1068,21 @@ func (m *MCPManager) RefreshClientTools(ctx context.Context, clientID string) (i
 //
 // AddClient connects the MCP client with this ID, whose configuration it reads from the Account,
 // using the provided context for request-scoped connect hooks. Existing transport lifetimes still
-// use the manager context so persistent MCP connections are not tied to the caller.
+// use the manager context so persistent MCP connections are not tied to the caller. A dial that
+// fails keeps the client, unstable with the failure recorded, and a connection checker recovers it
+// (see keepAfterFailedDial); the dial's error is returned.
 func (m *MCPManager) AddClient(requestCtx context.Context, id string) error {
 	config := m.config(id)
 	if config == nil {
 		return fmt.Errorf("mcp client %s is not configured in the account: %w", id, schemas.ErrMCPClientNotFound)
 	}
-	_, err := m.addClient(requestCtx, config, false)
+	_, err := m.addClient(requestCtx, config)
 	return err
 }
 
-// addClient is AddClient. With keepOnDialFailure, as the boot dial asks, a
-// failed dial keeps the client instead of removing it (see
-// keepAfterFailedBootDial). dialed reports whether the dial was reached, so a
-// caller can tell a failed dial from a client refused before it.
-func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPClientConfig, keepOnDialFailure bool) (dialed bool, retErr error) {
+// addClient is AddClient. dialed reports whether the dial was reached, so a caller can tell a
+// failed dial, whose client is kept, from a client refused before it, which is not added.
+func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPClientConfig) (dialed bool, retErr error) {
 	if requestCtx == nil {
 		requestCtx = m.ctx
 	}
@@ -1154,7 +1155,7 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 	if !ok {
 		delete(m.clientMap, config.ID)
 		m.mu.Unlock()
-		return false, fmt.Errorf("client %s: conflicting operation already in progress", config.Name)
+		return false, fmt.Errorf("mcp client %s: %w", config.Name, ErrMCPClientBusy)
 	}
 	defer func() { finish(retErr) }()
 
@@ -1243,15 +1244,7 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 
 	// Connect using the copied config
 	if err := m.connectToMCPClient(requestCtx, configCopy); err != nil {
-		if keepOnDialFailure {
-			m.keepAfterFailedBootDial(configCopy, placeholder)
-			return true, err
-		}
-		// Clean up the failed entry — this is a user-initiated action (UI/API),
-		// so surface the error cleanly rather than retaining a ghost entry.
-		m.mu.Lock()
-		delete(m.clientMap, config.ID)
-		m.mu.Unlock()
+		m.keepAfterFailedDial(configCopy, placeholder)
 		// Returned as is: the caller says the connect failed, and repeating it
 		// here is how create errors came to read "failed to connect" three times.
 		return true, err
@@ -1260,12 +1253,12 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 	return true, nil
 }
 
-// keepAfterFailedBootDial keeps a boot client whose dial failed: the entry the
-// failed dial left unstable, with its failure recorded, gets a checker that
-// recovers it. Nothing is kept once entry is no longer the client's: the API
-// serves while the boot dial runs, and recovering a client an admin removed
-// meanwhile would bring it back.
-func (m *MCPManager) keepAfterFailedBootDial(config *schemas.MCPClientConfig, entry *clientConn) {
+// keepAfterFailedDial keeps a client whose first dial failed, at boot as after a write: the entry
+// the failed dial left unstable, with its failure recorded and no tools, gets a checker that
+// recovers it, so a client saved while its upstream is down connects once the upstream is back.
+// Nothing is kept once entry is no longer the client's: recovering a client removed meanwhile would
+// bring it back.
+func (m *MCPManager) keepAfterFailedDial(config *schemas.MCPClientConfig, entry *clientConn) {
 	m.mu.RLock()
 	current := m.clientMap[config.ID]
 	m.mu.RUnlock()
@@ -1319,6 +1312,53 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 		return nil, fmt.Errorf("failed to create HTTP transport for verification: %w", err)
 	}
 	return signerSafeTransport(config, httpTransport), nil
+}
+
+// VerifyClient checks that the client config describes connects, as a build of it would, and keeps
+// no connection: it dials the upstream with the credential the client would connect with, through
+// the connect plugin gate, initializes, lists what the server offers, closes the connection and
+// returns what it discovered. It checks a shared HTTP or SSE client, sticky or per call. A stdio
+// client is neither started nor passed through the gate: only its configured command is looked up
+// on PATH (see stdioCommandError), and nil discovery is returned for it. It answers nil, nil for a client it cannot check without building it or that a
+// build would not dial: an in-process or OpenAPI client (nothing is dialed until a tool is called),
+// a disabled client, a client waiting for its admin step, and a client whose callers bring their
+// own credential (its admin step checks it). A client_credentials token it
+// mints is cached under the credentials it was minted with, the token a build of the same record
+// uses. An aws_sigv4 signer refusal (a message endpoint on another origin, a redirect) stays behind
+// the error it returns, as a connect's does (connectGateFailure).
+func (m *MCPManager) VerifyClient(ctx context.Context, config *schemas.MCPClientConfig) (*schemas.MCPDiscovery, error) {
+	if err := ValidateClientConfig(config); err != nil {
+		return nil, fmt.Errorf("invalid MCP client configuration: %w", err)
+	}
+	if config.Disabled || awaitsAdminVerification(config) || config.AuthType.IsPerUser() {
+		return nil, nil
+	}
+	if config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
+		return nil, stdioCommandError(config)
+	}
+	if config.ConnectionType != schemas.MCPConnectionTypeHTTP && config.ConnectionType != schemas.MCPConnectionTypeSSE {
+		return nil, nil
+	}
+	authHeaders, err := m.credStore.ConnectionHeaders(schemas.NewBifrostContext(ctx, schemas.NoDeadline), config)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve the client's credential: %w", err)
+	}
+	headers := make(map[string]string, len(authHeaders))
+	for k := range authHeaders {
+		headers[k] = authHeaders.Get(k)
+	}
+	return m.verifyHeadersConnection(ctx, config, headers, 0, true)
+}
+
+// stdioCommandError reports, without starting the process or running any hook, whether a stdio
+// client's configured command resolves on this process's PATH, as starting it resolves it. A
+// failure wraps schemas.ErrMCPStdioCommandUnavailable. The environment variables the client lists
+// are checked when its process is started, not here.
+func stdioCommandError(config *schemas.MCPClientConfig) error {
+	if _, err := exec.LookPath(config.StdioConfig.Command); err != nil {
+		return fmt.Errorf("%w: %w", schemas.ErrMCPStdioCommandUnavailable, err)
+	}
+	return nil
 }
 
 // VerifyPerUserOAuthConnection creates a temporary MCP connection using the
@@ -1515,11 +1555,14 @@ func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *s
 //   - map[string]schemas.ChatTool: discovered tools keyed by prefixed name
 //   - error: any error during verification
 func (m *MCPManager) VerifyHeadersConnection(ctx context.Context, config *schemas.MCPClientConfig, userHeaders map[string]string) (*schemas.MCPDiscovery, error) {
-	return m.verifyHeadersConnection(ctx, config, userHeaders, 0)
+	return m.verifyHeadersConnection(ctx, config, userHeaders, 0, false)
 }
 
 // verifyHeadersConnection is VerifyHeadersConnection; eachList as in verifyPerUserOAuthConnection.
-func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schemas.MCPClientConfig, userHeaders map[string]string, eachList time.Duration) (*schemas.MCPDiscovery, error) {
+// keepSignerRefusal keeps an aws_sigv4 signer refusal behind a failed gate's error, as
+// connectGateFailure does for a connect, for the check a client gets before it is saved; the
+// per-user and discovery callers get the gate's text alone, which their retry classifiers read.
+func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schemas.MCPClientConfig, userHeaders map[string]string, eachList time.Duration, keepSignerRefusal bool) (*schemas.MCPDiscovery, error) {
 	if config.ConnectionString == nil || config.ConnectionString.GetValue() == "" {
 		return nil, fmt.Errorf("connection URL is required for per-user headers verification")
 	}
@@ -1641,6 +1684,9 @@ func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schema
 	})
 
 	if gateErr != nil {
+		if keepSignerRefusal {
+			return nil, fmt.Errorf("failed to verify MCP connection: %w", connectGateFailure(gateErr))
+		}
 		return nil, fmt.Errorf("failed to verify MCP connection: %s", gateErr.GetErrorString())
 	}
 	if tempClient == nil {
@@ -1714,7 +1760,7 @@ func (m *MCPManager) discoverWithHeaders(ctx context.Context, config *schemas.MC
 		for k := range headers {
 			userHeaders[k] = headers.Get(k)
 		}
-		return m.verifyHeadersConnection(ctx, config, userHeaders, eachList)
+		return m.verifyHeadersConnection(ctx, config, userHeaders, eachList, false)
 	default:
 		return nil, fmt.Errorf("admin tool discovery not supported for auth_type %q", authType)
 	}
@@ -1805,7 +1851,7 @@ func (m *MCPManager) SetClientDiscovery(clientID string, discovery *schemas.MCPD
 
 // ReloadClient makes the client with this ID follow the record the Account serves for it, once the
 // caller changed that record: a client the manager does not hold yet is added and connected
-// (AddClient), a held one is edited (UpdateClient: its connection is kept when nothing it dials with
+// (AddClient, which keeps it with a connection checker when its dial fails), a held one is edited (UpdateClient: its connection is kept when nothing it dials with
 // changed and redialed when something did), and a held one the Account no longer serves is removed.
 // The removal reads the Account again under the manager's lock, so a client that another reload
 // added for a record created meanwhile is kept. Adding and editing both run ValidateClientConfig on
@@ -2242,7 +2288,7 @@ func rebindName(name, clientName string) string {
 func (m *MCPManager) UpdateClient(id string) (retErr error) {
 	finish, ok := m.beginExclusiveClientOp(id)
 	if !ok {
-		return fmt.Errorf("reconnect or connection credential update already in progress for MCP client %s", id)
+		return fmt.Errorf("mcp client %s: %w", id, ErrMCPClientBusy)
 	}
 	defer func() { finish(retErr) }()
 
@@ -2556,7 +2602,7 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 func (m *MCPManager) rebuildOpenAPIClient(ctx context.Context, clientID string) (n int, retErr error) {
 	finish, ok := m.beginExclusiveClientOp(clientID)
 	if !ok {
-		return 0, fmt.Errorf("another operation is already in progress for mcp client %s, try again once it completes", clientID)
+		return 0, fmt.Errorf("mcp client %s: %w", clientID, ErrMCPClientBusy)
 	}
 	defer func() { finish(retErr) }()
 	m.mu.RLock()
@@ -2736,7 +2782,7 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 	// restores the record it was built from.
 	finish, ok := m.beginExclusiveClientOp(id)
 	if !ok {
-		return errReconnectInProgress
+		return ErrMCPClientBusy
 	}
 	defer func() { finish(retErr) }()
 
