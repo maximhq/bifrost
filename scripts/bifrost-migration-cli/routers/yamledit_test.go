@@ -1,0 +1,183 @@
+package routers
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
+)
+
+func applyYAML(t *testing.T, in string, p *plan) string {
+	t.Helper()
+	doc, err := parseYAMLDocument([]byte(in))
+	require.NoError(t, err)
+	if p.moved == nil {
+		p.moved = map[int]int{}
+	}
+	out, err := doc.apply(p)
+	require.NoError(t, err)
+	return string(out)
+}
+
+// TestYAMLDocumentApply pins the edits on a values file: the two keys go with the comment written
+// on them, the governance block goes when nothing else is left in it, routers are added to a list
+// written with its dashes at the key's indentation or indented, to a list written inline, or as
+// bifrost's last key, and a declared router's priority is rewritten in place.
+func TestYAMLDocumentApply(t *testing.T) {
+	router := []configstore.ModelRouter{conditionalRouter("rr-1", 0)}
+	item := []string{
+		"- id: rr-1",
+		"  name: rr-1",
+		"  mode: conditional",
+		"  targets:",
+		"    - provider: openai",
+		"      model: gpt-4o",
+		"      weight: 1",
+		"  routing:",
+		"    enabled: true",
+		"    scope: global",
+		"    priority: 0",
+	}
+	indented := func(n int) string {
+		pad := strings.Repeat(" ", n)
+		lines := make([]string, len(item))
+		for i, line := range item {
+			lines[i] = pad + line
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	t.Run("governance left empty, routers added as bifrost's last key", func(t *testing.T) {
+		in := "bifrost:\n  appDir: /app/data\n\n  # Rules.\n  governance:\n    # The rules.\n    routingRules:\n      - name: a\n        cel_expression: \"true\"\n    complexityAnalyzerConfig: null\n\n  # Client settings.\n  client:\n    enableLogging: true\n"
+		want := "bifrost:\n  appDir: /app/data\n\n  # Client settings.\n  client:\n    enableLogging: true\n  modelRouters:\n" + indented(4) + "\n"
+		assert.Equal(t, want, applyYAML(t, in, &plan{routers: router}))
+	})
+
+	t.Run("appended to a list whose dashes sit at the key's indentation, with a priority moved", func(t *testing.T) {
+		in := "bifrost:\n  governance:\n    budgets: []\n    routingRules: []\n  modelRouters:\n  - id: old\n    routing:\n      scope: global\n      priority: 0 # first\n  client: {}\n"
+		want := "bifrost:\n  governance:\n    budgets: []\n  modelRouters:\n  - id: old\n    routing:\n      scope: global\n      priority: 3 # first\n" + indented(2) + "\n  client: {}\n"
+		assert.Equal(t, want, applyYAML(t, in, &plan{routers: router, moved: map[int]int{0: 3}}))
+	})
+
+	t.Run("written again from an inline list", func(t *testing.T) {
+		in := "bifrost:\n  governance:\n    routingRules: [{name: a}]\n    budgets: []\n  modelRouters: []\n"
+		want := "bifrost:\n  governance:\n    budgets: []\n  modelRouters:\n" + indented(4) + "\n"
+		assert.Equal(t, want, applyYAML(t, in, &plan{routers: router}))
+	})
+
+	t.Run("windows line endings are kept", func(t *testing.T) {
+		in := "bifrost:\r\n  governance:\r\n    routingRules: []\r\n    budgets: []\r\n"
+		out := applyYAML(t, in, &plan{})
+		assert.Equal(t, "bifrost:\r\n  governance:\r\n    budgets: []\r\n", out)
+	})
+
+	t.Run("four-space indentation", func(t *testing.T) {
+		in := "bifrost:\n    governance:\n        routingRules: []\n"
+		out := applyYAML(t, in, &plan{routers: router})
+		var values struct {
+			Bifrost struct {
+				ModelRouters []map[string]any `yaml:"modelRouters"`
+			} `yaml:"bifrost"`
+		}
+		require.NoError(t, yaml.Unmarshal([]byte(out), &values))
+		require.Len(t, values.Bifrost.ModelRouters, 1)
+		assert.Equal(t, "rr-1", values.Bifrost.ModelRouters[0]["id"])
+		assert.Contains(t, out, "    modelRouters:\n        - id: rr-1\n          name: rr-1\n")
+	})
+}
+
+// TestParseYAMLDocument pins what is read from a values file: the rules and settings as config.json
+// would get them from the chart, and the declared routers' routing.
+func TestParseYAMLDocument(t *testing.T) {
+	doc, err := parseYAMLDocument([]byte(`bifrost:
+  governance:
+    routingRules:
+      - id: rr-1
+        name: a
+        cel_expression: model == "x"
+        fallbacks: [openai/gpt-4o]
+        targets:
+          - provider: openai
+            weight: 0.5
+    complexityAnalyzerConfig:
+      keywords:
+        simple_keywords: [hi]
+  modelRouters:
+    - id: x
+      routing: {scope: global, priority: 2}
+`))
+	require.NoError(t, err)
+	decl := doc.declared()
+	require.Len(t, decl.rules, 1)
+	assert.Equal(t, `model == "x"`, decl.rules[0].CelExpression)
+	assert.Equal(t, 0.5, decl.rules[0].Targets[0].Weight)
+	require.NotNil(t, decl.complexity)
+	assert.Equal(t, []string{"hi"}, decl.complexity.Keywords.SimpleKeywords)
+	require.Len(t, decl.routers, 1)
+	assert.Equal(t, 2, decl.routers[0].routing.Priority)
+	assert.Nil(t, decl.store, "a values file names no store")
+
+	doc, err = parseYAMLDocument([]byte("image:\n  tag: v1\n"))
+	require.NoError(t, err)
+	assert.False(t, doc.declared().hasRoutingRules)
+}
+
+// TestYAMLDocumentAddsAnOmittedPriority pins that a moved router whose routing omits its priority
+// gets one, under a routing written in block form or inline.
+func TestYAMLDocumentAddsAnOmittedPriority(t *testing.T) {
+	in := "bifrost:\n  governance:\n    routingRules: []\n    budgets: []\n  modelRouters:\n" +
+		"    - id: block\n      routing:\n        enabled: true\n        scope: global\n" +
+		"    - {id: inline, routing: {enabled: true, scope: global}}\n"
+	out := applyYAML(t, in, &plan{moved: map[int]int{0: 4, 1: 5}})
+	assert.Contains(t, out, "        scope: global\n        priority: 4\n")
+	assert.Contains(t, out, "    - {id: inline, routing: {enabled: true, scope: global, priority: 5}}\n")
+}
+
+// TestYAMLDocumentAddsAPriorityAboveTheRoutersAppended pins that a priority added under the routing
+// of the list's last router stays with that router when the new routers are appended after it.
+func TestYAMLDocumentAddsAPriorityAboveTheRoutersAppended(t *testing.T) {
+	in := "bifrost:\n  governance:\n    routingRules: []\n  modelRouters:\n" +
+		"    - id: old\n      routing:\n        enabled: true\n        scope: global\n" +
+		"  client: {}\n"
+	out := applyYAML(t, in, &plan{routers: []configstore.ModelRouter{conditionalRouter("rr-1", 0)}, moved: map[int]int{0: 1}})
+	assert.Contains(t, out, "    - id: old\n      routing:\n        enabled: true\n        scope: global\n        priority: 1\n    - id: rr-1\n")
+	assert.True(t, strings.HasSuffix(out, "        priority: 0\n  client: {}\n"), out)
+}
+
+// TestYAMLDocumentRewritesAPriorityAfterWideCharacters pins that a priority is found by byte, not
+// by the character column the parser gives, so text such as "café" before it on the line moves
+// nothing, and that two priorities on one line are both rewritten.
+func TestYAMLDocumentRewritesAPriorityAfterWideCharacters(t *testing.T) {
+	in := "bifrost:\n  governance:\n    routingRules: []\n    budgets: []\n  modelRouters:\n" +
+		"    - {id: café, name: café, mode: conditional, routing: {enabled: true, scope: global, priority: 0}}\n" +
+		"  other: [{id: é, routing: {priority: 1}}]\n"
+	out := applyYAML(t, in, &plan{moved: map[int]int{0: 7}})
+	assert.Contains(t, out, "    - {id: café, name: café, mode: conditional, routing: {enabled: true, scope: global, priority: 7}}\n")
+}
+
+// TestYAMLDocumentKeepsTheMovesOfAnInlineList pins that an inline list written again in block form
+// carries its routers' moved priorities and keeps the comment on its line.
+func TestYAMLDocumentKeepsTheMovesOfAnInlineList(t *testing.T) {
+	in := "bifrost:\n  governance:\n    routingRules: []\n    budgets: []\n" +
+		"  modelRouters: [{id: old, routing: {scope: global, priority: 0}}]  # declared here\n"
+	out := applyYAML(t, in, &plan{routers: []configstore.ModelRouter{conditionalRouter("rr-1", 0)}, moved: map[int]int{0: 1}})
+	assert.Contains(t, out, "  modelRouters: # declared here\n    - id: old\n      routing:\n        scope: global\n        priority: 1\n    - id: rr-1\n")
+}
+
+// TestYAMLDocumentKeepsTheRestOfAnInlineGovernance pins that removing the keys from a governance
+// mapping written inline keeps every other key of it.
+func TestYAMLDocumentKeepsTheRestOfAnInlineGovernance(t *testing.T) {
+	in := "bifrost:\n  governance: {budgets: [{id: b, max_limit: 10, reset_duration: 1M}], routingRules: []}\n  client: {}\n"
+	out := applyYAML(t, in, &plan{})
+	var values struct {
+		Bifrost struct {
+			Governance map[string]any `yaml:"governance"`
+		} `yaml:"bifrost"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(out), &values))
+	assert.Equal(t, map[string]any{"budgets": []any{map[string]any{"id": "b", "max_limit": 10, "reset_duration": "1M"}}}, values.Bifrost.Governance)
+	assert.Contains(t, out, "  client: {}\n")
+}

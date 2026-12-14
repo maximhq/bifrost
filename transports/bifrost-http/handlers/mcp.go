@@ -46,6 +46,11 @@ type MCPManager interface {
 	// the runtime did not follow the saved delete.
 	RemoveMCPClient(ctx context.Context, id string) error
 	UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error
+	// ReloadMCPClient re-reads an MCP client's row into the live store after the handler wrote a
+	// change the runtime does not serve from (a linked OAuth config, a recorded verification, a
+	// rolled-back update); the runtime is left as it is. A failure is a *lib.SavedNotAppliedError:
+	// the write stands and memory keeps the previous record.
+	ReloadMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	// UpdateMCPClientCredentials reconnects an existing MCP client using updated headers
 	UpdateMCPClientCredentials(ctx context.Context, id string, newConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error
 	ReconnectMCPClient(ctx context.Context, id string) error
@@ -59,8 +64,6 @@ type MCPManager interface {
 	// connection and flips it to needs_reauth, without attempting a new
 	// dial. Used after OAuth credential rotation.
 	CloseAndMarkNeedsReauth(ctx context.Context, id string) error
-	DisableMCPClient(ctx context.Context, id string) error
-	EnableMCPClient(ctx context.Context, id string) error
 	// VerifyPerUserOAuthConnection verifies an MCP server using a temporary access
 	// token and discovers available tools. The connection is closed after verification.
 	VerifyPerUserOAuthConnection(ctx context.Context, config *schemas.MCPClientConfig, accessToken string) (*schemas.MCPDiscovery, error)
@@ -580,7 +583,7 @@ func (h *MCPHandler) initiateMCPClientVerification(ctx *fasthttp.RequestCtx) {
 		"auth_type":       clientConfig.AuthType,
 		"oauth_config_id": flowInitiation.OauthConfigID,
 	})
-	if err := h.refreshMCPClientRow(ctx, clientConfig.ID); err != nil {
+	if err := h.manager.ReloadMCPClient(ctx, clientConfig.ID); err != nil {
 		sendMCPClientReloadError(ctx, "linking its OAuth config", err)
 		return
 	}
@@ -757,7 +760,7 @@ func (h *MCPHandler) recordAdminVerification(ctx context.Context, config *schema
 	}
 	err := h.store.ConfigStore.ClearMCPClientPendingVerification(ctx, config.ID)
 	if err == nil {
-		if refreshErr := h.refreshMCPClientRow(ctx, config.ID); refreshErr != nil {
+		if refreshErr := h.manager.ReloadMCPClient(ctx, config.ID); refreshErr != nil {
 			return fmt.Errorf("MCP client %s: %w", config.ID, refreshErr)
 		}
 	}
@@ -1011,7 +1014,7 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 	// client read as verified, so a retry stops at the replay guard. The
 	// remaining steps run anyway, and the failed reload is reported once they
 	// have.
-	reloadErr := h.refreshMCPClientRow(ctx, clientConfig.ID)
+	reloadErr := h.manager.ReloadMCPClient(ctx, clientConfig.ID)
 	// Record the verification, then set the discovery on the client, after
 	// persistence succeeds — not before. SetClientDiscovery may propagate this
 	// update to other observers of the DB row (deployment-specific), so it must
@@ -1242,7 +1245,7 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 	// A failed reload is handled as in verify-headers: the remaining steps
 	// run, since a retry would stop at the replay guard, and the reload is
 	// reported once they have.
-	reloadErr := h.refreshMCPClientRow(ctx, clientConfig.ID)
+	reloadErr := h.manager.ReloadMCPClient(ctx, clientConfig.ID)
 	// Record the verification, then set the discovery on the client, after
 	// persistence succeeds — not before. SetClientDiscovery may propagate this
 	// update to other observers of the DB row (deployment-specific), so it must
@@ -3047,6 +3050,9 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			AllowByDefault:         req.AllowByDefault,
 		}
 
+		if !validMCPClientRecord(ctx, schemasConfig) {
+			return
+		}
 		// Verify connection and discover tools using the admin's sample
 		// header values. The discovery is stored with the client in the
 		// create, so the DB row includes it from the start, the same
@@ -3209,6 +3215,9 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			AllowByDefault:         req.AllowByDefault,
 		}
 
+		if !validMCPClientRecord(ctx, schemasConfig) {
+			return
+		}
 		// Resolve an admin credential for synchronous verification + tool
 		// discovery, mirroring the other per-user branches: the signed-in
 		// admin's own identity-provider token (the one the request carries,
@@ -3560,6 +3569,9 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		schemasConfig.OpenAPIConfig = preparedOpenAPI.config
 		schemasConfig.PerUserHeaderKeys = req.PerUserHeaderKeys
 	}
+	if !validMCPClientRecord(ctx, schemasConfig) {
+		return
+	}
 
 	// Creating MCP client config in config store
 	if h.store.ConfigStore != nil {
@@ -3620,6 +3632,18 @@ func mcpConnectFailureStatus(err error) int {
 		return fasthttp.StatusBadRequest
 	}
 	return fasthttp.StatusInternalServerError
+}
+
+// validMCPClientRecord checks the record a create or update is about to store with
+// mcp.ValidateClientConfig, the one MCP client validator, which the runtime runs again before it adds
+// or edits the client, and answers 400 with its error when it refuses the record. It reports whether
+// the record passed.
+func validMCPClientRecord(ctx *fasthttp.RequestCtx, config *schemas.MCPClientConfig) bool {
+	if err := mcp.ValidateClientConfig(config); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid MCP client configuration: %v", err))
+		return false
+	}
+	return true
 }
 
 // storedMCPClientConfig reads MCP client id's stored row and converts it with the live store's
@@ -4260,52 +4284,6 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "oauth credentials cannot be rotated while disabling a client; send these as two separate requests")
 		return
 	}
-	// Pre-flight the new static headers or TLS settings against the upstream
-	// before anything is written. VerifyHeadersConnection dials its own
-	// ephemeral transport and closes it, touching neither the stored row nor
-	// the live connection, so a rejected credential leaves the client exactly
-	// as it was, still
-	// serving on the headers that work. Committing first and reconnecting
-	// afterwards cannot offer that: the failed dial drops the live connection
-	// (leaving the client unusable with "no active connection") while the bad
-	// headers are already persisted, so the connection checker has nothing
-	// good to retry with. Same verify-then-persist order the create path uses
-	// for per-user headers.
-	if preflightConnectionEdit {
-		verifyConfig := *existingConfig
-		verifyConfig.Headers = headers
-		verifyConfig.TLSConfig = tlsConfig
-		verifyConfig.MaxProtocolVersion = resolvedMaxProtocolVersion
-		// Only Authorization goes in this map. VerifyHeadersConnection layers
-		// StaticConfigHeaders(verifyConfig) in itself, which already carries
-		// every other header on the config; Authorization is the one entry
-		// that set deliberately withholds (so plugins never observe the
-		// bearer), and it gets applied after the plugin gate instead. Passing
-		// exactly that one header here reproduces the header set a real
-		// sticky dial builds, since sharedHeadersResolver.ConnectionHeaders
-		// resolves only Authorization too — including its first-match-wins
-		// behavior if the map somehow holds two casings of the name.
-		verifyHeaders := make(map[string]string, 1)
-		for key, value := range headers {
-			if strings.EqualFold(key, "Authorization") {
-				verifyHeaders["Authorization"] = value.GetValue()
-				break
-			}
-		}
-		bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, h.store)
-		_, verifyErr := h.manager.VerifyHeadersConnection(bifrostCtx, &verifyConfig, verifyHeaders)
-		cancel()
-		if verifyErr != nil {
-			edited := "headers"
-			if !staticHeadersChanged {
-				edited = "TLS settings"
-			} else if tlsChanged {
-				edited = "headers and TLS settings"
-			}
-			SendError(ctx, fasthttp.StatusUnprocessableEntity, fmt.Sprintf("The new %s were rejected by the MCP server, so nothing was changed: %v", edited, verifyErr))
-			return
-		}
-	}
 
 	// Rotation is deferred until after the DB and in-memory client updates
 	// below both succeed (see the call site further down): RotateMCPOAuthConfig
@@ -4428,6 +4406,62 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		PerUserDiscovery:       perUserDiscovery,
 		PendingVerification:    existingConfig.PendingVerification,
 	}
+	// Checked as the row will hold it: an update that leaves openapi_config out keeps the stored one.
+	storedRecord := *schemasConfig
+	if storedRecord.OpenAPIConfig == nil {
+		storedRecord.OpenAPIConfig = existingConfig.OpenAPIConfig
+	}
+	if !validMCPClientRecord(ctx, &storedRecord) {
+		return
+	}
+
+	// Pre-flight the new static headers or TLS settings against the upstream
+	// once the record passes the validator and before anything is written.
+	// VerifyHeadersConnection dials its own
+	// ephemeral transport and closes it, touching neither the stored row nor
+	// the live connection, so a rejected credential leaves the client exactly
+	// as it was, still
+	// serving on the headers that work. Committing first and reconnecting
+	// afterwards cannot offer that: the failed dial drops the live connection
+	// (leaving the client unusable with "no active connection") while the bad
+	// headers are already persisted, so the connection checker has nothing
+	// good to retry with. Same verify-then-persist order the create path uses
+	// for per-user headers.
+	if preflightConnectionEdit {
+		verifyConfig := *existingConfig
+		verifyConfig.Headers = headers
+		verifyConfig.TLSConfig = tlsConfig
+		verifyConfig.MaxProtocolVersion = resolvedMaxProtocolVersion
+		// Only Authorization goes in this map. VerifyHeadersConnection layers
+		// StaticConfigHeaders(verifyConfig) in itself, which already carries
+		// every other header on the config; Authorization is the one entry
+		// that set deliberately withholds (so plugins never observe the
+		// bearer), and it gets applied after the plugin gate instead. Passing
+		// exactly that one header here reproduces the header set a real
+		// sticky dial builds, since sharedHeadersResolver.ConnectionHeaders
+		// resolves only Authorization too — including its first-match-wins
+		// behavior if the map somehow holds two casings of the name.
+		verifyHeaders := make(map[string]string, 1)
+		for key, value := range headers {
+			if strings.EqualFold(key, "Authorization") {
+				verifyHeaders["Authorization"] = value.GetValue()
+				break
+			}
+		}
+		bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, h.store)
+		_, verifyErr := h.manager.VerifyHeadersConnection(bifrostCtx, &verifyConfig, verifyHeaders)
+		cancel()
+		if verifyErr != nil {
+			edited := "headers"
+			if !staticHeadersChanged {
+				edited = "TLS settings"
+			} else if tlsChanged {
+				edited = "headers and TLS settings"
+			}
+			SendError(ctx, fasthttp.StatusUnprocessableEntity, fmt.Sprintf("The new %s were rejected by the MCP server, so nothing was changed: %v", edited, verifyErr))
+			return
+		}
+	}
 
 	if h.store.ConfigStore != nil {
 		if err := h.store.ConfigStore.UpdateMCPClientConfig(ctx, id, &dbUpdateRecord); err != nil {
@@ -4542,7 +4576,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 				} else {
 					rolledBack = true
 				}
-				if refreshErr := h.refreshMCPClientRow(ctx, id); refreshErr != nil {
+				if refreshErr := h.manager.ReloadMCPClient(ctx, id); refreshErr != nil {
 					logger.Error(fmt.Sprintf("failed to reload MCP client %s after rolling back its update: %v", id, refreshErr))
 				}
 			}
@@ -5006,14 +5040,6 @@ func (h *MCPHandler) persistMCPDiscovery(ctx context.Context, clientID string, d
 	}
 }
 
-// refreshMCPClientRow re-reads an MCP client's row into the live store after the handler wrote
-// the row itself rather than through the MCP manager, through lib.RefreshLiveStore. When the
-// retries run out it keeps the previous record and returns the error: the write stands, and the
-// caller reports that memory did not follow it.
-func (h *MCPHandler) refreshMCPClientRow(ctx context.Context, id string) error {
-	return lib.RefreshLiveStore(ctx, h.store.LiveStore, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}})
-}
-
 // sendMCPClientReloadError logs and answers a failed post-write refresh of an MCP client: the row
 // was written, but memory still holds the previous client.
 func sendMCPClientReloadError(ctx *fasthttp.RequestCtx, action string, err error) {
@@ -5251,7 +5277,7 @@ func (h *MCPHandler) completePerUserOAuthAdminRepair(ctx *fasthttp.RequestCtx, b
 	// A failed reload is reported only after the runtime gets the discovery:
 	// the credential is already promoted, so a retried complete-oauth answers
 	// 409 and could not hand it over again.
-	reloadErr := h.refreshMCPClientRow(ctx, clientConfig.ID)
+	reloadErr := h.manager.ReloadMCPClient(ctx, clientConfig.ID)
 
 	// Refresh the manager's config, then set the discovered tools on the
 	// client. Per-user auth clients hold no shared upstream connection, so
@@ -5582,7 +5608,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 					// The update stays saved but the bootstrap record was never cleared, so no bootstrap outcome.
 					h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, false, len(tools))
 				}
-				if refreshErr := h.refreshMCPClientRow(ctx, mcpClientConfig.ID); refreshErr != nil {
+				if refreshErr := h.manager.ReloadMCPClient(ctx, mcpClientConfig.ID); refreshErr != nil {
 					logger.Error(fmt.Sprintf("failed to reload MCP client %s after rolling back its update: %v", mcpClientConfig.ID, refreshErr))
 				}
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to update MCP client: %v", err))
@@ -5688,7 +5714,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 			return
 		} else {
 			h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, true, len(tools))
-			if err := h.refreshMCPClientRow(ctx, mcpClientConfig.ID); err != nil {
+			if err := h.manager.ReloadMCPClient(ctx, mcpClientConfig.ID); err != nil {
 				sendMCPClientReloadError(ctx, "clearing its pending bootstrap config", err)
 				return
 			}
@@ -5783,7 +5809,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 					// The update stays saved but the bootstrap record was never cleared, so no bootstrap outcome.
 					h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, false, storedTools)
 				}
-				if refreshErr := h.refreshMCPClientRow(ctx, mcpClientConfig.ID); refreshErr != nil {
+				if refreshErr := h.manager.ReloadMCPClient(ctx, mcpClientConfig.ID); refreshErr != nil {
 					logger.Error(fmt.Sprintf("failed to reload MCP client %s after rolling back its update: %v", mcpClientConfig.ID, refreshErr))
 				}
 				logger.Error(fmt.Sprintf("Failed to reconnect MCP client after OAuth DB update for client %s: %v", mcpClientConfig.ID, err))
@@ -5865,7 +5891,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 		return
 	} else {
 		h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, true, storedTools)
-		if err := h.refreshMCPClientRow(ctx, mcpClientConfig.ID); err != nil {
+		if err := h.manager.ReloadMCPClient(ctx, mcpClientConfig.ID); err != nil {
 			sendMCPClientReloadError(ctx, "clearing its pending bootstrap config", err)
 			return
 		}

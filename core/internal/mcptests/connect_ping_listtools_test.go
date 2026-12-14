@@ -15,6 +15,7 @@ import (
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	core "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -102,7 +103,7 @@ func setupBifrostWithPlugins(t *testing.T, plugins []schemas.MCPPlugin) (*mcp.MC
 		Logger:     core.NewDefaultLogger(schemas.LogLevelError),
 	})
 	require.NoError(t, err)
-	bf.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bf, manager))
 	return manager, bf
 }
 
@@ -891,7 +892,7 @@ func TestServerInstructions_DoNotDisturbToolDiscoveryOrExecution(t *testing.T) {
 	addInstructionsClient(t, manager, "talkative", "Talkative rule: echo politely.")
 
 	bf := setupBifrost(t)
-	bf.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bf, manager))
 	ctx := createTestContext()
 
 	// The instructions are captured...

@@ -107,6 +107,8 @@ var logTagFields = []objectTagField[Log]{
 	{name: "selected_key_name", get: func(l *Log) string { return l.SelectedKeyName }},
 	{name: "routing_rule_id", get: func(l *Log) string { return deref(l.RoutingRuleID) }},
 	{name: "routing_rule_name", get: func(l *Log) string { return deref(l.RoutingRuleName) }},
+	{name: "model_router_id", get: func(l *Log) string { return deref(l.ModelRouterID) }},
+	{name: "model_router_name", get: func(l *Log) string { return deref(l.ModelRouterName) }},
 	{name: "alias", get: func(l *Log) string { return deref(l.Alias) }},
 	{name: "app", get: func(l *Log) string { return deref(l.App) }},
 	{name: "stream", get: func(l *Log) string { return boolTag(l.Stream) }},
@@ -191,7 +193,7 @@ var relayTagFields = []objectTagField[RelayLog]{
 
 // Default tags per table: the fixed set every object carried before tags were configurable.
 var defaultObjectTagFields = map[string][]string{
-	tables.ObjectTagTableLogs:      {"provider", "model", "status", "object_type", "virtual_key_id", "selected_key_id", "routing_rule_id", "stream", "has_error", "date"},
+	tables.ObjectTagTableLogs:      {"provider", "model", "status", "object_type", "virtual_key_id", "selected_key_id", "model_router_id", "stream", "has_error", "date"},
 	tables.ObjectTagTableMCPLogs:   {"tool_name", "server_label", "status", "virtual_key_id", "has_error", "date"},
 	tables.ObjectTagTableAgentLogs: {"agent_name", "operation", "record_kind", "status", "virtual_key_id", "has_error", "date"},
 	tables.ObjectTagTableRelayLogs: {"relay_name", "kind", "status", "virtual_key_id", "has_error", "date"},

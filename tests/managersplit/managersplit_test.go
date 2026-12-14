@@ -30,10 +30,41 @@ func names(findings []Finding) []string {
 	return out
 }
 
+// TestStoreInterfacesReportsInterfacesNamedLikeAStore checks an interface named Store or ending in
+// Store is reported, grouped declarations included, and a struct with such a name or an interface
+// with another name is not.
+func TestStoreInterfacesReportsInterfacesNamedLikeAStore(t *testing.T) {
+	files := parseSource(t, `package p
+type Store interface{ Get() }
+type (
+	PushStore interface{ Save() }
+	Storage   interface{ Load() }
+)
+type memoryStore struct{}
+type Reader interface{ Read() }
+`)
+	if got, want := StoreInterfaces(files), []string{"PushStore", "Store"}; !slices.Equal(got, want) {
+		t.Fatalf("StoreInterfaces = %v, want %v", got, want)
+	}
+}
+
 // TestHandlerRefreshesReportsLiveStoreRefreshes checks a handler function calling Refresh or
 // RefreshKind on a selector named LiveStore, or RefreshLiveStore, is reported once, and a refresh on
-// anything else, or a live-store read, is not.
+// anything else, or a live-store read, is not. A call to a configuration method that refreshes, on
+// a selector named config, store or Config, is reported once per method; a configuration method
+// that does not refresh, and a refreshing name called on anything else, are not.
 func TestHandlerRefreshesReportsLiveStoreRefreshes(t *testing.T) {
+	lib := parseSource(t, `package lib
+type Config struct{}
+func (c *Config) RemoveThing() error { return c.drop() }
+func (c *Config) drop() error { return RefreshLiveStore(ctx, c.LiveStore, refs) }
+func (c *Config) AddThing() error { return c.LiveStore.Refresh(ctx, refs) }
+func (c *Config) Thing() any { return c.LiveStore.Get(k) }
+`)
+	refreshers := LiveStoreRefreshers(lib, "Config")
+	if want := map[string]bool{"RemoveThing": true, "drop": true, "AddThing": true}; len(refreshers) != len(want) || !refreshers["RemoveThing"] || !refreshers["drop"] || !refreshers["AddThing"] {
+		t.Fatalf("refreshers = %v, want %v", refreshers, want)
+	}
 	files := parseSource(t, `package p
 type H struct{ store *Config }
 func (h *H) one() { h.store.LiveStore.Refresh(ctx, refs); h.store.LiveStore.Refresh(ctx, refs) }
@@ -42,11 +73,19 @@ func inLiteral(c *Config) { go func() { c.LiveStore.Refresh(ctx, refs) }() }
 func throughHelper(c *Config) error { return lib.RefreshLiveStore(ctx, c.LiveStore, refs) }
 func otherRefresh(t *Token) { t.Refresh(ctx) }
 func read(c *Config) { c.LiveStore.Get(k) }
+func (h *H) throughConfig() { h.store.RemoveThing(); h.store.RemoveThing(); h.config.AddThing() }
+func (h *H) configRead() any { return h.config.Thing() }
+func (h *H) otherReceiver() { h.manager.RemoveThing() }
 `)
 	got := names(HandlerRefreshes("p", files))
 	want := []string{"handlerrefresh H.kind", "handlerrefresh H.one", "handlerrefresh inLiteral", "handlerrefresh throughHelper"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+	got = names(HandlerConfigRefreshes("p", files, refreshers))
+	want = []string{"handlerrefresh H.throughConfig Config.AddThing", "handlerrefresh H.throughConfig Config.RemoveThing"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("through the configuration: got %q, want %q", got, want)
 	}
 }
 
@@ -336,13 +375,16 @@ func TestCompareNamesUnlistedAndStaleEntries(t *testing.T) {
 	}
 }
 
-// TestRepositoryKeepsHandlersAndManagersApart fails on a handler that refreshes the live store
-// and a manager method that writes the config store when the allowlist does not name it, and on
-// an allowlist entry that no longer names one. A handler does the database work and calls its
-// manager; a manager makes memory follow. When a crossing cannot move, add it to allowlist.txt
-// with its group and reason.
+// TestRepositoryKeepsHandlersAndManagersApart fails on a handler that refreshes the live store,
+// directly or through a configuration method that does, a manager method that writes the config
+// store and a core package that declares a store interface,
+// when the allowlist does not name it, and on an allowlist entry that no longer names one. A handler
+// does the database work and calls its manager; a manager makes memory follow; a core runtime reads
+// configuration through the account. When a crossing cannot move, or a core store holds state the
+// runtime owns, add it to allowlist.txt with its group and reason.
 func TestRepositoryKeepsHandlersAndManagersApart(t *testing.T) {
-	root := filepath.Join("..", "..", "transports", "bifrost-http")
+	repo := filepath.Join("..", "..")
+	root := filepath.Join(repo, "transports", "bifrost-http")
 	parse := func(dir string) []*ast.File {
 		files, err := ParseDir(filepath.Join(root, dir))
 		if err != nil {
@@ -352,12 +394,22 @@ func TestRepositoryKeepsHandlersAndManagersApart(t *testing.T) {
 	}
 	handlers, server, lib := parse("handlers"), parse("server"), parse("lib")
 	findings := HandlerRefreshes("handlers", handlers)
+	findings = append(findings, HandlerConfigRefreshes("handlers", handlers, LiveStoreRefreshers(lib, "Config"))...)
 	findings = append(findings, ManagerWrites("server", server, "BifrostHTTPServer", ManagerMethods(handlers), StoreWriters(lib, "Config"))...)
+	coreStores, err := CoreStores(repo, filepath.Join(repo, "core"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings = append(findings, coreStores...)
 	unlisted, stale, err := Compare(findings, "allowlist.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range unlisted {
+		if f.Kind == CoreStore {
+			t.Errorf("store interface in core: %s; a core runtime reads configuration through the account, so remove it, or allowlist state the runtime owns with its reason", f)
+			continue
+		}
 		t.Errorf("crossing between handler and manager: %s; move the database work into the handler and the memory work into the manager, or allowlist it with its reason", f)
 	}
 	for _, entry := range stale {
