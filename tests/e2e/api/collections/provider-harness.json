@@ -379237,11 +379237,11 @@
       ]
     },
     {
-      "name": "454. Anthropic deferred code execution continuation",
+      "name": "454. Anthropic deferred code execution continuation (#10424 / PR #10816)",
       "description": "With web_search_20260209 the deferred search is a code_execution server_tool_use whose result opens the next assistant message. Turn 1 of each route depends on the model issuing both calls in one reply.",
       "item": [
         {
-          "name": "anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution turn 1: pending call comes back with no result",
+          "name": "anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution turn 1: pending call comes back with no result - #10424",
           "event": [
             {
               "listen": "test",
@@ -379306,7 +379306,7 @@
           }
         },
         {
-          "name": "anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution turn 2: bare server_tool_use is accepted and the late result comes back",
+          "name": "anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution turn 2: bare server_tool_use is accepted and the late result comes back - #10424",
           "event": [
             {
               "listen": "prerequest",
@@ -379349,7 +379349,7 @@
                   "  pm.expect(content.filter(function (b) { return b.type === 'code_execution_tool_result' && b.tool_use_id === useId; }), kinds).to.have.lengthOf(1);",
                   "  pm.expect(content.filter(function (b) { return b.type === 'server_tool_use' && b.id === useId; }), kinds).to.have.lengthOf(0);",
                   "});",
-                  "if (pm.response.code === 200) { pm.collectionVariables.set('deferredCodeExecContent2', JSON.stringify(content)); }"
+                  "if (pm.response.code === 200 && content.filter(function (b) { return b.type === 'code_execution_tool_result' && b.tool_use_id === useId; }).length === 1 && !content.some(function (b) { return b.type === 'server_tool_use' && b.id === useId; })) { pm.collectionVariables.set('deferredCodeExecContent2', JSON.stringify(content)); }"
                 ]
               }
             }
@@ -379380,7 +379380,7 @@
           }
         },
         {
-          "name": "anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution turn 3: replayed history keeps the late result in its own turn",
+          "name": "anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution turn 3: replayed history keeps the late result in its own turn - #10424",
           "event": [
             {
               "listen": "prerequest",
@@ -379468,7 +379468,7 @@
           }
         },
         {
-          "name": "anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 1: pending call is in_progress",
+          "name": "anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 1: pending call is in_progress - #10424",
           "event": [
             {
               "listen": "test",
@@ -379530,7 +379530,7 @@
           }
         },
         {
-          "name": "anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 2: in_progress call reaches Anthropic bare and the late result is returned",
+          "name": "anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 2: in_progress call reaches Anthropic bare and the late result is returned - #10424",
           "event": [
             {
               "listen": "test",
@@ -379562,7 +379562,7 @@
                   "  pm.expect(mine, JSON.stringify(output).slice(0, 1500)).to.have.lengthOf(1);",
                   "  pm.expect(mine[0].status, JSON.stringify(mine[0])).to.eql('completed');",
                   "});",
-                  "if (pm.response.code === 200) { pm.collectionVariables.set('deferredCodeExecResponsesItems2', output.map(function (o) { return JSON.stringify(o); }).join(',')); }"
+                  "if (pm.response.code === 200 && mine.length === 1 && mine[0].status === 'completed') { pm.collectionVariables.set('deferredCodeExecResponsesItems2', output.map(function (o) { return JSON.stringify(o); }).join(',')); }"
                 ]
               }
             }
@@ -379596,7 +379596,7 @@
           }
         },
         {
-          "name": "anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 3: replayed output items keep the late result in its own turn",
+          "name": "anthropic/claude-opus-5-5 /v1/responses deferred code execution turn 3: replayed output items keep the late result in its own turn - #10424",
           "event": [
             {
               "listen": "test",
@@ -379658,7 +379658,7 @@
           }
         },
         {
-          "name": "anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution turn 1: pending call is in_progress",
+          "name": "anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution turn 1: pending call is in_progress - #10424",
           "event": [
             {
               "listen": "test",
@@ -379721,7 +379721,7 @@
           }
         },
         {
-          "name": "anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution turn 2: replayed pending call is accepted",
+          "name": "anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution turn 2: replayed pending call is accepted - #10424",
           "event": [
             {
               "listen": "test",
@@ -379771,7 +379771,7 @@
           }
         },
         {
-          "name": "azure/claude-opus-5 /anthropic/v1/messages deferred code execution turn 1: pending call comes back with no result",
+          "name": "azure/claude-opus-5 /anthropic/v1/messages deferred code execution turn 1: pending call comes back with no result - #10424",
           "event": [
             {
               "listen": "test",
@@ -379836,7 +379836,7 @@
           }
         },
         {
-          "name": "azure/claude-opus-5 /anthropic/v1/messages deferred code execution turn 2: bare server_tool_use is accepted and the late result comes back",
+          "name": "azure/claude-opus-5 /anthropic/v1/messages deferred code execution turn 2: bare server_tool_use is accepted and the late result comes back - #10424",
           "event": [
             {
               "listen": "prerequest",
@@ -379910,7 +379910,7 @@
           }
         },
         {
-          "name": "anthropic/claude-opus-5-5 /v1/responses deferred code execution streaming: two pending calls are both closed",
+          "name": "anthropic/claude-opus-5-5 /v1/responses deferred code execution streaming: two pending calls are both closed - #10424",
           "event": [
             {
               "listen": "test",
@@ -379922,21 +379922,22 @@
                   "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
                   "});",
                   "var events = txt.split('\\n').filter(function (l) { return l.indexOf('data: {') === 0; }).map(function (l) { return JSON.parse(l.slice(6)); });",
-                  "var items = function (type) { return events.filter(function (e) { return e.type === type && e.item && e.item.type === 'code_interpreter_call'; }).map(function (e) { return e.item; }); };",
-                  "var ids = function (list) { return list.map(function (i) { return i.id; }).sort(); };",
+                  "var items = function (type) { return events.filter(function (e) { return e.type === type && e.item && e.item.type === 'code_interpreter_call'; }); };",
+                  "var slots = function (list) { return list.map(function (e) { return e.output_index + ':' + e.item.id; }).sort(); };",
                   "var added = items('response.output_item.added');",
                   "var done = items('response.output_item.done');",
                   "var completed = events.filter(function (e) { return e.type === 'response.completed'; })[0];",
                   "var output = (completed && completed.response && completed.response.output) || [];",
                   "var kept = output.filter(function (o) { return o.type === 'code_interpreter_call'; });",
+                  "var placed = output.map(function (o, i) { return { output_index: i, item: o }; }).filter(function (e) { return e.item.type === 'code_interpreter_call'; });",
                   "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution streaming: two pending calls are both closed: get_weather beside two unfinished code executions (model-dependent)', function () {",
                   "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather'; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
                   "  pm.expect(kept.filter(function (o) { return o.status === 'in_progress'; }), JSON.stringify(output)).to.have.lengthOf.at.least(2);",
                   "});",
                   "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution streaming: two pending calls are both closed: every started call is done and in response.completed', function () {",
                   "  pm.expect(added, 'no code_interpreter_call: ' + txt.slice(-1500)).to.have.lengthOf.at.least(1);",
-                  "  pm.expect(ids(done), 'output_item.done').to.eql(ids(added));",
-                  "  pm.expect(ids(kept), 'response.completed output').to.eql(ids(added));",
+                  "  pm.expect(slots(done), 'output_item.done').to.eql(slots(added));",
+                  "  pm.expect(slots(placed), 'response.completed output').to.eql(slots(added));",
                   "});"
                 ]
               }
@@ -379967,7 +379968,7 @@
           }
         },
         {
-          "name": "anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution streaming: two pending calls are both closed",
+          "name": "anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution streaming: two pending calls are both closed - #10424",
           "event": [
             {
               "listen": "test",
@@ -379979,21 +379980,22 @@
                   "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
                   "});",
                   "var events = txt.split('\\n').filter(function (l) { return l.indexOf('data: {') === 0; }).map(function (l) { return JSON.parse(l.slice(6)); });",
-                  "var items = function (type) { return events.filter(function (e) { return e.type === type && e.item && e.item.type === 'code_interpreter_call'; }).map(function (e) { return e.item; }); };",
-                  "var ids = function (list) { return list.map(function (i) { return i.id; }).sort(); };",
+                  "var items = function (type) { return events.filter(function (e) { return e.type === type && e.item && e.item.type === 'code_interpreter_call'; }); };",
+                  "var slots = function (list) { return list.map(function (e) { return e.output_index + ':' + e.item.id; }).sort(); };",
                   "var added = items('response.output_item.added');",
                   "var done = items('response.output_item.done');",
                   "var completed = events.filter(function (e) { return e.type === 'response.completed'; })[0];",
                   "var output = (completed && completed.response && completed.response.output) || [];",
                   "var kept = output.filter(function (o) { return o.type === 'code_interpreter_call'; });",
+                  "var placed = output.map(function (o, i) { return { output_index: i, item: o }; }).filter(function (e) { return e.item.type === 'code_interpreter_call'; });",
                   "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution streaming: two pending calls are both closed: get_weather beside two unfinished code executions (model-dependent)', function () {",
                   "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather'; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
                   "  pm.expect(kept.filter(function (o) { return o.status === 'in_progress'; }), JSON.stringify(output)).to.have.lengthOf.at.least(2);",
                   "});",
                   "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution streaming: two pending calls are both closed: every started call is done and in response.completed', function () {",
                   "  pm.expect(added, 'no code_interpreter_call: ' + txt.slice(-1500)).to.have.lengthOf.at.least(1);",
-                  "  pm.expect(ids(done), 'output_item.done').to.eql(ids(added));",
-                  "  pm.expect(ids(kept), 'response.completed output').to.eql(ids(added));",
+                  "  pm.expect(slots(done), 'output_item.done').to.eql(slots(added));",
+                  "  pm.expect(slots(placed), 'response.completed output').to.eql(slots(added));",
                   "});"
                 ]
               }
@@ -380025,7 +380027,7 @@
           }
         },
         {
-          "name": "azure/claude-opus-5 /v1/responses deferred code execution streaming: two pending calls are both closed",
+          "name": "azure/claude-opus-5 /v1/responses deferred code execution streaming: two pending calls are both closed - #10424",
           "event": [
             {
               "listen": "test",
@@ -380037,21 +380039,22 @@
                   "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
                   "});",
                   "var events = txt.split('\\n').filter(function (l) { return l.indexOf('data: {') === 0; }).map(function (l) { return JSON.parse(l.slice(6)); });",
-                  "var items = function (type) { return events.filter(function (e) { return e.type === type && e.item && e.item.type === 'code_interpreter_call'; }).map(function (e) { return e.item; }); };",
-                  "var ids = function (list) { return list.map(function (i) { return i.id; }).sort(); };",
+                  "var items = function (type) { return events.filter(function (e) { return e.type === type && e.item && e.item.type === 'code_interpreter_call'; }); };",
+                  "var slots = function (list) { return list.map(function (e) { return e.output_index + ':' + e.item.id; }).sort(); };",
                   "var added = items('response.output_item.added');",
                   "var done = items('response.output_item.done');",
                   "var completed = events.filter(function (e) { return e.type === 'response.completed'; })[0];",
                   "var output = (completed && completed.response && completed.response.output) || [];",
                   "var kept = output.filter(function (o) { return o.type === 'code_interpreter_call'; });",
+                  "var placed = output.map(function (o, i) { return { output_index: i, item: o }; }).filter(function (e) { return e.item.type === 'code_interpreter_call'; });",
                   "pm.test('azure/claude-opus-5 /v1/responses deferred code execution streaming: two pending calls are both closed: get_weather beside two unfinished code executions (model-dependent)', function () {",
                   "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather'; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
                   "  pm.expect(kept.filter(function (o) { return o.status === 'in_progress'; }), JSON.stringify(output)).to.have.lengthOf.at.least(2);",
                   "});",
                   "pm.test('azure/claude-opus-5 /v1/responses deferred code execution streaming: two pending calls are both closed: every started call is done and in response.completed', function () {",
                   "  pm.expect(added, 'no code_interpreter_call: ' + txt.slice(-1500)).to.have.lengthOf.at.least(1);",
-                  "  pm.expect(ids(done), 'output_item.done').to.eql(ids(added));",
-                  "  pm.expect(ids(kept), 'response.completed output').to.eql(ids(added));",
+                  "  pm.expect(slots(done), 'output_item.done').to.eql(slots(added));",
+                  "  pm.expect(slots(placed), 'response.completed output').to.eql(slots(added));",
                   "});"
                 ]
               }
@@ -380082,7 +380085,7 @@
           }
         },
         {
-          "name": "anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution streaming: two pending calls close without results",
+          "name": "anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution streaming: two pending calls close without results - #10424",
           "event": [
             {
               "listen": "test",
@@ -380097,9 +380100,11 @@
                   "var starts = events.filter(function (e) { return e.type === 'content_block_start'; });",
                   "var calls = starts.filter(function (e) { return e.content_block.type === 'server_tool_use' && /code_execution$/.test(e.content_block.name); });",
                   "var results = starts.filter(function (e) { return /code_execution_tool_result$/.test(e.content_block.type); });",
-                  "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution streaming: two pending calls close without results: two code executions and no result (model-dependent)', function () {",
+                  "var clientCalls = starts.filter(function (e) { return e.content_block.type === 'tool_use' && e.content_block.name === 'get_weather'; });",
+                  "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution streaming: two pending calls close without results: get_weather beside two code executions and no result (model-dependent)', function () {",
                   "  pm.expect(calls, txt.slice(-1500)).to.have.lengthOf.at.least(2);",
                   "  pm.expect(results, JSON.stringify(results)).to.have.lengthOf(0);",
+                  "  pm.expect(clientCalls, txt.slice(-1500)).to.have.lengthOf.at.least(1);",
                   "});",
                   "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution streaming: two pending calls close without results: every call block is closed and the message stops', function () {",
                   "  calls.forEach(function (c) {",
