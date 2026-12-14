@@ -29,7 +29,7 @@ A classifier router also has a **classifier** (a decision model, semantic refere
 You can run many routers side by side. Each one keeps its own targets, routing, classifier settings, session state, and traffic figures, and the routers list shows them in the order they are tried.
 
 <Frame>
-  <img src="/media/routers/ui-routers-tree.png" alt="Routers tree view showing the global, customer, team, and virtual key scopes, with each router's condition and targets" />
+  <img src="/media/routers/ui-routers-tree.png" alt="Routing Tree: the incoming request branches to each router by scope and condition, with each router's priority, targets and on/off state, and chained routers linked by static and dynamic chain edges" />
 </Frame>
 
 ---
@@ -117,13 +117,17 @@ The router is created when you finish the last step, so leaving the wizard part-
   <img src="/media/routers/ui-routers-list.png" alt="Routers list showing each router's name, type, targets, scope, priority, and Enabled switch, with the migration notice and Migrated tags on routers made from routing rules" />
 </Frame>
 
-The list shows each router's name and description, type, targets, scope, priority, and an **Enabled** switch, in the order the routers are tried: by priority, lowest first. Search by name, filter by status, or select **View Tree** to see every router by scope. The ⋯ menu on each row has **View logs**, **Edit**, and **Delete**. Deleting a router also deletes its targets and routing.
+The list shows each router's name and description, type (with its classifier, and its condition or **Every request in scope**), targets, scope, priority, and an **Enabled** switch, in the order the routers are tried: by priority, lowest first. Search by name, filter by status, or select **View Tree** to open the **Routing Tree**: every router by scope and condition, from the incoming request to its targets. A chained router links back into the tree, since its provider and model go back in as a new request: a solid edge is a **Static chain**, where the routers it reaches next are known for certain, and a dashed edge a **Dynamic chain**, where that depends on a condition the tree cannot evaluate in advance. The ⋯ menu on each row has **View logs**, **Edit**, and **Delete**. Deleting a router also deletes its targets and routing.
 
 Routers that the v3.0.0 upgrade made from routing rules carry a **Migrated** tag, and the list shows a notice while any of them exists.
 
 **Edit**
 
 **Edit** opens one sheet with everything the router routes by:
+
+<Frame>
+  <img src="/media/routers/ui-router-edit.png" alt="Edit Router sheet of a team-scoped conditional router: Enable Router, Chain Router, scope, priority and team, the condition builder with its CEL preview, one Anthropic target with its weight and an optional API key, and Fallbacks" />
+</Frame>
 
 - **Name** and **Description**.
 - **Enable Router**. While it is off, the router takes no requests.
@@ -139,21 +143,22 @@ Routers that the v3.0.0 upgrade made from routing rules carry a **Migrated** tag
 
 **A router's page**
 
-A conditional router's page is its overview. A classifier router's page also has a **Configuration** tab for its classifier, and a **Suggestions** tab when [phrase suggestions](#phrase-suggestions) are on.
+A conditional router's page is its overview. A classifier router's page also has a **Classifier** tab for its classifier settings, and a semantic router has a **Suggestions** tab when [phrase suggestions](#phrase-suggestions) are on.
 
 <Frame>
-  <img src="/media/routers/ui-router-overview.png" alt="Router Overview tab showing requests and cost for the last 7 days, the requests split by tier, a facts strip for classifier, tiers, models and routing, and the router's status" />
+  <img src="/media/routers/ui-router-overview.png" alt="Overview tab of a migrated semantic classifier router: requests for the last 30 days split by tier, the cost of routed requests, facts for its classifier, models, fallbacks and routing, and its status" />
 </Frame>
 
-- **Requests** and **Cost** for the selected period; a classifier router also splits them by tier. The date picker has presets, custom ranges, and a timezone, and the period is kept in the URL.
-- **Facts**: the router's type, targets, fallbacks, and routing (priority, scope, and whether a condition is set), plus the classifier and tiers for a classifier router.
-- **Status**: whether the router is enabled, and **No traffic routed here** when nothing matched in the period.
+- **Requests** and **Cost of routed requests** for the selected period. A classifier router splits its requests by tier, a conditional router by the model that served them. The date picker has presets, custom ranges, and a timezone, and the period is kept in the URL.
+- **Facts**: for a conditional router, its type, targets, fallbacks with the first-token cutoff, and routing (condition, scope, priority, and whether it chains). For a classifier router, its classifier (with the embedding model and whether session-aware routing is on), the model on each tier, the tiers with fallbacks, and routing.
+- **Finish setting up**: until the router can route, a checklist of what is left: a target for a conditional router, the classifier and its tier models for a classifier router.
+- **Status**: **This router is disabled**, **Taking requests**, or **No traffic routed here** when nothing matched in the period.
 
 <Frame>
-  <img src="/media/routers/ui-router-configuration.png" alt="Router Configuration tab with Decision model selected among Decision model, Semantic and LLM classifier, and the definition, signals and examples editors for the Simple, Medium and Complex tiers" />
+  <img src="/media/routers/ui-router-configuration.png" alt="Classifier tab of a semantic router: Semantic selected among Decision model, Semantic and LLM classifier, the Classifier ready badge, the reference phrases for the Simple, Medium and Complex tiers, and the Session-aware routing switch" />
 </Frame>
 
-On a classifier router's **Configuration** tab, choose the classifier and set it up. Each classifier keeps its own settings, including your reference phrases, so you can switch back without losing anything. **Restore defaults** restores the built-in phrases and guidance, **Discard changes** drops unsaved edits, and **Save changes** applies them from the next request; a semantic router first embeds changed phrases in the background (see [Status and warmup](#status-and-warmup)).
+On a classifier router's **Classifier** tab, choose the classifier and set it up; a badge shows whether the classifier is ready (see [Status and warmup](#status-and-warmup)), and a semantic router has **Edit embedding configuration** for its embedding model. Each classifier keeps its own settings, including your reference phrases, so you can switch back without losing anything. **Restore defaults** restores the built-in phrases and guidance, **Discard changes** drops unsaved edits, and **Save changes** applies them from the next request; a semantic router first embeds changed phrases in the background (see [Status and warmup](#status-and-warmup)).
 
 </Tab>
 
@@ -645,7 +650,7 @@ A conditional router is the direct replacement for a routing rule. Its condition
 - Model aliases that resolve to a real provider and model
 
 <Frame>
-  <img src="/media/routers/ui-router-conditional.png" alt="Edit sheet of a conditional router with Enable Router on, global scope, priority 10, the condition headers x-tier equals premium, one OpenAI target with weight 1, and an Azure fallback" />
+  <img src="/media/routers/ui-router-conditional.png" alt="Overview of a chained conditional router: its requests split by the model that served them, the cost of routed requests, one Anthropic target, one fallback with a 70 ms first-token cutoff, and its condition, scope and priority" />
 </Frame>
 
 ### Use case 1: tier-based routing

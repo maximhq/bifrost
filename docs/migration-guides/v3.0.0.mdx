@@ -35,7 +35,7 @@ Routing rules and Complexity Router settings created in the dashboard or through
 |---|---|
 | A routing rule | A conditional router (`"mode": "conditional"`) |
 | A routing rule whose condition reads `complexity_tier` | A classifier router (`"mode": "classifier"`), with a target for each tier the rule matched |
-| The Complexity Router's settings (**Models > Complexity Router**) | Each classifier router's own settings (its **Configuration** tab) |
+| The Complexity Router's settings (**Models > Complexity Router**) | Each classifier router's own settings (its **Classifier** tab) |
 | A rule's `scope`, `scope_id`, `priority`, `enabled`, and `cel_expression` | The router's `routing` |
 | A rule's `chain_rule` | The router's `routing.chain` |
 | A rule's `targets`, `fallbacks`, and `ttft_timeout_ms` | The router's `targets`, each with its own `fallbacks` and `ttft_timeout_ms` |
