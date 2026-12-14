@@ -43,10 +43,10 @@ import {
 	VirtualKey,
 } from "@/lib/types/governance";
 import {
-	AnalyzerConfig,
 	ModelRouter,
 	ModelRouterDefaults,
 	ModelRouterList,
+	ModelRouterListQuery,
 	ModelRouterRouting,
 	ModelRouterTarget,
 	SemanticStatusInfo,
@@ -899,54 +899,21 @@ export const governanceApi = baseApi.injectEndpoints({
 			},
 		}),
 
-		// Complexity Analyzer Config
-		getComplexityAnalyzerConfig: builder.query<AnalyzerConfig, void>({
-			query: () => ({
-				url: "/routing/complexity-analyzer-config",
-				method: "GET",
-			}),
-			providesTags: ["ComplexityAnalyzerConfig"],
-		}),
-
-		updateComplexityAnalyzerConfig: builder.mutation<AnalyzerConfig, AnalyzerConfig>({
-			query: (data) => ({
-				url: "/routing/complexity-analyzer-config",
-				method: "PUT",
-				body: data,
-			}),
-			invalidatesTags: ["ComplexityAnalyzerConfig"],
-		}),
-
-		getComplexitySemanticStatus: builder.query<SemanticStatusInfo, void>({
-			query: () => ({
-				url: "/routing/complexity-analyzer-status",
-				method: "GET",
-			}),
-			// Readiness is derived from the saved configuration — a save or a reset
-			// restarts warmup — so it has to be invalidated by the same tag, or the
-			// page keeps showing the state the classifier was in before the edit.
-			providesTags: ["ComplexityAnalyzerConfig"],
-		}),
-		retryComplexitySemanticWarmup: builder.mutation<SemanticStatusInfo, void>({
-			query: () => ({
-				url: "/routing/complexity-analyzer-status/retry",
-				method: "POST",
-			}),
-			invalidatesTags: ["ComplexityAnalyzerConfig"],
-		}),
-		resetComplexityAnalyzerConfig: builder.mutation<AnalyzerConfig, void>({
-			query: () => ({
-				url: "/routing/complexity-analyzer-config/reset",
-				method: "POST",
-			}),
-			invalidatesTags: ["ComplexityAnalyzerConfig"],
-		}),
-
-		// Model routers, apart from the Complexity Router page's config above.
+		// Model routers.
 		// A router's classifier, targets and routing are saved on separate
 		// endpoints, so saving one never changes the others.
-		getModelRouters: builder.query<ModelRouterList, void>({
-			query: () => ({ url: "/routing/model-routers", method: "GET" }),
+		getModelRouters: builder.query<ModelRouterList, ModelRouterListQuery | void>({
+			query: (params) => ({
+				url: "/routing/model-routers",
+				method: "GET",
+				params: {
+					...(params?.limit && { limit: params.limit }),
+					...(params?.offset !== undefined && { offset: params.offset }),
+					...(params?.search && { search: params.search }),
+					...(params?.enabled !== undefined && { enabled: params.enabled }),
+					...(params?.include_keywords !== undefined && { include_keywords: params.include_keywords }),
+				},
+			}),
 			providesTags: ["ModelRouters"],
 		}),
 		getModelRouter: builder.query<ModelRouter, string>({
@@ -957,8 +924,13 @@ export const governanceApi = baseApi.injectEndpoints({
 		getModelRouterDefaults: builder.query<ModelRouterDefaults, void>({
 			query: () => ({ url: "/routing/model-routers/defaults", method: "GET" }),
 		}),
-		// A router created without routing starts off, after the other global routers.
-		createModelRouter: builder.mutation<ModelRouter, Omit<ModelRouter, "id" | "routing"> & { id?: string }>({
+		// A router created without routing goes after the other global routers;
+		// a conditional router starts on, a classifier router off. Its targets,
+		// each with its fallbacks, are saved with it.
+		createModelRouter: builder.mutation<
+			ModelRouter,
+			Omit<ModelRouter, "id" | "routing"> & { id?: string; routing?: Partial<ModelRouterRouting> }
+		>({
 			query: (body) => ({ url: "/routing/model-routers", method: "POST", body }),
 			invalidatesTags: ["ModelRouters"],
 		}),
@@ -971,7 +943,7 @@ export const governanceApi = baseApi.injectEndpoints({
 			query: ({ id, ...body }) => ({ url: `/routing/model-routers/${encodeURIComponent(id)}`, method: "PUT", body }),
 			invalidatesTags: ["ModelRouters", "ComplexityAnalyzerConfig"],
 		}),
-		// Replaces the model each tier gets.
+		// Replaces the router's targets, each with its own fallbacks.
 		setModelRouterTargets: builder.mutation<ModelRouter, { id: string; targets: ModelRouterTarget[] }>({
 			query: ({ id, targets }) => ({ url: `/routing/model-routers/${encodeURIComponent(id)}/targets`, method: "PUT", body: { targets } }),
 			invalidatesTags: ["ModelRouters"],
@@ -1151,11 +1123,6 @@ export const {
 	useDeleteProviderGovernanceMutation,
 
 	// Complexity Analyzer Config
-	useGetComplexityAnalyzerConfigQuery,
-	useUpdateComplexityAnalyzerConfigMutation,
-	useResetComplexityAnalyzerConfigMutation,
-	useGetComplexitySemanticStatusQuery,
-	useRetryComplexitySemanticWarmupMutation,
 
 	// Model routers
 	useGetModelRoutersQuery,

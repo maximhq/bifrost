@@ -16,10 +16,10 @@ import (
 
 // modelRouterTiersKey keys the per-request record of each classifier's answer,
 // keyed by runtime id ("" for the Complexity Router page's config). A request
-// can be classified twice, once for a routing rule's complexity_tier and once
-// by the model router that takes it; the record keeps both, so each has its
-// own continuation tier persisted (persistComplexityTurnTier), and a
-// classifier asked again within the request answers the same.
+// can be classified by several routers on its way through the walk; the record
+// keeps each answer, so each router has its own continuation tier persisted
+// (persistComplexityTurnTier), and a classifier asked again within the request
+// answers the same.
 type modelRouterTiersKey struct{}
 
 // routerTier is one classifier's answer for a request, as it was published.
@@ -68,14 +68,14 @@ const (
 type routerChoice struct {
 	routerID   string
 	routerName string
-	fireKey    string // what a chained router is remembered by once it has fired: see routerFireKey
+	ruleKey    string // the routing rule a chained router made from one is remembered by once it has fired: see routerRuleFireKey
 	chain      bool   // the routers are walked again on the provider and model chosen
 	provider   schemas.ModelProvider
 	model      string
 	target     configstoreTables.TableModelRouterTarget
 }
 
-// applyModelRouters is the model router step, after the routing rules. The
+// applyModelRouters is the routing step. The
 // enabled routers whose routing matches are walked in order (see
 // rules.ModelRouterMatcher.Walk), and each decides on the request:
 //
@@ -88,14 +88,12 @@ type routerChoice struct {
 //
 // A router that picks a target ends the walk, unless it is chained. A chained
 // router's choice becomes the provider and model the routers are walked on
-// again, from the top, as a routing rule with chain_rule re-enters the rules.
-// It fires once per request, each router once by its id, the walk is
-// repeated at most the configured chain depth, and only the key, fallbacks
-// and first-token deadline of the last router that chose a target are
-// applied, as only the last matching rule's are. A router that keeps the
-// request after a chained one changes nothing: the request goes on with the
-// chained router's choice and is recorded under that router, as a chain of
-// rules records the rule whose target applied.
+// again, from the top. It fires once per request (routers made from one
+// routing rule count as one), the walk is repeated at most the configured chain
+// depth, and only the key, fallbacks and first-token deadline of the last router
+// that chose a target are applied. A router that keeps the request after a
+// chained one changes nothing: the request goes on with the chained router's
+// choice and is recorded under that router.
 //
 // largePayload is the path that routes a request whose body is not parsed.
 // There is nothing to classify on it, so a classifier router decides only
@@ -105,8 +103,8 @@ type routerChoice struct {
 //
 // A gateway with no enabled router pays one counter read. chainFrom is the
 // name of the router whose target replaced the request's fallback chain, and
-// "" when the chain is still the routing rules' or the caller's, so a
-// fallback governance will refuse is reported against whoever wrote it.
+// "" when the chain is still the caller's, so a fallback governance will
+// refuse is reported against whoever wrote it.
 func (p *RoutingPlugin) applyModelRouters(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, scope rules.GovernanceScope, largePayload bool) (chainFrom string) {
 	if !p.routerMatcher.HasRoutes() {
 		return ""
@@ -121,7 +119,7 @@ func (p *RoutingPlugin) applyModelRouters(ctx *schemas.BifrostContext, req *sche
 	provider, model := arrivedProvider, arrivedModel
 	var (
 		last  *routerChoice       // the last router's choice, the one applied
-		fired map[string]struct{} // chained routers that have chosen already, by fire key
+		fired map[string]struct{} // chained routers that have chosen already, by their own fire key and their rule's
 		took  bool                // a router chose a target or kept the request
 	)
 	maxDepth := p.routerChainMaxDepth()
@@ -146,17 +144,20 @@ func (p *RoutingPlugin) applyModelRouters(ctx *schemas.BifrostContext, req *sche
 			// router's choice is tested against its own budget and limits.
 			BudgetAndRateLimitStatus: p.governance.GetBudgetAndRateLimitStatus(ctx, provider, model, nil, nil, nil),
 		}
+		// A router that fired is passed over by its own id, which needs no record, so one
+		// whose record is deleted during the walk is passed over too. A router whose
+		// routing rule fired is passed over when it is visited, on the record it decides with.
 		var skip func(routerID string) bool
 		if len(fired) > 0 {
 			skip = func(routerID string) bool {
-				_, done := fired[p.routerFireKeyByID(routerID)]
+				_, done := fired[routerOwnFireKey(routerID)]
 				return done
 			}
 		}
 		var choice *routerChoice
 		err := p.routerMatcher.Walk(ctx, evaluation, skip, func(matched rules.MatchedRouter) bool {
 			var outcome routerStep
-			choice, outcome = p.visitModelRouter(ctx, req, matched, provider, model, largePayload)
+			choice, outcome = p.visitModelRouter(ctx, req, matched, provider, model, largePayload, fired)
 			if outcome == routerPassed {
 				return false
 			}
@@ -178,7 +179,10 @@ func (p *RoutingPlugin) applyModelRouters(ctx *schemas.BifrostContext, req *sche
 		if fired == nil {
 			fired = make(map[string]struct{}, 2)
 		}
-		fired[choice.fireKey] = struct{}{}
+		fired[routerOwnFireKey(choice.routerID)] = struct{}{}
+		if choice.ruleKey != "" {
+			fired[choice.ruleKey] = struct{}{}
+		}
 	}
 	if took {
 		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineModelRouter)
@@ -205,7 +209,9 @@ func (p *RoutingPlugin) applyModelRouters(ctx *schemas.BifrostContext, req *sche
 // carries the chain and empty_target of the routing it matched under. It returns
 // the router's choice when it picked a target, and what the walk does next.
 // A router that takes the request, by choosing a target or by keeping it, is
-// recorded on the request; one that passes it on is not.
+// recorded on the request; one that passes it on is not. fired holds what
+// chained routers that chose in earlier passes are remembered by: a router made
+// from a routing rule that fired passes the request on.
 func (p *RoutingPlugin) visitModelRouter(
 	ctx *schemas.BifrostContext,
 	req *schemas.BifrostRequest,
@@ -213,6 +219,7 @@ func (p *RoutingPlugin) visitModelRouter(
 	provider schemas.ModelProvider,
 	model string,
 	largePayload bool,
+	fired map[string]struct{},
 ) (*routerChoice, routerStep) {
 	routerID := matched.ID
 	// A classifier router is served by its runtime, and read from its saved
@@ -225,6 +232,14 @@ func (p *RoutingPlugin) visitModelRouter(
 	record, saved := p.routerRecord(routerID)
 	if saved {
 		router = &record.Router
+	}
+	// Routers made from one routing rule fire once between them, as the rule did.
+	if len(fired) > 0 {
+		if ruleKey := routerRuleFireKey(router); ruleKey != "" {
+			if _, done := fired[ruleKey]; done {
+				return nil, routerPassed
+			}
+		}
 	}
 	conditional := isConditionalRouter(router)
 	rt, served := p.modelRouter(routerID)
@@ -284,7 +299,7 @@ func (p *RoutingPlugin) visitModelRouter(
 	choice := &routerChoice{
 		routerID:   routerID,
 		routerName: name,
-		fireKey:    routerFireKey(router),
+		ruleKey:    routerRuleFireKey(router),
 		chain:      matched.Chain,
 		provider:   provider,
 		model:      model,
@@ -297,32 +312,46 @@ func (p *RoutingPlugin) visitModelRouter(
 		choice.model = strings.TrimSpace(*target.Model)
 	}
 	recordModelRouter(ctx, routerID, name)
+	ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo, matchedRouterLine(router, name, tier, choice))
+	return choice, routerApplied
+}
+
+// matchedRouterLine is the routing trail's line for a router that chose a
+// target, written as a matched routing rule's was: the router and its
+// condition, the tier a classifier router gave the request, then the target's
+// weight, the provider and model the request has once it is applied, and the
+// fallbacks and first-token deadline the choice brings.
+func matchedRouterLine(router *configstore.ModelRouter, name, tier string, choice *routerChoice) string {
+	condition := ""
+	if router.Routing != nil && strings.TrimSpace(router.Routing.CelExpression) != "" {
+		condition = " [" + router.Routing.CelExpression + "]"
+	}
+	if tier != "" {
+		tier = "tier=" + tier + ", "
+	}
+	deadline := ""
+	if ms := choice.target.TTFTTimeoutMs; ms != nil && *ms > 0 {
+		deadline = fmt.Sprintf(", ttft_timeout=%s", time.Duration(*ms)*time.Millisecond)
+	}
 	chained := ""
 	if choice.chain {
 		chained = " [chain, continuing]"
 	}
-	if conditional {
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
-			fmt.Sprintf("Model router '%s' → provider=%s, model=%s%s", name, choice.provider, choice.model, chained))
-	} else {
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
-			fmt.Sprintf("Model router '%s' tier=%s → provider=%s, model=%s%s", name, tier, choice.provider, choice.model, chained))
-	}
-	return choice, routerApplied
+	return fmt.Sprintf("Model router '%s'%s → matched, %sselected target (weight=%.2f): provider=%s, model=%s, fallbacks=%v%s%s",
+		name, condition, tier, choice.target.Weight, choice.provider, choice.model, configstoreTables.RoutingFallbackStrings(choice.target.ParsedFallbacks), deadline, chained)
 }
 
 // applyModelRouterChoice writes the walk's last choice onto the request and
 // reports whether its fallbacks replaced the request's chain. provider and
-// model are what the request had when the walk began, as the routing rules
-// left it.
+// model are what the request had when the walk began.
 //
-// A provider change clears a key the routing rules pinned, since it names a
+// A provider change clears a key the request was pinned to, since it names a
 // key of the old provider, unless the target pins its own. A first-token
-// deadline a routing rule set was set for the rule's target, so it is dropped
-// once the request moves to another provider or model, and the target's own
-// deadline, when it has one, is set for a streaming request. The target's
-// fallbacks replace the chain only when it has some; one that omits its model
-// keeps the model the walk began with.
+// deadline set for the request as it arrived is dropped once it moves to
+// another provider or model, and the target's own deadline, when it has one,
+// is set for a streaming request. The target's fallbacks replace the chain
+// only when it has some, so none keeps the request's own; one that omits its
+// model keeps the model the walk began with.
 func (p *RoutingPlugin) applyModelRouterChoice(
 	ctx *schemas.BifrostContext,
 	req *schemas.BifrostRequest,
@@ -331,7 +360,7 @@ func (p *RoutingPlugin) applyModelRouterChoice(
 	model string,
 ) (replacedChain bool) {
 	if choice.provider != provider {
-		// A key the routing rules pinned belongs to their provider.
+		// A key pinned before the walk belongs to the provider the request had.
 		ctx.ClearValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID)
 		ctx.ClearValue(schemas.BifrostContextKeyStreamFirstTokenTimeout)
 		req.SetProvider(choice.provider)
@@ -370,18 +399,21 @@ func isConditionalRouter(router *configstore.ModelRouter) bool {
 	return router.Mode == configstoreTables.ModelRouterModeConditional
 }
 
-// routerFireKey is what a chained router is remembered by once it has fired
-// in a request, so it does not fire again: its own id.
-func routerFireKey(router *configstore.ModelRouter) string {
-	return "router:" + router.ID
+// routerRuleFireKey is what a chained router made from a routing rule is
+// remembered by once it has fired in a request, beside its own id: the rule it
+// was made from. Routers made from one rule share the key, since the rule
+// fired once however many routers it became. It is "" for a router made
+// without a rule.
+func routerRuleFireKey(router *configstore.ModelRouter) string {
+	if router.Meta != nil && len(router.Meta.RoutingRuleIDs) > 0 {
+		return "rule:" + router.Meta.RoutingRuleIDs[0]
+	}
+	return ""
 }
 
-// routerFireKeyByID returns the fire key of the saved router with the given
-// id, and the id's own key for one the live store does not hold.
-func (p *RoutingPlugin) routerFireKeyByID(routerID string) string {
-	if record, ok := p.routerRecord(routerID); ok {
-		return routerFireKey(&record.Router)
-	}
+// routerOwnFireKey is what a chained router is remembered by once it has fired
+// in a request, so it does not fire again: its own id.
+func routerOwnFireKey(routerID string) string {
 	return "router:" + routerID
 }
 
@@ -395,8 +427,7 @@ func (p *RoutingPlugin) routerRecord(id string) (*registry.ModelRouter, bool) {
 }
 
 // routerChainMaxDepth is how many times a chain of routers may be walked: the client settings'
-// routing chain max depth, read from the live store on each walk as routing rules read it, or the
-// default when none is set.
+// routing chain max depth, read from the live store on each walk, or the default when none is set.
 func (p *RoutingPlugin) routerChainMaxDepth() int {
 	if p.live != nil {
 		if settings := p.live.Singletons.ClientSettings.Get(); settings != nil && settings.RoutingChainMaxDepth > 0 {

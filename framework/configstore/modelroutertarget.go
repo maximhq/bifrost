@@ -92,7 +92,9 @@ func ValidateModelRouterTargets(mode string, targets []tables.TableModelRouterTa
 			}
 		}
 		for j, fb := range t.ParsedFallbacks {
-			if p := strings.TrimSpace(string(fb.Provider)); p == "" || !schemas.IsKnownProvider(p) {
+			// Resolved, because a "provider/model" string read before its custom provider was known
+			// carries no provider until it is parsed again.
+			if p := strings.TrimSpace(string(fb.Resolved().Provider)); p == "" || !schemas.IsKnownProvider(p) {
 				return fmt.Errorf("targets[%d].fallbacks[%d] %q must use a known provider prefix", i, j, fb.String())
 			}
 		}
