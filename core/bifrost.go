@@ -11404,6 +11404,9 @@ func (bifrost *Bifrost) drainQueueWithErrors(pq *ProviderQueue) {
 			provKey, mod, _ := r.GetRequestFields()
 			bifrostErr := newBifrostProviderShuttingDownError()
 			bifrostErr.PopulateExtraFields(r.RequestType, provKey, mod, mod)
+			// r.Err is a buffered channel of size 1 drained on acquire, so the send
+			// completes immediately; sendWorkerError handles a caller that has already
+			// abandoned the handoff (bills and releases instead of sending).
 			bifrost.sendWorkerError(r, *bifrostErr)
 		default:
 			return

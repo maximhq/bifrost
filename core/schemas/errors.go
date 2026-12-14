@@ -45,7 +45,7 @@ const (
 	ErrorTypeProviderCredentialsExhausted ErrorType = "provider_credentials_exhausted" // every key in the pool was dead
 
 	// bifrost: Bifrost itself failed.
-	ErrorTypeBifrostDropped  ErrorType = "bifrost_dropped" // queue full, request shed
+	ErrorTypeBifrostDropped  ErrorType = "bifrost_dropped" // queue full or shutting down
 	ErrorTypeBifrostInternal ErrorType = "bifrost_internal"
 
 	// Nobody declared and no rule matched. Alarm on it. "_OTHER" is the OTel
@@ -148,7 +148,7 @@ func ClassifyErrorType(err *BifrostError, requestType RequestType) ErrorType {
 			return ErrorTypeCallerCancelled
 		case RequestTimedOut:
 			return ErrorTypeProviderTimeout
-		case RequestDropped:
+		case RequestDropped, ProviderShuttingDown:
 			return ErrorTypeBifrostDropped
 		case ProviderConnectionFailed:
 			return ErrorTypeProviderConnectionFailed
