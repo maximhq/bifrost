@@ -500,8 +500,9 @@ func TestOpenAISearchRouterRegistersOnlySearchPost(t *testing.T) {
 // TestOpenAISearchForwardsToOptedInCustomProvider drives the search route end to end against a real
 // Bifrost instance and a local upstream. The body reaches the custom provider byte for byte on
 // /v1/alpha/search with the provider's own key, and only a provider whose passthrough policy allows
-// the route, and whose API is OpenAI's, receives anything. A ChatGPT actor credential the caller
-// sends never reaches the provider, and an upstream that lacks the route answers with its own 404.
+// the route, and whose API is OpenAI's, receives anything. A body without a model is refused before
+// it reaches a provider. A ChatGPT actor credential the caller sends never reaches the provider, and
+// an upstream that lacks the route answers with its own 404.
 func TestOpenAISearchForwardsToOptedInCustomProvider(t *testing.T) {
 	upstream := newOpenAISearchUpstream(t)
 	r := newOpenAISearchTestRouter(t, upstream.url, openAISearchTestStore())
@@ -519,6 +520,7 @@ func TestOpenAISearchForwardsToOptedInCustomProvider(t *testing.T) {
 		{name: "root route reaches the opted-in provider", uri: "/v1/alpha/search", provider: searchProvider, wantStatus: fasthttp.StatusOK, wantUpstream: true},
 		{name: "openai prefix reaches the opted-in provider", uri: "/openai/v1/alpha/search", provider: searchProvider, wantStatus: fasthttp.StatusOK, wantUpstream: true},
 		{name: "upstream without the route answers 404, passed on", uri: "/v1/alpha/search", provider: searchProvider, upstream: fasthttp.StatusNotFound, wantStatus: fasthttp.StatusNotFound, wantUpstream: true, wantBodyHas: "not found"},
+		{name: "body without a model refuses", uri: "/v1/alpha/search", provider: searchProvider, body: `{"id":"thread-1","commands":{"search_query":[{"q":"weather"}]}}`, wantStatus: fasthttp.StatusBadRequest, wantBodyHas: "must name a model"},
 		{name: "policy without the search route refuses", uri: "/v1/alpha/search", provider: searchProviderOtherOnly, wantStatus: fasthttp.StatusForbidden, wantBodyHas: "passthrough_route_not_allowed"},
 		{name: "provider without a policy refuses", uri: "/v1/alpha/search", provider: searchProviderOff, wantStatus: fasthttp.StatusForbidden, wantBodyHas: "passthrough is not enabled"},
 		{name: "provider on another API refuses", uri: "/v1/alpha/search", provider: searchProviderAnthropic, wantStatus: fasthttp.StatusBadRequest, wantBodyHas: "provider does not match"},
