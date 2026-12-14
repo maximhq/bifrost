@@ -216,7 +216,7 @@ func TestPrepareAgentOAuthClient_RegistersAtTheEnteredDocumentsEndpoint(t *testi
 	as := newAgentAuthServer(t)
 	p := newCachingProvider(t, newAgentOAuthStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
 
-	client, err := p.PrepareAgentOAuthClient(context.Background(), "github", AgentOAuthClientSpec{
+	client, err := p.PrepareAgentOAuthClient(context.Background(), "github", schemas.AgentOAuthClientSpec{
 		MetadataURL:  as.URL + "/custom/metadata",
 		AuthorizeURL: as.URL + "/authorize",
 		TokenURL:     as.URL + "/token",
@@ -229,7 +229,7 @@ func TestPrepareAgentOAuthClient_RegistersAtTheEnteredDocumentsEndpoint(t *testi
 	require.NotNil(t, client.RegistrationURL)
 	assert.Equal(t, as.URL+"/register", *client.RegistrationURL)
 
-	_, err = p.PrepareAgentOAuthClient(context.Background(), "gitlab", AgentOAuthClientSpec{
+	_, err = p.PrepareAgentOAuthClient(context.Background(), "gitlab", schemas.AgentOAuthClientSpec{
 		MetadataURL:  as.URL + "/custom/metadata",
 		AuthorizeURL: as.URL + "/authorize",
 		TokenURL:     as.URL + "/other-token",
@@ -541,7 +541,7 @@ func TestAgentSignIn_AttemptExpiringBeforeRenewalIsReplaced(t *testing.T) {
 	p := newCachingProvider(t, expireBeforeRenewStore{store}, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
-	spec := AgentOAuthClientSpec{MetadataURL: as.URL + "/custom/metadata", RedirectURI: agentTestRedirect}
+	spec := schemas.AgentOAuthClientSpec{MetadataURL: as.URL + "/custom/metadata", RedirectURI: agentTestRedirect}
 
 	first, flowID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", spec, schemas.MCPAuthModeUser, "")
 	require.NoError(t, err)
