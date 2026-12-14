@@ -2001,9 +2001,6 @@ false
 {{- end }}
 {{- if .Values.bifrost.plugins.governance.enabled }}
 {{- $governanceConfig := dict }}
-{{- if hasKey .Values.bifrost.plugins.governance.config "is_vk_mandatory" }}
-{{- $_ := set $governanceConfig "is_vk_mandatory" .Values.bifrost.plugins.governance.config.is_vk_mandatory }}
-{{- end }}
 {{- if .Values.bifrost.plugins.governance.config.required_headers }}
 {{- $_ := set $governanceConfig "required_headers" .Values.bifrost.plugins.governance.config.required_headers }}
 {{- end }}

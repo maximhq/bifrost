@@ -1821,7 +1821,9 @@
                   "type": "object",
                   "properties": {
                     "is_vk_mandatory": {
-                      "type": "boolean"
+                      "type": "boolean",
+                      "description": "DEPRECATED and ignored: not rendered and has no effect. Use bifrost.client.enforceAuthOnInference to require a credential on inference requests.",
+                      "deprecated": true
                     },
                     "required_headers": {
                       "type": "array",

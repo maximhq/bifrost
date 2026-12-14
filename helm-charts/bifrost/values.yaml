@@ -1030,7 +1030,9 @@ bifrost:
     governance:
       enabled: false
       config:
-        is_vk_mandatory: false
+        # Deprecated and ignored: is_vk_mandatory is not rendered and has no effect. To require
+        # a credential on inference requests, set bifrost.client.enforceAuthOnInference.
+        # is_vk_mandatory: false
         required_headers: []
         is_enterprise: false
 
