@@ -241,12 +241,16 @@ func (s *dcrConfigStore) UpdateOauthUserSession(ctx context.Context, flow *table
 
 // RenewOAuthFlowAttempt mirrors RDBConfigStore's: the attempt's OAuth fields, only while the flow is pending with state.
 func (s *dcrConfigStore) RenewOAuthFlowAttempt(ctx context.Context, id, state string, attempt *tables.TableMCPOauthFlow) (bool, error) {
+	columns := map[string]any{
+		"oauth_config_id": attempt.OauthConfigID, "state": attempt.State, "redirect_uri": attempt.RedirectURI, "code_verifier": attempt.CodeVerifier,
+		"expires_at": attempt.ExpiresAt, "issuer": attempt.Issuer, "iss_parameter_supported": attempt.IssParameterSupported, "origin": attempt.Origin,
+	}
+	if attempt.State == state && attempt.Origin == "" {
+		delete(columns, "origin")
+	}
 	result := s.db.WithContext(ctx).Model(&tables.TableMCPOauthFlow{}).
 		Where("id = ? AND state = ? AND status = ?", id, state, "pending").
-		Updates(map[string]any{
-			"oauth_config_id": attempt.OauthConfigID, "state": attempt.State, "redirect_uri": attempt.RedirectURI, "code_verifier": attempt.CodeVerifier,
-			"expires_at": attempt.ExpiresAt, "issuer": attempt.Issuer, "iss_parameter_supported": attempt.IssParameterSupported, "origin": attempt.Origin,
-		})
+		Updates(columns)
 	return result.RowsAffected > 0, result.Error
 }
 

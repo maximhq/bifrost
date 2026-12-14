@@ -7940,6 +7940,9 @@ func (s *RDBConfigStore) RenewOAuthFlowAttempt(ctx context.Context, id, state st
 	if err != nil {
 		return false, fmt.Errorf("failed to renew oauth flow %s: %w", id, err)
 	}
+	if attempt.State == state && attempt.Origin == "" {
+		delete(columns, "origin")
+	}
 	result := s.DB().WithContext(ctx).Model(&tables.TableMCPOauthFlow{}).
 		Where("id = ? AND state = ? AND status = ?", id, state, "pending").
 		Updates(columns)

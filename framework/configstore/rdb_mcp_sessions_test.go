@@ -773,3 +773,35 @@ func TestRenewOAuthFlowAttemptWritesOnlyAPendingAttempt(t *testing.T) {
 	require.NoError(t, store.DB().Model(&tables.TableMCPOauthFlow{}).Where("id = ?", "sess-pending").Pluck("code_verifier", &stored).Error)
 	require.NotEqual(t, "verifier-renewed", stored, "the verifier is encrypted at rest")
 }
+
+// TestRenewOAuthFlowAttemptKeepingStateWithNoOriginKeepsTheStoredOrigin pins
+// that a renewal keeping the attempt's state and naming no origin leaves the
+// stored origin, while a renewal with a new state writes its own, even empty.
+func TestRenewOAuthFlowAttemptKeepingStateWithNoOriginKeepsTheStoredOrigin(t *testing.T) {
+	store := setupMCPSessionsTestStore(t)
+	seedMCPSessionsFixture(t, store)
+	ctx := context.Background()
+	origin := func() string {
+		flow, err := store.GetOauthUserSessionByID(ctx, "sess-pending")
+		require.NoError(t, err)
+		return flow.Origin
+	}
+	attempt := func(state, origin string) *tables.TableMCPOauthFlow {
+		return &tables.TableMCPOauthFlow{OauthConfigID: "cfg-1", State: state, RedirectURI: "https://gw.example/api/oauth/callback", CodeVerifier: "verifier", ExpiresAt: time.Now().Add(time.Hour), Origin: origin}
+	}
+
+	renewed, err := store.RenewOAuthFlowAttempt(ctx, "sess-pending", "state-sess-pending", attempt("state-sess-pending", "home"))
+	require.NoError(t, err)
+	require.True(t, renewed)
+	require.Equal(t, "home", origin())
+
+	renewed, err = store.RenewOAuthFlowAttempt(ctx, "sess-pending", "state-sess-pending", attempt("state-sess-pending", ""))
+	require.NoError(t, err)
+	require.True(t, renewed)
+	require.Equal(t, "home", origin(), "a kept attempt naming no origin keeps the stored one")
+
+	renewed, err = store.RenewOAuthFlowAttempt(ctx, "sess-pending", "state-sess-pending", attempt("state-fresh", ""))
+	require.NoError(t, err)
+	require.True(t, renewed)
+	require.Empty(t, origin(), "a new attempt starts where its caller is")
+}

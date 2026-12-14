@@ -818,7 +818,8 @@ type ConfigStore interface {
 	CreateOauthUserSession(ctx context.Context, session *tables.TableMCPOauthFlow) error
 	UpdateOauthUserSession(ctx context.Context, session *tables.TableMCPOauthFlow) error
 	// RenewOAuthFlowAttempt writes a new sign-in attempt's OAuth fields onto a flow, only while it
-	// is still pending with state, and reports whether it did.
+	// is still pending with state, and reports whether it did. A renewal that keeps state and names
+	// no origin leaves the stored origin as it is.
 	RenewOAuthFlowAttempt(ctx context.Context, id, state string, attempt *tables.TableMCPOauthFlow) (bool, error)
 	// RecordOAuthFlowIssuer writes only a flow's expected issuer, while the flow is still pending with
 	// state; it reports whether the row matched.

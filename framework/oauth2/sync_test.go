@@ -316,7 +316,10 @@ func (s *testConfigStore) RenewOAuthFlowAttempt(_ context.Context, id, state str
 	}
 	renewed := *flow
 	renewed.OauthConfigID, renewed.State, renewed.RedirectURI, renewed.CodeVerifier = attempt.OauthConfigID, attempt.State, attempt.RedirectURI, attempt.CodeVerifier
-	renewed.ExpiresAt, renewed.Issuer, renewed.IssParameterSupported, renewed.Origin = attempt.ExpiresAt, attempt.Issuer, attempt.IssParameterSupported, attempt.Origin
+	renewed.ExpiresAt, renewed.Issuer, renewed.IssParameterSupported = attempt.ExpiresAt, attempt.Issuer, attempt.IssParameterSupported
+	if attempt.State != state || attempt.Origin != "" {
+		renewed.Origin = attempt.Origin
+	}
 	s.oauthFlows[id] = &renewed
 	return true, nil
 }
@@ -1433,6 +1436,48 @@ func TestInitiateUserOAuthFlow_RecordsTheOriginOfTheLatestSignIn(t *testing.T) {
 
 	require.Equal(t, flowID, reusedID, "the pending row is reused")
 	assert.Empty(t, store.oauthFlows[reusedID].Origin)
+}
+
+// renamedBeforeRenewStore stores origin on a flow just before renewing it, as a
+// concurrent sign-in naming that page does between the lookup and the renewal.
+type renamedBeforeRenewStore struct {
+	*testConfigStore
+	origin string
+}
+
+func (s renamedBeforeRenewStore) RenewOAuthFlowAttempt(ctx context.Context, id, state string, attempt *tables.TableMCPOauthFlow) (bool, error) {
+	s.mu.Lock()
+	if flow, ok := s.oauthFlows[id]; ok {
+		flow.Origin = s.origin
+	}
+	s.mu.Unlock()
+	return s.testConfigStore.RenewOAuthFlowAttempt(ctx, id, state, attempt)
+}
+
+// TestInitiateUserOAuthFlow_KeptAttemptNamingNoOriginKeepsTheStoredOrigin pins
+// that a kept attempt whose caller names no page leaves the stored origin as it
+// is, so a sign-in that named a page meanwhile is not overwritten with the one
+// read before it.
+func TestInitiateUserOAuthFlow_KeptAttemptNamingNoOriginKeepsTheStoredOrigin(t *testing.T) {
+	base := newTestConfigStore()
+	oauthConfigID := "user-oauth-config"
+	seedAdminOauthConfig(base, oauthConfigID)
+	store := renamedBeforeRenewStore{testConfigStore: base, origin: "agents"}
+	provider, err := NewOAuth2Provider(store, testLiveStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
+	const redirect = "http://localhost/api/oauth/callback"
+
+	_, flowID, err := provider.initiateUserOAuthFlow(ctx, oauthConfigID, schemas.AgentRef("github"), redirect, schemas.MCPAuthModeUser, tables.MCPOauthFlowOriginHome, true)
+	require.NoError(t, err)
+	started := *base.oauthFlows[flowID]
+
+	_, keptID, err := provider.initiateUserOAuthFlow(ctx, oauthConfigID, schemas.AgentRef("github"), redirect, schemas.MCPAuthModeUser, "", true)
+	require.NoError(t, err)
+	require.Equal(t, flowID, keptID)
+	assert.Equal(t, started.State, base.oauthFlows[flowID].State, "the pending attempt is kept")
+	assert.Equal(t, "agents", base.oauthFlows[flowID].Origin)
 }
 
 // TestInitiateUserOAuthFlow_KeepsUpstreamsApart pins that a caller's pending
