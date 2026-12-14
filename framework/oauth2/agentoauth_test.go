@@ -397,6 +397,15 @@ func TestAgentSignIn_LaterCallsKeepThePendingAttempt(t *testing.T) {
 	assert.Equal(t, "browser-1", kept.BrowserBindingHash, "the browser that started the attempt still finishes it")
 	assert.Equal(t, "home", kept.Origin, "the attempt returns to where the latest caller is")
 
+	// A call that names no page, such as an agent call answered with the sign-in link, keeps the page.
+	_, sameID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", spec, schemas.MCPAuthModeUser, "")
+	require.NoError(t, err)
+	assert.Equal(t, flowID, sameID)
+	kept, err = store.GetOauthUserSessionByID(ctx, flowID)
+	require.NoError(t, err)
+	assert.Equal(t, started.State, kept.State)
+	assert.Equal(t, "home", kept.Origin, "a caller naming no page keeps the page the attempt returns to")
+
 	kept.ExpiresAt = time.Now().Add(-time.Minute)
 	require.NoError(t, store.UpdateOauthUserSession(ctx, kept))
 	renewed, renewedID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", spec, schemas.MCPAuthModeUser, "")
