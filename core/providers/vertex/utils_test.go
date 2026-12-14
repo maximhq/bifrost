@@ -4400,14 +4400,21 @@ func TestVertexExplicitPublisherRefusals(t *testing.T) {
 		_, err = provider.ChatCompletionStream(ctx, nil, nil, key, req)
 		check(err, option)
 	}
-	const only = "supports only /v1/responses and /v1/chat/completions"
+	checkUnsupported := func(err *schemas.BifrostError, operation schemas.RequestType) {
+		t.Helper()
+		if err == nil || err.Error == nil || err.Error.Code == nil || *err.Error.Code != "unsupported_operation" ||
+			err.ExtraFields.RequestType != operation || err.ExtraFields.Provider != provider.GetProviderKey() {
+			t.Errorf("expected unsupported_operation for %s on %s, got %+v", operation, provider.GetProviderKey(), err)
+		}
+	}
 	req := &schemas.BifrostResponsesRequest{}
 	_, err := provider.CountTokens(ctx, key, req)
-	check(err, only)
+	checkUnsupported(err, schemas.CountTokensRequest)
 	_, err = provider.Embedding(ctx, key, &schemas.BifrostEmbeddingRequest{})
-	check(err, only)
+	checkUnsupported(err, schemas.EmbeddingRequest)
 	_, err = provider.Compaction(ctx, key, &schemas.BifrostCompactionRequest{})
-	check(err, only)
+	checkUnsupported(err, schemas.CompactionRequest)
+	const only = "supports only /v1/responses and /v1/chat/completions"
 	ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
 	_, err = provider.Responses(ctx, key, req)
 	check(err, only)

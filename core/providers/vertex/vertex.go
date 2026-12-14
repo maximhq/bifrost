@@ -1909,7 +1909,7 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 // Returns a BifrostResponse containing the embedding(s) and any error that occurred.
 func (provider *VertexProvider) Embedding(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
 	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil && endpoint.Format == schemas.VertexEndpointOpenAIResponses {
-		return nil, publisherResponsesOnly()
+		return nil, providerUtils.NewUnsupportedOperationError(schemas.EmbeddingRequest, provider.GetProviderKey())
 	}
 	projectID := resolveVertexProjectID(ctx, key)
 	if projectID == "" {
@@ -5416,7 +5416,7 @@ func (provider *VertexProvider) setAnthropicBetaHeader(ctx *schemas.BifrostConte
 // Supports Gemini models with both text and image content.
 func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
 	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil && endpoint.Format == schemas.VertexEndpointOpenAIResponses {
-		return nil, publisherResponsesOnly()
+		return nil, providerUtils.NewUnsupportedOperationError(schemas.CountTokensRequest, provider.GetProviderKey())
 	}
 	var (
 		jsonBody   []byte
@@ -5630,7 +5630,7 @@ func (provider *VertexProvider) ModelRetrieve(ctx *schemas.BifrostContext, key s
 // Compaction is served for openai publisher models only; Gemini and Claude have no compact endpoint on Vertex.
 func (provider *VertexProvider) Compaction(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostCompactionRequest) (*schemas.BifrostCompactionResponse, *schemas.BifrostError) {
 	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil && endpoint.Format == schemas.VertexEndpointOpenAIResponses {
-		return nil, publisherResponsesOnly()
+		return nil, providerUtils.NewUnsupportedOperationError(schemas.CompactionRequest, provider.GetProviderKey())
 	}
 	if request != nil && isOpenAIPublisherModel(ctx, request.Model) {
 		return provider.openAIPublisherCompaction(ctx, key, request)
