@@ -224,7 +224,7 @@ Laya reports 0 output tokens, so only its input rate is charged. Nimble reports 
 
 ## Using them in Routers
 
-Pick the custom provider as the decision model on a [router's](/features/routers#choosing-the-decision-model) **Configuration** tab (or on the deprecated Complexity Router). Nimble's models come from its listing. For Laya, which lists none, the UI offers the known checkpoints, starting on `english` when the provider is named after Laya.
+Pick the custom provider as the decision model on a [classifier router's](/features/routers#choosing-the-decision-model) **Configuration** tab. Nimble's models come from its listing. For Laya, which lists none, the UI offers the known checkpoints, starting on `english` when the provider is named after Laya.
 
 - **Keep guidance short on Laya.** All tier guidance is sent on every request, and `english` reads only 512 tokens. `multilingual` reads 1,024.
 - **Confidence floor.** A router's `decision.min_confidence` is checked by Bifrost against the answer's `confidence`, or against one derived from its probabilities when that is missing. It is separate from Laya's own `min_confidence` request field, which the router does not send.
