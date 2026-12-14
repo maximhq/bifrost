@@ -96798,7 +96798,7 @@
           },
           "calling_agent_name": {
             "type": "string",
-            "description": "The registered agent whose idp_client_id equalled calling_agent_client_id when the row was written. Absent when no registration linked that client."
+            "description": "The registered agent whose idp_client_id equalled calling_agent_client_id when the request authenticated. Absent when no registration linked that client then."
           },
           "delivery_id": {
             "type": "string"
@@ -97022,7 +97022,7 @@
           },
           "calling_agent_name": {
             "type": "string",
-            "description": "The registered agent whose idp_client_id equalled calling_agent_client_id when the row was written. Absent when no registration linked that client."
+            "description": "The registered agent whose idp_client_id equalled calling_agent_client_id when the request authenticated. Absent when no registration linked that client then."
           },
           "delivery_id": {
             "type": "string"
@@ -97246,7 +97246,7 @@
           },
           "calling_agent_name": {
             "type": "string",
-            "description": "The registered agent whose idp_client_id equalled calling_agent_client_id when the row was written. Absent when no registration linked that client."
+            "description": "The registered agent whose idp_client_id equalled calling_agent_client_id when the request authenticated. Absent when no registration linked that client then."
           },
           "delivery_id": {
             "type": "string"

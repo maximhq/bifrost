@@ -758,7 +758,7 @@ Recording the calling agent is a **Bifrost Enterprise** feature and needs an ide
 The row carries:
 
 - `calling_agent_client_id`: the client ID read from the token.
-- `calling_agent_name`: the registered agent linked to that client ID, when one is. Link an agent by setting its [identity-provider client ID](./registration#link-the-agents-identity-provider-client). A client no registration links is still recorded, by its ID alone.
+- `calling_agent_name`: the registered agent linked to that client ID when the request authenticated, when one was. Link an agent by setting its [identity-provider client ID](./registration#link-the-agents-identity-provider-client). A client no registration links is still recorded, by its ID alone.
 
 Both are recorded on JSON-RPC, HTTP+JSON and gRPC, on the operation and on its stream events. See [Read Agent Logs](./observability#see-who-called) to view and filter them.
 
