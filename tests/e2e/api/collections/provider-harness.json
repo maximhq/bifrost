@@ -63,9 +63,9 @@
           "// Only register the content-shape test when the request actually succeeded.",
           "// Otherwise newman reports it as passing (because of an early return) which is misleading next to a failing status.",
           "var __u = (pm.request && pm.request.url && pm.request.url.toString()) || '';",
-          "// Management API (/api/...), OAuth (/oauth2/...) and client gateway sign-in, settings and telemetry (/gateway/<client>/... outside /v1/messages) responses carry no inference content, so the shape check does not apply to them; those rows assert their own bodies.",
+          "// Management API (/api/...), OAuth (/oauth2/...) and client gateway sign-in, settings and telemetry (/gateway/<client>/... outside /v1/messages) responses carry no inference content, so the shape check does not apply to them; those rows assert their own bodies. So does a /metrics scrape, which answers Prometheus text.",
           "// Rows tagged [NO-CONTENT] expect an empty reply (a provider refusal) and assert their own bodies.",
-          "var __skipShape = __rn.indexOf('[NO-CONTENT]') !== -1 || __u.indexOf('/health') !== -1 || __u.indexOf('/.well-known/') !== -1 || __u.indexOf('/api/') !== -1 || __u.indexOf('/oauth2/') !== -1 || (__u.indexOf('/gateway/') !== -1 && __u.indexOf('/v1/messages') === -1) || (__u.indexOf('/files/') !== -1 && (__u.indexOf('/content?') !== -1 || __u.slice(-8) === '/content')) || __u.indexOf('storage.googleapis.com') !== -1 || __u.indexOf('batchPredictionJobs') !== -1 || (__u.indexOf('/genai/v1beta/batches/') !== -1 && __u.indexOf(':cancel') !== -1) || (__u.indexOf('cachedContents') !== -1 && (pm.request.method !== 'GET' || __u.indexOf('/cachedContents/') !== -1)) || __u.indexOf('/v1/containers') !== -1 || __u.indexOf('/upload/v1beta/files') !== -1 || (__u.indexOf('/genai/v1beta/files/') !== -1 && pm.request.method === 'DELETE') || (__u.indexOf('/model-invocation-job/') !== -1 && __u.slice(-5) === '/stop') || (__u.indexOf('/messages/batches/') !== -1 && __u.indexOf('/results') !== -1) || __u.indexOf('/bedrock_passthrough/') !== -1 || (__u.indexOf('/interactions/') !== -1 && pm.request.method === 'DELETE');",
+          "var __skipShape = __rn.indexOf('[NO-CONTENT]') !== -1 || __u.indexOf('/health') !== -1 || __u.slice(-8) === '/metrics' || __u.indexOf('/.well-known/') !== -1 || __u.indexOf('/api/') !== -1 || __u.indexOf('/oauth2/') !== -1 || (__u.indexOf('/gateway/') !== -1 && __u.indexOf('/v1/messages') === -1) || (__u.indexOf('/files/') !== -1 && (__u.indexOf('/content?') !== -1 || __u.slice(-8) === '/content')) || __u.indexOf('storage.googleapis.com') !== -1 || __u.indexOf('batchPredictionJobs') !== -1 || (__u.indexOf('/genai/v1beta/batches/') !== -1 && __u.indexOf(':cancel') !== -1) || (__u.indexOf('cachedContents') !== -1 && (pm.request.method !== 'GET' || __u.indexOf('/cachedContents/') !== -1)) || __u.indexOf('/v1/containers') !== -1 || __u.indexOf('/upload/v1beta/files') !== -1 || (__u.indexOf('/genai/v1beta/files/') !== -1 && pm.request.method === 'DELETE') || (__u.indexOf('/model-invocation-job/') !== -1 && __u.slice(-5) === '/stop') || (__u.indexOf('/messages/batches/') !== -1 && __u.indexOf('/results') !== -1) || __u.indexOf('/bedrock_passthrough/') !== -1 || (__u.indexOf('/interactions/') !== -1 && pm.request.method === 'DELETE');",
           "if (pm.response.code < 400 && !__skipShape && (pm.response.headers.get('content-type') || '').indexOf('text/event-stream') === -1 && (pm.response.headers.get('content-type') || '').indexOf('vnd.amazon.eventstream') === -1 && (pm.response.headers.get('content-type') || '').indexOf('audio/') === -1) {",
           "  pm.test('Response has content (text or tool_use)', function () {",
           "    var j;",
@@ -378461,6 +378461,49 @@
               }
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "451. /metrics is streamed to the scraper, not buffered whole (metrics scrape streaming)",
+      "description": "The gateway served /metrics as promhttp behind fasthttpadaptor. promhttp never flushes, so the adaptor collected the whole exposition in one buffer and the response copied it again before a byte was sent: memory per scrape grew with twice the text size, on top of the gathered families. The telemetry plugin now serves the scrape itself and writes each metric family straight to the connection. The case scrapes /metrics and asserts the body arrives chunked with no Content-Length, with the Prometheus text content type and real content. Red before the fix: the buffered response carried a Content-Length. The request reaches no provider; openai is in the name only so a PROVIDER=openai run keeps the case. The Go-level pin is TestServeMetricsMatchesPromhttp.",
+      "item": [
+        {
+          "name": "451.1 GET /metrics openai gateway scrape is sent chunked with no Content-Length (metrics scrape streaming)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('metrics scrape streaming: scrape succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'GET /metrics failed: ' + pm.response.text().slice(0, 500)).to.eql(200);",
+                  "});",
+                  "pm.test('metrics scrape streaming: Prometheus text exposition', function () {",
+                  "  pm.expect(String(pm.response.headers.get('Content-Type')), 'unexpected content type').to.match(/^text\\/plain; version=0\\.0\\.4/);",
+                  "  pm.expect(pm.response.text(), 'no metric families in the body: ' + pm.response.text().slice(0, 300)).to.include('# TYPE go_goroutines gauge');",
+                  "});",
+                  "pm.test('metrics scrape streaming: body is chunked, not buffered', function () {",
+                  "  pm.expect(pm.response.headers.has('Content-Length'), 'Content-Length ' + pm.response.headers.get('Content-Length') + ' means the whole scrape was buffered before sending').to.eql(false);",
+                  "  pm.expect(String(pm.response.headers.get('Transfer-Encoding')).toLowerCase(), 'Transfer-Encoding header').to.include('chunked');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/metrics",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "metrics"
+              ]
+            }
+          }
         }
       ]
     },
