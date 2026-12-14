@@ -22,6 +22,8 @@ import (
 //     denial) is not an authentication refusal.
 //   - admitted: the gateway accepted the credentials; anything after that is
 //     recorded by the pipeline itself.
+//   - not an authentication refusal: a step that refuses for another reason
+//     (the origin check) answers before the gateway's step, so it says so.
 
 type authenticationRefusalUserValue string
 
@@ -29,6 +31,7 @@ const (
 	authenticationRefusalReasonKey authenticationRefusalUserValue = "bifrost-authentication-refusal-reason"
 	authenticationStepReachedKey   authenticationRefusalUserValue = "bifrost-authentication-step-reached"
 	authenticationAdmittedKey      authenticationRefusalUserValue = "bifrost-authentication-admitted"
+	notAuthenticationRefusalKey    authenticationRefusalUserValue = "bifrost-not-authentication-refusal"
 )
 
 // SetAuthenticationRefusalReason records why the request is about to be refused
@@ -51,6 +54,12 @@ func markAuthenticationAdmitted(ctx *fasthttp.RequestCtx) {
 	ctx.SetUserValue(authenticationAdmittedKey, true)
 }
 
+// markNotAnAuthenticationRefusal records that the request is refused for a
+// reason other than its credentials, so the observer does not record it.
+func markNotAnAuthenticationRefusal(ctx *fasthttp.RequestCtx) {
+	ctx.SetUserValue(notAuthenticationRefusalKey, true)
+}
+
 // authenticationRefusalObserver returns the middleware that records refused
 // requests. record identifies the refused operation and records it; it runs
 // once the response is set, and a panic in it is logged rather than
@@ -64,7 +73,7 @@ func authenticationRefusalObserver(record func(ctx *fasthttp.RequestCtx, refusal
 			if reason == "" && status != fasthttp.StatusUnauthorized && status != fasthttp.StatusForbidden {
 				return
 			}
-			if ctx.UserValue(authenticationAdmittedKey) != nil {
+			if ctx.UserValue(authenticationAdmittedKey) != nil || ctx.UserValue(notAuthenticationRefusalKey) != nil {
 				return
 			}
 			if reason == "" {
