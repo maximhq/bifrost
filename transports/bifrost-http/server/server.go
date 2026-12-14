@@ -3491,6 +3491,12 @@ func (s *BifrostHTTPServer) DialBootMCPClients(reconnect func(ctx context.Contex
 	}
 }
 
+// applyProviderUserAgent sets the provider User-Agent from the client config at startup:
+// "bifrost/<version>" unless disable_provider_user_agent is true.
+func applyProviderUserAgent(version string, disabled bool) {
+	network.SetProviderUserAgent(version, !disabled)
+}
+
 // Bootstrap initializes the Bifrost HTTP server with all necessary components.
 // It:
 // 1. Initializes Prometheus collectors for monitoring
@@ -3519,7 +3525,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	}
 	// Set once, before bifrost.Init builds the provider clients: fasthttp clients read the
 	// User-Agent when they are built. Changing disable_provider_user_agent takes a restart.
-	network.SetProviderUserAgent(s.Version, !s.Config.ClientSettings().DisableProviderUserAgent)
+	applyProviderUserAgent(s.Version, s.Config.ClientSettings().DisableProviderUserAgent)
 	// The base path is resolved once, before any handler is built.
 	if err := s.ApplyBasePath(); err != nil {
 		return err
