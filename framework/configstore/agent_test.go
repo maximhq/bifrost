@@ -793,6 +793,10 @@ func TestAgentRegistrationWritesClearAgentOauthState(t *testing.T) {
 			reg.RuntimeAuth = &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: &schemas.AgentPerUserOAuth{}}
 			return store.UpdateAgentRegistration(context.Background(), reg)
 		}, untouched},
+		{"reordered scopes", perUserOAuth("read", "write"), func(store *RDBConfigStore, reg *schemas.AgentRegistration) error {
+			reg.RuntimeAuth = perUserOAuth("write", "read")
+			return store.UpdateAgentRegistration(context.Background(), reg)
+		}, untouched},
 		{"changed input", perUserOAuth("read"), func(store *RDBConfigStore, reg *schemas.AgentRegistration) error {
 			reg.RuntimeAuth = perUserOAuth("read", "write")
 			return store.UpdateAgentRegistration(context.Background(), reg)

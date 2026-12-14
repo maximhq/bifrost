@@ -80,7 +80,8 @@ func (c *AgentPerUserOAuth) Clone() *AgentPerUserOAuth {
 }
 
 // DiffersFrom reports whether other changes any input of c, so the client
-// prepared from c no longer applies. A nil block reads as an empty one.
+// prepared from c no longer applies. A nil block reads as an empty one, and
+// scopes compare in any order, as the config hash sorts them.
 func (c *AgentPerUserOAuth) DiffersFrom(other *AgentPerUserOAuth) bool {
 	if c == nil {
 		c = &AgentPerUserOAuth{}
@@ -90,9 +91,20 @@ func (c *AgentPerUserOAuth) DiffersFrom(other *AgentPerUserOAuth) bool {
 	}
 	return !c.ClientID.Equals(other.ClientID) || !c.ClientSecret.Equals(other.ClientSecret) ||
 		c.AuthorizeURL != other.AuthorizeURL || c.TokenURL != other.TokenURL || c.RegistrationURL != other.RegistrationURL ||
-		!slices.Equal(c.Scopes, other.Scopes) || c.Resource != other.Resource ||
+		!sameScopes(c.Scopes, other.Scopes) || c.Resource != other.Resource ||
 		c.UseClientMetadataDocument != other.UseClientMetadataDocument ||
 		c.AuthorizationServerMetadataURL != other.AuthorizationServerMetadataURL
+}
+
+// sameScopes reports whether a and b request the same scopes in any order.
+func sameScopes(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
 }
 
 // UpstreamTLSConfig applies to HTTP and gRPC upstream connections.
