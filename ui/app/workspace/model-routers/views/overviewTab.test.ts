@@ -1,6 +1,6 @@
-import type { ModelRouter, ModelRouterTarget } from "@/lib/types/complexityRouter";
+import type { ModelRouter, ModelRouterTarget } from "@/lib/types/modelRouters";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_DECISION_CONFIG } from "@/lib/types/complexityRouter";
+import { DEFAULT_DECISION_CONFIG } from "@/lib/types/modelRouters";
 import { getProviderLabel } from "@/lib/constants/logs";
 import {
 	classifierSummary,

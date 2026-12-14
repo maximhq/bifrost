@@ -32,7 +32,7 @@ describe("model router sheet validation", () => {
 		expect(issuePaths({ ...valid, scope: "team", scope_id: "team-1" })).toEqual([]);
 	});
 
-	// No upper bound: the API sets none, and routers made from routing rules can sit above 1000.
+	// No upper bound: the API sets none, so a router's priority can sit above 1000.
 	it("takes whole-number priorities from 0 and refuses anything else", () => {
 		expect(issuePaths({ ...valid, priority: "0" })).toEqual([]);
 		expect(issuePaths({ ...valid, priority: "1001" })).toEqual([]);

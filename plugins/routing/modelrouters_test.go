@@ -21,28 +21,23 @@ import (
 )
 
 // TestComplexityStateKeysScopeModelRouters pins that each model router keeps
-// its own session and continuation state, while the Complexity Router page's
-// config, which has no router id, keeps the keys it had before routers
-// existed.
+// its own session and continuation state, under the session's state key for
+// its kind scoped to the router.
 func TestComplexityStateKeysScopeModelRouters(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeySessionID, "session-1")
 
-	require.Equal(t, bifrost.SessionStateKey(ctx, complexitySessionKind), complexitySessionKeyFor(ctx, ""))
-	require.Equal(t, bifrost.SessionStateKey(ctx, complexityTurnTierKind), complexityTurnTierKeyFor(ctx, ""))
-	require.Equal(t, complexitySessionKey(ctx), complexitySessionKeyFor(ctx, ""), "the complexity config keeps the old keys")
-
 	support, billing := complexitySessionKeyFor(ctx, "support"), complexitySessionKeyFor(ctx, "billing")
-	assert.NotEqual(t, complexitySessionKey(ctx), support)
+	require.Equal(t, bifrost.SessionStateKey(ctx, complexitySessionKind+":support"), support)
+	require.Equal(t, bifrost.SessionStateKey(ctx, complexityTurnTierKind+":support"), complexityTurnTierKeyFor(ctx, "support"))
 	assert.NotEqual(t, support, billing)
-	assert.NotEqual(t, complexityTurnTierKey(ctx), complexityTurnTierKeyFor(ctx, "support"))
+	assert.NotEqual(t, complexityTurnTierKeyFor(ctx, "support"), complexityTurnTierKeyFor(ctx, "billing"))
+	assert.NotEqual(t, support, complexityTurnTierKeyFor(ctx, "support"), "a router's session tier and continuation tier are kept apart")
 }
 
 // TestRoutingPluginServesStoredModelRouters pins the boot path: a plugin
 // built over a config store serves every router it holds on a runtime of its
-// own, with its targets, records the routing of the enabled ones, and leaves
-// the Complexity Router page's config, which it serves on its own
-// classifiers, as it was.
+// own, with its targets, and records the routing of the enabled ones.
 func TestRoutingPluginServesStoredModelRouters(t *testing.T) {
 	ctx := context.Background()
 	logger := rules.NewMockLogger()
@@ -83,7 +78,6 @@ func TestRoutingPluginServesStoredModelRouters(t *testing.T) {
 	_, ok = plugin.modelRouter("general")
 	assert.True(t, ok, "a router that is off is still served, for its tests and status")
 	assert.True(t, plugin.routerMatcher.HasRoutes(), "the enabled router's routing is recorded")
-	assert.NotEqual(t, complexity.ClassifierDecision, plugin.complexityConfig.Load().Classifier, "routers never configure the complexity config")
 
 	// Replacing a router's targets, read from its record, leaves its classifiers alone.
 	config := rt.config.Load()
@@ -380,7 +374,7 @@ func liveFrom(t *testing.T, store configstore.ConfigStore) *livestore.Store {
 // after a write.
 func refreshRouter(t *testing.T, plugin *RoutingPlugin, id string) {
 	t.Helper()
-	require.NoError(t, plugin.rules.LiveStore().Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindModelRouter, ID: id}}))
+	require.NoError(t, plugin.live.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindModelRouter, ID: id}}))
 }
 
 // newTestRouterMatcher builds an empty model router matcher over a live store of its own.
@@ -423,10 +417,10 @@ func (e *embeddedTexts) count(text string) int {
 func sharedClassifierTestPlugin(t testing.TB) (*RoutingPlugin, *embeddedTexts) {
 	t.Helper()
 	logger := rules.NewMockLogger()
-	ruleStore, err := rules.NewTestRules(context.Background(), t.TempDir(), logger)
+	ruleStore, err := rules.NewTestStores(context.Background(), t.TempDir(), logger)
 	require.NoError(t, err)
 	t.Cleanup(ruleStore.Close)
-	p, err := InitFromStore(context.Background(), &Config{Sessions: stringTableForTest(t)}, logger, nil, ruleStore.Store, NewMockGovernance())
+	p, err := Init(context.Background(), &Config{Sessions: stringTableForTest(t)}, logger, nil, ruleStore.Live(), NewMockGovernance())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, p.Cleanup()) })
 	embedded := &embeddedTexts{counts: map[string]int{}}
@@ -510,7 +504,7 @@ func TestModelRoutersWithTheSameClassifierSettingsShareClassifiers(t *testing.T)
 	visited := 0
 	p.forEachRouterClassifiers(func(*modelRouterRuntime) { visited++ })
 	require.Equal(t, 3, visited, "the shared set, the different one and the suggesting one")
-	require.Len(t, p.allClassifiers(), 4, "the Complexity Router page's, then one for each set")
+	require.Len(t, p.allClassifiers(), 3, "one for each set")
 }
 
 // TestRoutersMadeFromTierRulesShareOneClassifier pins what a gateway with
@@ -707,4 +701,18 @@ func BenchmarkServeModelRoutersWithTheSameSettings(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestInitRefusesAMissingGovernance pins that Init refuses to start without governance, before any
+// background work starts: every request resolves its access through it, so a plugin built without
+// it would fail on its first request instead.
+func TestInitRefusesAMissingGovernance(t *testing.T) {
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	p, err := Init(context.Background(), nil, rules.NewMockLogger(), nil, live, nil)
+	if p != nil {
+		t.Cleanup(func() { _ = p.Cleanup() })
+	}
+	require.EqualError(t, err, "governance store cannot be nil")
 }

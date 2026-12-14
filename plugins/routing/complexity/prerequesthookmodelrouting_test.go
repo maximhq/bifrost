@@ -111,18 +111,16 @@ func serveGeneralRouter(t *testing.T, plugin *routing.RoutingPlugin, targets ...
 	require.NoError(t, reloadRouter(plugin, &router))
 }
 
-// modelRoutingTestPlugin builds a routing plugin whose routers, and the
-// complexity config routing rules read complexity_tier from, all classify
-// with the decision fake, serving the given routing rules and routers.
+// modelRoutingTestPlugin builds a routing plugin serving the given routers,
+// whose decision-model classifiers all ask the decision fake.
 func modelRoutingTestPlugin(
 	t *testing.T,
 	governance *routing.MockGovernance,
 	decision *decisionRecorder,
-	routingRules []configstoreTables.TableRoutingRule,
 	routers []configstore.ModelRouter,
 ) *routing.RoutingPlugin {
 	t.Helper()
-	return modelRoutingTestPluginWithConfig(t, nil, governance, decision.execute, routingRules, routers)
+	return modelRoutingTestPluginWithConfig(t, nil, governance, decision.execute, routers)
 }
 
 // modelRoutingTestPluginWithConfig is modelRoutingTestPlugin with a plugin
@@ -133,25 +131,20 @@ func modelRoutingTestPluginWithConfig(
 	config *routing.Config,
 	governance routing.Governance,
 	decide routing.DecisionRequestExecutor,
-	routingRules []configstoreTables.TableRoutingRule,
 	routers []configstore.ModelRouter,
 ) *routing.RoutingPlugin {
 	t.Helper()
 	ctx := context.Background()
 	logger := rules.NewMockLogger()
-	ruleStore, err := rules.NewTestRules(ctx, t.TempDir(), logger)
+	ruleStore, err := rules.NewTestStores(ctx, t.TempDir(), logger)
 	require.NoError(t, err)
 	t.Cleanup(ruleStore.Close)
-	for i := range routingRules {
-		require.NoError(t, ruleStore.Put(ctx, &routingRules[i]))
-	}
-	plugin, err := routing.InitFromStore(ctx, config, logger, nil, ruleStore.Store, governance)
+	plugin, err := routing.Init(ctx, config, logger, nil, ruleStore.Live(), governance)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	testRuleStores.Store(plugin, ruleStore)
 	t.Cleanup(func() { testRuleStores.Delete(plugin) })
 	plugin.SetDecisionRequestExecutor(decide)
-	require.NoError(t, plugin.ReloadComplexityAnalyzerConfig(decisionAnalyzerTestConfig()))
 	for i := range routers {
 		require.NoError(t, reloadRouter(plugin, &routers[i]))
 	}
@@ -178,7 +171,7 @@ func newRequestContext() *schemas.BifrostContext {
 func TestModelRouterRoutesByTier(t *testing.T) {
 	governance := routing.NewMockGovernance()
 	decision := modelRoutingDecision()
-	plugin := modelRoutingTestPlugin(t, governance, decision, nil, []configstore.ModelRouter{supportRouter("Support")})
+	plugin := modelRoutingTestPlugin(t, governance, decision, []configstore.ModelRouter{supportRouter("Support")})
 
 	ctx := newRequestContext()
 	req := runPreRequest(t, plugin, ctx, complexText)
@@ -208,7 +201,7 @@ func TestModelRoutersMatchInOrder(t *testing.T) {
 	catchAll := decisionModelRouter("catch-all", "Catch all", tierTarget(complexity.TierSimple, "anthropic", "claude-haiku"))
 	catchAll.Routing = globalRouting(2, "")
 	decision := modelRoutingDecision()
-	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, []configstore.ModelRouter{byName, catchAll})
+	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, []configstore.ModelRouter{byName, catchAll})
 
 	run := func(model string) (*schemas.BifrostContext, string) {
 		t.Helper()
@@ -248,7 +241,7 @@ func TestModelRoutersMatchInOrder(t *testing.T) {
 // router on.
 func TestModelRouterKeepsModel(t *testing.T) {
 	t.Run("tier without a model", func(t *testing.T) {
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{supportRouter("Support")})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{supportRouter("Support")})
 		ctx := newRequestContext()
 		req := runPreRequest(t, plugin, ctx, mediumText)
 		_, model, _ := req.GetRequestFields()
@@ -262,7 +255,7 @@ func TestModelRouterKeepsModel(t *testing.T) {
 		decision := modelRoutingDecision()
 		off := supportRouter("Support")
 		off.Routing = nil
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, []configstore.ModelRouter{off})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, []configstore.ModelRouter{off})
 		ctx := newRequestContext()
 		req := runPreRequest(t, plugin, ctx, complexText)
 		_, model, _ := req.GetRequestFields()
@@ -278,7 +271,7 @@ func TestModelRouterKeepsModel(t *testing.T) {
 func TestModelRouterKeyPin(t *testing.T) {
 	run := func(t *testing.T, target configstoreTables.TableModelRouterTarget) *schemas.BifrostContext {
 		t.Helper()
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, nil)
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil)
 		serveGeneralRouter(t, plugin, target)
 		ctx := newRequestContext()
 		ctx.SetValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID, "openai-key")
@@ -305,7 +298,7 @@ func TestModelRouterKeyPin(t *testing.T) {
 func TestModelRouterClearsRuleTTFT(t *testing.T) {
 	run := func(t *testing.T, target configstoreTables.TableModelRouterTarget) *schemas.BifrostContext {
 		t.Helper()
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, nil)
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil)
 		serveGeneralRouter(t, plugin, target)
 		ctx := newRequestContext()
 		ctx.SetValue(schemas.BifrostContextKeyStreamFirstTokenTimeout, 2*time.Second)
@@ -327,7 +320,7 @@ func TestModelRouterClearsRuleTTFT(t *testing.T) {
 // are tagged with the model router engine, so a request no routing rule
 // matched shows no routing-rule decision logs.
 func TestModelRouterClassificationLogEngine(t *testing.T) {
-	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, nil)
+	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil)
 	serveGeneralRouter(t, plugin, tierTarget(complexity.TierComplex, "", "gpt-4o-mini"))
 	ctx := newRequestContext()
 	runPreRequest(t, plugin, ctx, complexText)
@@ -346,7 +339,7 @@ func TestModelRouterClassificationLogEngine(t *testing.T) {
 func TestModelRouterFallbacks(t *testing.T) {
 	run := func(t *testing.T, target configstoreTables.TableModelRouterTarget) []schemas.Fallback {
 		t.Helper()
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, nil)
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil)
 		serveGeneralRouter(t, plugin, target)
 		req := llmComplexityChatRequest(complexText)
 		req.ChatRequest.Fallbacks = []schemas.Fallback{{Provider: schemas.OpenAI, Model: "gpt-4o-mini"}}
@@ -371,7 +364,7 @@ func TestModelRouterFallbacks(t *testing.T) {
 		target.ParsedFallbacks = fallbacks
 		router := conditionalRouter("split", "Split", target)
 		router.Routing = globalRouting(0, "")
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{router})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{router})
 		req := llmComplexityChatRequest(complexText)
 		req.ChatRequest.Fallbacks = []schemas.Fallback{{Provider: schemas.OpenAI, Model: "gpt-4o-mini"}}
 		require.NoError(t, plugin.PreRequestHook(newRequestContext(), req))
@@ -404,7 +397,7 @@ func TestModelRoutingOnLargePayloads(t *testing.T) {
 
 	t.Run("a classifier router with nothing remembered leaves it alone", func(t *testing.T) {
 		decision := modelRoutingDecision()
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, nil)
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil)
 		serveGeneralRouter(t, plugin, tierTarget(complexity.TierSimple, "anthropic", "claude-haiku"))
 		ctx := newRequestContext()
 		assert.Equal(t, "gpt-4o", routeLargePayload(t, plugin, ctx))
@@ -415,7 +408,7 @@ func TestModelRoutingOnLargePayloads(t *testing.T) {
 
 	t.Run("and passes it to the next router, though it keeps what it cannot place", func(t *testing.T) {
 		decision := modelRoutingDecision()
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, nil)
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil)
 		serveGeneralRouter(t, plugin, tierTarget(complexity.TierSimple, "anthropic", "claude-haiku"))
 		after := conditionalRouter("after", "After", tierTarget("", "", "gpt-4o-mini"))
 		after.Routing = globalRouting(1, "")
@@ -431,7 +424,7 @@ func TestModelRoutingOnLargePayloads(t *testing.T) {
 		mini.Routing = globalRouting(0, `model == "gpt-4o"`)
 		other := conditionalRouter("other", "Other", tierTarget("", "", "never"))
 		other.Routing = globalRouting(1, `model == "claude-opus"`)
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{mini, other})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{mini, other})
 		ctx := newRequestContext()
 		assert.Equal(t, "gpt-4o-mini", routeLargePayload(t, plugin, ctx))
 		assert.Equal(t, "mini", ctx.Value(schemas.BifrostContextKeyModelRouterID))
@@ -441,8 +434,7 @@ func TestModelRoutingOnLargePayloads(t *testing.T) {
 		decision := modelRoutingDecision()
 		a := decisionModelRouter("a", "A", everyTierTargets("a")...)
 		a.Routing = globalRouting(0, "")
-		plugin := modelRoutingTestPluginWithConfig(t, newTestKVStore(t), routing.NewMockGovernance(), decision.execute,
-			nil, []configstore.ModelRouter{a})
+		plugin := modelRoutingTestPluginWithConfig(t, newTestKVStore(t), routing.NewMockGovernance(), decision.execute, []configstore.ModelRouter{a})
 
 		turn := complexitySessionContext("s1")
 		req := runPreRequest(t, plugin, turn, mediumText)
@@ -468,7 +460,7 @@ func TestModelRoutingOnLargePayloads(t *testing.T) {
 			a := decisionModelRouter("a", "A", everyTierTargets("a")...)
 			a.Routing = globalRouting(0, "")
 			plugin := modelRoutingTestPluginWithConfig(t, newTestKVStore(t), routing.NewMockGovernance(), modelRoutingDecision().execute,
-				nil, []configstore.ModelRouter{a})
+				[]configstore.ModelRouter{a})
 			turn := complexitySessionContext("s1")
 			require.Equal(t, "a-medium", routedModel(runPreRequest(t, plugin, turn, mediumText)))
 			_, _, err := plugin.PostLLMHook(turn, servedChatResponse(), nil)
@@ -506,7 +498,7 @@ func TestModelRoutingOnLargePayloads(t *testing.T) {
 // renames a served router, and a removed router stops being served and takes
 // no more requests.
 func TestModelRouterReloadAndRemove(t *testing.T) {
-	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{supportRouter("Support")})
+	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{supportRouter("Support")})
 
 	renamed := supportRouter("Customer support")
 	require.NoError(t, reloadRouter(plugin, &renamed))
@@ -736,7 +728,7 @@ func corruptSessions(sessions *livestore.Table[string, string]) {
 func TestGatewayWithNoRouterChangesNothing(t *testing.T) {
 	governance := routing.NewMockGovernance()
 	decision := modelRoutingDecision()
-	plugin := modelRoutingTestPlugin(t, governance, decision, nil, nil)
+	plugin := modelRoutingTestPlugin(t, governance, decision, nil)
 
 	ctx := newRequestContext()
 	req := runPreRequest(t, plugin, ctx, complexText)
@@ -791,7 +783,7 @@ func TestModelRoutersWalkScopesNarrowestFirst(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			governance := routing.NewMockGovernance()
 			governance.Access = granted
-			plugin := modelRoutingTestPlugin(t, governance, modelRoutingDecision(), nil, everyScope)
+			plugin := modelRoutingTestPlugin(t, governance, modelRoutingDecision(), everyScope)
 			ctx := scopedRequestContext(tc.virtualKey, tc.user, tc.team, tc.customer)
 			req := runPreRequest(t, plugin, ctx, complexText)
 			assert.Equal(t, tc.wantRouter, ctx.Value(schemas.BifrostContextKeyModelRouterID))
@@ -807,14 +799,14 @@ func TestModelRoutersWalkScopesNarrowestFirst(t *testing.T) {
 			scopeRouter("team", scopedRouting("team", "team-1", 0, "")),
 			scopeRouter("global", globalRouting(0, "")),
 		}
-		plugin := modelRoutingTestPlugin(t, governance, modelRoutingDecision(), nil, routers)
+		plugin := modelRoutingTestPlugin(t, governance, modelRoutingDecision(), routers)
 		ctx := scopedRequestContext("vk-1", "", "team-1", "")
 		runPreRequest(t, plugin, ctx, complexText)
 		assert.Equal(t, "team", ctx.Value(schemas.BifrostContextKeyModelRouterID))
 	})
 
 	t.Run("a request nothing granted is unscoped", func(t *testing.T) {
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, everyScope)
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), everyScope)
 		ctx := scopedRequestContext("vk-1", "user-1", "team-1", "customer-1")
 		runPreRequest(t, plugin, ctx, complexText)
 		assert.Equal(t, "global", ctx.Value(schemas.BifrostContextKeyModelRouterID))
@@ -840,7 +832,7 @@ func TestOnlyTheFirstMatchingRouterIsTried(t *testing.T) {
 		decision := modelRoutingDecision()
 		first := decisionModelRouter("first", "First", tierTarget(complexity.TierSimple, "", "first-simple"))
 		first.Routing = globalRouting(0, "")
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, []configstore.ModelRouter{first, second})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, []configstore.ModelRouter{first, second})
 		ctx := newRequestContext()
 		req := runPreRequest(t, plugin, ctx, complexText)
 		assert.Equal(t, "gpt-4o", routedModel(req))
@@ -853,7 +845,7 @@ func TestOnlyTheFirstMatchingRouterIsTried(t *testing.T) {
 		decision.err = &schemas.BifrostError{Error: &schemas.ErrorField{Message: "decision model unavailable"}}
 		first := decisionModelRouter("first", "First", everyTierTargets("first")...)
 		first.Routing = globalRouting(0, "")
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, []configstore.ModelRouter{first, second})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, []configstore.ModelRouter{first, second})
 		ctx := newRequestContext()
 		req := runPreRequest(t, plugin, ctx, complexText)
 		assert.Equal(t, "gpt-4o", routedModel(req))
@@ -866,7 +858,7 @@ func TestOnlyTheFirstMatchingRouterIsTried(t *testing.T) {
 		decision := modelRoutingDecision()
 		first := decisionModelRouter("first", "First", everyTierTargets("first")...)
 		first.Routing = globalRouting(0, `int(headers["x-n"]) > 3`)
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, []configstore.ModelRouter{first, second})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, []configstore.ModelRouter{first, second})
 		ctx := newRequestContext()
 		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"x-n": "not-a-number"})
 		req := runPreRequest(t, plugin, ctx, complexText)
@@ -895,7 +887,7 @@ func TestClassifierRouterPassesARequestOnWhenToldTo(t *testing.T) {
 		decision := modelRoutingDecision()
 		first := decisionModelRouter("first", "First", tierTarget(complexity.TierSimple, "", "first-simple"))
 		first.Routing = passingOn(globalRouting(0, ""))
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, []configstore.ModelRouter{first, second})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, []configstore.ModelRouter{first, second})
 
 		ctx := newRequestContext()
 		req := runPreRequest(t, plugin, ctx, complexText)
@@ -914,7 +906,7 @@ func TestClassifierRouterPassesARequestOnWhenToldTo(t *testing.T) {
 		decision.err = &schemas.BifrostError{Error: &schemas.ErrorField{Message: "decision model unavailable"}}
 		first := decisionModelRouter("first", "First", everyTierTargets("first")...)
 		first.Routing = passingOn(globalRouting(0, ""))
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, []configstore.ModelRouter{first, second})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, []configstore.ModelRouter{first, second})
 
 		ctx := newRequestContext()
 		req := runPreRequest(t, plugin, ctx, complexText)
@@ -929,7 +921,7 @@ func TestClassifierRouterPassesARequestOnWhenToldTo(t *testing.T) {
 		decision := modelRoutingDecision()
 		only := decisionModelRouter("only", "Only", tierTarget(complexity.TierSimple, "", "only-simple"))
 		only.Routing = passingOn(globalRouting(0, ""))
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, []configstore.ModelRouter{only})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, []configstore.ModelRouter{only})
 
 		ctx := newRequestContext()
 		req := runPreRequest(t, plugin, ctx, complexText)
@@ -959,7 +951,7 @@ func TestRoutersWithTheSameClassifierSettingsClassifyARequestOnce(t *testing.T) 
 
 	t.Run("one classification for every router the request passes through", func(t *testing.T) {
 		decision := modelRoutingDecision()
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, []configstore.ModelRouter{
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, []configstore.ModelRouter{
 			tierRouter("simple", complexity.TierSimple, 0), tierRouter("medium", complexity.TierMedium, 1), tierRouter("complex", complexity.TierComplex, 2),
 		})
 
@@ -983,7 +975,7 @@ func TestRoutersWithTheSameClassifierSettingsClassifyARequestOnce(t *testing.T) 
 	t.Run("a classification that failed is not tried again", func(t *testing.T) {
 		decision := modelRoutingDecision()
 		decision.err = &schemas.BifrostError{Error: &schemas.ErrorField{Message: "decision model unavailable"}}
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, []configstore.ModelRouter{
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, []configstore.ModelRouter{
 			tierRouter("simple", complexity.TierSimple, 0), tierRouter("medium", complexity.TierMedium, 1), tierRouter("complex", complexity.TierComplex, 2),
 		})
 
@@ -999,7 +991,7 @@ func TestRoutersWithTheSameClassifierSettingsClassifyARequestOnce(t *testing.T) 
 		decision := modelRoutingDecision()
 		other := tierRouter("medium", complexity.TierMedium, 1)
 		other.Keywords.MediumKeywords = []string{"walnut indigo"}
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, []configstore.ModelRouter{
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, []configstore.ModelRouter{
 			tierRouter("simple", complexity.TierSimple, 0), other,
 		})
 
@@ -1013,7 +1005,7 @@ func TestRoutersWithTheSameClassifierSettingsClassifyARequestOnce(t *testing.T) 
 		decision := modelRoutingDecision()
 		suggesting := tierRouter("medium", complexity.TierMedium, 1)
 		suggesting.Suggestions = &configstore.ComplexitySuggestionsConfig{}
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, []configstore.ModelRouter{
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, []configstore.ModelRouter{
 			tierRouter("simple", complexity.TierSimple, 0), suggesting,
 		})
 
@@ -1032,7 +1024,7 @@ func TestRoutersWithTheSameClassifierSettingsClassifyARequestOnce(t *testing.T) 
 		remembering.Routing = passingOn(globalRouting(0, ""))
 		plain := decisionModelRouter("plain", "Plain", everyTierTargets("plain")...)
 		plain.Routing = globalRouting(1, "")
-		plugin := modelRoutingTestPluginWithConfig(t, newTestKVStore(t), routing.NewMockGovernance(), decision.execute, nil,
+		plugin := modelRoutingTestPluginWithConfig(t, newTestKVStore(t), routing.NewMockGovernance(), decision.execute,
 			[]configstore.ModelRouter{remembering, plain})
 		const heldAtMedium = "Model router 'Remembering' has no model for tier=MEDIUM; trying the next router"
 
@@ -1067,7 +1059,7 @@ func TestConditionalRouterRoutesWithoutClassifying(t *testing.T) {
 		decision := modelRoutingDecision()
 		fast := conditionalRouter("fast-lane", "Fast lane", tierTarget("", "anthropic", "claude-haiku"))
 		fast.Routing = globalRouting(0, `model == "gpt-4o"`)
-		plugin := modelRoutingTestPlugin(t, governance, decision, nil, []configstore.ModelRouter{fast})
+		plugin := modelRoutingTestPlugin(t, governance, decision, []configstore.ModelRouter{fast})
 
 		ctx := newRequestContext()
 		req := runPreRequest(t, plugin, ctx, complexText)
@@ -1088,7 +1080,7 @@ func TestConditionalRouterRoutesWithoutClassifying(t *testing.T) {
 		heavy.Weight, light.Weight = 0.8, 0.2
 		split := conditionalRouter("split", "Split", heavy, light)
 		split.Routing = globalRouting(0, "")
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{split})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{split})
 
 		picked := map[string]int{}
 		for range 400 {
@@ -1103,7 +1095,7 @@ func TestConditionalRouterRoutesWithoutClassifying(t *testing.T) {
 		empty.Routing = globalRouting(0, "")
 		second := decisionModelRouter("second", "Second", everyTierTargets("second")...)
 		second.Routing = globalRouting(1, "")
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{empty, second})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{empty, second})
 
 		ctx := newRequestContext()
 		req := runPreRequest(t, plugin, ctx, complexText)
@@ -1119,7 +1111,7 @@ func TestConditionalRouterRoutesWithoutClassifying(t *testing.T) {
 		right.ParsedFallbacks = []configstoreTables.RoutingFallback{{Fallback: schemas.Fallback{Provider: schemas.OpenAI, Model: "left"}}}
 		split := conditionalRouter("split", "Split", left, right)
 		split.Routing = globalRouting(0, "")
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{split})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{split})
 
 		want := map[string][]schemas.Fallback{
 			"left":  {{Provider: schemas.Anthropic, Model: "right"}},
@@ -1143,7 +1135,7 @@ func TestConditionalRouterRoutesWithoutClassifying(t *testing.T) {
 		guarded.Routing = globalRouting(0, "")
 		after := conditionalRouter("after", "After", tierTarget("", "", "never"))
 		after.Routing = globalRouting(1, "")
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{guarded, after})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{guarded, after})
 
 		ctx := newRequestContext()
 		req := runPreRequest(t, plugin, ctx, complexText)
@@ -1169,7 +1161,7 @@ func TestModelRouterChain(t *testing.T) {
 		reroute.Routing = globalRouting(0, `model == "gpt-4o-large"`)
 		upgrade := conditionalRouter("upgrade", "Upgrade", tierTarget("", "", "gpt-4o-large"))
 		upgrade.Routing = chained(globalRouting(1, `model == "gpt-4o"`))
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{reroute, upgrade})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{reroute, upgrade})
 
 		ctx := newRequestContext()
 		req := runPreRequest(t, plugin, ctx, complexText)
@@ -1188,7 +1180,7 @@ func TestModelRouterChain(t *testing.T) {
 		upgrade.Routing = globalRouting(0, `model == "gpt-4o"`)
 		reroute := conditionalRouter("reroute", "Reroute", tierTarget("", "anthropic", "claude-opus"))
 		reroute.Routing = globalRouting(1, `model == "gpt-4o-large"`)
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{upgrade, reroute})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{upgrade, reroute})
 		assert.Equal(t, "gpt-4o-large", routedModel(runPreRequest(t, plugin, newRequestContext(), complexText)))
 	})
 
@@ -1198,7 +1190,7 @@ func TestModelRouterChain(t *testing.T) {
 		loop.Routing = chained(globalRouting(0, ""))
 		after := conditionalRouter("after", "After", tierTarget("", "", "gpt-4o-mini"))
 		after.Routing = globalRouting(1, "")
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{loop, after})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{loop, after})
 
 		ctx := newRequestContext()
 		req := runPreRequest(t, plugin, ctx, complexText)
@@ -1212,14 +1204,14 @@ func TestModelRouterChain(t *testing.T) {
 		first.Meta, first.Routing = fromRule, chained(globalRouting(0, ""))
 		second := conditionalRouter("split-2", "Split 2", tierTarget("", "", "two"))
 		second.Meta, second.Routing = fromRule, chained(globalRouting(1, ""))
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{first, second})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{first, second})
 		assert.Equal(t, "one", routedModel(runPreRequest(t, plugin, newRequestContext(), complexText)),
 			"the rule fired once, so its other router does not fire on the next pass")
 	})
 
 	t.Run("a router that fired stays passed over once its record is deleted", func(t *testing.T) {
 		gov := &recordDeletingGovernance{MockGovernance: routing.NewMockGovernance(), onModel: "step"}
-		plugin := modelRoutingTestPluginWithConfig(t, nil, gov, modelRoutingDecision().execute, nil, nil)
+		plugin := modelRoutingTestPluginWithConfig(t, nil, gov, modelRoutingDecision().execute, nil)
 		// A classifier router made from a rule, whose classifiers stay loaded after its record goes.
 		first := decisionModelRouter("first", "First", tierTarget(complexity.TierComplex, "", "step"))
 		first.Meta, first.Routing = &configstoreTables.ModelRouterMeta{RoutingRuleIDs: []string{"rule-1"}}, chained(globalRouting(0, ""))
@@ -1244,7 +1236,7 @@ func TestModelRouterChain(t *testing.T) {
 		b.Routing = chained(globalRouting(1, `model == "step-1"`))
 		c := conditionalRouter("c", "C", tierTarget("", "", "step-3"))
 		c.Routing = chained(globalRouting(2, `model == "step-2"`))
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{a, b, c})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{a, b, c})
 		require.NoError(t, testRulesOf(plugin).SetChainMaxDepth(t.Context(), 2))
 
 		ctx := newRequestContext()
@@ -1262,7 +1254,7 @@ func TestModelRouterChain(t *testing.T) {
 		// A classifier router with no model for any tier keeps what it is given.
 		keeper := decisionModelRouter("keeper", "Keeper")
 		keeper.Routing = globalRouting(1, `model == "step"`)
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{first, keeper})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{first, keeper})
 
 		ctx := newRequestContext()
 		req := streamRequest(complexText)
@@ -1288,7 +1280,7 @@ func TestModelRouterChain(t *testing.T) {
 			final.ParsedFallbacks = chain
 			last := conditionalRouter("last", "Last", final)
 			last.Routing = globalRouting(1, `model == "step"`)
-			plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{first, last})
+			plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{first, last})
 			ctx := newRequestContext()
 			req := streamRequest(complexText)
 			req.ChatRequest.Fallbacks = []schemas.Fallback{{Provider: schemas.OpenAI, Model: "gpt-4o-mini"}}
@@ -1331,7 +1323,7 @@ func TestChainedRouterKeepsItsTierOnTheRequest(t *testing.T) {
 		{name: "a later router passes the request on", after: passingOn},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, nil)
+			plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil)
 			plugin.SetChatRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
 				return llmClassifierChatResponse(`{"tier": "MEDIUM"}`), nil
 			})
@@ -1368,7 +1360,7 @@ func TestModelRouterWalkReadsRoutingFromTheMatchedRoute(t *testing.T) {
 		first.Routing = globalRouting(0, `model == "gpt-4o"`)
 		after := conditionalRouter("after", "After", tierTarget("", "", "final"))
 		after.Routing = globalRouting(1, `model == "step"`)
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{first, after})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{first, after})
 
 		// The record now says chain; the routing the router is matched under does not yet.
 		first.Routing = chained(globalRouting(0, `model == "gpt-4o"`))
@@ -1382,7 +1374,7 @@ func TestModelRouterWalkReadsRoutingFromTheMatchedRoute(t *testing.T) {
 		keeper.Routing = globalRouting(0, "")
 		after := conditionalRouter("after", "After", tierTarget("", "", "final"))
 		after.Routing = globalRouting(1, "")
-		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{keeper, after})
+		plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{keeper, after})
 
 		// The record now says next_router; the routing the router is matched under does not yet.
 		keeper.Routing = passingOn(globalRouting(0, ""))
@@ -1403,7 +1395,7 @@ func TestDeletedRouterPassesTheRequestOn(t *testing.T) {
 	deleted.Routing = globalRouting(0, `model == "gpt-4o"`)
 	next := conditionalRouter("next", "Next", tierTarget("", "", "next-model"))
 	next.Routing = globalRouting(1, `model == "gpt-4o"`)
-	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{deleted, next})
+	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{deleted, next})
 
 	require.NoError(t, testRulesOf(plugin).Live().Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindModelRouter, ID: "deleted", Remove: true}}))
 
@@ -1439,7 +1431,7 @@ func (g *recordDeletingGovernance) GetBudgetAndRateLimitStatus(ctx *schemas.Bifr
 func TestModelRouterTargetFirstTokenDeadline(t *testing.T) {
 	target := tierTarget(complexity.TierComplex, "anthropic", "claude-opus")
 	target.TTFTTimeoutMs = schemas.Ptr(1500)
-	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, nil)
+	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil)
 	serveGeneralRouter(t, plugin, target)
 
 	streaming := newRequestContext()
@@ -1535,7 +1527,7 @@ func TestModelRouterConditionVariables(t *testing.T) {
 			}
 			router := decisionModelRouter("general", "General", everyTierTargets("general")...)
 			router.Routing = globalRouting(0, tc.condition)
-			plugin := modelRoutingTestPlugin(t, governance, modelRoutingDecision(), nil, []configstore.ModelRouter{router})
+			plugin := modelRoutingTestPlugin(t, governance, modelRoutingDecision(), []configstore.ModelRouter{router})
 
 			req := llmComplexityChatRequest(complexText)
 			if tc.stream {
@@ -1560,7 +1552,7 @@ func TestModelRouterConditionVariables(t *testing.T) {
 // takes a request spends a classification on it.
 func TestModelRoutersClassifyWithTheirOwnClassifier(t *testing.T) {
 	decision := modelRoutingDecision()
-	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil, nil)
+	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), decision, nil)
 	var llmCalls, embeddingCalls atomic.Int32
 	plugin.SetChatRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
 		llmCalls.Add(1)
@@ -1620,7 +1612,7 @@ func TestModelRouterChangesApplyToTheNextRequest(t *testing.T) {
 	first.Routing = globalRouting(0, "")
 	second := decisionModelRouter("second", "Second", everyTierTargets("second")...)
 	second.Routing = globalRouting(1, "")
-	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{first, second})
+	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{first, second})
 	next := func() string {
 		t.Helper()
 		return routedModel(runPreRequest(t, plugin, newRequestContext(), complexText))
@@ -1666,8 +1658,7 @@ func TestModelRouterSessionsStayApart(t *testing.T) {
 		router.Routing = appRouting(priority, id)
 		return router
 	}
-	plugin := modelRoutingTestPluginWithConfig(t, newTestKVStore(t), routing.NewMockGovernance(), decision.execute,
-		nil, []configstore.ModelRouter{sessionRouter("a", 0), sessionRouter("b", 1)})
+	plugin := modelRoutingTestPluginWithConfig(t, newTestKVStore(t), routing.NewMockGovernance(), decision.execute, []configstore.ModelRouter{sessionRouter("a", 0), sessionRouter("b", 1)})
 
 	steps := []struct {
 		session, app, text                 string
@@ -1710,8 +1701,7 @@ func TestModelRouterToolContinuation(t *testing.T) {
 		a.Routing = appRouting(0, "a")
 		b := decisionModelRouter("b", "B", everyTierTargets("b")...)
 		b.Routing = appRouting(1, "b")
-		plugin := modelRoutingTestPluginWithConfig(t, newTestKVStore(t), routing.NewMockGovernance(), decision.execute,
-			nil, []configstore.ModelRouter{a, b})
+		plugin := modelRoutingTestPluginWithConfig(t, newTestKVStore(t), routing.NewMockGovernance(), decision.execute, []configstore.ModelRouter{a, b})
 
 		turn := appSessionContext("s1", "a")
 		req := runPreRequest(t, plugin, turn, mediumText)
@@ -1749,7 +1739,7 @@ func TestModelRouterRequestTypes(t *testing.T) {
 		governance := routing.NewMockGovernance()
 		router := decisionModelRouter("general", "General", everyTierTargets("general")...)
 		router.Routing = globalRouting(0, "")
-		return modelRoutingTestPlugin(t, governance, decision, nil, []configstore.ModelRouter{router}), decision, governance
+		return modelRoutingTestPlugin(t, governance, decision, []configstore.ModelRouter{router}), decision, governance
 	}
 
 	t.Run("a streaming chat request is routed", func(t *testing.T) {
@@ -1823,7 +1813,7 @@ func TestModelRouterChoiceReachesGovernance(t *testing.T) {
 	governance.OnLoadBalance = func(req *schemas.BifrostRequest) { balanced, _, _ = req.GetRequestFields() }
 	router := decisionModelRouter("general", "General", tierTarget(complexity.TierComplex, "anthropic", "claude-opus"))
 	router.Routing = globalRouting(0, "")
-	plugin := modelRoutingTestPlugin(t, governance, modelRoutingDecision(), nil, []configstore.ModelRouter{router})
+	plugin := modelRoutingTestPlugin(t, governance, modelRoutingDecision(), []configstore.ModelRouter{router})
 
 	err := plugin.PreRequestHook(newRequestContext(), llmComplexityChatRequest(complexText))
 	require.ErrorIs(t, err, governance.LoadBalanceErr)
@@ -1842,7 +1832,7 @@ func TestModelRouterWritesSurviveCoreRestrictedWrites(t *testing.T) {
 	pinned.KeyID = schemas.Ptr("anthropic-key")
 	router := decisionModelRouter("support", "Support", pinned)
 	router.Routing = globalRouting(0, "")
-	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), nil, []configstore.ModelRouter{router})
+	plugin := modelRoutingTestPlugin(t, routing.NewMockGovernance(), modelRoutingDecision(), []configstore.ModelRouter{router})
 
 	root := newRequestContext()
 	root.BlockRestrictedWrites()
@@ -1877,7 +1867,7 @@ func TestModelRoutersChangeUnderTraffic(t *testing.T) {
 			{Type: schemas.DecisionTypeChoice, Name: schemas.Ptr("complexity_tier"), Choice: &schemas.DecisionScalar{Str: &tier}, Confidence: &confidence},
 		}}, nil
 	}
-	plugin := modelRoutingTestPluginWithConfig(t, nil, newQuietGovernance(), decide, nil, []configstore.ModelRouter{a, b})
+	plugin := modelRoutingTestPluginWithConfig(t, nil, newQuietGovernance(), decide, []configstore.ModelRouter{a, b})
 
 	modelsOf := map[any][]string{"a": {"a-model", "a-model-2"}, "b": {"b-model"}, nil: {"gpt-4o"}}
 	stop := make(chan struct{})
@@ -1953,8 +1943,7 @@ func TestModelRouterSessionStoreOutageLogsAsModelRouter(t *testing.T) {
 	config, sessions := sessionConfigForTest(t)
 	router := configstore.ModelRouter{ID: "support", Name: "Support", ComplexityAnalyzerConfig: sessionRouterConfig(), Targets: everyTierTargets("support")}
 	router.Routing = globalRouting(0, "")
-	plugin := modelRoutingTestPluginWithConfig(t, config, routing.NewMockGovernance(), modelRoutingDecision().execute,
-		nil, []configstore.ModelRouter{router})
+	plugin := modelRoutingTestPluginWithConfig(t, config, routing.NewMockGovernance(), modelRoutingDecision().execute, []configstore.ModelRouter{router})
 
 	req := runPreRequest(t, plugin, complexitySessionContext("s1"), simpleText)
 	require.Equal(t, "support-simple", routedModel(req))
@@ -1986,7 +1975,7 @@ func TestRefusedRouterFallbacksAreReported(t *testing.T) {
 	withRefusedFallback.ParsedFallbacks = []configstoreTables.RoutingFallback{{Fallback: schemas.Fallback{Provider: schemas.Groq, Model: "llama-3.1-8b-instant"}}}
 	router := decisionModelRouter("support", "Support", withRefusedFallback)
 	router.Routing = globalRouting(0, "")
-	plugin := modelRoutingTestPlugin(t, governance, modelRoutingDecision(), nil, []configstore.ModelRouter{router})
+	plugin := modelRoutingTestPlugin(t, governance, modelRoutingDecision(), []configstore.ModelRouter{router})
 
 	ctx := scopedRequestContext("vk-1", "", "", "")
 	req := runPreRequest(t, plugin, ctx, complexText)
@@ -2120,7 +2109,7 @@ func BenchmarkPreRequestHookModelRouters(b *testing.B) {
 			if tc.headers != nil {
 				config, _ = sessionConfigForTest(b)
 			}
-			plugin := modelRoutingTestPluginWithConfig(b, config, newQuietGovernance(), decide, nil, tc.routers)
+			plugin := modelRoutingTestPluginWithConfig(b, config, newQuietGovernance(), decide, tc.routers)
 			req := llmComplexityChatRequest(complexText)
 			b.ReportAllocs()
 			for b.Loop() {
@@ -2140,12 +2129,12 @@ func BenchmarkPreRequestHookModelRouters(b *testing.B) {
 
 // testRuleStores maps each plugin modelRoutingTestPluginWithConfig built to the rule store its
 // routers are saved in.
-var testRuleStores sync.Map // *routing.RoutingPlugin -> *rules.TestRules
+var testRuleStores sync.Map // *routing.RoutingPlugin -> *rules.TestStores
 
 // testRulesOf returns the rule store plugin's routers are saved in.
-func testRulesOf(plugin *routing.RoutingPlugin) *rules.TestRules {
+func testRulesOf(plugin *routing.RoutingPlugin) *rules.TestStores {
 	store, _ := testRuleStores.Load(plugin)
-	return store.(*rules.TestRules)
+	return store.(*rules.TestStores)
 }
 
 // reloadRouter saves router and serves the record the save left, as the HTTP server does after a
@@ -2316,7 +2305,7 @@ func migrateRules(t testing.TB, config *routing.Config, settings *complexity.Ana
 		}
 	}
 	m.governance, m.decision = routing.NewMockGovernance(), modelRoutingDecision()
-	m.plugin = modelRoutingTestPluginWithConfig(t, config, m.governance, m.decision.execute, nil, append(routers, migration.Routers...))
+	m.plugin = modelRoutingTestPluginWithConfig(t, config, m.governance, m.decision.execute, append(routers, migration.Routers...))
 	return m
 }
 

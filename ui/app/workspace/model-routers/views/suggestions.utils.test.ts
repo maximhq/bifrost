@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import type { EditableKeywordConfig, Suggestion, SuggestionRun } from "@/lib/types/complexityRouter";
+import type { EditableKeywordConfig, Suggestion, SuggestionRun } from "@/lib/types/modelRouters";
 import {
 	addPhrases,
 	availableWindows,
