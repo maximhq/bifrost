@@ -10747,7 +10747,7 @@
         "client_id": {
           "type": "string",
           "minLength": 1,
-          "description": "Identity-provider application authorized to perform exchanges for this audience \u2014 typically a dedicated registration carrying the token-exchange (or on-behalf-of) grant, separate from the SSO login application. Required unless use_idp_credentials is true. Can use env. or vault. prefix."
+          "description": "Identity-provider application authorized to perform exchanges for this audience \u2014 typically a dedicated registration carrying the token-exchange (or on-behalf-of) grant, separate from the SSO login application. Required unless use_idp_credentials is true or profile is id_jag. Can use env. or vault. prefix."
         },
         "client_secret": {
           "type": "string",

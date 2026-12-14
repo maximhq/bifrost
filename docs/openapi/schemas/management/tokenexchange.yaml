@@ -24,8 +24,9 @@ TokenExchangeConfig:
         The identity-provider application authorized to perform exchanges for
         this audience — typically a dedicated registration carrying the
         token-exchange (or on-behalf-of) grant, separate from the SSO login
-        application. Required unless use_idp_credentials is true. Supports
-        env.VAR_NAME and vault.path references. Redacted in API responses.
+        application. Required unless use_idp_credentials is true or profile is
+        id_jag. Supports env.VAR_NAME and vault.path references. Redacted in
+        API responses.
     client_secret:
       $ref: ./common.yaml#/EnvVar
       description: |
