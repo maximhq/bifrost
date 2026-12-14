@@ -248,7 +248,7 @@ func TestPostgresListenerUsesFreshCredentials(t *testing.T) {
 	passwordFile := filepath.Join(t.TempDir(), "password")
 	require.NoError(t, os.WriteFile(passwordFile, []byte("first"), 0o600))
 
-	db, err := postgresconn.Open("host=localhost port=5432 user="+role+" dbname=bifrost sslmode=disable",
+	db, err := postgresconn.Open(t.Context(), "host=localhost port=5432 user="+role+" dbname=bifrost sslmode=disable",
 		&postgresconn.Config{PasswordCommand: &postgresconn.PasswordCommandConfig{Command: "cat", Args: []string{passwordFile}, CacheTTL: "1ms"}},
 		gormlogger.Default.LogMode(gormlogger.Silent))
 	require.NoError(t, err)

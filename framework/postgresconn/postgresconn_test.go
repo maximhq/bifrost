@@ -2,11 +2,15 @@ package postgresconn
 
 import (
 	"context"
+	"net"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 func TestValidatePasswordCommandAllowsEmptyPassword(t *testing.T) {
@@ -107,6 +111,99 @@ func TestBuildDSNQuotesSpecialCharacters(t *testing.T) {
 			tt.validate(t, pgxConfig)
 		})
 	}
+}
+
+// silentPostgres listens on a local port, accepts every connection and never
+// replies, like a hung proxy or a half-dead instance. It returns a config
+// pointing at it.
+func silentPostgres(t *testing.T) *Config {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var mu sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+	return &Config{
+		Host:     schemas.NewSecretVar("127.0.0.1"),
+		Port:     schemas.NewSecretVar(port),
+		User:     schemas.NewSecretVar("bifrost"),
+		Password: schemas.NewSecretVar("bifrost"),
+		DBName:   schemas.NewSecretVar("bifrost"),
+		SSLMode:  schemas.NewSecretVar("disable"),
+	}
+}
+
+// openWithin runs Open and fails the test if it has not returned within limit.
+func openWithin(t *testing.T, ctx context.Context, dsn string, cfg *Config, limit time.Duration) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		db, err := Open(ctx, dsn, cfg, gormlogger.Discard)
+		if db != nil {
+			Close(db, nil)
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(limit):
+		t.Fatalf("Open did not return within %s against a server that never answers the handshake", limit)
+		return nil
+	}
+}
+
+// TestOpenHonorsContextWhenHandshakeStalls covers both Open paths: the runtime
+// DSN goes through the pgx connector (session timeouts apply), the migration
+// DSN through gorm's own DSN open. Both used to hang in gorm's automatic ping.
+func TestOpenHonorsContextWhenHandshakeStalls(t *testing.T) {
+	for name, dsnOf := range map[string]func(*Config) string{
+		"runtime":   BuildDSN,
+		"migration": func(c *Config) string { return MigrationDSN(BuildDSN(c)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := silentPostgres(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+			err := openWithin(t, ctx, dsnOf(cfg), cfg, 3*time.Second)
+			require.Error(t, err)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		})
+	}
+}
+
+// TestOpenTimesOutWithoutCallerDeadline checks the connect check has its own
+// bound when the caller's ctx has none.
+func TestOpenTimesOutWithoutCallerDeadline(t *testing.T) {
+	previous := connectCheckTimeout
+	connectCheckTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { connectCheckTimeout = previous })
+
+	cfg := silentPostgres(t)
+	err := openWithin(t, context.Background(), BuildDSN(cfg), cfg, 3*time.Second)
+	require.Error(t, err)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Contains(t, err.Error(), "within 200ms")
 }
 
 func TestCloseNilDBDoesNotPanic(t *testing.T) {

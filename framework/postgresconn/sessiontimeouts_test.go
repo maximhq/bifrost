@@ -33,7 +33,7 @@ func localPostgresConfig() *Config {
 // openLocalPostgres opens dsn, skipping the test when no server is reachable.
 func openLocalPostgres(t *testing.T, dsn string, cfg *Config) *gorm.DB {
 	t.Helper()
-	db, err := Open(dsn+" connect_timeout=2", cfg, gormlogger.Discard)
+	db, err := Open(t.Context(), dsn+" connect_timeout=2", cfg, gormlogger.Discard)
 	if err == nil {
 		err = db.Exec("SELECT 1").Error
 	}

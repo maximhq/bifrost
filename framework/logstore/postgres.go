@@ -189,7 +189,7 @@ func newPostgresLogStore(ctx context.Context, config *PostgresConfig, logger sch
 	migrationDSN := postgresconn.MigrationDSN(dsn)
 
 	openPool := func(connDSN string) (*gorm.DB, error) {
-		return postgresconn.Open(connDSN, pgConfig, newGormLogger(logger))
+		return postgresconn.Open(ctx, connDSN, pgConfig, newGormLogger(logger))
 	}
 
 	// closePoolStrict returns the close error so callers can abort startup
