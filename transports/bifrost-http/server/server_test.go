@@ -80,6 +80,185 @@ func newTestPerUserDiscovery(t testing.TB, store configstore.ConfigStore, logger
 	return s
 }
 
+// persistentDiscoveryServer connects real routing and catalog code to cfg's SQL store, its live store and
+// local datasheets. Servers built over one database stand for separate nodes, each with its own live store.
+func persistentDiscoveryServer(t *testing.T, cfg *lib.Config) *BifrostHTTPServer {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "datasheet.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{}`), 0600))
+	catalog, err := modelcatalog.Init(t.Context(), &modelcatalog.Config{
+		PricingURL: schemas.Ptr("file://" + path), ModelParametersURL: schemas.Ptr("file://" + path),
+		MCPLibrarySyncInterval: schemas.Ptr(int64(0)),
+	}, cfg.ConfigStore, cfg.LiveStore, bifrost.NewNoOpLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, catalog.Cleanup()) })
+	SeedModelCatalog(catalog, cfg.LiveStore)
+	cfg.ModelCatalog = catalog
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewNoOpLogger()})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	cfg.SetBifrostClient(client)
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	t.Cleanup(ctx.Cancel)
+	return &BifrostHTTPServer{Config: cfg, Client: client, Ctx: ctx}
+}
+
+// TestPersistentLiveDiscovery exercises provider filtering, durable fallback, statuses, and DB-only peer reload through real HTTP discovery.
+func TestPersistentLiveDiscovery(t *testing.T) {
+	previousLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = previousLogger })
+	handlers.SetLogger(bifrost.NewNoOpLogger())
+	for _, keyless := range []bool{false, true} {
+		t.Run(fmt.Sprintf("keyless=%t", keyless), func(t *testing.T) {
+			var calls, authenticated atomic.Int32
+			var fail atomic.Bool
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Header.Get("Authorization") != "" {
+					authenticated.Add(1)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if fail.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"error":{"message":"synthetic discovery outage","type":"server_error"}}`))
+					return
+				}
+				models := `{"id":"keyless-model"}`
+				if !keyless {
+					models = `{"id":"allowed"},{"id":"blocked"}`
+					if r.Header.Get("Authorization") == "Bearer credential-two" {
+						models = `{"id":"second"},{"id":"blocked"}`
+					}
+				}
+				_, _ = fmt.Fprintf(w, `{"object":"list","data":[%s]}`, models)
+			}))
+			t.Cleanup(upstream.Close)
+			const provider schemas.ModelProvider = "persistent-provider"
+			keys := []schemas.Key{
+				{ID: "one", Name: "one", Value: *schemas.NewSecretVar("credential-one"), Weight: 1,
+					Models: schemas.WhiteList{"*"}, BlacklistedModels: schemas.BlackList{"blocked"},
+					Aliases: schemas.KeyAliases{"nickname": {ModelID: "allowed"}}},
+				{ID: "two", Name: "two", Value: *schemas.NewSecretVar("credential-two"), Weight: 1, Models: schemas.WhiteList{"second"}},
+			}
+			if keyless {
+				keys = []schemas.Key{{ID: "residual", Name: "residual", Value: *schemas.NewSecretVar("unused"), Enabled: schemas.Ptr(false)}}
+			}
+			leader := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{provider: {
+				NetworkConfig:        &schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true, DefaultRequestTimeoutInSeconds: 5},
+				CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: keyless},
+			}}, map[schemas.ModelProvider][]schemas.Key{provider: keys})
+			store := leader.ConfigStore
+			server := persistentDiscoveryServer(t, leader)
+			checkHTTPModels := func(gateway *BifrostHTTPServer, unfiltered bool, want []string) {
+				t.Helper()
+				routes := router.New()
+				providerHandler, err := handlers.NewProviderHandler(gateway, gateway.Config, gateway.Client)
+				require.NoError(t, err)
+				providerHandler.RegisterRoutes(routes)
+				var request fasthttp.Request
+				request.SetRequestURI(fmt.Sprintf("/api/models?provider=%s&unfiltered=%t&limit=100", provider, unfiltered))
+				var ctx fasthttp.RequestCtx
+				ctx.Init(&request, nil, nil)
+				routes.Handler(&ctx)
+				require.Equal(t, http.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+				var body handlers.ListModelsResponse
+				require.NoError(t, json.Unmarshal(ctx.Response.Body(), &body))
+				names := make([]string, 0, len(body.Models))
+				for _, model := range body.Models {
+					require.Equal(t, string(provider), model.Provider)
+					names = append(names, model.Name)
+				}
+				require.ElementsMatch(t, want, names, string(ctx.Response.Body()))
+			}
+			var notifications atomic.Int32
+			server.Config.ModelCatalog.SetAfterLiveModelsSyncHook(func(context.Context, schemas.ModelProvider, string) { notifications.Add(1) })
+			require.NoError(t, server.RefreshLiveModelsForAllKeys(t.Context(), provider))
+			wantModels, wantCalls, wantRows := []string{"allowed", "nickname", "second"}, int32(4), 4
+			if keyless {
+				wantModels, wantCalls, wantRows = []string{"keyless-model"}, 2, 2
+				require.Zero(t, authenticated.Load(), "residual credentials must not reach a keyless provider")
+			}
+			require.Equal(t, wantCalls, calls.Load())
+			checkHTTPModels(server, false, wantModels)
+			wantUnfiltered := slices.Clone(wantModels)
+			if !keyless {
+				wantUnfiltered = append(wantUnfiltered, "blocked")
+			}
+			checkHTTPModels(server, true, wantUnfiltered)
+			repo := store.(configstore.LiveModelListingStore)
+			before, err := repo.GetLiveModelListings(t.Context(), provider, nil)
+			require.NoError(t, err)
+			require.Len(t, before, wantRows)
+			for _, row := range before {
+				if keyless {
+					require.Empty(t, row.KeyID)
+					require.Nil(t, row.TableKeyID)
+				} else if !row.Unfiltered {
+					require.NotContains(t, row.Data, "blocked")
+					if row.KeyID == "two" {
+						require.NotContains(t, row.Data, "allowed")
+						require.NotContains(t, row.Data, "nickname")
+					}
+				} else {
+					require.Contains(t, row.Data, "blocked")
+				}
+			}
+			fail.Store(true)
+			require.NoError(t, server.RefreshLiveModelsForAllKeys(t.Context(), provider), "provider failure retains existing refresh response behavior")
+			checkHTTPModels(server, false, wantModels)
+			checkHTTPModels(server, true, wantUnfiltered)
+			after, err := repo.GetLiveModelListings(t.Context(), provider, nil)
+			require.NoError(t, err)
+			require.ElementsMatch(t, before, after, "a failed fetch must not change either snapshot")
+			require.Equal(t, wantCalls, notifications.Load(), "usable fallback still notifies peers")
+			follower := persistentDiscoveryServer(t, libtest.FromStore(t, &lib.Config{ConfigStore: store}))
+			follower.Config.ModelCatalog.SetShouldSyncGate(func(context.Context) bool { return false })
+			// The follower's first listing read fails; the reload reads again and applies the listings.
+			failures := &readFailures{table: "model_catalog_live_models"}
+			failures.left.Store(1)
+			failures.install(t, store.DB())
+			beforeCalls := calls.Load()
+			follower.RefreshAllLiveModels(t.Context())
+			require.Zero(t, failures.left.Load(), "the listing read must have failed once")
+			require.Equal(t, beforeCalls, calls.Load(), "closed gate must reload without provider discovery")
+			checkHTTPModels(follower, false, wantModels)
+			checkHTTPModels(follower, true, wantUnfiltered)
+			// When every listing read fails, the reload reports it and the follower keeps its listings.
+			failures.left.Store(-1)
+			reloadCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+			require.Error(t, follower.ReloadLiveModelsFromDB(reloadCtx, provider))
+			cancel()
+			failures.left.Store(0)
+			checkHTTPModels(follower, false, wantModels)
+			checkHTTPModels(follower, true, wantUnfiltered)
+			if keyless {
+				stored, ok := follower.Config.LiveStore.Collections.Providers.Get(string(provider))
+				require.True(t, ok)
+				require.Equal(t, string(schemas.KeyStatusListModelsFailed), stored.Config.Status)
+				// A changed list path is a new source with no persisted listing; until its discovery succeeds,
+				// the leader and the peer both keep the last-known-good listing.
+				config, err := store.GetProviderConfig(t.Context(), provider)
+				require.NoError(t, err)
+				config.CustomProviderConfig.RequestPathOverrides = map[schemas.RequestType]string{schemas.ListModelsRequest: "/v1/models"}
+				require.NoError(t, store.UpdateProvider(t.Context(), provider, *config))
+				for _, gateway := range []*BifrostHTTPServer{server, follower} {
+					_, err := gateway.ReloadProvider(t.Context(), provider, false)
+					require.NoError(t, err)
+					checkHTTPModels(gateway, false, wantModels)
+				}
+			} else {
+				loaded := follower.Config.GetProviderKeys(provider)
+				require.NotEmpty(t, loaded)
+				for _, key := range loaded {
+					require.Equal(t, schemas.KeyStatusListModelsFailed, key.Status)
+					require.Contains(t, key.Description, "synthetic discovery outage")
+				}
+			}
+		})
+	}
+}
+
 func TestAgentRegistrationCallbacksRejectUninitializedGateway(t *testing.T) {
 	t.Parallel()
 
@@ -4244,4 +4423,17 @@ func TestEnsureConfigDirCreatesOwnerOnlyDirectory(t *testing.T) {
 	if got := info.Mode().Perm(); got != 0o755 {
 		t.Fatalf("existing directory mode = %o, want it left at 755", got)
 	}
+}
+
+// TestRefreshAnswerReportsLeaseContentionAsInProgress answers a manual refresh that could not take a key's
+// discovery lease as a refresh in progress, for one key and among a provider's joined key errors.
+func TestRefreshAnswerReportsLeaseContentionAsInProgress(t *testing.T) {
+	require.ErrorIs(t, refreshAnswer(configstore.ErrLockNotAcquired), handlers.ErrRefreshInProgress)
+	require.ErrorIs(t, refreshAnswer(errors.Join(fmt.Errorf("key one: %w", configstore.ErrLockNotAcquired), configstore.ErrLockNotAcquired)), handlers.ErrRefreshInProgress)
+	other := errors.New("database unavailable")
+	mixed := refreshAnswer(errors.Join(other, fmt.Errorf("key two: %w", configstore.ErrLockNotAcquired)))
+	require.ErrorIs(t, mixed, other, "a storage error joined with lease contention stays visible")
+	require.NotErrorIs(t, mixed, handlers.ErrRefreshInProgress)
+	require.Equal(t, other, refreshAnswer(other))
+	require.NoError(t, refreshAnswer(nil))
 }

@@ -5358,6 +5358,13 @@ func HandleMultipleListModelsRequests(
 
 	// Aggregate all successful responses
 	response := aggregateListModelsResponses(successfulResponses)
+	// A single-key, unpaginated listing keeps the key's pagination and partial markers.
+	if request.KeyID != nil && request.PageSize <= 0 && request.PageToken == "" &&
+		len(successfulResponses) == 1 && successfulResponses[0] != nil {
+		response.NextPageToken = successfulResponses[0].NextPageToken
+		response.HasMore = successfulResponses[0].HasMore
+		response.IsPartial = successfulResponses[0].IsPartial
+	}
 	response = response.ApplyPagination(request.PageSize, request.PageToken)
 
 	// Attach key statuses to response

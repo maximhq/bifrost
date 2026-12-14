@@ -4,15 +4,16 @@ import test from 'node:test';
 
 const collection = JSON.parse(fs.readFileSync(new URL('../../collections/provider-harness.json', import.meta.url), 'utf8'));
 const collectionScript = collection.event.find(event => event.listen === 'test').script.exec.join('\n');
-// __rn (the request name) is defined above the slice; a row with no name tags.
-const contentScript = "var __rn = '';\n" + collectionScript.slice(
+// __rn (the request name) is defined above the slice, from pm.info as the collection does.
+const contentScript = "var __rn = (pm.info && pm.info.requestName) || '';\n" + collectionScript.slice(
   collectionScript.indexOf('// Only register the content-shape test'),
   collectionScript.indexOf('// Routed-identity response headers'),
 );
 
-function contentFailures(body) {
+function contentFailures(body, requestName = 'ordinary request') {
   const failures = [];
   new Function('pm', contentScript)({
+    info: { requestName },
     request: { url: { toString: () => 'http://localhost:8080/v1/decisions' } },
     response: {
       code: 200,
@@ -20,7 +21,10 @@ function contentFailures(body) {
       json: () => body,
     },
     test: (_name, fn) => { try { fn(); } catch (error) { failures.push(error); } },
-    expect: (value) => ({ to: { be: { get true() { assert.equal(value, true); } } } }),
+    expect: (value) => ({ to: {
+      equal: (expected) => assert.equal(value, expected),
+      be: { get true() { assert.equal(value, true); } },
+    } }),
   });
   return failures;
 }
@@ -43,4 +47,8 @@ test('an MCP tool result in Responses spelling counts as response content', () =
 test('a live session create counts as response content', () => {
   assert.equal(contentFailures({ session: { id: 'live_1' }, transport: { type: 'webrtc', sdp: 'v=0' } }).length, 0);
   assert.equal(contentFailures({ session: { id: '' }, transport: { type: 'webrtc', sdp: 'v=0' } }).length, 1);
+});
+
+test('an explicit no-content row keeps its exemption', () => {
+  assert.equal(contentFailures({ answers: {} }, '[NO-CONTENT] refusal').length, 0);
 });

@@ -640,6 +640,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_model_router_modes"}, run: migrationAddModelRouterModes},
 	{IDs: []string{"add_model_router_meta_column"}, run: migrationAddModelRouterMetaColumn},
 	{IDs: []string{"add_disable_bifrost_user_agent_column"}, run: migrationAddDisableBifrostUserAgentColumn},
+	{IDs: []string{"add_live_model_listings"}, run: migrationAddLiveModelListings},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 

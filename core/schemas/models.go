@@ -77,6 +77,9 @@ type BifrostListModelsResponse struct {
 	// Key-level status tracking for multi-key providers
 	KeyStatuses []KeyStatus `json:"key_statuses,omitempty"`
 
+	// IsPartial: a sub-listing failed. Callers still get the models found; live discovery treats it as a failed refresh.
+	IsPartial bool `json:"-"`
+
 	// Anthropic specific fields
 	FirstID *string `json:"-"`
 	LastID  *string `json:"-"`
