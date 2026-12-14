@@ -117,6 +117,9 @@ var testHookBeforeConnRelease func()
 // on a socket dialed for this request is the upstream failing, so it is
 // reported without a fasthttp-level retry and counts against Bifrost's own
 // max_retries (maximhq/bifrost#7035). ErrBodyTooLarge never retries.
+// ErrSmallBuffer never retries either: a resend gets the same oversized header
+// block, and its message quotes the upstream's header bytes, which RetryIfErr
+// could match as a stale-socket error.
 func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Request, resp *fasthttp.Response) (retry bool, err error) {
 	ctx := lookupRequestContext(req)
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -141,6 +144,10 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 	// pool, so a zero value means this socket was dialed for this request.
 	reused := !cc.LastUseTime().IsZero()
 	retryOn := func(err error) bool {
+		var small *fasthttp.ErrSmallBuffer
+		if errors.As(err, &small) {
+			return false
+		}
 		return reused && !errors.Is(err, fasthttp.ErrBodyTooLarge)
 	}
 

@@ -983,6 +983,57 @@ func TestContextTransport_HeadersBeyondMaxStillFail(t *testing.T) {
 	}
 }
 
+// TestContextTransport_HeadersBeyondMaxNotRetriedOnReusedConn verifies a header
+// block larger than maxResponseHeaderBufferSize on a pooled connection is not
+// sent again by the stale-connection retry, even when the header text that
+// fasthttp quotes in ErrSmallBuffer matches a stale-connection error string.
+func TestContextTransport_HeadersBeyondMaxNotRetriedOnReusedConn(t *testing.T) {
+	var requests atomic.Int32
+	srv := newScriptedServer(t, func(conn net.Conn, br *bufio.Reader) {
+		for readRequest(br) {
+			if requests.Add(1) == 1 {
+				writeAll(t, conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+				continue
+			}
+			// The client closes the connection mid-write, so the write error is expected.
+			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nX-Note: broken pipe\r\n"+
+				"Set-Cookie: edge="+strings.Repeat("c", maxResponseHeaderBufferSize+1024)+"\r\n"+
+				"Content-Length: 1\r\n\r\nx")
+		}
+	})
+	client := srv.client(5 * time.Second)
+
+	for i := 1; i <= 2; i++ {
+		req := fasthttp.AcquireRequest()
+		resp := fasthttp.AcquireResponse()
+		req.SetRequestURI("http://scripted/v1/messages")
+		req.Header.SetMethod(http.MethodPost)
+
+		_, bifrostErr, wait := MakeRequestWithContext(context.Background(), client, req, resp)
+		wait()
+		fasthttp.ReleaseRequest(req)
+		fasthttp.ReleaseResponse(resp)
+
+		if i == 1 {
+			if bifrostErr != nil {
+				t.Fatalf("request 1: %s: %v", bifrostErr.Error.Message, bifrostErr.Error.Error)
+			}
+			continue
+		}
+		var small *fasthttp.ErrSmallBuffer
+		if bifrostErr == nil || bifrostErr.Error == nil || !errors.As(bifrostErr.Error.Error, &small) {
+			t.Fatalf("request 2: error = %+v, want *fasthttp.ErrSmallBuffer", bifrostErr)
+		}
+	}
+
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("upstream saw %d requests, want 2 (the oversized response must not be retried)", got)
+	}
+	if got := srv.accepted.Load(); got != 1 {
+		t.Fatalf("connections accepted = %d, want 1 (no retry dial after the oversized response)", got)
+	}
+}
+
 // TestContextTransport_CloseWithErrorInterruptsBlockedRead verifies the idle
 // timeout and cancellation contract: CloseWithError with a non-nil error
 // unblocks a Read parked on a stalled upstream and discards the connection.
