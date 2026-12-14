@@ -150,7 +150,11 @@ var AnthropicProviderRequestDefaultsMap = map[schemas.ModelProvider]AnthropicPro
 		// the native-Anthropic surface at parity.
 		InlineURLSources: true,
 	},
-	schemas.DeepSeek: {},
+	// Databricks Anthropic Messages API: the plain Anthropic body, model in body. Claude there has
+	// no URL fetcher either; a URL document answers "URL content sources are not yet supported
+	// for this model" (verified live).
+	schemas.Databricks: {InlineURLSources: true},
+	schemas.DeepSeek:   {},
 	// Vertex publisher endpoint: model + region in URL, anthropic_version
 	// required, cache_control.scope stripped at marshal time, tool versions
 	// remapped. Betas go in the anthropic-beta header only: Vertex ignores the
