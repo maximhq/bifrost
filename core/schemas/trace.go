@@ -1352,6 +1352,7 @@ const (
 	AttrBifrostCustomerNames       = "bifrost.customer.names"
 	AttrBifrostBusinessUnitIDs     = "bifrost.business_unit.ids"
 	AttrBifrostBusinessUnitNames   = "bifrost.business_unit.names"
+	AttrBifrostEntityIDs           = "bifrost.entity.ids" // every record the request is attributed to, as "<entity_type>:<id>"
 	AttrBifrostUserID              = "bifrost.user.id"
 	AttrBifrostUserName            = "bifrost.user.name"
 	AttrBifrostUserEmail           = "bifrost.user.email"

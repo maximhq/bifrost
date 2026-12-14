@@ -1,3 +1,4 @@
+import { EntityRecordsFilter } from "@/components/filters/entityRecordsFilter";
 import { FilterSidebarTrigger } from "@/components/filters/filterSidebarTrigger";
 import { CheckboxFilterItem, FilterSection, SearchableCheckboxList, useAutoFocusOnOpen } from "@/components/filters/primitives";
 import { Button } from "@/components/ui/button";
@@ -177,6 +178,7 @@ export function AgentFilterSidebar({ filters, onFiltersChange }: AgentFilterSide
 						filters={filters}
 						onFiltersChange={onFiltersChange}
 					/>
+					<EntityRecordsFilter filters={filters} onFiltersChange={onFiltersChange} testIdPrefix="agent-entity-filter" />
 					<GovernanceFilter
 						title={t("mcpLogs.detail.projects")}
 						placeholder={t("filters.searchOrAddAProject")}

@@ -30,6 +30,8 @@ export interface AgentLogSummary {
 	business_unit_name?: string;
 	business_unit_ids?: string[];
 	business_unit_names?: string[];
+	// Every organization record the request is attributed to, as "<entity_type>:<id>".
+	entity_ids?: string[];
 	project_id?: string;
 	project_name?: string;
 	budget_ids?: string[];
@@ -93,6 +95,8 @@ export interface AgentLogFilters {
 	team_id?: string[];
 	customer_id?: string[];
 	business_unit_id?: string[];
+	// Organization records as "<entity_type>:<id>", sent as repeated entity= params and ANDed.
+	entity?: string[];
 	project_id?: string[];
 	request_id?: string;
 	trace_id?: string;

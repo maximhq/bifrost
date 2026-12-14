@@ -1,4 +1,5 @@
 import { RbacResource } from "@enterprise/lib";
+import { formatEntityRef } from "@/lib/utils/entityRefs";
 
 // Built-in types keep the RBAC resources they always had; every custom type shares one.
 const BUILT_IN_RESOURCES: Record<string, RbacResource> = {
@@ -20,12 +21,13 @@ export function entityTestIdPrefix(entityType: string): string {
 	return TEST_ID_PREFIXES[entityType] ?? `entity-${entityType}`;
 }
 
-// The logs page filters by these built-in owners; other types have no log column yet.
+// Built-in types keep the logs params their links always used; other types filter through entity=.
 const LOG_FILTER_PARAMS: Record<string, string> = { team: "team_ids", customer: "customer_ids", business_unit: "business_unit_ids" };
 
-/** The logs search param that filters to one record of a type, when logs record that type. */
-export function entityLogFilterParam(entityType: string): string | undefined {
-	return LOG_FILTER_PARAMS[entityType];
+/** The logs page search that filters to one record. */
+export function entityLogSearch(entityType: string, id: string): Record<string, string[]> {
+	const param = LOG_FILTER_PARAMS[entityType];
+	return param ? { [param]: [id] } : { entity: [formatEntityRef(entityType, id)] };
 }
 
 /** Teams and business units keep their read-only names; customers and custom types can be renamed. */
