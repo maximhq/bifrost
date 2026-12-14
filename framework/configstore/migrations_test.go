@@ -7311,6 +7311,94 @@ func TestMigrationRoutingRulesToModelRouters(t *testing.T) {
 	})
 }
 
+// TestPlanRoutingRulesMigrationIsWhatTheMigrationWrites pins that PlanRoutingRulesMigration writes
+// nothing and returns what the migration then stores: the same routers with the same ids, routing,
+// meta and targets, the same left-out routers, and the same moved priorities.
+func TestPlanRoutingRulesMigrationIsWhatTheMigrationWrites(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a database with no rules has no plan", func(t *testing.T) {
+		_, db := setupFullMigrationDB(t)
+		plan, err := PlanRoutingRulesMigration(ctx, db, testMigrationLogger, RoutingRulesMigrationName)
+		require.NoError(t, err)
+		assert.Nil(t, plan)
+	})
+
+	t.Run("a database from before model routers is planned with none", func(t *testing.T) {
+		_, db := setupFullMigrationDB(t)
+		for _, rule := range []tables.TableRoutingRule{
+			migrationRule("support", `headers["X-App"] == "support"`, 0, migrationRuleTarget("openai", "gpt-4o", 1)),
+			migrationRule("simple", `complexity_tier == "SIMPLE"`, 1, migrationRuleTarget("openai", "gpt-4o-mini", 1)),
+		} {
+			seedRoutingRule(t, db, rule)
+		}
+		withTable, err := PlanRoutingRulesMigration(ctx, db, testMigrationLogger, RoutingRulesMigrationName)
+		require.NoError(t, err)
+		require.NotNil(t, withTable)
+		require.NoError(t, db.Migrator().DropTable(&tables.TableModelRouterTarget{}, &tables.TableModelRouter{}))
+		withoutTable, err := PlanRoutingRulesMigration(ctx, db, testMigrationLogger, RoutingRulesMigrationName)
+		require.NoError(t, err)
+		require.NotNil(t, withoutTable, "the stored rules are planned, not dropped")
+		assert.Equal(t, describeModelRouters(t, withTable.Routers), describeModelRouters(t, withoutTable.Routers), "the upgrade creates the table empty, so the plan is the one an empty table gives")
+		assert.Empty(t, withoutTable.Moved)
+	})
+
+	t.Run("the plan is written as it is", func(t *testing.T) {
+		store, db := setupFullMigrationDB(t)
+		storeComplexityAnalyzerConfig(t, db, testSessionAnalyzerConfig())
+		existing := testModelRouterWithRouting("existing", "Existing", ModelRouterRouting{Enabled: true, Scope: "global", Priority: 1})
+		require.NoError(t, store.CreateModelRouter(ctx, existing))
+		pinned := migrationRuleTarget("azure", "gpt-4o", 1)
+		pinned.KeyID = bifrost.Ptr("azure-key")
+		rules := []tables.TableRoutingRule{
+			migrationRule("support", `headers["X-App"] == "support"`, 0, pinned),
+			migrationRule("simple", `complexity_tier == "SIMPLE"`, 1, migrationRuleTarget("openai", "gpt-4o-mini", 1)),
+			migrationRule("complex", `complexity_tier == "COMPLEX"`, 2, migrationRuleTarget("anthropic", "claude-opus", 1)),
+			migrationRule("pro", `headers["x-plan"] == "pro" || complexity_tier == "MEDIUM"`, 3, migrationRuleTarget("openai", "gpt-4o", 1)),
+		}
+		for _, rule := range rules {
+			seedRoutingRule(t, db, rule)
+		}
+		require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", RoutingRulesMigrationName).Error)
+
+		plan, err := PlanRoutingRulesMigration(ctx, db, testMigrationLogger, RoutingRulesMigrationName)
+		require.NoError(t, err)
+		require.NotNil(t, plan)
+		assert.Len(t, plan.Rules, len(rules))
+		assert.NotEmpty(t, plan.Moved, "the existing router gives its priority to the rules")
+		before, err := store.GetModelRouters(ctx)
+		require.NoError(t, err)
+		require.Len(t, before, 1, "planning writes no router")
+		pending, err := migrator.PendingIDs(ctx, db, nil, []string{RoutingRulesMigrationName})
+		require.NoError(t, err)
+		assert.Equal(t, []string{RoutingRulesMigrationName}, pending, "planning does not record the migration")
+
+		require.NoError(t, migrationRoutingRulesToModelRouters(ctx, db, testMigrationLogger))
+		routers, err := store.GetModelRouters(ctx)
+		require.NoError(t, err)
+		byID := make(map[string]ModelRouter, len(routers))
+		for _, router := range routers {
+			byID[router.ID] = router
+		}
+		require.Len(t, routers, len(plan.Routers)+1)
+		for _, planned := range plan.Routers {
+			got, ok := byID[planned.ID]
+			require.True(t, ok, "router %q was not stored", planned.ID)
+			assert.Equal(t, planned.Name, got.Name, planned.ID)
+			assert.Equal(t, planned.Mode, got.Mode, planned.ID)
+			assert.Equal(t, planned.Meta, got.Meta, planned.ID)
+			assert.Equal(t, planned.Routing, got.Routing, planned.ID)
+			assert.ElementsMatch(t, describeModelRouterTargets(planned.Targets), describeModelRouterTargets(got.Targets), planned.ID)
+		}
+		for _, left := range plan.LeftOut {
+			assert.NotContains(t, byID, left.ID, "a left-out router is not stored")
+		}
+		for _, moved := range plan.Moved {
+			assert.Equal(t, moved.Routing.Priority, byID[moved.RouterID].Routing.Priority, moved.RouterID)
+		}
+	})
+}
+
 // rulesMigrationPGSchema isolates TestMigrationRoutingRulesToModelRoutersOnAnyRuleSet from the other
 // Postgres-backed tests of this package.
 const rulesMigrationPGSchema = "configstore_rules_migration_test"

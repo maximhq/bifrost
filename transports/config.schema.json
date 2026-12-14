@@ -1921,6 +1921,22 @@
             "$ref": "#/$defs/provider_pricing_override"
           }
         },
+        "routing_rules": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "deprecated": true,
+          "description": "Deprecated and ignored: routing rules became model routers (top-level model_routers). The gateway drops this key with a warning; rules an earlier release saved in the config store become model routers when it starts. Run `npx @maximhq/bifrost-migration-cli routers --config <path to config.json>` to write the file with its rules as model routers."
+        },
+        "complexity_analyzer_config": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "deprecated": true,
+          "description": "Deprecated and ignored: the Complexity Router's settings are carried by each classifier model router (top-level model_routers). The gateway drops this key with a warning. Run `npx @maximhq/bifrost-migration-cli routers --config <path to config.json>` to copy them into the routers made from routing rules that read complexity_tier."
+        },
         "auth_config": {
           "$ref": "#/$defs/auth_config"
         },

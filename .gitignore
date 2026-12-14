@@ -264,7 +264,9 @@ yarn-error.log*
 ui/app/routeTree.gen.ts
 
 
-bifrost-migration-cli
+# The migration CLI binary when built in place; its source directories stay tracked.
+/bifrost-migration-cli
+scripts/bifrost-migration-cli/bifrost-migration-cli
 
 tests/e2e/clis/reports
 # Local assistant output, never committed

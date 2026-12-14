@@ -170,21 +170,27 @@ if [ -n "$BIFROST_BINARY" ]; then
     echo ""
     echo -e "${GREEN}Boot checks${NC}"
 
-    # A config.json that still declares routing rules is refused at boot, naming model routers.
-    refused_dir="$(mktemp -d)"
+    # A config.json that still declares routing rules and the Complexity Router settings boots, with
+    # a warning that gives the migration command.
+    ignored_dir="$(mktemp -d)"
     boot_from_config "{
   \"client\": { \"enable_logging\": true, \"enforce_auth_on_inference\": false },
-  $(stores_json "$refused_dir"),
+  $(stores_json "$ignored_dir"),
   $(datasheets_json),
-  \"governance\": { \"routing_rules\": [ { \"id\": \"old-rule\", \"name\": \"Old rule\", \"cel_expression\": \"true\", \"targets\": [ { \"provider\": \"openai\", \"model\": \"gpt-4o-mini\", \"weight\": 1 } ] } ] }
+  \"governance\": {
+    \"routing_rules\": [ { \"id\": \"old-rule\", \"name\": \"Old rule\", \"cel_expression\": \"true\", \"targets\": [ { \"provider\": \"openai\", \"model\": \"gpt-4o-mini\", \"weight\": 1 } ] } ],
+    \"complexity_analyzer_config\": { \"keywords\": { \"simple_keywords\": [\"hi\"], \"medium_keywords\": [\"build\"], \"complex_keywords\": [\"design a system\"] } }
+  }
 }" "$PORT"
-    if [ "$BOOT_EXITED" != "1" ] || ! grep -q "model_routers" "$BOOT_DIR/server.log"; then
+    if [ "$BOOT_EXITED" = "1" ] || ! grep -q "governance.routing_rules and governance.complexity_analyzer_config, which is not read" "$BOOT_DIR/server.log" \
+        || ! grep -q "bifrost-migration-cli routers --config" "$BOOT_DIR/server.log"; then
         stop_boot
-        echo -e "${RED}FAIL: a config.json with governance.routing_rules was not refused at boot${NC}" >&2
+        echo -e "${RED}FAIL: a config.json with governance.routing_rules did not boot with the migration warning${NC}" >&2
         cat "$BOOT_DIR/server.log" >&2
         exit 1
     fi
-    echo -e "${GREEN}PASS${NC}: a config.json with governance.routing_rules is refused at boot"
+    stop_boot
+    echo -e "${GREEN}PASS${NC}: a config.json with governance.routing_rules boots and warns with the migration command"
 
     # Model routers declared in config.json are loaded and route, as a router created through the API
     # does. The router's routing leaves enabled out, so the request it routes shows a conditional
