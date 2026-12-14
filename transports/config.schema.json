@@ -8157,7 +8157,7 @@
         },
         "fallbacks": {
           "type": "array",
-          "description": "Fallback chain used when this target is chosen. A non-empty list replaces the request's chain; omit it or send [] to keep the chain the routing rules set.",
+          "description": "Fallback chain used when this target is chosen. A non-empty list replaces the request's chain; omit it or send [] to keep the request's own.",
           "items": {
             "$ref": "#/$defs/routing_fallback"
           }

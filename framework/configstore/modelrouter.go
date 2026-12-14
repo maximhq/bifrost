@@ -563,8 +563,8 @@ func (s *RDBConfigStore) ModelRouterNameTaken(ctx context.Context, routerID, nam
 }
 
 // CreateModelRouter stores a new router with its routing, or with the
-// default routing when it has none: off, global, and last among the global
-// routers. A taken id is ErrAlreadyExists, and a priority another router in
+// default routing when it has none: global, last among the global routers,
+// and on for a conditional router only (see defaultModelRouterRouting). A taken id is ErrAlreadyExists, and a priority another router in
 // the scope holds is ErrModelRouterPriorityTaken. Names are not compared (see
 // ModelRouterNameTaken). Targets are left for SetModelRouterTargets. The
 // stored routing is set on router.
@@ -591,7 +591,7 @@ func (s *RDBConfigStore) CreateModelRouter(ctx context.Context, router *ModelRou
 		}
 		switch {
 		case r.Routing == nil:
-			routing, err := defaultModelRouterRouting(ctx, txDB)
+			routing, err := defaultModelRouterRouting(ctx, txDB, r.Mode)
 			if err != nil {
 				return err
 			}
