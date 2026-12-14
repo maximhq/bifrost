@@ -23,9 +23,9 @@ var heldTables = map[string]livestore.Kind{
 	"config_keys":                                 livestore.KindProviderKey,
 	"config_mcp_clients":                          livestore.KindMCPClient,
 	"config_agent_registrations":                  livestore.KindAgent,
+	"config_relays":                               livestore.KindRelay,
+	"config_relay_routes":                         livestore.KindRelayRoute,
 	"config_webhook_endpoints":                    livestore.KindWebhookEndpoint,
-	"routing_rules":                               livestore.KindRoutingRule,
-	"routing_targets":                             livestore.KindRoutingRule,
 	"model_routers":                               livestore.KindModelRouter,
 	"model_router_targets":                        livestore.KindModelRouter,
 	"governance_pricing_overrides":                livestore.KindPricingOverride,
@@ -53,7 +53,7 @@ var heldTables = map[string]livestore.Kind{
 
 // keyValueKinds are the kinds read from key-value rows of governance_config, which holds rows of
 // several kinds; none of those rows names another row.
-var keyValueKinds = []livestore.Kind{livestore.KindProxySettings, livestore.KindAuthSettings, livestore.KindComplexitySettings}
+var keyValueKinds = []livestore.Kind{livestore.KindProxySettings, livestore.KindAuthSettings}
 
 // unkeyedReferences are the reference columns the schema gives no foreign key: names and scope IDs.
 var unkeyedReferences = []reference{
@@ -65,11 +65,6 @@ var unkeyedReferences = []reference{
 	{"governance_pricing_overrides", "virtual_key_id", "governance_virtual_keys"},
 	{"governance_pricing_overrides", "provider_id", "config_providers"},
 	{"governance_pricing_overrides", "provider_key_id", "config_keys"},
-	{"routing_rules", "scope_id", "governance_virtual_keys"},
-	{"routing_rules", "scope_id", "governance_teams"},
-	{"routing_rules", "scope_id", "governance_customers"},
-	{"routing_targets", "provider", "config_providers"},
-	{"routing_targets", "key_id", "config_keys"},
 	{"model_routers", "scope_id", "governance_virtual_keys"},
 	{"model_routers", "scope_id", "governance_teams"},
 	{"model_routers", "scope_id", "governance_customers"},
@@ -85,18 +80,14 @@ const keptByTheDatabase = "a delete of the target leaves the rows naming it, in 
 // unlinkedReferences are the references of held rows with no link, by table and column, each with
 // why memory still holds what the database does.
 var unlinkedReferences = map[string]string{
-	"config_mcp_clients.oauth_config_id":             "an OAuth config is deleted only with the MCP client naming it, or once no client names it",
-	"governance_virtual_key_relay_grants.relay_name": "relays are not held in the live store; a relay delete reloads the keys that granted it",
-	"governance_pricing_overrides.virtual_key_id":    keptByTheDatabase,
-	"governance_pricing_overrides.provider_id":       keptByTheDatabase,
-	"governance_pricing_overrides.provider_key_id":   keptByTheDatabase,
-	"routing_rules.scope_id":                         keptByTheDatabase,
-	"routing_targets.provider":                       keptByTheDatabase,
-	"routing_targets.key_id":                         keptByTheDatabase,
-	"model_routers.scope_id":                         keptByTheDatabase,
-	"model_router_targets.provider":                  keptByTheDatabase,
-	"model_router_targets.key_id":                    keptByTheDatabase,
-	"prompt_versions.provider":                       keptByTheDatabase,
+	"config_mcp_clients.oauth_config_id":           "an OAuth config is deleted only with the MCP client naming it, or once no client names it",
+	"governance_pricing_overrides.virtual_key_id":  keptByTheDatabase,
+	"governance_pricing_overrides.provider_id":     keptByTheDatabase,
+	"governance_pricing_overrides.provider_key_id": keptByTheDatabase,
+	"model_routers.scope_id":                       keptByTheDatabase,
+	"model_router_targets.provider":                keptByTheDatabase,
+	"model_router_targets.key_id":                  keptByTheDatabase,
+	"prompt_versions.provider":                     keptByTheDatabase,
 }
 
 // foreignKeys lists the foreign keys of every table in a migrated SQLite database.

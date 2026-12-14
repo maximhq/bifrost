@@ -398,7 +398,7 @@ func newBifrostMessageChan(message *schemas.BifrostResponse) chan *schemas.Bifro
 }
 
 // stampRequestedRoute records the provider/model the caller sent, before any
-// PreRequestHook (routing rules, load balancing, session routing) rewrites them,
+// PreRequestHook (model routers, load balancing, session routing) rewrites them,
 // so plugins can read the original and RoutingInfo can report it. Always written,
 // even when empty, so a reused context never reports a previous request's route.
 // A large-payload request carries its model in LargePayloadMetadata rather than

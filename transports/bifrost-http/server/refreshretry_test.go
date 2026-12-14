@@ -73,7 +73,7 @@ func TestVirtualMCPDetachRetriesTheKeyRead(t *testing.T) {
 			require.NoError(t, store.CreateVirtualMCP(ctx, def))
 			require.NoError(t, server.ReloadVirtualMCP(ctx, def.ID))
 			require.NoError(t, store.AttachVirtualMCPToVirtualKey(ctx, def.ID, "vk-1"))
-			_, err := server.ReloadVirtualKey(ctx, "vk-1")
+			err := server.ReloadVirtualKey(ctx, "vk-1")
 			require.NoError(t, err)
 			require.Equal(t, []uint{def.ID}, assignedVirtualMCPs(t, server, gs, "vk-1"))
 
@@ -152,7 +152,7 @@ func TestVirtualKeyReloadRetriesItsModelConfigRead(t *testing.T) {
 			store := server.Config.ConfigStore
 			storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
 			require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("vk-1")}))
-			_, err := server.ReloadVirtualKey(ctx, "vk-1")
+			err := server.ReloadVirtualKey(ctx, "vk-1")
 			require.NoError(t, err)
 			before, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
 			require.True(t, ok)
@@ -168,7 +168,7 @@ func TestVirtualKeyReloadRetriesItsModelConfigRead(t *testing.T) {
 			if tc.failures < 0 {
 				readCtx = shortDeadline(t)
 			}
-			_, err = server.ReloadVirtualKey(readCtx, "vk-1")
+			err = server.ReloadVirtualKey(readCtx, "vk-1")
 			reads.left.Store(0)
 
 			after, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
@@ -212,9 +212,7 @@ func TestReloadVirtualKeyWaitsForARowNotVisibleYet(t *testing.T) {
 	store.missing.Store(1)
 	server.Config.ConfigStore = store
 
-	row, err := server.ReloadVirtualKey(ctx, "vk-1")
-	require.NoError(t, err, "the row is read again until it is visible")
-	require.Equal(t, "vk-1", row.ID)
+	require.NoError(t, server.ReloadVirtualKey(ctx, "vk-1"), "the row is read again until it is visible")
 	require.Equal(t, int32(2), store.reads.Load(), "one read found no row, the next read it")
 	_, ok := gs.GetVirtualKeyByID(ctx, "vk-1")
 	require.True(t, ok, "the key is in memory")
@@ -241,10 +239,10 @@ func TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails(t *testing.T) 
 			seed: func(t *testing.T, server *BifrostHTTPServer) {
 				ctx := context.Background()
 				require.NoError(t, server.Config.ConfigStore.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}))
-				_, err := server.ReloadTeam(ctx, "team-1")
+				err := server.ReloadTeam(ctx, "team-1")
 				require.NoError(t, err)
 				require.NoError(t, server.Config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "app", Value: *schemas.NewSecretVar("sk-bf-app"), IsActive: schemas.Ptr(true), TeamID: schemas.Ptr("team-1")}))
-				_, err = server.ReloadVirtualKey(ctx, "vk-1")
+				err = server.ReloadVirtualKey(ctx, "vk-1")
 				require.NoError(t, err)
 			},
 			remove: func(t *testing.T, server *BifrostHTTPServer, reads *readFailures) error {
@@ -271,7 +269,7 @@ func TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails(t *testing.T) 
 				require.NoError(t, server.Config.ConfigStore.CreateVirtualMCP(ctx, def))
 				require.NoError(t, server.ReloadVirtualMCP(ctx, def.ID))
 				require.NoError(t, server.Config.ConfigStore.AttachVirtualMCPToVirtualKey(ctx, def.ID, "vk-1"))
-				_, err := server.ReloadVirtualKey(ctx, "vk-1")
+				err := server.ReloadVirtualKey(ctx, "vk-1")
 				require.NoError(t, err)
 			},
 			remove: func(t *testing.T, server *BifrostHTTPServer, reads *readFailures) error {
@@ -295,9 +293,9 @@ func TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails(t *testing.T) 
 				storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
 				require.NoError(t, server.Config.ConfigStore.CreateVirtualKeyProviderConfig(ctx, &configstoreTables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-1", Provider: "openai"}))
 				require.NoError(t, server.Config.ConfigStore.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-openai", ModelName: "gpt-4o", Provider: schemas.Ptr("openai")}))
-				_, err := server.ReloadModelConfig(ctx, "mc-openai")
+				err := server.ReloadModelConfig(ctx, "mc-openai")
 				require.NoError(t, err)
-				_, err = server.ReloadVirtualKey(ctx, "vk-1")
+				err = server.ReloadVirtualKey(ctx, "vk-1")
 				require.NoError(t, err)
 				client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(server.Config), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
 				require.NoError(t, err)
@@ -398,7 +396,7 @@ func TestRemovingAnMCPClientDropsItsToolsFromTheMCPServerWhenTheKeyRereadFails(t
 	row, err := server.Config.ConfigStore.GetMCPClientByID(ctx, docs.ID)
 	require.NoError(t, err)
 	require.NoError(t, server.Config.ConfigStore.DB().Create(&configstoreTables.TableVirtualKeyMCPConfig{VirtualKeyID: "vk-1", MCPClientID: row.ID}).Error)
-	_, err = server.ReloadVirtualKey(ctx, "vk-1")
+	err = server.ReloadVirtualKey(ctx, "vk-1")
 	require.NoError(t, err)
 	vk, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
 	require.True(t, ok)
@@ -512,14 +510,6 @@ func (s *preReadStore) GetModelConfigByID(ctx context.Context, id string) (*conf
 	return s.ConfigStore.GetModelConfigByID(ctx, id)
 }
 
-// GetProvider finds no row or fails while the provider reads are set to.
-func (s *preReadStore) GetProvider(ctx context.Context, provider schemas.ModelProvider) (*configstoreTables.TableProvider, error) {
-	if err := s.fault("GetProvider"); err != nil {
-		return nil, err
-	}
-	return s.ConfigStore.GetProvider(ctx, provider)
-}
-
 // TestReloadPreReadsFollowTheirOptions checks that every reload reading its row before its refresh
 // reads it with the retry options it is given: options that wait for a missing row read it again
 // until it is visible, and options that do not wait return the missing row at once as a saved but
@@ -529,11 +519,11 @@ func (s *preReadStore) GetProvider(ctx context.Context, provider schemas.ModelPr
 func TestReloadPreReadsFollowTheirOptions(t *testing.T) {
 	keySeed := func(t *testing.T, server *BifrostHTTPServer) {
 		storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
-		_, err := server.ReloadVirtualKey(context.Background(), "vk-1")
+		err := server.ReloadVirtualKey(context.Background(), "vk-1")
 		require.NoError(t, err)
 	}
 	keyReload := func(server *BifrostHTTPServer, opts []livestore.RefreshOption) error {
-		_, err := server.ReloadVirtualKey(context.Background(), "vk-1", opts...)
+		err := server.ReloadVirtualKey(context.Background(), "vk-1", opts...)
 		return err
 	}
 	keyRecord := func(server *BifrostHTTPServer) any {
@@ -555,11 +545,11 @@ func TestReloadPreReadsFollowTheirOptions(t *testing.T) {
 			seed: func(t *testing.T, server *BifrostHTTPServer) {
 				ctx := context.Background()
 				require.NoError(t, server.Config.ConfigStore.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}))
-				_, err := server.ReloadTeam(ctx, "team-1")
+				err := server.ReloadTeam(ctx, "team-1")
 				require.NoError(t, err)
 			},
 			reload: func(server *BifrostHTTPServer, opts []livestore.RefreshOption) error {
-				_, err := server.ReloadTeam(context.Background(), "team-1", opts...)
+				err := server.ReloadTeam(context.Background(), "team-1", opts...)
 				return err
 			},
 			record: func(server *BifrostHTTPServer) any {
@@ -573,11 +563,11 @@ func TestReloadPreReadsFollowTheirOptions(t *testing.T) {
 			seed: func(t *testing.T, server *BifrostHTTPServer) {
 				ctx := context.Background()
 				require.NoError(t, server.Config.ConfigStore.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: "cust-1", Name: "Acme"}))
-				_, err := server.ReloadCustomer(ctx, "cust-1")
+				err := server.ReloadCustomer(ctx, "cust-1")
 				require.NoError(t, err)
 			},
 			reload: func(server *BifrostHTTPServer, opts []livestore.RefreshOption) error {
-				_, err := server.ReloadCustomer(context.Background(), "cust-1", opts...)
+				err := server.ReloadCustomer(context.Background(), "cust-1", opts...)
 				return err
 			},
 			record: func(server *BifrostHTTPServer) any {
@@ -591,38 +581,17 @@ func TestReloadPreReadsFollowTheirOptions(t *testing.T) {
 			seed: func(t *testing.T, server *BifrostHTTPServer) {
 				ctx := context.Background()
 				require.NoError(t, server.Config.ConfigStore.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Provider: schemas.Ptr("openai")}))
-				_, err := server.ReloadModelConfig(ctx, "mc-1")
+				err := server.ReloadModelConfig(ctx, "mc-1")
 				require.NoError(t, err)
 			},
 			reload: func(server *BifrostHTTPServer, opts []livestore.RefreshOption) error {
-				_, err := server.ReloadModelConfig(context.Background(), "mc-1", opts...)
+				err := server.ReloadModelConfig(context.Background(), "mc-1", opts...)
 				return err
 			},
 			record: func(server *BifrostHTTPServer) any {
 				mc, ok := server.Config.LiveStore.Collections.ModelConfigs.Get("mc-1")
 				require.True(t, ok)
 				return mc
-			},
-		},
-		{
-			name: "provider", method: "GetProvider",
-			seed: func(t *testing.T, server *BifrostHTTPServer) {
-				ctx := context.Background()
-				libtest.SetProvider(t, server.Config, schemas.OpenAI, configstore.ProviderConfig{}, nil)
-				client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(server.Config), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
-				require.NoError(t, err)
-				t.Cleanup(client.Shutdown)
-				server.Client = client
-				server.Config.ModelCatalog = catalogForTest(t, nil)
-			},
-			reload: func(server *BifrostHTTPServer, opts []livestore.RefreshOption) error {
-				_, err := server.ReloadProvider(context.Background(), schemas.OpenAI, false, opts...)
-				return err
-			},
-			record: func(server *BifrostHTTPServer) any {
-				provider, ok := server.Config.LiveStore.Collections.Providers.Get("openai")
-				require.True(t, ok)
-				return provider
 			},
 		},
 	} {

@@ -44,8 +44,11 @@ func (m *fakeMCPManagerVerifyOnly) RefreshMCPClientTools(_ context.Context, _ st
 func (m *fakeMCPManagerVerifyOnly) CloseAndMarkNeedsReauth(_ context.Context, _ string) error {
 	return nil
 }
-func (m *fakeMCPManagerVerifyOnly) DisableMCPClient(_ context.Context, _ string) error { return nil }
-func (m *fakeMCPManagerVerifyOnly) EnableMCPClient(_ context.Context, _ string) error  { return nil }
+
+// ReloadMCPClient leaves memory as it is.
+func (m *fakeMCPManagerVerifyOnly) ReloadMCPClient(_ context.Context, _ string, _ ...livestore.RefreshOption) error {
+	return nil
+}
 func (m *fakeMCPManagerVerifyOnly) VerifyPerUserOAuthConnection(_ context.Context, _ *schemas.MCPClientConfig, _ string) (*schemas.MCPDiscovery, error) {
 	return &schemas.MCPDiscovery{}, nil
 }
@@ -150,6 +153,7 @@ func TestUpdateMCPClient_DisabledToEnabled_WithInvalidReplacementHeaders_Preflig
 		ID:                "client-1",
 		Name:              "Test",
 		ConnectionType:    schemas.MCPConnectionTypeHTTP,
+		ConnectionString:  schemas.NewSecretVar("https://upstream.example/mcp"),
 		AuthType:          schemas.MCPAuthTypeHeaders,
 		Disabled:          true,
 		Headers:           map[string]schemas.SecretVar{"Authorization": plain("Bearer old")},

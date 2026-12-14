@@ -38,7 +38,7 @@ Parse the feature name and map it to codebase areas. Common feature-to-directory
 | Feature Name | UI Directory | Handler File | Config Schema Section | Existing Docs |
 |---|---|---|---|---|
 | virtual-keys | `ui/app/workspace/virtual-keys/` | `handlers/governance.go` | `governance.virtual_keys` | `docs/features/governance/virtual-keys.mdx` |
-| routing | `ui/app/workspace/routing-rules/` | `handlers/governance.go` | `governance.routing_rules` | `docs/features/governance/routing.mdx` |
+| routers | `ui/app/workspace/model-routers/` | `handlers/modelrouters.go` | `model_routers` | `docs/features/routers.mdx` |
 | providers | `ui/app/workspace/providers/` | `handlers/providers.go` | `providers` | `docs/providers/` |
 | mcp | `ui/app/workspace/mcp-registry/` | `handlers/mcp.go` | `mcp` | `docs/mcp/` |
 | plugins | `ui/app/workspace/plugins/` | `handlers/plugins.go` | `plugins` | `docs/features/plugins/` |
@@ -160,8 +160,7 @@ grep -n 'func.*create\|func.*update\|func.*delete\|func.*get' transports/bifrost
 | `governance.go` | `/api/governance/virtual-keys` | CRUD virtual keys |
 | `governance.go` | `/api/governance/teams` | CRUD teams |
 | `governance.go` | `/api/governance/customers` | CRUD customers |
-| `routing.go` | `/api/routing/rules` | CRUD routing rules |
-| `routing.go` | `/api/routing/complexity-analyzer-config` | GET/PUT/reset complexity analyzer config |
+| `modelrouters.go` | `/api/routing/model-routers` | CRUD model routers |
 | `governance.go` | `/api/governance/model-configs` | CRUD model configs |
 | `governance.go` | `/api/governance/providers` | GET/PUT/DELETE provider governance |
 | `governance.go` | `/api/governance/budgets` | GET budgets |
@@ -217,7 +216,7 @@ print(json.dumps(defn, indent=2))
 - `client` - Client settings (logging, governance, CORS, etc.)
 - `framework` - Framework configuration (pricing)
 - `providers` - Provider configurations (per-provider with keys)
-- `governance` - Governance (budgets, rate_limits, customers, teams, virtual_keys, routing_rules)
+- `governance` - Governance (budgets, rate_limits, customers, teams, virtual_keys)
 - `mcp` - MCP client configs and tool manager
 - `vector_store` - Vector store backends (weaviate, redis, qdrant, pinecone)
 - `config_store` - Config store backend (file, postgres)
@@ -230,7 +229,7 @@ print(json.dumps(defn, indent=2))
 - `audit_logs` - Audit log configuration
 
 **Key $defs (reusable types):**
-- `routing_rule` - Routing rule definition
+- `model_router` / `model_router_target` / `model_router_routing` / `routing_fallback` - Model router definitions
 - `virtual_key_provider_config` - Provider config within a virtual key
 - `virtual_key_mcp_config` - MCP config within a virtual key
 - `provider` / `provider_with_bedrock_config` / `provider_with_azure_config` / `provider_with_vertex_config` - Provider definitions
@@ -790,7 +789,7 @@ bifrost/
 │   └── app/workspace/                 # Feature pages
 │       ├── providers/                 # Provider management
 │       ├── virtual-keys/              # Virtual key management
-│       ├── routing-rules/             # Routing rules
+│       ├── model-routers/             # Model routers
 │       ├── logs/                      # LLM request logs
 │       ├── mcp-registry/              # MCP server registry
 │       ├── mcp-logs/                  # MCP tool execution logs

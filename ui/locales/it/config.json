@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "Se abilitato, l'endpoint /health salterà i controlli di connettività al database e restituirà immediatamente OK.",
 		"dumpErrors": "Esegui il dump degli errori nei log della console",
 		"dumpErrorsHelp": "Se abilitato, i dettagli completi degli errori vengono scritti nei log della console del server. Utile per il debug, ma può risultare rumoroso in produzione.",
+		"bifrostUserAgent": "Invia lo User-Agent di Bifrost ai provider",
+		"bifrostUserAgentHelp": "Se abilitato, le richieste alle API dei provider portano lo User-Agent <code>bifrost/&lt;version&gt;</code>, così un provider sa che il traffico proviene da Bifrost. Se disabilitato, viene inviato il valore predefinito della libreria HTTP. Un provider che imposta il proprio User-Agent lo mantiene. Richiede un riavvio.",
 		"asyncJobTtl": "TTL dei risultati dei job asincroni (secondi)",
 		"asyncJobTtlHelp": "Time-to-live predefinito per i risultati dei job asincroni in secondi. I risultati vengono rimossi automaticamente dopo la scadenza.",
 		"bifrostUrl": "URL di Bifrost",
@@ -531,7 +533,7 @@
 		"modelDiscoveryIntervalHelp": "Frequenza con cui l'elenco dei modelli di ciascun provider viene recuperato in background, in modo che i modelli che un provider inizia a servire diventino disponibili senza riavvio. Imposta su 0 per disattivarlo e aggiornare solo dalla pagina Providers.",
 		"modelDiscoveryOffHelp": "Il rilevamento in background è disattivato. Gli elenchi dei modelli si aggiornano solo all'avvio, alla modifica delle chiavi e quando aggiornati manualmente.",
 		"routingChainMaxDepth": "Profondità massima della catena di routing",
-		"routingChainMaxDepthHelp": "Numero massimo di valutazioni di regole di routing concatenate per richiesta. Previene loop infiniti causati da definizioni circolari delle regole.",
+		"routingChainMaxDepthHelp": "Numero massimo di volte in cui la scelta di un router di modelli concatenato viene instradata di nuovo per richiesta. Previene i loop tra router che si concatenano tra loro.",
 		"urlScheme": "L'URL deve iniziare con http://, https:// o file://",
 		"pricingSyncRequired": "L'intervallo di sincronizzazione dei prezzi è obbligatorio",
 		"pricingSyncMin": "L'intervallo di sincronizzazione deve essere di almeno 1 ora",
@@ -1112,12 +1114,41 @@
 		"quickStartGuide": "Guida introduttiva",
 		"readMore": "Leggi di più",
 		"items": {
-			"quickStart": ["Configurazione HTTP Transport", "Utilizzo del pacchetto Go", "Guida Docker"],
-			"architecture": ["Panoramica del sistema", "Flusso delle richieste", "Modello di concorrenza", "Scelte progettuali"],
-			"usageGuides": ["Configurazione provider", "Gestione delle chiavi", "Gestione degli errori", "Memoria e rete"],
-			"contributing": ["Guida ai contributi", "Aggiungere provider", "Sviluppo plugin", "Convenzioni del codice"],
-			"integrationExamples": ["Integrazione OpenAI", "Integrazione Anthropic", "Integrazione GenAI", "Guide alla migrazione"],
-			"benchmarks": ["Risultati test 5K RPS", "Metriche di prestazione", "Ottimizzazione della configurazione", "Confronti hardware"]
+			"quickStart": [
+				"Configurazione HTTP Transport",
+				"Utilizzo del pacchetto Go",
+				"Guida Docker"
+			],
+			"architecture": [
+				"Panoramica del sistema",
+				"Flusso delle richieste",
+				"Modello di concorrenza",
+				"Scelte progettuali"
+			],
+			"usageGuides": [
+				"Configurazione provider",
+				"Gestione delle chiavi",
+				"Gestione degli errori",
+				"Memoria e rete"
+			],
+			"contributing": [
+				"Guida ai contributi",
+				"Aggiungere provider",
+				"Sviluppo plugin",
+				"Convenzioni del codice"
+			],
+			"integrationExamples": [
+				"Integrazione OpenAI",
+				"Integrazione Anthropic",
+				"Integrazione GenAI",
+				"Guide alla migrazione"
+			],
+			"benchmarks": [
+				"Risultati test 5K RPS",
+				"Metriche di prestazione",
+				"Ottimizzazione della configurazione",
+				"Confronti hardware"
+			]
 		}
 	},
 	"warp": {
@@ -1125,14 +1156,14 @@
 			"title": "Strumenti di configurazione",
 			"description": "Warp può leggere come è configurato Bifrost. Scegli quali tipi di modifica può anche effettuare; ciascuno attende comunque la conferma dell'utente.",
 			"reads": "Leggere la configurazione",
-			"readsHelp": "Provider, chiavi virtuali, team, budget, regole di routing e il resto.",
+			"readsHelp": "Provider, chiavi virtuali, team, budget, router di modelli e il resto.",
 			"alwaysOn": "Sempre attivo",
 			"size_one": "{{count}} strumento · ~{{tokens}} token",
 			"size_other": "{{count}} strumenti · ~{{tokens}} token",
 			"kinds": {
 				"create": {
 					"label": "Creare",
-					"help": "Aggiungere chiavi virtuali, team, regole di routing e altro."
+					"help": "Aggiungere chiavi virtuali, team, router di modelli e altro."
 				},
 				"update": {
 					"label": "Aggiornare",
@@ -1155,7 +1186,7 @@
 		"mcpNotice": {
 			"title": "Warp ora funziona tramite il Bifrost MCP",
 			"intro": "Ecco cosa cambia e le impostazioni che lo regolano.",
-			"changeReads": "Legge la tua configurazione: provider, chiavi virtuali, team, budget, regole di routing e altro.",
+			"changeReads": "Legge la tua configurazione: provider, chiavi virtuali, team, budget, router di modelli e altro.",
 			"changeWrites": "Effettua solo le modifiche che un amministratore consente nelle impostazioni di Warp, ciascuna dopo la conferma dell'utente. Per impostazione predefinita legge soltanto.",
 			"changeAccess": "Usa i permessi di ciascun utente e invia ciò che legge al provider di modelli di Warp, senza i valori delle chiavi virtuali.",
 			"settingsHeading": "Le tue impostazioni",

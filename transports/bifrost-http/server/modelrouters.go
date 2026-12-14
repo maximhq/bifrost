@@ -62,7 +62,8 @@ func (s *BifrostHTTPServer) ReloadModelRouterTargets(ctx context.Context, id str
 	if err != nil {
 		return err
 	}
-	if _, served := routingPlugin.ModelRouterSemanticStatus(id); !served {
+	// A conditional router has no classifier, so it is served from its record alone.
+	if !routingPlugin.ServesModelRouter(id) {
 		return configstore.ErrNotFound
 	}
 	return nil
