@@ -428,11 +428,12 @@ func TestFireworksResponsesStreamUsesNativeResponsesEndpoint(t *testing.T) {
 }
 
 // TestFireworksDisableStoreForcesStoreFalse verifies that openai_config.disable_store forces store=false on Fireworks responses requests,
-// including when a passthrough extra_params store would otherwise override the typed field.
+// including when a passthrough extra_params store would otherwise override the typed field and when a large payload
+// streams the client's raw body upstream.
 func TestFireworksDisableStoreForcesStoreFalse(t *testing.T) {
 	for _, disableStore := range []bool{true, false} {
 		for _, streaming := range []bool{false, true} {
-			for _, mode := range []string{"typed", "passthrough"} {
+			for _, mode := range []string{"typed", "passthrough", "large_payload"} {
 				t.Run(fmt.Sprintf("disable_store=%v/stream=%v/%s", disableStore, streaming, mode), func(t *testing.T) {
 					var body []byte
 					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -465,6 +466,13 @@ func TestFireworksDisableStoreForcesStoreFalse(t *testing.T) {
 					if mode == "passthrough" {
 						ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
 						req.Params.ExtraParams = map[string]interface{}{"store": true}
+					}
+					if mode == "large_payload" {
+						raw := fmt.Sprintf(`{"model":"accounts/fireworks/models/deepseek-v3p2","input":"hello","stream":%v,"store":true}`, streaming)
+						ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+						ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, strings.NewReader(raw))
+						ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentLength, len(raw))
+						ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentType, "application/json")
 					}
 
 					if streaming {

@@ -528,11 +528,12 @@ func TestOpenAI(t *testing.T) {
 }
 
 // TestOpenAIDisableStoreForcesStoreFalse verifies that openai_config.disable_store forces store=false on chat and
-// responses requests, including a passthrough extra_params store, without rewriting the caller's request that fallbacks share.
+// responses requests, including a passthrough extra_params store and a large payload that streams the client's raw body
+// upstream, without rewriting the caller's request that fallbacks share.
 func TestOpenAIDisableStoreForcesStoreFalse(t *testing.T) {
 	for _, api := range []string{"chat", "responses"} {
 		for _, streaming := range []bool{false, true} {
-			for _, mode := range []string{"typed", "passthrough"} {
+			for _, mode := range []string{"typed", "passthrough", "large_payload"} {
 				t.Run(fmt.Sprintf("%s/stream=%v/%s", api, streaming, mode), func(t *testing.T) {
 					var body []byte
 					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -563,6 +564,13 @@ func TestOpenAIDisableStoreForcesStoreFalse(t *testing.T) {
 					if mode == "passthrough" {
 						ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
 						extraParams = map[string]interface{}{"store": true}
+					}
+					if mode == "large_payload" {
+						raw := fmt.Sprintf(`{"model":"gpt-4o-mini","input":"hello","messages":[{"role":"user","content":"hello"}],"stream":%v,"store":true}`, streaming)
+						ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+						ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, strings.NewReader(raw))
+						ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentLength, len(raw))
+						ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentType, "application/json")
 					}
 					key := schemas.Key{Value: *schemas.NewSecretVar("test-key")}
 					postHookRunner := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {

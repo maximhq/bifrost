@@ -16,10 +16,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -68,6 +70,212 @@ func TestApplyLargePayloadRequestBodyWithModelNormalization(t *testing.T) {
 	}
 	if !strings.Contains(body, `"model":"gpt-5"`) {
 		t.Fatalf("expected normalized model in body, got: %s", body)
+	}
+}
+
+// largePayloadDisableStoreCtx returns a context that streams body as a large payload, with
+// disable_store set as a provider sets it for its attempt when disableStore is true.
+func largePayloadDisableStoreCtx(body string, disableStore bool) *schemas.BifrostContext {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, iotest.OneByteReader(strings.NewReader(body)))
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentLength, len(body))
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentType, "application/json")
+	if disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
+	}
+	return ctx
+}
+
+// topLevelStoreValues returns the raw value of every top-level "store" key in body, in order,
+// with keys decoded so an escaped spelling counts too.
+func topLevelStoreValues(t *testing.T, body []byte) []string {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		t.Fatalf("body is not a JSON object (%v, %v): %s", tok, err, body)
+	}
+	var values []string
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			t.Fatalf("reading key: %v: %s", err, body)
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			t.Fatalf("reading value of %v: %v: %s", tok, err, body)
+		}
+		if tok == "store" {
+			values = append(values, string(raw))
+		}
+	}
+	return values
+}
+
+// TestApplyLargePayloadRequestBodyDisableStore verifies that a large payload streamed upstream as is
+// carries store=false when the provider's disable_store is set: a top-level store the client sent is
+// rewritten in place and an absent one is added, while nested objects and strings that mention store
+// keep their bytes, and the body length sent upstream matches the Content-Length.
+func TestApplyLargePayloadRequestBodyDisableStore(t *testing.T) {
+	bigInput := strings.Repeat("x", 300*1024) // past the 256KB the model rewrite scans
+	cases := map[string]string{
+		"store true":                  `{"model":"gpt-5","input":"hi","store":true}`,
+		"store false":                 `{"model":"gpt-5","input":"hi","store":false}`,
+		"store null":                  `{"model":"gpt-5","store":null,"input":"hi"}`,
+		"store absent":                `{"model":"gpt-5","input":"hi"}`,
+		"empty object":                `{}`,
+		"store first":                 `{"store":true,"model":"gpt-5"}`,
+		"whitespace":                  " \n{ \"model\" : \"gpt-5\" ,\n \"store\"\t:\r true \n}\n ",
+		"nested and in strings":       `{"input":[{"store":true,"text":"\\\"store\\\":true"}],"metadata":{"store":"true"},"instructions":"{\"store\":true}","store":true}`,
+		"escaped key":                 `{"st\u006fre":true,"model":"gpt-5"}`,
+		"repeated key":                `{"store":true,"model":"gpt-5","store":null}`,
+		"store after 300KB of input":  `{"model":"gpt-5","input":"` + bigInput + `","store":true}`,
+		"absent after 300KB of input": `{"model":"gpt-5","input":"` + bigInput + `"}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			req := &fasthttp.Request{}
+			if !ApplyLargePayloadRequestBodyWithModelNormalization(largePayloadDisableStoreCtx(body, true), req, schemas.OpenAI) {
+				t.Fatal("expected large payload body to be applied")
+			}
+			sent := req.Body()
+			if got, want := req.Header.ContentLength(), len(sent); got != want {
+				t.Fatalf("Content-Length %d does not match the %d bytes sent", got, want)
+			}
+			values := topLevelStoreValues(t, sent)
+			if len(values) == 0 {
+				t.Fatalf("no top-level store sent upstream: %.300s", sent)
+			}
+			for _, v := range values {
+				if v != "false" {
+					t.Fatalf("top-level store sent as %s, want false: %.300s", v, sent)
+				}
+			}
+
+			var want, got map[string]any
+			if err := json.Unmarshal([]byte(body), &want); err != nil {
+				t.Fatalf("test body is not JSON: %v", err)
+			}
+			if err := json.Unmarshal(sent, &got); err != nil {
+				t.Fatalf("body sent upstream is not JSON: %v: %.300s", err, sent)
+			}
+			want["store"] = false
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("body sent upstream changed beyond store:\ngot  %.300v\nwant %.300v", got, want)
+			}
+		})
+	}
+
+	t.Run("with the model prefix rewrite", func(t *testing.T) {
+		body := `{"model":"openai/gpt-5","input":"hi","store":true}`
+		ctx := largePayloadDisableStoreCtx(body, true)
+		ctx.SetValue(schemas.BifrostContextKeyLargePayloadMetadata, &schemas.LargePayloadMetadata{Model: "openai/gpt-5"})
+		req := &fasthttp.Request{}
+		if !ApplyLargePayloadRequestBodyWithModelNormalization(ctx, req, schemas.OpenAI) {
+			t.Fatal("expected large payload body to be applied")
+		}
+		sent := req.Body()
+		if want := `{"model":"gpt-5","input":"hi","store":false             }`; string(sent) != want {
+			t.Fatalf("body sent upstream = %s, want %s", sent, want)
+		}
+		if req.Header.ContentLength() != len(sent) {
+			t.Fatalf("Content-Length %d does not match the %d bytes sent", req.Header.ContentLength(), len(sent))
+		}
+	})
+
+	t.Run("disable_store off leaves the body as is", func(t *testing.T) {
+		body := `{"model":"gpt-5","input":"hi","store":true}`
+		req := &fasthttp.Request{}
+		if !ApplyLargePayloadRequestBodyWithModelNormalization(largePayloadDisableStoreCtx(body, false), req, schemas.OpenAI) {
+			t.Fatal("expected large payload body to be applied")
+		}
+		if got := string(req.Body()); got != body {
+			t.Fatalf("body changed without disable_store: %s", got)
+		}
+	})
+}
+
+// TestApplyLargePayloadRequestBodyDisableStoreNonObject verifies that a large payload that is not
+// a JSON object is streamed upstream as is, padded with whitespace at the end so the body length
+// still matches the Content-Length set before the body is read.
+func TestApplyLargePayloadRequestBodyDisableStoreNonObject(t *testing.T) {
+	cases := map[string]string{
+		"array":               `[1,2]`,
+		"array holding store": ` [ {"store":true} ] `,
+		"string":              `"store"`,
+		"number":              `42`,
+		"null":                `null`,
+		"empty body":          ``,
+		"whitespace only":     " \n\t ",
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			req := &fasthttp.Request{}
+			if !ApplyLargePayloadRequestBodyWithModelNormalization(largePayloadDisableStoreCtx(body, true), req, schemas.OpenAI) {
+				t.Fatal("expected large payload body to be applied")
+			}
+			sent := req.Body()
+			if got, want := req.Header.ContentLength(), len(sent); got != want {
+				t.Fatalf("Content-Length %d does not match the %d bytes sent: %q", got, want, sent)
+			}
+			if want := body + strings.Repeat(" ", largePayloadStoreFalseGrowth); string(sent) != want {
+				t.Fatalf("body sent upstream = %q, want %q", sent, want)
+			}
+		})
+	}
+}
+
+// TestLargePayloadStoreFalseReaderNonObjectLength reads non-object bodies straight through the
+// store reader, one byte at a time, and checks that every one grows by exactly
+// largePayloadStoreFalseGrowth bytes.
+func TestLargePayloadStoreFalseReaderNonObjectLength(t *testing.T) {
+	for _, body := range []string{`[1,2]`, `[{"store":true}]`, `"x"`, `true`, ``} {
+		got, err := io.ReadAll(newLargePayloadStoreFalseReader(iotest.OneByteReader(strings.NewReader(body))))
+		if err != nil {
+			t.Fatalf("%q: read error: %v", body, err)
+		}
+		if want := len(body) + largePayloadStoreFalseGrowth; len(got) != want {
+			t.Fatalf("%q: read %d bytes, want %d: %q", body, len(got), want, got)
+		}
+	}
+}
+
+// BenchmarkApplyLargePayloadRequestBodyDisableStore streams a 1 MiB large payload upstream with
+// disable_store off and on, and a request outside large payload mode, to record what the store
+// rewrite adds to the passthrough.
+func BenchmarkApplyLargePayloadRequestBodyDisableStore(b *testing.B) {
+	body := `{"model":"gpt-5","input":"` + strings.Repeat("x", 1<<20) + `","store":true}`
+	cases := []struct {
+		name                       string
+		largePayload, disableStore bool
+	}{
+		{"large_payload=off", false, false},
+		{"large_payload=on/disable_store=off", true, false},
+		{"large_payload=on/disable_store=on", true, true},
+	}
+	for _, c := range cases {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				if c.largePayload {
+					ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+					ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, strings.NewReader(body))
+					ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentLength, len(body))
+					ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentType, "application/json")
+				}
+				if c.disableStore {
+					ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
+				}
+				req := fasthttp.AcquireRequest()
+				if ApplyLargePayloadRequestBodyWithModelNormalization(ctx, req, schemas.OpenAI) {
+					_, _ = io.Copy(io.Discard, req.BodyStream())
+				}
+				fasthttp.ReleaseRequest(req)
+				ctx.Cancel()
+			}
+		})
 	}
 }
 
