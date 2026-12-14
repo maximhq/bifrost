@@ -830,7 +830,7 @@
                     "type": "object",
                     "properties": {
                       "key": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "pattern": "\\S" }, { "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }], "not": { "pattern": "^\\s*[aA][wW][sS]:" } },
-                      "field": { "type": "string", "enum": ["provider", "model", "status", "object_type", "virtual_key_id", "virtual_key_name", "selected_key_id", "selected_key_name", "routing_rule_id", "routing_rule_name", "alias", "app", "stream", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] },
+                      "field": { "type": "string", "enum": ["provider", "model", "status", "object_type", "virtual_key_id", "virtual_key_name", "selected_key_id", "selected_key_name", "routing_rule_id", "routing_rule_name", "model_router_id", "model_router_name", "alias", "app", "stream", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] },
                       "value": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }
                     },
                     "required": ["key"],

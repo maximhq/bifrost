@@ -9,8 +9,8 @@
 # credentials.
 #
 # With --binary it also checks how the gateway boots from config.json: a file that still declares
-# routing rules is refused, and model routers declared in the file are loaded and route: a
-# conditional router whose routing leaves enabled out is on.
+# routing rules boots, ignores them and warns with the migration command, and model routers declared
+# in the file are loaded and route: a conditional router whose routing leaves enabled out is on.
 #
 # The collection starts by deleting every provider, as the other wiring collections do, so it needs
 # an instance nothing else has configured: with --binary the runner boots a clean one for the run;
