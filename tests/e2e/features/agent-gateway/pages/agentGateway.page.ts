@@ -9,6 +9,8 @@ export class AgentGatewayPage extends BasePage {
   readonly deniedCallerHeadersInput: Locator;
   readonly callerHeadersCookieWarning: Locator;
   readonly saveButton: Locator;
+  readonly manualAuthSwitch: Locator;
+  readonly runtimeAuthTypeSelect: Locator;
 
   constructor(page: Page) {
     super(page);
@@ -18,10 +20,17 @@ export class AgentGatewayPage extends BasePage {
     this.deniedCallerHeadersInput = page.getByTestId("agent-denied-caller-headers-input");
     this.callerHeadersCookieWarning = page.getByTestId("agent-caller-headers-cookie-warning");
     this.saveButton = page.getByTestId("agent-save-button");
+    this.manualAuthSwitch = page.getByTestId("agent-manual-auth-switch");
+    this.runtimeAuthTypeSelect = page.getByTestId("agent-runtime-auth-type-select");
   }
 
   async goto(): Promise<void> {
     await this.page.goto("/workspace/agent-gateway");
+  }
+
+  /** An option of the runtime authentication type picker, once it is open. */
+  runtimeAuthTypeOption(type: string): Locator {
+    return this.page.getByTestId(`agent-runtime-auth-type-option-${type}`);
   }
 
   /** Opens the edit sheet of a listed agent. */

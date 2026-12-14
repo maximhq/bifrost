@@ -2267,6 +2267,21 @@ export const tokenExchangeConfigSchema = z
 		}
 	});
 
+// An agent's runtime token-exchange block, edited in its own form because the
+// agent sheet keeps plain state. A dedicated exchange application needs its
+// client ID, as MCP's create form requires.
+export const agentTokenExchangeFormSchema = z
+	.object({ token_exchange: tokenExchangeConfigSchema })
+	.superRefine(({ token_exchange: te }, ctx) => {
+		if (te.use_idp_credentials || te.profile === "id_jag" || isSecretVarSet(te.client_id)) return;
+		ctx.addIssue({
+			code: "custom",
+			path: ["token_exchange", "client_id"],
+			message: i18n.t("registry.form.exchangeClientIdRequired", { ns: "mcp" }),
+		});
+	});
+export type AgentTokenExchangeForm = z.infer<typeof agentTokenExchangeFormSchema>;
+
 // MCP Client update schema
 // Mirrors the server's MaxMCPClientDescriptionLength: the description is one line of at most this many characters.
 export const MCP_CLIENT_DESCRIPTION_MAX_LENGTH = 200;
