@@ -465,3 +465,26 @@ func BenchmarkInteractionJobOf(b *testing.B) {
 		})
 	}
 }
+
+// A background create saves what its request decides about server tools on the job row, since settlement
+// prices the run from a later read that has no request.
+func TestPostLLMHookSavesABackgroundCreatesToolContext(t *testing.T) {
+	store := newTestStore(t)
+	bs := newFakeBatchStore()
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, bs, newInteractionPricingManager(t), nil)
+	require.NoError(t, err)
+
+	sendTypedInteraction(t, plugin, "req-tools-create", &schemas.BifrostPassthroughJob{
+		ID: "resp_tools", Status: "queued", Created: true, PollPath: "/v1/responses/resp_tools",
+		ToolContext: &schemas.ResponsesToolContext{CodeAuto: true, CodeTier: "4g", ImageGenModel: "gpt-image-1-mini"},
+	}, nil)
+	require.NoError(t, plugin.Cleanup())
+
+	job, err := bs.GetProviderJob(context.Background(), cstables.ProviderJobID(cstables.ProviderJobKindInteraction, string(schemas.Gemini), "resp_tools"))
+	require.NoError(t, err)
+	require.NotNil(t, job)
+	toolContext := jobaccounting.InteractionParamsFromJob(job).ToolContext
+	require.NotNil(t, toolContext, "the create's tool context is saved with the job")
+	assert.Equal(t, "4g", toolContext.CodeTier)
+	assert.Equal(t, "gpt-image-1-mini", toolContext.ImageGenModel)
+}

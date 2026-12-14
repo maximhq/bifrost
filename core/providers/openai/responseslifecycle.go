@@ -76,6 +76,13 @@ func backgroundRun(resp *schemas.BifrostResponsesResponse, created bool) *schema
 		Created:  created,
 		PollPath: "/v1/responses/" + *resp.ID,
 	}
+	if created {
+		run.ToolContext = resp.ToolContext
+	}
+	if run.Terminal {
+		run.ToolCalls = schemas.ContainerToolCalls(resp.Output)
+		run.CreatedAt = int64(resp.CreatedAt)
+	}
 	if resp.Usage != nil {
 		run.Usage = &schemas.BifrostPassthroughUsage{
 			LLMUsage:     resp.Usage.ToBifrostLLMUsage(),
