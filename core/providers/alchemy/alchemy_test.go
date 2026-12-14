@@ -820,7 +820,10 @@ func TestAlchemyDecisionRejectsUnsupportedInputs(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		_, err := provider.Decision(testContext(t), testKey(), tc.req)
+		// Passthrough on, so the stream extra param reaches the converter.
+		ctx := testContext(t)
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+		_, err := provider.Decision(ctx, testKey(), tc.req)
 		if err == nil || err.StatusCode == nil || *err.StatusCode != http.StatusBadRequest {
 			t.Errorf("%s: want 400, got %+v", tc.name, err)
 			continue
@@ -834,6 +837,53 @@ func TestAlchemyDecisionRejectsUnsupportedInputs(t *testing.T) {
 	}
 	if len(captured()) != 0 {
 		t.Fatalf("rejected decision requests must not hit upstream, got %d", len(captured()))
+	}
+}
+
+func TestAlchemyDecisionNativeImagesFollowPassthrough(t *testing.T) {
+	newRequest := func() *schemas.BifrostDecisionRequest {
+		return &schemas.BifrostDecisionRequest{
+			Provider: schemas.Alchemy,
+			Model:    "alchemy/systemone-v1",
+			Input: schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{
+				{Role: "user", Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+					{Type: schemas.DecisionInputPartTypeText, Text: schemas.NewDecisionText("Invoice total is 1250.")},
+					{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("https://example.com/inline.png")},
+				}}},
+			}},
+			Questions:   alchemyDecisionQuestions()[:1],
+			ExtraParams: map[string]any{"images": []any{"https://example.com/native.png"}},
+		}
+	}
+
+	cases := []struct {
+		name        string
+		passthrough bool
+		wantImages  []any
+	}{
+		{name: "passthrough off keeps only inline images", wantImages: []any{"https://example.com/inline.png"}},
+		{name: "passthrough on appends native images", passthrough: true, wantImages: []any{"https://example.com/inline.png", "https://example.com/native.png"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider, captured := newMockAlchemy(t, map[string]http.HandlerFunc{
+				"POST /v1/systemone": jsonResponse(alchemyDecisionBody),
+			})
+			ctx := testContext(t)
+			if tc.passthrough {
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+			}
+			if _, err := provider.Decision(ctx, testKey(), newRequest()); err != nil {
+				t.Fatalf("Decision: %v", llmtests.GetErrorMessage(err))
+			}
+			reqs := captured()
+			if len(reqs) != 1 {
+				t.Fatalf("want 1 upstream request, got %d", len(reqs))
+			}
+			if got := reqs[0].bodyJSON["images"]; !reflect.DeepEqual(got, tc.wantImages) {
+				t.Errorf("images = %#v, want %#v", got, tc.wantImages)
+			}
+		})
 	}
 }
 
@@ -983,7 +1033,7 @@ func BenchmarkToAlchemyDecisionRequest(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := alchemy.ToAlchemyDecisionRequest(req); err != nil {
+		if _, err := alchemy.ToAlchemyDecisionRequest(req, false); err != nil {
 			b.Fatal(err)
 		}
 	}
