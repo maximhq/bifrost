@@ -242,6 +242,25 @@ func TestClassifyErrorType(t *testing.T) {
 	}
 }
 
+func BenchmarkClassifyErrorType(b *testing.B) {
+	shutdown := providerErr(503)
+	shutdown.Error = &ErrorField{Type: Ptr(ProviderShuttingDown)}
+	for _, tc := range []struct {
+		name string
+		err  *BifrostError
+	}{
+		{"ProviderShutdown", shutdown},
+		{"Upstream503", providerErr(503)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ClassifyErrorType(tc.err, ChatCompletionRequest)
+			}
+		})
+	}
+}
+
 // An empty error_type would look like a category but mean "we did not look".
 func TestClassifyErrorTypeAlwaysLabelsAFailure(t *testing.T) {
 	for status := 400; status <= 599; status++ {
