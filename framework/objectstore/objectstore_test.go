@@ -1436,6 +1436,30 @@ func TestR2GetReadLimits(t *testing.T) {
 	}
 }
 
+// TestR2GzipDecompressReportsOversizeBeforeReaderErrors checks that output one
+// byte over the limit is refused as too large even when the reader reaches the
+// trailer and also reports a corrupted checksum, which Get would otherwise
+// treat as invalid gzip and answer with the raw bytes.
+func TestR2GzipDecompressReportsOversizeBeforeReaderErrors(t *testing.T) {
+	const limit = 64
+	compressed, err := gzipCompress(bytes.Repeat([]byte("a"), limit+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed[len(compressed)-8] ^= 0xff // first CRC-32 byte of the trailer
+	if _, err := r2GzipDecompress(compressed, limit); !errors.Is(err, errR2ObjectTooLarge) {
+		t.Fatalf("r2GzipDecompress error: got %v, want %v", err, errR2ObjectTooLarge)
+	}
+	withinLimit, err := gzipCompress(bytes.Repeat([]byte("a"), limit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	withinLimit[len(withinLimit)-8] ^= 0xff
+	if _, err := r2GzipDecompress(withinLimit, limit); err == nil || errors.Is(err, errR2ObjectTooLarge) {
+		t.Fatalf("r2GzipDecompress error within the limit: got %v, want the checksum error", err)
+	}
+}
+
 // TestR2PutSizeLimits ensures Put rejects anything Get would refuse to read,
 // without sending a request that would replace the stored object.
 func TestR2PutSizeLimits(t *testing.T) {

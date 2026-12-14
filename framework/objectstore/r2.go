@@ -141,13 +141,15 @@ func (r *R2ObjectStore) readLimit() int64 {
 }
 
 // r2ReadAllLimited reads r fully and fails once it yields more than limit bytes.
+// The size is checked before the read error, so output over the limit is
+// refused as too large even when the reader also failed.
 func r2ReadAllLimited(r io.Reader, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err != nil {
-		return nil, err
-	}
 	if int64(len(data)) > limit {
 		return nil, errR2ObjectTooLarge
+	}
+	if err != nil {
+		return nil, err
 	}
 	return data, nil
 }
