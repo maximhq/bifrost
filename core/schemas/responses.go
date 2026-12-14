@@ -2204,7 +2204,8 @@ type ResponsesMessageContentBlock struct {
 
 	*ResponsesInputMessageContentBlockImage
 	*ResponsesInputMessageContentBlockFile
-	Audio *ResponsesInputMessageContentBlockAudio `json:"input_audio,omitempty"`
+	Audio    *ResponsesInputMessageContentBlockAudio `json:"input_audio,omitempty"`
+	AudioURL *string                                 `json:"audio_url,omitempty"`
 
 	*ResponsesOutputMessageContentText            // Normal text output from the model
 	*ResponsesOutputMessageContentRefusal         // Model refusal to answer

@@ -2218,6 +2218,7 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 	}
 
 	// Deep copy Audio
+	copy.AudioURL = clonePtr(original.AudioURL)
 	if original.Audio != nil {
 		copyAudio := &ResponsesInputMessageContentBlockAudio{
 			Format: original.Audio.Format,

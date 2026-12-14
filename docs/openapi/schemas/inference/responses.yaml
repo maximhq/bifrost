@@ -293,6 +293,9 @@ ResponsesMessageContentBlock:
       type: string
     input_audio:
       $ref: "#/ResponsesInputMessageContentBlockAudio"
+    audio_url:
+      type: string
+      description: Base64 data URL for inline audio in an input_audio block.
     annotations:
       type: array
       items:

@@ -127,6 +127,19 @@ func TestResponsesRequestParamsNonNilWithoutParamFields(t *testing.T) {
 	}
 }
 
+func TestPrepareResponsesRequestPreservesAudioURL(t *testing.T) {
+	const audio = `{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="}`
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetBodyString(`{"model":"openai/gpt-6.3-astra","stream":true,"input":[
+		{"type":"custom_tool_call_output","call_id":"call_1","output":[{"type":"input_text","text":"clip"},` + audio + `]}
+	]}`)
+	_, req, err := prepareResponsesRequest(ctx, nil)
+	require.NoError(t, err)
+	wire, err := schemas.MarshalSorted(openai.ToOpenAIResponsesRequest(nil, req))
+	require.NoError(t, err)
+	require.JSONEq(t, audio, gjson.GetBytes(wire, "input.0.output.1").Raw)
+}
+
 // /v1/responses must carry prewarm and background_options as typed params: left to
 // extra params they only reach the provider behind the passthrough header.
 func TestPrepareResponsesRequestKeepsPrewarmAndBackgroundOptions(t *testing.T) {

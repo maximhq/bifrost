@@ -834,6 +834,20 @@ func TestOpenAIResponsesRequestInput_MarshalJSON_FunctionCallOutputPreservesNonT
 	}
 }
 
+func TestResponsesAudioURLInToolOutput(t *testing.T) {
+	const output = `[{"type":"input_text","text":"clip"},{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="}]`
+	var request OpenAIResponsesRequest
+	require.NoError(t, schemas.Unmarshal([]byte(`{"model":"openai/gpt-6.3-astra","stream":true,"input":[
+		{"type":"custom_tool_call_output","call_id":"call_1","output":`+output+`}
+	]}`), &request))
+
+	req := request.ToBifrostResponsesRequest(nil)
+	req.Input[0] = schemas.DeepCopyResponsesMessage(req.Input[0])
+	wire, err := schemas.MarshalSorted(ToOpenAIResponsesRequest(nil, req))
+	require.NoError(t, err)
+	require.JSONEq(t, output, gjson.GetBytes(wire, "input.0.output").Raw)
+}
+
 // tool_reference is Anthropic-only (tool search); OpenAI has no such block, so
 // it is dropped before flattening and an output left empty becomes "".
 func TestOpenAIResponsesRequestInput_MarshalJSON_FunctionCallOutputDropsToolReferenceBlocks(t *testing.T) {

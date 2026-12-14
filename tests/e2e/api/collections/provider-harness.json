@@ -379235,6 +379235,92 @@
           }
         }
       ]
+    },
+    {
+      "name": "496. Responses tool audio URL",
+      "description": "A custom tool returns text and inline audio. The WAV is deliberately malformed so the provider rejects it without inference. Inspect the outgoing request on the error to distinguish invalid audio from an audio_url lost in transit.",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('tool output retains the inline audio URL', function () {",
+              "  var text = pm.response.text();",
+              "  pm.expect(pm.response.code, text).to.equal(400);",
+              "  var body = pm.response.json();",
+              "  pm.expect(body.error.code, text).not.to.equal('missing_required_parameter');",
+              "  var sent = body.extra_fields.raw_request;",
+              "  if (typeof sent === 'string') sent = JSON.parse(sent);",
+              "  pm.expect(sent.input[1].output[1], text).to.deep.equal({type: 'input_audio', audio_url: 'data:audio/wav;base64,UklGRg=='});",
+              "});"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "496.1 [EXPECT-400] openai/gpt-5-mini /v1/responses streaming preserves the Responses tool audio URL",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-5-mini\",\n  \"stream\": true,\n  \"input\": [\n    {\n      \"type\": \"custom_tool_call\",\n      \"call_id\": \"call_1\",\n      \"name\": \"play_clip\",\n      \"input\": \"demo\"\n    },\n    {\n      \"type\": \"custom_tool_call_output\",\n      \"call_id\": \"call_1\",\n      \"output\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"clip\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"audio_url\": \"data:audio/wav;base64,UklGRg==\"\n        }\n      ]\n    }\n  ]\n}"
+            }
+          }
+        },
+        {
+          "name": "496.2 [EXPECT-400] openai/gpt-5-mini /openai/v1/responses preserves the Responses tool audio URL",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gpt-5-mini\",\n  \"stream\": false,\n  \"input\": [\n    {\n      \"type\": \"custom_tool_call\",\n      \"call_id\": \"call_1\",\n      \"name\": \"play_clip\",\n      \"input\": \"demo\"\n    },\n    {\n      \"type\": \"custom_tool_call_output\",\n      \"call_id\": \"call_1\",\n      \"output\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"clip\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"audio_url\": \"data:audio/wav;base64,UklGRg==\"\n        }\n      ]\n    }\n  ]\n}"
+            }
+          }
+        }
+      ]
     }
   ]
 }

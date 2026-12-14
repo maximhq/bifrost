@@ -3014,8 +3014,7 @@ func TestAccessPrograms_PreservesUnknownMembers(t *testing.T) {
 	}
 }
 
-// BenchmarkDeepCopyResponsesMessage measures copying a message with a file block, without and with
-// video_metadata, and a function call, without and with encrypted_function_args, as retries and fallbacks do.
+// BenchmarkDeepCopyResponsesMessage measures copying messages for retries and fallbacks.
 func BenchmarkDeepCopyResponsesMessage(b *testing.B) {
 	build := func(vm *VideoMetadata) ResponsesMessage {
 		fileURL := "https://example.com/clip.mp4"
@@ -3038,10 +3037,15 @@ func BenchmarkDeepCopyResponsesMessage(b *testing.B) {
 			},
 		}
 	}
+	var audioOutput ResponsesMessage
+	require.NoError(b, Unmarshal([]byte(`{"type":"custom_tool_call_output","call_id":"call_1","output":[
+		{"type":"input_text","text":"clip"},{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="}
+	]}`), &audioOutput))
 	for _, c := range []struct {
 		name string
 		msg  ResponsesMessage
 	}{
+		{"tool_audio_url", audioOutput},
 		{"file_block", build(nil)},
 		{"video_metadata", build(&VideoMetadata{FPS: new(2.0), StartOffset: new("2s"), EndOffset: new("12s")})},
 		{"function_call", call(nil)},
