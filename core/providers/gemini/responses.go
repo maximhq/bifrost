@@ -508,6 +508,8 @@ func ToGeminiResponsesResponse(bifrostResp *schemas.BifrostResponsesResponse) *G
 
 		// Track which message indices have been consumed as thought signatures
 		consumedIndices := make(map[int]bool)
+		// Signatures of function calls, carried by reasoning items that name their call.
+		signaturesByCallID := callSignatures(bifrostResp.Output)
 
 		// Find last web_search_call and collect annotations and rendered_content for grounding metadata
 		var lastWebSearchCall *schemas.ResponsesMessage
@@ -638,6 +640,9 @@ func ToGeminiResponsesResponse(bifrostResp *schemas.BifrostResponsesResponse) *G
 						}
 					}
 					functionCall.ID = providerUtils.StripThoughtSignature(callID)
+					if signature, ok := signaturesByCallID[functionCall.ID]; ok {
+						thoughtSignature = signature
+					}
 				}
 
 				part := &Part{
@@ -653,7 +658,7 @@ func ToGeminiResponsesResponse(bifrostResp *schemas.BifrostResponsesResponse) *G
 					if i+1 < len(bifrostResp.Output) {
 						nextMsg := bifrostResp.Output[i+1]
 						if nextMsg.Type != nil && *nextMsg.Type == schemas.ResponsesMessageTypeReasoning &&
-							nextMsg.ResponsesReasoning != nil && nextMsg.ResponsesReasoning.EncryptedContent != nil {
+							nextMsg.ResponsesReasoning != nil && nextMsg.ResponsesReasoning.EncryptedContent != nil && !isCallSignatureItem(&nextMsg) {
 							decodedSig, err := base64.StdEncoding.DecodeString(*nextMsg.ResponsesReasoning.EncryptedContent)
 							if err == nil {
 								part.ThoughtSignature = decodedSig
@@ -719,7 +724,8 @@ func ToGeminiResponsesResponse(bifrostResp *schemas.BifrostResponsesResponse) *G
 				}
 
 				currentParts = append(currentParts, thoughtTextParts(msg.ResponsesReasoning)...)
-				if msg.ResponsesReasoning.EncryptedContent != nil {
+				// A signature naming its call rides on that call's part, or is dropped with it.
+				if msg.ResponsesReasoning.EncryptedContent != nil && !isCallSignatureItem(&msg) {
 					decodedSig := thoughtSignatureFromEncryptedContent(msg.ResponsesReasoning.EncryptedContent)
 					if decodedSig != nil && !preservedToolSignatures[base64.StdEncoding.EncodeToString(decodedSig)] {
 						currentParts = append(currentParts, &Part{
@@ -1088,6 +1094,16 @@ type BifrostToGeminiStreamState struct {
 	StreamFunctionCallArguments bool                // the client asked for partialArgs (streamFunctionCallArguments)
 	streamedCalls               []*geminiEgressCall // calls not yet ended, in output order
 	heldParts                   []*Part             // other parts that arrived while a call was on the wire
+	callSignatures              map[string][]byte   // signatures reasoning items named their calls with, by call ID
+}
+
+// signedCallID joins the signature a reasoning item named callID with onto it, the form this
+// converter reads a call's signature from.
+func (s *BifrostToGeminiStreamState) signedCallID(callID string) string {
+	if signature, ok := s.callSignatures[callID]; ok {
+		return joinThoughtSignature(callID, signature)
+	}
+	return callID
 }
 
 // NewBifrostToGeminiStreamState creates a new state for Bifrost→Gemini streaming
@@ -1232,7 +1248,9 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		if bifrostResp.Item != nil && bifrostResp.Item.ResponsesToolMessage != nil {
 			argsStr = bifrostResp.Item.ResponsesToolMessage.Arguments
 			name = bifrostResp.Item.ResponsesToolMessage.Name
-			callID = bifrostResp.Item.ResponsesToolMessage.CallID
+			if bifrostResp.Item.ResponsesToolMessage.CallID != nil {
+				callID = schemas.Ptr(state.signedCallID(*bifrostResp.Item.ResponsesToolMessage.CallID))
+			}
 		}
 		if argsStr == nil && bifrostResp.Arguments != nil {
 			// Some providers (e.g., Anthropic) send Arguments directly on the response
@@ -1313,6 +1331,12 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 			// encodes, so emitting both would hand the client the signature twice.
 			if native := nativePartsFromItem(bifrostResp.Item); len(native) > 0 {
 				candidate.Content.Parts = append(candidate.Content.Parts, native...)
+			} else if callID, signature, ok := parseCallSignature(bifrostResp.Item.ResponsesReasoning.EncryptedContent); ok {
+				// A call's signature goes out on the call's own part, which follows.
+				if state.callSignatures == nil {
+					state.callSignatures = make(map[string][]byte)
+				}
+				state.callSignatures[callID] = signature
 			} else if sig := thoughtSignatureFromEncryptedContent(bifrostResp.Item.ResponsesReasoning.EncryptedContent); sig != nil {
 				candidate.Content.Parts = append(candidate.Content.Parts, &Part{ThoughtSignature: sig})
 			}
@@ -1329,7 +1353,7 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 				state.ToolCallNames[outputIndex] = *bifrostResp.Item.ResponsesToolMessage.Name
 			}
 			if bifrostResp.Item.ResponsesToolMessage.CallID != nil {
-				state.ToolCallIDs[outputIndex] = *bifrostResp.Item.ResponsesToolMessage.CallID
+				state.ToolCallIDs[outputIndex] = state.signedCallID(*bifrostResp.Item.ResponsesToolMessage.CallID)
 			}
 			if state.StreamFunctionCallArguments {
 				var name, callID string
@@ -1337,7 +1361,7 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 					name = *bifrostResp.Item.ResponsesToolMessage.Name
 				}
 				if bifrostResp.Item.ResponsesToolMessage.CallID != nil {
-					callID = *bifrostResp.Item.ResponsesToolMessage.CallID
+					callID = state.signedCallID(*bifrostResp.Item.ResponsesToolMessage.CallID)
 				}
 				candidate.Content.Parts = append(candidate.Content.Parts, state.streamedCallAdded(bifrostResp.OutputIndex, name, callID)...)
 			}
@@ -1729,6 +1753,65 @@ func joinThoughtSignature(base string, signature []byte) string {
 		return base
 	}
 	return base + thoughtSignatureSeparator + base64.RawURLEncoding.EncodeToString(signature)
+}
+
+// callSignatureContent is the encrypted_content of the reasoning item that carries a function call's
+// thoughtSignature on the Responses API; the call ID in it pairs the two wherever the client puts the item.
+func callSignatureContent(callID string, signature []byte) string {
+	return providerUtils.ThoughtSignatureCallMarker + callID + ":" + base64.StdEncoding.EncodeToString(signature)
+}
+
+// parseCallSignature reverses callSignatureContent; ok is false for any other encrypted_content.
+func parseCallSignature(encryptedContent *string) (callID string, signature []byte, ok bool) {
+	if encryptedContent == nil {
+		return "", nil, false
+	}
+	rest, marked := strings.CutPrefix(*encryptedContent, providerUtils.ThoughtSignatureCallMarker)
+	sep := strings.LastIndexByte(rest, ':') // base64 has no ':', a call ID may
+	if !marked || sep <= 0 {
+		return "", nil, false
+	}
+	signature, err := base64.StdEncoding.DecodeString(rest[sep+1:])
+	if err != nil || len(signature) == 0 {
+		return "", nil, false
+	}
+	return rest[:sep], signature, true
+}
+
+// isCallSignatureItem reports whether msg is a reasoning item carrying a function call's signature.
+func isCallSignatureItem(msg *schemas.ResponsesMessage) bool {
+	return msg != nil && msg.ResponsesReasoning != nil && msg.ResponsesReasoning.EncryptedContent != nil &&
+		strings.HasPrefix(*msg.ResponsesReasoning.EncryptedContent, providerUtils.ThoughtSignatureCallMarker)
+}
+
+// callSignatures collects the function call signatures that reasoning items carry, by call ID; nil when none do.
+func callSignatures(messages []schemas.ResponsesMessage) map[string][]byte {
+	var signatures map[string][]byte
+	for i := range messages {
+		if messages[i].ResponsesReasoning == nil {
+			continue
+		}
+		if callID, signature, ok := parseCallSignature(messages[i].ResponsesReasoning.EncryptedContent); ok {
+			if signatures == nil {
+				signatures = make(map[string][]byte)
+			}
+			signatures[callID] = signature
+		}
+	}
+	return signatures
+}
+
+// callSignatureReasoning builds the reasoning item that carries callID's signature, placed before the call.
+func callSignatureReasoning(itemID, callID string, signature []byte) schemas.ResponsesMessage {
+	return schemas.ResponsesMessage{
+		ID:   schemas.Ptr(itemID),
+		Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+		ResponsesReasoning: &schemas.ResponsesReasoning{
+			Summary:          []schemas.ResponsesReasoningSummary{},
+			EncryptedContent: schemas.Ptr(callSignatureContent(callID, signature)),
+		},
+	}
 }
 
 // signatureFromJoinedID decodes the signature of a "<safe base>_ts_<signature>" ID, or returns nil.
@@ -2198,59 +2281,56 @@ func processGeminiThoughtSignaturePart(part *Part, state *GeminiResponsesStreamS
 		responses = append(responses, closeResponses...)
 	}
 
-	// Create a new reasoning item for the thought signature
-	outputIndex := state.nextOutputIndex()
-	itemID := generateItemID(state.MessageID, "reasoning", outputIndex)
-	state.ItemIDs[outputIndex] = itemID
-
-	// Convert thoughtSignature to string
-	thoughtSig := base64.StdEncoding.EncodeToString(part.ThoughtSignature)
-
 	// A server-side toolCall/toolResponse part reaches here for its signature, but the
 	// part itself has no lossless home in the canonical schema. Carry it verbatim so the
 	// native GenAI stream can re-emit it instead of a bare signature-only part -- riding
 	// on this item keeps it in Gemini's original part order.
-	nativeParts := nativePartPayload(part)
+	thoughtSig := base64.StdEncoding.EncodeToString(part.ThoughtSignature)
+	return append(responses, signatureReasoningEvents(state, sequenceNumber+len(responses), thoughtSig, nativePartPayload(part))...)
+}
 
-	// Emit output_item.added for reasoning with encrypted content
-	responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-		Type:           schemas.ResponsesStreamResponseTypeOutputItemAdded,
-		SequenceNumber: sequenceNumber + len(responses),
-		OutputIndex:    &outputIndex,
-		ItemID:         &itemID,
-		Item: &schemas.ResponsesMessage{
-			ID:   &itemID,
-			Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
-			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
-			ResponsesReasoning: &schemas.ResponsesReasoning{
-				Summary:          []schemas.ResponsesReasoningSummary{},
-				EncryptedContent: &thoughtSig,
-			},
-			ProviderNativeParts: nativeParts,
-		},
-	})
+// signatureReasoningEvents opens and closes a reasoning item whose only content is encryptedContent.
+func signatureReasoningEvents(state *GeminiResponsesStreamState, sequenceNumber int, encryptedContent string, nativeParts json.RawMessage) []*schemas.BifrostResponsesStreamResponse {
+	outputIndex := state.nextOutputIndex()
+	itemID := generateItemID(state.MessageID, "reasoning", outputIndex)
+	state.ItemIDs[outputIndex] = itemID
 
-	// Emit output_item.done for reasoning (thought signature is complete)
 	statusCompleted := "completed"
-	responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-		Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
-		SequenceNumber: sequenceNumber + len(responses),
-		OutputIndex:    &outputIndex,
-		ItemID:         &itemID,
-		Item: &schemas.ResponsesMessage{
-			ID:     &itemID,
-			Type:   schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
-			Role:   schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
-			Status: &statusCompleted,
-			ResponsesReasoning: &schemas.ResponsesReasoning{
-				Summary:          []schemas.ResponsesReasoningSummary{},
-				EncryptedContent: &thoughtSig,
+	return []*schemas.BifrostResponsesStreamResponse{
+		{
+			Type:           schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			SequenceNumber: sequenceNumber,
+			OutputIndex:    &outputIndex,
+			ItemID:         &itemID,
+			Item: &schemas.ResponsesMessage{
+				ID:   &itemID,
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				ResponsesReasoning: &schemas.ResponsesReasoning{
+					Summary:          []schemas.ResponsesReasoningSummary{},
+					EncryptedContent: &encryptedContent,
+				},
+				ProviderNativeParts: nativeParts,
 			},
-			ProviderNativeParts: nativeParts,
 		},
-	})
-
-	return responses
+		{
+			Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
+			SequenceNumber: sequenceNumber + 1,
+			OutputIndex:    &outputIndex,
+			ItemID:         &itemID,
+			Item: &schemas.ResponsesMessage{
+				ID:     &itemID,
+				Type:   schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+				Role:   schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Status: &statusCompleted,
+				ResponsesReasoning: &schemas.ResponsesReasoning{
+					Summary:          []schemas.ResponsesReasoningSummary{},
+					EncryptedContent: &encryptedContent,
+				},
+				ProviderNativeParts: nativeParts,
+			},
+		},
+	}
 }
 
 // nativePartPayload serializes a server-side tool part so a native-surface integration can
@@ -2288,12 +2368,14 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 		responses = append(responses, closeResponses...)
 	}
 
+	toolUseID := upstreamCallID(part.FunctionCall.ID, part.FunctionCall.Name, state.callIDTaken)
+	// The signature goes out in a reasoning item ahead of the call, so call_id stays the upstream ID.
+	if len(part.ThoughtSignature) > 0 {
+		responses = append(responses, signatureReasoningEvents(state, sequenceNumber+len(responses), callSignatureContent(toolUseID, part.ThoughtSignature), nil)...)
+	}
+
 	// Start new function call item
 	outputIndex := state.nextOutputIndex()
-
-	toolUseID := upstreamCallID(part.FunctionCall.ID, part.FunctionCall.Name, state.callIDTaken)
-
-	// The item id stays short; the thought signature rides only on call_id.
 	itemID := "fc_" + schemas.GetRandomString(50)
 	state.ItemIDs[outputIndex] = itemID
 	state.ToolCallIDs[outputIndex] = toolUseID
@@ -2305,8 +2387,6 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 		argsJSON = string(part.FunctionCall.Args)
 	}
 	state.ToolArgumentBuffers[outputIndex] = argsJSON
-
-	toolUseID = joinThoughtSignature(toolUseID, part.ThoughtSignature)
 
 	// Emit output_item.added for function call
 	status := "in_progress"
@@ -4562,7 +4642,11 @@ func convertGeminiCandidatesToResponsesOutput(candidates []*Candidate, messageID
 				if fallbackCallIDs != nil {
 					fallbackCallIDs[callID] = struct{}{}
 				}
-				callID = joinThoughtSignature(callID, part.ThoughtSignature)
+				// The signature goes out in a reasoning item ahead of the call: call_id stays the
+				// upstream ID, since clients cap it (Codex code mode refuses one over 256 bytes).
+				if len(part.ThoughtSignature) > 0 {
+					messages = append(messages, callSignatureReasoning(generateItemID(&messageID, "reasoning", len(messages)), callID, part.ThoughtSignature))
+				}
 
 				name := part.FunctionCall.Name
 				toolMsg := &schemas.ResponsesToolMessage{
@@ -5637,6 +5721,11 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 		}
 	}
 
+	// Signatures of function calls, carried by reasoning items that name their call.
+	signaturesByCallID := callSignatures(messages)
+	// Index of the reasoning item a function call took its signature from by look-ahead.
+	lookAheadConsumed := -1
+
 	// Track consecutive function call output messages to group them for parallel function calling
 	// According to Gemini docs, all function responses must be in a single message
 	var pendingFunctionResponseParts []*Part
@@ -5684,17 +5773,11 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 		if msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeReasoning && msg.ResponsesReasoning != nil {
 			parts := replayThoughtTextParts(&msg)
 
-			// The signature is carried by the PRECEDING function call's
-			// look-ahead - but only when there is one. A standalone signed
-			// reasoning item with no function call before it had nothing
-			// carrying its signature, so it was lost outright. Mirroring the
-			// look-ahead's own positional rule here is what keeps the value on
-			// the wire exactly once: emitted when nothing consumed it, omitted
-			// when the look-ahead already did.
-			consumedByLookAhead := i > 0 &&
-				messages[i-1].Type != nil &&
-				*messages[i-1].Type == schemas.ResponsesMessageTypeFunctionCall
-			if !consumedByLookAhead {
+			// A signature the preceding function call took by look-ahead, or one that names
+			// its call, already rides on that call; any other goes out on its own part, so
+			// each value reaches the wire exactly once. A named signature whose call is not
+			// in the request is dropped rather than sent detached from it.
+			if i != lookAheadConsumed && !isCallSignatureItem(&msg) {
 				if sig := thoughtSignatureFromEncryptedContent(msg.ResponsesReasoning.EncryptedContent); sig != nil {
 					parts = append(parts, &Part{ThoughtSignature: sig})
 				}
@@ -5832,24 +5915,24 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 						part.FunctionCall.ID = providerUtils.StripThoughtSignature(*msg.ResponsesToolMessage.CallID)
 						pendingFunctionCallIDs = append(pendingFunctionCallIDs, part.FunctionCall.ID)
 					}
-					if thoughtSig != "" {
-						var err error
-						part.ThoughtSignature, err = base64.RawURLEncoding.DecodeString(thoughtSig)
-						if err != nil {
-							// Silently ignore decode errors - ID will be used without signature
-							thoughtSig = ""
+					// The signature comes from a reasoning item naming this call, else from a
+					// "<id>_ts_<sig>" call ID (conversations from before the signature left call_id).
+					if signature, ok := signaturesByCallID[part.FunctionCall.ID]; ok {
+						part.ThoughtSignature = signature
+					} else if thoughtSig != "" {
+						if decoded, err := base64.RawURLEncoding.DecodeString(thoughtSig); err == nil {
+							part.ThoughtSignature = decoded
 						}
 					}
 
-					// Preserve thought signature from ResponsesReasoning message (required for Gemini 3 Pro)
-					// Look ahead to see if the next message is a reasoning message with encrypted content
-					if i+1 < len(messages) {
-						nextMsg := messages[i+1]
+					// Else from an unnamed signed reasoning item right after the call (required for Gemini 3 Pro).
+					if part.ThoughtSignature == nil && i+1 < len(messages) {
+						nextMsg := &messages[i+1]
 						if nextMsg.Type != nil && *nextMsg.Type == schemas.ResponsesMessageTypeReasoning &&
-							nextMsg.ResponsesReasoning != nil && nextMsg.ResponsesReasoning.EncryptedContent != nil {
-							decodedSig, err := base64.StdEncoding.DecodeString(*nextMsg.ResponsesReasoning.EncryptedContent)
-							if err == nil {
+							nextMsg.ResponsesReasoning != nil && nextMsg.ResponsesReasoning.EncryptedContent != nil && !isCallSignatureItem(nextMsg) {
+							if decodedSig, err := base64.StdEncoding.DecodeString(*nextMsg.ResponsesReasoning.EncryptedContent); err == nil {
 								part.ThoughtSignature = decodedSig
+								lookAheadConsumed = i + 1
 							}
 						}
 					}
