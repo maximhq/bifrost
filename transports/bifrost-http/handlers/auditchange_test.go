@@ -25,7 +25,6 @@ import (
 	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/objectstore"
-	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
@@ -402,7 +401,7 @@ func TestAuditChange_MCPClientDeleteRecordedWhenRuntimeRemovalFails(t *testing.T
 		Name:             "audit_delete",
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("create client: %v", err)
 	}
 	h := &MCPHandler{store: libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: cfgStore}, libtest.Settings{Client: &configstore.ClientConfig{}}), manager: failingRemoveMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
@@ -1369,16 +1368,6 @@ func (s *storedDiscoveryRollbackStore) GetMCPClientByID(ctx context.Context, id 
 	return row, nil
 }
 
-// GetMCPClientConfigByID reads the client back from the stored row.
-func (s *storedDiscoveryRollbackStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
-	row, err := s.GetMCPClientByID(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	config := configstore.MCPClientConfigFromTable(row)
-	return &config, nil
-}
-
 // TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsStoredDiscovery: the stored row has
 // per_user_discovery on while the running client has it off. An update that omits the flag merges
 // onto the stored row, so it brings the runtime up to the stored value; when the runtime update
@@ -1423,15 +1412,15 @@ func (s *readBackFailingMCPStore) UpdateMCPClientConfig(ctx context.Context, id 
 	return s.ConfigStore.UpdateMCPClientConfig(ctx, id, row)
 }
 
-// GetMCPClientConfigByID fails every read of a client once the update committed.
-func (s *readBackFailingMCPStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
+// GetMCPClientByID fails every read of a client once the update committed.
+func (s *readBackFailingMCPStore) GetMCPClientByID(ctx context.Context, id string) (*configstoreTables.TableMCPClient, error) {
 	if s.updated {
 		if s.readErr != nil {
 			return nil, s.readErr
 		}
 		return nil, errCommitPointInjected
 	}
-	return s.ConfigStore.GetMCPClientConfigByID(ctx, id)
+	return s.ConfigStore.GetMCPClientByID(ctx, id)
 }
 
 // TestCommitPoint_MCPClientDiscoveryFlipReadBackFindsTheClientGone checks a committed
@@ -1871,26 +1860,6 @@ func TestCommitPoint_ModelRouterUpdateSuccessRecordsReadBack(t *testing.T) {
 	requireCommitPointChange(t, ctx, "model_router.updated", "name", "Renamed")
 }
 
-func TestCommitPoint_ComplexityResetRecordedWhenReloadFails(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := setupPricingOverrideHandlerStore(t)
-	h := &RoutingHandler{configStore: store, manager: &mockRoutingManager{reloadErr: errors.New("plugin is not wired")}}
-	custom := complexity.DefaultAnalyzerConfig()
-	custom.TierBoundaries.MediumComplex = 0.55
-	if err := store.UpdateComplexityAnalyzerConfig(context.Background(), &custom); err != nil {
-		t.Fatalf("seed config: %v", err)
-	}
-
-	ctx := newTestRequestCtx("")
-	h.resetComplexityAnalyzerConfig(ctx)
-
-	requireStatus(t, ctx, fasthttp.StatusInternalServerError)
-	changes := liveAuditChanges(ctx)
-	if len(changes) != 1 || changes[0].EventName != "complexity_analyzer_config.reset" {
-		t.Fatalf("want one reset change, got %+v", changes)
-	}
-}
-
 // failingReloadPluginsLoader refuses every plugin load.
 type failingReloadPluginsLoader struct {
 	noopPluginManager
@@ -1978,67 +1947,6 @@ func TestCommitPoint_PluginEnableRecordsConfigRedactedByTheLoadedPlugin(t *testi
 	requireNoSecret(t, change, secret)
 	if !strings.Contains(string(change.After), `"token":"redacted"`) {
 		t.Fatalf("after = %s, want the redacted config", change.After)
-	}
-}
-
-// failingRuleReloadManager fails the in-memory reload after a routing rule write commits.
-type failingRuleReloadManager struct {
-	RoutingManager
-}
-
-func (failingRuleReloadManager) ReloadRoutingRule(context.Context, string, ...livestore.RefreshOption) error {
-	return errCommitPointInjected
-}
-
-func TestCommitPoint_RoutingRuleWritesRecordedWhenReloadFails(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := setupPricingOverrideHandlerStore(t)
-	ok := &RoutingHandler{configStore: store, manager: &reloadRecordingRoutingManager{}}
-	failing := &RoutingHandler{configStore: store, manager: failingRuleReloadManager{}}
-
-	createCtx := newTestRequestCtx(`{"name":"audit-rule","cel_expression":"true","targets":[{"provider":"openai","weight":1}]}`)
-	failing.createRoutingRule(createCtx)
-	requireSavedNotLoaded(t, createCtx, "Routing rule created")
-	created := requireCommitPointChange(t, createCtx, "routing_rule.created", "name", "audit-rule")
-
-	updateCtx := newTestRequestCtx(`{"name":"audit-rule-renamed","cel_expression":"true","targets":[{"provider":"openai","weight":1}]}`)
-	updateCtx.SetUserValue("rule_id", created.TargetID)
-	failing.updateRoutingRule(updateCtx)
-	requireSavedNotLoaded(t, updateCtx, "Routing rule updated")
-	requireCommitPointChange(t, updateCtx, "routing_rule.updated", "name", "audit-rule-renamed")
-
-	successCtx := newTestRequestCtx(`{"name":"audit-rule-final","cel_expression":"true","targets":[{"provider":"openai","weight":1}]}`)
-	successCtx.SetUserValue("rule_id", created.TargetID)
-	ok.updateRoutingRule(successCtx)
-	requireStatus(t, successCtx, fasthttp.StatusOK)
-	requireCommitPointChange(t, successCtx, "routing_rule.updated", "name", "audit-rule-final")
-}
-
-func TestCommitPoint_ComplexityUpdateRecordedWhenReloadFails(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		reloadErr  error
-		wantStatus int
-	}{
-		{"reload fails", errCommitPointInjected, fasthttp.StatusInternalServerError},
-		{"reload succeeds", nil, fasthttp.StatusOK},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			SetLogger(&mockLogger{})
-			store := setupPricingOverrideHandlerStore(t)
-			h := &RoutingHandler{configStore: store, manager: &mockRoutingManager{reloadErr: tc.reloadErr}}
-			custom := complexity.DefaultAnalyzerConfig()
-			custom.TierBoundaries.MediumComplex = 0.55
-
-			ctx := newTestRequestCtx(testComplexityAnalyzerPayload(t, custom))
-			h.updateComplexityAnalyzerConfig(ctx)
-
-			requireStatus(t, ctx, tc.wantStatus)
-			change := requireCommitPointChange(t, ctx, "complexity_analyzer_config.updated", "", nil)
-			if !strings.Contains(string(change.After), "0.55") {
-				t.Fatalf("after = %s, want the saved boundary", change.After)
-			}
-		})
 	}
 }
 
@@ -2387,6 +2295,30 @@ func seedStoredAdmin(t *testing.T, store configstore.ConfigStore, password strin
 		t.Fatalf("seed auth config: %v", err)
 	}
 	return hash
+}
+
+// TestAuthChangeClosesEveryDashboardSocket checks a save that changes the dashboard credentials
+// closes every open dashboard socket along with the session flush, and that a save which leaves
+// them alone closes none.
+func TestAuthChangeClosesEveryDashboardSocket(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	seedStoredAdmin(t, store, "Current-Pass-1234!")
+	cfg := newTestOAuth2Config(t, store, configstoreTables.MCPServerAuthModeHeaders, false)
+	sockets := &recordingDashboardSockets{}
+	h := &ConfigHandler{store: cfg, manager: authConfigTestManager{store: store}}
+	h.SetDashboardSockets(sockets)
+
+	unchanged := putConfigCtx(`{"client_config":{"log_retention_days":7}}`)
+	h.updateConfig(unchanged)
+	requireStatus(t, unchanged, fasthttp.StatusOK)
+	require.Zero(t, sockets.closedAll, "a save that leaves the credentials alone keeps sockets open")
+
+	changed := putConfigCtx(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":"Replacement-Pass-5678!"}}`)
+	h.updateConfig(changed)
+	requireStatus(t, changed, fasthttp.StatusOK)
+	require.Equal(t, 1, sockets.closedAll, "a credential change closes every dashboard socket")
+	require.Empty(t, sockets.closedSessions)
 }
 
 func TestCommitPoint_AuthConfigRecordedWhenSessionFlushFails(t *testing.T) {

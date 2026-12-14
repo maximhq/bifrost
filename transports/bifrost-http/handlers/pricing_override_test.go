@@ -25,6 +25,11 @@ type pricingOverrideTestGovernanceManager struct{}
 func (pricingOverrideTestGovernanceManager) GetGovernanceData(ctx context.Context) *governance.GovernanceData {
 	return nil
 }
+
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (pricingOverrideTestGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
+}
 func (pricingOverrideTestGovernanceManager) ResetBudgetUsageInMemory(context.Context, BudgetUsageResetOwner, []string) error {
 	return nil
 }
@@ -59,12 +64,6 @@ func (pricingOverrideTestGovernanceManager) ReloadModelConfig(context.Context, s
 	return nil, nil
 }
 func (pricingOverrideTestGovernanceManager) RemoveModelConfig(context.Context, string) error {
-	return nil
-}
-func (pricingOverrideTestGovernanceManager) ReloadRoutingRule(context.Context, string, ...livestore.RefreshOption) error {
-	return nil
-}
-func (pricingOverrideTestGovernanceManager) RemoveRoutingRule(context.Context, string) error {
 	return nil
 }
 func (pricingOverrideTestGovernanceManager) UpsertPricingOverride(context.Context, *configstoreTables.TablePricingOverride, ...livestore.RefreshOption) error {

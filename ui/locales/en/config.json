@@ -89,6 +89,11 @@
 		"wildcardRules": "<span0>Wildcards:</span0> Use  <code1>*</code1> at the end of a pattern to match prefixes (e.g., <code2>anthropic-*</code2> matches all headers starting with <code3>anthropic-</code3>). Use  <code4>*</code4> alone to match all headers.",
 		"headerNames": "Allowlist/denylist entries should be the header name <span0>without</span0> the  <code1>x-bf-eh-</code1> prefix",
 		"allowlistExample": "Example: To allow <code0>x-bf-eh-custom-id</code0> or direct  <code1>custom-id</code1>, add  <code2>custom-id</code2> to the allowlist",
+		"safeguardsClassifier": "Auto mode classifier",
+		"incompleteClassifier": "Select a provider and model for both the classifier and the reviewer, or clear the pair.",
+		"clearClassifier": "Clear classifier settings",
+		"classifierModel": "Classifier model",
+		"reviewerModel": "Reviewer model",
 		"extraFieldsPlacement": "Extra Fields Placement",
 		"extraFieldsPlacementHelp": "Where inference responses carry Bifrost's <b>extra_fields</b> metadata. <b>Body</b> keeps the extra_fields object in the JSON response. <b>Headers</b> removes it from the body and from every streaming chunk, and sends its scalar fields as <b>x-bifrost-*</b> response headers.",
 		"extraFieldsPlacementDroppedNote": "In Headers mode these fields are dropped and not sent anywhere: raw request, raw response, routing metadata, guardrail debug, parse errors, and on errors key statuses, billed usage and MCP auth details. Streaming responses only carry what is known before the first chunk (routing, fallback, cache lookup), so per-chunk latency, chunk index and final totals are dropped too.",
@@ -526,7 +531,7 @@
 		"modelDiscoveryIntervalHelp": "How often each provider's model list is re-fetched in the background, so models a provider starts serving become available without a restart. Set to 0 to turn it off and refresh only from the Providers page.",
 		"modelDiscoveryOffHelp": "Background discovery is off. Model lists update only at startup, on key changes, and when refreshed manually.",
 		"routingChainMaxDepth": "Routing Chain Max Depth",
-		"routingChainMaxDepthHelp": "Maximum number of chained routing rule evaluations per request. Prevents infinite loops from circular rule definitions.",
+		"routingChainMaxDepthHelp": "Maximum number of times a chained model router's choice is routed again per request. Prevents loops between routers that chain into each other.",
 		"urlScheme": "URL must start with http://, https://, or file://",
 		"pricingSyncRequired": "Pricing sync interval is required",
 		"pricingSyncMin": "Sync interval must be at least 1 hour",
@@ -1107,12 +1112,41 @@
 		"quickStartGuide": "Quick Start Guide",
 		"readMore": "Read More",
 		"items": {
-			"quickStart": ["HTTP Transport Setup", "Go Package Usage", "Docker Guide"],
-			"architecture": ["System Overview", "Request Flow", "Concurrency Model", "Design Decisions"],
-			"usageGuides": ["Providers Setup", "Key Management", "Error Handling", "Memory & Networking"],
-			"contributing": ["Contributing Guide", "Adding Providers", "Plugin Development", "Code Conventions"],
-			"integrationExamples": ["OpenAI Integration", "Anthropic Integration", "GenAI Integration", "Migration Guides"],
-			"benchmarks": ["5K RPS Test Results", "Performance Metrics", "Configuration Tuning", "Hardware Comparisons"]
+			"quickStart": [
+				"HTTP Transport Setup",
+				"Go Package Usage",
+				"Docker Guide"
+			],
+			"architecture": [
+				"System Overview",
+				"Request Flow",
+				"Concurrency Model",
+				"Design Decisions"
+			],
+			"usageGuides": [
+				"Providers Setup",
+				"Key Management",
+				"Error Handling",
+				"Memory & Networking"
+			],
+			"contributing": [
+				"Contributing Guide",
+				"Adding Providers",
+				"Plugin Development",
+				"Code Conventions"
+			],
+			"integrationExamples": [
+				"OpenAI Integration",
+				"Anthropic Integration",
+				"GenAI Integration",
+				"Migration Guides"
+			],
+			"benchmarks": [
+				"5K RPS Test Results",
+				"Performance Metrics",
+				"Configuration Tuning",
+				"Hardware Comparisons"
+			]
 		}
 	},
 	"warp": {
@@ -1120,14 +1154,14 @@
 			"title": "Configuration tools",
 			"description": "Warp can read how Bifrost is configured. Choose which kinds of change it may also make; each one still waits for the user to confirm it.",
 			"reads": "Read configuration",
-			"readsHelp": "Providers, virtual keys, teams, budgets, routing rules and the rest.",
+			"readsHelp": "Providers, virtual keys, teams, budgets, model routers and the rest.",
 			"alwaysOn": "Always on",
 			"size_one": "{{count}} tool · ~{{tokens}} tokens",
 			"size_other": "{{count}} tools · ~{{tokens}} tokens",
 			"kinds": {
 				"create": {
 					"label": "Create",
-					"help": "Add virtual keys, teams, routing rules and more."
+					"help": "Add virtual keys, teams, model routers and more."
 				},
 				"update": {
 					"label": "Update",
@@ -1150,7 +1184,7 @@
 		"mcpNotice": {
 			"title": "Warp now works through the Bifrost MCP",
 			"intro": "Here's what changes, and the settings that control it.",
-			"changeReads": "Reads your configuration: providers, virtual keys, teams, budgets, routing rules and more.",
+			"changeReads": "Reads your configuration: providers, virtual keys, teams, budgets, model routers and more.",
 			"changeWrites": "Makes only the changes an admin allows in Warp settings, each after the user confirms. By default it only reads.",
 			"changeAccess": "Runs with each user's own permissions, and sends what it reads to Warp's model provider, without virtual key values.",
 			"settingsHeading": "Your settings",

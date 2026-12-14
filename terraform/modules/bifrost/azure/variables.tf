@@ -240,3 +240,13 @@ variable "service_type" {
   type        = string
   default     = "ClusterIP"
 }
+
+variable "network_policy" {
+  description = "AKS only. Kubernetes network policy engine for a cluster the module creates: azure or calico. null (the default) sends none. Turning it on for a cluster that has none updates the cluster in place; changing or removing a policy the cluster already has replaces the cluster, with its nodes and workloads, so check the plan before applying."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.network_policy == null ? true : contains(["azure", "calico"], var.network_policy)
+    error_message = "network_policy must be null, \"azure\" or \"calico\"."
+  }
+}

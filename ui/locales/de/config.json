@@ -89,6 +89,11 @@
 		"wildcardRules": "<span0>Vorzeichenwildcards:</span0> Mit  <code1>*</code1> am Ende eines Patterns wird eine Übereinstimmung mit Präfixen (z.B., <code2>anthropic-*</code2> passt zu allen Headers, die mit <code3>anthropic-</code3> beginnen). Ein  <code4>*</code4> alle Headers überspringt.",
 		"headerNames": "Einträge der Erlaubnis- und Sperrliste sind Header-Namen <span0>ohne</span0> das Präfix <code1>x-bf-eh-</code1>",
 		"allowlistExample": "Beispiel: Um Anforderungen an <code0>x-bf-eh-custom-id</code0> oder direkte Anforderungen an <code1>custom-id</code1> zu erlauben, füge  <code2>custom-id</code2> zur Erlaubnisliste hinzu.",
+		"safeguardsClassifier": "Klassifikator für den automatischen Modus",
+		"incompleteClassifier": "Wählen Sie für Klassifikator und Prüfer jeweils einen Anbieter und ein Modell aus oder löschen Sie beide Einstellungen.",
+		"clearClassifier": "Klassifikatoreinstellungen löschen",
+		"classifierModel": "Klassifizierungsmodell",
+		"reviewerModel": "Prüfmodell",
 		"extraFieldsPlacement": "Platzierung der Extra-Felder",
 		"extraFieldsPlacementHelp": "Wo Inferenz-Antworten die <b>extra_fields</b>-Metadaten von Bifrost enthalten. <b>Body</b> behält das extra_fields-Objekt in der JSON-Antwort. <b>Headers</b> entfernt es aus dem Body und aus jedem Streaming-Chunk und sendet seine skalaren Felder als <b>x-bifrost-*</b>-Antwort-Header.",
 		"extraFieldsPlacementDroppedNote": "Im Headers-Modus werden diese Felder verworfen und nirgendwo gesendet: rohe Anfrage, rohe Antwort, Routing-Metadaten, Guardrail-Debug, Parse-Fehler sowie bei Fehlern Schlüsselstatus, abgerechnete Nutzung und MCP-Auth-Details. Streaming-Antworten enthalten nur, was vor dem ersten Chunk bekannt ist (Routing, Fallback, Cache-Abfrage); daher werden auch die Latenz pro Chunk, der Chunk-Index und die Endsummen verworfen.",
@@ -526,7 +531,7 @@
 		"modelDiscoveryIntervalHelp": "Wie oft die Modellliste jedes Anbieters im Hintergrund neu abgerufen wird, damit Modelle, die ein Anbieter neu bereitstellt, ohne Neustart verfügbar werden. Auf 0 setzen, um dies zu deaktivieren und nur über die Seite „Anbieter“ zu aktualisieren.",
 		"modelDiscoveryOffHelp": "Hintergrunderkennung ist deaktiviert. Modelllisten werden nur beim Start, bei Schlüsseländerungen und bei manueller Aktualisierung aktualisiert.",
 		"routingChainMaxDepth": "Maximale Tiefe der Routing-Kette",
-		"routingChainMaxDepthHelp": "Maximale Anzahl verketteter Routing-Regel-Auswertungen pro Anfrage. Verhindert Endlosschleifen durch zirkuläre Regeldefinitionen.",
+		"routingChainMaxDepthHelp": "Maximale Anzahl, wie oft die Wahl eines verketteten Modell-Routers pro Anfrage erneut geroutet wird. Verhindert Schleifen zwischen Routern, die ineinander verketten.",
 		"urlScheme": "URL muss mit http://, https://, oder file:// beginnen",
 		"pricingSyncRequired": "Intervall für Preis-Synchronisierung ist erforderlich",
 		"pricingSyncMin": "Synchronisierungsintervall muss mindestens 1 Stunde betragen",
@@ -1149,14 +1154,14 @@
 			"title": "Konfigurationswerkzeuge",
 			"description": "Warp kann lesen, wie Bifrost konfiguriert ist. Wählen Sie, welche Arten von Änderungen es zusätzlich vornehmen darf; jede wartet weiterhin auf die Bestätigung durch den Benutzer.",
 			"reads": "Konfiguration lesen",
-			"readsHelp": "Provider, virtuelle Schlüssel, Teams, Budgets, Routing-Regeln und mehr.",
+			"readsHelp": "Provider, virtuelle Schlüssel, Teams, Budgets, Modell-Router und mehr.",
 			"alwaysOn": "Immer an",
 			"size_one": "{{count}} Werkzeug · ~{{tokens}} Tokens",
 			"size_other": "{{count}} Werkzeuge · ~{{tokens}} Tokens",
 			"kinds": {
 				"create": {
 					"label": "Anlegen",
-					"help": "Virtuelle Schlüssel, Teams, Routing-Regeln und mehr hinzufügen."
+					"help": "Virtuelle Schlüssel, Teams, Modell-Router und mehr hinzufügen."
 				},
 				"update": {
 					"label": "Ändern",
@@ -1179,7 +1184,7 @@
 		"mcpNotice": {
 			"title": "Warp arbeitet jetzt über den Bifrost MCP",
 			"intro": "Das ändert sich, und diese Einstellungen steuern es.",
-			"changeReads": "Liest Ihre Konfiguration: Provider, virtuelle Schlüssel, Teams, Budgets, Routing-Regeln und mehr.",
+			"changeReads": "Liest Ihre Konfiguration: Provider, virtuelle Schlüssel, Teams, Budgets, Modell-Router und mehr.",
 			"changeWrites": "Nimmt nur die Änderungen vor, die ein Administrator in den Warp-Einstellungen erlaubt, jeweils nach Bestätigung durch den Benutzer. Standardmäßig liest es nur.",
 			"changeAccess": "Arbeitet mit den eigenen Berechtigungen jedes Benutzers und sendet, was es liest, ohne die Werte virtueller Schlüssel an den Modellanbieter von Warp.",
 			"settingsHeading": "Ihre Einstellungen",

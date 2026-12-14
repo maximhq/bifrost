@@ -1,7 +1,7 @@
 {
   "name": "@maximhq/bifrost-migration-cli",
   "version": "0.1.0",
-  "description": "Migrate LiteLLM entities (models, organizations, teams, users, virtual keys) into Bifrost",
+  "description": "Migrate LiteLLM entities (models, organizations, teams, users, virtual keys) into Bifrost, and move routing rules in a config.json or Helm values file into model routers",
   "keywords": [
     "ai",
     "gateway",

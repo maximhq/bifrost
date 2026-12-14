@@ -1,5 +1,6 @@
 import http from "node:http";
 import { gzipSync } from "node:zlib";
+import { bounded, fixtureLimits, helperURL } from "./lib/relay-fixture-bounds.mjs";
 
 // Local upstream for the relay harness (build-relay-harness.mjs). The shared profile's relays
 // (tests/integrations/python/config.json, harness-relay-*) point here, so every relay case runs
@@ -64,11 +65,15 @@ import { gzipSync } from "node:zlib";
 //   POST /__relay/metrics {url, token, match} scrapes a gateway's /metrics with that setup token and
 //                        answers {status, lines} with only the non-bucket lines containing match, so a
 //                        long-lived gateway's multi-MB exposition stays out of the newman report
+// A request body over 32 MB is answered 413 and one still arriving after 60 s is answered 408; every
+// programmed wait stops at 30 s (a /v1/slow call at 10 s) and every padding or blob at 16 MB.
 // RELAY_UPSTREAM_FIXTURE_PORT=0 asks the OS for a free port (the startup line reports it).
 const port = Number(process.env.RELAY_UPSTREAM_FIXTURE_PORT || "8783");
 // Loopback by default. The proxy matrix binds every interface, because its relays address the
 // fixture by the host's own IPv4: a loopback target never goes through an environment proxy.
 const host = process.env.RELAY_UPSTREAM_FIXTURE_HOST || "127.0.0.1";
+// Bounds on what one request may cost the fixture (fixtureLimits says each and what lowers it).
+const { MAX_BODY_BYTES, BODY_READ_MS, MAX_WAIT_MS, MAX_PAD_BYTES } = fixtureLimits(process.env);
 
 const hits = new Map();
 const lastBodies = new Map();
@@ -113,15 +118,42 @@ const send = (res, status, body, headers = {}) => {
 	res.end(JSON.stringify(body));
 };
 
+// TOO_LARGE and TOO_SLOW are what readBody returns for a body over MAX_BODY_BYTES or one still
+// arriving after BODY_READ_MS.
+const TOO_LARGE = Symbol("too large");
+const TOO_SLOW = Symbol("too slow");
+
+// readBody reads the request body as text, or returns TOO_LARGE or TOO_SLOW once it crosses a bound;
+// a body that fails to arrive reads as "".
 const readBody = (req) =>
 	new Promise((resolve) => {
 		const chunks = [];
-		req.on("data", (c) => chunks.push(c));
-		req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-		req.on("error", () => resolve(""));
+		let size = 0;
+		let done = false;
+		const finish = (v) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			// Nothing read so far is used once the body is settled, so a rejected body is not kept.
+			chunks.length = 0;
+			resolve(v);
+		};
+		const timer = setTimeout(() => finish(TOO_SLOW), BODY_READ_MS);
+		req.on("data", (c) => {
+			if (done) return;
+			size += c.length;
+			if (size > MAX_BODY_BYTES) finish(TOO_LARGE);
+			else chunks.push(c);
+		});
+		req.on("end", () => {
+			if (done) return;
+			finish(Buffer.concat(chunks).toString("utf8"));
+		});
+		req.on("error", () => finish(""));
 	});
 
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
+// wait resolves after ms milliseconds, at most MAX_WAIT_MS; a value that is not a positive number waits for none.
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, bounded(ms, 0, MAX_WAIT_MS)));
 
 // The reply a /v1/program call asks for: the body's __reply object, else ?reply=<JSON>.
 const programConfig = (url, body) => {
@@ -164,7 +196,7 @@ const program = async (req, res, url, path, raw, body) => {
 		out = cfg.body;
 	} else {
 		const obj = cfg.body && typeof cfg.body === "object" ? cfg.body : { data: [], method: req.method, path, url: req.url, query: Object.fromEntries(url.searchParams.entries()), headers: req.headers, body: raw };
-		out = JSON.stringify(cfg.pad_bytes ? { pad: "x".repeat(Number(cfg.pad_bytes)), ...obj } : obj);
+		out = JSON.stringify(cfg.pad_bytes ? { pad: "x".repeat(bounded(cfg.pad_bytes, 0, MAX_PAD_BYTES)), ...obj } : obj);
 	}
 	if (cfg.gzip) {
 		headers["Content-Encoding"] = "gzip";
@@ -209,8 +241,9 @@ const jobs2Status = (job) => {
 	}
 };
 
-// Sends {url, method, headers, json, gzip} as a client would, optionally compressing the body.
-const sendAsClient = async (raw, res) => {
+// Sends {url, method, headers, json, gzip} to target, the local URL helperTarget built from url, as a
+// client would, optionally compressing the body.
+const sendAsClient = async (raw, target, res) => {
 	let spec = {};
 	try {
 		spec = JSON.parse(raw);
@@ -219,9 +252,9 @@ const sendAsClient = async (raw, res) => {
 		return;
 	}
 	try {
-		const json = spec.blob_bytes ? { blob: "y".repeat(Number(spec.blob_bytes)), ...(spec.json || {}) } : spec.json || {};
+		const json = spec.blob_bytes ? { blob: "y".repeat(bounded(spec.blob_bytes, 0, MAX_PAD_BYTES)), ...(spec.json || {}) } : spec.json || {};
 		const payload = Buffer.from(JSON.stringify(json));
-		const reply = await fetch(spec.url, {
+		const reply = await fetch(target, {
 			method: spec.method || "POST",
 			headers: spec.gzip ? { ...(spec.headers || {}), "Content-Encoding": "gzip" } : spec.headers || {},
 			body: spec.gzip ? gzipSync(payload) : payload,
@@ -234,27 +267,36 @@ const sendAsClient = async (raw, res) => {
 		}
 		send(res, 200, { status: reply.status, body: text, data: [] });
 	} catch (err) {
-		send(res, 502, { error: String(err), data: [] });
+		console.error("send request failed:", err);
+		send(res, 502, { error: "the send request failed", data: [] });
 	}
 };
 
-// Scrapes {url} with the setup token and keeps the non-bucket lines containing {match}.
-const grepMetrics = async (raw, res) => {
+// Scrapes target, the local URL helperTarget built from {url}, with the setup token and keeps the
+// non-bucket lines containing {match}.
+const grepMetrics = async (raw, target, res) => {
 	try {
 		const spec = JSON.parse(raw);
-		const reply = await fetch(spec.url, { headers: spec.token ? { "X-Bifrost-Setup-Token": spec.token } : {}, redirect: "manual" });
+		const reply = await fetch(target, { headers: spec.token ? { "X-Bifrost-Setup-Token": spec.token } : {}, redirect: "manual" });
 		const text = await reply.text();
 		const lines = text.split("\n").filter((l) => l.includes(spec.match || "") && !l.startsWith("#") && !/_bucket\{/.test(l));
 		send(res, 200, { status: reply.status, lines, data: [] });
 	} catch (err) {
-		send(res, 502, { error: String(err), data: [] });
+		console.error("metrics request failed:", err);
+		send(res, 502, { error: "the metrics request failed", data: [] });
 	}
 };
 
-const server = http.createServer(async (req, res) => {
+// handle answers one request. It may throw; the listener below catches it.
+const handle = async (req, res) => {
 	const url = new URL(req.url || "/", "http://127.0.0.1");
 	const path = url.pathname;
 	const raw = await readBody(req);
+	if (raw === TOO_LARGE || raw === TOO_SLOW) {
+		// The rest of the body is never read, so the connection closes with the reply.
+		send(res, raw === TOO_LARGE ? 413 : 408, { error: raw === TOO_LARGE ? "request body too large" : "request body too slow", data: [] }, { Connection: "close" });
+		return;
+	}
 
 	// The raw request target, before URL parsing drops dot segments, so a job id that climbs out is
 	// caught even when it lands on an inspection route. Only a direct read of the counter is exempt.
@@ -278,7 +320,7 @@ const server = http.createServer(async (req, res) => {
 	}
 	if (path === "/__relay/release" && req.method === "POST") {
 		const release = held.get(url.searchParams.get("tag") || "");
-		if (release) release();
+		if (typeof release === "function") release();
 		send(res, 200, { released: Boolean(release), data: [] });
 		return;
 	}
@@ -303,13 +345,13 @@ const server = http.createServer(async (req, res) => {
 	}
 	if ((path === "/__relay/metrics" || path === "/__relay/send") && req.method === "POST") {
 		// These fetch a caller-given URL, so only a local caller may use them, and only toward a local gateway.
-		const refused = helperRefusal(req, raw);
+		const { target, refused } = helperTarget(req, raw);
 		if (refused) {
 			send(res, 403, { error: refused, data: [] });
 			return;
 		}
-		if (path === "/__relay/metrics") await grepMetrics(raw, res);
-		else await sendAsClient(raw, res);
+		if (path === "/__relay/metrics") await grepMetrics(raw, target, res);
+		else await sendAsClient(raw, target, res);
 		return;
 	}
 
@@ -324,13 +366,15 @@ const server = http.createServer(async (req, res) => {
 		res.once("close", () => inflight.set(tag, inflight.get(tag) - 1));
 	}
 
-	// Answers only after ?ms= milliseconds (default 3000, at most 10000), for a relay timeout case.
-	// With ?hold=1 it waits for POST /__relay/release?tag= instead (or the ms cap), so a test controls when it ends.
+	// Answers only after ?ms= milliseconds (default 3000), for a relay timeout case. The default, an
+	// explicit ?ms= and the hold below all stop at 10000 ms, or at MAX_WAIT_MS when that is lower.
+	// With ?hold=1 it waits for POST /__relay/release?tag= instead (or that cap), so a test controls when it ends.
 	if (path.startsWith("/v1/slow")) {
-		const ms = Math.min(Number(url.searchParams.get("ms")) || 3000, 10000);
+		const cap = Math.min(10000, MAX_WAIT_MS);
+		const ms = bounded(url.searchParams.get("ms"), Math.min(3000, cap), cap);
 		const tag = url.searchParams.get("tag") || "";
 		await new Promise((resolve) => {
-			const timer = setTimeout(resolve, url.searchParams.get("hold") === "1" ? 10000 : ms);
+			const timer = setTimeout(resolve, url.searchParams.get("hold") === "1" ? cap : ms);
 			if (url.searchParams.get("hold") === "1") held.set(tag, () => (clearTimeout(timer), resolve()));
 		});
 		held.delete(tag);
@@ -469,25 +513,36 @@ const server = http.createServer(async (req, res) => {
 				body: raw,
 			});
 	}
+};
+
+// Every request goes through handle, and anything it throws is answered here with a fixed 500 (or
+// the connection closed when the reply already started), so one bad request never stops the fixture.
+const server = http.createServer(async (req, res) => {
+	try {
+		await handle(req, res);
+	} catch (err) {
+		console.error("request handling failed:", err);
+		if (res.headersSent) res.destroy();
+		else send(res, 500, { error: "the fixture could not handle the request", data: [] });
+	}
 });
 
-// Port 0 binds a free port; the line names the bound one so a caller can read it back.
 const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
-const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
-
-// helperRefusal says why a fetch helper call is refused, or "" when the caller and target are local.
-function helperRefusal(req, raw) {
-	if (!LOOPBACK.has(req.socket.remoteAddress || "")) return "fetch helpers answer local callers only";
-	let target;
+// helperTarget returns the URL a fetch helper call may fetch (helperURL rebuilds it from the
+// spec's url), or refused saying why the call is refused: the caller is not local, or the url is not
+// an absolute http(s) URL on a local host.
+function helperTarget(req, raw) {
+	if (!LOOPBACK.has(req.socket.remoteAddress || "")) return { refused: "fetch helpers answer local callers only" };
+	let url;
 	try {
-		target = new URL(JSON.parse(raw.toString("utf8") || "{}").url);
+		url = JSON.parse(raw || "{}").url;
 	} catch {
-		return "url must be an absolute URL";
+		return { refused: "url must be an absolute URL" };
 	}
-	// Checked on the given URL only; the helpers never follow a redirect, so it is the only target fetched.
-	if (!LOCAL_HOSTS.has(target.hostname)) return "url must point at a local gateway";
-	return "";
+	return helperURL(url);
 }
+
+// Port 0 binds a free port; the line names the bound one so a caller can read it back.
 
 server.listen(port, host, () => {
 	console.log(`relay-upstream-fixture listening on http://${host}:${server.address().port}`);

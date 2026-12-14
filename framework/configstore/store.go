@@ -100,11 +100,12 @@ type SkillVersionListQueryParams struct {
 	Search string // substring match on the version string (optional)
 }
 
-// RoutingRulesQueryParams holds pagination, filtering, and search parameters for routing rules queries.
-type RoutingRulesQueryParams struct {
-	Limit  int
-	Offset int
-	Search string
+// ModelRoutersQueryParams holds pagination and search for listing model routers.
+type ModelRoutersQueryParams struct {
+	Limit   int
+	Offset  int
+	Search  string
+	Enabled *bool // nil lists routers whether they are on or off
 }
 
 // WebhookEndpointsQueryParams holds pagination, filtering, and search
@@ -328,9 +329,9 @@ type ConfigStore interface {
 
 	// MCP config CRUD
 	GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, error)
-	GetMCPClientConfigs(ctx context.Context) ([]*schemas.MCPClientConfig, error)
+	// GetMCPClients reads every MCP client row, in the order the clients were created.
+	GetMCPClients(ctx context.Context) ([]tables.TableMCPClient, error)
 	GetMCPClientByID(ctx context.Context, id string) (*tables.TableMCPClient, error)
-	GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error)
 	GetMCPClientByName(ctx context.Context, name string) (*tables.TableMCPClient, error)
 	// MCPEndpointSlugTaken reports whether a Virtual MCP or MCP client already
 	// serves /mcp/<slug>.
@@ -339,7 +340,9 @@ type ConfigStore interface {
 	UpdateMCPClientOAuthConfigID(ctx context.Context, clientID string, oauthConfigID *string) error
 	ClearMCPClientPendingVerification(ctx context.Context, clientID string) error
 	GetMCPClientsPaginated(ctx context.Context, params MCPClientsQueryParams) ([]tables.TableMCPClient, int64, error)
-	CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig) error
+	// CreateMCPClientConfig inserts the client's row with discovery, what verifying it found,
+	// stored on the same row; nil stores none.
+	CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig, discovery *schemas.MCPDiscovery) error
 	UpdateMCPClientConfig(ctx context.Context, id string, clientConfig *tables.TableMCPClient) error
 	// UpdateMCPClientConfigHash writes only config_hash, and only while it still equals oldHash.
 	UpdateMCPClientConfigHash(ctx context.Context, clientID, oldHash, newHash string) (bool, error)
@@ -376,27 +379,25 @@ type ConfigStore interface {
 	// Config CRUD
 	GetConfig(ctx context.Context, key string) (*tables.TableGovernanceConfig, error)
 	UpdateConfig(ctx context.Context, config *tables.TableGovernanceConfig, tx ...*gorm.DB) error
-	// GetComplexityAnalyzerConfig retrieves the persisted analyzer config, if configured.
-	GetComplexityAnalyzerConfig(ctx context.Context) (*ComplexityAnalyzerConfig, error)
-	// UpdateComplexityAnalyzerConfig persists the normalized analyzer config.
-	UpdateComplexityAnalyzerConfig(ctx context.Context, config *ComplexityAnalyzerConfig, tx ...*gorm.DB) error
-	// ResetComplexityAnalyzerConfig restores the tier boundaries and phrase lists from the
-	// supplied defaults, preserves every other section of the stored record, and returns what
-	// was persisted. Read and save share one transaction so a concurrent edit to a preserved
-	// section cannot be overwritten.
-	ResetComplexityAnalyzerConfig(ctx context.Context, defaults *ComplexityAnalyzerConfig) (*ComplexityAnalyzerConfig, error)
 
 	// Model routers CRUD.
 	GetModelRouters(ctx context.Context) ([]ModelRouter, error)
+	// GetModelRoutersPaginated returns one page of the routers GetModelRouters lists and how many
+	// match the search; see RDBConfigStore.GetModelRoutersPaginated.
+	GetModelRoutersPaginated(ctx context.Context, params ModelRoutersQueryParams) ([]ModelRouter, int64, error)
 	GetModelRouter(ctx context.Context, id string) (*ModelRouter, error)
 	CreateModelRouter(ctx context.Context, router *ModelRouter, tx ...*gorm.DB) error
 	UpdateModelRouter(ctx context.Context, router *ModelRouter, tx ...*gorm.DB) error
+	// ModelRouterNameTaken reports whether a router other than routerID has
+	// the name in the scope. The store's own writes do not compare names.
+	ModelRouterNameTaken(ctx context.Context, routerID, name, scope string, scopeID *string) (bool, error)
 	// EditModelRouter applies edit to the stored router under its row lock and
 	// saves what edit changed; see RDBConfigStore.EditModelRouter.
 	EditModelRouter(ctx context.Context, id string, edit func(*ModelRouter) (bool, error)) (*ModelRouter, error)
 	DeleteModelRouter(ctx context.Context, id string, tx ...*gorm.DB) error
 	ResetModelRouter(ctx context.Context, id string, defaults *ComplexityAnalyzerConfig) (*ModelRouter, error)
-	// SetModelRouterTargets replaces the model each tier of a saved router gets.
+	// SetModelRouterTargets replaces a saved router's targets: a classifier
+	// router's model per tier, or a conditional router's one target list.
 	SetModelRouterTargets(ctx context.Context, routerID string, targets []tables.TableModelRouterTarget, tx ...*gorm.DB) error
 	// SetModelRouterRouting replaces which requests a saved router takes.
 	SetModelRouterRouting(ctx context.Context, routerID string, routing ModelRouterRouting, tx ...*gorm.DB) error
@@ -454,8 +455,10 @@ type ConfigStore interface {
 	// Agent Gateway push relay persistence, mirroring agent.PushStore for the
 	// same wrapper-forwarding reason as the registration CRUD above.
 	SaveAgentPushConfig(ctx context.Context, config *schemas.AgentPushConfig) error
+	PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error)
 	BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error
 	GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
+	GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
 	GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentName, hash string) (*schemas.AgentPushConfig, error)
 	ListAgentPushConfigs(ctx context.Context, agentName, taskID string) ([]schemas.AgentPushConfig, error)
 	ListAgentPushConfigsPaginated(ctx context.Context, query schemas.AgentPushConfigQuery) ([]schemas.AgentPushConfig, int64, error)
@@ -561,20 +564,6 @@ type ConfigStore interface {
 	UpdateBudgets(ctx context.Context, budgets []*tables.TableBudget, tx ...*gorm.DB) error
 	DeleteBudget(ctx context.Context, id string, tx ...*gorm.DB) error
 	UpdateBudgetUsage(ctx context.Context, id string, currentUsage float64, tx ...*gorm.DB) error
-
-	// Routing Rules CRUD
-	GetRoutingRules(ctx context.Context) ([]tables.TableRoutingRule, error)
-	GetRoutingRulesByScope(ctx context.Context, scope string, scopeID string) ([]tables.TableRoutingRule, error)
-	GetRoutingRule(ctx context.Context, id string) (*tables.TableRoutingRule, error)
-	GetRedactedRoutingRules(ctx context.Context, ids []string) ([]tables.TableRoutingRule, error) // leave ids empty to get all
-	GetRoutingRulesPaginated(ctx context.Context, params RoutingRulesQueryParams) ([]tables.TableRoutingRule, int64, error)
-	CreateRoutingRule(ctx context.Context, rule *tables.TableRoutingRule, tx ...*gorm.DB) error
-	UpdateRoutingRule(ctx context.Context, rule *tables.TableRoutingRule, tx ...*gorm.DB) error
-	// SyncRoutingRules applies a batch of creates and updates atomically, deferring the
-	// unique-priority-per-scope check until all rules are written so that a valid permutation
-	// (e.g. swapping two rules' priorities) succeeds despite a transient intermediate collision.
-	SyncRoutingRules(ctx context.Context, toAdd []tables.TableRoutingRule, toUpdate []tables.TableRoutingRule, tx ...*gorm.DB) error
-	DeleteRoutingRule(ctx context.Context, id string, tx ...*gorm.DB) error
 
 	// Model config CRUD
 	// GetModelConfigs reads every model config with no row-visibility scope. It serves internal
@@ -1080,9 +1069,6 @@ type ConfigStore interface {
 	// re-evaluates every VK that holds a credential for the changed MCP.
 	ReconcileOauthAfterMCPChange(ctx context.Context, mcpClientID string) error
 	ReconcileMCPHeadersAfterMCPChange(ctx context.Context, mcpClientID string) error
-
-	// Not found retry wrapper
-	RetryOnNotFound(ctx context.Context, fn func(ctx context.Context) (any, error), maxRetries int, retryDelay time.Duration) (any, error)
 
 	// Prompt Repository - Folders
 	GetFolders(ctx context.Context) ([]tables.TableFolder, error)

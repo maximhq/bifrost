@@ -760,6 +760,7 @@ func TestEmitAggregateLogEmitsSettlementSpan(t *testing.T) {
 	cost := 0.0123
 	teamID := "team-42"
 	vkID := "vk-7"
+	routerID, routerName := "premium", "Premium tier"
 	entry := &logstore.Log{
 		ID:               "batch-cost:openai:settlement-span",
 		Timestamp:        time.Now().UTC(),
@@ -773,6 +774,8 @@ func TestEmitAggregateLogEmitsSettlementSpan(t *testing.T) {
 		TotalTokens:      150,
 		TeamID:           &teamID,
 		VirtualKeyID:     &vkID,
+		ModelRouterID:    &routerID,
+		ModelRouterName:  &routerName,
 		BatchDebugParsed: &schemas.BifrostBatchDebug{BatchID: "batch_abc123"},
 	}
 	plugin.EmitAggregateLog(context.Background(), entry)
@@ -802,6 +805,14 @@ func TestEmitAggregateLogEmitsSettlementSpan(t *testing.T) {
 		}
 		if got, _ := attrs[schemas.AttrBifrostVirtualKeyID].(string); got != vkID {
 			t.Fatalf("span virtual_key_id = %q, want %q", got, vkID)
+		}
+		if id, name := attrs[schemas.AttrBifrostModelRouterID], attrs[schemas.AttrBifrostModelRouterName]; id != routerID || name != routerName {
+			t.Fatalf("span model router = %v %v, want %q %q", id, name, routerID, routerName)
+		}
+		for key := range attrs {
+			if strings.Contains(key, "routing_rule") {
+				t.Fatalf("span carries %q: a new span names the model router only", key)
+			}
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no settlement span injected to the observability connector")
@@ -3642,7 +3653,7 @@ func TestUpdateLogEntryPreservesResponsesInputContentSummary(t *testing.T) {
 		}},
 	}
 
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, true); err != nil {
+	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", 0, nil, "", update, true); err != nil {
 		t.Fatalf("updateLogEntry() error = %v", err)
 	}
 
@@ -3688,7 +3699,7 @@ func TestUpdateLogEntryUpdatesContentSummaryForChatOutput(t *testing.T) {
 		},
 	}
 
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, true); err != nil {
+	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", 0, nil, "", update, true); err != nil {
 		t.Fatalf("updateLogEntry() error = %v", err)
 	}
 
@@ -3731,7 +3742,7 @@ func TestUpdateLogEntrySuppressesChatOutputWhenContentLoggingDisabled(t *testing
 		},
 	}
 
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, false); err != nil {
+	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", 0, nil, "", update, false); err != nil {
 		t.Fatalf("updateLogEntry() error = %v", err)
 	}
 
@@ -3751,9 +3762,10 @@ func TestStoreOrEnqueueRetryPreservesAllEntries(t *testing.T) {
 	// Simulate fallback/retry scenario where multiple PostLLMHook calls
 	// store entries under the same traceID. All entries must be preserved.
 	plugin := &LoggerPlugin{
-		live:       livestoretest.Loaded(t),
-		logger:     testLogger{},
-		writeQueue: make(chan *writeQueueEntry, 10),
+		live:         livestoretest.Loaded(t),
+		logger:       testLogger{},
+		writeQueue:   make(chan *writeQueueEntry, 10),
+		writerConfig: (&logstore.WriterConfig{}).WithDefaults(),
 	}
 
 	traceID := "trace-retry-test"
@@ -3820,9 +3832,10 @@ func TestStoreOrEnqueueRetryPreservesAllEntries(t *testing.T) {
 func injectAndCollect(t *testing.T, entries []*logstore.Log, upstreamMs, overheadMs float64) map[string]*logstore.Log {
 	t.Helper()
 	plugin := &LoggerPlugin{
-		live:       livestoretest.Loaded(t),
-		logger:     testLogger{},
-		writeQueue: make(chan *writeQueueEntry, len(entries)),
+		live:         livestoretest.Loaded(t),
+		logger:       testLogger{},
+		writeQueue:   make(chan *writeQueueEntry, len(entries)),
+		writerConfig: (&logstore.WriterConfig{}).WithDefaults(),
 	}
 	traceID := "trace-overhead-order"
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -3908,7 +3921,7 @@ func TestInject_OverheadTieBrokenByID(t *testing.T) {
 // upstream, the first row reaches back to the request start, the last row reaches the
 // request end, and upstream spent between the rows (a tool call) lands on neither.
 func TestInject_SequentialAttemptsEachCarryOwnLatency(t *testing.T) {
-	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2), writerConfig: (&logstore.WriterConfig{}).WithDefaults()}
 	traceID := "trace-agent-turns"
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
@@ -4482,7 +4495,7 @@ func TestUpdateLogEntryPerRequestOverrideEnablesContent(t *testing.T) {
 	}
 
 	// Explicitly pass true — simulates the per-request ctx override enabling content logging
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, true); err != nil {
+	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", 0, nil, "", update, true); err != nil {
 		t.Fatalf("updateLogEntry() error = %v", err)
 	}
 
@@ -4525,7 +4538,7 @@ func TestUpdateLogEntryPerRequestOverrideDisablesContent(t *testing.T) {
 	}
 
 	// Explicitly pass false — simulates x-bf-disable-content-logging: true on this request
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, false); err != nil {
+	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", 0, nil, "", update, false); err != nil {
 		t.Fatalf("updateLogEntry() error = %v", err)
 	}
 

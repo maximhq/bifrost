@@ -2537,3 +2537,43 @@ func TestAccountingLogIDsAreStable(t *testing.T) {
 	assert.Equal(t, "64b947bf-9184-5546-8d45-a0c2c809759a", AccountingLogID(ProviderJobKindVideo, schemas.OpenAI, "job-1"))
 	assert.Equal(t, "078f8d89-c32e-59ac-b273-6cf8900fb93f", AccountingLogID(ProviderJobKindInteraction, schemas.OpenAI, "job-1"))
 }
+
+// A settled job's report carries the prompt cache read count of its aggregate
+// usage and of each model's share, beside the gross token count that already
+// includes them; usage without read detail reports zero reads.
+func TestUsageReportCarriesCachedReadTokens(t *testing.T) {
+	cost := 0.5
+	out := &Outcome{
+		Usage: schemas.BifrostLLMUsage{
+			PromptTokens: 900, CompletionTokens: 100, TotalTokens: 1000,
+			PromptTokensDetails: &schemas.ChatPromptTokensDetails{CachedReadTokens: 600},
+		},
+		ModelBreakdowns: map[string]schemas.BatchModelBreakdown{
+			"gpt-4o": {Model: "gpt-4o", Cost: &cost, Usage: schemas.BifrostLLMUsage{
+				TotalTokens: 700, PromptTokensDetails: &schemas.ChatPromptTokensDetails{CachedReadTokens: 600},
+			}},
+			"gpt-5": {Model: "gpt-5", Usage: schemas.BifrostLLMUsage{TotalTokens: 300}},
+		},
+	}
+	report := usageReportFor(schemas.OpenAI, &logstore.Log{ID: "log-1", TotalTokens: 1000}, out)
+	if report.TokensUsed != 1000 || report.CachedReadTokens != 600 {
+		t.Fatalf("aggregate: got tokens %d reads %d, want 1000 and 600", report.TokensUsed, report.CachedReadTokens)
+	}
+	want := []ModelUsage{
+		{Model: "gpt-4o", Cost: 0.5, TokensUsed: 700, CachedReadTokens: 600},
+		{Model: "gpt-5", TokensUsed: 300},
+	}
+	if len(report.ModelUsage) != len(want) {
+		t.Fatalf("model usage: got %+v, want %+v", report.ModelUsage, want)
+	}
+	for i := range want {
+		if report.ModelUsage[i] != want[i] {
+			t.Fatalf("model usage %d: got %+v, want %+v", i, report.ModelUsage[i], want[i])
+		}
+	}
+
+	bare := usageReportFor(schemas.OpenAI, &logstore.Log{ID: "log-2", TotalTokens: 50}, &Outcome{Usage: schemas.BifrostLLMUsage{TotalTokens: 50}})
+	if bare.CachedReadTokens != 0 || bare.TokensUsed != 50 {
+		t.Fatalf("no read detail: got tokens %d reads %d, want 50 and 0", bare.TokensUsed, bare.CachedReadTokens)
+	}
+}

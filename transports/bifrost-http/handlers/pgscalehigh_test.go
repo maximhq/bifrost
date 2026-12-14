@@ -357,6 +357,11 @@ type reloadCountingGovernanceManager struct {
 	batchErr        error
 }
 
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (*reloadCountingGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
+}
+
 // ReloadVirtualKeys records the batch and returns batchErr.
 func (m *reloadCountingGovernanceManager) ReloadVirtualKeys(_ context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	if m.batchErr != nil {

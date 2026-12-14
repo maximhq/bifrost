@@ -326,13 +326,15 @@ func (h *OAuthHandler) discoverAfterOAuthSignIn(parent context.Context, completi
 	}
 	ctx, cancel := context.WithTimeout(parent, signInDiscoveryTimeout)
 	defer cancel()
-	config, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, completion.MCPClientID)
-	if err != nil || config == nil {
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, completion.MCPClientID)
+	if err != nil || row == nil {
 		if err != nil {
 			logger.Warn("[oauth] failed to load MCP client %s to discover after a per-user sign-in: %v", completion.MCPClientID, err)
 		}
 		return ""
 	}
+	stored := configstore.MCPClientConfigFromTable(row)
+	config := &stored
 	mode, identity := completion.AuthMode, completion.Identity
 	if !keepsSignInDiscovery(config, mode, identity) {
 		return ""

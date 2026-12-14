@@ -435,7 +435,7 @@ func TestRangeLimitStatesHandOverSharedState(t *testing.T) {
 	for i := 0; i < 600; i++ {
 		f.h.putBudget(buildBudgetWithUsage(fmt.Sprintf("extra-%03d", i), 100, 1, "24h"))
 	}
-	usage := f.store.GetGovernanceUsageData(ctx)
+	usageBudgets, usageRateLimits := f.store.GetGovernanceUsageData(ctx)
 
 	var budgetIDs []string
 	f.store.RangeBudgetStates(func(id string, settings *configstoreTables.TableBudget, st *LimitState) bool {
@@ -443,12 +443,12 @@ func TestRangeLimitStatesHandOverSharedState(t *testing.T) {
 		require.True(t, ok)
 		require.Same(t, stored, st, "the stored state, not a copy")
 		require.Equal(t, id, settings.ID)
-		require.Equal(t, *usage.Budgets[id], BudgetView(settings, st), "the view a range builds equals the row the usage data assembles")
+		require.Equal(t, *usageBudgets[id], BudgetView(settings, st), "the view a range builds equals the row the usage data assembles")
 		budgetIDs = append(budgetIDs, id)
 		return true
 	})
-	wantBudgets := make([]string, 0, len(usage.Budgets))
-	for id := range usage.Budgets {
+	wantBudgets := make([]string, 0, len(usageBudgets))
+	for id := range usageBudgets {
 		wantBudgets = append(wantBudgets, id)
 	}
 	assert.ElementsMatch(t, wantBudgets, budgetIDs)
@@ -462,8 +462,8 @@ func TestRangeLimitStatesHandOverSharedState(t *testing.T) {
 		rateLimitIDs = append(rateLimitIDs, id)
 		return true
 	})
-	wantRateLimits := make([]string, 0, len(usage.RateLimits))
-	for id := range usage.RateLimits {
+	wantRateLimits := make([]string, 0, len(usageRateLimits))
+	for id := range usageRateLimits {
 		wantRateLimits = append(wantRateLimits, id)
 	}
 	assert.ElementsMatch(t, wantRateLimits, rateLimitIDs)

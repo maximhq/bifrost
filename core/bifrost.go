@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -1095,7 +1096,7 @@ func (bifrost *Bifrost) ChatCompletionRequest(ctx *schemas.BifrostContext, req *
 	}
 
 	// Check if we should enter agent mode.
-	if bifrost.MCPManager != nil {
+	if bifrost.MCPManager != nil && req.SafeguardStage == 0 {
 		return bifrost.MCPManager.CheckAndExecuteAgentForChatRequest(
 			ctx,
 			req,
@@ -6286,7 +6287,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 
 // continueOnServedRoute sends a later turn of an MCP agent loop to the provider/model that
 // served the loop's first turn. Routing already ran for this request on turn 1, so the
-// PreRequestHooks (routing rules, load balancing, catalog resolution) and session routing are
+// PreRequestHooks (model routers, load balancing, catalog resolution) and session routing are
 // not run again and no fallback chain is tried: re-running them would route the rewritten
 // model a second time, and a primary that turn 1 fell back from would be retried, failing or
 // answering from a different model mid-conversation. Key pins committed on turn 1 are still on
@@ -6582,7 +6583,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 
 	// Add MCP tools to request if MCP is configured and requested.
 	// Timed as "miscellaneous": the tool-definition merge sits on no other span.
-	if bifrost.MCPManager != nil {
+	if bifrost.MCPManager != nil && req.SafeguardStage() == 0 {
 		mcpSpan := bifrost.startCoreSpan(ctx, "miscellaneous")
 		req = bifrost.MCPManager.AddToolsToRequest(ctx, req)
 		bifrost.endCoreSpan(mcpSpan)
@@ -8128,10 +8129,10 @@ func executeRequestWithRetries[T any](
 
 // clearAnthropicPassthroughForNonNativeProvider disables Anthropic raw-body passthrough when a
 // request from the Anthropic-format integration resolves to a provider/model pair that doesn't
-// speak the Anthropic Messages API natively (e.g. Bedrock, or a routing rule that retargets a
+// speak the Anthropic Messages API natively (e.g. Bedrock, or a model router that retargets a
 // Claude Code request to an OpenAI-family model on Bedrock Mantle), forcing that provider to
 // convert the request itself. Gated on the final resolved provider and model so it fires
-// regardless of how either was picked (prefix, catalog, key alias, governance, routing rule)
+// regardless of how either was picked (prefix, catalog, key alias, governance, model router)
 // and re-runs per attempt for fallbacks. No-op for Anthropic and for non-Anthropic integrations.
 //
 // Vertex, Azure and Bedrock Mantle are multi-family: they serve Anthropic Messages for Claude and
@@ -8287,9 +8288,9 @@ func restoreGenAIPassthrough(ctx *schemas.BifrostContext) {
 // schema. The raw body would forward output_config.format verbatim and the provider answers 400
 // "output_config.format: Extra inputs are not permitted"; typed conversion instead rewrites the
 // schema into the synthetic bf_so_* tool these providers do accept. Gated on the final resolved
-// provider so it fires however that was picked (prefix, key alias, governance, routing rule) and
+// provider so it fires however that was picked (prefix, key alias, governance, model router) and
 // re-runs per attempt for fallbacks — the ingress guard in the Anthropic integration only sees a
-// provider the caller spelled out in the model string, so an alias or routing rule hides it.
+// provider the caller spelled out in the model string, so an alias or model router hides it.
 func clearAnthropicPassthroughForUnsupportedStructuredOutput(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, req *schemas.BifrostRequest) {
 	if integrationType, _ := ctx.Value(schemas.BifrostContextKeyIntegrationType).(string); integrationType != "anthropic" {
 		return
@@ -8472,10 +8473,13 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		bifrost.endCoreSpan(workerSetupSpan)
 
 		// Before key acquisition, so a refused route never touches a key or the upstream.
-		if config.Passthrough != nil && (req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest) &&
-			!passthroughRouteAllowed(config.Passthrough, req.BifrostRequest.PassthroughRequest) {
-			bifrost.sendWorkerError(req, newPassthroughRouteNotAllowedError(provider.GetProviderKey(), req.RequestType, req.BifrostRequest.PassthroughRequest))
-			continue
+		// Without a policy, a virtual-key caller on a built-in provider reaches only the
+		// inference routes of the resolved base type.
+		if req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest {
+			if refusal := passthroughGateError(req.Context, provider.GetProviderKey(), config, baseProvider, req.RequestType, req.BifrostRequest.PassthroughRequest); refusal != nil {
+				bifrost.sendWorkerError(req, *refusal)
+				continue
+			}
 		}
 
 		var keys []schemas.Key
@@ -8533,13 +8537,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// Determine if this is a multi-key batch/file/container operation
 				// BatchCreate, FileUpload and ContainerCreate pick one key; other batch/file/container ops, video listing, and calls addressing a stored response, container or video by id, get every key
 				isMultiKeyBatchOp := isBatchRequestType(req.RequestType) && req.RequestType != schemas.BatchCreateRequest
-				isMultiKeyFileOp := isFileRequestType(req.RequestType) && req.RequestType != schemas.FileUploadRequest
-				isMultiKeyContainerOp := isContainerRequestType(req.RequestType) && req.RequestType != schemas.ContainerCreateRequest && req.RequestType != schemas.ContainerFileCreateRequest
-				isMultiKeyCachedContentOp := isCachedContentRequestType(req.RequestType) && req.RequestType != schemas.CachedContentCreateRequest
 				isKeyScopedLookupOp := isKeyScopedLookupRequest(&req.BifrostRequest)
 				isMultiKeyVideoListOp := req.RequestType == schemas.VideoListRequest
 
-				if isMultiKeyBatchOp || isMultiKeyFileOp || isMultiKeyContainerOp || isMultiKeyCachedContentOp || isKeyScopedLookupOp || isMultiKeyVideoListOp {
+				if passesKeyListToProvider(req.RequestType) || isKeyScopedLookupOp || isMultiKeyVideoListOp {
 					var modelPtr *string
 					if model != "" {
 						modelPtr = &model
@@ -8604,6 +8605,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						bifrost.sendWorkerError(req, *placeErr)
 						continue
 					}
+					supportedKeys = narrowCallerStorageKeys(req.Context, provider, &req.BifrostRequest, supportedKeys)
 
 					if len(supportedKeys) == 0 {
 						// SkipKeySelection path — keyProvider stays nil, zero Key is used.
@@ -8640,6 +8642,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					}
 				}
 			}
+		} else if passesKeyListToProvider(req.RequestType) {
+			// A keyless provider builds no pool, but these operations loop over the key list and
+			// an empty one makes no call: give them the single zero key inference already runs with.
+			keys = []schemas.Key{{}}
 		}
 
 		originalModelRequested := model
@@ -9347,6 +9353,16 @@ func chatParamsWithoutResponsesEquivalent(p *schemas.ChatParameters) []string {
 }
 
 func prepareResponsesRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.Provider, key schemas.Key, r *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
+	if r != nil && r.GatewaySafeguardReview && !anthropic.SupportsNativeSafeguards(ctx, provider.GetProviderKey(), r.Model) {
+		// The gateway reviews this attempt instead of the provider.
+		if r.Params != nil {
+			copyReq, params := *r, *r.Params
+			params.ExtraParams = maps.Clone(params.ExtraParams)
+			delete(params.ExtraParams, "safeguards")
+			copyReq.Params = &params
+			r = &copyReq
+		}
+	}
 	r = restoreResponsesBillingHeader(ctx, provider.GetProviderKey(), r)
 	r = promptCacheResponsesRequest(ctx, config, provider.GetProviderKey(), r)
 	if r == nil {
@@ -10068,6 +10084,10 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		if bifrostError != nil {
 			return nil, bifrostError
 		}
+		if fileContentResponse == nil {
+			// Every caller reads the content of a successful response.
+			return nil, providerUtils.NewBifrostOperationError("provider returned no file content", nil)
+		}
 		response.FileContentResponse = fileContentResponse
 	case schemas.LiveContentRequest:
 		live, ok := provider.(schemas.LiveProvider)
@@ -10382,12 +10402,12 @@ func (p *PluginPipeline) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sc
 	}
 	ctx.UnblockRestrictedWrites()
 
-	// Commit the routing-rule key pin. A matched routing rule writes the pinned key ID to the
+	// Commit the routing key pin. A model router target that names a key writes the pinned key ID to the
 	// non-reserved BifrostContextKeyRoutingPinnedAPIKeyID during the blocked phase above — a
 	// direct write to the reserved BifrostContextKeyAPIKeyID would have been silently dropped.
 	// Core is the sole writer of the reserved key, so normalize the routing pin into it here,
 	// after unblocking, so key selection reads a single canonical pin. A non-empty routing pin
-	// overrides a caller-supplied pin: the routing rule is authoritative server-side policy and
+	// overrides a caller-supplied pin: the router is authoritative server-side policy and
 	// has typically already rewritten provider/model for this request.
 	if pin, ok := ctx.Value(schemas.BifrostContextKeyRoutingPinnedAPIKeyID).(string); ok {
 		if pin = strings.TrimSpace(pin); pin != "" {
@@ -12018,6 +12038,25 @@ func narrowContinuationKeys(ctx *schemas.BifrostContext, provider schemas.Provid
 		return keys, nil
 	}
 	return placer.ContinuationKeys(ctx, req.ResponsesRequest, keys)
+}
+
+// narrowCallerStorageKeys keeps the keys that allow every storage location a restricted caller
+// names, so the answer does not depend on the pick. A pin, or a pool no key of which allows it, is
+// left for the provider to refuse; a dropped session key rebinds the session. Cost: one ctx read.
+func narrowCallerStorageKeys(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostRequest, keys []schemas.Key) []schemas.Key {
+	if len(keys) < 2 || !schemas.RestrictsCallerStorageLocations(ctx) {
+		return keys
+	}
+	checker, ok := provider.(interface {
+		CallerStorageKeys(ctx *schemas.BifrostContext, request *schemas.BifrostRequest, keys []schemas.Key) []schemas.Key
+	})
+	if !ok {
+		return keys
+	}
+	if allowed := checker.CallerStorageKeys(ctx, req, keys); len(allowed) > 0 {
+		return allowed
+	}
+	return keys
 }
 
 // keySupportsModel reports whether a key's allow list, deny list and vLLM served model admit model.

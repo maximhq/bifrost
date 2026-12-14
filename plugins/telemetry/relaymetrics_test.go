@@ -16,7 +16,7 @@ import (
 // its cost with the relay, HTTP and governance labels, that a failure carries its error type, and
 // that spans of other kinds or without a relay name are ignored.
 func TestRelayMetricsFromTrace(t *testing.T) {
-	p := newTestPlugin(t)
+	p := newKeyLabelPlugin(t)
 	start := time.Now()
 	trace := &schemas.Trace{Spans: []*schemas.Span{
 		{Kind: schemas.SpanKindRelay, Status: schemas.SpanStatusOk, StartTime: start, EndTime: start.Add(250 * time.Millisecond), Attributes: map[string]any{

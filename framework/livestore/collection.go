@@ -453,7 +453,7 @@ func (c *Collection[T]) Load(ctx context.Context, id string) (*T, bool, error) {
 		// The row is read as Refresh reads it, under its record lock and with its ChildOf children,
 		// so a record loaded on a miss carries the same relationships as one a refresh brought in.
 		// A row that is not there leaves nothing to publish.
-		err := s.Refresh(ctx, []Ref{{Kind: c.kind, ID: id}}, RetryMissing(0, 0))
+		err := s.Refresh(ctx, []Ref{{Kind: c.kind, ID: id}}, KeepMissing())
 		var missing *MissingError
 		if errors.As(err, &missing) {
 			return nil

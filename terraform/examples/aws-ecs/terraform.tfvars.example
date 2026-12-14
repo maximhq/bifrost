@@ -5,7 +5,7 @@
 # =============================================================================
 
 region      = "us-east-1"
-image_tag   = "latest"
+# image_tag   = "v2.8.0"  # a release tag (github.com/maximhq/bifrost/releases); unset runs latest
 name_prefix = "bifrost"
 
 # -----------------------------------------------------------------------------

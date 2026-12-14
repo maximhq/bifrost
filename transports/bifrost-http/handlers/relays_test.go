@@ -205,7 +205,7 @@ func TestRelaysHandlerReloadsGrantedKeysOnDelete(t *testing.T) {
 	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), recorder)
 	require.NoError(t, err)
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
-	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
+	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
 	del := pteRequest("DELETE", "", "tavily")
 	h.delete(del)
 	assert.Equal(t, fasthttp.StatusNoContent, del.Response.StatusCode())
@@ -225,7 +225,7 @@ func TestRelaysHandlerDeleteAnswers500WhenGrantedKeysCannotReload(t *testing.T) 
 	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), recorder)
 	require.NoError(t, err)
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
-	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
+	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
 	del := pteRequest("DELETE", "", "tavily")
 	h.delete(del)
 	assert.Equal(t, fasthttp.StatusInternalServerError, del.Response.StatusCode())
@@ -587,9 +587,6 @@ func relayLogsGet(query string) *fasthttp.RequestCtx {
 type fakeRelayRedactedKeys struct{ existing []string }
 
 func (f fakeRelayRedactedKeys) GetAllRedactedKeys(context.Context, []string) []schemas.Key {
-	return nil
-}
-func (f fakeRelayRedactedKeys) GetAllRedactedRoutingRules(context.Context, []string) []tables.TableRoutingRule {
 	return nil
 }
 func (f fakeRelayRedactedKeys) GetAllRedactedVirtualKeys(_ context.Context, ids []string) []tables.TableVirtualKey {

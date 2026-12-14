@@ -280,12 +280,12 @@ func (s *BifrostHTTPServer) updateKeyStatus(
 		}
 	}
 	// Records are never changed in place: re-read the changed rows so memory holds them as written.
-	// This runs in the background, with no caller to report to, so the read retries as a peer's
-	// does and a failure is logged.
+	// This runs in the background, with no caller to report to, so a failure after the retries is
+	// logged.
 	if len(changed) == 0 {
 		return
 	}
-	if err := s.Config.LiveStore.Refresh(ctx, changed, lib.DBLookupRetry()...); err != nil {
+	if err := s.Config.LiveStore.Refresh(ctx, changed, lib.RefreshRetry()...); err != nil {
 		logger.Error("failed to refresh %d keys or providers after status updates: %v", len(changed), err)
 	}
 }

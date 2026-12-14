@@ -120,7 +120,7 @@ func failDiscoveryWrites(t testing.TB, cfg *lib.Config, store configstore.Config
 func createSignInClient(t *testing.T, store configstore.ConfigStore, client *schemas.MCPClientConfig, perUser bool) {
 	t.Helper()
 	client.PerUserDiscovery = schemas.Ptr(perUser)
-	require.NoError(t, store.CreateMCPClientConfig(context.Background(), client))
+	require.NoError(t, store.CreateMCPClientConfig(context.Background(), client, nil))
 }
 
 // createOAuthConfig stores the OAuth config "oauth-notes", whose token endpoint

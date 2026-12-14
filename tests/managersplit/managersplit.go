@@ -60,7 +60,7 @@ func (f Finding) String() string {
 // method writes.
 var (
 	storeReadPrefixes = []string{"Get", "List", "Count", "Find", "Exists", "Has", "Is", "Search"}
-	storeReadNames    = []string{"Close", "DB", "ExecuteTransaction", "MCPEndpointSlugTaken", "Ping", "RefreshConnectionPool", "RetryOnNotFound", "RunMigration", "ScopedDB", "TryAcquireLock"}
+	storeReadNames    = []string{"Close", "DB", "ExecuteTransaction", "MCPEndpointSlugTaken", "Ping", "RefreshConnectionPool", "RunMigration", "ScopedDB", "TryAcquireLock"}
 )
 
 // ParseDir parses the non-test Go files of one package directory.

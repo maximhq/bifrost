@@ -44,13 +44,13 @@ func TestBuildSpanAttrs_TypedMatchesAttributeMap(t *testing.T) {
 	enrichment := &schemas.SpanEnrichment{
 		VirtualKeyID: "vk-1", VirtualKeyName: "vk-name",
 		SelectedKeyID: "sk-1", SelectedKeyName: "sk-name",
-		RoutingRuleID: "rr-1", RoutingRuleName: "rule one",
+		ModelRouterID: "mr-1", ModelRouterName: "router one",
 		TeamIDs: []string{"t1", "t2"}, TeamNames: []string{"team one", "team two"},
 		CustomerID: "c1", CustomerName: "cust one",
 		BusinessUnitIDs: []string{"bu1"}, BusinessUnitNames: []string{"bu one"},
 		ProjectID: "p1", ProjectName: "proj one",
 		App:                "Claude Code",
-		RoutingEnginesUsed: []string{"routing-rule", "governance"},
+		RoutingEnginesUsed: []string{"model-router", "governance"},
 		ComplexityTier:     "COMPLEX", ComplexityMechanism: "semantic",
 		FallbackIndex: &fallbackIdx,
 	}
@@ -65,7 +65,7 @@ func TestBuildSpanAttrs_TypedMatchesAttributeMap(t *testing.T) {
 	mapSpan.Attributes[schemas.AttrLegacyRequestType] = "chat_completion"
 	// Written by the tracer post-response, not by ApplyToSpan.
 	mapSpan.Attributes[schemas.AttrBifrostAlias] = "my-alias"
-	mapSpan.Attributes[schemas.AttrBifrostRoutingEngineUsed] = "routing-rule,governance"
+	mapSpan.Attributes[schemas.AttrBifrostRoutingEngineUsed] = "model-router,governance"
 	mapSpan.Attributes[schemas.AttrBifrostComplexityTier] = "COMPLEX"
 	mapSpan.Attributes[schemas.AttrBifrostComplexityMechanism] = "semantic"
 
@@ -146,9 +146,9 @@ func TestMetricLabelsCarryDerivedDimensions(t *testing.T) {
 	want := map[string]string{
 		"app":                  app,
 		"alias":                "my-alias",
-		"routing_engine_used":  "routing-rule,governance",
-		"routing_rule_id":      "rr-1",
-		"routing_rule_name":    "rule one",
+		"routing_engine_used":  "model-router,governance",
+		"model_router_id":      "mr-1",
+		"model_router_name":    "router one",
 		"complexity_tier":      "COMPLEX",
 		"complexity_mechanism": "semantic",
 	}
@@ -158,9 +158,9 @@ func TestMetricLabelsCarryDerivedDimensions(t *testing.T) {
 		Attributes: map[string]any{},
 		Enrichment: &schemas.SpanEnrichment{
 			App:                 app,
-			RoutingRuleID:       "rr-1",
-			RoutingRuleName:     "rule one",
-			RoutingEnginesUsed:  []string{"routing-rule", "governance"},
+			ModelRouterID:       "mr-1",
+			ModelRouterName:     "router one",
+			RoutingEnginesUsed:  []string{"model-router", "governance"},
 			ComplexityTier:      "COMPLEX",
 			ComplexityMechanism: "semantic",
 		},
@@ -169,9 +169,9 @@ func TestMetricLabelsCarryDerivedDimensions(t *testing.T) {
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyUserAgent, ua)
-	ctx.SetValue(schemas.BifrostContextKeyGovernanceRoutingRuleID, "rr-1")
-	ctx.SetValue(schemas.BifrostContextKeyGovernanceRoutingRuleName, "rule one")
-	ctx.SetValue(schemas.BifrostContextKeyRoutingEnginesUsed, []string{"routing-rule", "governance"})
+	ctx.SetValue(schemas.BifrostContextKeyModelRouterID, "mr-1")
+	ctx.SetValue(schemas.BifrostContextKeyModelRouterName, "router one")
+	ctx.SetValue(schemas.BifrostContextKeyRoutingEnginesUsed, []string{"model-router", "governance"})
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceComplexityTier, "COMPLEX")
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceComplexityMechanism, "semantic")
 	resp := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}
