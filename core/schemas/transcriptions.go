@@ -19,9 +19,10 @@ type BifrostTranscriptionResponse struct {
 	Duration         *float64                       `json:"duration,omitempty"` // Duration in seconds
 	Language         *string                        `json:"language,omitempty"` // e.g., "english"
 	LogProbs         []TranscriptionLogProb         `json:"logprobs,omitempty"`
-	Segments         []TranscriptionSegment         `json:"segments,omitempty"` // Verbose-json style segments
-	DiarizedSegments []TranscriptionDiarizedSegment `json:"-"`                  // Diarized-json style segments (response_format=diarized_json); see MarshalJSON
-	Task             *string                        `json:"task,omitempty"`     // e.g., "transcribe"
+	Segments         []TranscriptionSegment         `json:"segments,omitempty"`  // Verbose-json style segments
+	DiarizedSegments []TranscriptionDiarizedSegment `json:"-"`                   // Diarized-json style segments (response_format=diarized_json); see MarshalJSON
+	Task             *string                        `json:"task,omitempty"`      // e.g., "transcribe"
+	Truncated        bool                           `json:"truncated,omitempty"` // The provider reached its output limit and returned a partial transcript.
 	Text             string                         `json:"text"`
 	Usage            *TranscriptionUsage            `json:"usage,omitempty"`
 	Words            []TranscriptionWord            `json:"words,omitempty"`

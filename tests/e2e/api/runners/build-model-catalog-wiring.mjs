@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // Generate the model-catalog wiring Postman collection.
 //
-// Each scenario stands up an isolated, run-namespaced custom provider backed by
-// a real upstream (OpenAI, Anthropic, or Gemini), drives provider/key mutations
+// Each scenario creates a provider on a clean gateway, drives provider/key mutations
 // through the management API, and asserts the catalog read endpoints reflect
 // each mutation. The live-model cache is populated asynchronously by the key
 // hooks, so every post-mutation catalog read polls with exponential backoff; an
@@ -18,11 +17,14 @@ import {
   events,
   request,
   item,
+  providerStem,
   folderPrerequest,
   pollPrerequest,
   pollTest,
   singleTest,
   mutationTest,
+  nativeProviderCreateEvents,
+  skipUnownedProvider,
   cleanupTest,
   buildCollection,
   writeCollection,
@@ -32,15 +34,21 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_OUT = join(HERE, "..", "collections", "bifrost-model-catalog-wiring.postman_collection.json");
 
-// Each entry generates every per-provider scenario against a custom provider
-// whose base_provider_type is `type`. Key values use Bifrost's `env.<NAME>`
+// Each entry runs the applicable catalog scenarios. A standard-only provider uses its native name.
+// Custom providers use `type` as their base_provider_type. Key values use Bifrost's `env.<NAME>`
 // resolution: the credential is read from the Bifrost process env at request
 // time, so the collection carries no secret and the runner injects nothing.
 // base_url is omitted — the base provider type's default applies.
+const GNANI = {
+  type: "gnani", keyEnv: "GNANI_API_KEY", modelA: "evon-v3.5", inferenceModel: "evon-v3.5",
+  catalogSiblings: ["prisma-v2.5", "prisma-v3.0"],
+  standardOnly: true, requiredVars: ["gnaniConfigured"], hasBaseModel: false,
+};
 const PROVIDERS = [
   { type: "openai", keyEnv: "OPENAI_API_KEY", modelA: "gpt-4o", modelB: "gpt-4o-mini", inferenceModel: "gpt-4o-mini" },
   { type: "anthropic", keyEnv: "ANTHROPIC_API_KEY", modelA: "claude-sonnet-4-5", modelB: "claude-haiku-4-5", inferenceModel: "claude-haiku-4-5" },
   { type: "gemini", keyEnv: "GEMINI_API_KEY", modelA: "gemini-2.5-flash", modelB: "gemini-2.5-flash-lite", inferenceModel: "gemini-2.5-flash-lite" },
+  GNANI,
 ];
 
 // --------------------------------------------------------------------------- //
@@ -74,16 +82,14 @@ const keyId = (sid, kid) => `${sid}-${kid}-{{run_id}}`;
 // Updates resend this same name: a PUT with no name clears it to "", and empty
 // names collide with each other across providers (names are globally unique).
 const keyName = (sid, kid) => `catwiring-mc-${sid}-${kid}-{{run_id}}`;
-const providerSeg = (sid) => `catwiring-${sid}-{{run_id}}`;
-const jsProviderName = (sid) => `'catwiring-${sid}-' + pm.variables.get('run_id')`;
 
 // --------------------------------------------------------------------------- //
 // Assertion line builders
 // --------------------------------------------------------------------------- //
 
-function listModelsAssertLines(sid, { subset = [], superset = [], absent = [], absentVars = [], empty = false, nonEmpty = false }) {
+function listModelsAssertLines(providerName, { subset = [], superset = [], absent = [], absentVars = [], empty = false, nonEmpty = false }, exact) {
   return [
-    `var providerName = ${jsProviderName(sid)};`,
+    `var providerName = ${providerName};`,
     `var expectSubset = ${JSON.stringify(subset)};`,
     `var expectSuperset = ${JSON.stringify(superset)};`,
     `var expectAbsent = ${JSON.stringify(absent)};`,
@@ -92,11 +98,14 @@ function listModelsAssertLines(sid, { subset = [], superset = [], absent = [], a
     `var expectNonEmpty = ${nonEmpty ? "true" : "false"};`,
     "if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
     "var body = pm.response.json();",
-    "var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
-    "  .map(function (m) { return m.name; });",
+    "if (!Array.isArray(body.models)) { throw new Error('expected a models array'); }",
+    "if (body.models.some(function (m) { return !m || m.provider !== providerName; })) { throw new Error('unexpected provider in model list'); }",
+    "var names = body.models.map(function (m) { return m.name; });",
+    ...(exact ? ["if (names.length !== expectSubset.length + expectSuperset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }"] : []),
     "if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
     "if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
     "expectSubset.concat(expectSuperset).forEach(function (m) {",
+    ...(subset.concat(superset).some((m) => m.includes("{{")) ? ["  m = pm.variables.replaceIn(m);"] : []),
     "  if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
     "});",
     "expectAbsentVars.forEach(function (v) {",
@@ -105,15 +114,16 @@ function listModelsAssertLines(sid, { subset = [], superset = [], absent = [], a
     "  expectAbsent = expectAbsent.concat([captured]);",
     "});",
     "expectAbsent.forEach(function (m) {",
+    ...(absent.some((m) => m.includes("{{")) ? ["  m = pm.variables.replaceIn(m);"] : []),
     "  if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
     "});",
   ];
 }
 
 // Use a discovered model so the blacklist check survives upstream model retirements.
-function captureModelAssertLines(sid, varName) {
+function captureModelAssertLines(providerName, varName) {
   return [
-    `var providerName = ${jsProviderName(sid)};`,
+    `var providerName = ${providerName};`,
     "if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
     "var body = pm.response.json();",
     "var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
@@ -124,9 +134,9 @@ function captureModelAssertLines(sid, varName) {
   ];
 }
 
-function providersAssertLines(sid) {
+function providersAssertLines(providerName) {
   return [
-    `var providerName = ${jsProviderName(sid)};`,
+    `var providerName = ${providerName};`,
     "if (pm.response.code !== 200) { throw new Error('list providers status ' + pm.response.code); }",
     "var body = pm.response.json();",
     "var names = (body.providers || []).map(function (p) { return p.name; });",
@@ -144,13 +154,21 @@ function baseModelsAssertLines(target) {
   ];
 }
 
-function inferenceAssertLines(resolvedModel) {
+function inferenceAssertLines(resolvedModel, provider, expectedKey) {
   return [
     "if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
     "var body = pm.response.json();",
     "if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
+    ...(provider === GNANI ? [
+      "var route = (body.extra_fields || {}).routing_info || {};",
+      `var expectedKey = pm.variables.replaceIn(${JSON.stringify(expectedKey)});`,
+      "if (route.provider !== 'gnani' || route.key !== expectedKey) { throw new Error('unexpected alias provider or key'); }",
+      `if (!route.resolved_key_alias || route.resolved_key_alias.model_id !== ${JSON.stringify(resolvedModel)}) { throw new Error('unexpected alias target'); }`,
+    ] : []),
     "var used = body.model || '';",
-    `if (used.indexOf(${JSON.stringify(resolvedModel)}) < 0) { throw new Error('expected resolved model ${resolvedModel} in response.model=' + used); }`,
+    provider.standardOnly
+      ? `if (used !== ${JSON.stringify(resolvedModel)} && used !== ${JSON.stringify(provider.type + "/" + resolvedModel)}) { throw new Error('unexpected resolved model ' + used); }`
+      : `if (used.indexOf(${JSON.stringify(resolvedModel)}) < 0) { throw new Error('expected resolved model ${resolvedModel} in response.model=' + used); }`,
   ];
 }
 
@@ -161,34 +179,42 @@ function inferenceAssertLines(resolvedModel) {
 function expandScenario(sc) {
   const sid = sc.id;
   const provider = sc.provider;
-  const seg = providerSeg(sid);
+  // Gnani advertises a local inventory. Read immediately and retry only while a mutation propagates.
+  const beforePoll = (step) => pollPrerequest(provider === GNANI ? 0 : step.waitSeconds);
+  const stem = providerStem(`catwiring-${sid}`);
+  const seg = provider.standardOnly ? provider.type : `${stem}-{{run_id}}`;
+  const jsName = provider.standardOnly ? JSON.stringify(seg) : `'${stem}-' + pm.variables.get('run_id')`;
   const cleanupName = `cleanup: delete provider [${sid}]`;
+  const owner = "owns_provider_" + sid;
   const items = [];
   let counter = 0;
   let ordinal = 0;
   const nextId = (tag) => `catwiring-${sid}-${String(++counter).padStart(2, "0")}-${tag}`;
   const uniq = (label) => `${String(++ordinal).padStart(2, "0")}. ${label} [${sid}]`;
 
+  const guard = provider.standardOnly ? skipUnownedProvider(owner, cleanupName) : null;
   const addKey = (k) => {
     const name = uniq("add key " + k.id);
     return item(
       nextId("add-key"),
       name,
       request("POST", url(["api", "providers", seg, "keys"]), keyBody(k, sid, keyName(sid, k.id), provider.keyEnv)),
-      events(null, mutationTest(name, [200, 201], cleanupName))
+      events(guard, mutationTest(name, [200, 201], cleanupName))
     );
   };
 
   for (const step of sc.steps) {
     switch (step.type) {
       case "addProvider": {
-        const customProviderConfig = { base_provider_type: provider.type, is_key_less: !!step.keyless };
-        if (step.allowedRequests) customProviderConfig.allowed_requests = step.allowedRequests;
-        const body = { provider: seg, custom_provider_config: customProviderConfig };
+        const body = { provider: seg };
+        if (!provider.standardOnly) {
+          body.custom_provider_config = { base_provider_type: provider.type, is_key_less: !!step.keyless };
+          if (step.allowedRequests) body.custom_provider_config.allowed_requests = step.allowedRequests;
+        }
         if (step.baseUrl) body.network_config = { base_url: step.baseUrl };
         const name = uniq("add provider");
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
-          events(null, mutationTest(name, [200, 201], cleanupName))));
+          provider.standardOnly ? nativeProviderCreateEvents(name, cleanupName, owner) : events(null, mutationTest(name, [200, 201], cleanupName))));
         for (const k of step.keys || []) items.push(addKey(k));
         break;
       }
@@ -199,55 +225,71 @@ function expandScenario(sc) {
         const name = uniq("update key " + step.key.id);
         items.push(item(nextId("update-key"), name,
           request("PUT", url(["api", "providers", seg, "keys", keyId(sid, step.key.id)]), keyBody(step.key, sid, keyName(sid, step.key.id), provider.keyEnv)),
-          events(null, mutationTest(name, [200], cleanupName))));
+          events(guard, mutationTest(name, [200], cleanupName))));
         break;
       }
       case "deleteKey": {
         const name = uniq("delete key " + step.id);
         items.push(item(nextId("delete-key"), name,
           request("DELETE", url(["api", "providers", seg, "keys", keyId(sid, step.id)]), null),
-          events(null, mutationTest(name, [200, 204], cleanupName))));
+          events(guard, mutationTest(name, [200, 204], cleanupName))));
         break;
       }
       case "deleteProvider": {
         const name = uniq("delete provider");
         items.push(item(nextId("delete-provider"), name,
           request("DELETE", url(["api", "providers", seg]), null),
-          events(null, mutationTest(name, [200, 204], cleanupName))));
+          events(guard, [
+            ...mutationTest(name, [200, 204], cleanupName),
+            ...(provider.standardOnly ? [`if ([200, 204, 404].indexOf(pm.response.code) >= 0) { pm.collectionVariables.unset(${JSON.stringify(owner)}); }`] : []),
+          ])));
         break;
       }
       case "assertModels": {
         const name = uniq(step.label);
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "1000" }];
         items.push(item(nextId("assert-models"), name, request("GET", url(["api", "models"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(sid, step), cleanupName))));
+          events(beforePoll(step), pollTest(name, listModelsAssertLines(jsName, step, provider === GNANI), cleanupName))));
+        break;
+      }
+      case "assertProviderModels": {
+        const name = uniq(step.label);
+        const lines = [
+          "if (pm.response.code !== 200) { throw new Error('provider models status ' + pm.response.code + ' body ' + pm.response.text()); }",
+          "var models = pm.response.json().data.map(function (m) { return [m.id, m.alias ?? null]; });",
+          `var expected = ${JSON.stringify(step.expected)}.map(function (pair) { return [pm.variables.replaceIn(pair[0]), pair[1]]; });`,
+          "pm.expect(models).to.have.deep.members(expected);",
+        ];
+        items.push(item(nextId("assert-provider-models"), name,
+          request("GET", url(["v1", "models"], [{ key: "provider", value: seg }]), null),
+          events(null, singleTest(name, lines, cleanupName))));
         break;
       }
       case "captureModel": {
         const name = uniq(step.label);
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "2000" }];
         items.push(item(nextId("capture-model"), name, request("GET", url(["api", "models"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, captureModelAssertLines(sid, step.varName), cleanupName))));
+          events(beforePoll(step), pollTest(name, captureModelAssertLines(jsName, step.varName), cleanupName))));
         break;
       }
       case "assertModelDetails": {
         const name = uniq(step.label);
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "1000" }];
         items.push(item(nextId("assert-model-details"), name, request("GET", url(["api", "models", "details"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(sid, step), cleanupName))));
+          events(beforePoll(step), pollTest(name, listModelsAssertLines(jsName, step, provider === GNANI), cleanupName))));
         break;
       }
       case "assertProviders": {
         const name = uniq(step.label);
         items.push(item(nextId("assert-providers"), name, request("GET", url(["api", "providers"]), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, providersAssertLines(sid), cleanupName))));
+          events(beforePoll(step), pollTest(name, providersAssertLines(jsName), cleanupName))));
         break;
       }
       case "assertBaseModels": {
         const name = uniq(step.label);
         const query = [{ key: "query", value: step.model }, { key: "limit", value: "1000" }];
         items.push(item(nextId("assert-base-models"), name, request("GET", url(["api", "models", "base"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, baseModelsAssertLines(step.model), cleanupName))));
+          events(beforePoll(step), pollTest(name, baseModelsAssertLines(step.model), cleanupName))));
         break;
       }
       case "assertInference": {
@@ -260,7 +302,7 @@ function expandScenario(sc) {
         // Sent once: the catalog read before it already waited for the alias to be listed, and a
         // poll that re-sent the request would only prove the alias resolved once in several tries.
         items.push(item(nextId("assert-inference"), name, request("POST", url(["v1", "chat", "completions"]), body),
-          events(null, singleTest(name, inferenceAssertLines(step.expectResolved), cleanupName))));
+          events(null, singleTest(name, inferenceAssertLines(step.expectResolved, provider, keyName(sid, step.expectKeyId)), cleanupName))));
         break;
       }
       case "cleanup":
@@ -274,14 +316,14 @@ function expandScenario(sc) {
     `catwiring-${sid}-cleanup`,
     cleanupName,
     request("DELETE", url(["api", "providers", seg]), null),
-    events(null, cleanupTest(cleanupName))
+    events(provider.standardOnly ? skipUnownedProvider(owner) : null, cleanupTest(cleanupName))
   );
 
   return {
     name: sc.title,
     description: sc.description,
     item: [...items, { name: "Cleanup", item: [cleanupItem] }],
-    event: events(folderPrerequest([]), null),
+    event: events(folderPrerequest(sc.requiredVars || provider.requiredVars || []), null),
   };
 }
 
@@ -292,12 +334,21 @@ function expandScenario(sc) {
 function scenariosFor(provider) {
   const p = provider.type;
   const MODEL_A = provider.modelA;
-  const MODEL_B = provider.modelB;
+  // A second key can expose the same upstream model through its own alias when only one model is advertised.
+  const MODEL_B = provider.modelB || `catwiring-${p}-sibling-{{run_id}}`;
+  const secondModelKey = (id) => key({ id, models: [MODEL_B], aliases: provider.modelB ? {} : { [MODEL_B]: MODEL_A } });
   const INFERENCE_MODEL = provider.inferenceModel;
   const ALIAS = `catwiring-alias-${p}-{{run_id}}`;
   // Collection variable holding the live model captured for the blacklist
   // re-gate scenario; unique per provider so suites never cross-read.
   const BL_VAR = `bl_target_${p}`;
+
+  // The native catalog supplies the same key-gated names on both endpoints.
+  const catalogReads = (step) => {
+    const reads = [{ type: "assertModels", ...step }];
+    if (provider === GNANI) reads.push({ type: "assertModelDetails", ...step, waitSeconds: 0, label: "details: " + step.label });
+    return reads;
+  };
 
   return [
     {
@@ -307,7 +358,7 @@ function scenariosFor(provider) {
       steps: [
         { type: "addProvider" },
         { type: "addKey", key: key({ id: "k1", models: [MODEL_A] }) },
-        { type: "assertModels", subset: [MODEL_A], waitSeconds: 2, label: "key model appears in catalog" },
+        ...catalogReads({ subset: [MODEL_A], waitSeconds: 2, label: "key model appears in catalog" }),
         { type: "cleanup" },
       ],
     },
@@ -317,9 +368,9 @@ function scenariosFor(provider) {
       description: "Changing a key's allow-list invalidates the stale live entry and re-gates the surfaced models.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] })] },
-        { type: "assertModels", subset: [MODEL_A], waitSeconds: 2, label: "initial model gated in" },
-        { type: "updateKey", key: key({ id: "k1", models: [MODEL_B] }) },
-        { type: "assertModels", subset: [MODEL_B], absent: [MODEL_A], waitSeconds: 2, label: "new model gated in, old gated out" },
+        ...catalogReads({ subset: [MODEL_A], waitSeconds: 2, label: "initial model gated in" }),
+        { type: "updateKey", key: secondModelKey("k1") },
+        ...catalogReads({ subset: [MODEL_B], absent: [MODEL_A], waitSeconds: 2, label: "new model gated in, old gated out" }),
         { type: "cleanup" },
       ],
     },
@@ -332,8 +383,10 @@ function scenariosFor(provider) {
         { type: "assertModels", subset: [MODEL_A], waitSeconds: 2, label: "model present while enabled" },
         { type: "updateKey", key: key({ id: "k1", models: [MODEL_A], enabled: false }) },
         { type: "assertModels", absent: [MODEL_A], waitSeconds: 2, label: "model gone while disabled" },
+        { type: "assertModelDetails", empty: true, waitSeconds: 2, label: "details omit the disabled key" },
         { type: "updateKey", key: key({ id: "k1", models: [MODEL_A], enabled: true }) },
         { type: "assertModels", subset: [MODEL_A], waitSeconds: 2, label: "model returns when re-enabled" },
+        { type: "assertModelDetails", subset: [MODEL_A], waitSeconds: 2, label: "details restore the re-enabled key" },
         { type: "cleanup" },
       ],
     },
@@ -342,10 +395,10 @@ function scenariosFor(provider) {
       title: `Deleting one key leaves sibling models intact (${p})`,
       description: "With two keys gating distinct models, deleting one removes only its models; the sibling's survive.",
       steps: [
-        { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] }), key({ id: "k2", models: [MODEL_B] })] },
-        { type: "assertModels", superset: [MODEL_A, MODEL_B], waitSeconds: 2, label: "both keys' models present" },
+        { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] }), secondModelKey("k2")] },
+        ...catalogReads({ superset: [MODEL_A, MODEL_B], waitSeconds: 2, label: "both keys' models present" }),
         { type: "deleteKey", id: "k1" },
-        { type: "assertModels", subset: [MODEL_B], absent: [MODEL_A], waitSeconds: 2, label: "sibling model survives delete" },
+        ...catalogReads({ subset: [MODEL_B], absent: [MODEL_A], waitSeconds: 2, label: "sibling model survives delete" }),
         { type: "cleanup" },
       ],
     },
@@ -355,9 +408,9 @@ function scenariosFor(provider) {
       description: "Removing the provider drops all of its models from the catalog read endpoints.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] })] },
-        { type: "assertModels", subset: [MODEL_A], waitSeconds: 2, label: "model present before delete" },
+        ...catalogReads({ subset: [MODEL_A], waitSeconds: 2, label: "model present before delete" }),
         { type: "deleteProvider" },
-        { type: "assertModels", empty: true, waitSeconds: 1, label: "no models after provider delete" },
+        ...catalogReads({ empty: true, waitSeconds: 1, label: "no models after provider delete" }),
         { type: "cleanup" },
       ],
     },
@@ -367,23 +420,29 @@ function scenariosFor(provider) {
       description: "A key alias routes an inference request to the underlying wire model rather than being rejected.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [ALIAS, INFERENCE_MODEL], aliases: { [ALIAS]: INFERENCE_MODEL } })] },
-        { type: "assertModels", subset: [INFERENCE_MODEL], waitSeconds: 2, label: "aliased key model present" },
-        { type: "assertInference", requestModel: ALIAS, expectResolved: INFERENCE_MODEL, label: "alias resolves to underlying model" },
+        { type: "assertModels", subset: provider.standardOnly ? [ALIAS, INFERENCE_MODEL] : [INFERENCE_MODEL], waitSeconds: 2, label: "aliased key model present" },
+        { type: "assertInference", requestModel: ALIAS, expectResolved: INFERENCE_MODEL, expectKeyId: "k1", label: "alias resolves to underlying model" },
         { type: "cleanup" },
       ],
     },
     {
       id: `${p}-blacklist-regate`,
       title: `Blacklisting a model re-gates a wildcard catalog (${p})`,
-      description:
-        "A wildcard key surfaces the upstream's live model list; adding one of those models to the key's " +
+      description: provider.catalogSiblings
+        ? `Blacklisting ${MODEL_A} on the wildcard key removes it from both catalog endpoints. ` +
+          (provider.catalogSiblings.length ? `${provider.catalogSiblings.join(" and ")} remain available.` : "Both lists become empty.")
+        : "A wildcard key surfaces the upstream's live model list; adding one of those models to the key's " +
         "blacklist drops it from the catalog while the rest of the list stays. The target model is captured " +
         "from the live list at run time because some upstreams only report dated ids.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: ["*"] })] },
-        { type: "captureModel", varName: BL_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" },
-        { type: "updateKey", key: key({ id: "k1", models: ["*"], blacklisted: [`{{${BL_VAR}}}`] }) },
-        { type: "assertModels", absentVars: [BL_VAR], nonEmpty: true, waitSeconds: 2, label: "blacklisted model gated out, catalog still populated" },
+        ...(provider.catalogSiblings
+          ? catalogReads({ subset: [MODEL_A, ...provider.catalogSiblings], waitSeconds: 2, label: "wildcard catalog serves live models" })
+          : [{ type: "captureModel", varName: BL_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" }]),
+        { type: "updateKey", key: key({ id: "k1", models: ["*"], blacklisted: [provider.catalogSiblings ? MODEL_A : `{{${BL_VAR}}}`] }) },
+        ...catalogReads({ ...(provider.catalogSiblings
+          ? { subset: provider.catalogSiblings, absent: [MODEL_A] }
+          : { absentVars: [BL_VAR], nonEmpty: true }), waitSeconds: 2, label: provider.catalogSiblings ? "blacklist removes only its target" : "blacklisted model gated out, catalog still populated" }),
         { type: "cleanup" },
       ],
     },
@@ -392,8 +451,8 @@ function scenariosFor(provider) {
       title: `Catalog aggregates the union across enabled keys (${p})`,
       description: "Two keys gating distinct models both contribute: the catalog lists the union of their allow-lists.",
       steps: [
-        { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] }), key({ id: "k2", models: [MODEL_B] })] },
-        { type: "assertModels", superset: [MODEL_A, MODEL_B], waitSeconds: 2, label: "catalog lists union of both keys' models" },
+        { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] }), secondModelKey("k2")] },
+        ...catalogReads({ superset: [MODEL_A, MODEL_B], waitSeconds: 2, label: "catalog lists union of both keys' models" }),
         { type: "cleanup" },
       ],
     },
@@ -416,17 +475,41 @@ function scenariosFor(provider) {
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] })] },
         { type: "assertBaseModels", model: MODEL_A, waitSeconds: 1, label: "base name listed while key allows it" },
-        { type: "updateKey", key: key({ id: "k1", models: [MODEL_B] }) },
+        { type: "updateKey", key: secondModelKey("k1") },
         { type: "assertBaseModels", model: MODEL_A, waitSeconds: 1, label: "base name still listed after key change" },
         { type: "cleanup" },
       ],
     },
-  ].map((sc) => ({ ...sc, provider }));
+  ].filter((sc) => provider.hasBaseModel !== false || sc.id !== `${p}-base-models-stable`)
+    .map((sc) => ({ ...sc, provider }));
 }
 
 // Scenarios whose wiring is base-type independent run once instead of per
-// provider; they all use the first provider entry as an arbitrary base type.
+// provider. Gnani exercises the model list supplied by its native adapter.
+const GNANI_ALIAS = "catalog-{{run_id}}-evon";
+const GNANI_UNKNOWN = "catalog-{{run_id}}-unknown";
+const GNANI_ALIASES = { "regex:^catalog-{{run_id}}-(.+)$": "$1-V3.5" };
 const GLOBAL_SCENARIOS = [
+  {
+    id: "gnani-pattern-alias",
+    title: "Gnani lists concrete aliases for supported models",
+    description: "Create the native provider with a restricted key. Only the alias targeting Evon appears in its model list. Updating the key replaces the alias with the model itself.",
+    provider: GNANI,
+    steps: [
+      { type: "addProvider", keys: [key({ id: "k1", models: [GNANI_ALIAS, GNANI_UNKNOWN], aliases: GNANI_ALIASES })] },
+      { type: "assertModels", subset: [GNANI_ALIAS, GNANI_UNKNOWN], label: "management catalog includes the configured alias" },
+      { type: "assertModelDetails", subset: [GNANI_ALIAS, GNANI_UNKNOWN], absent: ["evon-v3.5"], label: "model details expose the alias before the key update" },
+      { type: "assertProviderModels", expected: [[`gnani/${GNANI_ALIAS}`, "evon-V3.5"]], label: "provider expands only the alias with a supported target" },
+      { type: "updateKey", key: key({ id: "k1", models: [GNANI_ALIAS, "evon-v3.5"], blacklisted: [GNANI_ALIAS], aliases: GNANI_ALIASES }) },
+      { type: "assertModels", subset: ["evon-v3.5"], absent: [GNANI_ALIAS, GNANI_UNKNOWN], label: "management catalog applies the changed key gate" },
+      { type: "assertModelDetails", subset: ["evon-v3.5"], absent: [GNANI_ALIAS, GNANI_UNKNOWN], label: "model details expose Evon and remove the blacklisted alias" },
+      { type: "assertProviderModels", expected: [["gnani/evon-v3.5", null]], label: "provider excludes the blacklisted alias" },
+      { type: "deleteProvider" },
+      { type: "assertModels", empty: true, label: "removing the provider clears its catalog entries" },
+      { type: "assertModelDetails", empty: true, label: "removing the provider clears its model details" },
+      { type: "cleanup" },
+    ],
+  },
   // A keyless custom provider is gate-unrestricted at request time but
   // contributes no rows to the catalog read: there is no live discovery
   // without keys, and datasheet rows are keyed by standard provider names only.
@@ -494,13 +577,14 @@ const collection = buildCollection({
   name: "Bifrost Model Catalog Wiring",
   description:
     "End-to-end wiring tests between the management API and the model catalog. Each scenario stands up " +
-    "an isolated, run-namespaced custom provider backed by a real upstream (OpenAI, Anthropic, or Gemini), " +
+    "a provider on a clean gateway, " +
     "mutates its providers/keys, and asserts the catalog read endpoints reflect each mutation. Reads that " +
     "depend on the asynchronously populated live-model cache poll with exponential backoff. " +
     "Machine-generated by runners/build-model-catalog-wiring.mjs — do not hand-edit.",
   expandedScenarios: SCENARIOS.map(expandScenario),
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
+  requireDisposableGateway: true,
 });
 
 writeCollection(resolveOutPath(DEFAULT_OUT), collection, SCENARIOS.map((s) => s.id));

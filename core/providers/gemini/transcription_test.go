@@ -78,3 +78,15 @@ func TestToGeminiTranscriptionRequest_ExtraParamsSurviveRetries(t *testing.T) {
 	assert.Contains(t, bifrostReq.Params.ExtraParams, "labels")
 	assert.Len(t, bifrostReq.Params.ExtraParams, 4)
 }
+
+func TestToGeminiTranscriptionResponseTruncation(t *testing.T) {
+	for _, truncated := range []bool{false, true} {
+		result := ToGeminiTranscriptionResponse(&schemas.BifrostTranscriptionResponse{Text: "speech", Truncated: truncated})
+		require.Equal(t, "speech", result.Candidates[0].Content.Parts[0].Text)
+		if truncated {
+			require.Equal(t, FinishReasonMaxTokens, result.Candidates[0].FinishReason)
+		} else {
+			require.Empty(t, result.Candidates[0].FinishReason)
+		}
+	}
+}
