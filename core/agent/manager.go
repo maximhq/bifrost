@@ -799,12 +799,10 @@ func preserveMaskedAuth(submitted, stored *schemas.UpstreamAuth) (*schemas.Upstr
 				return nil, errors.New("cannot preserve missing upstream token_exchange credentials")
 			}
 		} else {
-			storedExchange := stored.TokenExchange
-			// A stored resource credential was never paired with a new target.
-			if exchange.ResourceTargetChangedFrom(storedExchange) && (exchange.ResourceClientSecret.IsMaskedPlaceholder() || exchange.ResourcePrivateKey.IsMaskedPlaceholder()) {
-				return nil, errors.New("token_exchange.resource_client_secret and resource_private_key must be resent explicitly when audience, resource_token_endpoint or resource_assertion_audience changes")
+			if err := exchange.ResourceCredentialResendError(stored.TokenExchange); err != nil {
+				return nil, err
 			}
-			exchange.RestoreMaskedSecretsFrom(storedExchange)
+			exchange.RestoreMaskedSecretsFrom(stored.TokenExchange)
 		}
 	}
 	if submitted.TLS != nil {

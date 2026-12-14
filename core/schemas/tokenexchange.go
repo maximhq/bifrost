@@ -317,6 +317,20 @@ func (c *TokenExchangeConfig) ResourceTargetChangedFrom(existing *TokenExchangeC
 		strings.TrimSpace(c.Audience) != strings.TrimSpace(existing.Audience)
 }
 
+// ResourceCredentialResendError refuses an update to existing that changes where
+// the id_jag resource credential is sent (see ResourceTargetChangedFrom) while
+// keeping the stored secret or key through a masked placeholder: the stored
+// credential was never paired with the new target. It returns nil for a nil c.
+func (c *TokenExchangeConfig) ResourceCredentialResendError(existing *TokenExchangeConfig) error {
+	if c == nil || !c.ResourceTargetChangedFrom(existing) {
+		return nil
+	}
+	if c.ResourceClientSecret.IsMaskedPlaceholder() || c.ResourcePrivateKey.IsMaskedPlaceholder() {
+		return errors.New("token_exchange.resource_client_secret and resource_private_key must be resent explicitly when audience, resource_token_endpoint or resource_assertion_audience changes")
+	}
+	return nil
+}
+
 // Validate checks c without network access: an audience, an exchange client ID
 // unless the exchange runs as the SSO application, and the profile's own fields.
 func (c *TokenExchangeConfig) Validate() error {
