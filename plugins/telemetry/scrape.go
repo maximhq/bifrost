@@ -34,12 +34,29 @@ type scrapeFamily struct {
 // metricFactory registers metric vectors as promauto does and lists them, so a scrape can write
 // them one family at a time instead of gathering the registry.
 type metricFactory struct {
-	auto     promauto.Factory
-	families []scrapeFamily
+	registerer prometheus.Registerer
+	auto       promauto.Factory
+	families   []scrapeFamily
 }
 
 func newMetricFactory(r prometheus.Registerer) *metricFactory {
-	return &metricFactory{auto: promauto.With(r)}
+	return &metricFactory{registerer: r, auto: promauto.With(r)}
+}
+
+// GroupCounter adds a counter to g and registers it.
+func (f *metricFactory) GroupCounter(g *metricGroup, name, help string, extra ...string) *groupCounter {
+	c := g.NewCounter(name, help, extra...)
+	f.registerer.MustRegister(c)
+	f.add(name, help, dto.MetricType_COUNTER, c)
+	return c
+}
+
+// GroupHistogram adds a histogram to g and registers it.
+func (f *metricFactory) GroupHistogram(g *metricGroup, name, help string, buckets []float64, extra ...string) *groupHistogram {
+	h := g.NewHistogram(name, help, buckets, extra...)
+	f.registerer.MustRegister(h)
+	f.add(name, help, dto.MetricType_HISTOGRAM, h)
+	return h
 }
 
 func (f *metricFactory) NewCounterVec(opts prometheus.CounterOpts, labels []string) *prometheus.CounterVec {
