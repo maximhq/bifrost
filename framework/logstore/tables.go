@@ -377,12 +377,16 @@ type OverheadBucket struct {
 	DurationUs float64 `json:"duration_us"`
 }
 
-// LogSafeguards records gateway safeguard review for a log row.
+// LogSafeguards records safeguard review for a log row: whether safeguards went to the
+// provider and its response carried safeguard_results, and the review's verdicts.
 type LogSafeguards struct {
 	Requested bool              `json:"requested,omitempty"` // Tool calls in this response were sent for review
 	Stage     int               `json:"stage,omitempty"`     // 1 classifier, 2 reviewer; set on classifier rows only
 	Outcome   string            `json:"outcome,omitempty"`   // flagged, not_flagged or unavailable
 	ToolUses  map[string]string `json:"tool_uses,omitempty"` // Tool use ID -> outcome
+
+	Sent            bool `json:"safeguards_sent,omitempty"`            // The body sent to the provider carried safeguards
+	ResultsReceived bool `json:"safeguard_results_received,omitempty"` // The provider's response carried safeguard_results
 
 	Await func(func(map[string]string)) `json:"-"` // Transient: the writer holds the row until gateway verdicts land
 }

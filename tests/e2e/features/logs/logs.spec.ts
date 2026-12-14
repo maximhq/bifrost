@@ -634,6 +634,83 @@ test.describe("LLM Logs", () => {
         await expect(logsPage.logDetailSheet.getByTestId("log-speech-output")).toBeVisible();
       });
     });
+
+    test.describe("Safeguards presence", () => {
+      // Serves a Claude Code chat row carrying the given safeguards as the only row of the logs page, and by id.
+      async function mockSafeguardsLog(page: Page, safeguards: Record<string, unknown>) {
+        const timestamp = new Date().toISOString();
+        const log = {
+          id: `synthetic-safeguards-${Date.now()}`,
+          object: "chat.completion",
+          timestamp,
+          created_at: timestamp,
+          provider: "bedrock",
+          model: "global.anthropic.claude-sonnet-5-5",
+          number_of_retries: 0,
+          fallback_index: 0,
+          status: "success",
+          stream: false,
+          latency: 120,
+          cost: 0,
+          input_history: [{ role: "user", content: "List the files in this directory." }],
+          output_message: { role: "assistant", content: "Here are the files." },
+          responses_input_history: [],
+          safeguards,
+        };
+        await page.route((url) => url.pathname === "/api/logs", async (route) => {
+          if (route.request().method() !== "GET") return route.continue();
+          await route.fulfill({ json: {
+            logs: [log],
+            pagination: { limit: 50, offset: 0, sort_by: "timestamp", order: "desc" },
+            stats: {
+              total_requests: 1,
+              success_rate: 100,
+              user_facing_success_rate: 100,
+              user_facing_total_requests: 1,
+              average_latency: 120,
+              total_tokens: 0,
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_cost: 0,
+            },
+            has_logs: true,
+          } });
+        });
+        await page.route((url) => url.pathname === `/api/logs/${log.id}`, async (route) => {
+          if (route.request().method() !== "GET") return route.continue();
+          await route.fulfill({ json: log });
+        });
+      }
+
+      test("should show safeguards sent to the provider when no results came back", async ({ page, logsPage }) => {
+        await mockSafeguardsLog(page, { safeguards_sent: true });
+        await logsPage.goto();
+        await logsPage.viewLogDetails(0);
+        // The Safeguards section sits in the collapsed details block.
+        await logsPage.logDetailSheet.getByText("More details", { exact: true }).click();
+        const section = logsPage.logDetailSheet.getByTestId("logdetails-safeguards");
+        await expect(section).toBeVisible();
+        await expect(section.getByTestId("logdetails-safeguards-sent")).toHaveText("Yes");
+        await expect(section.getByTestId("logdetails-safeguards-results-received")).toHaveText("No");
+        await expect(section.getByTestId("logdetails-safeguards-outcome")).toHaveCount(0);
+      });
+
+      test("should show both flags next to the verdict", async ({ page, logsPage }) => {
+        await mockSafeguardsLog(page, {
+          safeguards_sent: true,
+          safeguard_results_received: true,
+          outcome: "not_flagged",
+          tool_uses: { toolu_e2e: "not_flagged" },
+        });
+        await logsPage.goto();
+        await logsPage.viewLogDetails(0);
+        await logsPage.logDetailSheet.getByText("More details", { exact: true }).click();
+        const section = logsPage.logDetailSheet.getByTestId("logdetails-safeguards");
+        await expect(section.getByTestId("logdetails-safeguards-sent")).toHaveText("Yes");
+        await expect(section.getByTestId("logdetails-safeguards-results-received")).toHaveText("Yes");
+        await expect(section.getByTestId("logdetails-safeguards-outcome")).toBeVisible();
+      });
+    });
   });
 
   test.describe("Pagination", () => {

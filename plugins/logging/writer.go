@@ -79,6 +79,8 @@ type PendingLogData struct {
 	ContentPolicy    *contentPolicy // Content policy resolved in PreLLMHook; nil means the global policy
 	EvictionAttempts int            // Sweeps that could not queue this entry's partial row
 	EvictedPartial   bool           // PostLLMHook stub for an already-evicted request; reconciles by UPDATE
+
+	SafeguardResultsReceived atomic.Bool // A stream chunk carried safeguard_results
 }
 
 // pendingInjectEntries wraps a slice of log entries so it can be used with sync.Map.
