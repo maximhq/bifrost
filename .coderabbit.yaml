@@ -481,6 +481,19 @@ reviews:
           splits. Flag a script that returns early on an error status, and a case that expects a 500.
         - A new step type comes with a test in collections/collection-scripts.test.mjs when its script logic is easy to get
           wrong.
+    - path: "{framework,core,plugins,transports}/**/*.go"
+      instructions: |
+        Rule: Config store writes go through GORM (AGENTS.md "Config store writes go through GORM").
+
+        Review only writes the PR adds or changes.
+        - Flag a raw statement (`Exec`, `Raw`) in run-time code that inserts, updates, deletes or truncates rows of a
+          config table outside a migration (the SQLite store's cleanup of duplicate and null keys, which runs at open
+          before its migrations, is one) and the governance store's batched PostgreSQL updates (the usage dump and the
+          rate limit reset) of usage, reset and override bookkeeping columns: counters, reset boundaries and epochs,
+          override cycles (a test fixture's setup or cleanup is not a run-time write; a batch that also sets a
+          configuration column is flagged). Ask for the GORM equivalent (`Model` or `Table` with `Where`, then
+          `UpdateColumn` or `Delete`; `Association` for a relation), so the callbacks on the config store pools see
+          the write.
     - path: "core/**"
       instructions: |
         The Go SDK guide (docs/quickstart/go-sdk/setting-up.mdx) implements every schemas.Account method

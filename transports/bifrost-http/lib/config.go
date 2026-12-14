@@ -5583,10 +5583,8 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					nextRateLimits = append(nextRateLimits, existing)
 					continue
 				}
-				if err := tx.Exec(
-					"UPDATE governance_model_configs SET rate_limit_id = NULL WHERE rate_limit_id = ?",
-					existing.ID,
-				).Error; err != nil {
+				if err := tx.Model(&configstoreTables.TableModelConfig{}).
+					Where("rate_limit_id = ?", existing.ID).UpdateColumn("rate_limit_id", nil).Error; err != nil {
 					return fmt.Errorf("failed to unlink rate limit %s from model configs: %w", existing.ID, err)
 				}
 				if err := config.ConfigStore.DeleteRateLimit(ctx, existing.ID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {

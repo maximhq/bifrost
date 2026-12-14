@@ -396,6 +396,7 @@ import (
 	"github.com/maximhq/bifrost/framework/oauth2"
 	"github.com/maximhq/bifrost/framework/objectstore"
 	"github.com/maximhq/bifrost/framework/postgresconn"
+	"github.com/maximhq/bifrost/framework/storehooks"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	otelPlugin "github.com/maximhq/bifrost/plugins/otel"
@@ -16819,6 +16820,59 @@ func TestSQLite_SourceOfTruthConfigJSON_ModelConfigOwnedBudgetPruned(t *testing.
 	require.True(t, modelIDs["file-model"], "file model config should be preserved")
 	require.False(t, budgetIDs["api-budget"], "API budget should be pruned")
 	require.False(t, modelIDs["api-model"], "API model config should be pruned")
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_RateLimitPruneUnlinksThroughTheUpdateCallbacks checks that the
+// config.json prune unlinks a rate limit the file dropped from the model configs naming it with a GORM
+// update, so the callbacks registered on the config store's pools see that write.
+func TestSQLite_SourceOfTruthConfigJSON_RateLimitPruneUnlinksThroughTheUpdateCallbacks(t *testing.T) {
+	initTestLogger()
+	const prunedID = "callback-pruned-rl"
+	var unlinks atomic.Int64
+	// The hook stays registered for the process, so it counts only the unlink naming prunedID.
+	storehooks.RegisterPoolOpened(func(role storehooks.Role, db *gorm.DB) {
+		if role != storehooks.RoleConfig {
+			return
+		}
+		_ = db.Callback().Update().After("gorm:update").Register("test:count_rate_limit_unlinks", func(tx *gorm.DB) {
+			if tx.Statement == nil || tx.Statement.Table != "governance_model_configs" {
+				return
+			}
+			for _, v := range tx.Statement.Vars {
+				if v == prunedID {
+					unlinks.Add(1)
+				}
+			}
+		})
+	})
+	tempDir := createTempDir(t)
+	tokenMax := int64(1000)
+	tokenDur := "1h"
+	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+	configData.Governance = &configstore.GovernanceConfig{
+		RateLimits: []tables.TableRateLimit{{ID: "file-rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}},
+	}
+	createConfigFile(t, tempDir, configData)
+
+	ctx := context.Background()
+	config1, err := LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	require.NoError(t, config1.ConfigStore.CreateRateLimit(ctx, &tables.TableRateLimit{ID: prunedID, TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}))
+	require.NoError(t, config1.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{ID: "api-model", ModelName: "gpt-api", Scope: "global", RateLimitID: stringPtr(prunedID)}))
+	config1.Close(ctx)
+
+	configData.SourceOfTruth = SourceOfTruthConfigJSON
+	createConfigFile(t, tempDir, configData)
+	config2, err := LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	defer config2.Close(ctx)
+
+	require.EqualValues(t, 1, unlinks.Load(), "the prune unlinks the dropped rate limit through the update callbacks")
+	gov, err := config2.ConfigStore.GetGovernanceConfig(ctx)
+	require.NoError(t, err)
+	for _, rl := range gov.RateLimits {
+		require.NotEqual(t, prunedID, rl.ID, "the rate limit the file dropped is pruned")
+	}
 }
 
 // TestSQLite_SourceOfTruthConfigJSON_KeepsModelConfigsOfScopesTheFileCannotDeclare: config.json
