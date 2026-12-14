@@ -476,8 +476,9 @@ func TestRunRemovesTierBoundaries(t *testing.T) {
 	assert.NotContains(t, string(written), "routing_rules")
 }
 
-// TestRunRefusesToWriteOverTheStore pins that --out cannot name the SQLite store being read, its
-// write-ahead log, or a link to either, while any other path is written.
+// TestRunRefusesToWriteOverTheStore pins that --out cannot name the SQLite store, its write-ahead
+// log or shared-memory file, or a link to either, also on a run that reads no store, while any
+// other path is written.
 func TestRunRefusesToWriteOverTheStore(t *testing.T) {
 	dir, dbPath := newUpgradeFixture(t)
 	input := filepath.Join(dir, "config.json")
@@ -490,7 +491,22 @@ func TestRunRefusesToWriteOverTheStore(t *testing.T) {
 	for _, out := range []string{dbPath, link, dbPath + "-wal"} {
 		var report bytes.Buffer
 		err := Run(context.Background(), Options{ConfigPath: input, OutPath: out}, &report, &report)
-		require.ErrorContains(t, err, "a file of the config store being read", out)
+		require.ErrorContains(t, err, "a file of the config store", out)
+	}
+
+	// A file whose only removed key is a router's tier_boundaries reads no store, but --out still
+	// cannot name the store's files, whether --config-db names the store or it is found next to
+	// the file.
+	tiers := filepath.Join(dir, "tiers.json")
+	writeFile(t, tiers, `{"model_routers":[{"id":"support","name":"Support","tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4},`+
+		`"keywords":{"simple_keywords":["hi"],"medium_keywords":["build"],"complex_keywords":["design"]}}]}`)
+	for _, opts := range []Options{{ConfigPath: tiers, ConfigDB: dbPath}, {ConfigPath: tiers}} {
+		for _, out := range []string{dbPath, link, dbPath + "-wal", dbPath + "-shm"} {
+			opts.OutPath = out
+			var report bytes.Buffer
+			err := Run(context.Background(), opts, &report, &report)
+			require.ErrorContains(t, err, "a file of the config store", out)
+		}
 	}
 	after, err := os.ReadFile(dbPath)
 	require.NoError(t, err)

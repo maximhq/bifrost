@@ -110,10 +110,12 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 		outPath = migratedPath(input)
 	}
 	// A file whose only removed key is a router's tier_boundaries has no rules to match, so no
-	// config store is read.
+	// config store is read. The store is still found when it can be, so --out cannot name its files.
 	var source storeSource
 	fromStore := false
-	if !onlyTierBoundaries {
+	if onlyTierBoundaries {
+		source, _, _ = findStore(opts, decl, input)
+	} else {
 		var err error
 		if source, fromStore, err = findStore(opts, decl, input); err != nil {
 			return err
@@ -216,7 +218,7 @@ func checkOutPath(outPath, input string, source storeSource) error {
 	protected := []struct{ path, what string }{{input, "the input file, which is kept as it is for a rollback"}}
 	if source.sqlite != "" {
 		for _, suffix := range []string{"", "-wal", "-shm"} {
-			protected = append(protected, struct{ path, what string }{source.sqlite + suffix, "a file of the config store being read"})
+			protected = append(protected, struct{ path, what string }{source.sqlite + suffix, "a file of the config store"})
 		}
 	}
 	for _, p := range protected {
