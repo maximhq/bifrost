@@ -275,6 +275,21 @@
 			"loadMore": "Charger plus"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"title": "Diagnostic du délai dépassé",
+				"sources": {
+					"bifrostContextDeadline": "Échéance du contexte de Bifrost",
+					"bifrostHTTPClient": "Délai dépassé du client HTTP de Bifrost",
+					"upstreamConnectionTimeout": "Délai de connexion au fournisseur dépassé",
+					"upstreamConnectionError": "Erreur de connexion au fournisseur",
+					"upstreamHTTP504": "HTTP 504 du fournisseur",
+					"unknown": "Origine du délai dépassé inconnue"
+				},
+				"source": "Origine du délai dépassé",
+				"elapsed": "Temps écoulé",
+				"configured": "Délai d’attente configuré",
+				"responseReceived": "Réponse du fournisseur reçue"
+			},
 			"timings": "Temps",
 			"startTimestamp": "Horodatage de début",
 			"endTimestamp": "Horodatage de fin",

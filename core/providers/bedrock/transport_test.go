@@ -670,13 +670,13 @@ func TestNewRequestError(t *testing.T) {
 		message        string
 	}{
 		{"cancelled", context.Canceled, false, 0, schemas.RequestCancelled, schemas.ErrRequestCancelled},
-		{"deadline", context.DeadlineExceeded, true, http.StatusGatewayTimeout, schemas.RequestTimedOut, schemas.ErrProviderRequestTimedOut},
+		{"deadline", context.DeadlineExceeded, true, http.StatusGatewayTimeout, schemas.RequestTimedOut, schemas.TimeoutSourceUnknown.SafeMessage()},
 		{"network", &net.OpError{Op: "dial", Err: io.EOF}, false, http.StatusBadGateway, schemas.ProviderConnectionFailed, schemas.ErrProviderNetworkError},
 		{"other", io.ErrUnexpectedEOF, false, http.StatusBadGateway, schemas.ProviderConnectionFailed, schemas.ErrProviderDoRequest},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			bifrostErr := newRequestError(tc.err, 25*time.Millisecond)
+			bifrostErr := newRequestError(context.Background(), time.Second, tc.err, 25*time.Millisecond)
 
 			assert.Equal(t, tc.isBifrostError, bifrostErr.IsBifrostError)
 			if tc.status == 0 {

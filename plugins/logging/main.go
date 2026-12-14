@@ -175,6 +175,15 @@ func sanitizeErrorForLogging(err *schemas.BifrostError, contentLoggingEnabled, s
 	cloned := *err
 	cloned.ExtraFields.RawRequest = nil
 	cloned.ExtraFields.RawResponse = nil
+	if source := err.ExtraFields.TimeoutSource; source != "" && err.Error != nil {
+		errorField := *err.Error
+		if source != schemas.TimeoutSourceUpstreamHTTP504 || !contentLoggingEnabled || errorField.Message == "" {
+			errorField.Message = source.SafeMessage()
+		}
+		errorField.Error = nil
+		errorField.Param = nil
+		cloned.Error = &errorField
+	}
 	return &cloned
 }
 

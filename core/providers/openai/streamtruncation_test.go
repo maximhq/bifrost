@@ -131,6 +131,9 @@ func assertTruncationError(t *testing.T, err *schemas.BifrostError) {
 	if err.Error != nil && (err.Error.Type == nil || *err.Error.Type != schemas.ProviderConnectionFailed) {
 		t.Errorf("expected error type %q, got %v", schemas.ProviderConnectionFailed, err.Error.Type)
 	}
+	if err.ExtraFields.TimeoutSource != "" || err.Error == nil || err.Error.Message != schemas.ErrProviderStreamTruncated {
+		t.Fatalf("truncated stream must keep its own error, got %#v", err)
+	}
 }
 
 func basicChatRequest() *schemas.BifrostChatRequest {

@@ -297,6 +297,21 @@
 			"loadMore": "Carregar mais"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"title": "Diagnóstico do tempo limite",
+				"sources": {
+					"bifrostContextDeadline": "Prazo do contexto do Bifrost",
+					"bifrostHTTPClient": "Tempo limite do cliente HTTP do Bifrost",
+					"upstreamConnectionTimeout": "Tempo limite da conexão com o provedor",
+					"upstreamConnectionError": "Erro de conexão com o provedor",
+					"upstreamHTTP504": "HTTP 504 do provedor",
+					"unknown": "Origem desconhecida do tempo limite"
+				},
+				"source": "Origem do tempo limite",
+				"elapsed": "Tempo decorrido",
+				"configured": "Tempo limite configurado",
+				"responseReceived": "Resposta do provedor recebida"
+			},
 			"timings": "Calendários",
 			"startTimestamp": "Iniciar a Hora",
 			"endTimestamp": "Fim da Hora",

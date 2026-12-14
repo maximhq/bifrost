@@ -2574,6 +2574,10 @@ type BifrostErrorExtraFields struct {
 	DroppedCompatPluginParams []string              `json:"dropped_compat_plugin_params,omitempty"`
 	Latency                   int64                 `json:"latency,omitempty"`        // in milliseconds
 	RetryAfter                int64                 `json:"retry_after_ms,omitempty"` // provider's retry hint in milliseconds, clamped to 1s..5m; zero when it gave none
+	TimeoutSource             TimeoutSource         `json:"timeout_source,omitempty"`
+	ConfiguredTimeoutSeconds  int                   `json:"configured_timeout_seconds,omitempty"`
+	ElapsedMS                 int64                 `json:"elapsed_ms,omitempty"`
+	UpstreamResponseReceived  *bool                 `json:"upstream_response_received,omitempty"` // nil when response receipt cannot be established
 	KeyStatuses               []KeyStatus           `json:"key_statuses,omitempty"`
 	FallbackAttempts          []FallbackAttempt     `json:"fallback_attempts,omitempty"` // fallbacks that failed or were skipped, set when the primary's error is returned after the chain ran out
 	MCPAuthRequired           *MCPAuthRequiredError `json:"mcp_auth_required,omitempty"` // Set when a per-user MCP tool requires the caller to complete an inline auth flow (OAuth or headers)
@@ -2594,4 +2598,34 @@ type BifrostErrorExtraFields struct {
 	// ErrorTypeOther rather than in a wrong bucket. Empty is normal for provider
 	// errors, which are still inferred.
 	ErrorType ErrorType `json:"error_type,omitempty"`
+}
+
+// TimeoutSource identifies which boundary reported a timeout or connection failure.
+type TimeoutSource string
+
+const (
+	TimeoutSourceBifrostContextDeadline TimeoutSource = "bifrost_context_deadline"
+	TimeoutSourceBifrostHTTPClient      TimeoutSource = "bifrost_http_client_timeout"
+	TimeoutSourceUpstreamConnection     TimeoutSource = "upstream_connection_timeout"
+	TimeoutSourceUpstreamDisconnect     TimeoutSource = "upstream_connection_error"
+	TimeoutSourceUpstreamHTTP504        TimeoutSource = "upstream_http_504"
+	TimeoutSourceUnknown                TimeoutSource = "unknown_timeout"
+)
+
+// SafeMessage returns a description suitable for clients and redacted logs.
+func (source TimeoutSource) SafeMessage() string {
+	switch source {
+	case TimeoutSourceBifrostContextDeadline:
+		return "request exceeded the Bifrost context deadline"
+	case TimeoutSourceBifrostHTTPClient:
+		return "Bifrost HTTP client reached the configured provider timeout"
+	case TimeoutSourceUpstreamConnection:
+		return "upstream connection or proxy timed out"
+	case TimeoutSourceUpstreamDisconnect:
+		return "upstream connection or proxy failed"
+	case TimeoutSourceUpstreamHTTP504:
+		return "upstream returned HTTP 504 Gateway Timeout"
+	default:
+		return "request timed out for an unknown upstream reason"
+	}
 }

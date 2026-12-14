@@ -1,6 +1,7 @@
 package replicate
 
 import (
+	"github.com/maximhq/bifrost/core/schemas"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -33,4 +34,22 @@ func TestParseReplicateError(t *testing.T) {
 		assert.Equal(t, "upstream unavailable", bErr.Error.Message)
 		assert.Equal(t, int64(0), bErr.ExtraFields.RetryAfter)
 	})
+}
+
+func TestParseReplicateHTTP504KeepsOnlyParsedMessagePublic(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"parsed detail", `{"detail":"provider API error: generation timed out"}`, "provider API error: generation timed out"},
+		{"plain body", "internal gateway diagnostic", schemas.TimeoutSourceUpstreamHTTP504.SafeMessage()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := fasthttp.AcquireResponse()
+			defer fasthttp.ReleaseResponse(resp)
+			resp.SetStatusCode(fasthttp.StatusGatewayTimeout)
+			resp.SetBodyString(tc.body)
+			err := parseReplicateError(resp)
+			if err.Error.Message != tc.want || err.ExtraFields.TimeoutSource != schemas.TimeoutSourceUpstreamHTTP504 {
+				t.Fatalf("got %q, source %q, want %q and upstream HTTP 504 attribution", err.Error.Message, err.ExtraFields.TimeoutSource, tc.want)
+			}
+		})
+	}
 }

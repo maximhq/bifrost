@@ -262,3 +262,34 @@ func TestResponsesStream_CompletesWithoutHanging(t *testing.T) {
 		t.Fatalf("expected ChunkIndex to vary across chunks (regression: always 0), got indexes: %v", seenChunkIndexes)
 	}
 }
+
+func TestVLLMTranscriptionStreamAttributesHeaderTimeoutToClient(t *testing.T) {
+	const readTimeout = time.Second
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		<-release // Keep the connection open without writing response headers.
+	}))
+	defer upstream.Close()
+	defer close(release)
+
+	provider := newTestVLLMResponsesStreamProvider(t, false, false)
+	provider.streamingClient.ReadTimeout = readTimeout
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, bifrostErr := provider.TranscriptionStream(ctx, noopPostHookRunner, nil, testVLLMKey(upstream.URL), &schemas.BifrostTranscriptionRequest{
+		Provider: schemas.VLLM,
+		Model:    "test-transcription-model",
+		Input:    &schemas.TranscriptionInput{File: []byte("test-audio"), Filename: "test.wav"},
+	})
+	if stream != nil || bifrostErr == nil {
+		t.Fatalf("TranscriptionStream returned stream %v, error %v, want a header timeout", stream, bifrostErr)
+	}
+	if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("TranscriptionStream returned %v, want HTTP 504", bifrostErr)
+	}
+	extra := bifrostErr.ExtraFields
+	if extra.TimeoutSource != schemas.TimeoutSourceBifrostHTTPClient || extra.ConfiguredTimeoutSeconds != int(readTimeout/time.Second) {
+		t.Fatalf("timeout source = %q, configured timeout = %ds, want %q and %s",
+			extra.TimeoutSource, extra.ConfiguredTimeoutSeconds, schemas.TimeoutSourceBifrostHTTPClient, readTimeout)
+	}
+}

@@ -297,6 +297,21 @@
 			"loadMore": "Carica altro"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"title": "Diagnostica del timeout",
+				"sources": {
+					"bifrostContextDeadline": "Scadenza del contesto di Bifrost",
+					"bifrostHTTPClient": "Timeout del client HTTP di Bifrost",
+					"upstreamConnectionTimeout": "Timeout della connessione al provider",
+					"upstreamConnectionError": "Errore di connessione al provider",
+					"upstreamHTTP504": "HTTP 504 dal provider",
+					"unknown": "Origine del timeout sconosciuta"
+				},
+				"source": "Origine del timeout",
+				"elapsed": "Tempo trascorso",
+				"configured": "Timeout configurato",
+				"responseReceived": "Risposta dal provider ricevuta"
+			},
 			"timings": "Tempi",
 			"startTimestamp": "Timestamp di inizio",
 			"endTimestamp": "Timestamp di fine",

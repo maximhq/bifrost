@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/internal/llmtests"
 	"github.com/maximhq/bifrost/core/providers/replicate"
@@ -2053,4 +2054,48 @@ func TestReplicateResponsesStreamErrorRawCarriesOnlyTheErrorEvent(t *testing.T) 
 	require.NotNil(t, streamErr)
 	assert.Equal(t, []interface{}{replicate.ReplicateSSEEvent{Event: "error", Data: "model crashed"}}, streamErr.ExtraFields.RawResponse,
 		"the error carries only the error event, not the output events before it")
+}
+
+func TestReplicateTextCompletionStreamPreservesHeaderWaitTimeout(t *testing.T) {
+	const (
+		timeoutSeconds = 1
+		model          = "meta/meta-llama-3-8b-instruct"
+	)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/models/"+model+"/predictions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"p1","status":"starting","urls":{"stream":"http://`+r.Host+`/stream"}}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/stream":
+			<-release // Wait without sending any response headers.
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	provider, err := replicate.NewReplicateProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{
+			BaseURL:                        server.URL,
+			DefaultRequestTimeoutInSeconds: timeoutSeconds,
+		},
+	}, &testLogger{})
+	require.NoError(t, err)
+
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, bifrostErr := provider.TextCompletionStream(ctx, nil, nil, schemas.Key{}, &schemas.BifrostTextCompletionRequest{
+		Provider: schemas.Replicate,
+		Model:    model,
+		Input:    &schemas.TextCompletionInput{PromptStr: schemas.Ptr("hi")},
+	})
+	require.Nil(t, stream)
+	require.NotNil(t, bifrostErr)
+	assert.Equal(t, schemas.Ptr(http.StatusGatewayTimeout), bifrostErr.StatusCode)
+	extra := bifrostErr.ExtraFields
+	assert.Equal(t, schemas.TimeoutSourceBifrostHTTPClient, extra.TimeoutSource)
+	assert.Equal(t, timeoutSeconds, extra.ConfiguredTimeoutSeconds)
+	assert.GreaterOrEqual(t, extra.ElapsedMS, int64(900), "elapsed time must reflect the streaming GET header wait")
 }
