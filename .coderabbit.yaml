@@ -128,7 +128,7 @@ reviews:
           (livestore.ErrNoClientSettings for the client settings); one built before the store loads, or that runs without
           the setting, on each read. Flag a component that does neither, and do not ask for a check on each read of one
           that refuses nil when it is built.
-        - A settings write saves the rows, then its manager reload (ReloadClientConfigFromConfigStore, UpdateSyncConfig,
+        - A settings write saves the rows, then its manager reload (ReloadClientConfig, ReloadFrameworkConfig,
           ReloadProxyConfig, ReloadAuthConfig) re-reads the record through
           lib.RefreshLiveStore and applies the runtime (header matcher, HTTP client factories, auth middleware, routing
           plugin, tool manager, refreshers) from the record. Flag a setting applied to the runtime from the request or
@@ -262,7 +262,7 @@ reviews:
         Review only code the PR adds or changes. Flag:
         - a handler that refreshes or removes live-store records itself (LiveStore.Refresh, RefreshKind), or through a
           lib.Config method that does, instead of calling its manager with the IDs it wrote (a provider or key write
-          is the handler's row write, then ReloadProvider or OnKeyAdded/OnKeyUpdated/OnKeyDeleted, which re-read once
+          is the handler's row write, then ReloadProvider or OnKeyAdded/OnKeyUpdated/RemoveProviderKey, which re-read once
           and rebuild the instance; pricing attributes then ReloadPricing; an MCP client row then ReloadMCPClient);
         - a manager method (a server method named in a handlers <Domain>Manager interface) that writes the config store,
           directly or through a lib.Config method that does, instead of the handler writing and passing the IDs;

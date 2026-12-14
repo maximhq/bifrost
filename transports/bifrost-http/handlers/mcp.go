@@ -56,10 +56,10 @@ type MCPManager interface {
 	// answers nil for a client it cannot check without building it (a stdio client) or that a build
 	// would not dial.
 	VerifyMCPClient(ctx context.Context, config *schemas.MCPClientConfig) (*schemas.MCPDiscovery, error)
-	// UpdateMCPClientCredentials reconnects an existing MCP client with the credentials the handler
+	// ReloadMCPClientCredentials reconnects an existing MCP client with the credentials the handler
 	// wrote, its row or a token stored apart from it; a reconnect that fails is a *lib.NotAppliedError
 	// and the previous connection keeps serving.
-	UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error
+	ReloadMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	ReconnectMCPClient(ctx context.Context, id string) error
 	// RefreshMCPClientTools re-discovers a client's tools from its upstream
 	// server on demand and reports how many it serves afterwards. Unlike
@@ -738,7 +738,7 @@ func (h *MCPHandler) clearSavedBootstrapRecord(ctx context.Context, clientID str
 // record, which the client is read from again when it is next loaded.
 func (h *MCPHandler) activateVerifiedClient(ctx context.Context, config *schemas.MCPClientConfig, discovery *schemas.MCPDiscovery) error {
 	if perUserDiscoveryOn(config) {
-		if err := h.manager.UpdateMCPClientCredentials(ctx, config.ID); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
+		if err := h.manager.ReloadMCPClientCredentials(ctx, config.ID); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
 			if lib.IsSavedNotApplied(err) {
 				return err
 			}
@@ -4509,14 +4509,14 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	lib.RecordAuditChange(ctx, "mcp_client.updated", "mcp_client", id, name, before, after)
 
 	// Apply the new headers, TLS settings or credentials to the live client. A sticky client holds
-	// an open transport with the old ones baked in, and UpdateMCPClientCredentials is what replaces
+	// an open transport with the old ones baked in, and ReloadMCPClientCredentials is what replaces
 	// it (redial and tool rediscovery), keeping the old connection when the new one fails. A
 	// per-call client reads the current config on every dial, so its credential is already live,
 	// but its tool list would sit on the previous discovery until the checker's next tick, so
-	// UpdateMCPClientCredentials refreshes its tools instead. Skipped when the reload above dialed
+	// ReloadMCPClientCredentials refreshes its tools instead. Skipped when the reload above dialed
 	// already (a per-call->sticky flip, an enable) or did not take the edit.
 	if connectionEditChanged && notLoadedErr == nil && !enabling && !(wasPerCallConnection && !isPerCallConnection) {
-		if err := h.manager.UpdateMCPClientCredentials(ctx, id); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
+		if err := h.manager.ReloadMCPClientCredentials(ctx, id); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
 			logger.Error(fmt.Sprintf("MCP client %s updated, but applying the new headers or TLS settings to the live client failed: %v", id, err))
 			notLoadedErr = err
 		}
@@ -5232,7 +5232,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 				"oauth_config_id": oauthConfigID,
 				"outcome":         "reauthorized",
 			})
-			if err := h.manager.UpdateMCPClientCredentials(bifrostCtx, reauthClientConfig.ID); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
+			if err := h.manager.ReloadMCPClientCredentials(bifrostCtx, reauthClientConfig.ID); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
 				// The token stays saved: a reconnect that failed keeps the previous connection, and
 				// the connection checker retries with the new token.
 				logger.Error(fmt.Sprintf("Failed to apply refreshed OAuth credentials to the live MCP client %s: %v", reauthClientConfig.ID, err))
@@ -5240,7 +5240,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 				return
 			}
 			// A per-call client refreshes its tool list synchronously inside
-			// UpdateMCPClientCredentials (mirroring the rediscovery a sticky
+			// ReloadMCPClientCredentials (mirroring the rediscovery a sticky
 			// client gets from its reconnect), so success means fresh tools
 			// on both connection modes, and the message reports what actually
 			// happened for each mode. ErrMCPReconnectNotApplicable can still
@@ -5543,7 +5543,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 		// The client reconnects with the new credentials, keeping its previous connection when
 		// that fails. A client running per call has no connection to replace: the next call
 		// dials with the new credentials.
-		if err := h.manager.UpdateMCPClientCredentials(bifrostCtx, mcpClientConfig.ID); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
+		if err := h.manager.ReloadMCPClientCredentials(bifrostCtx, mcpClientConfig.ID); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
 			reloadErr = err
 		}
 	} else {

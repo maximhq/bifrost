@@ -56,7 +56,7 @@ func TestProviderKeyReloadsBringTheirWriteIntoMemory(t *testing.T) {
 	require.Equal(t, 3.0, weight, "memory holds the update as written")
 
 	require.NoError(t, store.DeleteProviderKey(ctx, reloadTestProvider, "k2"))
-	require.NoError(t, server.OnKeyDeleted(ctx, reloadTestProvider, "k2"))
+	require.NoError(t, server.RemoveProviderKey(ctx, reloadTestProvider, "k2"))
 	_, ok = heldKeyWeight(server, "k2")
 	require.False(t, ok, "the deleted key is gone from memory")
 	keys, err := lib.NewBaseAccount(server.Config).GetKeysForProvider(ctx, reloadTestProvider)
@@ -106,7 +106,7 @@ func TestProviderKeyDeleteDropsTheKeyWithoutReadingTheDatabase(t *testing.T) {
 		_ = tx.AddError(errors.New("database unreachable"))
 	}))
 
-	require.NoError(t, server.OnKeyDeleted(ctx, reloadTestProvider, "k2"))
+	require.NoError(t, server.RemoveProviderKey(ctx, reloadTestProvider, "k2"))
 	require.Zero(t, failed.Load(), "the removal read nothing")
 	keys, err := lib.NewBaseAccount(server.Config).GetKeysForProvider(ctx, reloadTestProvider)
 	require.NoError(t, err)
@@ -148,7 +148,7 @@ func TestProviderAndKeyReloadsRearmTheComplexityClassifier(t *testing.T) {
 	require.NoError(t, server.OnKeyAdded(ctx, reloadTestProvider, added))
 	require.NoError(t, server.OnKeyUpdated(ctx, reloadTestProvider, added))
 	require.NoError(t, store.DeleteProviderKey(ctx, reloadTestProvider, "k2"))
-	require.NoError(t, server.OnKeyDeleted(ctx, reloadTestProvider, "k2"))
+	require.NoError(t, server.RemoveProviderKey(ctx, reloadTestProvider, "k2"))
 
 	require.Equal(t, []schemas.ModelProvider{reloadTestProvider, reloadTestProvider, reloadTestProvider, reloadTestProvider, reloadTestProvider}, recorder.rearmed)
 }

@@ -404,7 +404,7 @@ func (h *ProviderHandler) deleteProviderKey(ctx *fasthttp.RequestCtx) {
 	lib.RecordAuditChange(ctx, "provider_key.deleted", "provider_key", redactedKey.ID, redactedKey.Name, redactedKey, nil)
 	// The key's removal runs whatever the re-read of the keys that granted it returns, so the catalog
 	// follows it either way.
-	if err := h.manager.OnKeyDeleted(ctx, provider, keyID); err != nil {
+	if err := h.manager.RemoveProviderKey(ctx, provider, keyID); err != nil {
 		if lib.IsSavedNotApplied(err) {
 			logger.Error("Key %s of provider %s deleted but memory did not follow: %v", keyID, provider, err)
 			SendReloadFailure(ctx, "Provider key deleted")

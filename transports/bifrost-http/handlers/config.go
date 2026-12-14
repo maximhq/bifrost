@@ -100,11 +100,11 @@ type ConfigManager interface {
 	// ValidateConfiguredSetupToken checks a token against the operator-configured setup
 	// token regardless of whether an admin account exists; false when none is configured.
 	ValidateConfiguredSetupToken(token string) bool
-	// ReloadClientConfigFromConfigStore re-reads the client settings record, the MCP settings and
+	// ReloadClientConfig re-reads the client settings record, the MCP settings and
 	// the header filter among its columns, and applies it to the running server.
-	ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error
-	// UpdateSyncConfig re-reads the framework settings record and restarts the refreshers from it.
-	UpdateSyncConfig(ctx context.Context, opts ...livestore.RefreshOption) error
+	ReloadClientConfig(ctx context.Context, opts ...livestore.RefreshOption) error
+	// ReloadFrameworkConfig re-reads the framework settings record and restarts the refreshers from it.
+	ReloadFrameworkConfig(ctx context.Context, opts ...livestore.RefreshOption) error
 	ForceReloadPricing(ctx context.Context) error
 	// ReloadProxyConfig re-reads the global proxy settings record and rebuilds the outbound
 	// clients, providers and relays from it.
@@ -965,7 +965,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	updatedConfig.DisableContentLogging = payload.ClientConfig.DisableContentLogging
 	updatedConfig.RetainContentInObjectStorage = payload.ClientConfig.RetainContentInObjectStorage
 	updatedConfig.DisableDBPingsInHealth = payload.ClientConfig.DisableDBPingsInHealth
-	// No restart needed - ReloadClientConfigFromConfigStore calls CorsMiddleware.UpdateConfig,
+	// No restart needed - ReloadClientConfig calls CorsMiddleware.UpdateConfig,
 	// which atomically swaps in a fresh immutable snapshot carrying the new value.
 	updatedConfig.DumpErrorsInConsoleLogs = payload.ClientConfig.DumpErrorsInConsoleLogs
 	// Copied only when sent, so a partial save keeps a stored opt-out. The provider
@@ -1192,7 +1192,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// recorded.
 	var failures []string
 	notLoaded := false
-	if err := h.manager.ReloadClientConfigFromConfigStore(ctx); err != nil {
+	if err := h.manager.ReloadClientConfig(ctx); err != nil {
 		logger.Warn("failed to reload client config from config store: %v", err)
 		failures, notLoaded = append(failures, reloadFailure("Client config updated")), true
 	}
@@ -1310,7 +1310,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// Re-reads the framework settings record, then restarts the refreshers from it. What this process
 	// runs decides it, not only the stored row, which a save whose re-read failed left ahead of it.
 	if shouldReloadFrameworkConfig || !h.store.RunsFrameworkSettings(frameworkConfig) {
-		if err := h.manager.UpdateSyncConfig(ctx); err != nil {
+		if err := h.manager.ReloadFrameworkConfig(ctx); err != nil {
 			logger.Warn("failed to apply framework configuration: %v", err)
 			failures, notLoaded = append(failures, reloadFailure("Framework config updated")), true
 		}

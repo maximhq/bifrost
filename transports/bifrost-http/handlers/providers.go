@@ -75,12 +75,12 @@ type ProviderManager interface {
 	OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, opts ...livestore.RefreshOption) error
 	// OnKeyUpdated makes memory and the runtime follow a key the handler updated, as OnKeyAdded does.
 	OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, opts ...livestore.RefreshOption) error
-	// OnKeyDeleted makes memory and the runtime follow a key delete the handler committed: the key is
+	// RemoveProviderKey makes memory and the runtime follow a key delete the handler committed: the key is
 	// dropped without reading the database, the live store re-reading the virtual keys that granted
 	// it, the provider's instance is rebuilt and the catalog follows. A failed re-read is a
 	// *lib.SavedNotAppliedError and a failed rebuild a *lib.NotAppliedError; the removal stands
 	// either way.
-	OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error
+	RemoveProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string) error
 	// RefreshLiveModelsForKey re-fetches list-models for a single key on
 	// demand. Returns ErrRefreshInProgress when the provider is already being
 	// refreshed.

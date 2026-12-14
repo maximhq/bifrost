@@ -83,9 +83,9 @@ func (m *openAPIRecordingManager) refreshHeld(ctx context.Context, id string, op
 	return lib.RefreshLiveStore(ctx, m.live, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}}, opts...)
 }
 
-// UpdateMCPClientCredentials re-reads the client's row and records the record memory then holds,
+// ReloadMCPClientCredentials re-reads the client's row and records the record memory then holds,
 // the one the server reconnects with.
-func (m *openAPIRecordingManager) UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+func (m *openAPIRecordingManager) ReloadMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if err := m.refreshHeld(ctx, id, opts...); err != nil {
 		return err
 	}
