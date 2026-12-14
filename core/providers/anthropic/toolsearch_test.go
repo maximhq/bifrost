@@ -1189,6 +1189,101 @@ func TestToolSearch_AnthropicResponseRendersResultContent(t *testing.T) {
 	assertNestedToolSearchResult(t, &resp.Content[1], []string{tsDiscoveredTool})
 }
 
+// TestToolSearch_AnthropicStreamRendersServerBlocks is the streaming twin of
+// TestToolSearch_AnthropicResponseRendersResultContent. A Claude server-side
+// tool_search round-tripped through the Responses stream must reach an
+// /anthropic/v1/messages client as a server_tool_use content_block_start that
+// carries its content_block, plus the paired tool_search_tool_result.
+func TestToolSearch_AnthropicStreamRendersServerBlocks(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		toolName string
+	}{
+		{"regex", string(AnthropicToolNameToolSearchRegex)},
+		{"bm25", string(AnthropicToolNameToolSearchBM25)},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			frames := driveToolSearch(t, toolSearchStreamChunks(tc.toolName, true))
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+
+			var events []*AnthropicStreamEvent
+			for _, f := range frames {
+				events = append(events, ToAnthropicResponsesStreamResponse(ctx, f)...)
+			}
+
+			var serverUse, result, discovered *AnthropicContentBlock
+			var emptyStarts int
+			var query strings.Builder
+			var serverIdx *int
+			for _, e := range events {
+				switch e.Type {
+				case AnthropicStreamEventTypeContentBlockStart:
+					if e.ContentBlock == nil {
+						emptyStarts++
+						continue
+					}
+					switch e.ContentBlock.Type {
+					case AnthropicContentBlockTypeServerToolUse:
+						if e.ContentBlock.Name != nil && *e.ContentBlock.Name == tc.toolName {
+							serverUse = e.ContentBlock
+							serverIdx = e.Index
+						}
+					case AnthropicContentBlockTypeToolSearchToolResult:
+						result = e.ContentBlock
+					case AnthropicContentBlockTypeToolUse:
+						if e.ContentBlock.Name != nil && *e.ContentBlock.Name == tsDiscoveredTool {
+							discovered = e.ContentBlock
+						}
+					}
+				case AnthropicStreamEventTypeContentBlockDelta:
+					if serverIdx != nil && e.Index != nil && *e.Index == *serverIdx &&
+						e.Delta != nil && e.Delta.PartialJSON != nil {
+						query.WriteString(*e.Delta.PartialJSON)
+					}
+				}
+			}
+
+			if emptyStarts != 0 {
+				t.Errorf("content_block_start with no content_block (%d times)", emptyStarts)
+			}
+			if serverUse == nil {
+				t.Errorf("no server_tool_use content_block on start")
+			} else {
+				require.NotNil(t, serverUse.ID)
+				assert.Equal(t, tsServerToolUseID, *serverUse.ID)
+			}
+			if result == nil {
+				t.Errorf("no tool_search_tool_result block")
+			} else {
+				require.NotNil(t, result.ToolUseID)
+				assert.Equal(t, tsServerToolUseID, *result.ToolUseID)
+				assertNestedToolSearchResult(t, result, []string{tsDiscoveredTool})
+			}
+			if serverUse != nil {
+				gotQuery := query.String()
+				if gotQuery == "" {
+					gotQuery = string(serverUse.Input)
+				}
+				if gotQuery == "" || gotQuery == "{}" {
+					t.Errorf("server_tool_use query missing; start.input=%s", string(serverUse.Input))
+				} else {
+					assert.JSONEq(t, tsSearchQuery, gotQuery)
+				}
+			}
+			if discovered == nil {
+				t.Errorf("discovered tool_use dropped")
+			}
+			if t.Failed() {
+				t.Fatalf("events=%s", mustJSON(t, events))
+			}
+		})
+	}
+}
+
 // codexClientToolSearchCtx converts a Codex-shaped request carrying a client-run
 // tool_search, the way the gateway does before dispatch, and returns its context.
 func codexClientToolSearchCtx(t *testing.T) *schemas.BifrostContext {
