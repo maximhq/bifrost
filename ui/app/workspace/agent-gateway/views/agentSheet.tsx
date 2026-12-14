@@ -199,6 +199,8 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 	const scrollTo = (ref: React.RefObject<HTMLDivElement | null>) => ref.current?.scrollIntoView({ behavior: "smooth", block: "start" });
 	const [name, setName] = useState(agent?.name ?? "");
 	const [nameError, setNameError] = useState<string | null>(null);
+	// A new name moves the agent to /agents/a2a/<new name>, so the sheet says so before it is saved.
+	const renamedTo = agent && name.trim() && name.trim() !== agent.name ? name.trim() : undefined;
 	const [agentCardUrl, setAgentCardUrl] = useState(agent?.agent_card_url ?? "");
 	const [agentCardUrlError, setAgentCardUrlError] = useState<string | null>(null);
 	const [cardAuth, setCardAuth] = useState<AgentUpstreamAuth>(agent?.discovery_auth ?? emptyAuth());
@@ -279,7 +281,7 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 		setInspectionError(null);
 		try {
 			const result = await inspectCard({
-				name: agent?.name,
+				id: agent?.id,
 				data: { agent_card_url: agentCardUrl.trim(), discovery_auth: normalizeAuth(cardAuth) },
 			}).unwrap();
 			setInspection(result);
@@ -340,8 +342,8 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 		try {
 			if (agent)
 				await updateAgent({
-					name: agent.name,
-					data: { ...payload, enabled: agent.enabled },
+					id: agent.id,
+					data: { name, ...payload, enabled: agent.enabled },
 				}).unwrap();
 			else await createAgent({ name, enabled: true, ...payload }).unwrap();
 			toast({
@@ -392,7 +394,7 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 							<Input
 								value={name}
 								placeholder="accounting-agent"
-								disabled={isEditing}
+								disabled={isEditing && !canSave}
 								data-testid="agent-name-input"
 								onChange={(event) => {
 									setName(event.target.value);
@@ -400,6 +402,12 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 								}}
 							/>
 							{nameError && <p className="text-destructive text-xs">{nameError}</p>}
+							{renamedTo && !nameError && agent && (
+								<Alert variant="warning" data-testid="agent-rename-warning">
+									<AlertTriangle className="h-4 w-4" />
+									<AlertDescription>{t("agentGateway.sheet.renameWarning", { name: renamedTo, previous: agent.name })}</AlertDescription>
+								</Alert>
+							)}
 							{grpc && name.length > 63 && (
 								<Alert variant="warning" data-testid="agent-grpc-name-length-warning">
 									<AlertTriangle className="h-4 w-4" />
@@ -775,7 +783,7 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 								))}
 							</div>
 						)}
-						{agent && <AgentAccessProfiles agentName={agent.name} active />}
+						{agent && <AgentAccessProfiles agentId={agent.id} active />}
 					</section>
 
 					{agent && (

@@ -1,6 +1,7 @@
 // Governance types that match the Go backend structures
 
 import { ModelProviderName, RequestType } from "./config";
+import type { AgentGrant } from "./agents";
 import type { RelayGrant } from "./relays";
 
 /** Window settings the reset duration cannot express. Only valid on "1Q". */
@@ -174,10 +175,10 @@ export interface VirtualKeyProviderConfig {
 	keys?: DBKey[]; // Associated database keys for this provider (only used when allow_all_keys is false)
 }
 
-/** A virtual key's grant to call one registered A2A agent. Agents are keyed by name. */
+/** A virtual key's grant to call one registered A2A agent, naming the agent by ID. */
 export interface VirtualKeyAgentGrant {
 	virtual_key_id: string;
-	agent_name: string;
+	agent_id: string;
 	created_at: string;
 }
 
@@ -254,7 +255,7 @@ export interface CreateVirtualKeyRequest {
 	description?: string;
 	provider_configs?: VirtualKeyProviderConfigRequest[];
 	mcp_configs?: VirtualKeyMCPConfigRequest[];
-	agent_grants?: { agent_name: string }[];
+	agent_grants?: AgentGrant[];
 	relay_configs?: RelayGrant[];
 	team_id?: string;
 	customer_id?: string;
@@ -276,7 +277,7 @@ export interface UpdateVirtualKeyRequest {
 	description?: string;
 	provider_configs?: VirtualKeyProviderConfigUpdateRequest[];
 	mcp_configs?: VirtualKeyMCPConfigRequest[];
-	agent_grants?: { agent_name: string }[];
+	agent_grants?: AgentGrant[];
 	relay_configs?: RelayGrant[];
 	team_id?: string | null;
 	customer_id?: string | null;

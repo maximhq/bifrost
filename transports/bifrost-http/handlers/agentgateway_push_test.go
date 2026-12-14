@@ -57,22 +57,24 @@ func (s *agentPushStore) PrepareAgentPushConfig(config *schemas.AgentPushConfig)
 	return func(ctx context.Context) error { return s.SaveAgentPushConfig(ctx, config) }, nil
 }
 
-func (s *agentPushStore) BindAgentPushConfigTask(_ context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error {
+// BindAgentPushConfigTask moves the pending config the token authenticates onto taskID.
+func (s *agentPushStore) BindAgentPushConfigTask(_ context.Context, agentID, ingressTokenHash, pendingTaskID, taskID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, config := range s.configs {
-		if config.AgentName == agentName && config.IngressTokenHash == ingressTokenHash && config.TaskID == pendingTaskID {
+		if config.AgentID == agentID && config.IngressTokenHash == ingressTokenHash && config.TaskID == pendingTaskID {
 			s.configs[i].TaskID = taskID
 		}
 	}
 	return nil
 }
 
-func (s *agentPushStore) GetAgentPushConfig(_ context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
+// GetAgentPushConfig returns the agent's config for the task and config ID, or nil.
+func (s *agentPushStore) GetAgentPushConfig(_ context.Context, agentID, taskID, configID string) (*schemas.AgentPushConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, config := range s.configs {
-		if config.AgentName == agentName && config.TaskID == taskID && config.ConfigID == configID {
+		if config.AgentID == agentID && config.TaskID == taskID && config.ConfigID == configID {
 			result := config
 			return &result, nil
 		}
@@ -81,15 +83,17 @@ func (s *agentPushStore) GetAgentPushConfig(_ context.Context, agentName, taskID
 }
 
 // GetAgentPushConfigMetadata returns the config as GetAgentPushConfig does.
-func (s *agentPushStore) GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
-	return s.GetAgentPushConfig(ctx, agentName, taskID, configID)
+func (s *agentPushStore) GetAgentPushConfigMetadata(ctx context.Context, agentID, taskID, configID string) (*schemas.AgentPushConfig, error) {
+	return s.GetAgentPushConfig(ctx, agentID, taskID, configID)
 }
 
-func (s *agentPushStore) GetAgentPushConfigByIngressTokenHash(_ context.Context, agentName, hash string) (*schemas.AgentPushConfig, error) {
+// GetAgentPushConfigByIngressTokenHash returns the agent's config the token hash authenticates, or
+// nil.
+func (s *agentPushStore) GetAgentPushConfigByIngressTokenHash(_ context.Context, agentID, hash string) (*schemas.AgentPushConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, config := range s.configs {
-		if config.AgentName == agentName && config.IngressTokenHash == hash {
+		if config.AgentID == agentID && config.IngressTokenHash == hash {
 			result := config
 			return &result, nil
 		}
@@ -97,7 +101,8 @@ func (s *agentPushStore) GetAgentPushConfigByIngressTokenHash(_ context.Context,
 	return nil, nil
 }
 
-func (s *agentPushStore) ListAgentPushConfigs(_ context.Context, agentName, taskID string) ([]schemas.AgentPushConfig, error) {
+// ListAgentPushConfigs lists no configuration.
+func (s *agentPushStore) ListAgentPushConfigs(_ context.Context, agentID, taskID string) ([]schemas.AgentPushConfig, error) {
 	return nil, nil
 }
 
@@ -105,15 +110,18 @@ func (s *agentPushStore) ListAgentPushConfigsPaginated(context.Context, schemas.
 	return nil, 0, nil
 }
 
-func (s *agentPushStore) ListAgentPushConfigAgentNames(context.Context) ([]string, error) {
+// ListAgentPushConfigAgentIDs lists no agent.
+func (s *agentPushStore) ListAgentPushConfigAgentIDs(context.Context) ([]string, error) {
 	return nil, nil
 }
 
-func (s *agentPushStore) DeleteAgentPushConfig(_ context.Context, agentName, taskID, configID string) (bool, error) {
+// DeleteAgentPushConfig deletes nothing.
+func (s *agentPushStore) DeleteAgentPushConfig(_ context.Context, agentID, taskID, configID string) (bool, error) {
 	return false, nil
 }
 
-func (s *agentPushStore) DeletePendingAgentPushConfig(_ context.Context, agentName, ingressTokenHash, pendingTaskID string) (bool, error) {
+// DeletePendingAgentPushConfig deletes nothing.
+func (s *agentPushStore) DeletePendingAgentPushConfig(_ context.Context, agentID, ingressTokenHash, pendingTaskID string) (bool, error) {
 	return false, nil
 }
 
@@ -148,6 +156,10 @@ func (s *agentPushStore) PruneAgentPushDeliveries(context.Context, time.Time) er
 	return nil
 }
 
+// TestAgentGatewayPushIngressRoute checks that the push callback route authenticates a push with
+// its per-config token and queues it, whether the path names the agent by its ID, as every
+// callback URL Bifrost builds does, or by its name, as a callback URL built before agents had IDs
+// does; the same push through either path is one delivery, and a path naming no agent answers 404.
 func TestAgentGatewayPushIngressRoute(t *testing.T) {
 	card := &a2a.AgentCard{Name: "push-fixture", Version: "1", SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface("http://unused/rpc", a2a.TransportProtocolJSONRPC)}}
 	upstream := httptest.NewServer(a2asrv.NewStaticAgentCardHandler(card))
@@ -155,17 +167,19 @@ func TestAgentGatewayPushIngressRoute(t *testing.T) {
 
 	token := "ingress-token"
 	hash := sha256.Sum256([]byte(token))
-	store := &agentPushStore{configs: []schemas.AgentPushConfig{{
-		AgentName:        "push-fixture",
+	store := &agentPushStore{}
+	config := agentTestConfig(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}))
+	manager := newAgentTestClient(t, config, schemas.AgentsConfig{PrivateAllowlist: func() []string { return []string{"127.0.0.1"} }, ExternalURL: func() string { return "http://gateway" }, PushStore: store})
+	registered, err := registerTestAgent(config, manager, "push-fixture", upstream.URL+a2asrv.WellKnownAgentCardPath, agentRegistrationFields{CredentialOrigins: []string{"http://unused"}})
+	require.NoError(t, err)
+	require.NotEqual(t, "push-fixture", registered.ID, "the agent's ID is not its name")
+	store.configs = []schemas.AgentPushConfig{{
+		AgentID:          registered.ID,
 		TaskID:           "task-1",
 		ConfigID:         "cfg-1",
 		URL:              "http://client.example/callback",
 		IngressTokenHash: hex.EncodeToString(hash[:]),
-	}}}
-	config := agentTestConfig(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}))
-	manager := newAgentTestClient(t, config, schemas.AgentsConfig{PrivateAllowlist: func() []string { return []string{"127.0.0.1"} }, ExternalURL: func() string { return "http://gateway" }, PushStore: store})
-	_, err := registerTestAgent(config, manager, "push-fixture", upstream.URL+a2asrv.WellKnownAgentCardPath, agentRegistrationFields{CredentialOrigins: []string{"http://unused"}})
-	require.NoError(t, err)
+	}}
 
 	h, err := NewAgentGatewayHandler(&liveAgentManager{config: config, runtime: manager}, config, pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
@@ -207,8 +221,10 @@ func TestAgentGatewayPushIngressRoute(t *testing.T) {
 		return resp.StatusCode(), string(resp.Body())
 	}
 
-	status, body := post("push-fixture", token)
+	status, body := post(registered.ID, token)
 	require.Equal(t, fasthttp.StatusAccepted, status, body)
+	status, body = post("push-fixture", token)
+	require.Equal(t, fasthttp.StatusAccepted, status, "a callback URL naming the agent is accepted: %s", body)
 	status, _ = post("push-fixture", "wrong-token")
 	require.Equal(t, fasthttp.StatusUnauthorized, status)
 	status, _ = post("push-fixture", "")
@@ -417,13 +433,14 @@ type configStorePushGateway struct {
 	upstream    *push.InMemoryPushConfigStore
 	executions  *atomic.Int64
 	callbackURL string
+	agentID     string
 	mu          sync.Mutex
 	received    []recordedPushDelivery
 	post        func(token string, payload []byte) int
 }
 
 // startConfigStorePushGateway builds the gateway and registers the
-// "push-store" agent. Install vault hooks and the encryption key before
+// "push-store" agent, whose ID it keeps. Install vault hooks and the encryption key before
 // calling it. Everything is closed on cleanup.
 func startConfigStorePushGateway(t *testing.T) *configStorePushGateway {
 	t.Helper()
@@ -489,16 +506,17 @@ func startConfigStorePushGatewayWith(t *testing.T, wrapped bool) *configStorePus
 		AllowPrivatePushCallbacks: true,
 		PushStore:                 pushStore,
 	})
-	_, err = registerTestAgent(g.config, g.runtime, "push-store", upstream.URL+a2asrv.WellKnownAgentCardPath, agentRegistrationFields{AllowByDefault: true, CredentialOrigins: []string{upstream.URL}})
+	registered, err := registerTestAgent(g.config, g.runtime, "push-store", upstream.URL+a2asrv.WellKnownAgentCardPath, agentRegistrationFields{AllowByDefault: true, CredentialOrigins: []string{upstream.URL}})
 	require.NoError(t, err)
+	g.agentID = registered.ID
 
-	protocol, ok := g.runtime.AgentProtocolHandler("push-store")
+	protocol, ok := g.runtime.AgentProtocolHandler(g.agentID)
 	require.True(t, ok)
 	rpcServer := httptest.NewServer(protocol)
 	t.Cleanup(rpcServer.Close)
 	g.clients["jsonrpc"], err = a2aclient.NewFromEndpoints(ctx, []*a2a.AgentInterface{a2a.NewAgentInterface(rpcServer.URL, a2a.TransportProtocolJSONRPC)}, a2aclient.WithJSONRPCTransport(rpcServer.Client()))
 	require.NoError(t, err)
-	rest, ok := g.runtime.AgentRESTHandler("push-store")
+	rest, ok := g.runtime.AgentRESTHandler(g.agentID)
 	require.True(t, ok)
 	restServer := httptest.NewServer(rest)
 	t.Cleanup(restServer.Close)
@@ -524,7 +542,7 @@ func startConfigStorePushGatewayWith(t *testing.T, wrapped bool) *configStorePus
 		defer fasthttp.ReleaseRequest(req)
 		defer fasthttp.ReleaseResponse(resp)
 		req.Header.SetMethod(fasthttp.MethodPost)
-		req.SetRequestURI("http://test.local/agents/a2a/push-store" + agent.GatewayPushCallbackPathSuffix)
+		req.SetRequestURI("http://test.local/agents/a2a/" + g.agentID + agent.GatewayPushCallbackPathSuffix)
 		req.Header.Set(agent.PushNotificationTokenHeader, token)
 		req.SetBody(payload)
 		require.NoError(t, ingress.Do(req, resp))
@@ -549,14 +567,15 @@ func (g *configStorePushGateway) send(transport string, config *a2a.SendMessageC
 }
 
 // upstreamToken returns the gateway-minted ingress token the upstream holds
-// for one push config of the task, or "" when the upstream has none.
+// for one push config of the task, or "" when the upstream has none. The
+// callback URL the upstream holds names the agent by its ID.
 func (g *configStorePushGateway) upstreamToken(t *testing.T, taskID a2a.TaskID, configID string) string {
 	t.Helper()
 	configs, err := g.upstream.List(context.Background(), taskID)
 	require.NoError(t, err)
 	for _, config := range configs {
 		if configID == "" || config.ID == configID {
-			require.Equal(t, "http://gateway/agents/a2a/push-store"+agent.GatewayPushCallbackPathSuffix, config.URL)
+			require.Equal(t, "http://gateway/agents/a2a/"+g.agentID+agent.GatewayPushCallbackPathSuffix, config.URL)
 			return config.Token
 		}
 	}
@@ -612,7 +631,7 @@ func (g *configStorePushGateway) waitForFirstAttempt(t *testing.T, taskID a2a.Ta
 	var row pushDeliveryRow
 	require.Eventually(t, func() bool {
 		row = pushDeliveryRow{}
-		err := g.store.DB().Raw(`SELECT status, attempts, last_error FROM config_agent_push_deliveries WHERE agent_name = ? AND task_id = ?`, "push-store", string(taskID)).Scan(&row).Error
+		err := g.store.DB().Raw(`SELECT status, attempts, last_error FROM config_agent_push_deliveries WHERE agent_id = ? AND task_id = ?`, g.agentID, string(taskID)).Scan(&row).Error
 		return err == nil && row.Attempts > 0
 	}, 10*time.Second, 10*time.Millisecond, "the delivery for %s was never attempted", taskID)
 	return row
@@ -625,7 +644,7 @@ func (g *configStorePushGateway) rawPushSecrets(t *testing.T, taskID, configID s
 		Token           *string
 		AuthCredentials *string
 	}
-	require.NoError(t, g.store.DB().Raw(`SELECT token, auth_credentials FROM config_agent_push_configs WHERE agent_name = ? AND task_id = ? AND config_id = ?`, "push-store", taskID, configID).Scan(&row).Error)
+	require.NoError(t, g.store.DB().Raw(`SELECT token, auth_credentials FROM config_agent_push_configs WHERE agent_id = ? AND task_id = ? AND config_id = ?`, g.agentID, taskID, configID).Scan(&row).Error)
 	return row.Token, row.AuthCredentials
 }
 
@@ -633,7 +652,7 @@ func (g *configStorePushGateway) rawPushSecrets(t *testing.T, taskID, configID s
 func (g *configStorePushGateway) pushRowCount(t *testing.T) int64 {
 	t.Helper()
 	var n int64
-	require.NoError(t, g.store.DB().Table(pushVaultTable).Where("agent_name = ?", "push-store").Count(&n).Error)
+	require.NoError(t, g.store.DB().Table(pushVaultTable).Where("agent_id = ?", g.agentID).Count(&n).Error)
 	return n
 }
 
@@ -661,8 +680,8 @@ func (g *configStorePushGateway) insertLegacyPushRow(t *testing.T, taskID, confi
 	hash := sha256.Sum256([]byte(ingressToken))
 	now := time.Now().UTC()
 	require.NoError(t, g.store.DB().Exec(
-		`INSERT INTO config_agent_push_configs (agent_name, task_id, config_id, url, tenant, token, auth_scheme, auth_credentials, ingress_token_hash, encryption_status, created_at, updated_at) VALUES (?, ?, ?, ?, '', ?, 'Bearer', ?, ?, ?, ?, ?)`,
-		"push-store", taskID, configID, url, token, credentials, hex.EncodeToString(hash[:]), encryptionStatus, now, now,
+		`INSERT INTO config_agent_push_configs (agent_id, task_id, config_id, url, tenant, token, auth_scheme, auth_credentials, ingress_token_hash, encryption_status, created_at, updated_at) VALUES (?, ?, ?, ?, '', ?, 'Bearer', ?, ?, ?, ?, ?)`,
+		g.agentID, taskID, configID, url, token, credentials, hex.EncodeToString(hash[:]), encryptionStatus, now, now,
 	).Error)
 	return ingressToken
 }
@@ -885,7 +904,7 @@ func TestAgentGatewayPushStrictEncryptionStoresCiphertext(t *testing.T) {
 					Token           *string
 					AuthCredentials *string
 				}
-				require.NoError(t, g.store.DB().Raw(`SELECT token, auth_credentials FROM config_agent_push_configs WHERE agent_name = ? AND config_id = ?`, "push-store", configID).Scan(&row).Error)
+				require.NoError(t, g.store.DB().Raw(`SELECT token, auth_credentials FROM config_agent_push_configs WHERE agent_id = ? AND config_id = ?`, g.agentID, configID).Scan(&row).Error)
 				rawToken, rawCredentials = row.Token, row.AuthCredentials
 			} else {
 				rawToken, rawCredentials = g.rawPushSecrets(t, string(taskID), configID)
@@ -989,7 +1008,7 @@ func testRefusedReplacementKeepsExistingRegistration(t *testing.T, wrapped bool)
 			_, err := g.clients[transport].CreateTaskPushConfig(ctx, &a2a.PushConfig{TaskID: taskID, ID: configID, URL: g.callbackURL + "/replacement", Token: "replacement-token"})
 			require.Error(t, err, "the secret-bearing replacement must be refused without an encryption key")
 			require.Equal(t, before, g.upstreamToken(t, taskID, configID), "a refused replacement must leave the upstream registration unchanged")
-			stored, err := g.store.GetAgentPushConfig(ctx, "push-store", string(taskID), configID)
+			stored, err := g.store.GetAgentPushConfig(ctx, g.agentID, string(taskID), configID)
 			require.NoError(t, err)
 			require.NotNil(t, stored)
 			require.Equal(t, g.callbackURL+path, stored.URL, "a refused replacement must leave the local row unchanged")
@@ -1031,7 +1050,7 @@ func TestAgentGatewayPushOneBadColumnNeverSendsItsSibling(t *testing.T) {
 		t.Run(column, func(t *testing.T) {
 			path := "/bad-" + column
 			taskID, configID := g.registerPush(t, "jsonrpc", false, "cfg-bad-"+column, a2a.PushConfig{URL: g.callbackURL + path, Token: "sibling-token", Auth: &a2a.PushAuthInfo{Scheme: "Bearer", Credentials: "sibling-credentials"}})
-			require.NoError(t, g.store.DB().Exec("UPDATE config_agent_push_configs SET "+column+" = ? WHERE agent_name = ? AND task_id = ? AND config_id = ?", "bm90LXRoZS1jaXBoZXJ0ZXh0LW9mLWFueXRoaW5n", "push-store", string(taskID), configID).Error)
+			require.NoError(t, g.store.DB().Exec("UPDATE config_agent_push_configs SET "+column+" = ? WHERE agent_id = ? AND task_id = ? AND config_id = ?", "bm90LXRoZS1jaXBoZXJ0ZXh0LW9mLWFueXRoaW5n", g.agentID, string(taskID), configID).Error)
 			require.Equal(t, fasthttp.StatusAccepted, g.pushEventStatus(t, g.upstreamToken(t, taskID, configID), taskID), "the ingress must accept the push")
 			outcome := g.waitForFirstAttempt(t, taskID)
 			require.Empty(t, g.deliveriesTo(path), "the readable sibling must never be sent alone")
@@ -1062,11 +1081,11 @@ func TestAgentGatewayPushMakesNoVaultCallsForPushColumns(t *testing.T) {
 	require.NoError(t, err)
 	_, err = g.clients["jsonrpc"].ListTaskPushConfigs(ctx, &a2a.ListTaskPushConfigRequest{TaskID: explicitTask})
 	require.NoError(t, err)
-	_, _, err = g.runtime.ListAgentPushConfigs(ctx, schemas.AgentPushConfigQuery{AgentNames: []string{"push-store"}, Limit: 25})
+	_, _, err = g.runtime.ListAgentPushConfigs(ctx, schemas.AgentPushConfigQuery{AgentIDs: []string{g.agentID}, Limit: 25})
 	require.NoError(t, err)
 	require.NoError(t, g.clients["jsonrpc"].DeleteTaskPushConfig(ctx, &a2a.DeleteTaskPushConfigRequest{TaskID: explicitTask, ID: explicitConfig}))
-	require.NoError(t, g.config.ConfigStore.DeleteAgentRegistration(ctx, "push-store"))
-	require.NoError(t, (&liveAgentManager{config: g.config, runtime: g.runtime}).RemoveAgentRegistration(ctx, "push-store"))
+	require.NoError(t, g.config.ConfigStore.DeleteAgentRegistration(ctx, g.agentID))
+	require.NoError(t, (&liveAgentManager{config: g.config, runtime: g.runtime}).RemoveAgentRegistration(ctx, g.agentID))
 	stores, resolves, removes := vault.pushCalls()
 	require.Zero(t, stores, "push secrets must never be written to the vault")
 	require.Zero(t, resolves, "push secrets must never be read from the vault")
@@ -1124,7 +1143,7 @@ func testMetadataReadsLoadNoSecretColumns(t *testing.T, wrapped bool) {
 	_, err = g.clients["jsonrpc"].ListTaskPushConfigs(ctx, &a2a.ListTaskPushConfigRequest{TaskID: taskID})
 	require.NoError(t, err)
 	setPhase("management list")
-	_, _, err = g.runtime.ListAgentPushConfigs(ctx, schemas.AgentPushConfigQuery{AgentNames: []string{"push-store"}, Limit: 25})
+	_, _, err = g.runtime.ListAgentPushConfigs(ctx, schemas.AgentPushConfigQuery{AgentIDs: []string{g.agentID}, Limit: 25})
 	require.NoError(t, err)
 	setPhase("ingress")
 	g.pushEvent(t, upstream, taskID)

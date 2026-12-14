@@ -1425,7 +1425,8 @@ func (p *GovernancePlugin) PreA2AHook(ctx *schemas.BifrostContext, req *schemas.
 		}}, nil
 	}
 
-	if !p.agentEnabled(req.AgentName) {
+	// The agent is decided on by its ID; refusals name it as the caller addressed it.
+	if !p.agentEnabled(req.AgentID) {
 		return deny(DecisionAgentBlocked, fmt.Sprintf("Agent '%s' is disabled or unknown", req.AgentName))
 	}
 
@@ -1433,7 +1434,7 @@ func (p *GovernancePlugin) PreA2AHook(ctx *schemas.BifrostContext, req *schemas.
 	if err != nil {
 		return deny(DecisionAccessUnresolved, err.Error())
 	}
-	if defaultPermit := p.defaultAgentPermit(ctx.Grant().Identity(), req.AgentName); defaultPermit != nil {
+	if defaultPermit := p.defaultAgentPermit(ctx.Grant().Identity(), req.AgentID); defaultPermit != nil {
 		bases := []schemas.Permit{defaultPermit}
 		var scoping schemas.Permit
 		var mode grant.CompositionMode
@@ -1451,8 +1452,8 @@ func (p *GovernancePlugin) PreA2AHook(ctx *schemas.BifrostContext, req *schemas.
 	if access == nil {
 		return deny(DecisionAccessNotFound, "Access not found")
 	}
-	if !access.IsAgentAllowed(req.AgentName) {
-		return deny(DecisionAgentBlocked, denialReason(fmt.Sprintf("Agent '%s' is not allowed", req.AgentName), access.DeniedPermitsForAgent(req.AgentName)))
+	if !access.IsAgentAllowed(req.AgentID) {
+		return deny(DecisionAgentBlocked, denialReason(fmt.Sprintf("Agent '%s' is not allowed", req.AgentName), access.DeniedPermitsForAgent(req.AgentID)))
 	}
 	return req, nil, nil
 }

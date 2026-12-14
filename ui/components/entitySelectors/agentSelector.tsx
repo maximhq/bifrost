@@ -1,4 +1,5 @@
-// Searchable A2A agent selector. The agents endpoint returns the full
+// Searchable A2A agent selector. Options carry the agent's ID as their value
+// and its name as their label. The agents endpoint returns the full
 // registration list in one call, so search filters client-side rather than
 // re-querying per keystroke.
 
@@ -25,7 +26,7 @@ export function AgentSelector(props: AgentSelectorProps) {
 		return (data?.agents ?? [])
 			.filter((agent) => !needle || agent.name.toLowerCase().includes(needle))
 			.map((agent) => ({
-				value: agent.name,
+				value: agent.id,
 				label: agent.name,
 				// Surfaces the two states that change what a grant means: an open
 				// agent needs none, a disabled one will not answer.

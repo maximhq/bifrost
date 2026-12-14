@@ -458,10 +458,10 @@ type CreateVirtualKeyRequest struct {
 	DisableContentLogging *bool `json:"disable_content_logging,omitempty"`
 	// Metadata is free-form key/value attribution (cost center, owner, ...). See
 	// configstoreTables.ValidateVirtualKeyMetadata for the rules.
-	Metadata    map[string]string `json:"metadata,omitempty"`
-	AgentGrants []struct {
-		AgentName string `json:"agent_name" validate:"required"`
-	} `json:"agent_grants,omitempty"` // Empty means no agents allowed (deny-by-default)
+	Metadata map[string]string `json:"metadata,omitempty"`
+	// AgentGrants lists the agents the key may call, by ID. Empty means no agents allowed
+	// (deny-by-default).
+	AgentGrants []agentGrantBody `json:"agent_grants,omitempty"`
 	// RelayConfigs lists the relays the key may call, by ID. Empty means no relay (deny-by-default).
 	RelayConfigs []relayConfigBody `json:"relay_configs,omitempty"`
 	// Deprecated: use RelayConfigs. Each relay listed is granted on every route; ignored when
@@ -475,6 +475,12 @@ type CreateVirtualKeyRequest struct {
 type relayConfigBody struct {
 	RelayID string            `json:"relay_id" validate:"required"`
 	Routes  schemas.WhiteList `json:"routes,omitempty"`
+}
+
+// agentGrantBody is one agent a virtual key may call, by ID. A grant that names its agent only by
+// agent_name carries no ID and is refused.
+type agentGrantBody struct {
+	AgentID string `json:"agent_id" validate:"required"`
 }
 
 // relayGrantBody is one entry of the deprecated relay_grants: a relay, by ID, granted on every route.
@@ -537,11 +543,9 @@ type UpdateVirtualKeyRequest struct {
 	DisableContentLogging schemas.OptionalJSON[bool] `json:"disable_content_logging,omitempty"`
 	// Metadata replaces the key's metadata as a whole: omitted (or null) leaves it unchanged,
 	// {} clears it, and any other object becomes the new metadata.
-	Metadata    *map[string]string `json:"metadata,omitempty"`
-	AgentGrants []struct {
-		AgentName string `json:"agent_name" validate:"required"`
-	} `json:"agent_grants,omitempty"` // Omitted leaves grants unchanged; [] clears all grants
-	RelayConfigs []relayConfigBody `json:"relay_configs,omitempty"` // Omitted leaves grants unchanged; [] clears them
+	Metadata     *map[string]string `json:"metadata,omitempty"`
+	AgentGrants  []agentGrantBody   `json:"agent_grants,omitempty"`  // Omitted leaves grants unchanged; [] clears all grants
+	RelayConfigs []relayConfigBody  `json:"relay_configs,omitempty"` // Omitted leaves grants unchanged; [] clears them
 	// Deprecated: use RelayConfigs. Each relay listed is granted on every route; ignored when
 	// relay_configs is sent.
 	RelayGrants []relayGrantBody `json:"relay_grants,omitempty"`
@@ -2373,6 +2377,22 @@ func relayGrantRows(configs []relayConfigBody, grants []relayGrantBody) ([]confi
 	return rows, nil
 }
 
+// agentGrantRows turns the request's agent_grants into the key's grant rows. It refuses an agent
+// given twice; the store checks the agents exist and refuses a grant with no agent ID.
+func agentGrantRows(virtualKeyID string, grants []agentGrantBody) ([]configstoreTables.TableVirtualKeyAgentGrant, error) {
+	seen := make(map[string]bool, len(grants))
+	rows := make([]configstoreTables.TableVirtualKeyAgentGrant, 0, len(grants))
+	for _, g := range grants {
+		if seen[g.AgentID] {
+			return nil, &badRequestError{err: fmt.Errorf("duplicate agent_id: %s", g.AgentID)}
+		}
+		seen[g.AgentID] = true
+		rows = append(rows, configstoreTables.TableVirtualKeyAgentGrant{VirtualKeyID: virtualKeyID, AgentID: g.AgentID})
+	}
+	return rows, nil
+}
+
+// classifyRelayGrantError reports a relay grant the store refused as the caller's fault.
 func classifyRelayGrantError(err error) error {
 	if errors.Is(err, configstore.ErrInvalidRelayGrant) {
 		return &badRequestError{err: err}
@@ -2380,6 +2400,7 @@ func classifyRelayGrantError(err error) error {
 	return err
 }
 
+// classifyAgentGrantReplacementError reports an agent grant the store refused as the caller's fault.
 func classifyAgentGrantReplacementError(err error) error {
 	if errors.Is(err, configstore.ErrInvalidAgentGrant) {
 		return &badRequestError{err: err}
@@ -2637,20 +2658,14 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 			}
 		}
 		if req.AgentGrants != nil {
-			// Check for duplicate AgentName values before processing
-			seenAgentNames := make(map[string]bool)
-			agentNames := make([]string, 0, len(req.AgentGrants))
-			for _, ag := range req.AgentGrants {
-				if seenAgentNames[ag.AgentName] {
-					return &badRequestError{err: fmt.Errorf("duplicate agent_name: %s", ag.AgentName)}
-				}
-				seenAgentNames[ag.AgentName] = true
-				agentNames = append(agentNames, ag.AgentName)
+			grants, err := agentGrantRows(vk.ID, req.AgentGrants)
+			if err != nil {
+				return err
 			}
 			// Grants are written in the same transaction as the rest of the key, and the
-			// store validates the names before deleting anything, so unknown or empty
-			// names are the caller's fault and surface as 400.
-			if err := h.configStore.ReplaceVirtualKeyAgentGrants(ctx, vk.ID, agentNames, tx); err != nil {
+			// store validates the IDs before deleting anything, so unknown or empty
+			// IDs are the caller's fault and surface as 400.
+			if err := h.configStore.ReplaceVirtualKeyAgentGrants(ctx, vk.ID, grants, tx); err != nil {
 				return classifyAgentGrantReplacementError(err)
 			}
 		}
@@ -3353,19 +3368,13 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 		// A nil AgentGrants slice means the caller omitted the field, which preserves
 		// existing grants; an explicit empty list reaches the store and clears them.
 		if req.AgentGrants != nil {
-			// Check for duplicate AgentName values among all grants before processing
-			seenAgentNames := make(map[string]bool)
-			agentNames := make([]string, 0, len(req.AgentGrants))
-			for _, ag := range req.AgentGrants {
-				if seenAgentNames[ag.AgentName] {
-					return &badRequestError{err: fmt.Errorf("duplicate agent_name: %s", ag.AgentName)}
-				}
-				seenAgentNames[ag.AgentName] = true
-				agentNames = append(agentNames, ag.AgentName)
+			grants, err := agentGrantRows(vk.ID, req.AgentGrants)
+			if err != nil {
+				return err
 			}
 			// Only this VK's grants are replaced, inside the same transaction as the
 			// rest of the update, with validation performed before any deletion.
-			if err := h.configStore.ReplaceVirtualKeyAgentGrants(ctx, vk.ID, agentNames, tx); err != nil {
+			if err := h.configStore.ReplaceVirtualKeyAgentGrants(ctx, vk.ID, grants, tx); err != nil {
 				return classifyAgentGrantReplacementError(err)
 			}
 		}

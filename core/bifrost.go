@@ -11729,8 +11729,8 @@ func (bifrost *Bifrost) newAgentManager(config *schemas.AgentsConfig) (*agent.Ma
 		return nil, fmt.Errorf("failed to initialize agent gateway: %w", err)
 	}
 	agentCount := 0
-	if names, err := bifrost.account.GetConfiguredAgents(); err == nil {
-		agentCount = len(names)
+	if ids, err := bifrost.account.GetConfiguredAgents(); err == nil {
+		agentCount = len(ids)
 	}
 	pushStatus := "disabled (external client URL not configured)"
 	if config.ExternalURL != nil && config.ExternalURL() != "" {
@@ -11762,73 +11762,74 @@ func (bifrost *Bifrost) InspectAgent(ctx context.Context, agentCardURL string, d
 	return bifrost.agentManager.Inspect(ctx, agentCardURL, discoveryAuth)
 }
 
-// ReloadAgentRegistration rebuilds the runtime of the agent named from the registration the
-// account serves, once its configuration there changed; a disabled registration, or none, is no
-// longer served. A registration that fails agent.ValidateRegistration leaves the previous runtime
-// serving and its error is returned. In-flight requests drain on the previous runtime.
-func (bifrost *Bifrost) ReloadAgentRegistration(name string) error {
+// ReloadAgentRegistration rebuilds the runtime of the agent with ID id from the registration the
+// account serves, once its configuration there changed; a renamed agent is served under its new
+// name, and a disabled registration, or none, is no longer served. A registration that fails
+// agent.ValidateRegistration leaves the previous runtime serving and its error is returned.
+// In-flight requests drain on the previous runtime.
+func (bifrost *Bifrost) ReloadAgentRegistration(id string) error {
 	if bifrost.agentManager == nil {
 		return errAgentsNotConfigured
 	}
-	return bifrost.agentManager.ReloadRegistration(name)
+	return bifrost.agentManager.ReloadRegistration(id)
 }
 
-// RemoveAgentRegistration stops serving the agent named once the account no longer serves it. The
-// runtime follows the account, so an agent of the same name the account serves again (registered
-// since) is built instead, and an error is that agent's failed validation, which its own
-// ReloadAgentRegistration reports.
-func (bifrost *Bifrost) RemoveAgentRegistration(name string) error {
+// RemoveAgentRegistration stops serving the agent with ID id once the account no longer serves it.
+// The runtime follows the account, so an agent registered again under the same name since, which
+// has an ID of its own, is left serving.
+func (bifrost *Bifrost) RemoveAgentRegistration(id string) error {
 	if bifrost.agentManager == nil {
 		return errAgentsNotConfigured
 	}
-	return bifrost.agentManager.ReloadRegistration(name)
+	return bifrost.agentManager.ReloadRegistration(id)
 }
 
-// AgentCardHandler serves the gateway-facing Agent Card of the agent named, through the A2A hooks;
-// requestOrigin sets the advertised gateway URL, the configured external URL when empty. It reports
-// false for an agent not served, or without agents configured.
-func (bifrost *Bifrost) AgentCardHandler(name, requestOrigin string) (http.Handler, bool) {
+// AgentCardHandler serves the gateway-facing Agent Card of the agent with ID id, through the A2A
+// hooks; requestOrigin sets the advertised gateway URL, the configured external URL when empty. It
+// reports false for an agent not served, or without agents configured.
+func (bifrost *Bifrost) AgentCardHandler(id, requestOrigin string) (http.Handler, bool) {
 	if bifrost.agentManager == nil {
 		return nil, false
 	}
-	return bifrost.agentManager.CardHandler(name, requestOrigin)
+	return bifrost.agentManager.CardHandler(id, requestOrigin)
 }
 
-// AgentRESTHandler returns the HTTP+JSON binding of the agent named, whose routes are relative to
-// the agent's REST mount point; false for an agent not served, or without agents configured.
-func (bifrost *Bifrost) AgentRESTHandler(name string) (http.Handler, bool) {
+// AgentRESTHandler returns the HTTP+JSON binding of the agent with ID id, whose routes are relative
+// to the agent's REST mount point; false for an agent not served, or without agents configured.
+func (bifrost *Bifrost) AgentRESTHandler(id string) (http.Handler, bool) {
 	if bifrost.agentManager == nil {
 		return nil, false
 	}
-	return bifrost.agentManager.RESTHandler(name)
+	return bifrost.agentManager.RESTHandler(id)
 }
 
-// AgentProtocolHandler returns the JSON-RPC binding of the agent named; false for an agent not
+// AgentProtocolHandler returns the JSON-RPC binding of the agent with ID id; false for an agent not
 // served, or without agents configured.
-func (bifrost *Bifrost) AgentProtocolHandler(name string) (http.Handler, bool) {
+func (bifrost *Bifrost) AgentProtocolHandler(id string) (http.Handler, bool) {
 	if bifrost.agentManager == nil {
 		return nil, false
 	}
-	return bifrost.agentManager.ProtocolHandler(name)
+	return bifrost.agentManager.ProtocolHandler(id)
 }
 
-// AgentRequestHandler returns the request handler the agent's bindings share, for a binding the
-// caller serves itself (gRPC); false for an agent not served, or without agents configured.
-func (bifrost *Bifrost) AgentRequestHandler(name string) (a2asrv.RequestHandler, bool) {
+// AgentRequestHandler returns the request handler the bindings of the agent with ID id share, for a
+// binding the caller serves itself (gRPC); false for an agent not served, or without agents
+// configured.
+func (bifrost *Bifrost) AgentRequestHandler(id string) (a2asrv.RequestHandler, bool) {
 	if bifrost.agentManager == nil {
 		return nil, false
 	}
-	return bifrost.agentManager.A2ARequestHandler(name)
+	return bifrost.agentManager.A2ARequestHandler(id)
 }
 
-// AcceptAgentPushCallback authenticates one upstream push to the agent named with its
+// AcceptAgentPushCallback authenticates one upstream push to the agent with ID agentID with its
 // gateway-minted token and queues it for delivery, returning the HTTP status to answer (202 once
 // queued).
-func (bifrost *Bifrost) AcceptAgentPushCallback(ctx context.Context, agentName, token string, body []byte) (int, error) {
+func (bifrost *Bifrost) AcceptAgentPushCallback(ctx context.Context, agentID, token string, body []byte) (int, error) {
 	if bifrost.agentManager == nil {
 		return http.StatusNotFound, errAgentsNotConfigured
 	}
-	return bifrost.agentManager.AcceptPushCallback(ctx, agentName, token, body)
+	return bifrost.agentManager.AcceptPushCallback(ctx, agentID, token, body)
 }
 
 // ListAgentPushConfigs pages through the stored push configurations, redacted, with their total;
@@ -11840,21 +11841,22 @@ func (bifrost *Bifrost) ListAgentPushConfigs(ctx context.Context, query schemas.
 	return bifrost.agentManager.ListStoredPushConfigs(ctx, query)
 }
 
-// ListAgentPushConfigAgentNames lists the agents that hold a stored push configuration; none
-// without a push store.
-func (bifrost *Bifrost) ListAgentPushConfigAgentNames(ctx context.Context) ([]string, error) {
+// ListAgentPushConfigAgents lists the agents that hold a stored push configuration, by ID with
+// each one's current name; none without a push store.
+func (bifrost *Bifrost) ListAgentPushConfigAgents(ctx context.Context) ([]schemas.AgentPushConfigAgent, error) {
 	if bifrost.agentManager == nil {
 		return nil, errAgentsNotConfigured
 	}
-	return bifrost.agentManager.ListStoredPushConfigAgentNames(ctx)
+	return bifrost.agentManager.ListStoredPushConfigAgents(ctx)
 }
 
-// DeleteAgentPushConfig deletes one stored push configuration and reports whether it existed.
-func (bifrost *Bifrost) DeleteAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (bool, error) {
+// DeleteAgentPushConfig deletes one stored push configuration of the agent with ID agentID and
+// reports whether it existed.
+func (bifrost *Bifrost) DeleteAgentPushConfig(ctx context.Context, agentID, taskID, configID string) (bool, error) {
 	if bifrost.agentManager == nil {
 		return false, errAgentsNotConfigured
 	}
-	return bifrost.agentManager.DeleteStoredPushConfig(ctx, agentName, taskID, configID)
+	return bifrost.agentManager.DeleteStoredPushConfig(ctx, agentID, taskID, configID)
 }
 
 // POOL & RESOURCE MANAGEMENT

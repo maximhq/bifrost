@@ -2905,38 +2905,39 @@ func (s *BifrostHTTPServer) StartOAuth2SweepWorker(ctx context.Context, shouldSw
 var errAgentGatewayNotInitialized = errors.New("agent gateway is not initialized")
 
 // ReloadAgentRegistration is the handlers.AgentManager this server passes to its agent gateway
-// handler: it re-reads a registration's row, just written, into the live store, retried with
-// lib.RefreshRetry unless opts are given, on the node that took the write and on a peer, then
-// rebuilds the agent's runtime from the account. A row gone by the time it
+// handler: it re-reads the row of the registration with ID id, just written, into the live store,
+// retried with lib.RefreshRetry unless opts are given, on the node that took the write and on a
+// peer, then rebuilds the agent's runtime from the account; a renamed agent is served under its new
+// name. A row gone by the time it
 // is read was deleted meanwhile, so its record is dropped and its runtime retired. A registration the
 // runtime's validator refuses is a *lib.NotAppliedError: the write is in memory and the previous
 // runtime keeps serving. When the re-read fails, or there is no live store, the record and the
 // runtime keep their previous state and the error is a *lib.SavedNotAppliedError. Before the client
 // is built the record still follows the row, since the runtime the client builds reads the account,
 // and errAgentGatewayNotInitialized says no runtime was rebuilt.
-func (s *BifrostHTTPServer) ReloadAgentRegistration(ctx context.Context, name string, opts ...livestore.RefreshOption) error {
-	if err := s.refreshRow(ctx, livestore.KindAgent, name, opts...); err != nil {
+func (s *BifrostHTTPServer) ReloadAgentRegistration(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	if err := s.refreshRow(ctx, livestore.KindAgent, id, opts...); err != nil {
 		return err
 	}
 	if !s.hasClientAndConfigStore() {
 		return errAgentGatewayNotInitialized
 	}
-	return lib.NotApplied(livestore.KindAgent, name, s.Client.ReloadAgentRegistration(name))
+	return lib.NotApplied(livestore.KindAgent, id, s.Client.ReloadAgentRegistration(id))
 }
 
-// RemoveAgentRegistration drops a deleted registration's record by name, reading nothing, and the
-// records that held a grant of the agent are re-read in the same refresh (see removeRecord); then
-// the runtime follows the record, which retires it. The record goes
-// first, so a rebuild that read it before it went is retired too. The removal stands whatever the
-// re-read returns; a failed re-read is a *lib.SavedNotAppliedError. Before the client is built the
-// record is dropped all the same, and errAgentGatewayNotInitialized, joined to any re-read failure,
-// says no runtime followed.
-func (s *BifrostHTTPServer) RemoveAgentRegistration(ctx context.Context, name string) error {
-	err := s.removeRecord(ctx, livestore.KindAgent, name)
+// RemoveAgentRegistration drops a deleted registration's record by its ID, reading nothing, so an
+// agent registered again under its name since is left alone, and the records that held a grant of
+// the agent are re-read in the same refresh (see removeRecord); then the runtime follows the
+// record, which retires it. The record goes first, so a rebuild that read it before it went is
+// retired too. The removal stands whatever the re-read returns; a failed re-read is a
+// *lib.SavedNotAppliedError. Before the client is built the record is dropped all the same, and
+// errAgentGatewayNotInitialized, joined to any re-read failure, says no runtime followed.
+func (s *BifrostHTTPServer) RemoveAgentRegistration(ctx context.Context, id string) error {
+	err := s.removeRecord(ctx, livestore.KindAgent, id)
 	if !s.hasClientAndConfigStore() {
 		return errors.Join(err, errAgentGatewayNotInitialized)
 	}
-	return errors.Join(err, s.Client.RemoveAgentRegistration(name))
+	return errors.Join(err, s.Client.RemoveAgentRegistration(id))
 }
 
 // ValidateAgent checks a registration a create or update is about to write against the agent
@@ -2958,50 +2959,50 @@ func (s *BifrostHTTPServer) InspectAgent(ctx context.Context, agentCardURL strin
 	return s.Client.InspectAgent(ctx, agentCardURL, discoveryAuth)
 }
 
-// AgentCardHandler returns the card binding of the agent named from the client's agent runtime;
-// false when the agent is not served or the client serves no agents.
-func (s *BifrostHTTPServer) AgentCardHandler(name, requestOrigin string) (http.Handler, bool) {
-	if !s.hasClientAndConfigStore() {
-		return nil, false
-	}
-	return s.Client.AgentCardHandler(name, requestOrigin)
-}
-
-// AgentRESTHandler returns the HTTP+JSON binding of the agent named from the client's agent
+// AgentCardHandler returns the card binding of the agent with ID id from the client's agent
 // runtime; false when the agent is not served or the client serves no agents.
-func (s *BifrostHTTPServer) AgentRESTHandler(name string) (http.Handler, bool) {
+func (s *BifrostHTTPServer) AgentCardHandler(id, requestOrigin string) (http.Handler, bool) {
 	if !s.hasClientAndConfigStore() {
 		return nil, false
 	}
-	return s.Client.AgentRESTHandler(name)
+	return s.Client.AgentCardHandler(id, requestOrigin)
 }
 
-// AgentProtocolHandler returns the JSON-RPC binding of the agent named from the client's agent
+// AgentRESTHandler returns the HTTP+JSON binding of the agent with ID id from the client's agent
 // runtime; false when the agent is not served or the client serves no agents.
-func (s *BifrostHTTPServer) AgentProtocolHandler(name string) (http.Handler, bool) {
+func (s *BifrostHTTPServer) AgentRESTHandler(id string) (http.Handler, bool) {
 	if !s.hasClientAndConfigStore() {
 		return nil, false
 	}
-	return s.Client.AgentProtocolHandler(name)
+	return s.Client.AgentRESTHandler(id)
 }
 
-// AgentRequestHandler returns the request handler the gRPC binding serves for the agent named;
+// AgentProtocolHandler returns the JSON-RPC binding of the agent with ID id from the client's agent
+// runtime; false when the agent is not served or the client serves no agents.
+func (s *BifrostHTTPServer) AgentProtocolHandler(id string) (http.Handler, bool) {
+	if !s.hasClientAndConfigStore() {
+		return nil, false
+	}
+	return s.Client.AgentProtocolHandler(id)
+}
+
+// AgentRequestHandler returns the request handler the gRPC binding serves for the agent with ID id;
 // false when the agent is not served or the client serves no agents.
-func (s *BifrostHTTPServer) AgentRequestHandler(name string) (a2asrv.RequestHandler, bool) {
+func (s *BifrostHTTPServer) AgentRequestHandler(id string) (a2asrv.RequestHandler, bool) {
 	if !s.hasClientAndConfigStore() {
 		return nil, false
 	}
-	return s.Client.AgentRequestHandler(name)
+	return s.Client.AgentRequestHandler(id)
 }
 
-// AcceptAgentPushCallback authenticates and queues one upstream push through the client's agent
-// runtime, returning the status to answer; errAgentGatewayNotInitialized when the client serves no
-// agents.
-func (s *BifrostHTTPServer) AcceptAgentPushCallback(ctx context.Context, agentName, token string, body []byte) (int, error) {
+// AcceptAgentPushCallback authenticates and queues one upstream push to the agent with ID agentID
+// through the client's agent runtime, returning the status to answer;
+// errAgentGatewayNotInitialized when the client serves no agents.
+func (s *BifrostHTTPServer) AcceptAgentPushCallback(ctx context.Context, agentID, token string, body []byte) (int, error) {
 	if !s.hasClientAndConfigStore() {
 		return http.StatusNotFound, errAgentGatewayNotInitialized
 	}
-	return s.Client.AcceptAgentPushCallback(ctx, agentName, token, body)
+	return s.Client.AcceptAgentPushCallback(ctx, agentID, token, body)
 }
 
 // ListAgentPushConfigs pages through the stored push configurations, redacted;
@@ -3013,22 +3014,22 @@ func (s *BifrostHTTPServer) ListAgentPushConfigs(ctx context.Context, query sche
 	return s.Client.ListAgentPushConfigs(ctx, query)
 }
 
-// ListAgentPushConfigAgentNames lists the agents that hold a stored push configuration;
-// errAgentGatewayNotInitialized when the client serves no agents.
-func (s *BifrostHTTPServer) ListAgentPushConfigAgentNames(ctx context.Context) ([]string, error) {
+// ListAgentPushConfigAgents lists the agents that hold a stored push configuration, by ID with
+// each one's current name; errAgentGatewayNotInitialized when the client serves no agents.
+func (s *BifrostHTTPServer) ListAgentPushConfigAgents(ctx context.Context) ([]schemas.AgentPushConfigAgent, error) {
 	if !s.hasClientAndConfigStore() {
 		return nil, errAgentGatewayNotInitialized
 	}
-	return s.Client.ListAgentPushConfigAgentNames(ctx)
+	return s.Client.ListAgentPushConfigAgents(ctx)
 }
 
-// DeleteAgentPushConfig deletes one stored push configuration and reports whether it existed;
-// errAgentGatewayNotInitialized when the client serves no agents.
-func (s *BifrostHTTPServer) DeleteAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (bool, error) {
+// DeleteAgentPushConfig deletes one stored push configuration of the agent with ID agentID and
+// reports whether it existed; errAgentGatewayNotInitialized when the client serves no agents.
+func (s *BifrostHTTPServer) DeleteAgentPushConfig(ctx context.Context, agentID, taskID, configID string) (bool, error) {
 	if !s.hasClientAndConfigStore() {
 		return false, errAgentGatewayNotInitialized
 	}
-	return s.Client.DeleteAgentPushConfig(ctx, agentName, taskID, configID)
+	return s.Client.DeleteAgentPushConfig(ctx, agentID, taskID, configID)
 }
 
 // AgentsConfig is the agent runtime Bootstrap has the client build (BifrostConfig.AgentConfig):

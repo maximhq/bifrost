@@ -111,12 +111,14 @@ func (t A2ARequestType) JSONRPCMethodName() (string, bool) {
 // BifrostA2ARequest is the envelope for A2A operations that flow through the
 // PreA2AHook/PostA2AHook pipeline. RequestType identifies the operation while
 // operation-specific projections carry correlation data when available.
-// AgentName is always set because it is the resource key agent authorization is
-// decided against. The envelope carries protocol-neutral identifiers rather
-// than SDK types so plugins in other modules need no A2A SDK dependency.
+// AgentID is always set because it is the resource key agent authorization is
+// decided against; AgentName is the agent's name, which logs and telemetry
+// record. The envelope carries protocol-neutral identifiers rather than SDK
+// types so plugins in other modules need no A2A SDK dependency.
 type BifrostA2ARequest struct {
 	RequestType A2ARequestType
-	AgentName   string // Agent this request targets (always set, regardless of request type)
+	AgentID     string // ID of the agent this request targets (always set, regardless of request type)
+	AgentName   string // Name of the agent this request targets (always set, regardless of request type)
 	RequestBody *string
 
 	*BifrostA2ASendMessageRequest

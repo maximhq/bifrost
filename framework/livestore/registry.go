@@ -50,7 +50,8 @@ const (
 	KindVirtualMCP  Kind = "virtual_mcp"
 )
 
-// KindAgent names the agent-gateway registration collection.
+// KindAgent names the agent-gateway registration collection, keyed by agent ID, with a unique index
+// by name.
 const KindAgent Kind = "agent"
 
 // KindRelay names the relay collection, keyed by relay ID, with a unique index by name.
@@ -109,7 +110,7 @@ type Collections struct {
 	RateLimits         *Collection[registry.RateLimit]
 	ModelConfigs       *Collection[registry.ModelConfig]
 	VirtualMCPs        *Collection[registry.VirtualMCP]
-	Agents             *Collection[registry.Agent]
+	Agents             *Collection[registry.Agent]  // every agent registration by ID, with a unique index on its name, its secrets decrypted
 	Relays             *Collection[registry.Relay]  // every relay by ID, with a unique index on its name, its secrets decrypted
 	Plugins            *Collection[registry.Plugin] // every saved plugin by name, its config decrypted
 	ModelRouters       *Collection[registry.ModelRouter]
@@ -370,10 +371,10 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		return nil, err
 	}
 	if c.Agents, err = s.Register(KindAgent, nil, Loader[registry.Agent]{
-		ID:   registry.AgentName,
+		ID:   registry.AgentID,
 		Page: registry.AgentsPage,
-		ByID: registry.AgentsByName,
-	}, MultiIndex(registry.AgentsAllowedByDefault, registry.AgentAllowedByDefault)); err != nil {
+		ByID: registry.AgentsByID,
+	}, UniqueIndex(registry.AgentByName, registry.AgentName), MultiIndex(registry.AgentsAllowedByDefault, registry.AgentAllowedByDefault)); err != nil {
 		return nil, err
 	}
 	if c.Relays, err = s.Register(KindRelay, nil, Loader[registry.Relay]{

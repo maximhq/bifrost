@@ -24,6 +24,7 @@ import (
 	a2apb "github.com/a2aproject/a2a-go/v2/a2apb/v1"
 	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -265,14 +266,19 @@ type authenticatedServerStream struct {
 
 func (s *authenticatedServerStream) Context() context.Context { return s.ctx }
 
-// delegateFor resolves the target agent from the request authority and wraps
-// its shared RequestHandler in the official SDK gRPC handler.
+// delegateFor resolves the target agent from the request authority, which names
+// it, to its ID through the live store, and wraps its shared RequestHandler in the
+// official SDK gRPC handler. After a rename only the new name resolves.
 func (s *AgentGatewayGRPCServer) delegateFor(ctx context.Context) (a2apb.A2AServiceServer, error) {
 	name, err := s.agentNameFromAuthority(ctx)
 	if err != nil {
 		return nil, err
 	}
-	requestHandler, ok := s.manager.AgentRequestHandler(name)
+	record, ok := s.config.LiveStore.Collections.Agents.GetBy(registry.AgentByName, name)
+	if !ok {
+		return nil, status.Error(codes.NotFound, "agent not found")
+	}
+	requestHandler, ok := s.manager.AgentRequestHandler(record.ID)
 	if !ok {
 		return nil, status.Error(codes.NotFound, "agent not found")
 	}

@@ -54,16 +54,19 @@ func TestSecurityLivePropagation(t *testing.T) {
 	}
 	name := fmt.Sprintf("security-propagation-%d", time.Now().UnixNano())
 	body := map[string]any{"name": name, "agent_card_url": cardURL, "enabled": true, "allow_by_default": false, "credential_origins": []string{}}
-	expect(gw, "POST", "/api/agents", body, 201)
-	record("POST /api/agents name=" + name + " card=" + cardURL)
+	agentID, e := driver.CreatedAgentID(expect(gw, "POST", "/api/agents", body, 201))
+	if e != nil {
+		t.Fatal(e)
+	}
+	record("POST /api/agents name=" + name + " id=" + agentID + " card=" + cardURL)
 	body["credential_origins"] = []string{"https://credential-approved.example.com:9000"}
-	expect(gw, "PUT", "/api/agents/"+name, body, 200)
-	record("PUT /api/agents/" + name + " credential_origins=[https://credential-approved.example.com:9000]")
+	expect(gw, "PUT", "/api/agents/"+agentID, body, 200)
+	record("PUT /api/agents/" + agentID + " credential_origins=[https://credential-approved.example.com:9000]")
 	for _, port := range []int{8091, 8092, 8093} {
 		node := driver.NewGateway(fmt.Sprintf("http://localhost:%d", port), token)
 		deadline := time.Now().Add(10 * time.Second)
 		for {
-			status, data, e := node.Do(ctx, "GET", "/api/agents/"+name, nil, nil)
+			status, data, e := node.Do(ctx, "GET", "/api/agents/"+agentID, nil, nil)
 			if e != nil {
 				t.Fatal(e)
 			}

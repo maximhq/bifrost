@@ -96,9 +96,9 @@ type Permit struct {
 // unaffected.
 type PermitOption func(*Permit)
 
-// WithAgentPermits grants the named Agent Gateway registrations.
-func WithAgentPermits(agentNames []string) PermitOption {
-	return func(p *Permit) { p.agentPermits = slices.Clone(agentNames) }
+// WithAgentPermits grants the Agent Gateway registrations with these IDs.
+func WithAgentPermits(agentIDs []string) PermitOption {
+	return func(p *Permit) { p.agentPermits = slices.Clone(agentIDs) }
 }
 
 // WithRelayPermits grants the given relays, each with the routes it allows.
@@ -305,8 +305,9 @@ func blacklistsModel(p schemas.Permit, provider string, model string) bool {
 	return false
 }
 
-func allowsAgent(p schemas.Permit, agentName string) bool {
-	return !isNilPermit(p) && slices.Contains(p.AgentPermits(), agentName)
+// allowsAgent reports whether the permit allows the Agent Gateway registration with ID agentID.
+func allowsAgent(p schemas.Permit, agentID string) bool {
+	return !isNilPermit(p) && slices.Contains(p.AgentPermits(), agentID)
 }
 
 // allowsRelay reports whether the permit allows routeID on the relay with ID relayID. There is no allow-all

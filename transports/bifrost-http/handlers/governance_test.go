@@ -393,25 +393,25 @@ func TestVirtualKeyAgentAssignmentsHTTPContract(t *testing.T) {
 	if !ok {
 		t.Fatal("test config store does not support agent registrations")
 	}
+	ids := map[string]string{}
 	for _, name := range []string{"alpha", "beta"} {
 		now := time.Now().UTC()
-		if err := agentStore.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: name, AgentCardURL: "https://example.com/" + name, Enabled: true, CreatedAt: now, UpdatedAt: now}); err != nil {
+		reg := &schemas.AgentRegistration{Name: name, AgentCardURL: "https://example.com/" + name, Enabled: true, CreatedAt: now, UpdatedAt: now}
+		if err := agentStore.CreateAgentRegistration(ctx, reg); err != nil {
 			t.Fatalf("create agent %s: %v", name, err)
 		}
+		ids[name] = reg.ID
 	}
 
-	createCtx := newTestRequestCtx(`{"name":"agent-assigned","description":"original","agent_grants":[{"agent_name":"beta"},{"agent_name":"alpha"}]}`)
+	createCtx := newTestRequestCtx(`{"name":"agent-assigned","description":"original","agent_grants":[{"agent_id":"` + ids["beta"] + `"},{"agent_id":"` + ids["alpha"] + `"}]}`)
 	handler.createVirtualKey(createCtx)
 	if createCtx.Response.StatusCode() != fasthttp.StatusOK {
 		t.Fatalf("create status=%d body=%s", createCtx.Response.StatusCode(), createCtx.Response.Body())
 	}
 	var createResponse struct {
 		VirtualKey struct {
-			ID          string `json:"id"`
-			AgentGrants []struct {
-				VirtualKeyID string `json:"virtual_key_id"`
-				AgentName    string `json:"agent_name"`
-			} `json:"agent_grants"`
+			ID          string           `json:"id"`
+			AgentGrants []map[string]any `json:"agent_grants"`
 		} `json:"virtual_key"`
 	}
 	if err := json.Unmarshal(createCtx.Response.Body(), &createResponse); err != nil {
@@ -419,15 +419,21 @@ func TestVirtualKeyAgentAssignmentsHTTPContract(t *testing.T) {
 	}
 	vkID := createResponse.VirtualKey.ID
 	// The agent grant preload imposes no ordering, so assert set membership.
-	createdGrantNames := make([]string, 0, len(createResponse.VirtualKey.AgentGrants))
+	createdGrantIDs := make([]string, 0, len(createResponse.VirtualKey.AgentGrants))
 	for _, grant := range createResponse.VirtualKey.AgentGrants {
-		if grant.VirtualKeyID != vkID {
+		if grant["virtual_key_id"] != vkID {
 			t.Fatalf("create assignments=%#v", createResponse.VirtualKey.AgentGrants)
 		}
-		createdGrantNames = append(createdGrantNames, grant.AgentName)
+		if _, named := grant["agent_name"]; named {
+			t.Fatalf("a grant in a response names its agent by ID only: %#v", grant)
+		}
+		agentID, _ := grant["agent_id"].(string)
+		createdGrantIDs = append(createdGrantIDs, agentID)
 	}
-	sort.Strings(createdGrantNames)
-	if !reflect.DeepEqual(createdGrantNames, []string{"alpha", "beta"}) {
+	sort.Strings(createdGrantIDs)
+	wantGrantIDs := []string{ids["alpha"], ids["beta"]}
+	sort.Strings(wantGrantIDs)
+	if !reflect.DeepEqual(createdGrantIDs, wantGrantIDs) {
 		t.Fatalf("create assignments=%#v", createResponse.VirtualKey.AgentGrants)
 	}
 
@@ -443,8 +449,10 @@ func TestVirtualKeyAgentAssignmentsHTTPContract(t *testing.T) {
 	}
 
 	for _, invalid := range []string{
-		`{"description":"must-rollback-duplicate","agent_grants":[{"agent_name":"alpha"},{"agent_name":"alpha"}]}`,
-		`{"description":"must-rollback-unknown","agent_grants":[{"agent_name":"missing"}]}`,
+		`{"description":"must-rollback-duplicate","agent_grants":[{"agent_id":"` + ids["alpha"] + `"},{"agent_id":"` + ids["alpha"] + `"}]}`,
+		`{"description":"must-rollback-unknown","agent_grants":[{"agent_id":"missing"}]}`,
+		`{"description":"must-rollback-named-only","agent_grants":[{"agent_name":"alpha"}]}`,
+		`{"description":"must-rollback-blank","agent_grants":[{"agent_id":""}]}`,
 	} {
 		badCtx := newTestRequestCtx(invalid)
 		badCtx.SetUserValue("vk_id", vkID)
@@ -3501,8 +3509,8 @@ func TestGetVirtualKeys_FromMemoryUsesGovernanceData(t *testing.T) {
 		data: &governance.GovernanceData{
 			VirtualKeys: map[string]*configstoreTables.TableVirtualKey{
 				"assigned": {ID: "assigned", Name: "Assigned", AgentGrants: []configstoreTables.TableVirtualKeyAgentGrant{
-					{VirtualKeyID: "assigned", AgentName: "beta"},
-					{VirtualKeyID: "assigned", AgentName: "alpha"},
+					{VirtualKeyID: "assigned", AgentID: "agent-beta"},
+					{VirtualKeyID: "assigned", AgentID: "agent-alpha"},
 				}},
 				"empty": {ID: "empty", Name: "Empty"},
 			},
@@ -3535,7 +3543,7 @@ func TestGetVirtualKeys_FromMemoryUsesGovernanceData(t *testing.T) {
 		VirtualKeys []struct {
 			ID          string `json:"id"`
 			AgentGrants []struct {
-				AgentName string `json:"agent_name"`
+				AgentID string `json:"agent_id"`
 			} `json:"agent_grants"`
 		} `json:"virtual_keys"`
 	}
@@ -3547,13 +3555,13 @@ func TestGetVirtualKeys_FromMemoryUsesGovernanceData(t *testing.T) {
 	}
 	byID := make(map[string][]string, len(response.VirtualKeys))
 	for _, vk := range response.VirtualKeys {
-		names := make([]string, 0, len(vk.AgentGrants))
+		agentIDs := make([]string, 0, len(vk.AgentGrants))
 		for _, grant := range vk.AgentGrants {
-			names = append(names, grant.AgentName)
+			agentIDs = append(agentIDs, grant.AgentID)
 		}
-		byID[vk.ID] = names
+		byID[vk.ID] = agentIDs
 	}
-	if got := byID["assigned"]; len(got) != 2 || got[0] != "beta" || got[1] != "alpha" {
+	if got := byID["assigned"]; len(got) != 2 || got[0] != "agent-beta" || got[1] != "agent-alpha" {
 		t.Fatalf("expected in-memory grants as stored, got %#v", got)
 	}
 	if got := byID["empty"]; len(got) != 0 {

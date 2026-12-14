@@ -21,7 +21,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { getErrorMessage } from "@/lib/store";
 import { useDeleteAgentPushConfigMutation, useGetAgentPushConfigsQuery } from "@/lib/store/apis/agentsApi";
-import type { AgentPushConfigView } from "@/lib/types/agents";
+import type { AgentPushConfigAgent, AgentPushConfigView } from "@/lib/types/agents";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { dateFnsLocale } from "@/lib/i18n/dateLocale";
 import { formatDistanceToNow } from "date-fns";
@@ -35,13 +35,14 @@ const COLLAPSE_STORAGE_KEY = "agent-push-config-filter-sidebar-collapsed";
 const PAGE_SIZE = 25;
 
 interface PushConfigFilters {
-	agentNames: string[];
+	// The agents filtered on, by ID.
+	agentIds: string[];
 	taskID: string;
 	configID: string;
 	callbackURL: string;
 }
 
-const EMPTY_FILTERS: PushConfigFilters = { agentNames: [], taskID: "", configID: "", callbackURL: "" };
+const EMPTY_FILTERS: PushConfigFilters = { agentIds: [], taskID: "", configID: "", callbackURL: "" };
 
 function InteractiveValue({
 	value,
@@ -127,12 +128,12 @@ function TextFilterInput({
 
 function PushConfigFilterSidebar({
 	filters,
-	agentNames,
+	agents,
 	onChange,
 	onTextChange,
 }: {
 	filters: PushConfigFilters;
-	agentNames: string[];
+	agents: AgentPushConfigAgent[];
 	onChange: (filters: PushConfigFilters) => void;
 	onTextChange: (key: "taskID" | "configID" | "callbackURL", value: string) => void;
 }) {
@@ -160,7 +161,7 @@ function PushConfigFilterSidebar({
 		});
 	}, []);
 	const activeFilterCount =
-		filters.agentNames.length + Number(Boolean(filters.taskID)) + Number(Boolean(filters.configID)) + Number(Boolean(filters.callbackURL));
+		filters.agentIds.length + Number(Boolean(filters.taskID)) + Number(Boolean(filters.configID)) + Number(Boolean(filters.callbackURL));
 
 	if (collapsed) {
 		return (
@@ -204,18 +205,17 @@ function PushConfigFilterSidebar({
 						<SearchableCheckboxList
 							inputRef={agentSearchInputRef}
 							placeholder={t("filters.searchAgents")}
-							items={agentNames.map((name) => ({ key: name, label: name }))}
-							isSelected={(name) => filters.agentNames.includes(name)}
-							onToggle={(name) =>
+							items={agents.map((agent) => ({ key: agent.id, label: agent.name }))}
+							isSelected={(id) => filters.agentIds.includes(id)}
+							onToggle={(id) =>
 								onChange({
 									...filters,
-									agentNames: filters.agentNames.includes(name)
-										? filters.agentNames.filter((agentName) => agentName !== name)
-										: [...filters.agentNames, name],
+									agentIds: filters.agentIds.includes(id)
+										? filters.agentIds.filter((agentId) => agentId !== id)
+										: [...filters.agentIds, id],
 								})
 							}
 							testIdPrefix="push-config-agent-filter"
-							normalizeTestIdKey
 						/>
 					</FilterSection>
 					<FilterSection title={t("agentGateway.pushConfigs.identifiers")} defaultOpen={Boolean(filters.taskID || filters.configID)}>
@@ -254,7 +254,7 @@ export default function PushConfigsPage() {
 	const hasDeleteAccess = useRbac(RbacResource.AgentGateway, RbacOperation.Delete);
 	const [urlState, setUrlState] = useQueryStates(
 		{
-			agent_names: parseAsArrayOf(parseAsString).withDefault([]),
+			agent_ids: parseAsArrayOf(parseAsString).withDefault([]),
 			task_id: parseAsString.withDefault(""),
 			config_id: parseAsString.withDefault(""),
 			url: parseAsString.withDefault(""),
@@ -264,17 +264,17 @@ export default function PushConfigsPage() {
 	);
 	const filters = useMemo<PushConfigFilters>(
 		() => ({
-			agentNames: urlState.agent_names,
+			agentIds: urlState.agent_ids,
 			taskID: urlState.task_id,
 			configID: urlState.config_id,
 			callbackURL: urlState.url,
 		}),
-		[urlState.agent_names, urlState.task_id, urlState.config_id, urlState.url],
+		[urlState.agent_ids, urlState.task_id, urlState.config_id, urlState.url],
 	);
 	const offset = urlState.offset;
 	const query = useMemo(
 		() => ({
-			agent_names: filters.agentNames.length > 0 ? filters.agentNames : undefined,
+			agent_ids: filters.agentIds.length > 0 ? filters.agentIds : undefined,
 			task_id: filters.taskID || undefined,
 			config_id: filters.configID || undefined,
 			url: filters.callbackURL || undefined,
@@ -287,12 +287,12 @@ export default function PushConfigsPage() {
 	const [deletePushConfig, { isLoading: isDeleting }] = useDeleteAgentPushConfigMutation();
 	const [deleteTarget, setDeleteTarget] = useState<AgentPushConfigView | null>(null);
 	const configs = currentData?.push_configs ?? [];
-	const agentNames = data?.agent_names ?? [];
+	const agents = data?.agents ?? [];
 	const totalCount = currentData?.total_count ?? 0;
 	const updateFilters = useCallback(
 		(next: PushConfigFilters) => {
 			void setUrlState({
-				agent_names: next.agentNames,
+				agent_ids: next.agentIds,
 				task_id: next.taskID,
 				config_id: next.configID,
 				url: next.callbackURL,
@@ -324,12 +324,12 @@ export default function PushConfigsPage() {
 	}, [currentData, isFetching, offset, setUrlState]);
 
 	if (isLoading) return <FullPageLoader />;
-	const hasFilters = filters.agentNames.length > 0 || Boolean(filters.taskID || filters.configID || filters.callbackURL);
+	const hasFilters = filters.agentIds.length > 0 || Boolean(filters.taskID || filters.configID || filters.callbackURL);
 
 	return (
 		<div className="dark:bg-card no-padding-parent no-border-parent h-[calc(var(--app-content-viewport)_-_var(--app-bottom-padding))]">
 			<div className="bg-background flex h-full w-full grow gap-3">
-				<PushConfigFilterSidebar filters={filters} agentNames={agentNames} onChange={updateFilters} onTextChange={updateTextFilter} />
+				<PushConfigFilterSidebar filters={filters} agents={agents} onChange={updateFilters} onTextChange={updateTextFilter} />
 				<div className="bg-card h-full w-full overflow-hidden rounded-md border">
 					<div className="flex h-full flex-col p-4">
 						<div className="mb-4 flex items-center">
@@ -360,14 +360,14 @@ export default function PushConfigsPage() {
 										) : (
 											configs.map((config) => (
 												<TableRow
-													key={`${config.agent_name}:${config.task_id}:${config.config_id}`}
+													key={`${config.agent_id}:${config.task_id}:${config.config_id}`}
 													className="hover:bg-muted/50 transition-colors"
 												>
 													<TableCell>
 														<InteractiveValue
 															value={config.agent_name}
 															label={t("filters.agent")}
-															onFilter={() => updateFilters({ ...filters, agentNames: [config.agent_name] })}
+															onFilter={() => updateFilters({ ...filters, agentIds: [config.agent_id] })}
 															className="font-medium"
 														/>
 													</TableCell>

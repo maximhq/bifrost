@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/bytedance/sonic"
+	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/encrypt"
 	"gorm.io/gorm"
@@ -17,8 +19,11 @@ import (
 // stored here encrypted at rest when encryption is enabled and are never returned
 // to API readers.
 type TableAgentRegistration struct {
-	// Name is the primary key and the identifier used in gateway URLs and grants.
-	Name         string `gorm:"primaryKey;type:varchar(255)"`
+	// ID is the primary key, which grants and push configurations reference, so a rename moves
+	// nothing and an agent registered again under a deleted one's name reaches none of its grants.
+	ID string `gorm:"primaryKey;type:varchar(36)"`
+	// Name is unique and can be renamed: it is the segment gateway URLs serve the agent under.
+	Name         string `gorm:"type:varchar(255);not null;uniqueIndex:idx_config_agent_registrations_name"`
 	AgentCardURL string `gorm:"type:text;not null"`
 	// Enabled false retains the row while removing the agent from the runtime.
 	Enabled bool `gorm:"not null;default:true"`
@@ -44,9 +49,16 @@ type TableAgentRegistration struct {
 // pluralization of the Go type name.
 func (TableAgentRegistration) TableName() string { return "config_agent_registrations" }
 
-// VaultPathKey scopes this row's secrets in an external vault by agent name, which
-// is the registration's stable identity.
+// VaultPathKey scopes this row's secrets in an external vault by agent name.
 func (r *TableAgentRegistration) VaultPathKey() string { return r.Name }
+
+// BeforeCreate gives a registration created without an ID a new one.
+func (r *TableAgentRegistration) BeforeCreate(*gorm.DB) error {
+	if r.ID == "" {
+		r.ID = uuid.NewString()
+	}
+	return nil
+}
 
 // BeforeSave encrypts literal credential secrets so upstream credentials are never
 // stored in plaintext when encryption is enabled. Values sourced from an external
@@ -79,6 +91,8 @@ func (r *TableAgentRegistration) AfterFind(*gorm.DB) error {
 	return nil
 }
 
+// transformUpstreamAuthSecrets applies transform (encrypt or decrypt) to every literal secret of
+// auth in place, leaving values sourced from an external secret store alone.
 func transformUpstreamAuthSecrets(auth *schemas.UpstreamAuth, transform func(string) (string, error)) error {
 	if auth == nil {
 		return nil
@@ -113,18 +127,65 @@ func transformUpstreamAuthSecrets(auth *schemas.UpstreamAuth, transform func(str
 	return nil
 }
 
-// It is the single join table both the agent APIs and the virtual-key APIs write,
-// so grants have one representation regardless of which direction created them.
-// The composite primary key makes a grant naturally idempotent, and the foreign key
-// cascades so deleting an agent registration cannot leave dangling grants.
+// TableVirtualKeyAgentGrant is one virtual key's grant of one agent. It is the
+// single join table both the agent APIs and the virtual-key APIs write, so
+// grants have one representation regardless of which direction created them. It
+// names the agent by ID: the composite primary key makes a grant naturally
+// idempotent, and the foreign key cascades so deleting an agent registration
+// cannot leave dangling grants. AgentName is the agent's name as config.json
+// declares the grant ("agent_name"), which the boot sync resolves to AgentID;
+// nothing stores it, and only a grant parsed from config.json has it.
 type TableVirtualKeyAgentGrant struct {
 	VirtualKeyID string    `gorm:"primaryKey;type:varchar(255);not null" json:"virtual_key_id"`
-	AgentName    string    `gorm:"primaryKey;type:varchar(255);not null;index" json:"agent_name"`
+	AgentID      string    `gorm:"primaryKey;type:varchar(36);not null;index" json:"agent_id"`
 	CreatedAt    time.Time `gorm:"not null" json:"created_at"`
+	AgentName    string    `gorm:"-" json:"-"` // config.json only; see the type comment
 
 	// AgentRegistration exists to declare the cascade constraint and is never
 	// serialized in API responses.
-	AgentRegistration *TableAgentRegistration `gorm:"foreignKey:AgentName;references:Name;constraint:OnDelete:CASCADE" json:"-"`
+	AgentRegistration *TableAgentRegistration `gorm:"foreignKey:AgentID;references:ID;constraint:OnDelete:CASCADE" json:"-"`
+}
+
+// UnmarshalJSON reads a grant as the API and the store write it ("agent_id") or as config.json
+// declares it ("agent_name").
+func (g *TableVirtualKeyAgentGrant) UnmarshalJSON(data []byte) error {
+	type alias TableVirtualKeyAgentGrant
+	var in struct {
+		alias
+		AgentName string `json:"agent_name"`
+	}
+	if err := sonic.Unmarshal(data, &in); err != nil {
+		return err
+	}
+	*g = TableVirtualKeyAgentGrant(in.alias)
+	g.AgentName = in.AgentName
+	return nil
+}
+
+// GetAgentID returns the ID of the agent the grant names.
+func (g TableVirtualKeyAgentGrant) GetAgentID() string { return g.AgentID }
+
+// GetAgentName returns the agent's name as config.json declared the grant, "" for any other grant.
+func (g TableVirtualKeyAgentGrant) GetAgentName() string { return g.AgentName }
+
+// AgentGrant is one holder's grant of one agent, whatever table holds it: the agent's ID, which
+// access is decided on and the API reads and writes, and the agent's name as config.json declares
+// it, which only a grant parsed from config.json has.
+type AgentGrant interface {
+	GetAgentID() string
+	GetAgentName() string
+}
+
+// AgentGrantNames returns the agent names grants parsed from config.json declare, skipping blanks,
+// for resolving them to the agents' IDs.
+func AgentGrantNames[G AgentGrant](grants []G) []string {
+	out := make([]string, 0, len(grants))
+	for _, g := range grants {
+		if name := g.GetAgentName(); name != "" {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // TableName pins the physical grant table name, which is namespaced under
@@ -175,11 +236,11 @@ func (s PushCallbackSecret) Value() (driver.Value, error) {
 // are never resolved as gateway env or vault references; the config store
 // encrypts and decrypts them explicitly (SecretStorage records how). They are
 // never returned by any read API. The table has no VaultPathKey: nothing is
-// written to, read from or removed from a vault for it.
+// written to, read from or removed from a vault for it. It names its agent by ID.
 type TableAgentPushConfig struct {
-	AgentName string `gorm:"primaryKey;type:varchar(255);not null"`
-	TaskID    string `gorm:"primaryKey;type:varchar(255);not null"`
-	ConfigID  string `gorm:"primaryKey;type:varchar(255);not null"`
+	AgentID  string `gorm:"primaryKey;type:varchar(36);not null"`
+	TaskID   string `gorm:"primaryKey;type:varchar(255);not null"`
+	ConfigID string `gorm:"primaryKey;type:varchar(255);not null"`
 
 	URL             string              `gorm:"type:text;not null"`
 	Tenant          string              `gorm:"type:varchar(255)"`
@@ -200,7 +261,7 @@ type TableAgentPushConfig struct {
 
 	// AgentRegistration declares the cascade so deleting an agent removes its
 	// push configurations; it is never serialized.
-	AgentRegistration *TableAgentRegistration `gorm:"foreignKey:AgentName;references:Name;constraint:OnDelete:CASCADE" json:"-"`
+	AgentRegistration *TableAgentRegistration `gorm:"foreignKey:AgentID;references:ID;constraint:OnDelete:CASCADE" json:"-"`
 }
 
 // TableName pins the physical table name.
@@ -210,12 +271,12 @@ func (TableAgentPushConfig) TableName() string { return "config_agent_push_confi
 // verified upstream push is accepted at the ingress and survives restarts until
 // it is delivered downstream or dead-lettered after retry exhaustion. The ID is
 // a content digest, so idempotent creation deduplicates upstream retransmissions.
-// Rows carry no secrets.
+// It names its agent by ID. Rows carry no secrets.
 type TableAgentPushDelivery struct {
-	ID        string `gorm:"primaryKey;type:varchar(64)"`
-	AgentName string `gorm:"type:varchar(255);not null;index:idx_agent_push_deliveries_agent"`
-	TaskID    string `gorm:"type:varchar(255);not null"`
-	ConfigID  string `gorm:"type:varchar(255);not null"`
+	ID       string `gorm:"primaryKey;type:varchar(64)"`
+	AgentID  string `gorm:"type:varchar(36);not null;index:idx_agent_push_deliveries_agent"`
+	TaskID   string `gorm:"type:varchar(255);not null"`
+	ConfigID string `gorm:"type:varchar(255);not null"`
 
 	Payload       string     `gorm:"type:text;not null"`
 	Status        string     `gorm:"type:varchar(16);not null;index:idx_agent_push_deliveries_status"`
@@ -229,7 +290,7 @@ type TableAgentPushDelivery struct {
 
 	// AgentRegistration declares the cascade so deleting an agent removes its
 	// queued deliveries; it is never serialized.
-	AgentRegistration *TableAgentRegistration `gorm:"foreignKey:AgentName;references:Name;constraint:OnDelete:CASCADE" json:"-"`
+	AgentRegistration *TableAgentRegistration `gorm:"foreignKey:AgentID;references:ID;constraint:OnDelete:CASCADE" json:"-"`
 }
 
 // TableName pins the physical table name.

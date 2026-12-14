@@ -82,7 +82,7 @@ func sealPushSecrets(c *schemas.AgentPushConfig) (sealedPushSecrets, error) {
 // status are persisted by one upsert.
 func pushConfigToTable(c *schemas.AgentPushConfig, sealed sealedPushSecrets) tables.TableAgentPushConfig {
 	return tables.TableAgentPushConfig{
-		AgentName:        c.AgentName,
+		AgentID:          c.AgentID,
 		TaskID:           c.TaskID,
 		ConfigID:         c.ConfigID,
 		URL:              c.URL,
@@ -149,7 +149,7 @@ func readPushSecrets(row *tables.TableAgentPushConfig) (token, credentials *sche
 func tableToPushConfig(row tables.TableAgentPushConfig) *schemas.AgentPushConfig {
 	token, credentials, suspended := readPushSecrets(&row)
 	return &schemas.AgentPushConfig{
-		AgentName:        row.AgentName,
+		AgentID:          row.AgentID,
 		TaskID:           row.TaskID,
 		ConfigID:         row.ConfigID,
 		URL:              row.URL,
@@ -166,13 +166,13 @@ func tableToPushConfig(row tables.TableAgentPushConfig) *schemas.AgentPushConfig
 
 // pushMetadataColumns are the push configuration columns every read except
 // delivery needs; the secret columns are never loaded for them.
-var pushMetadataColumns = []string{"agent_name", "task_id", "config_id", "url", "tenant", "auth_scheme", "ingress_token_hash", "created_at", "updated_at"}
+var pushMetadataColumns = []string{"agent_id", "task_id", "config_id", "url", "tenant", "auth_scheme", "ingress_token_hash", "created_at", "updated_at"}
 
 // tableToPushMetadata converts a metadata-only row (pushMetadataColumns) to the
 // domain push config, which then carries no secrets.
 func tableToPushMetadata(row tables.TableAgentPushConfig) schemas.AgentPushConfig {
 	return schemas.AgentPushConfig{
-		AgentName:        row.AgentName,
+		AgentID:          row.AgentID,
 		TaskID:           row.TaskID,
 		ConfigID:         row.ConfigID,
 		URL:              row.URL,
@@ -206,7 +206,7 @@ func (s *RDBConfigStore) PrepareAgentPushConfig(config *schemas.AgentPushConfig)
 	return func(ctx context.Context) error {
 		row := pushConfigToTable(config, sealed)
 		return s.DB().WithContext(ctx).Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "agent_name"}, {Name: "task_id"}, {Name: "config_id"}},
+			Columns:   []clause.Column{{Name: "agent_id"}, {Name: "task_id"}, {Name: "config_id"}},
 			UpdateAll: true,
 		}).Create(&row).Error
 	}, nil
@@ -226,18 +226,18 @@ func (s *RDBConfigStore) SaveAgentPushConfig(ctx context.Context, config *schema
 // BindAgentPushConfigTask attaches a task id to the exact pending embedded
 // push config identified by its ingress token hash and internal pending task id.
 // A row already bound by another path is left untouched.
-func (s *RDBConfigStore) BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error {
+func (s *RDBConfigStore) BindAgentPushConfigTask(ctx context.Context, agentID, ingressTokenHash, pendingTaskID, taskID string) error {
 	return s.DB().WithContext(ctx).Model(&tables.TableAgentPushConfig{}).
-		Where("agent_name = ? AND ingress_token_hash = ? AND task_id = ?", agentName, ingressTokenHash, pendingTaskID).
+		Where("agent_id = ? AND ingress_token_hash = ? AND task_id = ?", agentID, ingressTokenHash, pendingTaskID).
 		Updates(map[string]any{"task_id": taskID, "updated_at": time.Now().UTC()}).Error
 }
 
 // GetAgentPushConfig loads one push config with its callback secrets, for
 // delivery; a missing row is reported as (nil, nil) so callers outside this
 // module need no error sentinel.
-func (s *RDBConfigStore) GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
+func (s *RDBConfigStore) GetAgentPushConfig(ctx context.Context, agentID, taskID, configID string) (*schemas.AgentPushConfig, error) {
 	var row tables.TableAgentPushConfig
-	err := s.DB().WithContext(ctx).First(&row, "agent_name = ? AND task_id = ? AND config_id = ?", agentName, taskID, configID).Error
+	err := s.DB().WithContext(ctx).First(&row, "agent_id = ? AND task_id = ? AND config_id = ?", agentID, taskID, configID).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}
@@ -250,9 +250,9 @@ func (s *RDBConfigStore) GetAgentPushConfig(ctx context.Context, agentName, task
 // GetAgentPushConfigMetadata loads one push config's metadata without its
 // callback secrets, for protocol reads that never return them; a missing row
 // is reported as (nil, nil).
-func (s *RDBConfigStore) GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
+func (s *RDBConfigStore) GetAgentPushConfigMetadata(ctx context.Context, agentID, taskID, configID string) (*schemas.AgentPushConfig, error) {
 	var row tables.TableAgentPushConfig
-	err := s.DB().WithContext(ctx).Select(pushMetadataColumns).First(&row, "agent_name = ? AND task_id = ? AND config_id = ?", agentName, taskID, configID).Error
+	err := s.DB().WithContext(ctx).Select(pushMetadataColumns).First(&row, "agent_id = ? AND task_id = ? AND config_id = ?", agentID, taskID, configID).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}
@@ -267,9 +267,9 @@ func (s *RDBConfigStore) GetAgentPushConfigMetadata(ctx context.Context, agentNa
 // authenticated with, by the SHA-256 digest of the presented ingress token. It
 // loads metadata only: the ingress never needs the callback secrets. A missing
 // row is reported as (nil, nil).
-func (s *RDBConfigStore) GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentName, hash string) (*schemas.AgentPushConfig, error) {
+func (s *RDBConfigStore) GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentID, hash string) (*schemas.AgentPushConfig, error) {
 	var row tables.TableAgentPushConfig
-	err := s.DB().WithContext(ctx).Select(pushMetadataColumns).First(&row, "agent_name = ? AND ingress_token_hash = ?", agentName, hash).Error
+	err := s.DB().WithContext(ctx).Select(pushMetadataColumns).First(&row, "agent_id = ? AND ingress_token_hash = ?", agentID, hash).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}
@@ -282,9 +282,9 @@ func (s *RDBConfigStore) GetAgentPushConfigByIngressTokenHash(ctx context.Contex
 
 // ListAgentPushConfigs returns the metadata of every push config stored for
 // one task in stable order, without callback secrets.
-func (s *RDBConfigStore) ListAgentPushConfigs(ctx context.Context, agentName, taskID string) ([]schemas.AgentPushConfig, error) {
+func (s *RDBConfigStore) ListAgentPushConfigs(ctx context.Context, agentID, taskID string) ([]schemas.AgentPushConfig, error) {
 	var rows []tables.TableAgentPushConfig
-	if err := s.DB().WithContext(ctx).Select(pushMetadataColumns).Order("config_id ASC").Find(&rows, "agent_name = ? AND task_id = ?", agentName, taskID).Error; err != nil {
+	if err := s.DB().WithContext(ctx).Select(pushMetadataColumns).Order("config_id ASC").Find(&rows, "agent_id = ? AND task_id = ?", agentID, taskID).Error; err != nil {
 		return nil, err
 	}
 	return tablesToPushMetadata(rows), nil
@@ -295,8 +295,8 @@ func (s *RDBConfigStore) ListAgentPushConfigs(ctx context.Context, agentName, ta
 // number of matching rows before pagination.
 func (s *RDBConfigStore) ListAgentPushConfigsPaginated(ctx context.Context, params schemas.AgentPushConfigQuery) ([]schemas.AgentPushConfig, int64, error) {
 	query := s.DB().WithContext(ctx).Model(&tables.TableAgentPushConfig{})
-	if len(params.AgentNames) > 0 {
-		query = query.Where("agent_name IN ?", params.AgentNames)
+	if len(params.AgentIDs) > 0 {
+		query = query.Where("agent_id IN ?", params.AgentIDs)
 	}
 	for column, value := range map[string]string{"task_id": params.TaskID, "config_id": params.ConfigID, "url": params.URL} {
 		if value != "" {
@@ -308,26 +308,26 @@ func (s *RDBConfigStore) ListAgentPushConfigsPaginated(ctx context.Context, para
 		return nil, 0, err
 	}
 	var rows []tables.TableAgentPushConfig
-	if err := query.Select(pushMetadataColumns).Order("updated_at DESC, agent_name ASC, task_id ASC, config_id ASC").Offset(params.Offset).Limit(params.Limit).Find(&rows).Error; err != nil {
+	if err := query.Select(pushMetadataColumns).Order("updated_at DESC, agent_id ASC, task_id ASC, config_id ASC").Offset(params.Offset).Limit(params.Limit).Find(&rows).Error; err != nil {
 		return nil, 0, err
 	}
 	return tablesToPushMetadata(rows), total, nil
 }
 
-// ListAgentPushConfigAgentNames returns every distinct Agent name represented by
-// stored push configurations, independent of the current page and filters.
-func (s *RDBConfigStore) ListAgentPushConfigAgentNames(ctx context.Context) ([]string, error) {
-	var names []string
-	if err := s.DB().WithContext(ctx).Model(&tables.TableAgentPushConfig{}).Distinct("agent_name").Order("agent_name ASC").Pluck("agent_name", &names).Error; err != nil {
+// ListAgentPushConfigAgentIDs returns the ID of every distinct agent represented by stored push
+// configurations, independent of the current page and filters.
+func (s *RDBConfigStore) ListAgentPushConfigAgentIDs(ctx context.Context) ([]string, error) {
+	var ids []string
+	if err := s.DB().WithContext(ctx).Model(&tables.TableAgentPushConfig{}).Distinct("agent_id").Order("agent_id ASC").Pluck("agent_id", &ids).Error; err != nil {
 		return nil, err
 	}
-	return names, nil
+	return ids, nil
 }
 
 // DeleteAgentPushConfig removes one push config, reporting whether a row
 // existed. Deletion is idempotent so a repeated protocol delete is not an error.
-func (s *RDBConfigStore) DeleteAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (bool, error) {
-	result := s.DB().WithContext(ctx).Delete(&tables.TableAgentPushConfig{}, "agent_name = ? AND task_id = ? AND config_id = ?", agentName, taskID, configID)
+func (s *RDBConfigStore) DeleteAgentPushConfig(ctx context.Context, agentID, taskID, configID string) (bool, error) {
+	result := s.DB().WithContext(ctx).Delete(&tables.TableAgentPushConfig{}, "agent_id = ? AND task_id = ? AND config_id = ?", agentID, taskID, configID)
 	if result.Error != nil {
 		return false, result.Error
 	}
@@ -337,8 +337,8 @@ func (s *RDBConfigStore) DeleteAgentPushConfig(ctx context.Context, agentName, t
 // DeletePendingAgentPushConfig removes only the exact pending row created by
 // one embedded send. If ingress already bound it to a durable task ID, the row
 // no longer matches and remains intact.
-func (s *RDBConfigStore) DeletePendingAgentPushConfig(ctx context.Context, agentName, ingressTokenHash, pendingTaskID string) (bool, error) {
-	result := s.DB().WithContext(ctx).Delete(&tables.TableAgentPushConfig{}, "agent_name = ? AND ingress_token_hash = ? AND task_id = ?", agentName, ingressTokenHash, pendingTaskID)
+func (s *RDBConfigStore) DeletePendingAgentPushConfig(ctx context.Context, agentID, ingressTokenHash, pendingTaskID string) (bool, error) {
+	result := s.DB().WithContext(ctx).Delete(&tables.TableAgentPushConfig{}, "agent_id = ? AND ingress_token_hash = ? AND task_id = ?", agentID, ingressTokenHash, pendingTaskID)
 	if result.Error != nil {
 		return false, result.Error
 	}
@@ -351,7 +351,7 @@ func (s *RDBConfigStore) DeletePendingAgentPushConfig(ctx context.Context, agent
 func (s *RDBConfigStore) CreateAgentPushDeliveryIfNotExists(ctx context.Context, delivery *schemas.AgentPushDelivery) (bool, error) {
 	row := tables.TableAgentPushDelivery{
 		ID:            delivery.ID,
-		AgentName:     delivery.AgentName,
+		AgentID:       delivery.AgentID,
 		TaskID:        delivery.TaskID,
 		ConfigID:      delivery.ConfigID,
 		Payload:       delivery.Payload,
@@ -386,7 +386,7 @@ func (s *RDBConfigStore) ListDueAgentPushDeliveries(ctx context.Context, now tim
 	for _, row := range rows {
 		result = append(result, schemas.AgentPushDelivery{
 			ID:            row.ID,
-			AgentName:     row.AgentName,
+			AgentID:       row.AgentID,
 			TaskID:        row.TaskID,
 			ConfigID:      row.ConfigID,
 			Payload:       row.Payload,
@@ -428,7 +428,7 @@ func (s *RDBConfigStore) ClaimAgentPushDelivery(ctx context.Context, id, runnerI
 	}
 	return &schemas.AgentPushDelivery{
 		ID:            row.ID,
-		AgentName:     row.AgentName,
+		AgentID:       row.AgentID,
 		TaskID:        row.TaskID,
 		ConfigID:      row.ConfigID,
 		Payload:       row.Payload,

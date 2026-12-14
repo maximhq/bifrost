@@ -19,7 +19,8 @@ const (
 	a2aTestVKID    = "vk-a2a"
 )
 
-// a2aVK builds the test key with one provider config and a grant for each named agent.
+// a2aVK builds the test key with one provider config and a grant for each named agent, whose ID
+// is its name.
 func a2aVK(grantedAgents ...string) *configstoreTables.TableVirtualKey {
 	vk := buildVirtualKeyWithProviders(a2aTestVKID, a2aTestVKValue, "a2a-vk", []configstoreTables.TableVirtualKeyProviderConfig{
 		buildProviderConfig("openai", []string{"*"}),
@@ -27,7 +28,7 @@ func a2aVK(grantedAgents ...string) *configstoreTables.TableVirtualKey {
 	for _, agentName := range grantedAgents {
 		vk.AgentGrants = append(vk.AgentGrants, configstoreTables.TableVirtualKeyAgentGrant{
 			VirtualKeyID: a2aTestVKID,
-			AgentName:    agentName,
+			AgentID:      agentName,
 		})
 	}
 	return vk
@@ -85,8 +86,9 @@ func anonymousA2ACtx() *schemas.BifrostContext {
 	return ctx
 }
 
+// operationReq is a message send to the agent named, whose ID is its name.
 func operationReq(agentName string) *schemas.BifrostA2ARequest {
-	return &schemas.BifrostA2ARequest{RequestType: schemas.A2ARequestTypeSendMessage, AgentName: agentName}
+	return &schemas.BifrostA2ARequest{RequestType: schemas.A2ARequestTypeSendMessage, AgentID: agentName, AgentName: agentName}
 }
 
 func requireA2AAllowed(t *testing.T, p *GovernancePlugin, ctx *schemas.BifrostContext, req *schemas.BifrostA2ARequest) {
@@ -277,6 +279,7 @@ func TestPreA2AHook_ActualOperationIsGoverned(t *testing.T) {
 	p, _ := newPluginForA2A(t, map[string]bool{"alpha": false}, nil)
 	req := &schemas.BifrostA2ARequest{
 		RequestType:           schemas.A2ARequestTypeCancelTask,
+		AgentID:               "alpha",
 		AgentName:             "alpha",
 		BifrostA2ATaskRequest: &schemas.BifrostA2ATaskRequest{TaskID: "task-1"},
 	}

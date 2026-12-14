@@ -95,11 +95,22 @@ func agentRoute(s *BifrostHTTPServer, method, path, body string) (int, string) {
 	return ctx.Response.StatusCode(), string(ctx.Response.Body())
 }
 
-// servedCardName asks the agent's runtime for its gateway card and returns the card's body, which
-// names the upstream the runtime reaches; ok is false when no runtime serves the agent.
-func servedCardName(t *testing.T, s *BifrostHTTPServer, name string) (body string, ok bool) {
+// storedAgentID returns the ID of the stored agent registration named name, failing the test when
+// there is none.
+func storedAgentID(t *testing.T, config *lib.Config, name string) string {
 	t.Helper()
-	handler, ok := s.Client.AgentCardHandler(name, "")
+	ids, err := config.ConfigStore.GetAgentIDsByName(context.Background(), []string{name})
+	require.NoError(t, err)
+	require.Contains(t, ids, name, "agent %q is stored", name)
+	return ids[name]
+}
+
+// servedCardName asks the runtime of the agent with ID id for its gateway card and returns the
+// card's body, which names the upstream the runtime reaches; ok is false when no runtime serves the
+// agent.
+func servedCardName(t *testing.T, s *BifrostHTTPServer, id string) (body string, ok bool) {
+	t.Helper()
+	handler, ok := s.Client.AgentCardHandler(id, "")
 	if !ok {
 		return "", false
 	}
@@ -122,23 +133,24 @@ func TestAgentUpdateWhoseReloadFailsDoesNotGoLive(t *testing.T) {
 
 	status, body := agentRoute(s, fasthttp.MethodPost, "/api/agents", `{"name":"alpha","agent_card_url":`+strconv.Quote(first)+`}`)
 	require.Equal(t, fasthttp.StatusCreated, status, body)
-	card, ok := servedCardName(t, s, "alpha")
+	alpha := storedAgentID(t, config, "alpha")
+	card, ok := servedCardName(t, s, alpha)
 	require.True(t, ok)
 	require.Contains(t, card, "first-upstream")
 
 	loaded := config.LiveStore
 	config.LiveStore = libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: config.ClientSettings()}).LiveStore
-	status, body = agentRoute(s, fasthttp.MethodPut, "/api/agents/alpha", `{"agent_card_url":`+strconv.Quote(second)+`,"enabled":true}`)
+	status, body = agentRoute(s, fasthttp.MethodPut, "/api/agents/"+alpha, `{"agent_card_url":`+strconv.Quote(second)+`,"enabled":true}`)
 	config.LiveStore = loaded
 	require.Equal(t, fasthttp.StatusInternalServerError, status, body)
 	require.Contains(t, body, "Agent updated in database but failed to reload in-memory state")
 	require.Contains(t, body, handlers.SavedNotAppliedCode)
 	require.Positive(t, secondCalls.Load(), "the update is validated against its upstream before the write")
 
-	stored, err := config.ConfigStore.GetAgentRegistration(context.Background(), "alpha")
+	stored, err := config.ConfigStore.GetAgentRegistration(context.Background(), alpha)
 	require.NoError(t, err)
 	require.Equal(t, second, stored.AgentCardURL, "the update is saved")
-	card, ok = servedCardName(t, s, "alpha")
+	card, ok = servedCardName(t, s, alpha)
 	require.True(t, ok)
 	require.Contains(t, card, "first-upstream", "the agent keeps serving its previous registration")
 }
@@ -153,15 +165,17 @@ func TestAgentGatewayBuildsAgentsFromTheLiveStore(t *testing.T) {
 	db := config.ConfigStore.DB()
 	cardURL, _ := agentUpstream(t, "upstream")
 	now := time.Now().UTC()
-	require.NoError(t, config.ConfigStore.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "alpha", AgentCardURL: cardURL, Enabled: true, CreatedAt: now, UpdatedAt: now}))
-	require.NoError(t, config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindAgent, ID: "alpha"}}))
-	require.NoError(t, db.Model(&configstoreTables.TableAgentRegistration{}).Where("name = ?", "alpha").Update("enabled", false).Error)
-	require.NoError(t, config.ConfigStore.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "beta", AgentCardURL: cardURL, Enabled: true, CreatedAt: now, UpdatedAt: now}))
+	alpha := &schemas.AgentRegistration{Name: "alpha", AgentCardURL: cardURL, Enabled: true, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, config.ConfigStore.CreateAgentRegistration(ctx, alpha))
+	require.NoError(t, config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindAgent, ID: alpha.ID}}))
+	require.NoError(t, db.Model(&configstoreTables.TableAgentRegistration{}).Where("id = ?", alpha.ID).Update("enabled", false).Error)
+	beta := &schemas.AgentRegistration{Name: "beta", AgentCardURL: cardURL, Enabled: true, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, config.ConfigStore.CreateAgentRegistration(ctx, beta))
 
 	s := agentGatewayTestServer(t, config)
-	_, ok := s.Client.AgentProtocolHandler("alpha")
+	_, ok := s.Client.AgentProtocolHandler(alpha.ID)
 	require.True(t, ok, "the live store's registration is served")
-	_, ok = s.Client.AgentProtocolHandler("beta")
+	_, ok = s.Client.AgentProtocolHandler(beta.ID)
 	require.False(t, ok, "a row the live store has not loaded is not served")
 }
 
@@ -181,23 +195,25 @@ func TestAgentWriteRefusedByValidationWritesNothing(t *testing.T) {
 		status, body := agentRoute(s, fasthttp.MethodPost, "/api/agents", tc.body)
 		require.Equal(t, fasthttp.StatusBadRequest, status, "%s: %s", tc.name, body)
 	}
-	_, err := config.ConfigStore.GetAgentRegistration(ctx, "alpha")
-	require.ErrorIs(t, err, configstore.ErrNotFound, "a refused create writes no row")
-	_, ok := s.Client.AgentProtocolHandler("alpha")
-	require.False(t, ok, "a refused create publishes no runtime")
+	ids, err := config.ConfigStore.GetAgentIDsByName(ctx, []string{"alpha"})
+	require.NoError(t, err)
+	require.Empty(t, ids, "a refused create writes no row")
+	_, ok := config.LiveStore.Collections.Agents.GetBy(registry.AgentByName, "alpha")
+	require.False(t, ok, "a refused create loads no record, so no runtime is built")
 
 	status, body := agentRoute(s, fasthttp.MethodPost, "/api/agents", `{"name":"beta","agent_card_url":"https://agent.example.com/card","enabled":false}`)
 	require.Equal(t, fasthttp.StatusCreated, status, body)
-	before, err := config.ConfigStore.GetAgentRegistration(ctx, "beta")
+	beta := storedAgentID(t, config, "beta")
+	before, err := config.ConfigStore.GetAgentRegistration(ctx, beta)
 	require.NoError(t, err)
 	for _, tc := range []struct{ name, body string }{
 		{name: "incomplete body", body: `{"agent_card_url":"https://agent.example.com/v2/card"}`},
 		{name: "unreachable upstream", body: `{"agent_card_url":` + strconv.Quote(unreachable) + `,"enabled":true}`},
 	} {
-		status, body := agentRoute(s, fasthttp.MethodPut, "/api/agents/beta", tc.body)
+		status, body := agentRoute(s, fasthttp.MethodPut, "/api/agents/"+beta, tc.body)
 		require.Equal(t, fasthttp.StatusBadRequest, status, "%s: %s", tc.name, body)
 	}
-	after, err := config.ConfigStore.GetAgentRegistration(ctx, "beta")
+	after, err := config.ConfigStore.GetAgentRegistration(ctx, beta)
 	require.NoError(t, err)
 	require.Equal(t, before.AgentCardURL, after.AgentCardURL, "a refused update writes nothing")
 	require.Equal(t, before.Enabled, after.Enabled, "a refused update writes nothing")
@@ -224,24 +240,26 @@ func TestReloadAgentRegistrationFollowsTheRowOnlyOnceItIsRead(t *testing.T) {
 	s := agentGatewayTestServer(t, config)
 	db := config.ConfigStore.DB()
 	now := time.Now().UTC()
-	require.NoError(t, config.ConfigStore.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "alpha", AgentCardURL: "https://alpha.example/card", Enabled: true, CreatedAt: now, UpdatedAt: now}))
-	require.NoError(t, s.ReloadAgentRegistration(ctx, "alpha"))
-	_, ok := s.Client.AgentProtocolHandler("alpha")
+	reg := &schemas.AgentRegistration{Name: "alpha", AgentCardURL: "https://alpha.example/card", Enabled: true, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, config.ConfigStore.CreateAgentRegistration(ctx, reg))
+	alpha := reg.ID
+	require.NoError(t, s.ReloadAgentRegistration(ctx, alpha))
+	_, ok := s.Client.AgentProtocolHandler(alpha)
 	require.True(t, ok, "a reloaded enabled registration is served")
 
-	require.NoError(t, db.Model(&configstoreTables.TableAgentRegistration{}).Where("name = ?", "alpha").Update("enabled", false).Error)
+	require.NoError(t, db.Model(&configstoreTables.TableAgentRegistration{}).Where("id = ?", alpha).Update("enabled", false).Error)
 	readsFail := &atomic.Bool{}
 	failAgentReads(t, db, readsFail)
 	readsFail.Store(true)
 	shortCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-	err := s.ReloadAgentRegistration(shortCtx, "alpha")
+	err := s.ReloadAgentRegistration(shortCtx, alpha)
 	cancel()
 	require.Error(t, err)
 	require.True(t, lib.IsSavedNotApplied(err), "a failed re-read is the saved-but-not-loaded error: %v", err)
-	record, ok := config.LiveStore.Collections.Agents.Get("alpha")
+	record, ok := config.LiveStore.Collections.Agents.Get(alpha)
 	require.True(t, ok)
 	require.True(t, record.Enabled, "a failed re-read keeps the record")
-	_, ok = s.Client.AgentProtocolHandler("alpha")
+	_, ok = s.Client.AgentProtocolHandler(alpha)
 	require.True(t, ok, "a failed re-read keeps the runtime")
 
 	// The first read fails and the retry reads the row.
@@ -252,12 +270,12 @@ func TestReloadAgentRegistrationFollowsTheRowOnlyOnceItIsRead(t *testing.T) {
 		}
 	}))
 	readsFail.Store(false)
-	require.NoError(t, s.ReloadAgentRegistration(ctx, "alpha"))
+	require.NoError(t, s.ReloadAgentRegistration(ctx, alpha))
 	require.Equal(t, int64(2), failures.Load(), "the failed read is read again")
-	record, ok = config.LiveStore.Collections.Agents.Get("alpha")
+	record, ok = config.LiveStore.Collections.Agents.Get(alpha)
 	require.True(t, ok)
 	require.False(t, record.Enabled, "the disable is in memory")
-	_, ok = s.Client.AgentProtocolHandler("alpha")
+	_, ok = s.Client.AgentProtocolHandler(alpha)
 	require.False(t, ok, "the disabled agent is no longer served")
 }
 
@@ -285,15 +303,16 @@ func TestReloadAgentRegistrationWaitsForARowNotYetVisible(t *testing.T) {
 	created := make(chan error, 1)
 	go func() {
 		<-firstRead
-		now := time.Now().UTC()
-		created <- config.ConfigStore.CreateAgentRegistration(writerCtx, &schemas.AgentRegistration{Name: "alpha", AgentCardURL: "https://alpha.example/card", Enabled: true, CreatedAt: now, UpdatedAt: now})
+		// The row is written with the ID the reload names, which a create through the store, assigning
+		// a new ID, could not give it before it is written.
+		created <- config.ConfigStore.DB().WithContext(writerCtx).Create(&configstoreTables.TableAgentRegistration{ID: "agent-alpha", Name: "alpha", AgentCardURL: "https://alpha.example/card", Enabled: true}).Error
 	}()
-	require.NoError(t, s.ReloadAgentRegistration(ctx, "alpha", lib.RefreshRetry()...))
+	require.NoError(t, s.ReloadAgentRegistration(ctx, "agent-alpha", lib.RefreshRetry()...))
 	require.NoError(t, <-created)
 	require.GreaterOrEqual(t, reads.Load(), int64(2), "the reload reads the row again after its first read missed")
-	_, ok := config.LiveStore.Collections.Agents.Get("alpha")
+	_, ok := config.LiveStore.Collections.Agents.Get("agent-alpha")
 	require.True(t, ok, "the row is in memory once it is read")
-	_, ok = s.Client.AgentProtocolHandler("alpha")
+	_, ok = s.Client.AgentProtocolHandler("agent-alpha")
 	require.True(t, ok, "the agent is served once its row is read")
 }
 
@@ -308,25 +327,27 @@ func TestAnAgentRemovedWhileARebuildRunsIsNotServed(t *testing.T) {
 	s := agentGatewayTestServer(t, config)
 	for round := range 300 {
 		now := time.Now().UTC()
-		require.NoError(t, config.ConfigStore.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "alpha", AgentCardURL: "https://alpha.example/card", Enabled: true, CreatedAt: now, UpdatedAt: now}))
-		require.NoError(t, s.ReloadAgentRegistration(ctx, "alpha"))
-		require.NoError(t, config.ConfigStore.DeleteAgentRegistration(ctx, "alpha"))
+		reg := &schemas.AgentRegistration{Name: "alpha", AgentCardURL: "https://alpha.example/card", Enabled: true, CreatedAt: now, UpdatedAt: now}
+		require.NoError(t, config.ConfigStore.CreateAgentRegistration(ctx, reg))
+		alpha := reg.ID
+		require.NoError(t, s.ReloadAgentRegistration(ctx, alpha))
+		require.NoError(t, config.ConfigStore.DeleteAgentRegistration(ctx, alpha))
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		var reloadErr, removeErr error
 		wg.Go(func() {
 			<-start
-			reloadErr = s.Client.ReloadAgentRegistration("alpha")
+			reloadErr = s.Client.ReloadAgentRegistration(alpha)
 		})
 		wg.Go(func() {
 			<-start
-			removeErr = s.RemoveAgentRegistration(ctx, "alpha")
+			removeErr = s.RemoveAgentRegistration(ctx, alpha)
 		})
 		close(start)
 		wg.Wait()
 		require.NoError(t, reloadErr, "round %d", round)
 		require.NoError(t, removeErr, "round %d", round)
-		_, ok := s.Client.AgentProtocolHandler("alpha")
+		_, ok := s.Client.AgentProtocolHandler(alpha)
 		require.False(t, ok, "round %d: the deleted agent is not served", round)
 	}
 }
@@ -348,40 +369,43 @@ func TestRemoveAgentRegistrationRetiresTheAgent(t *testing.T) {
 		}
 	}))
 	now := time.Now().UTC()
+	ids := map[string]string{}
 	for _, name := range []string{"alpha", "beta"} {
-		require.NoError(t, config.ConfigStore.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: name, AgentCardURL: "https://" + name + ".example/card", Enabled: true, CreatedAt: now, UpdatedAt: now}))
-		require.NoError(t, s.ReloadAgentRegistration(ctx, name))
+		reg := &schemas.AgentRegistration{Name: name, AgentCardURL: "https://" + name + ".example/card", Enabled: true, CreatedAt: now, UpdatedAt: now}
+		require.NoError(t, config.ConfigStore.CreateAgentRegistration(ctx, reg))
+		ids[name] = reg.ID
+		require.NoError(t, s.ReloadAgentRegistration(ctx, reg.ID))
 	}
 
-	require.NoError(t, config.ConfigStore.DeleteAgentRegistration(ctx, "alpha"))
+	require.NoError(t, config.ConfigStore.DeleteAgentRegistration(ctx, ids["alpha"]))
 	registrationReads.Store(0)
-	require.NoError(t, s.RemoveAgentRegistration(ctx, "alpha"))
+	require.NoError(t, s.RemoveAgentRegistration(ctx, ids["alpha"]))
 	require.Zero(t, registrationReads.Load(), "the removal reads no registration row")
-	_, ok := config.LiveStore.Collections.Agents.Get("alpha")
+	_, ok := config.LiveStore.Collections.Agents.Get(ids["alpha"])
 	require.False(t, ok, "the record is dropped")
-	_, ok = s.Client.AgentProtocolHandler("alpha")
+	_, ok = s.Client.AgentProtocolHandler(ids["alpha"])
 	require.False(t, ok, "the runtime is retired")
 
 	require.NoError(t, config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
 		ID: "vk-1", Name: "app", Value: *schemas.NewSecretVar("sk-bf-app"), IsActive: schemas.Ptr(true),
-		AgentGrants: []configstoreTables.TableVirtualKeyAgentGrant{{VirtualKeyID: "vk-1", AgentName: "beta", CreatedAt: now}},
+		AgentGrants: []configstoreTables.TableVirtualKeyAgentGrant{{VirtualKeyID: "vk-1", AgentID: ids["beta"], CreatedAt: now}},
 	}))
 	require.NoError(t, s.refreshRow(ctx, livestore.KindVirtualKey, "vk-1"))
-	require.NoError(t, config.ConfigStore.DeleteAgentRegistration(ctx, "beta"))
+	require.NoError(t, config.ConfigStore.DeleteAgentRegistration(ctx, ids["beta"]))
 	reads.left.Store(-1)
 	registrationReads.Store(0)
-	err := s.RemoveAgentRegistration(shortDeadline(t), "beta")
+	err := s.RemoveAgentRegistration(shortDeadline(t), ids["beta"])
 	reads.left.Store(0)
 	require.Zero(t, registrationReads.Load(), "the removal reads no registration row")
 	require.Error(t, err)
 	require.True(t, lib.IsSavedNotApplied(err), "the delete is saved but not loaded: %v", err)
-	_, ok = config.LiveStore.Collections.Agents.Get("beta")
+	_, ok = config.LiveStore.Collections.Agents.Get(ids["beta"])
 	require.False(t, ok, "the record is dropped whatever the key's re-read returns")
-	_, ok = s.Client.AgentProtocolHandler("beta")
+	_, ok = s.Client.AgentProtocolHandler(ids["beta"])
 	require.False(t, ok, "the runtime is retired whatever the key's re-read returns")
 	key, ok := config.LiveStore.Collections.VirtualKeys.Get("vk-1")
 	require.True(t, ok)
-	require.Equal(t, []string{"beta"}, registry.GrantedAgents(key.Grants), "the key keeps its previous record")
+	require.Equal(t, []string{ids["beta"]}, registry.GrantedAgents(key.Grants), "the key keeps its previous record")
 }
 
 // TestAgentChangesReachMemoryBeforeTheAgentRuntimeIsBuilt checks a registration change applied
@@ -393,27 +417,29 @@ func TestAgentChangesReachMemoryBeforeTheAgentRuntimeIsBuilt(t *testing.T) {
 	config := agentGatewayTestConfig(t)
 	s := &BifrostHTTPServer{Config: config, Router: router.New()}
 	now := time.Now().UTC()
-	require.NoError(t, config.ConfigStore.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "alpha", AgentCardURL: "https://alpha.example/card", Enabled: true, CreatedAt: now, UpdatedAt: now}))
+	reg := &schemas.AgentRegistration{Name: "alpha", AgentCardURL: "https://alpha.example/card", Enabled: true, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, config.ConfigStore.CreateAgentRegistration(ctx, reg))
+	alpha := reg.ID
 
-	require.ErrorIs(t, s.ReloadAgentRegistration(ctx, "alpha"), errAgentGatewayNotInitialized, "the call says the runtime did not follow")
-	_, ok := config.LiveStore.Collections.Agents.Get("alpha")
+	require.ErrorIs(t, s.ReloadAgentRegistration(ctx, alpha), errAgentGatewayNotInitialized, "the call says the runtime did not follow")
+	_, ok := config.LiveStore.Collections.Agents.Get(alpha)
 	require.True(t, ok, "the record follows the row before the runtime exists")
 
 	require.NoError(t, config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
 		ID: "vk-1", Name: "app", Value: *schemas.NewSecretVar("sk-bf-app"), IsActive: schemas.Ptr(true),
-		AgentGrants: []configstoreTables.TableVirtualKeyAgentGrant{{VirtualKeyID: "vk-1", AgentName: "alpha", CreatedAt: now}},
+		AgentGrants: []configstoreTables.TableVirtualKeyAgentGrant{{VirtualKeyID: "vk-1", AgentID: alpha, CreatedAt: now}},
 	}))
 	require.NoError(t, s.refreshRow(ctx, livestore.KindVirtualKey, "vk-1"))
-	require.NoError(t, config.ConfigStore.DeleteAgentRegistration(ctx, "alpha"))
+	require.NoError(t, config.ConfigStore.DeleteAgentRegistration(ctx, alpha))
 
-	require.ErrorIs(t, s.RemoveAgentRegistration(ctx, "alpha"), errAgentGatewayNotInitialized, "the call says the runtime did not follow")
-	_, ok = config.LiveStore.Collections.Agents.Get("alpha")
+	require.ErrorIs(t, s.RemoveAgentRegistration(ctx, alpha), errAgentGatewayNotInitialized, "the call says the runtime did not follow")
+	_, ok = config.LiveStore.Collections.Agents.Get(alpha)
 	require.False(t, ok, "the record is dropped before the runtime exists")
 	key, ok := config.LiveStore.Collections.VirtualKeys.Get("vk-1")
 	require.True(t, ok)
 	require.Empty(t, registry.GrantedAgents(key.Grants), "the key that granted the agent is re-read")
 
 	buildAgentClient(t, s)
-	_, ok = s.Client.AgentProtocolHandler("alpha")
+	_, ok = s.Client.AgentProtocolHandler(alpha)
 	require.False(t, ok, "the runtime built afterwards does not serve the removed agent")
 }

@@ -288,27 +288,27 @@ func plainSecret(value string) *schemas.SecretVar {
 	return &schemas.SecretVar{Val: value, SecretType: schemas.SecretTypePlainText}
 }
 
-// GetConfiguredAgents returns the names of the agent registrations in the live store, disabled ones
+// GetConfiguredAgents returns the IDs of the agent registrations in the live store, disabled ones
 // included. Implements the Account interface.
 func (baseAccount *BaseAccount) GetConfiguredAgents() ([]string, error) {
 	if baseAccount.config == nil {
 		return nil, fmt.Errorf("config not initialized")
 	}
-	names := []string{}
+	ids := []string{}
 	baseAccount.config.LiveStore.Collections.Agents.Range(func(a *registry.Agent) bool {
-		names = append(names, a.Name)
+		ids = append(ids, a.ID)
 		return true
 	})
-	return names, nil
+	return ids, nil
 }
 
-// GetConfigForAgent returns an agent registration as the live store holds it, without its grants,
-// so the caller must not change it. Implements the Account interface.
-func (baseAccount *BaseAccount) GetConfigForAgent(name string) (*schemas.AgentRegistration, error) {
+// GetConfigForAgent returns the agent registration with ID id as the live store holds it, without
+// its grants, so the caller must not change it. Implements the Account interface.
+func (baseAccount *BaseAccount) GetConfigForAgent(id string) (*schemas.AgentRegistration, error) {
 	if baseAccount.config == nil {
 		return nil, fmt.Errorf("config not initialized")
 	}
-	a, ok := baseAccount.config.LiveStore.Collections.Agents.Get(name)
+	a, ok := baseAccount.config.LiveStore.Collections.Agents.Get(id)
 	if !ok {
 		return nil, ErrNotFound
 	}

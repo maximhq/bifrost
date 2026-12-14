@@ -38,6 +38,7 @@ type AgentGatewayAuthPolicy struct {
 // supported nor advertised. ExternalURL, RawCapture and PrivateAllowlist are read on every use, so a
 // change applies without a restart. GRPCBaseDomain and GRPCPort advertise a per-agent gRPC interface
 // on served cards (<agent-name>.<GRPCBaseDomain>:<GRPCPort>); the caller owns the gRPC listener.
+// Every runtime method names an agent by its ID; the caller resolves the name a gateway URL carries.
 type AgentsConfig struct {
 	PushStore                 AgentPushStore         // push configurations and their deliveries; nil leaves push unsupported
 	AuthPolicy                AgentGatewayAuthPolicy // whether served cards require the virtual-key scheme
@@ -51,8 +52,9 @@ type AgentsConfig struct {
 
 // AgentPushStore is the durable persistence contract for the agent push relay: push
 // configurations and their deliveries are state the agent runtime owns, not configuration, so they
-// are read and written here rather than served by the account. The getters report a missing row as
-// (nil, nil), so implementations need no shared error sentinel.
+// are read and written here rather than served by the account. Every row names its agent by the
+// agent's ID, so a rename moves nothing. The getters report a missing row as (nil, nil), so
+// implementations need no shared error sentinel.
 type AgentPushStore interface {
 	// PrepareAgentPushConfig seals a registration's callback secrets and returns the
 	// save to run later; an error means they cannot be stored here. Explicit
@@ -62,20 +64,21 @@ type AgentPushStore interface {
 	// BindAgentPushConfigTask attaches a task id to a pending embedded push
 	// config identified by its ingress token hash and exact internal pending
 	// task id. It must not touch rows that have already been bound.
-	BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error
+	BindAgentPushConfigTask(ctx context.Context, agentID, ingressTokenHash, pendingTaskID, taskID string) error
 	// GetAgentPushConfig is the delivery read: it returns the callback secrets.
-	GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*AgentPushConfig, error)
+	GetAgentPushConfig(ctx context.Context, agentID, taskID, configID string) (*AgentPushConfig, error)
 	// GetAgentPushConfigMetadata is the protocol read: the same row without
 	// its callback secrets, which protocol responses never return.
-	GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*AgentPushConfig, error)
+	GetAgentPushConfigMetadata(ctx context.Context, agentID, taskID, configID string) (*AgentPushConfig, error)
 	// The ingress lookup and both lists need only metadata; a store may leave
 	// the callback secrets out of their results.
-	GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentName, hash string) (*AgentPushConfig, error)
-	ListAgentPushConfigs(ctx context.Context, agentName, taskID string) ([]AgentPushConfig, error)
+	GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentID, hash string) (*AgentPushConfig, error)
+	ListAgentPushConfigs(ctx context.Context, agentID, taskID string) ([]AgentPushConfig, error)
 	ListAgentPushConfigsPaginated(ctx context.Context, query AgentPushConfigQuery) ([]AgentPushConfig, int64, error)
-	ListAgentPushConfigAgentNames(ctx context.Context) ([]string, error)
-	DeleteAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (bool, error)
-	DeletePendingAgentPushConfig(ctx context.Context, agentName, ingressTokenHash, pendingTaskID string) (bool, error)
+	// ListAgentPushConfigAgentIDs returns the IDs of the agents holding a stored push configuration.
+	ListAgentPushConfigAgentIDs(ctx context.Context) ([]string, error)
+	DeleteAgentPushConfig(ctx context.Context, agentID, taskID, configID string) (bool, error)
+	DeletePendingAgentPushConfig(ctx context.Context, agentID, ingressTokenHash, pendingTaskID string) (bool, error)
 	CreateAgentPushDeliveryIfNotExists(ctx context.Context, delivery *AgentPushDelivery) (bool, error)
 	ListDueAgentPushDeliveries(ctx context.Context, now time.Time, limit int) ([]AgentPushDelivery, error)
 	ClaimAgentPushDelivery(ctx context.Context, id, runnerID string, leaseUntil time.Time) (*AgentPushDelivery, error)
@@ -210,7 +213,11 @@ func (a *UpstreamAuth) MergeRedacted(stored *UpstreamAuth) error {
 // reach it. The runtime rebuilds its in-memory state from these rows, so a
 // restart restores identical routing and authorization.
 //
-// Name is the stable identifier used in gateway URLs, grant rows, and logs.
+// ID is the registration's identity, assigned by the config store when it is
+// created: grants and push configurations name the agent by it, so a rename
+// moves nothing and an agent registered again under a deleted one's name reaches
+// none of the old one's grants. Name is unique and can be renamed; it is the
+// segment gateway URLs serve the agent under, and logs record it.
 // AgentCardURL is the upstream discovery URL, fetched on every card and message
 // request rather than cached as truth. Enabled false keeps the durable row but
 // removes the agent from the runtime, so protocol traffic no longer resolves it.
@@ -219,6 +226,7 @@ func (a *UpstreamAuth) MergeRedacted(stored *UpstreamAuth) error {
 // grant row; VirtualKeyIDs otherwise lists the exact permitted keys and is kept
 // sorted so authorization can binary-search it on the hot path.
 type AgentRegistration struct {
+	ID                                     string        `json:"id,omitempty"`
 	Name                                   string        `json:"name"`
 	AgentCardURL                           string        `json:"agent_card_url"`
 	Enabled                                bool          `json:"enabled"`
@@ -242,6 +250,7 @@ type AgentRegistration struct {
 // AgentRegistrationView is safe for management API reads. Credential metadata
 // is retained, but secret values are fully redacted.
 type AgentRegistrationView struct {
+	ID                                     string        `json:"id"`
 	Name                                   string        `json:"name"`
 	AgentCardURL                           string        `json:"agent_card_url"`
 	Enabled                                bool          `json:"enabled"`
@@ -261,6 +270,7 @@ type AgentRegistrationView struct {
 // so no read path can leak an upstream secret.
 func (r AgentRegistration) Redacted() AgentRegistrationView {
 	return AgentRegistrationView{
+		ID:                                     r.ID,
 		Name:                                   r.Name,
 		AgentCardURL:                           r.AgentCardURL,
 		Enabled:                                r.Enabled,
@@ -296,10 +306,11 @@ func (r *AgentRegistration) MergeRedacted(stored *AgentRegistration) error {
 // on Bifrost's push ingress. Downstream secrets are write-only: they are used
 // only when Bifrost re-originates delivery and are never returned by any read.
 // The ingress credential is stored as a hash only, so no read path can recover it.
+// AgentID names the agent and keys the row with TaskID and ConfigID.
 type AgentPushConfig struct {
-	AgentName string `json:"agent_name"`
-	TaskID    string `json:"task_id"`
-	ConfigID  string `json:"config_id"`
+	AgentID  string `json:"agent_id"`
+	TaskID   string `json:"task_id"`
+	ConfigID string `json:"config_id"`
 	// Tenant is the downstream client's logical Agent-interface tenant. It is
 	// preserved for local reads; the selected upstream SDK transport supplies its
 	// own interface tenant independently.
@@ -332,7 +343,10 @@ type AgentPushConfig struct {
 // registration without callback secrets is still accepted.
 var ErrAgentPushSecretsNeedEncryptionKey = errors.New("push callback token and credentials must be stored encrypted on this deployment, but no encryption key is configured: configure the encryption key, or register the push callback without a token and credentials")
 
+// AgentPushConfigView is a push configuration as the management API lists it:
+// the agent's ID and current name, never the callback secrets.
 type AgentPushConfigView struct {
+	AgentID   string    `json:"agent_id"`
 	AgentName string    `json:"agent_name"`
 	TaskID    string    `json:"task_id"`
 	ConfigID  string    `json:"config_id"`
@@ -342,18 +356,31 @@ type AgentPushConfigView struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+// AgentPushConfigQuery filters a management page of push configurations:
+// AgentIDs keeps the rows of those agents, and the text fields match by
+// substring.
 type AgentPushConfigQuery struct {
-	AgentNames []string
-	TaskID     string
-	ConfigID   string
-	URL        string
-	Limit      int
-	Offset     int
+	AgentIDs []string
+	TaskID   string
+	ConfigID string
+	URL      string
+	Limit    int
+	Offset   int
 }
 
-func (c AgentPushConfig) Redacted() AgentPushConfigView {
+// AgentPushConfigAgent is an agent holding a stored push configuration, by ID
+// with its current name, as the management API offers it for filtering.
+type AgentPushConfigAgent struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// Redacted projects a push configuration for management reads, without its
+// callback secrets. agentName is the agent's current name.
+func (c AgentPushConfig) Redacted(agentName string) AgentPushConfigView {
 	return AgentPushConfigView{
-		AgentName: c.AgentName,
+		AgentID:   c.AgentID,
+		AgentName: agentName,
 		TaskID:    c.TaskID,
 		ConfigID:  c.ConfigID,
 		Tenant:    c.Tenant,
@@ -373,10 +400,10 @@ const (
 // AgentPushDelivery is one durable outbox row: a verified upstream push queued
 // for re-originated delivery to the downstream callback. ID is a content digest
 // so an upstream retransmission of the same event deduplicates instead of
-// producing a second delivery. Rows carry no secrets.
+// producing a second delivery. AgentID names the agent. Rows carry no secrets.
 type AgentPushDelivery struct {
 	ID            string    `json:"id"`
-	AgentName     string    `json:"agent_name"`
+	AgentID       string    `json:"agent_id"`
 	TaskID        string    `json:"task_id"`
 	ConfigID      string    `json:"config_id"`
 	Payload       string    `json:"payload,omitempty"`

@@ -433,7 +433,7 @@ type ConfigStore interface {
 	// an update committed since the caller read the key is kept. It returns the row as stored.
 	RotateVirtualKeyValue(ctx context.Context, id string, newValue string, cooldown time.Duration, tx ...*gorm.DB) (*tables.TableVirtualKey, error)
 	DeleteVirtualKey(ctx context.Context, id string, tx ...*gorm.DB) error
-	ReplaceVirtualKeyAgentGrants(ctx context.Context, virtualKeyID string, agentNames []string, tx ...*gorm.DB) error
+	ReplaceVirtualKeyAgentGrants(ctx context.Context, virtualKeyID string, grants []tables.TableVirtualKeyAgentGrant, tx ...*gorm.DB) error
 	ReplaceVirtualKeyRelayGrants(ctx context.Context, virtualKeyID string, grants []tables.TableVirtualKeyRelayGrant, tx ...*gorm.DB) error
 	GetRelayRouteIDs(ctx context.Context, relayIDs []string) (map[string][]string, error)
 	GetRelayIDsByName(ctx context.Context, names []string) (map[string]string, error)
@@ -453,22 +453,23 @@ type ConfigStore interface {
 	CreateAgentRegistration(ctx context.Context, registration *schemas.AgentRegistration) error
 	UpdateAgentRegistration(ctx context.Context, registration *schemas.AgentRegistration) error
 	ListAgentRegistrations(ctx context.Context) ([]schemas.AgentRegistration, error)
-	GetAgentRegistration(ctx context.Context, name string) (*schemas.AgentRegistration, error)
-	DeleteAgentRegistration(ctx context.Context, name string) error
+	GetAgentRegistration(ctx context.Context, id string) (*schemas.AgentRegistration, error)
+	DeleteAgentRegistration(ctx context.Context, id string) error
+	GetAgentIDsByName(ctx context.Context, names []string) (map[string]string, error)
 
 	// Agent Gateway push relay persistence, mirroring schemas.AgentPushStore for the
 	// same wrapper-forwarding reason as the registration CRUD above.
 	SaveAgentPushConfig(ctx context.Context, config *schemas.AgentPushConfig) error
 	PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error)
-	BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error
-	GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
-	GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
-	GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentName, hash string) (*schemas.AgentPushConfig, error)
-	ListAgentPushConfigs(ctx context.Context, agentName, taskID string) ([]schemas.AgentPushConfig, error)
+	BindAgentPushConfigTask(ctx context.Context, agentID, ingressTokenHash, pendingTaskID, taskID string) error
+	GetAgentPushConfig(ctx context.Context, agentID, taskID, configID string) (*schemas.AgentPushConfig, error)
+	GetAgentPushConfigMetadata(ctx context.Context, agentID, taskID, configID string) (*schemas.AgentPushConfig, error)
+	GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentID, hash string) (*schemas.AgentPushConfig, error)
+	ListAgentPushConfigs(ctx context.Context, agentID, taskID string) ([]schemas.AgentPushConfig, error)
 	ListAgentPushConfigsPaginated(ctx context.Context, query schemas.AgentPushConfigQuery) ([]schemas.AgentPushConfig, int64, error)
-	ListAgentPushConfigAgentNames(ctx context.Context) ([]string, error)
-	DeleteAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (bool, error)
-	DeletePendingAgentPushConfig(ctx context.Context, agentName, ingressTokenHash, pendingTaskID string) (bool, error)
+	ListAgentPushConfigAgentIDs(ctx context.Context) ([]string, error)
+	DeleteAgentPushConfig(ctx context.Context, agentID, taskID, configID string) (bool, error)
+	DeletePendingAgentPushConfig(ctx context.Context, agentID, ingressTokenHash, pendingTaskID string) (bool, error)
 	CreateAgentPushDeliveryIfNotExists(ctx context.Context, delivery *schemas.AgentPushDelivery) (bool, error)
 	ListDueAgentPushDeliveries(ctx context.Context, now time.Time, limit int) ([]schemas.AgentPushDelivery, error)
 	ClaimAgentPushDelivery(ctx context.Context, id, runnerID string, leaseUntil time.Time) (*schemas.AgentPushDelivery, error)

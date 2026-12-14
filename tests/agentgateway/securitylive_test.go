@@ -488,18 +488,19 @@ func TestRESTTaskIDLive(t *testing.T) {
 	var permitted []string
 	json.Unmarshal(original, &permitted)
 	stamp := fmt.Sprintf("rest-taskid-%d", time.Now().UnixNano())
-	names := []string{}
+	// The agents this run created, by ID; the management API names an agent by its ID.
+	agentIDs := []string{}
 	vkID := ""
 	record(fmt.Sprintf("run %s baseline a2a_private_allowlist=%s", stamp, original))
 	t.Cleanup(func() {
 		cleanCtx, stop := context.WithTimeout(context.Background(), 30*time.Second)
 		defer stop()
-		for _, name := range names {
-			s, _, e := gw.Do(cleanCtx, "DELETE", "/api/agents/"+name, nil, nil)
+		for _, agentID := range agentIDs {
+			s, _, e := gw.Do(cleanCtx, "DELETE", "/api/agents/"+agentID, nil, nil)
 			if e != nil || s != 204 {
-				t.Errorf("cleanup agent %s HTTP %d: %v", name, s, e)
+				t.Errorf("cleanup agent %s HTTP %d: %v", agentID, s, e)
 			} else {
-				record("DELETE /api/agents/" + name)
+				record("DELETE /api/agents/" + agentID)
 			}
 		}
 		if vkID != "" {
@@ -538,10 +539,10 @@ func TestRESTTaskIDLive(t *testing.T) {
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
-			for _, name := range names {
-				s, _, e := node.Do(cleanCtx, "GET", "/api/agents/"+name, nil, nil)
+			for _, agentID := range agentIDs {
+				s, _, e := node.Do(cleanCtx, "GET", "/api/agents/"+agentID, nil, nil)
 				if e != nil || s != 404 {
-					t.Errorf("agent cleanup node %d %s HTTP %d", port, name, s)
+					t.Errorf("agent cleanup node %d %s HTTP %d", port, agentID, s)
 				}
 			}
 			if vkID != "" {
@@ -587,9 +588,13 @@ func TestRESTTaskIDLive(t *testing.T) {
 				t.Fatal(e)
 			}
 			name := fmt.Sprintf("%s-%d-%d", stamp, port, iteration)
-			do(ctx, "POST", "/api/agents", map[string]any{"name": name, "agent_card_url": fx.CardURL, "enabled": true, "allow_by_default": true}, 201)
-			names = append(names, name)
-			record("POST /api/agents name=" + name + " card=" + fx.CardURL)
+			agentID, e := driver.CreatedAgentID(do(ctx, "POST", "/api/agents", map[string]any{"name": name, "agent_card_url": fx.CardURL, "enabled": true, "allow_by_default": true}, 201))
+			if e != nil {
+				fx.Close()
+				t.Fatal(e)
+			}
+			agentIDs = append(agentIDs, agentID)
+			record("POST /api/agents name=" + name + " id=" + agentID + " card=" + fx.CardURL)
 			result, e := (&driver.Lifecycle{Gateway: node, AgentName: name, VirtualKey: key, Binding: a2a.TransportProtocolHTTPJSON, CallURL: node.URL, Release: fx.ReleaseCheckpoint}).Run(ctx)
 			if e != nil {
 				fx.Close()

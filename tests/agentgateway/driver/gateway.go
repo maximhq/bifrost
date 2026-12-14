@@ -97,9 +97,11 @@ func (g *Gateway) Do(ctx context.Context, method, path string, body any, header 
 	return resp.StatusCode, data, err
 }
 
-// RegisterAgent creates an enabled registration. With allowByDefault false,
-// callers need an explicit grant (for example on a virtual key) to use it.
-func (g *Gateway) RegisterAgent(ctx context.Context, name, cardURL string, allowByDefault bool) error {
+// RegisterAgent creates an enabled registration and returns the ID its 201
+// answer carries, which the management API and grants name the agent by; the
+// A2A routes keep its name. With allowByDefault false, callers need an
+// explicit grant (for example on a virtual key) to use it.
+func (g *Gateway) RegisterAgent(ctx context.Context, name, cardURL string, allowByDefault bool) (string, error) {
 	status, body, err := g.Do(ctx, http.MethodPost, "/api/agents", map[string]any{
 		"name":                        name,
 		"agent_card_url":              cardURL,
@@ -109,17 +111,36 @@ func (g *Gateway) RegisterAgent(ctx context.Context, name, cardURL string, allow
 		"forward_accepted_credential_overrides_auth": false,
 	}, nil)
 	if err != nil {
-		return fmt.Errorf("register Agent: %w", err)
+		return "", fmt.Errorf("register Agent: %w", err)
 	}
 	if status != http.StatusCreated {
-		return fmt.Errorf("register Agent: HTTP %d: %s", status, truncate(body))
+		return "", fmt.Errorf("register Agent: HTTP %d: %s", status, truncate(body))
 	}
-	return nil
+	id, err := CreatedAgentID(body)
+	if err != nil {
+		return "", fmt.Errorf("register Agent: %w", err)
+	}
+	return id, nil
 }
 
-// DeleteAgent removes a registration created by the caller.
-func (g *Gateway) DeleteAgent(ctx context.Context, name string) error {
-	status, body, err := g.Do(ctx, http.MethodDelete, "/api/agents/"+url.PathEscape(name), nil, nil)
+// CreatedAgentID returns the ID an agent create answer carries, and an error
+// when the answer names none, so a caller never manages an agent it cannot name.
+func CreatedAgentID(body []byte) (string, error) {
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		return "", fmt.Errorf("decode agent create answer: %w", err)
+	}
+	if created.ID == "" {
+		return "", fmt.Errorf("agent create answer carries no id: %s", truncate(body))
+	}
+	return created.ID, nil
+}
+
+// DeleteAgent removes a registration created by the caller, named by its ID.
+func (g *Gateway) DeleteAgent(ctx context.Context, id string) error {
+	status, body, err := g.Do(ctx, http.MethodDelete, "/api/agents/"+url.PathEscape(id), nil, nil)
 	if err != nil {
 		return fmt.Errorf("delete Agent: %w", err)
 	}

@@ -180,7 +180,7 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 		budgetRow("b-mc-legacy", 5),
 		&tables.TableCustomer{ID: "cust-1", Name: "Acme", RateLimitID: ptr("rl-cust"), CalendarAligned: true},
 		&tables.TableTeam{ID: "team-1", Name: "Platform", CustomerID: ptr("cust-1"), RateLimitID: ptr("rl-team"), CalendarAligned: true, DisableContentLogging: ptr(true)},
-		&tables.TableAgentRegistration{Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true},
+		&tables.TableAgentRegistration{ID: "agent-planner", Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true},
 		&tables.TableRelay{ID: "relay-stripe", Name: "stripe", ConfigJSON: "{}"},
 	)
 	virtualMCP := &tables.TableVirtualMCP{Name: "tools", EndpointSlug: "tools", Enabled: true}
@@ -204,7 +204,7 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 	insert(t, db, pc)
 	insert(t, db,
 		&tables.TableVirtualKeyMCPConfig{VirtualKeyID: "vk-team", MCPClientID: client.ID, ToolsToExecute: schemas.WhiteList{"search"}},
-		&tables.TableVirtualKeyAgentGrant{VirtualKeyID: "vk-team", AgentName: "planner"},
+		&tables.TableVirtualKeyAgentGrant{VirtualKeyID: "vk-team", AgentID: "agent-planner"},
 		&tables.TableVirtualKeyRelayGrant{VirtualKeyID: "vk-team", RelayID: "relay-stripe"},
 		&tables.TableVirtualKeyVirtualMCP{VirtualKeyID: "vk-team", VirtualMCPID: virtualMCP.ID},
 		&tables.TableModelConfig{
@@ -433,14 +433,15 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	upstreamAuth := func(token string) *schemas.UpstreamAuth {
 		return &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"Authorization": *secret("Bearer " + token)}}
 	}
-	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{
+	planner := &schemas.AgentRegistration{
 		Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true, AllowByDefault: true,
 		ForwardAcceptedCredential: true, ForwardAcceptedCredentialOverridesAuth: true,
 		DiscoveryAuth: upstreamAuth("discovery"), RuntimeAuth: upstreamAuth("runtime"),
 		CredentialOrigins: []string{"https://app.example"}, VirtualKeyIDs: []string{"vk-1"}, RequirePublicTarget: true,
 		ConfigHash: "agent-hash",
-	}))
-	agents, err := AgentsByName(ctx, db, []string{"planner"})
+	}
+	require.NoError(t, store.CreateAgentRegistration(ctx, planner))
+	agents, err := AgentsByID(ctx, db, []string{planner.ID})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "agent", agents, map[string]string{
 		"VirtualKeyIDs": "the agent's grants, which governance reads from each virtual key",

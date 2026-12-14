@@ -119,7 +119,7 @@ type Permit interface {
 	// MCPPermits is every MCP client the permit allows tools of.
 	MCPPermits() []MCPPermit
 
-	// AgentPermits is every Agent Gateway registration the permit allows.
+	// AgentPermits is every Agent Gateway registration the permit allows, by ID.
 	AgentPermits() []string
 
 	// RelayPermits is every relay the permit allows, with the routes it allows on each.
@@ -183,8 +183,9 @@ type Access interface {
 	// to the tools actually granted is MCPToolIncludeList's job.
 	IsMCPToolAllowed(toolPattern string) bool
 
-	// IsAgentAllowed reports whether the request may call the named Agent Gateway registration.
-	IsAgentAllowed(agentName string) bool
+	// IsAgentAllowed reports whether the request may call the Agent Gateway registration with ID
+	// agentID.
+	IsAgentAllowed(agentID string) bool
 
 	// IsRelayAllowed reports whether the request may call routeID on the relay with ID relayID. An
 	// empty routeID is a call no route matched (skip_route_check), which only an all-routes grant
@@ -236,7 +237,7 @@ type Access interface {
 	// An empty model asks about the provider alone. Nil when the request is allowed.
 	DeniedPermitsForModel(provider string, model string) []Permit
 	// DeniedPermitsForAgent is DeniedPermitsForModel for an Agent Gateway registration.
-	DeniedPermitsForAgent(agentName string) []Permit
+	DeniedPermitsForAgent(agentID string) []Permit
 	// DeniedPermitsForRelay is DeniedPermitsForModel for a relay route.
 	DeniedPermitsForRelay(relayID string, routeID string) []Permit
 	// DeniedPermitsForMCPTool is DeniedPermitsForModel for an MCP tool pattern.

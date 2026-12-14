@@ -205,6 +205,7 @@ export default function AgentsTable({
 	const [sheetOpen, setSheetOpen] = useState(false);
 	const [selectedAgent, setSelectedAgent] = useState<AgentRegistrationView | null>(null);
 	const [agentToDelete, setAgentToDelete] = useState<AgentRegistrationView | null>(null);
+	// IDs of the agents whose enabled switch is saving.
 	const [togglingAgents, setTogglingAgents] = useState<Set<string>>(new Set());
 	const [deleteAgent] = useDeleteAgentMutation();
 	const [updateAgent] = useUpdateAgentMutation();
@@ -235,7 +236,7 @@ export default function AgentsTable({
 
 	const handleDelete = async (agent: AgentRegistrationView) => {
 		try {
-			await deleteAgent(agent.name).unwrap();
+			await deleteAgent(agent.id).unwrap();
 			toast({
 				title: t("agentGateway.agentsTable.toastDeleted"),
 				description: t("agentGateway.agentsTable.toastRemoved", { name: agent.name }),
@@ -248,12 +249,14 @@ export default function AgentsTable({
 
 	// PUT is a full replacement, so the toggle resubmits every field — including
 	// virtual_key_ids — with only `enabled` changed. Masked credential secrets
-	// round-trip verbatim and the backend keeps the stored values.
+	// round-trip verbatim and the backend keeps the stored values. The name is
+	// left out, so the backend keeps the stored one and a row loaded before a
+	// rename cannot rename the agent back.
 	const handleToggleEnabled = async (agent: AgentRegistrationView, enabled: boolean) => {
-		setTogglingAgents((prev) => new Set(prev).add(agent.name));
+		setTogglingAgents((prev) => new Set(prev).add(agent.id));
 		try {
 			await updateAgent({
-				name: agent.name,
+				id: agent.id,
 				data: {
 					agent_card_url: agent.agent_card_url,
 					enabled,
@@ -272,7 +275,7 @@ export default function AgentsTable({
 		} finally {
 			setTogglingAgents((prev) => {
 				const next = new Set(prev);
-				next.delete(agent.name);
+				next.delete(agent.id);
 				return next;
 			});
 		}
@@ -377,7 +380,7 @@ export default function AgentsTable({
 							) : (
 								agents.map((agent) => (
 									<TableRow
-										key={agent.name}
+										key={agent.id}
 										className="group hover:bg-muted/50 cursor-pointer transition-colors"
 										onClick={() => handleEdit(agent)}
 									>
@@ -414,7 +417,7 @@ export default function AgentsTable({
 												data-testid={`agent-enabled-switch-${agent.name}`}
 												checked={agent.enabled}
 												size="md"
-												disabled={!hasUpdateAccess || togglingAgents.has(agent.name)}
+												disabled={!hasUpdateAccess || togglingAgents.has(agent.id)}
 												onAsyncCheckedChange={(checked) => handleToggleEnabled(agent, checked)}
 											/>
 										</TableCell>

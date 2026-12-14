@@ -11,20 +11,28 @@ import (
 	"gorm.io/gorm"
 )
 
-// Agent is one agent-gateway registration, keyed by its name, as its row stores it: the upstream
+// Agent is one agent-gateway registration, keyed by its ID, as its row stores it: the upstream
 // it fronts, how it authenticates there, with its credentials decrypted, whether it is enabled and
-// whether it is open to every identified caller without a grant. Its grants (VirtualKeyIDs) are not
+// whether it is open to every identified caller without a grant. Its name, which the gateway serves
+// it under and a rename changes, is a unique index (AgentByName). Its grants (VirtualKeyIDs) are not
 // read: governance reads them from each virtual key. Records are shared: readers never change them,
 // and the account serves the embedded registration as it is. A disabled registration keeps its
 // record, so a refresh that reads it disabled replaces the enabled one. A registration stored in a
 // form this version cannot read (a secret that does not decrypt, a value that does not decode) fails
 // every read of it with configstore.ErrConfigUnreadable naming it: the boot load and a refresh of the
-// whole kind fail, and a refresh of it by name fails and keeps its record.
+// whole kind fail, and a refresh of it by ID fails and keeps its record.
 type Agent struct {
 	schemas.AgentRegistration
 }
 
-// AgentName is an agent record's primary key.
+// AgentByName is the unique index of agents by name, the segment the gateway serves an agent under.
+const AgentByName = "name"
+
+// AgentID is an agent record's primary key: the registration's ID, which an agent registered again
+// under a deleted agent's name does not share.
+func AgentID(a *Agent) string { return a.ID }
+
+// AgentName is an agent record's key in AgentByName.
 func AgentName(a *Agent) string { return a.Name }
 
 // AgentsAllowedByDefault is the index of the enabled agents allowed by default, all under
@@ -44,20 +52,21 @@ func AgentAllowedByDefault(a *Agent) []string {
 	return nil
 }
 
-// AgentsPage reads up to limit registrations named after the cursor, in name order, and returns the
-// next cursor, "" after the last page. A registration this version cannot read fails the read.
+// AgentsPage reads up to limit registrations whose ID sorts after the cursor, in ID order, and
+// returns the next cursor, "" after the last page. A registration this version cannot read fails the
+// read.
 func AgentsPage(ctx context.Context, db *gorm.DB, after string, limit int) ([]*Agent, string, error) {
-	recs, err := readAgents(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where("name > ?", after).Order("name").Limit(limit) })
+	recs, err := readAgents(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where("id > ?", after).Order("id").Limit(limit) })
 	if err != nil || len(recs) < limit {
 		return recs, "", err
 	}
-	return recs, recs[len(recs)-1].Name, nil
+	return recs, recs[len(recs)-1].ID, nil
 }
 
-// AgentsByName reads the named registrations; a name with no row is left out, and a registration
-// this version cannot read fails the read, as reading it from the config store does.
-func AgentsByName(ctx context.Context, db *gorm.DB, names []string) ([]*Agent, error) {
-	return readAgents(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "name", names)) })
+// AgentsByID reads the registrations with these IDs; an ID with no row is left out, and a
+// registration this version cannot read fails the read, as reading it from the config store does.
+func AgentsByID(ctx context.Context, db *gorm.DB, ids []string) ([]*Agent, error) {
+	return readAgents(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "id", ids)) })
 }
 
 // readAgents reads the registrations where selects, building each record as the config store's
@@ -77,6 +86,7 @@ func readAgents(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB)
 			return nil, unreadableAgent(row.Name, err)
 		}
 		out = append(out, &Agent{AgentRegistration: schemas.AgentRegistration{
+			ID:                                     row.ID,
 			Name:                                   row.Name,
 			AgentCardURL:                           row.AgentCardURL,
 			Enabled:                                row.Enabled,
@@ -103,14 +113,14 @@ func undecodableAgent(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *go
 	if !isDecodeError(err) {
 		return err
 	}
-	var names []string
-	if where(db.WithContext(ctx).Model(&tables.TableAgentRegistration{})).Pluck("name", &names).Error != nil {
+	var keys []struct{ ID, Name string }
+	if where(db.WithContext(ctx).Model(&tables.TableAgentRegistration{})).Select("id, name").Scan(&keys).Error != nil {
 		return err
 	}
-	for _, name := range names {
+	for _, key := range keys {
 		var row tables.TableAgentRegistration
-		if rowErr := db.WithContext(ctx).Session(&gorm.Session{SkipHooks: true}).Where("name = ?", name).Take(&row).Error; isDecodeError(rowErr) {
-			return unreadableAgent(name, rowErr)
+		if rowErr := db.WithContext(ctx).Session(&gorm.Session{SkipHooks: true}).Where("id = ?", key.ID).Take(&row).Error; isDecodeError(rowErr) {
+			return unreadableAgent(key.Name, rowErr)
 		}
 	}
 	return err
