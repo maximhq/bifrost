@@ -117,7 +117,9 @@ const openAIActorAuthorizationHeader = "x-openai-actor-authorization"
 // forwarded unchanged, under the same rules as /openai_passthrough: x-model-provider may name
 // a custom provider based on OpenAI, that provider must allow the route in its passthrough
 // policy, and the request runs through key selection, governance and logging like any other
-// passthrough. Nothing else under /v1/alpha becomes reachable.
+// passthrough. The body must name a model: a search response reports no usage, so the model is
+// what governance checks against the virtual key and counts against its request-rate limits.
+// Nothing else under /v1/alpha becomes reachable.
 func NewOpenAISearchPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.HandlerStore, accessResolver AccessResolver, logger schemas.Logger) *PassthroughRouter {
 	return NewPassthroughRouter(client, handlerStore, accessResolver, logger, &PassthroughConfig{
 		Provider: schemas.OpenAI,
@@ -129,6 +131,8 @@ func NewOpenAISearchPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.
 		// Codex may send a ChatGPT-issued actor credential with the search. A custom provider
 		// authenticates with its own key, so the credential stays at the gateway.
 		DropHeaders: []string{openAIActorAuthorizationHeader},
+		// Codex names the chat model in every search; one without a model would go uncounted.
+		RequireModel: true,
 		AllowedRoutes: []PassthroughRoute{
 			{Method: fasthttp.MethodPost, Path: OpenAISearchPath},
 			{Method: fasthttp.MethodPost, Path: "/openai" + OpenAISearchPath},

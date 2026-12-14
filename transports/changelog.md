@@ -1,4 +1,4 @@
-[feat]: forward `POST /v1/alpha/search` (Codex standalone web search) to OpenAI-based custom providers that allow the route in their passthrough policy
+[feat]: forward `POST /v1/alpha/search` (Codex standalone web search) to OpenAI-based custom providers that allow the route in their passthrough policy; the body must name a model, so every search counts against the virtual key's request-rate limits
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security

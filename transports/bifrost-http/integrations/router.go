@@ -585,6 +585,11 @@ type PassthroughConfig struct {
 	// DropHeaders lists client headers (lowercase) this router never forwards upstream, on top of
 	// the ones PassthroughSafeHeaders always drops.
 	DropHeaders []string
+	// RequireModel refuses a request whose body names no model. Governance counts a passthrough
+	// against request-rate limits, and checks the virtual key's model allowlist, through the model
+	// it names or the usage the provider reports; a route whose responses report no usage sets this
+	// so that every request it forwards is counted.
+	RequireModel bool
 }
 
 // streams reports whether a passthrough request is served by the streaming handler. When the provider
@@ -4027,6 +4032,11 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	}
 	if cfg.PathModel != nil {
 		resolvedModel = cfg.PathModel(path)
+	}
+	if cfg.RequireModel && resolvedModel == "" {
+		err := errors.New("passthrough request body must name a model on this route")
+		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
+		return
 	}
 	provider := cfg.Provider
 	if cfg.ProviderDetector != nil {
