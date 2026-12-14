@@ -49,9 +49,7 @@ type mockProviderManager struct {
 	access       schemas.Access
 	resolveCalls int
 	narrowCalls  int
-	// reloadNew is, for each reload, whether it was told the provider was just added.
-	reloadNew []bool
-	remove    func(context.Context, schemas.ModelProvider) error // stands in for the server's config removal
+	remove       func(context.Context, schemas.ModelProvider) error // stands in for the server's config removal
 	// live, when set, is the handler's live store, which the reloads make follow a write as the
 	// server's do (see withLiveProviders).
 	live *livestore.Store
@@ -101,8 +99,7 @@ func (m *mockProviderManager) NarrowListModelsProviders(bifrostCtx *schemas.Bifr
 }
 
 // ReloadProvider records the reload, then answers reloadErr or brings the provider's row into memory.
-func (m *mockProviderManager) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) error {
-	m.reloadNew = append(m.reloadNew, isNew)
+func (m *mockProviderManager) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, opts ...livestore.RefreshOption) error {
 	m.reloadCalls = append(m.reloadCalls, provider)
 	if m.reloadErr != nil {
 		return m.reloadErr
@@ -139,13 +136,8 @@ func (m *mockProviderManager) ReloadPricing(_ context.Context) error {
 	return m.pricingErr
 }
 
-// OnKeyAdded brings the added key's row into memory.
-func (m *mockProviderManager) OnKeyAdded(ctx context.Context, _ schemas.ModelProvider, key schemas.Key, _ ...livestore.RefreshOption) error {
-	return m.follow(ctx, livestore.Ref{Kind: livestore.KindProviderKey, ID: key.ID})
-}
-
-// OnKeyUpdated brings the updated key's row into memory.
-func (m *mockProviderManager) OnKeyUpdated(ctx context.Context, _ schemas.ModelProvider, key schemas.Key, _ ...livestore.RefreshOption) error {
+// ReloadProviderKey brings the added or updated key's row into memory.
+func (m *mockProviderManager) ReloadProviderKey(ctx context.Context, _ schemas.ModelProvider, key schemas.Key, _ ...livestore.RefreshOption) error {
 	return m.follow(ctx, livestore.Ref{Kind: livestore.KindProviderKey, ID: key.ID})
 }
 
@@ -1071,9 +1063,9 @@ func TestUpdateProvider_BaseURLGuardComparesStoredConfigWhenAuthBypassed(t *test
 	}
 }
 
-// TestProviderWrites_TellTheReloadWhetherTheyAdded pins that the reload after an update, keyless or
-// not, is told the provider is not new, and the add endpoint's reload is told it is.
-func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
+// TestProviderWrites_ReloadTheProviderOnce pins that an update, keyless or not, and an add each
+// reload the provider once.
+func TestProviderWrites_ReloadTheProviderOnce(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
 
@@ -1083,10 +1075,9 @@ func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
 		name     string
 		provider schemas.ModelProvider
 		body     providerUpdatePayload
-		isNew    bool
 	}{
-		{name: "edit of a provider with keys", provider: schemas.OpenAI, body: providerUpdatePayload{ConcurrencyAndBufferSize: sizes}, isNew: false},
-		{name: "edit of a keyless provider", provider: "mock-openai", body: providerUpdatePayload{ConcurrencyAndBufferSize: sizes, CustomProviderConfig: keyless}, isNew: false},
+		{name: "edit of a provider with keys", provider: schemas.OpenAI, body: providerUpdatePayload{ConcurrencyAndBufferSize: sizes}},
+		{name: "edit of a keyless provider", provider: "mock-openai", body: providerUpdatePayload{ConcurrencyAndBufferSize: sizes, CustomProviderConfig: keyless}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1122,8 +1113,8 @@ func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
 			if ctx.Response.StatusCode() != fasthttp.StatusOK {
 				t.Fatalf("status got %d, want 200; body=%s", ctx.Response.StatusCode(), ctx.Response.Body())
 			}
-			if len(mgr.reloadNew) != 1 || mgr.reloadNew[0] != tc.isNew {
-				t.Fatalf("reloads told the provider is new: got %v, want [%v]", mgr.reloadNew, tc.isNew)
+			if len(mgr.reloadCalls) != 1 || mgr.reloadCalls[0] != tc.provider {
+				t.Fatalf("reloads got %v, want [%s]", mgr.reloadCalls, tc.provider)
 			}
 		})
 	}
@@ -1142,8 +1133,8 @@ func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
 	if ctx.Response.StatusCode() != fasthttp.StatusOK {
 		t.Fatalf("add status got %d, want 200; body=%s", ctx.Response.StatusCode(), ctx.Response.Body())
 	}
-	if len(mgr.reloadNew) != 1 || !mgr.reloadNew[0] {
-		t.Fatalf("an added provider's reload must be told it is new, got %v", mgr.reloadNew)
+	if len(mgr.reloadCalls) != 1 || mgr.reloadCalls[0] != "mock-new" {
+		t.Fatalf("an added provider is reloaded once, got %v", mgr.reloadCalls)
 	}
 }
 

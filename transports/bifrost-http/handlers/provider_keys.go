@@ -184,7 +184,7 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 	written := configstore.RedactedKey(key)
 	rec := lib.RecordAuditChange(ctx, "provider_key.created", "provider_key", written.ID, written.Name, nil, written)
 
-	if err := h.manager.OnKeyAdded(ctx, provider, key); err != nil {
+	if err := h.manager.ReloadProviderKey(ctx, provider, key); err != nil {
 		if lib.IsSavedNotApplied(err) {
 			logger.Warn("Failed to create key for provider %s: %v", provider, err)
 			SendReloadFailure(ctx, "Provider key created")
@@ -338,7 +338,7 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 	written := configstore.RedactedKey(mergedKey)
 	rec := lib.RecordAuditChange(ctx, "provider_key.updated", "provider_key", keyID, written.Name, before, written)
 
-	if err := h.manager.OnKeyUpdated(ctx, provider, mergedKey); err != nil {
+	if err := h.manager.ReloadProviderKey(ctx, provider, mergedKey); err != nil {
 		if lib.IsSavedNotApplied(err) {
 			logger.Warn("Failed to update key %s for provider %s: %v", keyID, provider, err)
 			SendReloadFailure(ctx, "Provider key updated")

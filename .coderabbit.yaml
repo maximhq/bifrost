@@ -262,12 +262,16 @@ reviews:
         Review only code the PR adds or changes. Flag:
         - a handler that refreshes or removes live-store records itself (LiveStore.Refresh, RefreshKind), or through a
           lib.Config method that does, instead of calling its manager with the IDs it wrote (a provider or key write
-          is the handler's row write, then ReloadProvider or OnKeyAdded/OnKeyUpdated/RemoveProviderKey, which re-read once
+          is the handler's row write, then ReloadProvider, ReloadProviderKey or RemoveProviderKey, which re-read once
           and rebuild the instance; pricing attributes then ReloadPricing; an MCP client row then ReloadMCPClient);
         - a manager method (a server method named in a handlers <Domain>Manager interface) that writes the config store,
           directly or through a lib.Config method that does, instead of the handler writing and passing the IDs;
         - a new interface a handler receives from the server not named <Domain>Manager, a handler field holding its own
           domain's manager not named manager, or a field holding a core or framework runtime not named runtime;
+        - a manager method a handler calls after its write not named Reload<X> (a create or update; a settings singleton
+          Reload<X>Config, never ...FromConfigStore), Remove<X> (a delete) or Evict<X> (a cache drop), or one taking a bool
+          that chooses between steps (a removal is its own method, and a reload tells a create from an update by whether
+          memory held the record before the call);
         - a New...Handler constructor in transports/bifrost-http/handlers without an error result, one that accepts a
           required dependency (its manager, governanceManager, store, config or client, or a field of one its routes
           need in every mode, such as config.LiveStore, the OAuth provider or the per-user
