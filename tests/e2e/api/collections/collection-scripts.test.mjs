@@ -84,7 +84,15 @@ function sandbox({ responseBody = "", responseCode = 200, variables = {} } = {})
       text: () => responseBody,
       json: () => JSON.parse(responseBody),
     },
-    request: { body: { mode: "raw", raw: "{}" } },
+    request: {
+      body: {
+        mode: "raw",
+        raw: "{}",
+        update(raw) {
+          this.raw = raw;
+        },
+      },
+    },
     test: (name, fn) => {
       try {
         fn();
@@ -97,6 +105,9 @@ function sandbox({ responseBody = "", responseCode = 200, variables = {} } = {})
     execution: {
       skipRequest: () => {
         state.skipped = true;
+      },
+      setNextRequest: (name) => {
+        state.next = name;
       },
     },
   };
@@ -1156,6 +1167,74 @@ test("routing-wiring: a trail check resolves run variables in the lines it expec
     variables: { replaceIn: (v) => v.split("{{run_id}}").join("run7") },
   };
   assert.throws(() => new Function("pm", probe)(pm), /should not contain/, "an absent line naming {{run_id}} was not resolved before the check");
+});
+
+// setComplexityConfig: the complexity router's config is one global object and its PUT replaces it
+// whole, so the setup must carry every saved setting besides the two it changes, and the teardown
+// must put back the config it read, byte for byte, before the providers that config names are deleted.
+const NADIR_SCENARIO = "Nadir as the complexity router's decision model";
+const nadirScenarioRequests = routingWiring.item.find((item) => item.name.startsWith(NADIR_SCENARIO)).item.flatMap((item) => item.item || [item]);
+const nadirTeardownStart = nadirScenarioRequests.find((item) => item.name.startsWith("cleanup:"));
+const cxIsConfig = (item) => item.request.url.raw === "{{base_url}}/api/routing/complexity-analyzer-config";
+const cxRead = nadirScenarioRequests.find((item) => cxIsConfig(item) && item.request.method === "GET");
+const cxSetup = nadirScenarioRequests.find((item) => cxIsConfig(item) && item.request.method === "PUT" && !item.name.startsWith("cleanup:"));
+const cxRestore = nadirScenarioRequests.find((item) => cxIsConfig(item) && item.name.startsWith("cleanup:"));
+const cxVar = "cxcfg_nadir-decision-complexity-tier";
+// A saved config that is not the default: every field the PUT takes, set to values the setup must keep.
+const cxSaved =
+  '{"tier_boundaries":{"simple_medium":0.25,"medium_complex":0.55},' +
+  '"keywords":{"simple_keywords":["hi"],"medium_keywords":["refactor this"],"complex_keywords":["design a system"]},' +
+  '"classifier":"semantic",' +
+  '"semantic":{"provider":"openai","model":"text-embedding-3-small","timeout":"2s","fallback":"llm"},' +
+  '"decision":{"timeout":"3s","provider":"typesafe","model":"jev-latest","previous_message_count":2,"min_confidence":0.6,' +
+  '"criteria":{"SIMPLE":{"definition":"a lookup"}}},' +
+  '"llm":{"provider":"openai","model":"gpt-4o-mini","timeout":"5s"},' +
+  '"session":{"enabled":true}}';
+
+test("routing-wiring: the complexity config read keeps the text as read, and nothing after a failed read", () => {
+  assert.ok(cxRead && cxSetup && cxRestore, "the Nadir scenario's complexity config read, setup and restore were not all found");
+  const ok = run(listenScript(cxRead, "test"), { responseBody: cxSaved });
+  assert.strictEqual(ok.vars[cxVar], cxSaved);
+  assert.ok(ok.state.tests.every((t) => t.passed), "the read failed on a 200");
+  const bad = run(listenScript(cxRead, "test"), { responseBody: SPA_FALLBACK, responseCode: 503, variables: { [cxVar]: cxSaved } });
+  assert.strictEqual(bad.vars[cxVar], "", "a failed read left a stale config to restore");
+  assert.strictEqual(bad.state.next, nadirTeardownStart.name, "a failed read does not jump to the teardown");
+});
+
+test("routing-wiring: the complexity config setup keeps every saved setting and sets only the classifier and decision model", () => {
+  const { pm } = run(listenScript(cxSetup, "prerequest"), { variables: { [cxVar]: cxSaved } });
+  const body = JSON.parse(pm.request.body.raw);
+  const saved = JSON.parse(cxSaved);
+  assert.deepStrictEqual(Object.keys(body), ["tier_boundaries", "keywords", "classifier", "semantic", "decision", "llm", "session"]);
+  for (const field of ["tier_boundaries", "keywords", "semantic", "llm", "session"]) {
+    assert.deepStrictEqual(body[field], saved[field], `${field} changed`);
+  }
+  assert.strictEqual(body.classifier, "decision");
+  assert.deepStrictEqual(Object.entries(body.decision), Object.entries({
+    timeout: "500ms",
+    provider: "nadir",
+    model: "nadir-complexity",
+    previous_message_count: 2,
+    min_confidence: 0.6,
+    criteria: { SIMPLE: { definition: "a lookup" } },
+  }));
+  // The default config has only the tier boundaries and keywords: nothing absent is sent as null.
+  const defaults = '{"tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4},"keywords":{"simple_keywords":["hi"]}}';
+  const fromDefaults = run(listenScript(cxSetup, "prerequest"), { variables: { [cxVar]: defaults } });
+  assert.strictEqual(
+    fromDefaults.pm.request.body.raw,
+    '{"tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4},"keywords":{"simple_keywords":["hi"]},"classifier":"decision","decision":{"timeout":"500ms","provider":"nadir","model":"nadir-complexity"}}',
+  );
+});
+
+test("routing-wiring: the complexity config teardown resends the saved text before the providers are deleted", () => {
+  const live = run(listenScript(cxRestore, "prerequest"), { variables: { [cxVar]: cxSaved } });
+  assert.strictEqual(live.state.skipped, false);
+  assert.strictEqual(live.pm.request.body.raw, cxSaved, "the saved config is not resent byte for byte");
+  assert.strictEqual(run(listenScript(cxRestore, "prerequest"), { variables: { [cxVar]: "" } }).state.skipped, true, "a restore with nothing saved was sent");
+  const order = nadirScenarioRequests.map((item) => item.name);
+  const firstProviderDelete = order.findIndex((name) => name.startsWith("cleanup: delete provider"));
+  assert.ok(order.indexOf(cxRestore.name) >= 0 && order.indexOf(cxRestore.name) < firstProviderDelete, `the restore does not run before the provider deletes: ${JSON.stringify(order.slice(-6))}`);
 });
 
 // Exercise provider-harness assertions with valid and misleading wire responses.

@@ -81,7 +81,8 @@ func (p *RoutingPlugin) classifyRouterDecision(ctx *schemas.BifrostContext, inpu
 	if len(state) == 0 {
 		return complexityProposal{Mechanism: complexity.MechanismSkipped, LogLevel: schemas.LogLevelInfo, LogMessage: "Decision model complexity skipped: no human-authored user text was available"}
 	}
-	decisionCtx := schemas.NewBifrostContext(ctx, time.Now().Add(timeout))
+	deadline := time.Now().Add(timeout)
+	decisionCtx := schemas.NewBifrostContext(ctx, deadline)
 	defer decisionCtx.Cancel()
 	bifrost.PrepareContextForInternalRequest(decisionCtx)
 	request := &schemas.BifrostDecisionRequest{
@@ -115,7 +116,10 @@ func (p *RoutingPlugin) classifyRouterDecision(ctx *schemas.BifrostContext, inpu
 			}
 			recordRoutingDecisionUsage(ctx, usedProvider, usedModel, usage)
 		}
-		if errors.Is(decisionCtx.Err(), context.DeadlineExceeded) {
+		// The context records its deadline from a timer goroutine, so an HTTP client that
+		// times out at the same instant can return before Err() reports it. Past the
+		// deadline, any failure is the timeout.
+		if errors.Is(decisionCtx.Err(), context.DeadlineExceeded) || !time.Now().Before(deadline) {
 			return complexityProposal{Mechanism: complexity.MechanismSkipped, LogLevel: schemas.LogLevelWarn, LogMessage: fmt.Sprintf("Decision model complexity classification timed out after %s (model=%s)", timeout, configuredModel)}
 		}
 		return complexityProposal{Mechanism: complexity.MechanismSkipped, LogLevel: schemas.LogLevelWarn, LogMessage: fmt.Sprintf("Decision model complexity classification unavailable (model=%s): %v", configuredModel, bifrostErr)}

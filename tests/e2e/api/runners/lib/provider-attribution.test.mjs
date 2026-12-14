@@ -105,4 +105,18 @@ test("Baseten rows stay with baseten and Hugging Face Baseten rows with huggingf
   assert.strictEqual(providerOfFolder("61. Hugging Face Baseten model discovery (#6631)", withBaseten), "huggingface");
 });
 
+// Nadir is in HARNESS_PROVIDERS, so a sequential run must attribute its rows to nadir rather than
+// leave them unowned, from the folder heading as well as from the row.
+test("Nadir rows are attributed to nadir", () => {
+  const withNadir = makeMatchProvider((p) => ["openai", "anthropic", "nadir"].includes(p));
+  const folder = "451. Nadir decisions and routed chat (nadir-decisions)";
+  const decision = {
+    name: "/v1/decisions - complexity tier choice answered natively - nadir/auto",
+    request: { url: { raw: "{{baseUrl}}/v1/decisions" } },
+  };
+  assert.strictEqual(providerOfItem(decision, [folder], withNadir), "nadir");
+  assert.strictEqual(providerOfLogLine("post http://localhost:8080/v1/decisions [200 ok]", folder, withNadir), "nadir");
+  assert.strictEqual(providerOfFolder(folder, withNadir), "nadir");
+});
+
 console.log(`\n${passed} passed`);

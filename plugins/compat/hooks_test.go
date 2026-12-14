@@ -346,6 +346,7 @@ func TestDecisionToResponsesEmulationOptIn(t *testing.T) {
 		{name: "vllm provider never marked by header", override: true, req: decision(schemas.VLLM, "clef-flash")},
 		{name: "sgl provider never marked", enabled: true, req: decision(schemas.SGL, "clef-flash")},
 		{name: "sgl provider never marked by header", override: true, req: decision(schemas.SGL, "jaredpalmer/kev-4b")},
+		{name: "nadir provider never marked", enabled: true, req: decision(schemas.Nadir, "auto")},
 		{name: "chat request untouched", enabled: true, req: chat},
 	}
 	for _, tt := range tests {

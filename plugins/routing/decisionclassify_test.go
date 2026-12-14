@@ -384,6 +384,26 @@ func TestClassifyDecisionComplexityTimesOut(t *testing.T) {
 	assert.Contains(t, proposal.LogMessage, "timed out after 20ms (model=typesafe/jev-latest)")
 }
 
+// TestClassifyDecisionComplexityLateProviderErrorIsTimeout covers a provider whose own
+// HTTP timeout fires at the decision deadline and returns its error without waiting on
+// the context: a failure that arrives after the deadline is still reported as a timeout.
+func TestClassifyDecisionComplexityLateProviderErrorIsTimeout(t *testing.T) {
+	p := decisionTestPlugin(&complexity.DecisionConfig{Timeout: 20 * time.Millisecond},
+		func(ctx *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			time.Sleep(time.Until(deadline))
+			status := 504
+			return nil, &schemas.BifrostError{StatusCode: &status, Error: &schemas.ErrorField{Message: "fasthttp: timeout"}}
+		})
+
+	proposal := p.classifyDecisionComplexity(decisionTestContext(t), decisionTestInput())
+
+	assert.Nil(t, proposal.Result)
+	assert.Equal(t, complexity.MechanismSkipped, proposal.Mechanism)
+	assert.Contains(t, proposal.LogMessage, "timed out after 20ms (model=typesafe/jev-latest)")
+}
+
 // TestClassifyDecisionComplexityProviderErrorPublishesNothing covers an upstream
 // failure (bad key, 5xx): no tier, and the cause is surfaced in the log.
 func TestClassifyDecisionComplexityProviderErrorPublishesNothing(t *testing.T) {

@@ -1,6 +1,9 @@
 import http from "node:http";
 
+// Port 0 takes any free port; the listening line reports the one bound. The host is loopback unless a
+// server elsewhere (another container) must reach the fixture.
 const port = Number(process.env.PROVIDER_ERROR_FIXTURE_PORT || "8791");
+const host = process.env.PROVIDER_ERROR_FIXTURE_HOST || "127.0.0.1";
 
 // Per-model behaviour for POST /v1/chat/completions. The model name in the request
 // body selects the response, so one fixture serves every case. A model may carry a
@@ -80,6 +83,41 @@ const azureFiltered = () => ({
 		usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
 	}),
 });
+
+// POST /v1/decisions answers a decision provider's request in OpenAI's Decisions shape: one choice answer
+// to the request's first question, which is the complexity_tier question when the complexity router asks.
+// The router sends the latest user turn last, after up to previous_message_count earlier user turns, and
+// only a marker in that latest turn picks the answer: "[fixture-tier:SIMPLE]", "[fixture-tier:MEDIUM]" or
+// "[fixture-tier:COMPLEX]" answers that tier, and "[fixture-tier:slow]" answers COMPLEX after SLOW_MS, past
+// a short classifier timeout. A latest turn with no marker is refused with 400, even when an earlier turn
+// has one, so a request the case did not script cannot pass as a classification.
+const DECISION_TIER_MARKER = /\[fixture-tier:(SIMPLE|MEDIUM|COMPLEX|slow)\]/;
+// latestUserTurn is the text of the input's last user message (its parts as JSON when it has parts), or
+// the input itself when it is a string.
+const latestUserTurn = (input) => {
+	if (typeof input === "string") return input;
+	const turn = Array.isArray(input) ? input.findLast((m) => m && m.role === "user") : undefined;
+	if (!turn) return "";
+	return typeof turn.content === "string" ? turn.content : JSON.stringify(turn.content ?? "");
+};
+const decisionFor = (body) => {
+	const match = latestUserTurn(body.input).match(DECISION_TIER_MARKER);
+	if (!match) {
+		return { status: 400, headers: {}, body: errorBody("no [fixture-tier:...] marker in the decision input", "invalid_request_error", "no_tier_marker") };
+	}
+	const slow = match[1] === "slow";
+	const question = Array.isArray(body.questions) && body.questions[0] && typeof body.questions[0].name === "string" ? body.questions[0].name : null;
+	return {
+		status: 200,
+		headers: {},
+		delayMs: slow ? SLOW_MS : 0,
+		body: JSON.stringify({
+			model: typeof body.model === "string" ? body.model : "",
+			answers: [{ type: "choice", name: question, choice: slow ? "COMPLEX" : match[1], confidence: 0.9 }],
+			usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 },
+		}),
+	};
+};
 
 // OpenAI pairs a reasoning item's id with its encrypted_content and rejects a replay whose id does not
 // match the token. The fixture issues one reasoning item and enforces that pairing on replay, which is
@@ -170,7 +208,7 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
-	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages")) {
+	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages" && path !== "/v1/decisions")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}
 	const chunks = [];
@@ -234,6 +272,13 @@ const server = http.createServer((req, res) => {
 		const auth = req.headers.authorization;
 		if (auth !== undefined && auth !== "Bearer test-key") {
 			return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
+		}
+		if (path === "/v1/decisions") {
+			const r = decisionFor(parsed);
+			if (r.delayMs) {
+				return setTimeout(() => send(r.status, r.headers, r.body), r.delayMs);
+			}
+			return send(r.status, r.headers, r.body);
 		}
 		if (model === "upstream-fixed-length-short" || model === "upstream-fixed-length-ok") {
 			// finish_reason makes this semantically complete even without [DONE].
@@ -320,6 +365,6 @@ const server = http.createServer((req, res) => {
 	});
 });
 
-server.listen(port, "127.0.0.1", () => {
-	console.log(`provider-error-fixture listening on http://127.0.0.1:${port}`);
+server.listen(port, host, () => {
+	console.log(`provider-error-fixture listening on http://${host}:${server.address().port}`);
 });
