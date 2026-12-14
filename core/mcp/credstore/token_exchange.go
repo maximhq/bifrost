@@ -35,7 +35,7 @@ func (r *tokenExchangeResolver) ConnectionHeaders(ctx *schemas.BifrostContext, c
 		return nil, fmt.Errorf("token exchange requires an OAuth2Provider but none is configured")
 	}
 
-	accessToken, err := r.provider.GetExchangedAccessToken(ctx, config)
+	accessToken, err := r.provider.GetExchangedAccessToken(ctx, config.TokenExchangeTarget())
 	if err != nil {
 		if errors.Is(err, schemas.ErrExchangeSubjectTokenMissing) {
 			return nil, &schemas.MCPAuthRequiredError{
@@ -85,7 +85,7 @@ func storedSignInExpiredMessage(ctx *schemas.BifrostContext, clientName string) 
 // subjectTokenMissingMessage explains why there was no identity-provider token to exchange, as
 // precisely as the request can say. The auth layer that handled the inbound credential is the only
 // thing that knows whether a token was presented and rejected or never presented, and it records a
-// rejection under BifrostContextKeyMCPInboundBearerOmitted. A caller who sent a token and is told to
+// rejection under BifrostContextKeyExchangeSubjectTokenOmitted. A caller who sent a token and is told to
 // send one has nothing to act on; naming what happened to it does.
 //
 // The id_jag profile never uses the request's access token: its subject is the user's SSO session,
@@ -95,12 +95,12 @@ func subjectTokenMissingMessage(ctx *schemas.BifrostContext, config *schemas.MCP
 	if config.TokenExchange.IsIDJAG() {
 		return fmt.Sprintf("Authentication required for %s: this server is reached through your identity provider (Cross App Access), which needs an active Bifrost SSO session for you. Sign in to Bifrost with your identity provider and retry.", clientName)
 	}
-	var reason schemas.MCPInboundBearerOmittedReason
+	var reason schemas.ExchangeSubjectTokenOmittedReason
 	if ctx != nil {
-		reason, _ = ctx.Value(schemas.BifrostContextKeyMCPInboundBearerOmitted).(schemas.MCPInboundBearerOmittedReason)
+		reason, _ = ctx.Value(schemas.BifrostContextKeyExchangeSubjectTokenOmitted).(schemas.ExchangeSubjectTokenOmittedReason)
 	}
 	switch reason {
-	case schemas.MCPInboundBearerRejected:
+	case schemas.ExchangeSubjectTokenInvalid:
 		return fmt.Sprintf("Authentication required for %s: this server uses your identity token, but the identity-provider token on this request was rejected. Sign in to your identity provider again, and check that the token was issued for the application this deployment is configured with.", clientName)
 	default:
 		return fmt.Sprintf("Authentication required for %s: this server uses your identity token, so the request must carry one. Send your identity-provider access token as the Authorization bearer and retry.", clientName)

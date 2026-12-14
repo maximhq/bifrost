@@ -669,7 +669,7 @@ func tokenExchangeClient() *schemas.MCPClientConfig {
 	return &schemas.MCPClientConfig{
 		ID: "tx-id", Name: "tx", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1/mcp"), AuthType: schemas.MCPAuthTypeTokenExchange,
-		TokenExchange:  &schemas.MCPTokenExchangeConfig{Audience: "api://saas", ClientID: schemas.NewSecretVar("exchange-app")},
+		TokenExchange:  &schemas.TokenExchangeConfig{Audience: "api://saas", ClientID: schemas.NewSecretVar("exchange-app")},
 		ToolsToExecute: schemas.WhiteList{"*"},
 	}
 }

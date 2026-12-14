@@ -54,7 +54,7 @@ func CustomLabelValue(ctx *BifrostContext, dims map[string]string, label string)
 		return v, true
 	}
 	key := BifrostContextKey(label)
-	if ctx == nil || key == BifrostContextKeyVirtualKey || key == BifrostContextKeySessionToken || key == BifrostContextKeyMCPInboundBearer {
+	if ctx == nil || key == BifrostContextKeyVirtualKey || key == BifrostContextKeySessionToken || key == BifrostContextKeyExchangeSubjectToken {
 		return "", false
 	}
 	v, ok := ctx.Value(key).(string)

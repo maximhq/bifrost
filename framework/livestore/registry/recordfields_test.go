@@ -165,7 +165,7 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 		RequirePublicTarget: true, PerUserDiscovery: ptr(true), PendingVerification: true, ToolSyncInterval: 600,
 		MaxProtocolVersion: "auto", ToolExecutionTimeout: 30, MaxInstructionsLength: 2048, AllowByDefault: true, Disabled: true,
 		ToolPricing: map[string]float64{"search": 0.5}, PerUserHeaderKeys: []string{"X-User-Token"},
-		TokenExchange:      &schemas.MCPTokenExchangeConfig{Audience: "mcp"},
+		TokenExchange:      &schemas.TokenExchangeConfig{Audience: "mcp"},
 		ClientCredentials:  &schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("gateway-client")},
 		AWSSigV4:           &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")},
 		PendingOAuthConfig: &schemas.OAuth2Config{ID: "pending", RedirectURI: "https://gateway.example/callback", ServerURL: "https://mcp.example"},

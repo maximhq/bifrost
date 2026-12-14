@@ -26,11 +26,13 @@ const (
 	// resourceEndpointTTL bounds how long a discovered upstream token endpoint
 	// is reused before discovery runs again.
 	resourceEndpointTTL = time.Hour
-	// resourceEndpointsTable names the state table of discovered endpoints.
-	resourceEndpointsTable = "oauth2_resource_endpoints"
+	// resourceEndpointsTable and agentResourceEndpointsTable name the state
+	// tables of endpoints discovered for MCP clients and for agents.
+	resourceEndpointsTable      = "oauth2_resource_endpoints"
+	agentResourceEndpointsTable = "oauth2_agent_resource_endpoints"
 )
 
-// resourceEndpoint is a cached leg-2 token endpoint for one MCP client URL.
+// resourceEndpoint is a cached leg-2 token endpoint for one target.
 type resourceEndpoint struct {
 	issuer      string // the audience it was discovered from; empty when configured
 	endpoint    string
@@ -38,10 +40,11 @@ type resourceEndpoint struct {
 	fetchedAt   time.Time
 }
 
-// idjagGrantKey identifies the ID-JAG held for one user and MCP client.
+// idjagGrantKey identifies the ID-JAG held for one user and target.
 type idjagGrantKey struct {
-	userID   string
-	clientID string
+	kind   schemas.TokenExchangeTargetKind
+	userID string
+	id     string
 }
 
 // idjagGrant is an ID-JAG kept for reuse. The grant replaces a refresh token:
@@ -62,7 +65,7 @@ var errNoAdminRenewSubject = errors.New("admin ID-JAG credential has no identity
 var errAdminInactive = errors.New("the admin who verified this ID-JAG credential is no longer an active Bifrost user")
 
 // idjagGrantCache holds the ID-JAGs kept for reuse. A grant is dropped when it expires, so idle
-// (user, MCP client) pairs cannot grow it without limit, and an expired grant read before then is a
+// (user, target) pairs cannot grow it without limit, and an expired grant read before then is a
 // miss.
 type idjagGrantCache struct {
 	cache *livestore.Cache[*idjagGrant]
@@ -92,21 +95,21 @@ func newIDJAGGrantCache(live *livestore.Store) (*idjagGrantCache, error) {
 	return &idjagGrantCache{cache: cache}, nil
 }
 
-// idjagGrantLabels files a held grant under its user and its MCP client, read from its key, so the
-// user's removal (Store.DeleteByLabel with registry.CallerLabel) and a client-level change drop it
+// idjagGrantLabels files a held grant under its user and its target, read from its key, so the
+// user's removal (Store.DeleteByLabel with registry.CallerLabel) and a change to the target drop it
 // without a sweep.
 func idjagGrantLabels(key string, _ *idjagGrant) []string {
-	parts, ok := livestore.DecodeKey(key, 2)
+	parts, ok := livestore.DecodeKey(key, 3)
 	if !ok {
 		return nil
 	}
-	return []string{registry.CallerLabel(schemas.MCPAuthModeUser, parts[0]), mcpClientLabel(parts[1])}
+	return []string{registry.CallerLabel(schemas.MCPAuthModeUser, parts[1]), exchangeTargetLabel(schemas.TokenExchangeTargetKind(parts[0]), parts[2])}
 }
 
 // encode is the cache key for k; EncodeKey keeps a user ID from forging the
-// boundary with the client ID.
+// boundary with the target ID.
 func (k idjagGrantKey) encode() string {
-	return livestore.EncodeKey(k.userID, k.clientID)
+	return livestore.EncodeKey(string(k.kind), k.userID, k.id)
 }
 
 // load returns the held grant for key while it is still usable.
@@ -144,9 +147,9 @@ func (c *idjagGrantCache) delete(key idjagGrantKey) {
 	c.cache.Evict(key.encode())
 }
 
-// evictByMCPClient drops every grant held for the MCP client.
-func (c *idjagGrantCache) evictByMCPClient(mcpClientID string) {
-	c.cache.EvictByLabel(mcpClientLabel(mcpClientID))
+// evictByTarget drops every grant held for the target.
+func (c *idjagGrantCache) evictByTarget(kind schemas.TokenExchangeTargetKind, id string) {
+	c.cache.EvictByLabel(exchangeTargetLabel(kind, id))
 }
 
 // cachedIDJAG returns the held grant for key while it is still usable.
@@ -191,26 +194,26 @@ func idjagCaller(ctx *schemas.BifrostContext) (string, bool) {
 	if userID == "" {
 		return "", false
 	}
-	bearer, _ := ctx.Value(schemas.BifrostContextKeyMCPInboundBearer).(string)
+	bearer, _ := ctx.Value(schemas.BifrostContextKeyExchangeSubjectToken).(string)
 	return userID, strings.TrimSpace(bearer) != "" || storedSubjectAllowed(ctx, userID)
 }
 
 // getIDJAGAccessToken is GetExchangedAccessToken for the id_jag profile. The
 // user's ID or refresh token (never the inbound access token) is exchanged for
 // an ID-JAG, which the upstream authorization server redeems for its own token.
-// The cache is keyed by user and client, so a hit skips loading the stored
+// The cache is keyed by user and target, so a hit skips loading the stored
 // subject.
-func (p *OAuth2Provider) getIDJAGAccessToken(ctx *schemas.BifrostContext, config *schemas.MCPClientConfig) (string, error) {
+func (p *OAuth2Provider) getIDJAGAccessToken(ctx *schemas.BifrostContext, target schemas.TokenExchangeTarget) (string, error) {
 	identity, ok := idjagCaller(ctx)
 	if !ok {
 		return "", schemas.ErrExchangeSubjectTokenMissing
 	}
-	key := userTokenCacheKey(schemas.MCPAuthModeUser, identity, config.ID, schemas.TokenExchangeProfileIDJAG)
+	key := userTokenCacheKey(schemas.MCPAuthModeUser, identity, target.Kind, target.ID, schemas.TokenExchangeProfileIDJAG)
 	if cached, ok := p.userTokens.Get(key); ok {
 		return cached.accessToken, nil
 	}
 	filled, err := p.userTokens.Fill(ctx, key, func() (cachedUserToken, error) {
-		response, _, err := p.exchangeIDJAG(ctx, config, idjagGrantKey{userID: identity, clientID: config.ID}, func() (*schemas.IDJAGSubjectToken, error) {
+		response, _, err := p.exchangeIDJAG(ctx, target, idjagGrantKey{kind: target.Kind, userID: identity, id: target.ID}, func() (*schemas.IDJAGSubjectToken, error) {
 			return p.idjagSubject(ctx, identity)
 		})
 		if err != nil {
@@ -248,21 +251,21 @@ func (p *OAuth2Provider) idjagSubject(ctx context.Context, userID string) (*sche
 // grant is re-presented first (leg 2 only); otherwise subjectFn supplies the
 // SSO subject and both legs run. The subject used is returned, nil when the
 // grant was reused, so the admin path can retain its refresh token.
-func (p *OAuth2Provider) exchangeIDJAG(ctx context.Context, config *schemas.MCPClientConfig, key idjagGrantKey, subjectFn func() (*schemas.IDJAGSubjectToken, error)) (*schemas.OAuth2TokenExchangeResponse, *schemas.IDJAGSubjectToken, error) {
-	ctx = withRequirePublicTarget(ctx, config.RequirePublicTarget)
+func (p *OAuth2Provider) exchangeIDJAG(ctx context.Context, target schemas.TokenExchangeTarget, key idjagGrantKey, subjectFn func() (*schemas.IDJAGSubjectToken, error)) (*schemas.OAuth2TokenExchangeResponse, *schemas.IDJAGSubjectToken, error) {
+	ctx = withRequirePublicTarget(ctx, target.RequirePublicTarget)
 	// Resolved before any grant is requested, so an unusable upstream does not
-	// spend one of the identity provider's limited ID-JAGs. Cached per client.
-	if _, err := p.resourceTokenEndpoint(ctx, config); err != nil {
+	// spend one of the identity provider's limited ID-JAGs. Cached per target.
+	if _, err := p.resourceTokenEndpoint(ctx, target); err != nil {
 		return nil, nil, err
 	}
 	// Likewise a key that cannot sign: leg 2 would fail after the ID-JAG was spent.
-	if te := config.TokenExchange; te.UsesResourcePrivateKey() {
+	if te := target.Config; te.UsesResourcePrivateKey() {
 		if err := tokencache.ValidatePrivateKey(te.ResourcePrivateKey.GetValue(), te.ResourceSigningAlgorithm); err != nil {
-			return nil, nil, fmt.Errorf("authenticate to the upstream authorization server for MCP client %s: client assertion key: %w", config.Name, err)
+			return nil, nil, fmt.Errorf("authenticate to the upstream authorization server for %s: client assertion key: %w", target.Kind.Label(target.Name), err)
 		}
 	}
 	if grant := p.cachedIDJAG(key); grant != nil {
-		response, err := p.redeemIDJAG(ctx, config, grant.assertion)
+		response, err := p.redeemIDJAG(ctx, target, grant.assertion)
 		var rejected *schemas.TokenExchangeRejectedError
 		// Only a refused grant is worth replacing: when the upstream refuses
 		// Bifrost's client credentials, a new ID-JAG would only spend quota.
@@ -276,11 +279,11 @@ func (p *OAuth2Provider) exchangeIDJAG(ctx context.Context, config *schemas.MCPC
 	if err != nil {
 		return nil, nil, err
 	}
-	grant, err := p.idjagGrants.issue(ctx, key, func() (*idjagGrant, error) { return p.issueIDJAG(ctx, config, subject) })
+	grant, err := p.idjagGrants.issue(ctx, key, func() (*idjagGrant, error) { return p.issueIDJAG(ctx, target, subject) })
 	if err != nil {
 		return nil, nil, err
 	}
-	response, err := p.redeemIDJAG(ctx, config, grant.assertion)
+	response, err := p.redeemIDJAG(ctx, target, grant.assertion)
 	if err != nil {
 		var rejected *schemas.TokenExchangeRejectedError
 		if errors.As(err, &rejected) && rejected.SubjectRejected {
@@ -293,27 +296,27 @@ func (p *OAuth2Provider) exchangeIDJAG(ctx context.Context, config *schemas.MCPC
 
 // issueIDJAG is leg 1: the identity provider issues an ID-JAG for the
 // configured audience. The assertion is never logged.
-func (p *OAuth2Provider) issueIDJAG(ctx context.Context, config *schemas.MCPClientConfig, subject *schemas.IDJAGSubjectToken) (*idjagGrant, error) {
-	assertion, err := p.rawExchange(ctx, config, func(idp *schemas.TokenExchangeIdP) (url.Values, error) {
-		return buildIDJAGRequestForm(idp, config, subject)
+func (p *OAuth2Provider) issueIDJAG(ctx context.Context, target schemas.TokenExchangeTarget, subject *schemas.IDJAGSubjectToken) (*idjagGrant, error) {
+	assertion, err := p.rawExchange(ctx, target, func(idp *schemas.TokenExchangeIdP) (url.Values, error) {
+		return buildIDJAGRequestForm(idp, target.Config, subject)
 	})
 	if err != nil {
 		return nil, err
 	}
 	if assertion.IssuedTokenType != "" && assertion.IssuedTokenType != requestedTokenTypeIDJAG {
-		return nil, fmt.Errorf("identity provider issued %q instead of an ID-JAG for MCP client %s", assertion.IssuedTokenType, config.Name)
+		return nil, fmt.Errorf("identity provider issued %q instead of an ID-JAG for %s", assertion.IssuedTokenType, target.Kind.Label(target.Name))
 	}
 	if strings.TrimSpace(assertion.AccessToken) == "" {
-		return nil, fmt.Errorf("identity provider returned an empty ID-JAG for MCP client %s", config.Name)
+		return nil, fmt.Errorf("identity provider returned an empty ID-JAG for %s", target.Kind.Label(target.Name))
 	}
 	return &idjagGrant{assertion: assertion.AccessToken, expiresAt: idjagExpiry(assertion.AccessToken, assertion.ExpiresIn, time.Now())}, nil
 }
 
 // redeemIDJAG is leg 2: the upstream authorization server exchanges the
 // ID-JAG with the jwt-bearer grant for its own token.
-func (p *OAuth2Provider) redeemIDJAG(ctx context.Context, config *schemas.MCPClientConfig, assertion string) (*schemas.OAuth2TokenExchangeResponse, error) {
-	cfg := config.TokenExchange
-	upstream, err := p.resourceTokenEndpoint(ctx, config)
+func (p *OAuth2Provider) redeemIDJAG(ctx context.Context, target schemas.TokenExchangeTarget, assertion string) (*schemas.OAuth2TokenExchangeResponse, error) {
+	cfg := target.Config
+	upstream, err := p.resourceTokenEndpoint(ctx, target)
 	if err != nil {
 		return nil, err
 	}
@@ -323,7 +326,7 @@ func (p *OAuth2Provider) redeemIDJAG(ctx context.Context, config *schemas.MCPCli
 	form.Set("assertion", assertion)
 	opts, err := upstreamClientAuthForm(form, cfg.ResourceClientAuth(), clientID, upstream.endpoint, upstream.authMethods)
 	if err != nil {
-		return nil, fmt.Errorf("authenticate to the upstream authorization server for MCP client %s: %w", config.Name, err)
+		return nil, fmt.Errorf("authenticate to the upstream authorization server for %s: %w", target.Kind.Label(target.Name), err)
 	}
 	response, err := p.callTokenEndpoint(ctx, upstream.endpoint, form, opts...)
 	if err != nil {
@@ -336,7 +339,7 @@ func (p *OAuth2Provider) redeemIDJAG(ctx context.Context, config *schemas.MCPCli
 				SubjectRejected: classifyTokenRejection(permanent.StatusCode, []byte(permanent.Body)) == rejectionGrant,
 			}
 		}
-		return nil, fmt.Errorf("ID-JAG redemption for MCP client %s failed: %w", config.Name, err)
+		return nil, fmt.Errorf("ID-JAG redemption for %s failed: %w", target.Kind.Label(target.Name), err)
 	}
 	return response, nil
 }
@@ -390,8 +393,7 @@ func onlyClientSecretPost(methods []string) bool {
 // buildIDJAGRequestForm builds the leg-1 RFC 8693 request asking the identity
 // provider for an ID-JAG, always as the SSO login application (see
 // ExchangesAsSSOApplication).
-func buildIDJAGRequestForm(idp *schemas.TokenExchangeIdP, config *schemas.MCPClientConfig, subject *schemas.IDJAGSubjectToken) (url.Values, error) {
-	cfg := config.TokenExchange
+func buildIDJAGRequestForm(idp *schemas.TokenExchangeIdP, cfg *schemas.TokenExchangeConfig, subject *schemas.IDJAGSubjectToken) (url.Values, error) {
 	clientID, clientSecret, err := exchangeClientCredentials(idp, cfg)
 	if err != nil {
 		return nil, err
@@ -421,47 +423,59 @@ func buildIDJAGRequestForm(idp *schemas.TokenExchangeIdP, config *schemas.MCPCli
 // endpoint: the configured override, or one discovered from the audience's own
 // RFC 8414 metadata, whose issuer must be the audience. Discovery must show the
 // server accepts the jwt-bearer grant, otherwise it cannot redeem an ID-JAG.
-func (p *OAuth2Provider) resourceTokenEndpoint(ctx context.Context, config *schemas.MCPClientConfig) (resourceEndpoint, error) {
-	if override := config.TokenExchange.ResourceTokenEndpointURL(); override != "" {
+func (p *OAuth2Provider) resourceTokenEndpoint(ctx context.Context, target schemas.TokenExchangeTarget) (resourceEndpoint, error) {
+	if override := target.Config.ResourceTokenEndpointURL(); override != "" {
 		return resourceEndpoint{endpoint: override}, nil
 	}
 	// The ID-JAG is addressed to the audience, so the token endpoint comes from
 	// the audience's own metadata. Whatever the MCP server advertises is never
 	// trusted: it could name another server and collect the ID-JAG and
 	// Bifrost's client credentials.
-	issuer := strings.TrimSpace(config.TokenExchange.Audience)
+	label := target.Kind.Label(target.Name)
+	issuer := strings.TrimSpace(target.Config.Audience)
 	if !schemas.IsHTTPSOrLoopbackURL(issuer) {
-		return resourceEndpoint{}, fmt.Errorf("MCP client %s: token_exchange.audience %q is not an https URL to discover its authorization server from; set token_exchange.resource_token_endpoint", config.Name, issuer)
+		return resourceEndpoint{}, fmt.Errorf("%s: token_exchange.audience %q is not an https URL to discover its authorization server from; set token_exchange.resource_token_endpoint", label, issuer)
 	}
-	if cached, ok := p.resourceEndpoints.Get(config.ID); ok {
+	endpoints := p.resourceEndpointsFor(target.Kind)
+	if cached, ok := endpoints.Get(target.ID); ok {
 		if cached.issuer == issuer && time.Since(cached.fetchedAt) < resourceEndpointTTL {
 			return *cached, nil
 		}
 	}
 	metadata, err := fetchSingleAuthServerMetadata(ctx, issuer, hasTokenEndpoint, false)
 	if err != nil {
-		return resourceEndpoint{}, fmt.Errorf("discover authorization server %s for MCP client %s: %w", issuer, config.Name, err)
+		return resourceEndpoint{}, fmt.Errorf("discover authorization server %s for %s: %w", issuer, label, err)
 	}
 	// RFC 8414 §3.3: the metadata must name the issuer it was fetched for.
 	if !sameIssuer(metadata.Issuer, issuer) {
-		return resourceEndpoint{}, fmt.Errorf("authorization server metadata for MCP client %s names issuer %q, not the audience %q; set token_exchange.resource_token_endpoint if that server redeems ID-JAGs addressed to the audience", config.Name, metadata.Issuer, issuer)
+		return resourceEndpoint{}, fmt.Errorf("authorization server metadata for %s names issuer %q, not the audience %q; set token_exchange.resource_token_endpoint if that server redeems ID-JAGs addressed to the audience", label, metadata.Issuer, issuer)
 	}
 	if metadata.TokenURL == "" {
-		return resourceEndpoint{}, fmt.Errorf("authorization server for MCP client %s publishes no token endpoint", config.Name)
+		return resourceEndpoint{}, fmt.Errorf("authorization server for %s publishes no token endpoint", label)
 	}
 	// The ID-JAG and Bifrost's client secret are posted here, so a discovered
 	// endpoint must meet the same rule as a configured one.
 	if !schemas.IsHTTPSOrLoopbackURL(metadata.TokenURL) {
-		return resourceEndpoint{}, fmt.Errorf("authorization server for MCP client %s publishes a token endpoint that is not https", config.Name)
+		return resourceEndpoint{}, fmt.Errorf("authorization server for %s publishes a token endpoint that is not https", label)
 	}
 	// RFC 8414: an omitted grant_types_supported means authorization_code and
 	// implicit only, so the grant must be listed explicitly.
 	if !slices.Contains(metadata.GrantTypes, grantTypeJWTBearer) {
-		return resourceEndpoint{}, fmt.Errorf("authorization server for MCP client %s does not support the jwt-bearer grant needed to redeem an ID-JAG", config.Name)
+		return resourceEndpoint{}, fmt.Errorf("authorization server for %s does not support the jwt-bearer grant needed to redeem an ID-JAG", label)
 	}
 	discovered := resourceEndpoint{issuer: issuer, endpoint: metadata.TokenURL, authMethods: metadata.TokenAuthMethods, fetchedAt: time.Now()}
-	p.resourceEndpoints.Put(config.ID, &discovered)
+	endpoints.Put(target.ID, &discovered)
 	return discovered, nil
+}
+
+// resourceEndpointsFor returns the table of endpoints discovered for targets
+// of kind. Each kind has its own table, keyed by its own collection, so an
+// endpoint goes with the target it was discovered for.
+func (p *OAuth2Provider) resourceEndpointsFor(kind schemas.TokenExchangeTargetKind) *livestore.Table[string, *resourceEndpoint] {
+	if kind == schemas.TokenExchangeTargetAgent {
+		return p.agentResourceEndpoints
+	}
+	return p.resourceEndpoints
 }
 
 // sameIssuer reports whether two issuer identifiers name the same server:
@@ -482,7 +496,7 @@ func sameIssuer(a, b string) bool {
 // joins a user request's ID-JAG already in flight, and its own is not held. When the subject is a refresh
 // token it is returned as the response's refresh token, so the retained
 // admin credential can be renewed (see refreshIDJAGAdminToken).
-func (p *OAuth2Provider) exchangeIDJAGAdminCredential(ctx *schemas.BifrostContext, config *schemas.MCPClientConfig, userID string) (*schemas.OAuth2TokenExchangeResponse, error) {
+func (p *OAuth2Provider) exchangeIDJAGAdminCredential(ctx *schemas.BifrostContext, target schemas.TokenExchangeTarget, userID string) (*schemas.OAuth2TokenExchangeResponse, error) {
 	if caller, ok := idjagCaller(ctx); !ok || caller != userID {
 		return nil, schemas.ErrExchangeSubjectTokenMissing
 	}
@@ -490,9 +504,9 @@ func (p *OAuth2Provider) exchangeIDJAGAdminCredential(ctx *schemas.BifrostContex
 	if err != nil {
 		return nil, err
 	}
-	p.idjagGrants.delete(idjagGrantKey{userID: userID, clientID: config.ID})
+	p.idjagGrants.delete(idjagGrantKey{kind: target.Kind, userID: userID, id: target.ID})
 	// A key without a user bypasses the grant cache.
-	response, _, err := p.exchangeIDJAG(ctx, config, idjagGrantKey{clientID: config.ID}, func() (*schemas.IDJAGSubjectToken, error) {
+	response, _, err := p.exchangeIDJAG(ctx, target, idjagGrantKey{kind: target.Kind, id: target.ID}, func() (*schemas.IDJAGSubjectToken, error) {
 		return subject, nil
 	})
 	if err != nil {
@@ -513,7 +527,7 @@ func (p *OAuth2Provider) exchangeIDJAGAdminCredential(ctx *schemas.BifrostContex
 // the copy retained at verification as soon as that session next refreshes.
 // The retained copy is the fallback when the admin has no session. Without
 // either, or when a side refuses, the row needs re-verification.
-func (p *OAuth2Provider) refreshIDJAGAdminToken(ctx context.Context, token *tables.TableMCPOauthToken, clientConfig *schemas.MCPClientConfig) error {
+func (p *OAuth2Provider) refreshIDJAGAdminToken(ctx context.Context, token *tables.TableMCPOauthToken, target schemas.TokenExchangeTarget) error {
 	userID := ""
 	if token.UserID != nil {
 		userID = *token.UserID
@@ -545,7 +559,7 @@ func (p *OAuth2Provider) refreshIDJAGAdminToken(ctx context.Context, token *tabl
 		}
 		return &schemas.IDJAGSubjectToken{Token: token.RefreshToken, TokenType: schemas.TokenTypeRefreshToken}, nil
 	}
-	response, subject, err := p.exchangeIDJAG(ctx, clientConfig, idjagGrantKey{userID: userID, clientID: clientConfig.ID}, subjectFn)
+	response, subject, err := p.exchangeIDJAG(ctx, target, idjagGrantKey{kind: target.Kind, userID: userID, id: target.ID}, subjectFn)
 	if err != nil {
 		var rejected *schemas.TokenExchangeRejectedError
 		if errors.Is(err, errNoAdminRenewSubject) || errors.As(err, &rejected) {
