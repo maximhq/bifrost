@@ -52,6 +52,7 @@ const (
 const (
 	KindEntityType Kind = "entity_type"
 	KindEntityLink Kind = "entity_link"
+	KindEntity     Kind = "entity"
 )
 
 // KindAgent names the agent-gateway registration collection.
@@ -102,8 +103,12 @@ type Collections struct {
 	Customers          *Collection[registry.Customer]
 	// EntityTypes holds every entity type by slug; EntityLinks every link between two records, in
 	// creation order, re-read with the team it places and removed with it or the customer it names.
-	EntityTypes  *Collection[registry.EntityType]
-	EntityLinks  *Collection[registry.EntityLink]
+	EntityTypes *Collection[registry.EntityType]
+	EntityLinks *Collection[registry.EntityLink]
+	// Entities holds every record of every entity type, keyed by registry.EntityKey, with the budgets
+	// and rate limit it holds through the owner pair; a record of a type without an owner column is
+	// the parent of those limits and of the keys it owns.
+	Entities     *Collection[registry.Entity]
 	Budgets      *Collection[registry.Budget]
 	RateLimits   *Collection[registry.RateLimit]
 	ModelConfigs *Collection[registry.ModelConfig]
@@ -203,6 +208,10 @@ func New(opts ...StoreOption) (*Store, error) {
 	for _, opt := range opts {
 		opt(&o)
 	}
+	// Records of types without an owner column hold limits through the owner pair.
+	entityBudgets, entityRateLimits := registry.EntityLimitOwners(string(KindEntity))
+	o.limits.BudgetOwners = append(entityBudgets, o.limits.BudgetOwners...)
+	o.limits.RateLimitOwners = append(entityRateLimits, o.limits.RateLimitOwners...)
 	s := newStore()
 	s.kindOptions = o.kinds
 	cols, err := registerCollections(s, &o)
@@ -505,6 +514,7 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ReadInBatches[registry.VirtualKey](DefaultReadBatch),
 		ChildIDsOf(KindTeam, registry.VirtualKeyTeamID, registry.VirtualKeyIDsByTeams, SetNull),
 		ChildIDsOf(KindCustomer, registry.VirtualKeyCustomerID, registry.VirtualKeyIDsByCustomers, SetNull),
+		ChildIDsOf(KindEntity, registry.VirtualKeyEntityOwner, registry.VirtualKeyIDsByEntities, SetNull),
 		Interns(c.grantSets, func(k *registry.VirtualKey) **registry.GrantSet { return &k.Grants }),
 	}, GrantReferences(func(k *registry.VirtualKey) *registry.GrantSet { return k.Grants })...)
 	if c.VirtualKeys, err = s.Register(KindVirtualKey, []Kind{KindBudget, KindRateLimit, KindTeam, KindCustomer, KindVirtualMCP}, Loader[registry.VirtualKey]{
@@ -571,6 +581,13 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ID:   registry.EntityTypeSlug,
 		Page: registry.EntityTypesPage,
 		ByID: registry.EntityTypesBySlug,
+	}); err != nil {
+		return err
+	}
+	if c.Entities, err = s.Register(KindEntity, []Kind{KindBudget, KindRateLimit, KindEntityType}, Loader[registry.Entity]{
+		ID:   registry.EntityRecordKey,
+		Page: registry.EntitiesPage,
+		ByID: registry.EntitiesByKey,
 	}); err != nil {
 		return err
 	}

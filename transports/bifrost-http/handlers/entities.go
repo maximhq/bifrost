@@ -268,6 +268,11 @@ func (h *GovernanceHandler) createEntity(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, entityType+".created", entityType, entity.ID, entity.Name, nil, entity)
+	if err := h.manager.ReloadEntity(ctx, entityType, entity.ID); err != nil {
+		logger.Error("entity %s:%s created but failed to reload: %v", entityType, entity.ID, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "entity created in database but failed to reload in-memory state")
+		return
+	}
 	SendJSONWithStatus(ctx, map[string]any{"message": "entity created", "entity": entity}, fasthttp.StatusCreated)
 }
 
@@ -304,6 +309,11 @@ func (h *GovernanceHandler) updateEntity(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, entityType+".updated", entityType, entity.ID, entity.Name, &before, entity)
+	if err := h.manager.ReloadEntity(ctx, entityType, entity.ID); err != nil {
+		logger.Error("entity %s:%s updated but failed to reload: %v", entityType, entity.ID, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "entity updated in database but failed to reload in-memory state")
+		return
+	}
 	SendJSON(ctx, map[string]any{"message": "entity updated", "entity": entity})
 }
 
@@ -328,7 +338,9 @@ func (h *GovernanceHandler) deleteEntity(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, entityType+".deleted", entityType, id, existing.Name, existing, nil)
-	if !h.reloadEntityLinks(ctx, "entity deletion") {
+	if err := h.manager.RemoveEntity(ctx, entityType, id); err != nil {
+		logger.Error("entity %s:%s deleted but failed to reload: %v", entityType, id, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "entity deleted in database but failed to reload in-memory state")
 		return
 	}
 	SendJSON(ctx, map[string]any{"message": "entity deleted"})

@@ -1,6 +1,7 @@
 package governance
 
 import (
+	"context"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -201,4 +202,45 @@ func TestEntityGraphReadsStoredLinks(t *testing.T) {
 	_, held := h.live.Collections.EntityLinks.Get(registry.NumericID(link.ID))
 	assert.False(t, held, "a team's links go with it")
 	assert.Empty(t, store.EntityGraph().Children(customerRef("globex")))
+}
+
+// A record of a type without an owner column owns keys and holds limits through the owner pair: its
+// key is charged the record's budget and everything above it, and removing the record takes its
+// budget with it and leaves the key unowned.
+func TestCustomRecordOwnsAKeyThroughTheOwnerPair(t *testing.T) {
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
+		Customers: []configstoreTables.TableCustomer{{ID: "acme", Name: "Acme", Budgets: []configstoreTables.TableBudget{{ID: "b-acme", MaxLimit: 10, ResetDuration: "1d"}}}},
+	}, nil)
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
+	ctx := context.Background()
+	require.NoError(t, h.configStore.UpsertEntityType(ctx, &configstoreTables.TableEntityType{Slug: "region", Name: "Region", Attachment: configstoreTables.EntityAttachmentUsers}))
+	customer, err := h.configStore.GetEntityType(ctx, schemas.EntityTypeCustomer)
+	require.NoError(t, err)
+	customer.ParsedMemberTypes = append(customer.ParsedMemberTypes, "region")
+	require.NoError(t, h.configStore.UpsertEntityType(ctx, customer))
+	require.NoError(t, h.configStore.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: schemas.EntityTypeCustomer, ID: "acme", Name: "Acme"}))
+	require.NoError(t, h.configStore.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: "region", ID: "emea", Name: "EMEA"}))
+	require.NoError(t, h.configStore.UpsertEntityLink(ctx, &configstoreTables.TableEntityLink{ChildType: "region", ChildID: "emea", ParentType: schemas.EntityTypeCustomer, ParentID: "acme", Source: configstoreTables.EntityLinkSourceManual}))
+	require.NoError(t, h.db.Create(&configstoreTables.TableBudget{ID: "b-emea", MaxLimit: 5, ResetDuration: "1d", OwnerType: new("region"), OwnerID: new("emea")}).Error)
+	h.putVirtualKey(&configstoreTables.TableVirtualKey{ID: "vk-emea", Name: "EMEA key", Value: *schemas.NewSecretVar("sk-bf-emea"), OwnerType: new("region"), OwnerID: new("emea")})
+	require.NoError(t, h.live.RefreshKind(ctx, livestore.KindEntityType))
+	require.NoError(t, h.live.RefreshKind(ctx, livestore.KindEntityLink))
+	h.refresh(livestore.Ref{Kind: livestore.KindEntity, ID: registry.EntityKey("region", "emea")})
+
+	vk, ok := h.live.Collections.VirtualKeys.Get("vk-emea")
+	require.True(t, ok)
+	owner, ok := VirtualKeyOwner(vk)
+	require.True(t, ok)
+	assert.Equal(t, entitygraph.Ref{Type: "region", ID: "emea"}, owner)
+	budgets, _ := store.organizationLimitsForVirtualKey(schemas.NewBifrostContext(ctx, schemas.NoDeadline), vk)
+	assert.Equal(t, []string{"b-emea", "b-acme"}, limitIDsOf(budgets))
+	assert.Equal(t, "EMEA", budgets[0].HolderName)
+
+	require.NoError(t, h.configStore.DeleteEntity(ctx, "region", "emea"))
+	h.refresh(livestore.Ref{Kind: livestore.KindEntity, ID: registry.EntityKey("region", "emea"), Remove: true})
+	_, held := h.live.Collections.Budgets.Get("b-emea")
+	assert.False(t, held, "the record's budget goes with it")
+	vk, _ = h.live.Collections.VirtualKeys.Get("vk-emea")
+	_, owned := VirtualKeyOwner(vk)
+	assert.False(t, owned, "the key is re-read with its owner cleared")
 }

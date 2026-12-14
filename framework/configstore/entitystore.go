@@ -187,6 +187,18 @@ func (s *RDBConfigStore) DeleteEntity(ctx context.Context, entityType, id string
 			Delete(&tables.TableEntityLink{}).Error; err != nil {
 			return err
 		}
+		// Keys it owned lose their owner, and its budgets and rate limit go with it. Rows of a type
+		// with an owner column are cleaned up by that type's own delete; this covers the owner pair.
+		if err := db.Model(&tables.TableVirtualKey{}).Where("owner_type = ? AND owner_id = ?", entityType, id).
+			UpdateColumns(map[string]any{"owner_type": nil, "owner_id": nil}).Error; err != nil {
+			return err
+		}
+		if err := db.Where("owner_type = ? AND owner_id = ?", entityType, id).Delete(&tables.TableBudget{}).Error; err != nil {
+			return err
+		}
+		if err := db.Where("owner_type = ? AND owner_id = ?", entityType, id).Delete(&tables.TableRateLimit{}).Error; err != nil {
+			return err
+		}
 		res := db.Where("entity_type = ? AND id = ?", entityType, id).Delete(&tables.TableEntity{})
 		if res.Error != nil {
 			return res.Error
