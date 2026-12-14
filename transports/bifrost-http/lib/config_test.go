@@ -28146,6 +28146,89 @@ func TestMCPClientMetadataURLPolicy(t *testing.T) {
 	require.NoError(t, ValidateClientMetadataURL(""), "empty means none is hosted")
 }
 
+// TestMCPOAuthReturnURL pins which allowlist entries are accepted and which return URLs an allowlist
+// lets a callback redirect to: only an http(s) URL whose origin is listed exactly, in the
+// re-serialized form the browser is sent.
+func TestMCPOAuthReturnURL(t *testing.T) {
+	for _, tc := range []struct {
+		entry string
+		valid bool
+	}{
+		{"https://app.example.com", true},
+		{"https://app.example.com/", true},
+		{"https://APP.example.com:8443", true},
+		{"http://localhost:3000", true},
+		{"http://127.0.0.1", true},
+		{"http://app.example.com", false}, // plain http off loopback
+		{"https://app.example.com/path", false},
+		{"https://app.example.com?x=1", false},
+		{"https://app.example.com#x", false},
+		{"https://*.example.com", false},
+		{"https://[EMAIL-2]", false},
+		{"app.example.com", false},
+		{"//app.example.com", false},
+		{"ftp://app.example.com", false},
+		{"*", false},
+		{"", false},
+	} {
+		t.Run("entry "+tc.entry, func(t *testing.T) {
+			err := ValidateMCPOAuthReturnURLAllowlist([]string{tc.entry})
+			require.Equal(t, tc.valid, err == nil, "%v", err)
+			err = validateClientConfig(&configstore.ClientConfig{MCPOAuthReturnURLAllowlist: []string{tc.entry}})
+			require.Equal(t, tc.valid, err == nil, "%v", err)
+			if err != nil {
+				require.Contains(t, err.Error(), "mcp_oauth_return_url_allowlist")
+			}
+		})
+	}
+	require.NoError(t, ValidateMCPOAuthReturnURLAllowlist(nil))
+
+	allowlist := []string{"https://app.example.com", "http://localhost:3000", "https://other.example.com:8443/"}
+	for _, tc := range []struct {
+		returnURL string
+		want      string // "" when refused
+	}{
+		{"https://app.example.com", "https://app.example.com"},
+		{"https://app.example.com/mcp/done?tenant=acme", "https://app.example.com/mcp/done?tenant=acme"},
+		{"https://app.example.com:443/done", "https://app.example.com:443/done"}, // default port is the same origin
+		{"HTTPS://APP.EXAMPLE.COM/done", "https://APP.EXAMPLE.COM/done"},
+		{"http://localhost:3000/cb", "http://localhost:3000/cb"},
+		{"https://other.example.com:8443/cb", "https://other.example.com:8443/cb"},
+		{"https://other.example.com/cb", ""},                         // another port
+		{"http://app.example.com/done", ""},                          // another scheme
+		{"http://localhost:3001/cb", ""},                             // another port
+		{"https://app.example.com.evil.test/done", ""},               // suffix of another host
+		{"https://evil.test/https://app.example.com", ""},            // allowed origin in the path
+		{"https://[EMAIL-3]/done", ""},                               // userinfo
+		{"https://evil.test\\@app.example.com/done", ""},             // backslash a browser reads as a slash
+		{"https://app.example.com\\.evil.test/done", ""},             // backslash in the host
+		{"//app.example.com/done", ""},                               // scheme-relative
+		{"/workspace/home", ""},                                      // relative
+		{"javascript:alert(1)", ""},                                  // not http(s)
+		{"https://app.example.com/done#frag", ""},                    // fragment
+		{"https://app.example.com/\r\nSet-Cookie: a=b", ""},          // header injection
+		{"https://app.example.com/" + strings.Repeat("a", 2100), ""}, // too long
+	} {
+		t.Run("return_url "+tc.returnURL[:min(len(tc.returnURL), 60)], func(t *testing.T) {
+			got, err := ResolveMCPOAuthReturnURL(tc.returnURL, allowlist)
+			require.Equal(t, tc.want == "", err != nil, "%v", err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	got, err := ResolveMCPOAuthReturnURL("", nil)
+	require.NoError(t, err, "no return_url keeps the Bifrost page")
+	require.Empty(t, got)
+	_, err = ResolveMCPOAuthReturnURL("https://app.example.com/done", nil)
+	require.ErrorContains(t, err, "mcp_oauth_return_url_allowlist", "an empty allowlist refuses every return_url")
+
+	cfg := &Config{ClientConfig: &configstore.ClientConfig{MCPOAuthReturnURLAllowlist: []string{"https://app.example.com"}}}
+	listed := cfg.GetMCPOAuthReturnURLAllowlist()
+	listed[0] = "https://evil.test"
+	require.Equal(t, []string{"https://app.example.com"}, cfg.GetMCPOAuthReturnURLAllowlist(), "callers get a copy")
+	require.Nil(t, (*Config)(nil).GetMCPOAuthReturnURLAllowlist())
+}
+
 // TestA2APrivateAllowlist validates configuration and prevents callers from mutating live permissions.
 func TestA2APrivateAllowlist(t *testing.T) {
 	cc := &configstore.ClientConfig{A2APrivateAllowlist: []string{"localhost", "10.0.0.0/8"}}

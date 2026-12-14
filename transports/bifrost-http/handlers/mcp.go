@@ -191,7 +191,7 @@ func (h *MCPHandler) refuseTakenMCPClientNameOrSlug(ctx *fasthttp.RequestCtx, na
 // This helper does NOT touch config_mcp_clients or
 // oauth_configs.mcp_client_config_json — row-lifecycle management is the
 // caller's concern.
-func (h *MCPHandler) runOAuthBootstrap(ctx *fasthttp.RequestCtx, oauthCfg *OAuthConfigRequest, serverURL string, requirePublicTarget bool) (*schemas.OAuth2FlowInitiation, error) {
+func (h *MCPHandler) runOAuthBootstrap(ctx *fasthttp.RequestCtx, oauthCfg *OAuthConfigRequest, serverURL string, requirePublicTarget bool, returnURL string) (*schemas.OAuth2FlowInitiation, error) {
 	base := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	redirectURI := base + oauthCallbackPath
 	return h.oauthHandler.InitiateOAuthFlow(ctx, OAuthInitiationRequest{
@@ -208,6 +208,7 @@ func (h *MCPHandler) runOAuthBootstrap(ctx *fasthttp.RequestCtx, oauthCfg *OAuth
 		RequirePublicTarget:       requirePublicTarget,
 		ClientMetadataURL:         h.oauthHandler.oauthProvider.ClientMetadataDocumentURL(redirectURI),
 		UseClientMetadataDocument: oauthCfg.UseClientMetadataDocument,
+		ReturnURL:                 returnURL,
 	})
 }
 
@@ -271,6 +272,11 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 	id, err := getIDFromCtx(ctx)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid mcp client id: %v", err))
+		return
+	}
+	// Checked before anything is registered or started.
+	returnURL, ok := bodyOAuthReturnURL(ctx, h.store)
+	if !ok {
 		return
 	}
 
@@ -390,7 +396,7 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("A new OAuth client was registered and installed (client_id %s replaces %s), but starting consent with it failed: %v. Do not retry this request, which would register another client: call reauthorize to run consent against the client that is now stored", newClientID, previousClientID, err))
 	}
 
-	response, failed, err := h.startAdminSignIn(ctx, clientConfig, redirectURI, "Failed to initiate reauthorization", "reconnect")
+	response, failed, err := h.startAdminSignIn(ctx, clientConfig, redirectURI, returnURL, "Failed to initiate reauthorization", "reconnect")
 	if err != nil {
 		failConsentSetup(failed, err)
 		return
@@ -415,7 +421,8 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 // registration and returns the pending_oauth response handing back its
 // upstream authorize URL. On failure it returns the message to report:
 // initiateFailure when the flow could not be opened. completeStep names what
-// POSTing complete_url does, for next_steps.
+// POSTing complete_url does, for next_steps. returnURL is the caller's checked
+// return_url, "" for none.
 //
 // status_url carries the flow id: the client's oauth_configs row has been
 // "authorized" since its original bootstrap and that status never regresses
@@ -423,8 +430,8 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 // would see "authorized" before the admin has even signed in. With flow_id the
 // status endpoint answers from the flow row instead, which stays "pending"
 // until the callback actually completes.
-func (h *MCPHandler) startAdminSignIn(ctx *fasthttp.RequestCtx, clientConfig *schemas.MCPClientConfig, redirectURI, initiateFailure, completeStep string) (map[string]any, string, error) {
-	flowInitiation, flowID, err := h.store.OAuthProvider.InitiateUserOAuthFlow(ctx, *clientConfig.OauthConfigID, clientConfig.ID, redirectURI, schemas.MCPAuthModeAdmin, "")
+func (h *MCPHandler) startAdminSignIn(ctx *fasthttp.RequestCtx, clientConfig *schemas.MCPClientConfig, redirectURI, returnURL, initiateFailure, completeStep string) (map[string]any, string, error) {
+	flowInitiation, flowID, err := h.store.OAuthProvider.InitiateUserOAuthFlow(ctx, *clientConfig.OauthConfigID, clientConfig.ID, redirectURI, schemas.MCPAuthModeAdmin, "", returnURL)
 	if err != nil {
 		return nil, initiateFailure, err
 	}
@@ -476,6 +483,10 @@ func (h *MCPHandler) initiateMCPClientVerification(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid mcp client id: %v", err))
 		return
 	}
+	returnURL, ok := bodyOAuthReturnURL(ctx, h.store)
+	if !ok {
+		return
+	}
 
 	clientConfig, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, id)
 	if err != nil {
@@ -498,7 +509,7 @@ func (h *MCPHandler) initiateMCPClientVerification(ctx *fasthttp.RequestCtx) {
 		// of them. When its provider no longer recognises that client,
 		// reregister gets it a new one.
 		if awaitsVerificationOnItsRegistration(clientConfig) {
-			h.initiateVerificationOnRegistration(ctx, clientConfig)
+			h.initiateVerificationOnRegistration(ctx, clientConfig, returnURL)
 			return
 		}
 		SendError(ctx, fasthttp.StatusBadRequest, "MCP client has no pending OAuth bootstrap config to initiate from")
@@ -510,7 +521,7 @@ func (h *MCPHandler) initiateMCPClientVerification(ctx *fasthttp.RequestCtx) {
 	}
 
 	oauthCfg := pendingOAuthConfigToRequest(clientConfig.PendingOAuthConfig)
-	flowInitiation, err := h.runOAuthBootstrap(ctx, oauthCfg, clientConfig.ConnectionString.GetValue(), clientConfig.RequirePublicTarget)
+	flowInitiation, err := h.runOAuthBootstrap(ctx, oauthCfg, clientConfig.ConnectionString.GetValue(), clientConfig.RequirePublicTarget, returnURL)
 	if err != nil {
 		SendError(ctx, oauthBootstrapErrorStatus(err), fmt.Sprintf("Failed to initiate OAuth flow: %v", err))
 		return
@@ -558,13 +569,13 @@ func awaitsVerificationOnItsRegistration(config *schemas.MCPClientConfig) bool {
 // registration it already has. complete-oauth finishes it like a config.json
 // bootstrap: it discovers the tools with the admin's token, keeps that token as
 // the admin credential and clears the pending record.
-func (h *MCPHandler) initiateVerificationOnRegistration(ctx *fasthttp.RequestCtx, clientConfig *schemas.MCPClientConfig) {
+func (h *MCPHandler) initiateVerificationOnRegistration(ctx *fasthttp.RequestCtx, clientConfig *schemas.MCPClientConfig, returnURL string) {
 	if h.store.OAuthProvider == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
 		return
 	}
 	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
-	response, failed, err := h.startAdminSignIn(ctx, clientConfig, redirectURI, "Failed to initiate OAuth flow", "activate")
+	response, failed, err := h.startAdminSignIn(ctx, clientConfig, redirectURI, returnURL, "Failed to initiate OAuth flow", "activate")
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("%s: %v", failed, err))
 		return
@@ -2298,6 +2309,7 @@ type MCPClientRequest struct {
 	configstoreTables.TableMCPClient
 	OauthConfig      *OAuthConfigRequest `json:"oauth_config,omitempty"`
 	UserHeaders      map[string]string   `json:"user_headers,omitempty"`
+	ReturnURL        string              `json:"return_url,omitempty"`         // Page the OAuth callback redirects to; its origin must be on mcp_oauth_return_url_allowlist
 	ToolSyncInterval *MCPSyncInterval    `json:"tool_sync_interval,omitempty"` // Request units; shadows the embedded seconds column.
 }
 
@@ -2646,6 +2658,10 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 	var req MCPClientRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, requestDurationDecodeError(err))
+		return
+	}
+	returnURL, ok := checkOAuthReturnURL(ctx, h.store, req.ReturnURL)
+	if !ok {
 		return
 	}
 
@@ -3208,7 +3224,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			return
 		}
 
-		flowInitiation, err := h.runOAuthBootstrap(ctx, req.OauthConfig, req.ConnectionString.GetValue(), req.RequirePublicTarget)
+		flowInitiation, err := h.runOAuthBootstrap(ctx, req.OauthConfig, req.ConnectionString.GetValue(), req.RequirePublicTarget, returnURL)
 		if err != nil {
 			SendError(ctx, oauthBootstrapErrorStatus(err), fmt.Sprintf("Failed to initiate OAuth flow: %v", err))
 			return
@@ -3303,7 +3319,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		// rationale on the helper split. ServerURL is the MCP server URL
 		// used for RFC 8414 discovery; ClientID is optional and will be
 		// obtained via RFC 7591 dynamic registration when absent.
-		flowInitiation, err := h.runOAuthBootstrap(ctx, req.OauthConfig, req.ConnectionString.GetValue(), req.RequirePublicTarget)
+		flowInitiation, err := h.runOAuthBootstrap(ctx, req.OauthConfig, req.ConnectionString.GetValue(), req.RequirePublicTarget, returnURL)
 		if err != nil {
 			SendError(ctx, oauthBootstrapErrorStatus(err), fmt.Sprintf("Failed to initiate OAuth flow: %v", err))
 			return

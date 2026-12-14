@@ -941,6 +941,7 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 		FlowMode:      "admin",
 		Status:        "pending",
 		ExpiresAt:     expiresAt,
+		ReturnURL:     config.ReturnURL,
 
 		Issuer:                oauthConfigRecord.Issuer,
 		IssParameterSupported: oauthConfigRecord.IssParameterSupported,
@@ -1644,7 +1645,7 @@ func generateSecureRandomString(length int) (string, error) {
 //
 // The function errors out cleanly on any misconfig (missing identity, unknown
 // mode, missing template config) — no fallbacks, no generated identities.
-func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigID string, mcpClientID string, redirectURI string, flowMode schemas.MCPAuthMode, origin string) (*schemas.OAuth2FlowInitiation, string, error) {
+func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigID string, mcpClientID string, redirectURI string, flowMode schemas.MCPAuthMode, origin string, returnURL string) (*schemas.OAuth2FlowInitiation, string, error) {
 	// 1. Load template OAuth config.
 	templateConfig, err := p.configStore.GetOauthConfigByID(ctx, oauthConfigID)
 	if err != nil {
@@ -1732,6 +1733,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		existing.Issuer, existing.IssParameterSupported = templateConfig.Issuer, templateConfig.IssParameterSupported
 		// This attempt starts where its caller is, not where an earlier one did.
 		existing.Origin = origin
+		existing.ReturnURL = returnURL
 		if err := p.configStore.UpdateOauthUserSession(ctx, existing); err != nil {
 			return nil, "", fmt.Errorf("failed to update flow row for reauth: %w", err)
 		}
@@ -1755,6 +1757,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 			Status:        "pending",
 			ExpiresAt:     expiresAt,
 			Origin:        origin,
+			ReturnURL:     returnURL,
 
 			Issuer:                templateConfig.Issuer,
 			IssParameterSupported: templateConfig.IssParameterSupported,

@@ -1708,7 +1708,82 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 	if _, err := network.ValidatePrivateTargetAllowlist(cc.A2APrivateAllowlist); err != nil {
 		return fmt.Errorf("a2a_private_allowlist: %w", err)
 	}
+	if err := ValidateMCPOAuthReturnURLAllowlist(cc.MCPOAuthReturnURLAllowlist); err != nil {
+		return fmt.Errorf("mcp_oauth_return_url_allowlist: %w", err)
+	}
 	return nil
+}
+
+// maxMCPOAuthReturnURLLength bounds a return_url, which is stored on the flow and sent back in a Location header.
+const maxMCPOAuthReturnURLLength = 2048
+
+// ValidateMCPOAuthReturnURLAllowlist checks the origins an MCP OAuth callback may return the browser
+// to. Each entry is scheme://host[:port] with nothing after it, https unless the host is loopback.
+func ValidateMCPOAuthReturnURLAllowlist(entries []string) error {
+	for _, entry := range entries {
+		if _, err := mcpOAuthReturnOrigin(entry, true); err != nil {
+			return fmt.Errorf("invalid entry %q: %w", entry, err)
+		}
+	}
+	return nil
+}
+
+// ResolveMCPOAuthReturnURL checks a caller's return_url against allowlist and returns the form the
+// callback redirects to, re-serialized from the parsed URL so the browser reads the origin that was
+// checked. "" stays "": the callback then keeps its Bifrost page.
+func ResolveMCPOAuthReturnURL(returnURL string, allowlist []string) (string, error) {
+	if returnURL == "" {
+		return "", nil
+	}
+	if len(returnURL) > maxMCPOAuthReturnURLLength {
+		return "", fmt.Errorf("return_url must be at most %d characters", maxMCPOAuthReturnURLLength)
+	}
+	origin, err := mcpOAuthReturnOrigin(returnURL, false)
+	if err != nil {
+		return "", fmt.Errorf("return_url %w", err)
+	}
+	for _, entry := range allowlist {
+		if allowed, err := mcpOAuthReturnOrigin(entry, true); err == nil && allowed == origin {
+			parsed, _ := url.Parse(returnURL)
+			return parsed.String(), nil
+		}
+	}
+	return "", fmt.Errorf("return_url origin %s is not in mcp_oauth_return_url_allowlist", origin)
+}
+
+// mcpOAuthReturnOrigin parses value as an absolute http(s) URL without userinfo or fragment and
+// returns its origin, lowercased and without a default port. originOnly also refuses a path or query.
+func mcpOAuthReturnOrigin(value string, originOnly bool) (string, error) {
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Host == "" || parsed.Opaque != "" {
+		return "", fmt.Errorf("must be an absolute http(s) URL")
+	}
+	scheme, host := strings.ToLower(parsed.Scheme), strings.ToLower(parsed.Hostname())
+	if scheme != "https" && scheme != "http" {
+		return "", fmt.Errorf("must be an absolute http(s) URL")
+	}
+	if host == "" || strings.ContainsAny(host, "*\\") {
+		return "", fmt.Errorf("must name one host, without wildcards")
+	}
+	if scheme == "http" && !network.IsLocalhost(host) {
+		return "", fmt.Errorf("must use https unless the host is localhost")
+	}
+	if parsed.User != nil || parsed.Fragment != "" || strings.Contains(value, "#") {
+		return "", fmt.Errorf("must not carry userinfo or a fragment")
+	}
+	if originOnly && ((parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || strings.Contains(value, "?")) {
+		return "", fmt.Errorf("must be an origin (scheme://host[:port]) without a path or query")
+	}
+	port := parsed.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host, nil
 }
 
 // ApplyMCPOAuthPrivateAllowlist publishes entries as the private-target
@@ -8806,6 +8881,19 @@ func (c *Config) GetMCPExternalClientURL() string {
 		return ""
 	}
 	return value
+}
+
+// GetMCPOAuthReturnURLAllowlist returns the origins an MCP OAuth callback may return the browser to.
+func (c *Config) GetMCPOAuthReturnURLAllowlist() []string {
+	if c == nil {
+		return nil
+	}
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	if c.ClientConfig == nil {
+		return nil
+	}
+	return slices.Clone(c.ClientConfig.MCPOAuthReturnURLAllowlist)
 }
 
 // GetMCPClientMetadataURL returns where the admin hosts Bifrost's Client ID Metadata Document, or empty

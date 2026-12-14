@@ -4450,6 +4450,29 @@ func TestMigrationAddMCPOauthFlowOriginColumn(t *testing.T) {
 	assert.Equal(t, "", *origin)
 }
 
+// The return_url and allowlist columns are added to existing tables, twice without error. A flow
+// started before them gets "", so its callback keeps the Bifrost page, and no origin is allowed.
+func TestMigrationAddMCPOAuthReturnURLColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE mcp_oauth_flows (id VARCHAR(255) PRIMARY KEY, state VARCHAR(255))").Error)
+	require.NoError(t, db.Exec("INSERT INTO mcp_oauth_flows (id, state) VALUES ('existing', 'state-1')").Error)
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_client (id) VALUES (1)").Error)
+	for range 2 {
+		require.NoError(t, migrationAddMCPOAuthReturnURLColumns(context.Background(), db, testMigrationLogger))
+	}
+	require.True(t, db.Migrator().HasColumn(&tables.TableMCPOauthFlow{}, "return_url"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "mcp_oauth_return_url_allowlist_json"))
+	var returnURL *string
+	require.NoError(t, db.Raw("SELECT return_url FROM mcp_oauth_flows WHERE id = 'existing'").Scan(&returnURL).Error)
+	require.NotNil(t, returnURL)
+	assert.Equal(t, "", *returnURL)
+	var allowlist *string
+	require.NoError(t, db.Raw("SELECT mcp_oauth_return_url_allowlist_json FROM config_client WHERE id = 1").Scan(&allowlist).Error)
+	assert.True(t, allowlist == nil || *allowlist == "", "no origin is allowed until one is listed")
+}
+
 // TestMigrationAddMCPOauthFlowOriginColumnBoundsLockWait pins that on postgres the migration
 // gives up on a held mcp_oauth_flows lock (lock_not_available, which the startup retry handles)
 // instead of queueing every OAuth callback behind it.

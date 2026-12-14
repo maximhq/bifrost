@@ -341,6 +341,8 @@ type TableMCPOauthFlow struct {
 
 	Origin string `gorm:"type:varchar(32);not null;default:''" json:"-"` // Dashboard page the sign-in started on (MCPOauthFlowOrigin*); "" returns to the default page
 
+	ReturnURL string `gorm:"type:text;not null;default:''" json:"-"` // Caller's page the callback redirects to, on mcp_oauth_return_url_allowlist; "" keeps the Bifrost page
+
 	// Display-only relations (no DB-level FK constraint; preloaded for
 	// sessions/admin UI). "-:migration" is load-bearing, not decorative — see
 	// the matching comment on TableMCPOauthToken.MCPClient/VirtualKey above

@@ -217,9 +217,16 @@ func newReregisterFixture(t *testing.T) *reregisterFixture {
 // call runs one of the two routes and returns the status and decoded body.
 func (f *reregisterFixture) call(t *testing.T, route func(*fasthttp.RequestCtx)) (int, map[string]any, string) {
 	t.Helper()
+	return f.callWithBody(t, route, "")
+}
+
+// callWithBody is call with a JSON request body.
+func (f *reregisterFixture) callWithBody(t *testing.T, route func(*fasthttp.RequestCtx), requestBody string) (int, map[string]any, string) {
+	t.Helper()
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodPost)
 	req.Header.SetHost("bifrost.example.com")
+	req.SetBodyString(requestBody)
 	ctx := initCtx(&req)
 	ctx.SetUserValue("id", reregisterMCPClientID)
 
@@ -507,6 +514,55 @@ func TestAddMCPClient_OAuthOnLoopbackFollowsPrivateAllowlist(t *testing.T) {
 			body := string(ctx.Response.Body())
 			require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), body)
 			assert.Contains(t, body, tc.wantBody)
+		})
+	}
+}
+
+// TestAddMCPClient_RecordsAnAllowedReturnURL: creating an OAuth client stores a
+// return_url whose origin is on mcp_oauth_return_url_allowlist on the bootstrap
+// flow, for both OAuth auth types, and refuses any other before the
+// authorization server is contacted.
+func TestAddMCPClient_RecordsAnAllowedReturnURL(t *testing.T) {
+	oauth2.SetDiscoveryDialContextForTests(nil)
+	t.Cleanup(func() {
+		oauth2.SetDiscoveryDialContextForTests((&net.Dialer{}).DialContext)
+		require.NoError(t, lib.ApplyMCPOAuthPrivateAllowlist(nil))
+	})
+	require.NoError(t, lib.ApplyMCPOAuthPrivateAllowlist([]string{"127.0.0.1"}))
+
+	for _, authType := range []string{"oauth", "per_user_oauth"} {
+		t.Run(authType, func(t *testing.T) {
+			SetLogger(&mockLogger{})
+			server, oauthRequests := newLoopbackOAuthMCPServerWithCIMD(t, false)
+			store := newRealOAuth2Store(t)
+			provider := oauth2.NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+			cfg := &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, OAuthProvider: provider}
+			h := &MCPHandler{store: cfg, mcpManager: failingMCPManager{}, oauthHandler: NewOAuthHandler(provider, nil, cfg, nil)}
+			add := func(returnURL string) (int, map[string]any, string) {
+				var req fasthttp.Request
+				req.Header.SetMethod(fasthttp.MethodPost)
+				req.Header.SetContentType("application/json")
+				req.Header.SetHost("bifrost.example.com")
+				req.SetBodyString(`{"name":"local_oauth","connection_type":"http","connection_string":"` + server.URL + `/mcp","auth_type":"` + authType + `","oauth_config":{},"return_url":"` + returnURL + `"}`)
+				ctx := initCtx(&req)
+				h.addMCPClient(ctx)
+				var body map[string]any
+				_ = json.Unmarshal(ctx.Response.Body(), &body)
+				return ctx.Response.StatusCode(), body, string(ctx.Response.Body())
+			}
+
+			status, _, raw := add("https://app.example.com/mcp/done")
+			require.Equal(t, fasthttp.StatusBadRequest, status, raw)
+			assert.Contains(t, raw, "mcp_oauth_return_url_allowlist")
+			assert.Zero(t, oauthRequests.Load(), "a refused return_url contacts no authorization server")
+
+			cfg.ClientConfig.MCPOAuthReturnURLAllowlist = []string{"https://app.example.com"}
+			status, body, raw := add("https://app.example.com/mcp/done")
+			require.Equal(t, fasthttp.StatusOK, status, raw)
+			var flows []configtables.TableMCPOauthFlow
+			require.NoError(t, store.DB().Where("oauth_config_id = ?", body["oauth_config_id"]).Find(&flows).Error)
+			require.Len(t, flows, 1, raw)
+			assert.Equal(t, "https://app.example.com/mcp/done", flows[0].ReturnURL)
 		})
 	}
 }
@@ -3258,6 +3314,62 @@ func TestInitiateMCPClientVerification_SignsInOnTheRegistrationTheClientKept(t *
 	assert.Equal(t, 1, f.as.registrationCount(), "nothing is registered")
 	assert.Equal(t, f.registeredClientID, f.storedClientID(t))
 	requireSingleAuditChange(t, f.lastCtx, "mcp_client.verification_initiated")
+}
+
+// TestMCPClientAdminSignIn_RecordsAnAllowedReturnURL: reauthorize, reregister and
+// initiate-verification store a return_url whose origin is on
+// mcp_oauth_return_url_allowlist on the flow they open. Any other is refused
+// before anything is registered or started, and a later call without one clears
+// it, so its callback keeps the Bifrost page.
+func TestMCPClientAdminSignIn_RecordsAnAllowedReturnURL(t *testing.T) {
+	const returnURL = "https://app.example.com/mcp/done"
+	for _, tc := range []struct {
+		name  string
+		route func(*reregisterFixture) func(*fasthttp.RequestCtx)
+		setup func(*testing.T, *reregisterFixture)
+	}{
+		{name: "reauthorize", route: func(f *reregisterFixture) func(*fasthttp.RequestCtx) { return f.handler.reauthorizeMCPClient }},
+		{name: "reregister", route: func(f *reregisterFixture) func(*fasthttp.RequestCtx) { return f.handler.reregisterMCPClient }},
+		{
+			name:  "initiate-verification",
+			route: func(f *reregisterFixture) func(*fasthttp.RequestCtx) { return f.handler.initiateMCPClientVerification },
+			setup: func(t *testing.T, f *reregisterFixture) { f.turnPerUserDiscoveryOff(t) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReregisterFixture(t)
+			if tc.setup != nil {
+				tc.setup(t, f)
+			}
+			flowReturnURL := func(body map[string]any) string {
+				flow, err := f.store.GetOauthFlowByID(context.Background(), fmt.Sprint(body["flow_id"]))
+				require.NoError(t, err)
+				require.NotNil(t, flow)
+				return flow.ReturnURL
+			}
+
+			for _, refused := range []string{
+				`{"return_url":"` + returnURL + `"}`,   // nothing allowlisted yet
+				`{"return_url":"/workspace/home"}`,     // not absolute
+				`{"return_url":"javascript:alert(1)"}`, // not http(s)
+				`{"return_url":"https://[EMAIL-1]"}`,   // userinfo
+				`{not json`,
+			} {
+				status, _, raw := f.callWithBody(t, tc.route(f), refused)
+				require.Equal(t, fasthttp.StatusBadRequest, status, "%s: %s", refused, raw)
+			}
+			assert.Equal(t, 1, f.as.registrationCount(), "a refused return_url registers nothing")
+
+			f.handler.store.ClientConfig.MCPOAuthReturnURLAllowlist = []string{"https://app.example.com"}
+			status, body, raw := f.callWithBody(t, tc.route(f), `{"return_url":"`+returnURL+`"}`)
+			require.Equal(t, fasthttp.StatusOK, status, raw)
+			assert.Equal(t, returnURL, flowReturnURL(body))
+
+			status, body, raw = f.call(t, tc.route(f))
+			require.Equal(t, fasthttp.StatusOK, status, raw)
+			assert.Empty(t, flowReturnURL(body), "a sign-in started without a return_url forgets the earlier one")
+		})
+	}
 }
 
 // TestInitiateMCPClientVerification_LeavesAPerUserOauthClientWithNoRecordAlone:
