@@ -53,6 +53,7 @@
 - feat: files - Files API uploads stream from a `FileSource` instead of a byte slice on OpenAI and Azure
 - feat: websocket stream hooks return the pre-hook request, so raw relays can forward plugin edits
 - feat: `bifrost_provider_queue_wait_seconds` timing on the attempt window
+- feat: gemini - send `reasoning_effort` `xhigh` and `max` to Gemini 4 Hydrogen as `thinkingLevel: "xhigh"` instead of `high`; a native `xhigh` thinking level on the typed `/genai` path now becomes effort `xhigh` (the nearest supported level on Gemini 3 and 4, the xhigh budget on Gemini 2.5, the target provider's own clamp on fallbacks) instead of `medium`; on the Interactions API, effort `xhigh` or `max` on a model without an xhigh rung (such as `gemini-4-argon` or `gemini-3-pro-preview`) is now clamped to `thinking_level: "high"` instead of being sent as `xhigh` [@jitokim](https://github.com/jitokim)
 - fix: anthropic - mid-conversation system reminders keep one form across turns, decided from the emitted messages, with placement controlled by the `supports_native_mid_conversation_system` datasheet field; the `<system-reminder>` envelope drops its trailing newline and the cache breakpoint stays on the marked block
 - fix: vertex - Claude request bodies always end with `tools`, `system`, `messages` so prompt cache reads hit
 - fix: anthropic - streamed usage counts each cached prompt token once on chat, Responses and passthrough streams (thanks [@is911](https://github.com/is911) and [@wangkanai](https://github.com/wangkanai)!)

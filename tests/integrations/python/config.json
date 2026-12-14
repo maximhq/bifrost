@@ -282,6 +282,7 @@
             "gemini-3-flash-preview",
             "gemini-4-argon",
             "gemini-4-carbon",
+            "gemini-4-hydrogen",
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "gpt-6-astra",
@@ -332,6 +333,7 @@
             "gemini-3-flash-preview",
             "gemini-4-argon",
             "gemini-4-carbon",
+            "gemini-4-hydrogen",
             "gemini-3.7-flash-tier-priority"
           ],
           "aliases": {
