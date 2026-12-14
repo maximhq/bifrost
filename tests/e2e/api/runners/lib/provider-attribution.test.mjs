@@ -151,4 +151,28 @@ test("a log line under an untracked tagged folder is no one's, even when its URL
   assert.strictEqual(providerOfLogLine("post http://localhost/bedrock/v1/responses [200 ok]", "bedrock rows", bedrockOnly), "bedrock", "an untagged folder still falls back to the URL");
 });
 
+// Alchemy rows embed upstream vendor names in model ids (such as
+// alchemy/openai/whisper-large-v3-turbo), so openai must not claim them.
+test("Alchemy rows stay with alchemy even when the model id names openai", () => {
+  const withAlchemy = makeMatchProvider((p) => ["openai", "anthropic", "alchemy"].includes(p));
+  const folder = "451. Alchemy provider (alchemy provider)";
+  const whisperRow = {
+    name: "/v1/audio/transcriptions - transcribe audio through Alchemy - alchemy/openai/whisper-large-v3-turbo",
+    request: { url: { raw: "{{baseUrl}}/v1/audio/transcriptions" } },
+  };
+  assert.strictEqual(providerOfItem(whisperRow, [folder], withAlchemy), "alchemy");
+  assert.strictEqual(
+    providerOfLogLine("post http://localhost:8080/v1/audio/transcriptions [200 ok]", folder, withAlchemy),
+    "alchemy"
+  );
+  assert.strictEqual(
+    withAlchemy("/v1/audio/transcriptions - transcribe audio through alchemy - alchemy/openai/whisper-large-v3-turbo"),
+    "alchemy"
+  );
+  assert.strictEqual(
+    withAlchemy("/v1/chat/completions - answer through the alchemy chat api - alchemy/zai-org/glm-5.3"),
+    "alchemy"
+  );
+});
+
 console.log(`\n${passed} passed`);

@@ -395009,6 +395009,25 @@
     {
       "name": "599. Alchemy provider (alchemy provider)",
       "description": "Alchemy Inference is reached at https://api.inference.alchemy.com/v1 for chat completions, stateless Responses, text completions, audio transcriptions, and System One decisions. Unsupported parameters return HTTP 400 rather than being ignored. These cases pin that a plain chat call, a chat stream, a Responses call, and a text completion call come back in OpenAI shape from the alchemy provider.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [\"alchemyKey\"];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ],
       "item": [
         {
           "name": "/v1/chat/completions - answer through the Alchemy chat API - alchemy/zai-org/GLM-5.3",
