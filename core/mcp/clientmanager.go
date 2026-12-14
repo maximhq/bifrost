@@ -2144,8 +2144,8 @@ func (m *MCPManager) enableClient(id string) (retErr error) {
 	}
 	m.mu.Unlock()
 	if err := m.connectToMCPClient(m.ctx, configCopy); err != nil {
-		// The connection failed, but the enable itself stands: the caller keeps
-		// its persisted disabled=false (see ErrMCPEnableConnectFailed).
+		// The connection failed, but the enable itself stands (see
+		// errMCPEnableConnectFailed).
 		//
 		// The client stays Unstable, as the failed dial left it, and the
 		// checker started below redials it on the unstable interval, so it
@@ -2181,11 +2181,10 @@ func (m *MCPManager) enableClient(id string) (retErr error) {
 			m.checkerManager.StartChecking(checker)
 		}
 
-		// %w twice: callers match ErrMCPEnableConnectFailed to decide whether
-		// to keep the persisted disabled=false (they must), while the
+		// %w twice: the enable is marked as one that stands, while the
 		// underlying dial error stays readable so the admin sees why it
 		// failed rather than a bare "enable failed".
-		return fmt.Errorf("%w for '%s': %w", ErrMCPEnableConnectFailed, configCopy.Name, err)
+		return fmt.Errorf("%w for '%s': %w", errMCPEnableConnectFailed, configCopy.Name, err)
 	}
 
 	m.logger.Debug("%s MCP client '%s' enabled successfully", MCPLogPrefix, configCopy.Name)
@@ -2203,33 +2202,20 @@ func (m *MCPManager) RequiresPerCallConnection(config *schemas.MCPClientConfig) 
 	return m.credStore.RequiresPerCallConnection(config)
 }
 
-// ErrMCPSharedConnectFailedAfterUpdate signals that UpdateClient's own field
-// update already committed (the client's entry now reflects the new record,
-// with no rollback path) before the needs_session_stickiness
-// per-call->sticky dial was attempted and failed. Callers that persist config
-// to a store before calling UpdateClient (see the HTTP update handler) must
-// not roll back that persisted row on this specific error — doing so would
-// diverge the DB (old value) from the runtime (new value, parked Unstable
-// with a checker already retrying the connection) until a restart re-reads
-// the DB and silently discards the change. Wrapped via %w so errors.Is still
-// finds it under the caller-facing message.
-var ErrMCPSharedConnectFailedAfterUpdate = errors.New("mcp client fields updated, but establishing the shared connection failed")
+// errMCPSharedConnectFailedAfterUpdate marks an UpdateClient whose field update
+// already took effect (the client's entry holds the new record) before the
+// connection the new record needs failed: the client is parked Unstable with a
+// checker retrying it, so the update stands and only the connection is late.
+// Wrapped via %w so errors.Is still finds it under the caller-facing message.
+var errMCPSharedConnectFailedAfterUpdate = errors.New("mcp client fields updated, but establishing the shared connection failed")
 
-// ErrMCPEnableConnectFailed signals that EnableClient already un-disabled the
-// client (its entry is no longer Disabled and a connection checker is
-// retrying) before its first dial failed. The client is left Unstable, its
-// checker redialling it, except for a dead OAuth2 credential, which keeps the
-// more specific NeedsReauth. Callers that persist disabled=false to a store before
-// calling EnableClient (see the HTTP update handler) must NOT roll that row
-// back on this specific error: the client is genuinely enabled and retrying in
-// the background, so a rolled-back row would say disabled while the runtime
-// keeps reconnecting, and a restart would then silently re-disable a client
-// the admin turned on.
-// The failure is reported to the caller either way — it just isn't a reason
-// to undo the enable. Mirrors ErrMCPSharedConnectFailedAfterUpdate's contract
-// for the update path. Wrapped via %w so errors.Is finds it under the
-// caller-facing message.
-var ErrMCPEnableConnectFailed = errors.New("mcp client enabled, but establishing its connection failed")
+// errMCPEnableConnectFailed marks an EnableClient that already un-disabled the
+// client (its entry is no longer Disabled and a connection checker is retrying)
+// before its first dial failed. The client is left Unstable, its checker
+// redialling it, except for a dead OAuth2 credential, which keeps the more
+// specific NeedsReauth: the enable stands and only the connection is late.
+// Wrapped via %w so errors.Is finds it under the caller-facing message.
+var errMCPEnableConnectFailed = errors.New("mcp client enabled, but establishing its connection failed")
 
 // rebindToolsToClientName returns a copy of tools keyed, and named, under
 // clientName: a tool is addressed as "<client>-<tool>" in both its map key and
@@ -2278,7 +2264,7 @@ func rebindName(name, clientName string) string {
 // method.
 //
 // A client being enabled whose dial fails stays enabled, with a checker retrying,
-// and ErrMCPEnableConnectFailed is returned (see it).
+// and an error saying so is returned.
 //
 // Parameters:
 //   - id: ID of the client to edit
@@ -2551,7 +2537,7 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		// refuses it); EnableClient builds from the stored config instead.
 		if connErr := m.connectToMCPClient(m.ctx, newConfig); connErr != nil {
 			m.markUnstableAfterFailedUpdateDial(id, newConfig, connErr)
-			return fmt.Errorf("client updated, but rebuilding the OpenAPI server from the new configuration failed: %w: %w", ErrMCPSharedConnectFailedAfterUpdate, connErr)
+			return fmt.Errorf("client updated, but rebuilding the OpenAPI server from the new configuration failed: %w: %w", errMCPSharedConnectFailedAfterUpdate, connErr)
 		}
 		m.logger.Info("%s MCP client '%s' rebuilt its OpenAPI-synthesized server after a configuration change", MCPLogPrefix, clientName)
 		m.mu.RLock()
@@ -2569,7 +2555,7 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		m.pendingRenegotiation.Store(id, struct{}{})
 		if connErr := m.connectToMCPClient(m.ctx, newConfig); connErr != nil {
 			m.markUnstableAfterFailedUpdateDial(id, newConfig, connErr)
-			return fmt.Errorf("client updated, but reconnecting at the new max protocol version failed: %w: %w", ErrMCPSharedConnectFailedAfterUpdate, connErr)
+			return fmt.Errorf("client updated, but reconnecting at the new max protocol version failed: %w: %w", errMCPSharedConnectFailedAfterUpdate, connErr)
 		}
 		m.logger.Info("%s MCP client '%s' reconnected after its max protocol version changed", MCPLogPrefix, clientName)
 	}
@@ -2583,7 +2569,7 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		// one explicitly, same as EnableClient does.
 		if connErr := m.connectToMCPClient(m.ctx, newConfig); connErr != nil {
 			m.markUnstableAfterFailedUpdateDial(id, newConfig, connErr)
-			return fmt.Errorf("client updated, but establishing the shared connection for needs_session_stickiness=true failed: %w: %w", ErrMCPSharedConnectFailedAfterUpdate, connErr)
+			return fmt.Errorf("client updated, but establishing the shared connection for needs_session_stickiness=true failed: %w: %w", errMCPSharedConnectFailedAfterUpdate, connErr)
 		}
 		m.logger.Info("%s MCP client '%s' switched to a shared connection (needs_session_stickiness=true): established it now", MCPLogPrefix, clientName)
 	}

@@ -30,6 +30,8 @@ import (
 
 	"github.com/fasthttp/router"
 	"github.com/google/uuid"
+	"github.com/mark3labs/mcp-go/mcp"
+	mcpserver "github.com/mark3labs/mcp-go/server"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/network"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -4529,6 +4531,78 @@ func pluginFailedBuildCase(t *testing.T) failedBuildCase {
 	}
 }
 
+// mcpFailedBuildCase is a sticky MCP client whose connection carries one X-Key header; its change
+// stores another value, which the upstream refuses, and applies it the way the update handler
+// does (ReloadMCPClient, then UpdateMCPClientCredentials to redial with the new header); the
+// repair lets the upstream accept the value. The upstream records the X-Key of each request.
+func mcpFailedBuildCase(t *testing.T) failedBuildCase {
+	ctx := context.Background()
+	upstream := mcpserver.NewMCPServer("docs", "1.0.0", mcpserver.WithToolCapabilities(true))
+	upstream.AddTool(mcp.NewTool("search"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("found"), nil
+	})
+	handler := mcpserver.NewStreamableHTTPServer(upstream)
+	var refuseSecond atomic.Bool
+	var lastKey atomic.Value
+	lastKey.Store("")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("X-Key")
+		if key == "second" && refuseSecond.Load() {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		lastKey.Store(key)
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	server, _ := governedServer(t)
+	client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(server.Config), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	server.Client = client
+	server.Config.SetBifrostClient(client)
+	docs := &schemas.MCPClientConfig{
+		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeHeaders,
+		Headers: map[string]schemas.SecretVar{"X-Key": *schemas.NewSecretVar("first")}, NeedsSessionStickiness: schemas.Ptr(true),
+		ToolsToExecute: schemas.WhiteList{"*"},
+	}
+	require.NoError(t, server.Config.ConfigStore.CreateMCPClientConfig(ctx, docs, nil))
+	require.NoError(t, server.ReloadMCPClient(ctx, docs.ID))
+	return failedBuildCase{
+		change: func() error {
+			refuseSecond.Store(true)
+			row, err := server.Config.ConfigStore.GetMCPClientByID(ctx, docs.ID)
+			require.NoError(t, err)
+			row.Headers = map[string]schemas.SecretVar{"X-Key": *schemas.NewSecretVar("second")}
+			require.NoError(t, server.Config.ConfigStore.UpdateMCPClientConfig(ctx, docs.ID, row))
+			if err := server.ReloadMCPClient(ctx, docs.ID); err != nil {
+				return err
+			}
+			return server.UpdateMCPClientCredentials(ctx, docs.ID)
+		},
+		repair: func() error {
+			refuseSecond.Store(false)
+			return server.UpdateMCPClientCredentials(ctx, docs.ID)
+		},
+		serving: func() string {
+			_, callErr := client.ExecuteChatMCPTool(schemas.NewBifrostContext(ctx, time.Time{}), &schemas.ChatAssistantMessageToolCall{
+				ID: schemas.Ptr("c1"), Type: schemas.Ptr("function"),
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("docs-search"), Arguments: "{}"},
+			})
+			require.Nil(t, callErr, "the client serves its tool")
+			return lastKey.Load().(string)
+		},
+		recorded: func() string {
+			record, ok := server.Config.LiveStore.Collections.MCPClients.Get(docs.ID)
+			require.True(t, ok, "memory holds the client")
+			key := record.Config.Headers["X-Key"]
+			return key.GetValue()
+		},
+	}
+}
+
 // TestAFailedBuildKeepsThePreviousRuntime walks each runtime kind the server builds from a saved
 // record through a write whose build fails on this node: the manager returns a *lib.NotAppliedError,
 // which is saved but not applied, memory holds the change, and the runtime built before keeps
@@ -4539,6 +4613,7 @@ func TestAFailedBuildKeepsThePreviousRuntime(t *testing.T) {
 		"relay":    relayFailedBuildCase,
 		"agent":    agentFailedBuildCase,
 		"plugin":   pluginFailedBuildCase,
+		"mcp":      mcpFailedBuildCase,
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := setUp(t)

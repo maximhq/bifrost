@@ -21,7 +21,3 @@ corestore	core	SessionAffinityStore	state: the routes and keys session affinity 
 corestore	core/schemas	AgentPushStore	state: the push configs and deliveries the agent runtime owns
 corestore	core/schemas	MCPCredentialStore	state: the per-call MCP credentials the runtime resolves
 corestore	core/schemas	MCPDiscoveryStore	state: the MCP tool discoveries the runtime makes
-rollback	handlers	MCPHandler.addMCPClient via ConfigStore.DeleteMCPClientConfig	queued: an MCP create deletes its row when the client does not connect, until the connection is checked before the write and a failed build keeps the record
-rollback	handlers	MCPHandler.completeMCPClientOAuth via ConfigStore.DeleteMCPClientConfig	queued: an OAuth create deletes its row when the client does not register, until a failed build keeps the record
-rollback	handlers	MCPHandler.completeMCPClientOAuth via ConfigStore.UpdateMCPClientConfig	queued: an OAuth update writes the previous row back when the client does not take the new credentials, until a failed build keeps the previous connection
-rollback	handlers	MCPHandler.updateMCPClient via ConfigStore.UpdateMCPClientConfig	queued: an MCP update writes the previous row back when the client does not take it, until a failed build keeps the previous connection

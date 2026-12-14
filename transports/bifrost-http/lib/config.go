@@ -9331,85 +9331,34 @@ func (c *Config) SetBifrostClient(client *bifrost.Bifrost) {
 	c.client = client
 }
 
-// AddMCPClient connects the MCP client whose row the caller has written: it loads the row into the
-// live store and the discovery the row holds into the discovery store, then the runtime follows
-// the record (ReloadMCPClient); the MCP catalog prices its tools from that record. When the row
-// cannot be read into the live store, a *SavedNotAppliedError is returned and the row stands. When
-// connecting fails the client is dropped from the live store again and the error is returned as
-// is, so the caller can report a failed connect and delete the row.
-//
-// A client the live store held before the call is never dropped: the runtime keeps serving it
-// when the reload fails, so the live store keeps it too.
-func (c *Config) AddMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+// ReloadMCPClient makes memory and the runtime follow an MCP client row the caller wrote: the live
+// store re-reads the row and the discovery store takes the discovery the row holds when it has none
+// for the client, then the runtime follows the record (bifrost.ReloadMCPClient): a client it does not
+// hold is connected, and kept with a connection checker retrying when that connect fails; a held one
+// is edited, and enabled or disabled when the edit did. The MCP catalog prices its tools from the
+// record. A runtime busy with another operation on the client is asked again (retryWhileMCPClientBusy)
+// with the record read once. A failed re-read is a *SavedNotAppliedError and leaves memory and the
+// runtime as they were; a runtime that does not take the record is a *NotAppliedError, and memory
+// keeps the record, so the next reload builds it again.
+func (c *Config) ReloadMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
 	}
 	if c.ConfigStore == nil {
 		return ErrNoConfigStore
 	}
-	_, held := c.liveMCPClient(id)
 	if err := c.refreshMCPClient(ctx, id, opts...); err != nil {
 		return err
 	}
 	c.restoreMCPDiscovery(ctx, id)
-	if err := c.client.ReloadMCPClient(ctx, id); err != nil {
-		if !held {
-			if removeErr := c.removeMCPClient(ctx, id); removeErr != nil {
-				logger.Warn("failed to drop MCP client %s from memory after its connect failed: %v", id, removeErr)
-			}
-		}
-		// Returned as is: the caller reports it as a failed connect.
-		return err
-	}
-	return nil
+	return NotApplied(livestore.KindMCPClient, id, retryWhileMCPClientBusy(id, func() error { return c.client.ReloadMCPClient(ctx, id) }))
 }
 
-// UpdateMCPClient applies an MCP client edit whose row the caller has written: the live store
-// re-reads the row, then a client the runtime holds follows it (ReloadMCPClient, disabling or
-// enabling the client when the edit did); a client whose initialization failed is not dialed by an
-// edit, only by a reconnect. The MCP catalog prices follow the record. An error from an edit that still stands (only reconnecting
-// failed: mcp.ErrMCPSharedConnectFailedAfterUpdate or mcp.ErrMCPEnableConnectFailed) is returned
-// once everything has applied. When the row cannot be read into the live store, a
-// *SavedNotAppliedError is returned and the row keeps the edit. On any other error the caller rolls
-// the row back and refreshes its live-store record again.
-func (c *Config) UpdateMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
-	if c.client == nil {
-		return fmt.Errorf("bifrost client not set")
-	}
-	if c.ConfigStore == nil {
-		return ErrNoConfigStore
-	}
-	if _, ok := c.liveMCPClient(id); !ok {
-		return fmt.Errorf("MCP client '%s' not found", id)
-	}
-	if err := c.refreshMCPClient(ctx, id, opts...); err != nil {
-		return err
-	}
-	if _, ok := c.liveMCPClient(id); !ok {
-		return fmt.Errorf("MCP client '%s' not found", id)
-	}
-	var committedErr error
-	// A client is configured but not registered at runtime when its initialization failed.
-	clientRegistered := c.mcpClientRegistered(id)
-	if clientRegistered {
-		if err := c.client.ReloadMCPClient(ctx, id); err != nil {
-			// The runtime took the update, enabling the client when the edit did, but could
-			// not connect with it; the row and the live store have it too, so the error is
-			// returned once the rest has applied.
-			if !errors.Is(err, mcp.ErrMCPSharedConnectFailedAfterUpdate) && !errors.Is(err, mcp.ErrMCPEnableConnectFailed) {
-				return fmt.Errorf("failed to edit MCP client: %w", err)
-			}
-			// Not "failed to edit": the edit stands, only the dial failed.
-			committedErr = err
-		}
-	}
-
-	return committedErr
-}
-
-// UpdateMCPClientCredentials reconnects an existing MCP client with the credentials the caller
-// has written to its row: the live store re-reads the row, the discovery store takes the discovery
-// the row holds when it has none for the client, then the runtime reconnects from them.
+// UpdateMCPClientCredentials reconnects an existing MCP client with the credentials the caller has
+// written: the live store re-reads its row, the discovery store takes the discovery the row holds
+// when it has none for the client, then the runtime reconnects from them, keeping the previous
+// connection when the new one fails, and asked again while another operation holds the client. A
+// failed re-read is a *SavedNotAppliedError; a reconnect that fails is a *NotAppliedError.
 func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
@@ -9424,10 +9373,33 @@ func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string, opts
 		return err
 	}
 	c.restoreMCPDiscovery(ctx, id)
-	if err := c.client.UpdateMCPClientCredentials(id); err != nil {
-		return fmt.Errorf("failed to update MCP client credentials: %w", err)
+	if err := retryWhileMCPClientBusy(id, func() error { return c.client.UpdateMCPClientCredentials(id) }); err != nil {
+		return NotApplied(livestore.KindMCPClient, id, fmt.Errorf("failed to update MCP client credentials: %w", err))
 	}
 	return nil
+}
+
+// mcpClientBusyRetries and mcpClientBusyRetryDelay bound how long a reload waits out another
+// operation holding the client (mcp.ErrMCPClientBusy) before it reports that the runtime did not
+// follow.
+const (
+	mcpClientBusyRetries    = 3
+	mcpClientBusyRetryDelay = 500 * time.Millisecond
+)
+
+// retryWhileMCPClientBusy runs apply until it returns anything but mcp.ErrMCPClientBusy, at most
+// mcpClientBusyRetries times, and returns its last error: the operation holding the client ends
+// shortly, and the record apply builds from is already read.
+func retryWhileMCPClientBusy(id string, apply func() error) error {
+	var err error
+	for attempt := 1; attempt <= mcpClientBusyRetries; attempt++ {
+		if err = apply(); !errors.Is(err, mcp.ErrMCPClientBusy) || attempt == mcpClientBusyRetries {
+			return err
+		}
+		logger.Warn("MCP client %s is busy with another operation (attempt %d/%d); retrying in %s", id, attempt, mcpClientBusyRetries, mcpClientBusyRetryDelay)
+		time.Sleep(mcpClientBusyRetryDelay)
+	}
+	return err
 }
 
 // RemoveMCPClient makes memory and the runtime follow an MCP client delete the caller committed: the
