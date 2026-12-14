@@ -432,7 +432,7 @@ bifrost:
     initialPoolSize: 1000
     dropExcessRequests: true
     enableLogging: true
-    enforceGovernanceHeader: true
+    enforceAuthOnInference: true   # require a virtual key (or other credential) on inference requests
 
   cluster:
     enabled: true
@@ -461,8 +461,6 @@ bifrost:
       enabled: true
     governance:
       enabled: true
-      config:
-        is_vk_mandatory: true
 
 affinity:
   podAntiAffinity:

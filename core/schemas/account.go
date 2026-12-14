@@ -1624,7 +1624,7 @@ type Account interface {
 	// GetConfigForMCPClient returns the configuration of the MCP client with this ID. Bifrost
 	// keeps the returned value without copying it and compares it with the next one when the
 	// client is updated, so the value must never be edited in place. To change a client's
-	// configuration, serve the changed configuration as a new value, then call UpdateMCPClient.
+	// configuration, serve the changed configuration as a new value, then call ReloadMCPClient.
 	// An implementation may return the value it stores, as long as it replaces that value rather
 	// than editing it.
 	GetConfigForMCPClient(clientID string) (*MCPClientConfig, error)
@@ -1633,4 +1633,28 @@ type Account interface {
 	// same value GetConfigForMCPClient returns and under the same rules: kept without copying,
 	// never edited in place. Bifrost resolves a tool call's client by name with it.
 	GetConfigForMCPClientByName(name string) (*MCPClientConfig, error)
+
+	// GetConfiguredRelays returns the names of the relays configured in the account. The relay
+	// runtime serves them when it is built and after the global proxy changes.
+	GetConfiguredRelays() ([]string, error)
+
+	// GetConfigForRelay returns the configuration of the relay with this name, under the rules
+	// GetConfigForMCPClient follows: the relay runtime keeps the returned value without copying
+	// it, so it must never be edited in place. To change a relay, serve the changed configuration
+	// as a new value, then tell the runtime to rebuild it. An account with no such relay returns an
+	// error or nil, and the runtime serves none under that name.
+	GetConfigForRelay(name string) (*RelayConfig, error)
+
+	// GetConfiguredAgents returns the names of the agent registrations configured in the account,
+	// disabled ones included. An Agent Gateway builds its agents from them; an account that serves
+	// no agents returns none.
+	GetConfiguredAgents() ([]string, error)
+
+	// GetConfigForAgent returns the agent registration with this name, with its credentials. Its
+	// grants (VirtualKeyIDs) may be left out: the gateway does not read them. The gateway keeps the
+	// returned value without copying it, so it must never be edited in place: to change a
+	// registration, serve the changed registration as a new value. An implementation may return the
+	// value it stores, as long as it replaces that value rather than editing it. An account with no
+	// such agent returns an error or nil.
+	GetConfigForAgent(name string) (*AgentRegistration, error)
 }

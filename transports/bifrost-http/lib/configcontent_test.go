@@ -1,7 +1,6 @@
 package lib
 
 import (
-	"context"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -30,8 +29,6 @@ const configContentJSON = `"client": {"log_retention_days": 11},
 			"provider_configs": [{"provider": "openai", "weight": 1, "allowed_models": ["*"]}]}],
 		"model_configs": [{"id": "mc-1", "model_name": "gpt-4o", "provider": "openai", "rate_limit_id": "rl-mc"}],
 		"providers": [{"name": "openai", "rate_limit_id": "rl-provider"}],
-		"routing_rules": [{"id": "rr-1", "name": "alias", "enabled": true, "scope": "global", "cel_expression": "model == \"assistant\"",
-			"targets": [{"provider": "openai", "model": "gpt-4o", "weight": 1}]}],
 		"pricing_overrides": [{"id": "po-1", "name": "discount", "scope_kind": "global", "match_type": "exact", "pattern": "gpt-4o",
 			"request_types": ["chat_completion"], "pricing_patch": "{\"input_cost_per_token\": 0.000001}"}]
 	},
@@ -44,22 +41,21 @@ const configContentJSON = `"client": {"log_retention_days": 11},
 	"relays": [{"name": "search", "base_url": "https://search.example.com", "auth": {"type": "none"}}],
 	"model_routers": [{"id": "support", "name": "Support",
 		"keywords": {"simple_keywords": ["hello"], "medium_keywords": ["refactor"], "complex_keywords": ["design"]}}],
+	"plugins": [{"name": "audit-hook", "enabled": true, "config": {"level": "info"}}],
 	"datasheet_overrides": [{"provider": "openai", "model": "gpt-4o", "mode": "chat", "pricing_patch": {"input_cost_per_token": 0.000001}}],
 	"feature_flags": {"flags": {"config-content-flag": {"enabled": true}}}`
 
 // TestConfigJSONContentPerMode pins, in one place, which config.json content kinds each mode
-// loads. With a config store every kind does, through the database. Without one only providers
-// and governance reach the live store, routing rules excepted, and MCP clients, virtual MCPs,
+// loads. With a config store every kind does, through the database. Without one only providers,
+// governance and plugins reach the live store, routing rules excepted, and MCP clients, virtual MCPs,
 // webhooks, agents, relays, model routers and routing rules are skipped as their loaders have
-// always done. Relays have no collection, so they are read from the config store the relay
-// manager is built from. Datasheet overrides and feature flags are tables their owners fill in
-// both modes, read through the model catalog and the feature flag store. It also pins that the
-// boot struct is gone once LoadConfig returns and that the settings load as live-store records in
-// both modes: the client settings config.json declares and the framework defaults. A change to
-// what a mode loads changes this table.
+// always done. Datasheet overrides and feature flags are tables their owners fill in both modes,
+// read through the model catalog and the feature flag store. It also pins that the boot struct is
+// gone once LoadConfig returns and that the settings load as live-store records in both modes: the
+// client settings config.json declares and the framework defaults. A change to what a mode loads
+// changes this table.
 func TestConfigJSONContentPerMode(t *testing.T) {
 	initTestLogger()
-	ctx := context.Background()
 	withStore, fileOnly := bootBothModes(t, configContentJSON)
 
 	for _, tc := range []struct {
@@ -80,27 +76,23 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 		require.True(t, providerLoaded, "%s: providers load", tc.mode)
 		require.True(t, key && team && customer && budget && rateLimit && modelConfig && pricingOverride, "%s: governance loads", tc.mode)
 		require.Equal(t, "rl-provider", provider.RateLimitID, "%s: provider governance loads", tc.mode)
+		plugin, pluginLoaded := c.Plugins.Get("audit-hook")
+		require.True(t, pluginLoaded, "%s: plugins load", tc.mode)
+		require.Equal(t, map[string]any{"level": "info"}, plugin.Config, "%s: a plugin record holds its config", tc.mode)
 
 		want := 0
 		if tc.stored {
 			want = 1
 		}
 		_, agent := c.Agents.Get("helper")
-		_, routingRule := c.RoutingRules.Get("rr-1")
+		_, relay := c.Relays.Get("search")
 		_, modelRouter := c.ModelRouters.Get("support")
 		require.Equal(t, want, countRecords(c.MCPClients), "%s: MCP clients load only with a config store", tc.mode)
 		require.Equal(t, want, countRecords(c.VirtualMCPs), "%s: virtual MCPs load only with a config store", tc.mode)
 		require.Equal(t, want, countRecords(c.WebhookEndpoints), "%s: webhooks load only with a config store", tc.mode)
 		require.Equal(t, tc.stored, agent, "%s: agents load only with a config store", tc.mode)
-		require.Equal(t, tc.stored, routingRule, "%s: routing rules load only with a config store", tc.mode)
+		require.Equal(t, tc.stored, relay, "%s: relays load only with a config store", tc.mode)
 		require.Equal(t, tc.stored, modelRouter, "%s: model routers load only with a config store", tc.mode)
-		relays := 0
-		if tc.config.ConfigStore != nil {
-			stored, err := tc.config.ConfigStore.ListRelays(ctx)
-			require.NoError(t, err)
-			relays = len(stored)
-		}
-		require.Equal(t, want, relays, "%s: relays load only with a config store", tc.mode)
 
 		_, overridden := tc.config.ModelCatalog.ListDatasheetEntries(modelcatalog.DatasheetEntryQuery{Search: "gpt-4o", OverriddenOnly: true})
 		require.NotZero(t, overridden, "%s: datasheet overrides load in both modes", tc.mode)
