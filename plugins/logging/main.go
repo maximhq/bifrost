@@ -2061,7 +2061,7 @@ func (p *LoggerPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 			requestID = sessionID
 		}
 	}
-	if p.batchStore != nil && req.ResponsesRequest != nil {
+	if p.batchStore != nil && (req.ResponsesRequest != nil || req.ResponsesRetrieveRequest != nil || req.ResponsesCancelRequest != nil) {
 		ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
 	}
 	createdTimestamp := time.Now().UTC()
