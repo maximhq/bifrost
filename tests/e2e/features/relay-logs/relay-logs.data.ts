@@ -12,7 +12,7 @@ import type { AddressInfo } from "net";
 export const RELAYS_API = "/api/relays";
 export const RELAY_LOGS_API = "/api/relay-logs";
 export const VK_API = "/api/governance/virtual-keys";
-export const TEAMS_API = "/api/governance/teams";
+export const TEAMS_API = "/api/governance/entities/team";
 
 /** The upstream credential the relay must inject; callers never see it. */
 export const UPSTREAM_KEY = "sk-upstream-relay-logs-e2e";
@@ -218,7 +218,7 @@ export function createGrantedKeyPayload(name: string, relayName: string, teamId:
   return {
     name,
     is_active: true,
-    team_id: teamId,
+    owner: { type: "team", id: teamId },
     budgets: [{ max_limit: 100, reset_duration: "1M" }],
     relay_grants: [{ relay_name: relayName }],
   };

@@ -1,9 +1,6 @@
 import { Locator, Page, expect } from "@playwright/test";
 import { BasePage } from "../../../core/pages/base.page";
-import {
-  fillSelect,
-  waitForNetworkIdle,
-} from "../../../core/utils/test-helpers";
+import { waitForNetworkIdle } from "../../../core/utils/test-helpers";
 
 /**
  * Provider display names mapping - matches the UI's ProviderLabels
@@ -79,9 +76,8 @@ export interface VirtualKeyConfig {
   providerConfigs?: ProviderConfig[];
   budgets?: BudgetConfig[];
   rateLimit?: RateLimitConfig;
-  entityType?: "none" | "team" | "customer";
-  teamId?: string;
-  customerId?: string;
+  /** Owner record: the type's display name ("Team", "Customer", a custom type) and the record's name. */
+  owner?: { typeLabel: string; recordName: string };
   // Content logging for the key's traffic; omitted leaves the form on "inherit"
   contentLogging?: "inherit" | "disabled" | "enabled";
   /** Expiry preset button label; "Never" clears the expiry. */
@@ -317,13 +313,8 @@ export class VirtualKeysPage extends BasePage {
       await this.setRateLimit(config.rateLimit);
     }
 
-    // Set entity assignment if specified
-    if (config.entityType && config.entityType !== "none") {
-      await this.setEntityAssignment(
-        config.entityType,
-        config.teamId,
-        config.customerId,
-      );
+    if (config.owner) {
+      await this.setOwner(config.owner.typeLabel, config.owner.recordName);
     }
 
     await expect(this.saveBtn).toBeEnabled({ timeout: 10000 });
@@ -452,43 +443,32 @@ export class VirtualKeysPage extends BasePage {
   }
 
   /**
-   * Set entity assignment (team or customer)
+   * Picks the owner type in the VK sheet's single Owner control ("Team", "Customer", a custom
+   * type's name, or "No Assignment").
    */
-  private async setEntityAssignment(
-    entityType: "team" | "customer",
-    teamId?: string,
-    customerId?: string,
-  ): Promise<void> {
-    // Find and click entity type select
-    const entityTypeSelect = this.page.locator(
-      '[data-testid="vk-entity-type-select"]',
-    );
-    if (await entityTypeSelect.isVisible()) {
-      await fillSelect(
-        this.page,
-        '[data-testid="vk-entity-type-select"]',
-        entityType === "team" ? "Assign to Team" : "Assign to Customer",
-      );
+  async selectOwnerType(typeLabel: string): Promise<void> {
+    await this.page.getByTestId("vk-owner-type-select").click();
+    await this.page.getByRole("option", { name: typeLabel, exact: true }).click();
+  }
 
-      // Select team or customer
-      if (entityType === "team" && teamId) {
-        const teamSelect = this.page.locator('[data-testid="vk-team-select"]');
-        if (await teamSelect.isVisible()) {
-          await fillSelect(this.page, '[data-testid="vk-team-select"]', teamId);
-        }
-      } else if (entityType === "customer" && customerId) {
-        const customerSelect = this.page.locator(
-          '[data-testid="vk-customer-select"]',
-        );
-        if (await customerSelect.isVisible()) {
-          await fillSelect(
-            this.page,
-            '[data-testid="vk-customer-select"]',
-            customerId,
-          );
-        }
-      }
-    }
+  /** Opens a create sheet, picks the owner type and opens its record picker. */
+  async openOwnerRecordPicker(typeLabel: string): Promise<void> {
+    await this.createBtn.click();
+    await expect(this.sheet).toBeVisible();
+    await this.waitForSheetAnimation();
+    await this.selectOwnerType(typeLabel);
+    await this.page.getByTestId("vk-owner-record-select").getByRole("combobox").click();
+  }
+
+  /** Sets the key's owner record. The record picker searches server-side, so the name is typed. */
+  async setOwner(typeLabel: string, recordName: string): Promise<void> {
+    await this.selectOwnerType(typeLabel);
+    await this.page.getByTestId("vk-owner-record-select").getByRole("combobox").click();
+    const search = this.page.getByPlaceholder(/^Search /).last();
+    await search.fill(recordName);
+    const option = this.page.getByRole("option").filter({ hasText: recordName }).first();
+    await option.waitFor({ state: "visible", timeout: 10000 });
+    await option.click();
   }
 
   /**
