@@ -288,6 +288,7 @@ type runtimeConfig struct {
 	forwardAcceptedCredentialOverridesAuth bool
 	credentialOrigins                      []string
 	requirePublicTarget                    bool
+	callerHeaders                          *callerHeaderPolicy
 }
 
 func upstreamCredentialID(agentName, phase string) string {
@@ -304,6 +305,7 @@ func runtimeConfigFromRegistration(reg schemas.AgentRegistration) runtimeConfig 
 		forwardAcceptedCredentialOverridesAuth: reg.ForwardAcceptedCredentialOverridesAuth,
 		credentialOrigins:                      slices.Clone(reg.CredentialOrigins),
 		requirePublicTarget:                    reg.RequirePublicTarget,
+		callerHeaders:                          newCallerHeaderPolicy(reg.AllowedCallerHeaders, reg.DeniedCallerHeaders),
 	}
 }
 
@@ -427,6 +429,9 @@ type CreateRequest struct {
 	RuntimeAuth                            *schemas.UpstreamAuth `json:"runtime_auth,omitempty"`
 	VirtualKeyIDs                          []string              `json:"virtual_key_ids,omitempty"`
 	CredentialOrigins                      []string              `json:"credential_origins,omitempty"`
+	// AllowedCallerHeaders defaults to ["*"] when omitted; an explicit [] forwards no caller headers.
+	AllowedCallerHeaders schemas.WhiteList `json:"allowed_caller_headers"`
+	DeniedCallerHeaders  schemas.BlackList `json:"denied_caller_headers,omitempty"`
 }
 
 type InspectRequest struct {
@@ -496,7 +501,9 @@ type InspectResponse struct {
 // UpdateRequest replaces a registration wholesale. A missing agent card URL and Enabled are
 // pointers so the handler can reject a partial body outright rather than silently
 // clearing fields, and a submitted credential whose secret is the masked
-// placeholder preserves the stored secret instead of overwriting it.
+// placeholder preserves the stored secret instead of overwriting it. The caller
+// header lists are the exception to the wholesale replacement: an omitted list
+// keeps its stored value, as MCP's allowed_extra_headers does.
 type UpdateRequest struct {
 	AgentCardURL                           *string               `json:"agent_card_url"`
 	Enabled                                *bool                 `json:"enabled"`
@@ -507,6 +514,8 @@ type UpdateRequest struct {
 	RuntimeAuth                            *schemas.UpstreamAuth `json:"runtime_auth,omitempty"`
 	VirtualKeyIDs                          []string              `json:"virtual_key_ids,omitempty"`
 	CredentialOrigins                      []string              `json:"credential_origins,omitempty"`
+	AllowedCallerHeaders                   *schemas.WhiteList    `json:"allowed_caller_headers,omitempty"`
+	DeniedCallerHeaders                    *schemas.BlackList    `json:"denied_caller_headers,omitempty"`
 }
 
 // ManagerConfig configures optional Manager behavior.
@@ -824,7 +833,14 @@ func (m *Manager) Update(ctx context.Context, name string, req UpdateRequest) (s
 	if err != nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 	}
-	reg, err := normalize(CreateRequest{Name: name, AgentCardURL: *req.AgentCardURL, Enabled: req.Enabled, AllowByDefault: req.AllowByDefault, ForwardAcceptedCredential: req.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: req.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: discoveryAuth, RuntimeAuth: runtimeAuth, VirtualKeyIDs: req.VirtualKeyIDs, CredentialOrigins: req.CredentialOrigins})
+	allowedCallerHeaders, deniedCallerHeaders := existing.AllowedCallerHeaders, existing.DeniedCallerHeaders
+	if req.AllowedCallerHeaders != nil {
+		allowedCallerHeaders = *req.AllowedCallerHeaders
+	}
+	if req.DeniedCallerHeaders != nil {
+		deniedCallerHeaders = *req.DeniedCallerHeaders
+	}
+	reg, err := normalize(CreateRequest{Name: name, AgentCardURL: *req.AgentCardURL, Enabled: req.Enabled, AllowByDefault: req.AllowByDefault, ForwardAcceptedCredential: req.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: req.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: discoveryAuth, RuntimeAuth: runtimeAuth, VirtualKeyIDs: req.VirtualKeyIDs, CredentialOrigins: req.CredentialOrigins, AllowedCallerHeaders: allowedCallerHeaders, DeniedCallerHeaders: deniedCallerHeaders})
 	if err != nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 	}
@@ -1284,6 +1300,7 @@ func (m *Manager) buildGeneration(ctx context.Context, config runtimeConfig) (*c
 	if err != nil {
 		return nil, fmt.Errorf("configure upstream HTTP client: %w", err)
 	}
+	httpClient.Transport.(*credentialTransport).callerHeaders = config.callerHeaders.liftedOnly()
 	interfaces := make([]*a2a.AgentInterface, 0, len(card.SupportedInterfaces))
 	for _, iface := range card.SupportedInterfaces {
 		if isStrictV1Interface(iface, config.agentCardURL) {
@@ -2192,8 +2209,15 @@ func normalize(req CreateRequest) (schemas.AgentRegistration, error) {
 	if err != nil {
 		return schemas.AgentRegistration{}, err
 	}
+	allowedCallerHeaders := req.AllowedCallerHeaders
+	if allowedCallerHeaders == nil {
+		allowedCallerHeaders = schemas.WhiteList{"*"}
+	}
+	if err := ValidateCallerHeaderLists(allowedCallerHeaders, req.DeniedCallerHeaders); err != nil {
+		return schemas.AgentRegistration{}, err
+	}
 	now := time.Now().UTC()
-	return schemas.AgentRegistration{CredentialOrigins: origins, Name: name, AgentCardURL: req.AgentCardURL, Enabled: enabled, AllowByDefault: req.AllowByDefault, ForwardAcceptedCredential: req.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: req.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: req.DiscoveryAuth, RuntimeAuth: req.RuntimeAuth, VirtualKeyIDs: ids, CreatedAt: now, UpdatedAt: now}, nil
+	return schemas.AgentRegistration{CredentialOrigins: origins, AllowedCallerHeaders: slices.Clone(allowedCallerHeaders), DeniedCallerHeaders: slices.Clone(req.DeniedCallerHeaders), Name: name, AgentCardURL: req.AgentCardURL, Enabled: enabled, AllowByDefault: req.AllowByDefault, ForwardAcceptedCredential: req.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: req.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: req.DiscoveryAuth, RuntimeAuth: req.RuntimeAuth, VirtualKeyIDs: ids, CreatedAt: now, UpdatedAt: now}, nil
 }
 
 func validateUpstreamAuth(auth *schemas.UpstreamAuth) error {
@@ -2220,7 +2244,7 @@ func validateUpstreamAuth(auth *schemas.UpstreamAuth) error {
 	}
 	for name, value := range auth.Headers {
 		canonical := http.CanonicalHeaderKey(name)
-		if strings.TrimSpace(name) == "" || value.GetValue() == "" || (blockedUpstreamHeader(canonical, nil) && !strings.EqualFold(canonical, "x-bf-vk")) {
+		if strings.TrimSpace(name) == "" || value.GetValue() == "" || hopByHopHeader(canonical, nil) || globalDeniedCallerHeader(canonical) {
 			return errors.New("upstream auth headers require a non-empty, forwardable name and value")
 		}
 	}
@@ -2255,6 +2279,8 @@ type credentialTransport struct {
 	policyValid   func() bool
 	allowedOrigin func(*url.URL) bool
 	acceptAny2xx  bool // only set by fetchOAuthAccessToken; A2A clients keep 200-only
+	// callerHeaders lifts the globally denied headers the agent's allowlist names.
+	callerHeaders *callerHeaderPolicy
 }
 
 func (t *credentialTransport) acceptsStatus(code int) bool {
@@ -2283,7 +2309,7 @@ func (t *credentialTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	if values := req.Header.Values("x-bf-vk"); len(values) > 0 {
 		managed[http.CanonicalHeaderKey("x-bf-vk")] = slices.Clone(values)
 	}
-	clone.Header = sanitizeUpstreamHeaders(req.Header, managed)
+	clone.Header = sanitizeUpstreamHeaders(req.Header, managed, t.callerHeaders)
 	capture := schemas.GetA2ARawCapture(clone.Context())
 	if capture != nil {
 		capture.Reset()
@@ -2379,13 +2405,14 @@ func wrapJSONStreamError(req *http.Request, resp *http.Response) {
 	resp.Body = io.NopCloser(bytes.NewReader(framed))
 }
 
-// sanitizeUpstreamHeaders builds the header set sent upstream. It copies
-// forwardable headers, drops hop-by-hop headers (including those named by the
-// request's own Connection tokens) plus Bifrost identity, cookies, and proxy
-// credentials, and finally applies the gateway-managed credentials last so they
-// win over anything the downstream client supplied. Authorization credentials get
+// sanitizeUpstreamHeaders builds the header set sent upstream. It copies the
+// source headers the agent's caller header policy forwards, always dropping
+// hop-by-hop headers (including those named by the request's own Connection
+// tokens) and Bifrost's governance credential, and finally applies the
+// gateway-managed credentials last so they win over anything the downstream
+// client supplied and no list can remove them. Authorization credentials get
 // configured scheme prefix.
-func sanitizeUpstreamHeaders(source, managed http.Header) http.Header {
+func sanitizeUpstreamHeaders(source, managed http.Header, policy *callerHeaderPolicy) http.Header {
 	result := make(http.Header)
 	connectionTokens := map[string]bool{}
 	for _, value := range source.Values("Connection") {
@@ -2395,7 +2422,7 @@ func sanitizeUpstreamHeaders(source, managed http.Header) http.Header {
 	}
 	for key, values := range source {
 		canonical := http.CanonicalHeaderKey(key)
-		if blockedUpstreamHeader(canonical, connectionTokens) {
+		if hopByHopHeader(canonical, connectionTokens) || strings.EqualFold(canonical, "x-bf-vk") || !policy.forwards(canonical) {
 			continue
 		}
 		result[canonical] = slices.Clone(values)
@@ -2404,23 +2431,6 @@ func sanitizeUpstreamHeaders(source, managed http.Header) http.Header {
 		result[http.CanonicalHeaderKey(key)] = slices.Clone(values)
 	}
 	return result
-}
-
-// blockedUpstreamHeader reports headers that must not reach the upstream agent:
-// Bifrost's own governance credential, cookies, proxy credentials, and hop-by-hop
-// headers, which belong to the downstream connection rather than the upstream one.
-// The downstream A2A-Version copy is dropped in upstreamContext, not here: this
-// predicate also runs on the final SDK-built request (credentialTransport), where
-// the only A2A-Version left is the gateway's own version stamp and must survive.
-func blockedUpstreamHeader(header string, connectionTokens map[string]bool) bool {
-	if connectionTokens[header] || strings.EqualFold(header, "x-bf-vk") || strings.EqualFold(header, "Cookie") || strings.EqualFold(header, "Proxy-Authorization") {
-		return true
-	}
-	switch header {
-	case "Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Connection", "Te", "Trailer", "Transfer-Encoding", "Upgrade":
-		return true
-	}
-	return false
 }
 
 // MaxGRPCAgentNameLength is the longest agent name that can be served over the
@@ -2664,7 +2674,7 @@ func (h *proxyRequestHandler) upstreamContext(ctx context.Context) (context.Cont
 		return nil, err
 	}
 	headers = withAcceptedCredential(bifrostCtx, headers, h.config.forwardAcceptedCredential, h.config.forwardAcceptedCredentialOverridesAuth)
-	return a2aclient.AttachServiceParams(ctx, a2aclient.ServiceParams(upstreamServiceParams(ctx, headers))), nil
+	return a2aclient.AttachServiceParams(ctx, a2aclient.ServiceParams(upstreamServiceParams(ctx, headers, h.config.callerHeaders))), nil
 }
 
 func withAcceptedCredential(ctx context.Context, headers http.Header, enabled, overrideConfigured bool) http.Header {
@@ -2679,8 +2689,8 @@ func withAcceptedCredential(ctx context.Context, headers http.Header, enabled, o
 }
 
 // upstreamServiceParams builds the sanitized header set forwarded upstream from
-// the inbound call's service params.
-func upstreamServiceParams(ctx context.Context, managed http.Header) http.Header {
+// the inbound call's service params, applying the agent's caller header policy.
+func upstreamServiceParams(ctx context.Context, managed http.Header, policy *callerHeaderPolicy) http.Header {
 	requestHeaders := http.Header{}
 	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok && callCtx.ServiceParams() != nil {
 		for key, values := range callCtx.ServiceParams().List() {
@@ -2693,7 +2703,7 @@ func upstreamServiceParams(ctx context.Context, managed http.Header) http.Header
 	// an agent without streaming support makes the server emit SSE to a JSON
 	// decoder.
 	requestHeaders.Del("Accept")
-	return sanitizeUpstreamHeaders(requestHeaders, managed)
+	return sanitizeUpstreamHeaders(requestHeaders, managed, policy)
 }
 
 func provesNoDelivery(err error) bool {

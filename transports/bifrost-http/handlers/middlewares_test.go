@@ -2161,6 +2161,30 @@ func TestHTTPRequestHeaderRoundTripPreservesRepeatedHeaders(t *testing.T) {
 	assert.Equal(t, "first, second", roundTripReq.Headers["X-Repeated-Header"])
 }
 
+func TestHTTPRequestHeaderRoundTripKeepsCookieOnce(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetRequestURI("/v1/chat/completions")
+	ctx.Request.Header.Set(fasthttp.HeaderCookie, "a=1; b=2")
+	original := string(ctx.Request.Header.Peek(fasthttp.HeaderCookie))
+
+	// The headers are written back once per transport plugin phase.
+	for range 2 {
+		req := schemas.AcquireHTTPRequest()
+		fasthttpToHTTPRequest(ctx, req)
+		assert.True(t, applyHTTPRequestToCtx(ctx, req))
+		schemas.ReleaseHTTPRequest(req)
+	}
+
+	assert.Equal(t, original, string(ctx.Request.Header.Peek(fasthttp.HeaderCookie)))
+	var values []string
+	for key, value := range ctx.Request.Header.All() {
+		if strings.EqualFold(string(key), fasthttp.HeaderCookie) {
+			values = append(values, string(value))
+		}
+	}
+	assert.Equal(t, []string{original}, values)
+}
+
 func TestHTTPRequestHeaderRoundTripHandlesCombinedHeaderCaseChange(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Add("X-Repeated-Header", "first")

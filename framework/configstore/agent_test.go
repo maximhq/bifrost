@@ -325,3 +325,61 @@ func TestAgentRegistrationReadsHonorQueryScope(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, registrations, 2, "an unscoped read sees every agent")
 }
+
+// The caller header lists round-trip through create and update, an explicit
+// empty allowlist stays empty, and rows without the columns set read as the
+// defaults.
+func TestAgentCallerHeaderListsPersistence(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	reg := &schemas.AgentRegistration{Name: "caller-headers", AgentCardURL: "https://cards.example.com", Enabled: true, AllowedCallerHeaders: schemas.WhiteList{"x-tenant", "regex:^x-trace-.*$"}, DeniedCallerHeaders: schemas.BlackList{"authorization"}}
+	require.NoError(t, store.CreateAgentRegistration(ctx, reg))
+	got, err := store.GetAgentRegistration(ctx, reg.Name)
+	require.NoError(t, err)
+	require.Equal(t, reg.AllowedCallerHeaders, got.AllowedCallerHeaders)
+	require.Equal(t, reg.DeniedCallerHeaders, got.DeniedCallerHeaders)
+
+	got.AllowedCallerHeaders = schemas.WhiteList{}
+	got.DeniedCallerHeaders = nil
+	require.NoError(t, store.UpdateAgentRegistration(ctx, got))
+	reloaded, err := store.GetAgentRegistration(ctx, reg.Name)
+	require.NoError(t, err)
+	require.NotNil(t, reloaded.AllowedCallerHeaders)
+	require.Empty(t, reloaded.AllowedCallerHeaders, "an explicit empty allowlist is not read back as the default")
+	require.Empty(t, reloaded.DeniedCallerHeaders)
+
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "legacy", AgentCardURL: "https://cards.example.com"}))
+	legacy, err := store.GetAgentRegistration(ctx, "legacy")
+	require.NoError(t, err)
+	require.Equal(t, schemas.WhiteList{"*"}, legacy.AllowedCallerHeaders, "a NULL allowlist reads as the default")
+	require.Empty(t, legacy.DeniedCallerHeaders)
+}
+
+// The default caller header lists leave the hash unchanged, so an upgrade does
+// not re-sync config.json agents; any other list changes it.
+func TestAgentCallerHeaderListsHash(t *testing.T) {
+	reg := &schemas.AgentRegistration{Name: "hash-lists", AgentCardURL: "https://cards.example.com"}
+	legacy, err := GenerateAgentRegistrationHash(reg)
+	require.NoError(t, err)
+	reg.AllowedCallerHeaders = schemas.WhiteList{"*"}
+	defaults, err := GenerateAgentRegistrationHash(reg)
+	require.NoError(t, err)
+	require.Equal(t, legacy, defaults)
+
+	hashes := map[string]bool{legacy: true}
+	for _, lists := range []struct {
+		allowed schemas.WhiteList
+		denied  schemas.BlackList
+	}{
+		{allowed: schemas.WhiteList{}},
+		{allowed: schemas.WhiteList{"a,b"}},
+		{allowed: schemas.WhiteList{"a", "b"}},
+		{allowed: schemas.WhiteList{"*"}, denied: schemas.BlackList{"a"}},
+	} {
+		reg.AllowedCallerHeaders, reg.DeniedCallerHeaders = lists.allowed, lists.denied
+		hash, err := GenerateAgentRegistrationHash(reg)
+		require.NoError(t, err)
+		require.False(t, hashes[hash], "lists %v / %v hash like another configuration", lists.allowed, lists.denied)
+		hashes[hash] = true
+	}
+}
