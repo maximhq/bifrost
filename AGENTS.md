@@ -957,6 +957,9 @@ Systematically address unresolved PR review comments. Uses GraphQL to get unreso
 5. Run `make run-e2e FLOW=<feature>` to verify
 6. If E2E tests break, use `/e2e-test sync` to update them
 
+### Keep the reference docs in step with the code
+- The Go SDK guide (`docs/quickstart/go-sdk/setting-up.mdx`) implements every `schemas.Account` method and states how many there are; a method added to or removed from the interface changes both, and the other Go SDK pages that implement the account follow
+
 ---
 
 ## Key Files Quick Reference
