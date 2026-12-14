@@ -626,6 +626,11 @@ bifrost:
   #     - name: "anthropic-key"
   #       value: "sk-ant-..."
   #       weight: 1
+  #       aliases:
+  #         sonnet-fixed-budget:
+  #           model_id: "claude-sonnet-4-6"
+  #           model_name: "claude-sonnet-4-6"
+  #           # force_fixed_budget_thinking: true  # keep thinking {type: enabled, budget_tokens} on adaptive-capable models (ignored on adaptive-only ones)
   #
   # # Baseten example: Model APIs by default; an alias with deployment_url sends that model to a
   # # dedicated deployment's OpenAI-compatible base URL instead (must be https)

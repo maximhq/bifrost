@@ -392358,6 +392358,1229 @@
           ]
         }
       ]
+    },
+    {
+      "name": "476. Alias force_fixed_budget_thinking keeps budget_tokens thinking on adaptive-capable models (fixed budget thinking) (#6084 / PR #6085)",
+      "description": "Issue #6084 / PR #6085. A key alias whose model_name (or model_id) resolves to a canonical Claude model that takes adaptive thinking (Sonnet 4.6, Opus 4.6) switched reasoning-effort requests from thinking {type: enabled, budget_tokens} to thinking {type: adaptive} + output_config.effort as soon as the canonical model became resolvable, even when the alias only set model_name for pricing or Bedrock cachePoint gating. Adaptive thinking drops the budget_tokens cap callers had tuned against. The PR adds the per-alias force_fixed_budget_thinking flag (AliasConfig.ForceFixedBudgetThinking) read by schemas.ShouldUseAdaptiveThinking at the four reasoning-effort call sites: anthropic chat.go and responses.go, bedrock utils.go (chat) and responses.go. With the flag true the converters send budget_tokens thinking and no output_config; without it they keep adaptive thinking; on adaptive-only models (Opus 4.7+, Sonnet 5+, Fable/Mythos), which reject budget_tokens, the flag is ignored. Each subfolder adds its own weight-0 key with the aliases, pins it with x-bf-api-key, covers Chat and Responses for override true / unset / adaptive-only with override true, asserts on the outbound body in extra_fields.raw_request, and deletes the key afterwards. The subfolders are [SERIAL] because they add a key to a shared provider, and are split per provider so PROVIDER=bedrock does not pull in the Anthropic setup. Run with FEATURE=\"fixed budget thinking\".",
+      "item": [
+        {
+          "name": "476.1 Anthropic key aliases (fixed budget thinking) [SERIAL]",
+          "description": "Direct Anthropic half of folder 476. The setup adds an Anthropic key on the profile's credential, weight 0 so rotation never picks it, with three aliases: harness-ffbt-sonnet46-forced and harness-ffbt-sonnet46-unset both map to claude-sonnet-4-6 (model_name claude-sonnet-4-6), the first with force_fixed_budget_thinking true and the second without it; harness-ffbt-sonnet5-forced maps to the adaptive-only claude-sonnet-5 with force_fixed_budget_thinking true. Every case pins the key with x-bf-api-key, sends reasoning effort low with a 2048-token output cap and reads the outbound Messages body from extra_fields.raw_request (x-bf-send-back-raw-request). On /v1/chat/completions (ToAnthropicChatRequest) and /v1/responses (ToAnthropicResponsesRequest): the forced Sonnet 4.6 alias sends thinking {type: enabled, budget_tokens in [1024, 2048)} and no output_config; the unset alias sends thinking {type: adaptive} with output_config.effort low; the forced Sonnet 5 alias still sends adaptive thinking with output_config.effort. The setup also asserts the provider keys API keeps the flag on the aliases that set it. The cleanup deletes the key. Red before PR #6085: the forced alias sends adaptive thinking (and the flag is not kept on the key). Green after.",
+          "item": [
+            {
+              "name": "anthropic fixed budget thinking setup: add a key with claude-sonnet-4-6 aliases (force_fixed_budget_thinking true and unset) and a claude-sonnet-5 alias (true) - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// The run id keeps parallel runs against one server from colliding on the key name.",
+                      "// The key id is chosen before the create, so cleanup can delete a key whose create response was lost.",
+                      "pm.collectionVariables.unset('ffbtAnthropicKeyReady');",
+                      "function startFresh() {",
+                      "  pm.collectionVariables.set('ffbtAnthropicKeyId', pm.variables.replaceIn('{{$guid}}'));",
+                      "  pm.collectionVariables.set('ffbtAnthropicKeyName', 'harness-ffbt-anthropic-key-run-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));",
+                      "}",
+                      "// A key a previous run failed to delete is retained; delete it before this run replaces it.",
+                      "var staleId = pm.collectionVariables.get('ffbtAnthropicKeyId');",
+                      "if (!staleId) {",
+                      "  startFresh();",
+                      "} else {",
+                      "  var headers = {};",
+                      "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "  if (managementToken) { headers.Authorization = 'Bearer ' + managementToken; }",
+                      "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/providers/anthropic/keys/' + staleId, method: 'DELETE', header: headers}, function (err, response) {",
+                      "    var deleted = !err && (response.code === 200 || response.code === 404);",
+                      "    pm.test('anthropic fixed budget thinking: the retained key from an earlier run is deleted', function () {",
+                      "      pm.expect(err, 'stale key ' + staleId + ' delete errored: ' + err).to.equal(null);",
+                      "      pm.expect([200, 404], 'stale key ' + staleId + ' not deleted: ' + (response && response.text())).to.include(response.code);",
+                      "    });",
+                      "    if (deleted) { startFresh(); return; }",
+                      "    pm.collectionVariables.unset('ffbtAnthropicKeyName');",
+                      "    pm.execution.skipRequest();",
+                      "  });",
+                      "}"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('anthropic fixed budget thinking: key added', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var key = {};",
+                      "try { key = pm.response.json() || {}; } catch (e) { key = {}; }",
+                      "pm.test('anthropic fixed budget thinking: the key keeps the id sent', function () {",
+                      "  pm.expect(key.id, 'unexpected id: ' + pm.response.text()).to.equal(pm.collectionVariables.get('ffbtAnthropicKeyId'));",
+                      "});",
+                      "pm.test('anthropic fixed budget thinking: force_fixed_budget_thinking is kept on the aliases that set it and absent on the one that does not', function () {",
+                      "  var aliases = key.aliases || {};",
+                      "  pm.expect((aliases['harness-ffbt-sonnet46-forced'] || {}).force_fixed_budget_thinking, 'forced alias lost the flag: ' + pm.response.text()).to.equal(true);",
+                      "  pm.expect((aliases['harness-ffbt-sonnet5-forced'] || {}).force_fixed_budget_thinking, 'adaptive-only alias lost the flag: ' + pm.response.text()).to.equal(true);",
+                      "  pm.expect(aliases['harness-ffbt-sonnet46-unset'], 'unset alias missing: ' + pm.response.text()).to.be.an('object');",
+                      "  pm.expect(aliases['harness-ffbt-sonnet46-unset'], 'unset alias gained the flag: ' + pm.response.text()).to.not.have.property('force_fixed_budget_thinking');",
+                      "});",
+                      "if (pm.response.code === 200) { pm.collectionVariables.set('ffbtAnthropicKeyReady', '1'); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\"id\":\"{{ffbtAnthropicKeyId}}\",\"name\":\"{{ffbtAnthropicKeyName}}\",\"value\":\"env.ANTHROPIC_API_KEY\",\"models\":[\"*\"],\"weight\":0,\"aliases\":{\"harness-ffbt-sonnet46-forced\":{\"model_id\":\"claude-sonnet-4-6\",\"model_name\":\"claude-sonnet-4-6\",\"force_fixed_budget_thinking\":true},\"harness-ffbt-sonnet46-unset\":{\"model_id\":\"claude-sonnet-4-6\",\"model_name\":\"claude-sonnet-4-6\"},\"harness-ffbt-sonnet5-forced\":{\"model_id\":\"claude-sonnet-5\",\"model_name\":\"claude-sonnet-5\",\"force_fixed_budget_thinking\":true}}}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/api/providers/anthropic/keys"
+              }
+            },
+            {
+              "name": "anthropic/harness-ffbt-sonnet46-forced (claude-sonnet-4-6) /v1/chat/completions force_fixed_budget_thinking true: reasoning effort becomes thinking enabled with budget_tokens and no output_config - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ffbtAnthropicKeyName') || !pm.collectionVariables.get('ffbtAnthropicKeyReady')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('anthropic fixed budget thinking: /v1/chat/completions on the forced claude-sonnet-4-6 alias is served', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var raw = (body.extra_fields || {}).raw_request;",
+                      "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                      "pm.test('anthropic fixed budget thinking: /v1/chat/completions on the forced claude-sonnet-4-6 alias answers with a message', function () {",
+                      "  var choice = (body.choices || [])[0] || {};",
+                      "  pm.expect(choice.message, 'no message: ' + pm.response.text()).to.be.an('object');",
+                      "});",
+                      "pm.test('anthropic fixed budget thinking: /v1/chat/completions on the forced claude-sonnet-4-6 alias sends thinking enabled with budget_tokens and no output_config', function () {",
+                      "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text()).to.be.an('object');",
+                      "  pm.expect(raw.model, 'the alias did not resolve to its model_id: ' + JSON.stringify(raw)).to.equal('claude-sonnet-4-6');",
+                      "  var fields = raw || {};",
+                      "  var thinking = fields.thinking;",
+                      "  pm.expect(thinking, 'thinking missing on the wire: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(thinking.type, 'force_fixed_budget_thinking must pin the budget_tokens shape on a model that also takes adaptive thinking: ' + JSON.stringify(thinking)).to.equal('enabled');",
+                      "  pm.expect(thinking.budget_tokens, 'budget_tokens missing or outside [1024, max_tokens): ' + JSON.stringify(thinking)).to.be.a('number').that.is.within(1024, 2047);",
+                      "  pm.expect(fields, 'output_config must not ride with budget_tokens thinking: ' + JSON.stringify(fields.output_config)).to.not.have.property('output_config');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-api-key",
+                    "value": "{{ffbtAnthropicKeyName}}"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"anthropic/harness-ffbt-sonnet46-forced\",\n  \"max_completion_tokens\": 2048,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/v1/chat/completions"
+              }
+            },
+            {
+              "name": "anthropic/harness-ffbt-sonnet46-unset (claude-sonnet-4-6) /v1/chat/completions force_fixed_budget_thinking unset: reasoning effort stays adaptive thinking with output_config.effort - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ffbtAnthropicKeyName') || !pm.collectionVariables.get('ffbtAnthropicKeyReady')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('anthropic fixed budget thinking: /v1/chat/completions on the claude-sonnet-4-6 alias without the flag is served', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var raw = (body.extra_fields || {}).raw_request;",
+                      "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                      "pm.test('anthropic fixed budget thinking: /v1/chat/completions on the claude-sonnet-4-6 alias without the flag answers with a message', function () {",
+                      "  var choice = (body.choices || [])[0] || {};",
+                      "  pm.expect(choice.message, 'no message: ' + pm.response.text()).to.be.an('object');",
+                      "});",
+                      "pm.test('anthropic fixed budget thinking: /v1/chat/completions on the claude-sonnet-4-6 alias without the flag sends adaptive thinking with output_config.effort and no budget_tokens', function () {",
+                      "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text()).to.be.an('object');",
+                      "  pm.expect(raw.model, 'the alias did not resolve to its model_id: ' + JSON.stringify(raw)).to.equal('claude-sonnet-4-6');",
+                      "  var fields = raw || {};",
+                      "  var thinking = fields.thinking;",
+                      "  pm.expect(thinking, 'thinking missing on the wire: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(thinking.type, 'an alias without force_fixed_budget_thinking keeps adaptive thinking: ' + JSON.stringify(thinking)).to.equal('adaptive');",
+                      "  pm.expect(thinking, 'adaptive thinking carries no budget_tokens: ' + JSON.stringify(thinking)).to.not.have.property('budget_tokens');",
+                      "  pm.expect(fields.output_config, 'output_config missing with adaptive thinking: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(fields.output_config.effort, 'the caller effort must reach output_config.effort: ' + JSON.stringify(fields.output_config)).to.equal('low');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-api-key",
+                    "value": "{{ffbtAnthropicKeyName}}"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"anthropic/harness-ffbt-sonnet46-unset\",\n  \"max_completion_tokens\": 2048,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/v1/chat/completions"
+              }
+            },
+            {
+              "name": "anthropic/harness-ffbt-sonnet5-forced (claude-sonnet-5) /v1/chat/completions force_fixed_budget_thinking true on an adaptive-only model: the override is ignored and thinking stays adaptive with output_config.effort - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ffbtAnthropicKeyName') || !pm.collectionVariables.get('ffbtAnthropicKeyReady')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('anthropic fixed budget thinking: /v1/chat/completions on the forced adaptive-only claude-sonnet-5 alias is served', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var raw = (body.extra_fields || {}).raw_request;",
+                      "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                      "pm.test('anthropic fixed budget thinking: /v1/chat/completions on the forced adaptive-only claude-sonnet-5 alias answers with a message', function () {",
+                      "  var choice = (body.choices || [])[0] || {};",
+                      "  pm.expect(choice.message, 'no message: ' + pm.response.text()).to.be.an('object');",
+                      "});",
+                      "pm.test('anthropic fixed budget thinking: /v1/chat/completions on the forced adaptive-only claude-sonnet-5 alias sends adaptive thinking with output_config.effort and no budget_tokens', function () {",
+                      "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text()).to.be.an('object');",
+                      "  pm.expect(raw.model, 'the alias did not resolve to its model_id: ' + JSON.stringify(raw)).to.equal('claude-sonnet-5');",
+                      "  var fields = raw || {};",
+                      "  var thinking = fields.thinking;",
+                      "  pm.expect(thinking, 'thinking missing on the wire: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(thinking.type, 'adaptive-only models reject budget_tokens, so the override is ignored: ' + JSON.stringify(thinking)).to.equal('adaptive');",
+                      "  pm.expect(thinking, 'adaptive thinking carries no budget_tokens: ' + JSON.stringify(thinking)).to.not.have.property('budget_tokens');",
+                      "  pm.expect(fields.output_config, 'output_config missing with adaptive thinking: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(fields.output_config.effort, 'the caller effort must reach output_config.effort: ' + JSON.stringify(fields.output_config)).to.equal('low');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-api-key",
+                    "value": "{{ffbtAnthropicKeyName}}"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"anthropic/harness-ffbt-sonnet5-forced\",\n  \"max_completion_tokens\": 2048,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/v1/chat/completions"
+              }
+            },
+            {
+              "name": "anthropic/harness-ffbt-sonnet46-forced (claude-sonnet-4-6) /v1/responses force_fixed_budget_thinking true: reasoning effort becomes thinking enabled with budget_tokens and no output_config - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ffbtAnthropicKeyName') || !pm.collectionVariables.get('ffbtAnthropicKeyReady')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('anthropic fixed budget thinking: /v1/responses on the forced claude-sonnet-4-6 alias is served', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var raw = (body.extra_fields || {}).raw_request;",
+                      "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                      "pm.test('anthropic fixed budget thinking: /v1/responses on the forced claude-sonnet-4-6 alias answers with output', function () {",
+                      "  pm.expect(body.output, 'no output: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                      "});",
+                      "pm.test('anthropic fixed budget thinking: /v1/responses on the forced claude-sonnet-4-6 alias sends thinking enabled with budget_tokens and no output_config', function () {",
+                      "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text()).to.be.an('object');",
+                      "  pm.expect(raw.model, 'the alias did not resolve to its model_id: ' + JSON.stringify(raw)).to.equal('claude-sonnet-4-6');",
+                      "  var fields = raw || {};",
+                      "  var thinking = fields.thinking;",
+                      "  pm.expect(thinking, 'thinking missing on the wire: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(thinking.type, 'force_fixed_budget_thinking must pin the budget_tokens shape on a model that also takes adaptive thinking: ' + JSON.stringify(thinking)).to.equal('enabled');",
+                      "  pm.expect(thinking.budget_tokens, 'budget_tokens missing or outside [1024, max_tokens): ' + JSON.stringify(thinking)).to.be.a('number').that.is.within(1024, 2047);",
+                      "  pm.expect(fields, 'output_config must not ride with budget_tokens thinking: ' + JSON.stringify(fields.output_config)).to.not.have.property('output_config');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-api-key",
+                    "value": "{{ffbtAnthropicKeyName}}"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"anthropic/harness-ffbt-sonnet46-forced\",\n  \"max_output_tokens\": 2048,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/v1/responses"
+              }
+            },
+            {
+              "name": "anthropic/harness-ffbt-sonnet46-unset (claude-sonnet-4-6) /v1/responses force_fixed_budget_thinking unset: reasoning effort stays adaptive thinking with output_config.effort - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ffbtAnthropicKeyName') || !pm.collectionVariables.get('ffbtAnthropicKeyReady')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('anthropic fixed budget thinking: /v1/responses on the claude-sonnet-4-6 alias without the flag is served', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var raw = (body.extra_fields || {}).raw_request;",
+                      "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                      "pm.test('anthropic fixed budget thinking: /v1/responses on the claude-sonnet-4-6 alias without the flag answers with output', function () {",
+                      "  pm.expect(body.output, 'no output: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                      "});",
+                      "pm.test('anthropic fixed budget thinking: /v1/responses on the claude-sonnet-4-6 alias without the flag sends adaptive thinking with output_config.effort and no budget_tokens', function () {",
+                      "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text()).to.be.an('object');",
+                      "  pm.expect(raw.model, 'the alias did not resolve to its model_id: ' + JSON.stringify(raw)).to.equal('claude-sonnet-4-6');",
+                      "  var fields = raw || {};",
+                      "  var thinking = fields.thinking;",
+                      "  pm.expect(thinking, 'thinking missing on the wire: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(thinking.type, 'an alias without force_fixed_budget_thinking keeps adaptive thinking: ' + JSON.stringify(thinking)).to.equal('adaptive');",
+                      "  pm.expect(thinking, 'adaptive thinking carries no budget_tokens: ' + JSON.stringify(thinking)).to.not.have.property('budget_tokens');",
+                      "  pm.expect(fields.output_config, 'output_config missing with adaptive thinking: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(fields.output_config.effort, 'the caller effort must reach output_config.effort: ' + JSON.stringify(fields.output_config)).to.equal('low');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-api-key",
+                    "value": "{{ffbtAnthropicKeyName}}"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"anthropic/harness-ffbt-sonnet46-unset\",\n  \"max_output_tokens\": 2048,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/v1/responses"
+              }
+            },
+            {
+              "name": "anthropic/harness-ffbt-sonnet5-forced (claude-sonnet-5) /v1/responses force_fixed_budget_thinking true on an adaptive-only model: the override is ignored and thinking stays adaptive with output_config.effort - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ffbtAnthropicKeyName') || !pm.collectionVariables.get('ffbtAnthropicKeyReady')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('anthropic fixed budget thinking: /v1/responses on the forced adaptive-only claude-sonnet-5 alias is served', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var raw = (body.extra_fields || {}).raw_request;",
+                      "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                      "pm.test('anthropic fixed budget thinking: /v1/responses on the forced adaptive-only claude-sonnet-5 alias answers with output', function () {",
+                      "  pm.expect(body.output, 'no output: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                      "});",
+                      "pm.test('anthropic fixed budget thinking: /v1/responses on the forced adaptive-only claude-sonnet-5 alias sends adaptive thinking with output_config.effort and no budget_tokens', function () {",
+                      "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text()).to.be.an('object');",
+                      "  pm.expect(raw.model, 'the alias did not resolve to its model_id: ' + JSON.stringify(raw)).to.equal('claude-sonnet-5');",
+                      "  var fields = raw || {};",
+                      "  var thinking = fields.thinking;",
+                      "  pm.expect(thinking, 'thinking missing on the wire: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(thinking.type, 'adaptive-only models reject budget_tokens, so the override is ignored: ' + JSON.stringify(thinking)).to.equal('adaptive');",
+                      "  pm.expect(thinking, 'adaptive thinking carries no budget_tokens: ' + JSON.stringify(thinking)).to.not.have.property('budget_tokens');",
+                      "  pm.expect(fields.output_config, 'output_config missing with adaptive thinking: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(fields.output_config.effort, 'the caller effort must reach output_config.effort: ' + JSON.stringify(fields.output_config)).to.equal('low');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-api-key",
+                    "value": "{{ffbtAnthropicKeyName}}"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"anthropic/harness-ffbt-sonnet5-forced\",\n  \"max_output_tokens\": 2048,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/v1/responses"
+              }
+            },
+            {
+              "name": "anthropic fixed budget thinking cleanup: delete the key - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// Nothing was created, so there is nothing to delete.",
+                      "if (!pm.collectionVariables.get('ffbtAnthropicKeyId')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('anthropic fixed budget thinking: deleted', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "// Keep the id when the key is still there, so the next run retries the delete.",
+                      "if (pm.response.code === 200 || pm.response.code === 404) {",
+                      "  pm.collectionVariables.unset('ffbtAnthropicKeyId');",
+                      "  pm.collectionVariables.unset('ffbtAnthropicKeyName');",
+                      "  pm.collectionVariables.unset('ffbtAnthropicKeyReady');",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": "{{baseUrl}}/api/providers/anthropic/keys/{{ffbtAnthropicKeyId}}"
+              }
+            }
+          ]
+        },
+        {
+          "name": "476.2 Bedrock key aliases (fixed budget thinking) [SERIAL]",
+          "description": "Bedrock half of folder 476. The setup adds a Bedrock key on the profile's AWS credentials (env.AWS_ACCESS_KEY_ID, env.AWS_SECRET_ACCESS_KEY, env.AWS_REGION), weight 0 so rotation never picks it, with three aliases: harness-ffbt-sonnet46-forced and harness-ffbt-sonnet46-unset both map to the global.anthropic.claude-sonnet-4-6 inference profile with model_name claude-sonnet-4-6 (the incident's shape: an alias whose canonical model_name is set for pricing or cachePoint gating), the first with force_fixed_budget_thinking true and the second without it; harness-ffbt-sonnet5-forced maps to the adaptive-only global.anthropic.claude-sonnet-5 (model_name claude-sonnet-5) with force_fixed_budget_thinking true. Every case pins the key with x-bf-api-key, sends reasoning effort low with a 2048-token output cap and reads the outbound Converse body from extra_fields.raw_request (x-bf-send-back-raw-request). On /v1/chat/completions (convertChatParameters) and /v1/responses (ToBedrockResponsesRequest): the forced Sonnet 4.6 alias sends additionalModelRequestFields.thinking {type: enabled, budget_tokens in [1024, 2048)} and no additionalModelRequestFields.output_config; the unset alias sends thinking {type: adaptive} with output_config.effort low; the forced Sonnet 5 alias still sends adaptive thinking with output_config.effort. On /v1/responses the forced Sonnet 4.6 alias also maps reasoning.summary to thinking.display on the budget_tokens path: summary none sends display omitted, summary auto sends display summarized, and no summary leaves display unset. The setup also asserts the provider keys API keeps the flag on the aliases that set it. The cleanup deletes the key. Red before PR #6085: the forced alias sends adaptive thinking (and the flag is not kept on the key). Green after.",
+          "item": [
+            {
+              "name": "bedrock fixed budget thinking setup: add a key with global.anthropic.claude-sonnet-4-6 aliases (force_fixed_budget_thinking true and unset) and a global.anthropic.claude-sonnet-5 alias (true) - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// The run id keeps parallel runs against one server from colliding on the key name.",
+                      "// The key id is chosen before the create, so cleanup can delete a key whose create response was lost.",
+                      "pm.collectionVariables.unset('ffbtBedrockKeyReady');",
+                      "function startFresh() {",
+                      "  pm.collectionVariables.set('ffbtBedrockKeyId', pm.variables.replaceIn('{{$guid}}'));",
+                      "  pm.collectionVariables.set('ffbtBedrockKeyName', 'harness-ffbt-bedrock-key-run-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));",
+                      "}",
+                      "// A key a previous run failed to delete is retained; delete it before this run replaces it.",
+                      "var staleId = pm.collectionVariables.get('ffbtBedrockKeyId');",
+                      "if (!staleId) {",
+                      "  startFresh();",
+                      "} else {",
+                      "  var headers = {};",
+                      "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "  if (managementToken) { headers.Authorization = 'Bearer ' + managementToken; }",
+                      "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/providers/bedrock/keys/' + staleId, method: 'DELETE', header: headers}, function (err, response) {",
+                      "    var deleted = !err && (response.code === 200 || response.code === 404);",
+                      "    pm.test('bedrock fixed budget thinking: the retained key from an earlier run is deleted', function () {",
+                      "      pm.expect(err, 'stale key ' + staleId + ' delete errored: ' + err).to.equal(null);",
+                      "      pm.expect([200, 404], 'stale key ' + staleId + ' not deleted: ' + (response && response.text())).to.include(response.code);",
+                      "    });",
+                      "    if (deleted) { startFresh(); return; }",
+                      "    pm.collectionVariables.unset('ffbtBedrockKeyName');",
+                      "    pm.execution.skipRequest();",
+                      "  });",
+                      "}"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('bedrock fixed budget thinking: key added', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var key = {};",
+                      "try { key = pm.response.json() || {}; } catch (e) { key = {}; }",
+                      "pm.test('bedrock fixed budget thinking: the key keeps the id sent', function () {",
+                      "  pm.expect(key.id, 'unexpected id: ' + pm.response.text()).to.equal(pm.collectionVariables.get('ffbtBedrockKeyId'));",
+                      "});",
+                      "pm.test('bedrock fixed budget thinking: force_fixed_budget_thinking is kept on the aliases that set it and absent on the one that does not', function () {",
+                      "  var aliases = key.aliases || {};",
+                      "  pm.expect((aliases['harness-ffbt-sonnet46-forced'] || {}).force_fixed_budget_thinking, 'forced alias lost the flag: ' + pm.response.text()).to.equal(true);",
+                      "  pm.expect((aliases['harness-ffbt-sonnet5-forced'] || {}).force_fixed_budget_thinking, 'adaptive-only alias lost the flag: ' + pm.response.text()).to.equal(true);",
+                      "  pm.expect(aliases['harness-ffbt-sonnet46-unset'], 'unset alias missing: ' + pm.response.text()).to.be.an('object');",
+                      "  pm.expect(aliases['harness-ffbt-sonnet46-unset'], 'unset alias gained the flag: ' + pm.response.text()).to.not.have.property('force_fixed_budget_thinking');",
+                      "});",
+                      "if (pm.response.code === 200) { pm.collectionVariables.set('ffbtBedrockKeyReady', '1'); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\"id\":\"{{ffbtBedrockKeyId}}\",\"name\":\"{{ffbtBedrockKeyName}}\",\"models\":[\"*\"],\"weight\":0,\"bedrock_key_config\":{\"access_key\":\"env.AWS_ACCESS_KEY_ID\",\"secret_key\":\"env.AWS_SECRET_ACCESS_KEY\",\"region\":\"env.AWS_REGION\"},\"aliases\":{\"harness-ffbt-sonnet46-forced\":{\"model_id\":\"global.anthropic.claude-sonnet-4-6\",\"model_name\":\"claude-sonnet-4-6\",\"force_fixed_budget_thinking\":true},\"harness-ffbt-sonnet46-unset\":{\"model_id\":\"global.anthropic.claude-sonnet-4-6\",\"model_name\":\"claude-sonnet-4-6\"},\"harness-ffbt-sonnet5-forced\":{\"model_id\":\"global.anthropic.claude-sonnet-5\",\"model_name\":\"claude-sonnet-5\",\"force_fixed_budget_thinking\":true}}}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/api/providers/bedrock/keys"
+              }
+            },
+            {
+              "name": "bedrock/harness-ffbt-sonnet46-forced (global.anthropic.claude-sonnet-4-6) /v1/chat/completions force_fixed_budget_thinking true: reasoning effort becomes thinking enabled with budget_tokens and no output_config - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ffbtBedrockKeyName') || !pm.collectionVariables.get('ffbtBedrockKeyReady')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('bedrock fixed budget thinking: /v1/chat/completions on the forced global.anthropic.claude-sonnet-4-6 alias is served', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var raw = (body.extra_fields || {}).raw_request;",
+                      "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                      "pm.test('bedrock fixed budget thinking: /v1/chat/completions on the forced global.anthropic.claude-sonnet-4-6 alias answers with a message', function () {",
+                      "  var choice = (body.choices || [])[0] || {};",
+                      "  pm.expect(choice.message, 'no message: ' + pm.response.text()).to.be.an('object');",
+                      "});",
+                      "pm.test('bedrock fixed budget thinking: /v1/chat/completions on the forced global.anthropic.claude-sonnet-4-6 alias sends thinking enabled with budget_tokens and no output_config', function () {",
+                      "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text()).to.be.an('object');",
+                      "  var fields = raw.additionalModelRequestFields || {};",
+                      "  var thinking = fields.thinking;",
+                      "  pm.expect(thinking, 'thinking missing on the wire: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(thinking.type, 'force_fixed_budget_thinking must pin the budget_tokens shape on a model that also takes adaptive thinking: ' + JSON.stringify(thinking)).to.equal('enabled');",
+                      "  pm.expect(thinking.budget_tokens, 'budget_tokens missing or outside [1024, max_tokens): ' + JSON.stringify(thinking)).to.be.a('number').that.is.within(1024, 2047);",
+                      "  pm.expect(fields, 'output_config must not ride with budget_tokens thinking: ' + JSON.stringify(fields.output_config)).to.not.have.property('output_config');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-api-key",
+                    "value": "{{ffbtBedrockKeyName}}"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"bedrock/harness-ffbt-sonnet46-forced\",\n  \"max_completion_tokens\": 2048,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/v1/chat/completions"
+              }
+            },
+            {
+              "name": "bedrock/harness-ffbt-sonnet46-unset (global.anthropic.claude-sonnet-4-6) /v1/chat/completions force_fixed_budget_thinking unset: reasoning effort stays adaptive thinking with output_config.effort - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ffbtBedrockKeyName') || !pm.collectionVariables.get('ffbtBedrockKeyReady')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('bedrock fixed budget thinking: /v1/chat/completions on the global.anthropic.claude-sonnet-4-6 alias without the flag is served', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var raw = (body.extra_fields || {}).raw_request;",
+                      "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                      "pm.test('bedrock fixed budget thinking: /v1/chat/completions on the global.anthropic.claude-sonnet-4-6 alias without the flag answers with a message', function () {",
+                      "  var choice = (body.choices || [])[0] || {};",
+                      "  pm.expect(choice.message, 'no message: ' + pm.response.text()).to.be.an('object');",
+                      "});",
+                      "pm.test('bedrock fixed budget thinking: /v1/chat/completions on the global.anthropic.claude-sonnet-4-6 alias without the flag sends adaptive thinking with output_config.effort and no budget_tokens', function () {",
+                      "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text()).to.be.an('object');",
+                      "  var fields = raw.additionalModelRequestFields || {};",
+                      "  var thinking = fields.thinking;",
+                      "  pm.expect(thinking, 'thinking missing on the wire: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(thinking.type, 'an alias without force_fixed_budget_thinking keeps adaptive thinking: ' + JSON.stringify(thinking)).to.equal('adaptive');",
+                      "  pm.expect(thinking, 'adaptive thinking carries no budget_tokens: ' + JSON.stringify(thinking)).to.not.have.property('budget_tokens');",
+                      "  pm.expect(fields.output_config, 'output_config missing with adaptive thinking: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(fields.output_config.effort, 'the caller effort must reach output_config.effort: ' + JSON.stringify(fields.output_config)).to.equal('low');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-api-key",
+                    "value": "{{ffbtBedrockKeyName}}"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"bedrock/harness-ffbt-sonnet46-unset\",\n  \"max_completion_tokens\": 2048,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/v1/chat/completions"
+              }
+            },
+            {
+              "name": "bedrock/harness-ffbt-sonnet5-forced (global.anthropic.claude-sonnet-5) /v1/chat/completions force_fixed_budget_thinking true on an adaptive-only model: the override is ignored and thinking stays adaptive with output_config.effort - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ffbtBedrockKeyName') || !pm.collectionVariables.get('ffbtBedrockKeyReady')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('bedrock fixed budget thinking: /v1/chat/completions on the forced adaptive-only global.anthropic.claude-sonnet-5 alias is served', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var raw = (body.extra_fields || {}).raw_request;",
+                      "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                      "pm.test('bedrock fixed budget thinking: /v1/chat/completions on the forced adaptive-only global.anthropic.claude-sonnet-5 alias answers with a message', function () {",
+                      "  var choice = (body.choices || [])[0] || {};",
+                      "  pm.expect(choice.message, 'no message: ' + pm.response.text()).to.be.an('object');",
+                      "});",
+                      "pm.test('bedrock fixed budget thinking: /v1/chat/completions on the forced adaptive-only global.anthropic.claude-sonnet-5 alias sends adaptive thinking with output_config.effort and no budget_tokens', function () {",
+                      "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text()).to.be.an('object');",
+                      "  var fields = raw.additionalModelRequestFields || {};",
+                      "  var thinking = fields.thinking;",
+                      "  pm.expect(thinking, 'thinking missing on the wire: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(thinking.type, 'adaptive-only models reject budget_tokens, so the override is ignored: ' + JSON.stringify(thinking)).to.equal('adaptive');",
+                      "  pm.expect(thinking, 'adaptive thinking carries no budget_tokens: ' + JSON.stringify(thinking)).to.not.have.property('budget_tokens');",
+                      "  pm.expect(fields.output_config, 'output_config missing with adaptive thinking: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(fields.output_config.effort, 'the caller effort must reach output_config.effort: ' + JSON.stringify(fields.output_config)).to.equal('low');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-api-key",
+                    "value": "{{ffbtBedrockKeyName}}"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"bedrock/harness-ffbt-sonnet5-forced\",\n  \"max_completion_tokens\": 2048,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/v1/chat/completions"
+              }
+            },
+            {
+              "name": "bedrock/harness-ffbt-sonnet46-forced (global.anthropic.claude-sonnet-4-6) /v1/responses force_fixed_budget_thinking true: reasoning effort becomes thinking enabled with budget_tokens and no output_config, no display without a summary - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ffbtBedrockKeyName') || !pm.collectionVariables.get('ffbtBedrockKeyReady')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('bedrock fixed budget thinking: /v1/responses on the forced global.anthropic.claude-sonnet-4-6 alias is served', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var raw = (body.extra_fields || {}).raw_request;",
+                      "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                      "pm.test('bedrock fixed budget thinking: /v1/responses on the forced global.anthropic.claude-sonnet-4-6 alias answers with output', function () {",
+                      "  pm.expect(body.output, 'no output: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                      "});",
+                      "pm.test('bedrock fixed budget thinking: /v1/responses on the forced global.anthropic.claude-sonnet-4-6 alias sends thinking enabled with budget_tokens and no output_config', function () {",
+                      "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text()).to.be.an('object');",
+                      "  var fields = raw.additionalModelRequestFields || {};",
+                      "  var thinking = fields.thinking;",
+                      "  pm.expect(thinking, 'thinking missing on the wire: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(thinking.type, 'force_fixed_budget_thinking must pin the budget_tokens shape on a model that also takes adaptive thinking: ' + JSON.stringify(thinking)).to.equal('enabled');",
+                      "  pm.expect(thinking.budget_tokens, 'budget_tokens missing or outside [1024, max_tokens): ' + JSON.stringify(thinking)).to.be.a('number').that.is.within(1024, 2047);",
+                      "  pm.expect(fields, 'output_config must not ride with budget_tokens thinking: ' + JSON.stringify(fields.output_config)).to.not.have.property('output_config');",
+                      "  pm.expect(thinking, 'display must stay unset when the request carries no reasoning.summary: ' + JSON.stringify(thinking)).to.not.have.property('display');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-api-key",
+                    "value": "{{ffbtBedrockKeyName}}"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"bedrock/harness-ffbt-sonnet46-forced\",\n  \"max_output_tokens\": 2048,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/v1/responses"
+              }
+            },
+            {
+              "name": "bedrock/harness-ffbt-sonnet46-forced (global.anthropic.claude-sonnet-4-6) /v1/responses force_fixed_budget_thinking true with reasoning.summary none: budget_tokens thinking carries display omitted - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ffbtBedrockKeyName') || !pm.collectionVariables.get('ffbtBedrockKeyReady')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('bedrock fixed budget thinking: /v1/responses summary none on the forced global.anthropic.claude-sonnet-4-6 alias is served', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var raw = (body.extra_fields || {}).raw_request;",
+                      "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                      "pm.test('bedrock fixed budget thinking: /v1/responses summary none on the forced global.anthropic.claude-sonnet-4-6 alias sends budget_tokens thinking with display omitted', function () {",
+                      "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text()).to.be.an('object');",
+                      "  var fields = raw.additionalModelRequestFields || {};",
+                      "  var thinking = fields.thinking;",
+                      "  pm.expect(thinking, 'thinking missing on the wire: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(thinking.type, 'force_fixed_budget_thinking must pin the budget_tokens shape: ' + JSON.stringify(thinking)).to.equal('enabled');",
+                      "  pm.expect(thinking.budget_tokens, 'budget_tokens missing: ' + JSON.stringify(thinking)).to.be.a('number');",
+                      "  pm.expect(thinking.display, 'reasoning.summary none must map to thinking.display omitted on the budget_tokens path: ' + JSON.stringify(thinking)).to.equal('omitted');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-api-key",
+                    "value": "{{ffbtBedrockKeyName}}"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"bedrock/harness-ffbt-sonnet46-forced\",\n  \"max_output_tokens\": 2048,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\",\n    \"summary\": \"none\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/v1/responses"
+              }
+            },
+            {
+              "name": "bedrock/harness-ffbt-sonnet46-forced (global.anthropic.claude-sonnet-4-6) /v1/responses force_fixed_budget_thinking true with reasoning.summary auto: budget_tokens thinking carries display summarized - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ffbtBedrockKeyName') || !pm.collectionVariables.get('ffbtBedrockKeyReady')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('bedrock fixed budget thinking: /v1/responses summary auto on the forced global.anthropic.claude-sonnet-4-6 alias is served', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var raw = (body.extra_fields || {}).raw_request;",
+                      "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                      "pm.test('bedrock fixed budget thinking: /v1/responses summary auto on the forced global.anthropic.claude-sonnet-4-6 alias sends budget_tokens thinking with display summarized', function () {",
+                      "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text()).to.be.an('object');",
+                      "  var fields = raw.additionalModelRequestFields || {};",
+                      "  var thinking = fields.thinking;",
+                      "  pm.expect(thinking, 'thinking missing on the wire: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(thinking.type, 'force_fixed_budget_thinking must pin the budget_tokens shape: ' + JSON.stringify(thinking)).to.equal('enabled');",
+                      "  pm.expect(thinking.budget_tokens, 'budget_tokens missing: ' + JSON.stringify(thinking)).to.be.a('number');",
+                      "  pm.expect(thinking.display, 'reasoning.summary auto must map to thinking.display summarized on the budget_tokens path: ' + JSON.stringify(thinking)).to.equal('summarized');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-api-key",
+                    "value": "{{ffbtBedrockKeyName}}"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"bedrock/harness-ffbt-sonnet46-forced\",\n  \"max_output_tokens\": 2048,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\",\n    \"summary\": \"auto\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/v1/responses"
+              }
+            },
+            {
+              "name": "bedrock/harness-ffbt-sonnet46-unset (global.anthropic.claude-sonnet-4-6) /v1/responses force_fixed_budget_thinking unset: reasoning effort stays adaptive thinking with output_config.effort - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ffbtBedrockKeyName') || !pm.collectionVariables.get('ffbtBedrockKeyReady')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('bedrock fixed budget thinking: /v1/responses on the global.anthropic.claude-sonnet-4-6 alias without the flag is served', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var raw = (body.extra_fields || {}).raw_request;",
+                      "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                      "pm.test('bedrock fixed budget thinking: /v1/responses on the global.anthropic.claude-sonnet-4-6 alias without the flag answers with output', function () {",
+                      "  pm.expect(body.output, 'no output: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                      "});",
+                      "pm.test('bedrock fixed budget thinking: /v1/responses on the global.anthropic.claude-sonnet-4-6 alias without the flag sends adaptive thinking with output_config.effort and no budget_tokens', function () {",
+                      "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text()).to.be.an('object');",
+                      "  var fields = raw.additionalModelRequestFields || {};",
+                      "  var thinking = fields.thinking;",
+                      "  pm.expect(thinking, 'thinking missing on the wire: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(thinking.type, 'an alias without force_fixed_budget_thinking keeps adaptive thinking: ' + JSON.stringify(thinking)).to.equal('adaptive');",
+                      "  pm.expect(thinking, 'adaptive thinking carries no budget_tokens: ' + JSON.stringify(thinking)).to.not.have.property('budget_tokens');",
+                      "  pm.expect(fields.output_config, 'output_config missing with adaptive thinking: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(fields.output_config.effort, 'the caller effort must reach output_config.effort: ' + JSON.stringify(fields.output_config)).to.equal('low');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-api-key",
+                    "value": "{{ffbtBedrockKeyName}}"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"bedrock/harness-ffbt-sonnet46-unset\",\n  \"max_output_tokens\": 2048,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/v1/responses"
+              }
+            },
+            {
+              "name": "bedrock/harness-ffbt-sonnet5-forced (global.anthropic.claude-sonnet-5) /v1/responses force_fixed_budget_thinking true on an adaptive-only model: the override is ignored and thinking stays adaptive with output_config.effort - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ffbtBedrockKeyName') || !pm.collectionVariables.get('ffbtBedrockKeyReady')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('bedrock fixed budget thinking: /v1/responses on the forced adaptive-only global.anthropic.claude-sonnet-5 alias is served', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "var body = {};",
+                      "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                      "var raw = (body.extra_fields || {}).raw_request;",
+                      "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                      "pm.test('bedrock fixed budget thinking: /v1/responses on the forced adaptive-only global.anthropic.claude-sonnet-5 alias answers with output', function () {",
+                      "  pm.expect(body.output, 'no output: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                      "});",
+                      "pm.test('bedrock fixed budget thinking: /v1/responses on the forced adaptive-only global.anthropic.claude-sonnet-5 alias sends adaptive thinking with output_config.effort and no budget_tokens', function () {",
+                      "  pm.expect(raw, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + pm.response.text()).to.be.an('object');",
+                      "  var fields = raw.additionalModelRequestFields || {};",
+                      "  var thinking = fields.thinking;",
+                      "  pm.expect(thinking, 'thinking missing on the wire: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(thinking.type, 'adaptive-only models reject budget_tokens, so the override is ignored: ' + JSON.stringify(thinking)).to.equal('adaptive');",
+                      "  pm.expect(thinking, 'adaptive thinking carries no budget_tokens: ' + JSON.stringify(thinking)).to.not.have.property('budget_tokens');",
+                      "  pm.expect(fields.output_config, 'output_config missing with adaptive thinking: ' + JSON.stringify(raw)).to.be.an('object');",
+                      "  pm.expect(fields.output_config.effort, 'the caller effort must reach output_config.effort: ' + JSON.stringify(fields.output_config)).to.equal('low');",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "x-bf-api-key",
+                    "value": "{{ffbtBedrockKeyName}}"
+                  },
+                  {
+                    "key": "x-bf-send-back-raw-request",
+                    "value": "true"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"model\": \"bedrock/harness-ffbt-sonnet5-forced\",\n  \"max_output_tokens\": 2048,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                },
+                "url": "{{baseUrl}}/v1/responses"
+              }
+            },
+            {
+              "name": "bedrock fixed budget thinking cleanup: delete the key - fixed budget thinking - #6084",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// Nothing was created, so there is nothing to delete.",
+                      "if (!pm.collectionVariables.get('ffbtBedrockKeyId')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('bedrock fixed budget thinking: deleted', function () {",
+                      "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                      "});",
+                      "// Keep the id when the key is still there, so the next run retries the delete.",
+                      "if (pm.response.code === 200 || pm.response.code === 404) {",
+                      "  pm.collectionVariables.unset('ffbtBedrockKeyId');",
+                      "  pm.collectionVariables.unset('ffbtBedrockKeyName');",
+                      "  pm.collectionVariables.unset('ffbtBedrockKeyReady');",
+                      "}"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": "{{baseUrl}}/api/providers/bedrock/keys/{{ffbtBedrockKeyId}}"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

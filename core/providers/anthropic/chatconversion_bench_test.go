@@ -156,6 +156,46 @@ func BenchmarkToAnthropicChatRequest(b *testing.B) {
 	}
 }
 
+// BenchmarkToAnthropicChatRequestReasoning measures the request conversion
+// on the thinking branch: a reasoning request for an adaptive-capable model,
+// with and without a resolved key alias, and with the alias pinning the
+// budget_tokens shape (force_fixed_budget_thinking).
+func BenchmarkToAnthropicChatRequestReasoning(b *testing.B) {
+	newCtx := func(cfg *schemas.AliasConfig) *schemas.BifrostContext {
+		ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+		if cfg != nil {
+			ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: "best-claude", Config: cfg})
+		}
+		return ctx
+	}
+	cases := []struct {
+		name string
+		ctx  *schemas.BifrostContext
+	}{
+		{"no_alias", newCtx(nil)},
+		{"alias_override_unset", newCtx(&schemas.AliasConfig{ModelID: "claude-sonnet-4-6", ModelName: schemas.Ptr("claude-sonnet-4-6")})},
+		{"alias_override_true", newCtx(&schemas.AliasConfig{ModelID: "claude-sonnet-4-6", ModelName: schemas.Ptr("claude-sonnet-4-6"), ForceFixedBudgetThinking: schemas.Ptr(true)})},
+	}
+	for _, c := range cases {
+		b.Run(c.name, func(b *testing.B) {
+			bifrostReq := benchBifrostChatRequest(b, c.ctx)
+			bifrostReq.Model = "claude-sonnet-4-6"
+			bifrostReq.Params.MaxCompletionTokens = schemas.Ptr(4096)
+			bifrostReq.Params.Reasoning = &schemas.ChatReasoning{Effort: schemas.Ptr("high")}
+			b.ReportAllocs()
+			for b.Loop() {
+				out, err := ToAnthropicChatRequest(c.ctx, bifrostReq)
+				if err != nil {
+					b.Fatalf("convert to Anthropic request: %v", err)
+				}
+				if out == nil || out.Thinking == nil {
+					b.Fatal("expected a thinking config on the Anthropic request")
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkAnthropicRequestCrossAPI measures the whole outbound path a
 // caller-facing OpenAI request pays for when Anthropic serves it: parse,
 // lower to neutral, raise to Messages, serialize.
