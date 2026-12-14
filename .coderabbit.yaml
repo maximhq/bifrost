@@ -514,6 +514,8 @@ reviews:
         absent from the rendered config.
     - path: "docs/**"
       instructions: |
+        Helm and deployment examples set only values the chart renders; flag one that sets a value values.schema.json
+        marks deprecated instead of the setting its description names.
         Check docs for parity with code, config.schema.json, and provider behavior.
         Verify new or renamed Mintlify pages are reflected in docs/docs.json where appropriate.
         In docs/openapi, a write route documents every answer its handler can send: its 500 through
