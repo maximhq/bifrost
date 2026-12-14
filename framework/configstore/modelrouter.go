@@ -414,7 +414,56 @@ func (s *RDBConfigStore) GetModelRouters(ctx context.Context) ([]ModelRouter, er
 	if err := s.ScopedDB(ctx).Order("created_at ASC, id ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	targets, unreadableTargets, err := loadModelRouterTargets(ctx, s.DB())
+	return s.modelRoutersFromRows(ctx, rows)
+}
+
+// GetModelRoutersPaginated returns one page of the routers GetModelRouters lists, in the same
+// order, with how many match params.Search: a match on the name, description or id, ignoring
+// case. A page holds 25 routers unless params asks for 1 to 100, and only its routers' targets are
+// read. The rows are read on ScopedDB, as GetModelRouters reads them.
+func (s *RDBConfigStore) GetModelRoutersPaginated(ctx context.Context, params ModelRoutersQueryParams) ([]ModelRouter, int64, error) {
+	query := s.ScopedDB(ctx).Model(&tables.TableModelRouter{})
+	if params.Search != "" {
+		// LIKE metacharacters are escaped, so a % or _ in the search matches itself, as the
+		// webhook endpoints list does.
+		likeEscaper := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+		search := "%" + likeEscaper.Replace(strings.ToLower(params.Search)) + "%"
+		query = query.Where(`(LOWER(name) LIKE ? ESCAPE '\' OR LOWER(description) LIKE ? ESCAPE '\' OR LOWER(id) LIKE ? ESCAPE '\')`, search, search, search)
+	}
+	if params.Enabled != nil {
+		query = query.Where("model_routers.enabled = ?", *params.Enabled)
+	}
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	limit := params.Limit
+	if limit <= 0 {
+		limit = 25
+	} else if limit > 100 {
+		limit = 100
+	}
+	var rows []tables.TableModelRouter
+	if err := query.Order("created_at ASC, id ASC").Offset(max(params.Offset, 0)).Limit(limit).Find(&rows).Error; err != nil {
+		return nil, 0, err
+	}
+	routers, err := s.modelRoutersFromRows(ctx, rows)
+	return routers, total, err
+}
+
+// modelRoutersFromRows decodes router rows and gives each its targets, read for those rows' routers
+// only on the unscoped handle: a row-visibility scope names model_routers columns, so it narrows
+// only the router rows, and the targets follow them. A router this version cannot read is logged
+// and left out.
+func (s *RDBConfigStore) modelRoutersFromRows(ctx context.Context, rows []tables.TableModelRouter) ([]ModelRouter, error) {
+	if len(rows) == 0 {
+		return []ModelRouter{}, nil
+	}
+	ids := make([]string, len(rows))
+	for i := range rows {
+		ids[i] = rows[i].ID
+	}
+	targets, unreadableTargets, err := loadModelRouterTargets(ctx, s.DB(), ids...)
 	if err != nil {
 		return nil, err
 	}
