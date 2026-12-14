@@ -88,7 +88,7 @@ import CollapsibleBox from "../views/collapsibleBox";
 import ImageView from "../views/imageView";
 import LogChatMessageView, { LogChatFileBlockView } from "../views/logChatMessageView";
 import LogEntryDetailsView from "../views/logEntryDetailsView";
-import { SafeguardsBadge, SafeguardsDetail, safeguardToolNames } from "../views/safeguardsDetail";
+import { hasSafeguardsDetail, SafeguardsBadge, SafeguardsDetail, safeguardToolNames } from "../views/safeguardsDetail";
 import LogLevelTabs from "../views/logLevelTabs";
 import OCRView from "../views/ocrView";
 import PassthroughBodyBox from "../views/passthroughBodyBox";
@@ -2580,7 +2580,7 @@ export function LogDetailView({
 								</div>
 							</>
 						)}
-						{!isContainer && (log.safeguards?.outcome || log.safeguards?.stage) && (
+						{!isContainer && log.safeguards && hasSafeguardsDetail(log.safeguards) && (
 							<>
 								<DottedSeparator />
 								<div className="space-y-4" data-testid="logdetails-safeguards">
