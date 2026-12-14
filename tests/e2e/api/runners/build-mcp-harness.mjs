@@ -3819,6 +3819,28 @@ const LOG55 = folder("LOG-55 A tools/call refused for its browser origin writes 
   restoreConfig("LOG-55"), deleteClient("LOG-55", "log-55-a"),
 ]);
 
+// governanceRow asserts that the error rows for request_id R are exactly one, the governance denial written by the
+// tool execution under the request's own id, with the status and type governance answered, and no refusal row.
+const governanceRow = (id, title, R, status, type) => request(id, title, "GET", "/api/mcp-logs?status=error&limit=100", { pre: pollRefusalRow(R), asserts: [A.status(200), A.custom(`one error row for request_id ${R}: the governance row ${R}, ${status} ${type}, and no refusal row`, [
+  `var rows = pm.response.json().logs.filter(function (l) { return l.request_id === ${lit(R)}; });`,
+  "pm.expect(rows.length, 'body: ' + pm.response.text()).to.equal(1);",
+  "var row = rows[0];",
+  `pm.expect(row.id, 'the row is the call\\'s own row, not a generated refusal row').to.equal(${lit(R)});`,
+  "pm.expect(row.status).to.equal('error');",
+  `pm.expect(row.error_details.status_code, 'body: ' + pm.response.text()).to.equal(${status});`,
+  `pm.expect(row.error_details.type, 'body: ' + pm.response.text()).to.equal(${lit(type)});`,
+])] });
+const LOG56 = folder("LOG-56 A tool execution governance refuses writes its governance row and no refusal row", `Setup: ${ALPHA_TOOLS_TEXT}; enforce_auth_on_inference on; a VK granting alpha's add_tool only; POST /v1/mcp/tool/execute of alpha-echo_tool with no credential (log56-none), an unknown VK (log56-unknown) and the VK (log56-denied). Bifrost has no authentication of its own in front of this route, so each is refused by governance inside the handler.`, [
+  ...setClient("LOG-56", {}), logVK("LOG-56", "log56_vk", { mcp_configs: [{ mcp_client_name: "alpha", tools_to_execute: ["add_tool"] }] }), readConfig("LOG-56"), setEnforce("LOG-56", true),
+  execR("LOG-56", "execute with no credential", "log56-none", "alpha-echo_tool", { text: "log56" }, [A.status(401), A.jsonEquals("type", "virtual_key_required"), A.msgEquals("virtual key is required. Provide a virtual key via the x-bf-vk header.")]),
+  governanceRow("LOG-56", "the governance row for no credential", "log56-none", 401, "virtual_key_required"),
+  execR("LOG-56", "execute with an unknown VK", "log56-unknown", "alpha-echo_tool", { text: "log56" }, [A.status(401), A.jsonEquals("type", "access_not_found"), A.msgEquals("access not found. The provided credential does not exist or has been revoked.")], { headers: [{ key: "x-bf-vk", value: "sk-bf-log56-no-such-key" }] }),
+  governanceRow("LOG-56", "the governance row for the unknown VK", "log56-unknown", 401, "access_not_found"),
+  execR("LOG-56", "execute a tool the VK is not granted", "log56-denied", "alpha-echo_tool", { text: "log56" }, [A.status(403), A.jsonEquals("type", "mcp_tool_blocked"), A.msgEquals("MCP tool 'alpha-echo_tool' is not allowed for virtual key 'LOG-56 vk'")], { headers: [vkH("log56_vk")] }),
+  governanceRow("LOG-56", "the governance row for the tool the VK is not granted", "log56-denied", 403, "mcp_tool_blocked"),
+  restoreConfig("LOG-56"), vkDelete("LOG-56", "teardown: delete the VK", "log56_vk"), deleteClient("LOG-56", "log-56-a"),
+]);
+
 const LOG54_COUNT = "function log54Count(text) { var line = text.split('\\n').filter(function (l) { return l.indexOf('bifrost_mcp_client_operation_duration_seconds_count{') === 0 && l.indexOf('mcp_client=\"alpha\"') >= 0 && l.indexOf('mcp_tool_name=\"alpha-echo_tool\"') >= 0 && l.indexOf('error_type=\"unauthenticated\"') >= 0 && l.indexOf('virtual_key_id=') < 0; })[0]; return line ? Number(line.split(/\\s+/).pop()) : 0; }";
 const LOG54_POLL = [
   LOG54_COUNT,
@@ -15404,7 +15426,7 @@ const collection = {
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
     section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
-    section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50, LOG51, LOG53, LOG54, LOG55, LOG57]),
+    section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50, LOG51, LOG53, LOG54, LOG55, LOG56, LOG57]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
     section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, GO37]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
