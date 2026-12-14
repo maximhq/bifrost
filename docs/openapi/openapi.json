@@ -124971,8 +124971,13 @@
             "name": "calling_agent_client_id",
             "in": "query",
             "required": false,
+            "style": "form",
+            "explode": true,
             "schema": {
-              "type": "string"
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Repeat the parameter for several clients. Each value is one client ID, taken whole, commas included."
           },
@@ -125447,8 +125452,13 @@
             "name": "calling_agent_client_id",
             "in": "query",
             "required": false,
+            "style": "form",
+            "explode": true,
             "schema": {
-              "type": "string"
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Repeat the parameter for several clients. Each value is one client ID, taken whole, commas included."
           },
@@ -125751,8 +125761,13 @@
             "name": "calling_agent_client_id",
             "in": "query",
             "required": false,
+            "style": "form",
+            "explode": true,
             "schema": {
-              "type": "string"
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Repeat the parameter for several clients. Each value is one client ID, taken whole, commas included."
           },
@@ -126055,8 +126070,13 @@
             "name": "calling_agent_client_id",
             "in": "query",
             "required": false,
+            "style": "form",
+            "explode": true,
             "schema": {
-              "type": "string"
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Repeat the parameter for several clients. Each value is one client ID, taken whole, commas included."
           },
