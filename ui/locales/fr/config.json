@@ -81,7 +81,7 @@
 		"toastMaxVsResponse": "La taille maximale de la charge utile doit être supérieure ou égale au seuil de réponse.",
 		"toastSaveClientFailed": "Échec de l’enregistrement de la configuration client : {{error}}",
 		"toastSaveLargePayloadFailed": "Échec de l’enregistrement de la configuration des grandes charges utiles : {{error}}",
-		"toastSavedWithRestart": "Paramètres mis à jour. Les modifications liées aux grandes charges utiles nécessitent un redémarrage pour s’appliquer.",
+		"toastSavedWithRestart": "Paramètres mis à jour. L’activation ou la désactivation de l’optimisation des grandes charges utiles s’applique après un redémarrage.",
 		"toastSaved": "Paramètres client mis à jour avec succès.",
 		"droppedRequests_one": "{{count}} requête a été abandonnée depuis le dernier redémarrage.",
 		"droppedRequests_other": "{{count}} requêtes ont été abandonnées depuis le dernier redémarrage.",
