@@ -1446,11 +1446,11 @@
 		"addSheet": {
 			"toastAdded": "轉送已成功新增",
 			"toastFailed": "新增轉送失敗",
-			"title": "新增轉送",
-			"nameLabel": "名稱（必填）",
-			"nameInfo": "呼叫端使用 /relay/<name>。建立後無法變更。"
+			"title": "新增轉送"
 		},
 		"fields": {
+			"nameLabel": "名稱（必填）",
+			"nameInfo": "呼叫端使用 /relay/<name>/。重新命名轉送會變更此位址，呼叫端必須改用新位址。",
 			"baseUrlLabel": "基礎 URL（必填）",
 			"baseUrlInfo": "每個請求都會固定在此來源與路徑之下，呼叫端無法存取其他主機。",
 			"method": "方法"
@@ -1747,6 +1747,7 @@
 			"anyPathLabel": "轉送任何路徑",
 			"anyPathInfo": "轉送不符合任何路由的請求，而不是以 404 拒絕。未設定路由的 POST 會使用轉送計價。",
 			"anyPathWarning": "使用此轉送的憑證即可存取上游的每個路徑。建議改為列出路由。",
+			"renameWarning": "儲存後，此轉送的位址將變更為 /relay/{{name}}/。呼叫端必須使用新位址；/relay/{{previous}}/ 將無法再使用。",
 			"pricingTitle": "計價",
 			"pricingInfo": "每次計入呼叫的預設價格。路由可覆寫任何欄位。成本會向呼叫端虛擬金鑰、團隊與客戶的預算收費。",
 			"streamingTitle": "串流",

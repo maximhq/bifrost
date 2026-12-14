@@ -435,16 +435,17 @@ type ConfigStore interface {
 	DeleteVirtualKey(ctx context.Context, id string, tx ...*gorm.DB) error
 	ReplaceVirtualKeyAgentGrants(ctx context.Context, virtualKeyID string, agentNames []string, tx ...*gorm.DB) error
 	ReplaceVirtualKeyRelayGrants(ctx context.Context, virtualKeyID string, grants []tables.TableVirtualKeyRelayGrant, tx ...*gorm.DB) error
-	GetRelayRouteIDs(ctx context.Context, names []string) (map[string][]string, error)
+	GetRelayRouteIDs(ctx context.Context, relayIDs []string) (map[string][]string, error)
+	GetRelayIDsByName(ctx context.Context, names []string) (map[string]string, error)
 	RegisterRelayGrantTable(table RelayGrantTable)
 
 	// Relay CRUD.
 	ListRelays(ctx context.Context) ([]*schemas.RelayConfig, error)
-	GetRelay(ctx context.Context, name string) (*schemas.RelayConfig, error)
+	GetRelay(ctx context.Context, id string) (*schemas.RelayConfig, error)
 	CreateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error
 	UpdateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error
-	DeleteRelay(ctx context.Context, name string) error
-	GetRelayConfigHashes(ctx context.Context) (map[string]string, error)
+	DeleteRelay(ctx context.Context, id string) error
+	GetRelayConfigHashes(ctx context.Context) (map[string]RelayConfigHash, error)
 
 	// Agent Gateway registration CRUD. Declared on the interface (not just the
 	// RDB implementation) so wrappers that embed ConfigStore forward them; the

@@ -3,7 +3,7 @@ import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdownMenu";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
-import { relayAuthTypeLabel, type Relay } from "@/lib/types/relays";
+import { relayAuthTypeLabel, type SavedRelay } from "@/lib/types/relays";
 import { cleanUsage, describePricing, relayGatewayPath } from "@/lib/utils/relayForm";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { CheckIcon, CopyIcon, EllipsisIcon, FlaskConical, SettingsIcon, Trash } from "lucide-react";
@@ -24,7 +24,7 @@ function DetailItem({ label, children, testId }: { label: string; children: Reac
 }
 
 /** One relay: a header naming it with its gateway path, upstream, auth and default pricing, then its routes. */
-export function EndpointView({ endpoint, onRequestDelete }: { endpoint: Relay; onRequestDelete: () => void }) {
+export function EndpointView({ endpoint, onRequestDelete }: { endpoint: SavedRelay; onRequestDelete: () => void }) {
 	const { t } = useTranslation("config");
 	const [showConfigSheet, setShowConfigSheet] = useState(false);
 	const [showTestSheet, setShowTestSheet] = useState(false);

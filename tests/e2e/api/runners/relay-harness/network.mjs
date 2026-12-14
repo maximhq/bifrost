@@ -1,6 +1,6 @@
 // Relay harness cases: timeouts, limits, large replies and unreachable upstreams.
 // build-relay-harness.mjs generates the collection from these; an item's name gets the " - relays-e2e" suffix.
-import { folder, item, mint } from "../lib/relay-harness.mjs";
+import { folder, item, keepRelayId, mint } from "../lib/relay-harness.mjs";
 
 export const errorsAndLimits = folder("Errors and limits: timeout message, body depth and forced field names",
   "A relay timeout names the relay's own timeout_seconds (a run-scoped relay points at the fixture's /v1/slow, which answers after 3 seconds, with a 1 second timeout). A route billing on a request-body path accepts bodies nested up to 1000 levels and refuses deeper ones. A forced field key has no length cap.", [
@@ -26,6 +26,7 @@ export const errorsAndLimits = folder("Errors and limits: timeout message, body 
     ],
     test: [
       "pm.test('create: HTTP 201', function () { pm.expect(pm.response.code, 'expected 201, got: ' + pm.response.text()).to.eql(201); });",
+      keepRelayId("relayTimeoutId"),
     ],
   }),
   item({
@@ -46,7 +47,7 @@ export const errorsAndLimits = folder("Errors and limits: timeout message, body 
   item({
     name: "[EXPECT-204] cleanup: delete the run-scoped timeout relay",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayTimeoutName}}",
+    url: "{{baseUrl}}/api/relays/{{relayTimeoutId}}",
     headers: { "Content-Type": "application/json" },
     test: [
       "pm.test('cleanup: HTTP 204', function () { pm.expect(pm.response.code, 'expected 204, got: ' + pm.response.text()).to.eql(204); });",
@@ -119,12 +120,13 @@ export const errorsAndLimits = folder("Errors and limits: timeout message, body 
     test: [
       "pm.test('long forced field: HTTP 201', function () { pm.expect(pm.response.code, 'expected 201, got: ' + pm.response.text()).to.eql(201); });",
       "pm.test('long forced field: the saved relay keeps the key', function () { var bo = (pm.response.json() || {}).body_overrides || {}; pm.expect(Object.keys(bo), pm.response.text()).to.eql(['options.' + new Array(201).join('f')]); });",
+      keepRelayId("relayLongFieldId"),
     ],
   }),
   item({
     name: "[EXPECT-204] cleanup: delete the long forced field relay",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayLongFieldName}}",
+    url: "{{baseUrl}}/api/relays/{{relayLongFieldId}}",
     headers: { "Content-Type": "application/json" },
     test: [
       "pm.test('cleanup: HTTP 204', function () { pm.expect(pm.response.code, 'expected 204, got: ' + pm.response.text()).to.eql(204); });",
@@ -169,8 +171,9 @@ export const timeouts = folder("Timeouts, delays, large replies and an unreachab
     helpers: true,
     test: [
       "expectStatus(201, 'create');",
+      keepRelayId("relayGapNetId"),
       "var dead = { name: pm.collectionVariables.get('relayGapDead'), base_url: 'http://127.0.0.1:1', credential: { value: 'sk-harness-relay-dead' }, usage: { cost_per_request: 0.001 }, routes: [{ method: 'POST', path: '/v1/echo' }] };",
-      "api('POST', '/api/relays', dead, function (err, res) { pm.test('create dead relay: HTTP 201', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(201); }); });",
+      "api('POST', '/api/relays', dead, function (err, res, created) { pm.test('create dead relay: HTTP 201', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(201); }); if (!err && res.code === 201) { pm.collectionVariables.set('relayGapDeadId', created.id || ''); } });",
     ],
   }),
   item({
@@ -254,12 +257,12 @@ export const timeouts = folder("Timeouts, delays, large replies and an unreachab
   item({
     name: "[EXPECT-204] cleanup: delete the run-scoped network relays",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayGapNet}}",
+    url: "{{baseUrl}}/api/relays/{{relayGapNetId}}",
     headers: { "Content-Type": "application/json" },
     helpers: true,
     test: [
       "expectStatus(204, 'cleanup');",
-      "api('DELETE', '/api/relays/' + pm.collectionVariables.get('relayGapDead'), undefined, function (err, res) { pm.test('cleanup dead relay: HTTP 204', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); });",
+      "api('DELETE', '/api/relays/' + pm.collectionVariables.get('relayGapDeadId'), undefined, function (err, res) { pm.test('cleanup dead relay: HTTP 204', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); });",
     ],
   }),
 ]);

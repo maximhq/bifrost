@@ -6496,20 +6496,21 @@ func TestCreate_ReloadFailureAnswers500AfterTheWrite(t *testing.T) {
 }
 
 // TestRelayGrantRowsFollowAllowedModels checks the API reads relay_configs as allowed_models is
-// read: an omitted or empty list allows no route, ["*"] every route, and a list only those. The
-// deprecated relay_grants grants each relay on every route, and is ignored beside relay_configs.
+// read: each entry names its relay by ID, an omitted or empty list allows no route, ["*"] every
+// route, and a list only those. The deprecated relay_grants grants each relay on every route, and
+// is ignored beside relay_configs.
 func TestRelayGrantRowsFollowAllowedModels(t *testing.T) {
 	const search = "11111111-1111-4111-8111-111111111111"
 	rows, err := relayGrantRows([]relayConfigBody{
-		{RelayName: "omitted"},
-		{RelayName: "empty", Routes: schemas.WhiteList{}},
-		{RelayName: "all", Routes: schemas.WhiteList{"*"}},
-		{RelayName: "some", Routes: schemas.WhiteList{search}},
-	}, []relayGrantBody{{RelayName: "legacy"}})
+		{RelayID: "omitted"},
+		{RelayID: "empty", Routes: schemas.WhiteList{}},
+		{RelayID: "all", Routes: schemas.WhiteList{"*"}},
+		{RelayID: "some", Routes: schemas.WhiteList{search}},
+	}, []relayGrantBody{{RelayID: "legacy"}})
 	require.NoError(t, err)
 	got := map[string]schemas.WhiteList{}
 	for _, r := range rows {
-		got[r.RelayName] = r.Routes
+		got[r.RelayID] = r.Routes
 	}
 	assert.Empty(t, got["omitted"], "an omitted list allows no route")
 	assert.Equal(t, schemas.WhiteList{}, got["empty"])
@@ -6517,13 +6518,13 @@ func TestRelayGrantRowsFollowAllowedModels(t *testing.T) {
 	assert.Equal(t, schemas.WhiteList{search}, got["some"])
 	assert.NotContains(t, got, "legacy", "relay_grants is ignored when relay_configs is sent")
 
-	rows, err = relayGrantRows(nil, []relayGrantBody{{RelayName: "tavily"}})
+	rows, err = relayGrantRows(nil, []relayGrantBody{{RelayID: "tavily"}})
 	require.NoError(t, err)
-	assert.Equal(t, []configstoreTables.TableVirtualKeyRelayGrant{{RelayName: "tavily", Routes: schemas.WhiteList{"*"}}}, rows, "relay_grants grants the whole relay")
+	assert.Equal(t, []configstoreTables.TableVirtualKeyRelayGrant{{RelayID: "tavily", Routes: schemas.WhiteList{"*"}}}, rows, "relay_grants grants the whole relay")
 
-	_, err = relayGrantRows([]relayConfigBody{{RelayName: "x"}, {RelayName: "x"}}, nil)
+	_, err = relayGrantRows([]relayConfigBody{{RelayID: "x"}, {RelayID: "x"}}, nil)
 	assert.Error(t, err, "a relay given twice is refused")
-	_, err = relayGrantRows(nil, []relayGrantBody{{RelayName: "x"}, {RelayName: "x"}})
+	_, err = relayGrantRows(nil, []relayGrantBody{{RelayID: "x"}, {RelayID: "x"}})
 	assert.Error(t, err, "a relay given twice in relay_grants is refused")
 }
 

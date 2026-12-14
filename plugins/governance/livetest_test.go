@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -848,10 +849,13 @@ func (h *liveHarness) writeVirtualKey(vk *configstoreTables.TableVirtualKey, lis
 		}
 	}
 	for _, g := range vk.DeclaredRelayConfigs() {
-		if err := h.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&configstoreTables.TableRelay{Name: g.RelayName, ConfigJSON: "{}"}).Error; err != nil {
+		// The relay exists for the grant's foreign key, under the ID the grant names and the name
+		// testRelayID gave that ID.
+		name := strings.TrimPrefix(g.RelayID, testRelayID(""))
+		if err := h.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&configstoreTables.TableRelay{ID: g.RelayID, Name: name, ConfigJSON: "{}"}).Error; err != nil {
 			return err
 		}
-		if err := h.db.Omit(clause.Associations).Create(&configstoreTables.TableVirtualKeyRelayGrant{VirtualKeyID: vk.ID, RelayName: g.RelayName, Routes: g.Routes}).Error; err != nil {
+		if err := h.db.Omit(clause.Associations).Create(&configstoreTables.TableVirtualKeyRelayGrant{VirtualKeyID: vk.ID, RelayID: g.RelayID, Routes: g.Routes}).Error; err != nil {
 			return err
 		}
 	}

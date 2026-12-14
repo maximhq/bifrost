@@ -53,7 +53,7 @@ const (
 // KindAgent names the agent-gateway registration collection.
 const KindAgent Kind = "agent"
 
-// KindRelay names the relay collection, keyed by relay name.
+// KindRelay names the relay collection, keyed by relay ID, with a unique index by name.
 const KindRelay Kind = "relay"
 
 // KindRelayRoute names the relay route collection, whose records are children of relays.
@@ -110,7 +110,7 @@ type Collections struct {
 	ModelConfigs       *Collection[registry.ModelConfig]
 	VirtualMCPs        *Collection[registry.VirtualMCP]
 	Agents             *Collection[registry.Agent]
-	Relays             *Collection[registry.Relay]  // every relay by name, its secrets decrypted
+	Relays             *Collection[registry.Relay]  // every relay by ID, with a unique index on its name, its secrets decrypted
 	Plugins            *Collection[registry.Plugin] // every saved plugin by name, its config decrypted
 	ModelRouters       *Collection[registry.ModelRouter]
 	// Folders holds every prompt folder; removing one removes the prompts in it.
@@ -377,10 +377,10 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		return nil, err
 	}
 	if c.Relays, err = s.Register(KindRelay, nil, Loader[registry.Relay]{
-		ID:   registry.RelayName,
+		ID:   registry.RelayID,
 		Page: registry.RelaysPage,
-		ByID: registry.RelaysByName,
-	}); err != nil {
+		ByID: registry.RelaysByID,
+	}, UniqueIndex(registry.RelayByName, registry.RelayName)); err != nil {
 		return nil, err
 	}
 	if c.relayRoutes, err = s.Register(KindRelayRoute, []Kind{KindRelay}, Loader[registry.RelayRoute]{

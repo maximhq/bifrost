@@ -212,8 +212,8 @@ func (deleteContractRelays) ServeRelay(*schemas.BifrostContext, relay.Request) (
 }
 
 // RemoveRelay drops the relay; the keys that granted it are re-read through the grant link.
-func (r deleteContractRelays) RemoveRelay(ctx context.Context, name string) error {
-	return r.e.refresh(ctx, removeRef(livestore.KindRelay, name))
+func (r deleteContractRelays) RemoveRelay(ctx context.Context, id string) error {
+	return r.e.refresh(ctx, removeRef(livestore.KindRelay, id))
 }
 
 // deleteContractPrompts is the prompt manager of the folder and prompt version delete routes.
@@ -290,6 +290,8 @@ type deleteContractRoute struct {
 // deleteContractRoutes lists every delete route the rule covers that a handler test can drive
 // with these managers.
 func deleteContractRoutes() []deleteContractRoute {
+	// The ID the store gave the relay the relay row's seed created, which its other steps name it by.
+	var relayID string
 	governance := func(e *deleteContractEnv) *GovernanceHandler {
 		return &GovernanceHandler{configStore: e.store, manager: deleteContractGovernance{e: e}}
 	}
@@ -646,30 +648,36 @@ func deleteContractRoutes() []deleteContractRoute {
 		{
 			name: "relay", noun: "Relay deleted", event: "relay.deleted", ok: fasthttp.StatusNoContent,
 			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
-				require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{
+				relay := &schemas.RelayConfig{
 					Name: "relay-del", BaseURL: "https://relay.example.com", Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 					Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-relay")},
-				}, ""))
+				}
+				require.NoError(t, store.CreateRelay(ctx, relay, ""))
+				relayID = relay.ID
 				require.NoError(t, store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
 					ID: "vk-relay", Name: "vk-relay", Value: *schemas.NewSecretVar("sk-bf-vk-relay"), IsActive: schemas.Ptr(true),
-					RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-relay", RelayName: "relay-del"}},
+					RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-relay", RelayID: relayID}},
 				}))
 			},
 			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
-				ctx.SetUserValue("name", "relay-del")
+				ctx.SetUserValue("id", relayID)
 				(&RelaysHandler{manager: deleteContractRelays{e: e}, config: e.config}).delete(ctx)
 			},
-			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.Relays.Get("relay-del"); return ok },
+			held: func(e *deleteContractEnv) bool {
+				_, ok := e.live.Collections.Relays.Get(relayID)
+				return ok
+			},
 			names: func(e *deleteContractEnv) bool {
+				// The key grants this relay alone, by its ID.
 				vk, ok := e.live.Collections.VirtualKeys.Get("vk-relay")
-				return !ok || slices.Contains(registry.GrantedRelays(vk.Grants), "relay-del")
+				return !ok || len(registry.GrantedRelays(vk.Grants)) > 0
 			},
 			stored: func(t *testing.T, e *deleteContractEnv) bool {
-				_, err := e.store.GetRelay(context.Background(), "relay-del")
+				_, err := e.store.GetRelay(context.Background(), relayID)
 				return exists(err)
 			},
 			drop: func(t *testing.T, e *deleteContractEnv) {
-				require.NoError(t, e.store.DeleteRelay(context.Background(), "relay-del"))
+				require.NoError(t, e.store.DeleteRelay(context.Background(), relayID))
 			},
 		},
 	}

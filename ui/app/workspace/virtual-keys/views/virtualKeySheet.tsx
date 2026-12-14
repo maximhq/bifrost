@@ -190,8 +190,8 @@ const formSchema = z
 		allowAllProviders: z.boolean(),
 		mcpConfigs: z.array(mcpConfigSchema).optional(),
 		agentGrants: z.array(z.string()).optional(),
-		// Relay access: the relays named, each with every route or chosen route IDs.
-		relayGrants: z.array(z.object({ relay_name: z.string(), routes: z.array(z.string()).optional() })).optional(),
+		// Relay access: the relays granted, by ID, each with every route or chosen route IDs.
+		relayGrants: z.array(z.object({ relay_id: z.string(), routes: z.array(z.string()).optional() })).optional(),
 		entityType: z.enum(["team", "customer", "business_unit", "user", "none"]),
 		teamId: z.string().optional(),
 		customerId: z.string().optional(),

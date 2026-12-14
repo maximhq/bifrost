@@ -1439,11 +1439,11 @@
 		"addSheet": {
 			"toastAdded": "Relay agregado correctamente",
 			"toastFailed": "No se pudo agregar el relay",
-			"title": "Agregar relay",
-			"nameLabel": "Nombre (obligatorio)",
-			"nameInfo": "Quienes llaman usan /relay/<name>. No se puede cambiar después."
+			"title": "Agregar relay"
 		},
 		"fields": {
+			"nameLabel": "Nombre (obligatorio)",
+			"nameInfo": "Quienes llaman usan /relay/<name>/. Cambiar el nombre del relay cambia esa dirección, y quienes llaman deben usar la nueva.",
 			"baseUrlLabel": "URL base (obligatoria)",
 			"baseUrlInfo": "Cada solicitud queda fijada bajo este origen y esta ruta; quienes llaman no pueden llegar a otro host.",
 			"method": "Método"
@@ -1741,6 +1741,7 @@
 			"anyPathLabel": "Retransmitir cualquier ruta",
 			"anyPathInfo": "Retransmite las solicitudes que no coinciden con ninguna ruta en lugar de rechazarlas con 404. Los POST sin ruta usan el precio del relay.",
 			"anyPathWarning": "Todas las rutas del upstream son accesibles con la credencial de este relay. Es preferible listar las rutas.",
+			"renameWarning": "Al guardar, la dirección de este relay pasa a ser /relay/{{name}}/. Quienes llaman deben usar la nueva dirección; /relay/{{previous}}/ deja de funcionar.",
 			"pricingTitle": "Precios",
 			"pricingInfo": "El precio predeterminado de una llamada contada. Las rutas pueden reemplazar cualquier campo. El costo se carga a los presupuestos de la clave virtual, el equipo y el cliente de quien llama.",
 			"streamingTitle": "Streaming",

@@ -119,9 +119,12 @@ export interface RelayJobConfig {
 	reused_id_is_new_job?: boolean;
 }
 
-/** One holder's relay_configs entry: ["*"] allows every route, route IDs only those, and an empty or missing list none. */
+/**
+ * One holder's relay_configs entry, naming the relay by ID: ["*"] allows every route, route IDs only
+ * those, and an empty or missing list none.
+ */
 export interface RelayGrant {
-	relay_name: string;
+	relay_id: string;
 	routes?: string[];
 }
 
@@ -159,6 +162,9 @@ export interface RelayProxyConfig {
 }
 
 export interface Relay {
+	/** Read-only: the stable ID management routes and grants use; the server assigns it, so a create body has none. */
+	id?: string;
+	/** Unique and renamable; callers reach the relay at /relay/{name}. */
 	name: string;
 	description?: string;
 	base_url: string;
@@ -180,6 +186,9 @@ export interface Relay {
 	match_order?: number[];
 }
 
+/** A relay as the API returns it: saved, so it always carries its ID. */
+export type SavedRelay = Relay & { id: string };
+
 export interface GetRelaysParams {
 	search?: string;
 	limit?: number;
@@ -187,7 +196,7 @@ export interface GetRelaysParams {
 }
 
 export interface GetRelaysResponse {
-	relays: Relay[];
+	relays: SavedRelay[];
 	count: number;
 	total_count: number;
 }
@@ -204,8 +213,9 @@ export interface UsagePreviewSample {
 	response_body?: string;
 }
 
+/** Previews a saved relay by its ID, or an unsaved one from its config. */
 export interface UsagePreviewRequest {
-	name?: string;
+	id?: string;
 	config?: Relay;
 	sample: UsagePreviewSample;
 }

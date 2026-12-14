@@ -181,7 +181,7 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 		&tables.TableCustomer{ID: "cust-1", Name: "Acme", RateLimitID: ptr("rl-cust"), CalendarAligned: true},
 		&tables.TableTeam{ID: "team-1", Name: "Platform", CustomerID: ptr("cust-1"), RateLimitID: ptr("rl-team"), CalendarAligned: true, DisableContentLogging: ptr(true)},
 		&tables.TableAgentRegistration{Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true},
-		&tables.TableRelay{Name: "stripe", ConfigJSON: "{}"},
+		&tables.TableRelay{ID: "relay-stripe", Name: "stripe", ConfigJSON: "{}"},
 	)
 	virtualMCP := &tables.TableVirtualMCP{Name: "tools", EndpointSlug: "tools", Enabled: true}
 	insert(t, db, virtualMCP)
@@ -205,7 +205,7 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 	insert(t, db,
 		&tables.TableVirtualKeyMCPConfig{VirtualKeyID: "vk-team", MCPClientID: client.ID, ToolsToExecute: schemas.WhiteList{"search"}},
 		&tables.TableVirtualKeyAgentGrant{VirtualKeyID: "vk-team", AgentName: "planner"},
-		&tables.TableVirtualKeyRelayGrant{VirtualKeyID: "vk-team", RelayName: "stripe"},
+		&tables.TableVirtualKeyRelayGrant{VirtualKeyID: "vk-team", RelayID: "relay-stripe"},
 		&tables.TableVirtualKeyVirtualMCP{VirtualKeyID: "vk-team", VirtualMCPID: virtualMCP.ID},
 		&tables.TableModelConfig{
 			ID: "mc-1", ModelName: "gpt-4o", Provider: ptr("openai"), Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-team"),
@@ -502,7 +502,7 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "webhook endpoint", endpoints, nil)
 
-	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{
+	search := &schemas.RelayConfig{
 		Name: "search", Description: "search upstream", BaseURL: "https://search.example/api",
 		Auth:           schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential:     &schemas.RelayCredential{Value: secret("sk-search")},
@@ -514,8 +514,9 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		Routes:         []schemas.RelayRouteConfig{{Method: "POST", Path: "/v1/search"}},
 		SkipRouteCheck: true, IgnoreUpstreamCost: true,
 		BodyOverrides: map[string]json.RawMessage{"metadata.source": json.RawMessage(`"gateway"`)},
-	}, "relay-hash"))
-	relays, err := RelaysByName(ctx, db, []string{"search"})
+	}
+	require.NoError(t, store.CreateRelay(ctx, search, "relay-hash"))
+	relays, err := RelaysByID(ctx, db, []string{search.ID})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "relay", relays, nil)
 	relayConfigs := make([]schemas.RelayConfig, 0, len(relays))
@@ -525,7 +526,7 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	requireLoaderFillsEveryField(t, "relay config", relayConfigs, nil)
 	require.Len(t, relays, 1)
 	require.Len(t, relays[0].Config.Routes, 1)
-	routes, err := RelayRoutesByID(ctx, db, []string{RelayRouteKey("search", relays[0].Config.Routes[0].ID)})
+	routes, err := RelayRoutesByID(ctx, db, []string{RelayRouteKey(search.ID, relays[0].Config.Routes[0].ID)})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "relay route", routes, nil)
 

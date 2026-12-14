@@ -20,6 +20,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
@@ -119,7 +120,39 @@ func testRelay(name, description string) *schemas.RelayConfig {
 
 // liveRelay returns the relay record the server's live store holds under name.
 func liveRelay(server *BifrostHTTPServer, name string) (*registry.Relay, bool) {
-	return server.Config.LiveStore.Collections.Relays.Get(name)
+	return server.Config.LiveStore.Collections.Relays.GetBy(registry.RelayByName, name)
+}
+
+// relayID is the ID of the stored relay named name.
+func relayID(t *testing.T, server *BifrostHTTPServer, name string) string {
+	t.Helper()
+	ids, err := server.Config.ConfigStore.GetRelayIDsByName(context.Background(), []string{name})
+	require.NoError(t, err)
+	require.Contains(t, ids, name, "a relay named %s is stored", name)
+	return ids[name]
+}
+
+// storedRelay is the stored relay named name.
+func storedRelay(t *testing.T, server *BifrostHTTPServer, name string) *schemas.RelayConfig {
+	t.Helper()
+	cfg, err := server.Config.ConfigStore.GetRelay(context.Background(), relayID(t, server, name))
+	require.NoError(t, err)
+	return cfg
+}
+
+// withRelayID gives cfg the ID of the stored relay its name names, so an update replaces that relay.
+func withRelayID(t *testing.T, server *BifrostHTTPServer, cfg *schemas.RelayConfig) *schemas.RelayConfig {
+	t.Helper()
+	cfg.ID = relayID(t, server, cfg.Name)
+	return cfg
+}
+
+// deleteRelay deletes the stored relay named name and returns its ID.
+func deleteRelay(t *testing.T, server *BifrostHTTPServer, name string) string {
+	t.Helper()
+	id := relayID(t, server, name)
+	require.NoError(t, server.Config.ConfigStore.DeleteRelay(context.Background(), id))
+	return id
 }
 
 // credentialUpstream is an upstream that answers every call and records the credential the last
@@ -171,24 +204,23 @@ func TestRelayReloadBringsTheRelayIntoTheLiveStoreAndTheRuntime(t *testing.T) {
 	relayTo, received := credentialUpstream(t)
 
 	require.NoError(t, server.Config.ConfigStore.CreateRelay(ctx, relayTo("search", "sk-first"), ""))
-	require.NoError(t, server.ReloadRelay(ctx, "search"))
+	require.NoError(t, server.ReloadRelay(ctx, relayID(t, server, "search")))
 	record, ok := liveRelay(server, "search")
 	require.True(t, ok, "a written relay is in the live store")
-	stored, err := server.Config.ConfigStore.GetRelay(ctx, "search")
-	require.NoError(t, err)
+	stored := storedRelay(t, server, "search")
 	require.Equal(t, *stored, record.Config, "the record is the stored relay")
 	require.Len(t, record.Config.Routes, 1, "the record holds the relay's routes")
 	require.Equal(t, "Bearer sk-first", servedCredential(t, server, "search", received))
 
-	require.NoError(t, server.Config.ConfigStore.UpdateRelay(ctx, relayTo("search", "sk-second"), ""))
-	require.NoError(t, server.ReloadRelay(ctx, "search"))
+	require.NoError(t, server.Config.ConfigStore.UpdateRelay(ctx, withRelayID(t, server, relayTo("search", "sk-second")), ""))
+	require.NoError(t, server.ReloadRelay(ctx, relayID(t, server, "search")))
 	record, ok = liveRelay(server, "search")
 	require.True(t, ok)
 	require.Equal(t, "sk-second", record.Config.Credential.Value.GetValue(), "an updated relay replaces its record")
 	require.Equal(t, "Bearer sk-second", servedCredential(t, server, "search", received), "the runtime serves the updated relay")
 
-	require.NoError(t, server.Config.ConfigStore.DeleteRelay(ctx, "search"))
-	require.NoError(t, server.RemoveRelay(ctx, "search"))
+	searchID := deleteRelay(t, server, "search")
+	require.NoError(t, server.RemoveRelay(ctx, searchID))
 	_, ok = liveRelay(server, "search")
 	require.False(t, ok, "a deleted relay leaves the live store")
 	require.Empty(t, server.Client.RelayNames(), "a deleted relay is no longer served")
@@ -218,8 +250,9 @@ func TestRelayReloadRetriesAFailedReread(t *testing.T) {
 		ctx := context.Background()
 		relayTo, received := credentialUpstream(t)
 		require.NoError(t, server.Config.ConfigStore.CreateRelay(ctx, relayTo("search", "sk-first"), ""))
+		id := relayID(t, server, "search")
 		reads.left.Store(1)
-		require.NoError(t, server.ReloadRelay(ctx, "search"), "the retry reads the created relay")
+		require.NoError(t, server.ReloadRelay(ctx, id), "the retry reads the created relay")
 		require.Zero(t, reads.left.Load(), "the first re-read failed")
 		record, ok := liveRelay(server, "search")
 		require.True(t, ok, "the created relay is in the live store")
@@ -231,10 +264,11 @@ func TestRelayReloadRetriesAFailedReread(t *testing.T) {
 		ctx := context.Background()
 		relayTo, received := credentialUpstream(t)
 		require.NoError(t, server.Config.ConfigStore.CreateRelay(ctx, relayTo("search", "sk-first"), ""))
-		require.NoError(t, server.ReloadRelay(ctx, "search"))
-		require.NoError(t, server.Config.ConfigStore.UpdateRelay(ctx, relayTo("search", "sk-second"), ""))
+		require.NoError(t, server.ReloadRelay(ctx, relayID(t, server, "search")))
+		require.NoError(t, server.Config.ConfigStore.UpdateRelay(ctx, withRelayID(t, server, relayTo("search", "sk-second")), ""))
+		id := relayID(t, server, "search")
 		reads.left.Store(1)
-		require.NoError(t, server.ReloadRelay(ctx, "search"), "the retry reads the updated relay")
+		require.NoError(t, server.ReloadRelay(ctx, id), "the retry reads the updated relay")
 		require.Zero(t, reads.left.Load(), "the first re-read failed")
 		record, ok := liveRelay(server, "search")
 		require.True(t, ok)
@@ -252,8 +286,9 @@ func TestRelayReloadKeepsThePreviousStateWhenItsRereadFails(t *testing.T) {
 	t.Run("create", func(t *testing.T) {
 		server, reads := relayServer(t)
 		require.NoError(t, server.Config.ConfigStore.CreateRelay(context.Background(), testRelay("search", "first"), ""))
+		id := relayID(t, server, "search")
 		reads.left.Store(-1)
-		err := server.ReloadRelay(shortDeadline(t), "search")
+		err := server.ReloadRelay(shortDeadline(t), id)
 		reads.left.Store(0)
 		require.Error(t, err)
 		require.True(t, lib.IsSavedNotApplied(err), "the error says the create is saved: %v", err)
@@ -266,12 +301,13 @@ func TestRelayReloadKeepsThePreviousStateWhenItsRereadFails(t *testing.T) {
 		ctx := context.Background()
 		relayTo, received := credentialUpstream(t)
 		require.NoError(t, server.Config.ConfigStore.CreateRelay(ctx, relayTo("search", "sk-first"), ""))
-		require.NoError(t, server.ReloadRelay(ctx, "search"))
+		require.NoError(t, server.ReloadRelay(ctx, relayID(t, server, "search")))
 		require.Equal(t, "Bearer sk-first", servedCredential(t, server, "search", received))
 
-		require.NoError(t, server.Config.ConfigStore.UpdateRelay(ctx, relayTo("search", "sk-second"), ""))
+		require.NoError(t, server.Config.ConfigStore.UpdateRelay(ctx, withRelayID(t, server, relayTo("search", "sk-second")), ""))
+		id := relayID(t, server, "search")
 		reads.left.Store(-1)
-		err := server.ReloadRelay(shortDeadline(t), "search")
+		err := server.ReloadRelay(shortDeadline(t), id)
 		reads.left.Store(0)
 		require.Error(t, err)
 		require.True(t, lib.IsSavedNotApplied(err), "the error says the update is saved: %v", err)
@@ -292,8 +328,8 @@ func TestARelayRemovedWhileARebuildRunsIsNotServed(t *testing.T) {
 	ctx := context.Background()
 	for round := range 300 {
 		require.NoError(t, server.Config.ConfigStore.CreateRelay(ctx, testRelay("search", "first"), ""))
-		require.NoError(t, server.ReloadRelay(ctx, "search"))
-		require.NoError(t, server.Config.ConfigStore.DeleteRelay(ctx, "search"))
+		require.NoError(t, server.ReloadRelay(ctx, relayID(t, server, "search")))
+		searchID := deleteRelay(t, server, "search")
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Go(func() {
@@ -303,7 +339,7 @@ func TestARelayRemovedWhileARebuildRunsIsNotServed(t *testing.T) {
 		var removeErr error
 		wg.Go(func() {
 			<-start
-			removeErr = server.RemoveRelay(ctx, "search")
+			removeErr = server.RemoveRelay(ctx, searchID)
 		})
 		close(start)
 		wg.Wait()
@@ -312,8 +348,48 @@ func TestARelayRemovedWhileARebuildRunsIsNotServed(t *testing.T) {
 	}
 }
 
+// TestARelayCreatedAgainUnderADeletedRelaysNameIsANewRelay checks that a relay deleted and created
+// again under the same name is a new relay: it gets a new ID, a key whose re-read failed after the
+// delete, so it still holds the deleted relay's grant, is not allowed on the new relay, and a late
+// removal of the deleted relay leaves the new one held and served.
+func TestARelayCreatedAgainUnderADeletedRelaysNameIsANewRelay(t *testing.T) {
+	server, reads := relayServer(t)
+	ctx := context.Background()
+	require.NoError(t, server.Config.ConfigStore.CreateRelay(ctx, testRelay("search", "first"), ""))
+	oldID := relayID(t, server, "search")
+	require.NoError(t, server.ReloadRelay(ctx, oldID))
+	require.NoError(t, server.Config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-1", Name: "app", Value: *schemas.NewSecretVar("sk-bf-app"), IsActive: schemas.Ptr(true),
+		RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-1", RelayID: relayID(t, server, "search"), Routes: schemas.WhiteList{"*"}}},
+	}))
+	require.NoError(t, server.ReloadVirtualKey(ctx, "vk-1"))
+
+	require.Equal(t, oldID, deleteRelay(t, server, "search"), "a delete returns the deleted relay's ID")
+	reads.left.Store(-1)
+	require.Error(t, server.RemoveRelay(shortDeadline(t), oldID), "the key's re-read fails")
+	reads.left.Store(0)
+
+	require.NoError(t, server.Config.ConfigStore.CreateRelay(ctx, testRelay("search", "second"), ""))
+	newID := relayID(t, server, "search")
+	require.NotEqual(t, oldID, newID, "the relay created again gets a new ID")
+	require.NoError(t, server.ReloadRelay(ctx, newID))
+
+	key, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
+	require.True(t, ok)
+	require.Equal(t, []string{oldID}, registry.GrantedRelays(key.Grants), "the key still holds the deleted relay's grant")
+	permit := grant.NewPermit(grant.PermitVirtualKey, key.ID, key.Name, true, false, nil, nil, grant.WithRelayPermits(key.Grants.Relays))
+	access := grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)
+	require.False(t, access.IsRelayAllowed(newID, ""), "the deleted relay's grant does not reach the new relay")
+
+	require.NoError(t, server.RemoveRelay(ctx, oldID), "a late removal of the deleted relay")
+	record, ok := liveRelay(server, "search")
+	require.True(t, ok, "a late removal of the deleted relay leaves the new one in memory")
+	require.Equal(t, newID, record.Config.ID)
+	require.Equal(t, []string{"search"}, server.Client.RelayNames(), "and served")
+}
+
 // TestRelayRemoveDropsTheRecordWithoutReadingIt checks that RemoveRelay drops a deleted relay's
-// record by name, and stops serving it, with every read failing: with no key granting it, it reads
+// record by ID, and stops serving it, with every read failing: with no key granting it, it reads
 // nothing and succeeds, and with a key that held a grant of the relay the record still leaves while
 // the key's failed re-read, through the grant link, is returned as saved but not loaded and the key
 // keeps its previous record.
@@ -329,21 +405,21 @@ func TestRelayRemoveDropsTheRecordWithoutReadingIt(t *testing.T) {
 			server, reads := relayServer(t)
 			ctx := context.Background()
 			require.NoError(t, server.Config.ConfigStore.CreateRelay(ctx, testRelay("search", "first"), ""))
-			require.NoError(t, server.ReloadRelay(ctx, "search"))
+			require.NoError(t, server.ReloadRelay(ctx, relayID(t, server, "search")))
 			if tc.granted {
 				require.NoError(t, server.Config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
 					ID: "vk-1", Name: "app", Value: *schemas.NewSecretVar("sk-bf-app"), IsActive: schemas.Ptr(true),
-					RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-1", RelayName: "search"}},
+					RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-1", RelayID: relayID(t, server, "search")}},
 				}))
 				err := server.ReloadVirtualKey(ctx, "vk-1")
 				require.NoError(t, err)
 			}
 			_, ok := liveRelay(server, "search")
 			require.True(t, ok, "memory holds the relay before the delete")
-			require.NoError(t, server.Config.ConfigStore.DeleteRelay(ctx, "search"))
+			searchID := deleteRelay(t, server, "search")
 
 			reads.left.Store(-1)
-			err := server.RemoveRelay(shortDeadline(t), "search")
+			err := server.RemoveRelay(shortDeadline(t), searchID)
 			reads.left.Store(0)
 
 			_, ok = liveRelay(server, "search")
@@ -357,7 +433,7 @@ func TestRelayRemoveDropsTheRecordWithoutReadingIt(t *testing.T) {
 			require.True(t, lib.IsSavedNotApplied(err), "the error says the delete is saved: %v", err)
 			key, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
 			require.True(t, ok)
-			require.Equal(t, []string{"search"}, registry.GrantedRelays(key.Grants), "the key keeps its previous record")
+			require.Equal(t, []string{searchID}, registry.GrantedRelays(key.Grants), "the key keeps its previous record")
 		})
 	}
 }
@@ -419,14 +495,13 @@ func TestRelayCreateWhoseEndpointDoesNotCompileOnceStoredIsKept(t *testing.T) {
 	create := serveRelayRoute(routes, fasthttp.MethodPost, "/api/relays", body)
 	require.Equal(t, fasthttp.StatusInternalServerError, create.Response.StatusCode(), string(create.Response.Body()))
 	require.Contains(t, string(create.Response.Body()), handlers.SavedNotAppliedCode)
-	_, err := server.Config.ConfigStore.GetRelay(context.Background(), "search")
-	require.NoError(t, err, "the row is kept")
+	storedRelay(t, server, "search") // the row is kept
 	_, ok := liveRelay(server, "search")
 	require.True(t, ok, "memory holds the record")
 	require.Empty(t, server.Client.RelayNames(), "nothing is served")
 
 	broken.Store(false)
-	require.NoError(t, server.ReloadRelay(context.Background(), "search"))
+	require.NoError(t, server.ReloadRelay(context.Background(), relayID(t, server, "search")))
 	require.Equal(t, []string{"search"}, server.Client.RelayNames(), "a reload once the proxy reads again serves the relay")
 }
 
@@ -442,14 +517,13 @@ func TestRelayEditThatDropsARouteRereadsTheKeysGrantedIt(t *testing.T) {
 	const relayFields = `"base_url":"https://search.example.com","auth":{"type":"bearer"},"credential":{"value":"sk-search"}`
 	create := serveRelayRoute(routes, fasthttp.MethodPost, "/api/relays", `{"name":"search",`+relayFields+`,"routes":[{"method":"POST","path":"/search"},{"method":"POST","path":"/extract"}]}`)
 	require.Equal(t, fasthttp.StatusCreated, create.Response.StatusCode(), string(create.Response.Body()))
-	stored, err := server.Config.ConfigStore.GetRelay(ctx, "search")
-	require.NoError(t, err)
+	stored := storedRelay(t, server, "search")
 	require.Len(t, stored.Routes, 2)
 	search, extract := stored.Routes[0].ID, stored.Routes[1].ID
 	for id, granted := range map[string]schemas.WhiteList{"vk-route": {extract}, "vk-every": {"*"}} {
 		require.NoError(t, server.Config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
 			ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true),
-			RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: id, RelayName: "search", Routes: granted}},
+			RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: id, RelayID: relayID(t, server, "search"), Routes: granted}},
 		}))
 		require.NoError(t, server.ReloadVirtualKey(ctx, id))
 	}
@@ -458,15 +532,15 @@ func TestRelayEditThatDropsARouteRereadsTheKeysGrantedIt(t *testing.T) {
 		require.True(t, ok, "memory holds %s", id)
 		return key.Grants.Relays
 	}
-	every := []schemas.RelayPermit{{Relay: "search", Routes: schemas.WhiteList{"*"}}}
+	every := []schemas.RelayPermit{{RelayID: relayID(t, server, "search"), Routes: schemas.WhiteList{"*"}}}
 	route := func(id, path string) string { return `{"id":"` + id + `","method":"POST","path":"` + path + `"}` }
 
-	keep := serveRelayRoute(routes, fasthttp.MethodPut, "/api/relays/search", `{`+relayFields+`,"routes":[`+route(search, "/search")+`,`+route(extract, "/extract")+`]}`)
+	keep := serveRelayRoute(routes, fasthttp.MethodPut, "/api/relays/"+relayID(t, server, "search"), `{`+relayFields+`,"routes":[`+route(search, "/search")+`,`+route(extract, "/extract")+`]}`)
 	require.Equal(t, fasthttp.StatusOK, keep.Response.StatusCode(), string(keep.Response.Body()))
-	require.Equal(t, []schemas.RelayPermit{{Relay: "search", Routes: schemas.WhiteList{extract}}}, grants("vk-route"), "an edit that keeps every route keeps the grant")
+	require.Equal(t, []schemas.RelayPermit{{RelayID: relayID(t, server, "search"), Routes: schemas.WhiteList{extract}}}, grants("vk-route"), "an edit that keeps every route keeps the grant")
 	require.Equal(t, every, grants("vk-every"))
 
-	drop := serveRelayRoute(routes, fasthttp.MethodPut, "/api/relays/search", `{`+relayFields+`,"routes":[`+route(search, "/search")+`]}`)
+	drop := serveRelayRoute(routes, fasthttp.MethodPut, "/api/relays/"+relayID(t, server, "search"), `{`+relayFields+`,"routes":[`+route(search, "/search")+`]}`)
 	require.Equal(t, fasthttp.StatusOK, drop.Response.StatusCode(), string(drop.Response.Body()))
 	require.Empty(t, grants("vk-route"), "the key granted only the dropped route loses its grant, as its row does")
 	require.Equal(t, every, grants("vk-every"), "a key granted every route keeps its grant")
@@ -481,18 +555,18 @@ func TestRelayChangesReachMemoryBeforeTheRelayRuntimeIsBuilt(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, server.Config.ConfigStore.CreateRelay(ctx, testRelay("search", "first"), ""))
 
-	require.ErrorIs(t, server.ReloadRelay(ctx, "search"), errRelaysNotInitialized, "the call says the runtime did not follow")
+	require.ErrorIs(t, server.ReloadRelay(ctx, relayID(t, server, "search")), errRelaysNotInitialized, "the call says the runtime did not follow")
 	_, ok := liveRelay(server, "search")
 	require.True(t, ok, "the record follows the row before the runtime exists")
 
 	require.NoError(t, server.Config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
 		ID: "vk-1", Name: "app", Value: *schemas.NewSecretVar("sk-bf-app"), IsActive: schemas.Ptr(true),
-		RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-1", RelayName: "search"}},
+		RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-1", RelayID: relayID(t, server, "search")}},
 	}))
 	require.NoError(t, server.ReloadVirtualKey(ctx, "vk-1"))
-	require.NoError(t, server.Config.ConfigStore.DeleteRelay(ctx, "search"))
+	searchID := deleteRelay(t, server, "search")
 
-	require.ErrorIs(t, server.RemoveRelay(ctx, "search"), errRelaysNotInitialized, "the call says the runtime did not follow")
+	require.ErrorIs(t, server.RemoveRelay(ctx, searchID), errRelaysNotInitialized, "the call says the runtime did not follow")
 	_, ok = liveRelay(server, "search")
 	require.False(t, ok, "the record is dropped before the runtime exists")
 	key, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
@@ -512,7 +586,7 @@ func TestAProxyChangeReadsTheRelaysAgainBeforeRebuildingThem(t *testing.T) {
 	relayTo, received := credentialUpstream(t)
 	t.Setenv("BIFROST_TEST_RELAY_TOKEN", "sk-first")
 	require.NoError(t, server.Config.ConfigStore.CreateRelay(ctx, relayTo("search", "env.BIFROST_TEST_RELAY_TOKEN"), ""))
-	require.NoError(t, server.ReloadRelay(ctx, "search"))
+	require.NoError(t, server.ReloadRelay(ctx, relayID(t, server, "search")))
 	require.Equal(t, "Bearer sk-first", servedCredential(t, server, "search", received), "fixture check: the endpoint sends the resolved secret")
 
 	t.Setenv("BIFROST_TEST_RELAY_TOKEN", "sk-rotated")

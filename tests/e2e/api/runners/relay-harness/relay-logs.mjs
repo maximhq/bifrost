@@ -1,6 +1,6 @@
 // Relay harness cases: the Relay Logs API and /metrics series.
 // build-relay-harness.mjs generates the collection from these; an item's name gets the " - relays-e2e" suffix.
-import { folder, item, mint } from "../lib/relay-harness.mjs";
+import { folder, item, keepRelayId, mint } from "../lib/relay-harness.mjs";
 
 export const relayLogs = folder("Relay Logs: filters, redaction, content policy, details, stats, deletes and /metrics series",
   "A run-scoped relay under /v1/program with an extra header read from the gateway's environment (X-Relay-Env: env.RELAY_E2E_HEADER, which make dev sets to relay-e2e-header-value) and routes that match on it, priced at a $0.004 fee for POST. Three calls make the rows the filters are checked against: a priced POST with credential-looking query parameters, x-bf-lh-* and x-bf-dim-* labels and a User-Agent; a GET that is not billable; and a POST the upstream answers 500. Every filter is scoped to the run-scoped relay with relay_names, so the counts are exact. A key with content logging off hides bodies and the query string; the x-bf-disable-content-logging header changes nothing while client.allow_per_request_content_storage_override is off (the shared profile). The relay's calls reach /metrics with their relay, route, method and status labels.", [
@@ -45,7 +45,8 @@ export const relayLogs = folder("Relay Logs: filters, redaction, content policy,
     helpers: true,
     test: [
       "expectStatus(201, 'create');",
-      "var key = { name: 'harness-relay-gap-nocontent-' + pm.collectionVariables.get('relayGapLogsStamp'), is_active: true, disable_content_logging: true, relay_grants: [{ relay_name: pm.collectionVariables.get('relayGapLogs') }] };",
+      keepRelayId("relayGapLogsId"),
+      "var key = { name: 'harness-relay-gap-nocontent-' + pm.collectionVariables.get('relayGapLogsStamp'), is_active: true, disable_content_logging: true, relay_grants: [{ relay_id: json().id }] };",
       "api('POST', '/api/governance/virtual-keys', key, function (err, res, body) {",
       "  pm.test('create content-off key: HTTP 200', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(200); });",
       "  var vk = body.virtual_key || {};",
@@ -57,7 +58,7 @@ export const relayLogs = folder("Relay Logs: filters, redaction, content policy,
   item({
     name: "the relay API shows the env-backed extra header as its reference with the value masked",
     method: "GET",
-    url: "{{baseUrl}}/api/relays/{{relayGapLogs}}",
+    url: "{{baseUrl}}/api/relays/{{relayGapLogsId}}",
     headers: { "Content-Type": "application/json" },
     helpers: true,
     test: [
@@ -217,10 +218,10 @@ export const relayLogs = folder("Relay Logs: filters, redaction, content policy,
     test: [
       "var RELAY = pm.collectionVariables.get('relayGapLogs');",
       "// A control relay prices one call below the range ($0.002) and one above it ($0.006), so a bound that is ignored lets one in.",
-      "var CTRL = RELAY + '-range';",
+      "var CTRL = RELAY + '-range', ctrlId = '';",
       "function fail(label, err, res) { pm.test(label, function () { pm.expect.fail(err ? String(err) : res.code + ' ' + res.text()); }); }",
       "function call(path, cb) { pm.sendRequest({ url: BASE + '/relay/' + CTRL + path, method: 'POST', header: { 'Content-Type': 'application/json' }, body: { mode: 'raw', raw: '{}' } }, function (err, res) { if (err || res.code !== 200) { cleanup(); return fail('cost range: the control call ' + path + ' answers 200', err, res); } cb(); }); }",
-      "function cleanup() { api('DELETE', '/api/relays/' + CTRL, undefined, function (err, res) { pm.test('cost range: the control relay is deleted', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(204); }); }); }",
+      "function cleanup() { api('DELETE', '/api/relays/' + ctrlId, undefined, function (err, res) { pm.test('cost range: the control relay is deleted', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(204); }); }); }",
       "function check(attempt) {",
       "  // The range query's scope without its bounds, so it sees the same rows the bounds then filter.",
       "  api('GET', '/api/relay-logs?relay_names=' + encodeURIComponent(RELAY) + ',' + encodeURIComponent(CTRL) + '&limit=50', undefined, function (err, res, body) {",
@@ -241,8 +242,9 @@ export const relayLogs = folder("Relay Logs: filters, redaction, content policy,
       "    });",
       "  });",
       "}",
-      "api('POST', '/api/relays', { name: CTRL, description: 'Created and deleted by the relays-e2e harness', base_url: 'http://127.0.0.1:8783/v1/program', credential: { value: 'sk-harness-relay-range' }, usage: { cost_per_request: 0.004 }, routes: [{ method: 'POST', path: '/low', usage: { cost_per_request: 0.002 } }, { method: 'POST', path: '/high', usage: { cost_per_request: 0.006 } }] }, function (err, res) {",
+      "api('POST', '/api/relays', { name: CTRL, description: 'Created and deleted by the relays-e2e harness', base_url: 'http://127.0.0.1:8783/v1/program', credential: { value: 'sk-harness-relay-range' }, usage: { cost_per_request: 0.004 }, routes: [{ method: 'POST', path: '/low', usage: { cost_per_request: 0.002 } }, { method: 'POST', path: '/high', usage: { cost_per_request: 0.006 } }] }, function (err, res, created) {",
       "  if (err || res.code !== 201) { return fail('cost range: the control relay is created', err, res); }",
+      "  ctrlId = created.id || '';",
       "  call('/low', function () { call('/high', function () { check(0); }); });",
       "});",
     ],
@@ -381,7 +383,7 @@ export const relayLogs = folder("Relay Logs: filters, redaction, content policy,
   item({
     name: "[EXPECT-204] cleanup: delete the run-scoped Relay Logs relay and key",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayGapLogs}}",
+    url: "{{baseUrl}}/api/relays/{{relayGapLogsId}}",
     headers: { "Content-Type": "application/json" },
     helpers: true,
     test: [

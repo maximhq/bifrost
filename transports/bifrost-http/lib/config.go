@@ -6015,24 +6015,20 @@ func updateGovernanceConfigInStore(
 		// The relays the file could grant, loaded once on first use: declared grants are checked
 		// against them, so a typo in one key's relay_configs is skipped with a warning rather than
 		// failing the sync.
-		var storedRelayNames map[string][]string
-		relayNamesForGrants := func() (map[string][]string, error) {
-			if storedRelayNames != nil {
-				return storedRelayNames, nil
+		var storedRelays map[string]*schemas.RelayConfig
+		relaysForGrants := func() (map[string]*schemas.RelayConfig, error) {
+			if storedRelays != nil {
+				return storedRelays, nil
 			}
 			relays, err := config.ConfigStore.ListRelays(ctx)
 			if err != nil {
 				return nil, err
 			}
-			storedRelayNames = make(map[string][]string, len(relays))
+			storedRelays = make(map[string]*schemas.RelayConfig, len(relays))
 			for _, r := range relays {
-				routeIDs := make([]string, 0, len(r.Routes))
-				for _, route := range r.Routes {
-					routeIDs = append(routeIDs, route.ID)
-				}
-				storedRelayNames[r.Name] = routeIDs
+				storedRelays[r.Name] = r
 			}
-			return storedRelayNames, nil
+			return storedRelays, nil
 		}
 
 		// Create virtual keys with explicit association handling
@@ -6071,7 +6067,7 @@ func updateGovernanceConfigInStore(
 			virtualKey.RelayConfigs = relayGrants
 			virtualKey.AgentGrants = agentGrants
 			if len(relayGrants) > 0 && !governed.skipKeyLimits(virtualKey.ID) {
-				stored, err := relayNamesForGrants()
+				stored, err := relaysForGrants()
 				if err != nil {
 					return fmt.Errorf("failed to list relays for virtual key relay grants: %w", err)
 				}
@@ -6155,7 +6151,7 @@ func updateGovernanceConfigInStore(
 			if !governed.skipKeyLimits(virtualKey.ID) {
 				grants := []configstoreTables.TableVirtualKeyRelayGrant{}
 				if len(virtualKey.RelayConfigs) > 0 {
-					stored, err := relayNamesForGrants()
+					stored, err := relaysForGrants()
 					if err != nil {
 						return fmt.Errorf("failed to list relays for virtual key relay grants: %w", err)
 					}
@@ -10783,14 +10779,15 @@ func (c *Config) GetA2APrivateAllowlist() []string {
 	return slices.Clone(c.ClientSettings().A2APrivateAllowlist)
 }
 
-// grantableRelayGrants returns the grants a key's relay_configs in config.json can make: each relay
+// grantableRelayGrants returns the grants a key's relay_configs in config.json can make, each naming
+// its relay by the ID of the stored relay its name addresses (stored holds them by name): each relay
 // once, only relays that are stored, and only route IDs that are routes of their relay. A repeated
 // relay is dropped silently; a relay no stored relay carries (a typo, or a declaration
 // loadRelaysConfig skipped as invalid), or a route ID it does not have, is dropped with a warning, as
 // other unresolvable references on a key are, so one bad grant never fails the whole governance
 // sync. A grant whose every route was dropped is skipped. The store rejects all of these, and the
 // sync treats a store error as fatal.
-func grantableRelayGrants(grants []configstoreTables.TableVirtualKeyRelayGrant, stored map[string][]string, vkID, vkName string) []configstoreTables.TableVirtualKeyRelayGrant {
+func grantableRelayGrants(grants []configstoreTables.TableVirtualKeyRelayGrant, stored map[string]*schemas.RelayConfig, vkID, vkName string) []configstoreTables.TableVirtualKeyRelayGrant {
 	out := make([]configstoreTables.TableVirtualKeyRelayGrant, 0, len(grants))
 	seen := make(map[string]bool, len(grants))
 	for _, g := range grants {
@@ -10798,7 +10795,7 @@ func grantableRelayGrants(grants []configstoreTables.TableVirtualKeyRelayGrant, 
 			continue
 		}
 		seen[g.RelayName] = true
-		routeIDs, ok := stored[g.RelayName]
+		relay, ok := stored[g.RelayName]
 		if !ok {
 			logger.Warn("virtual key %s (%s): relay_configs names relay %q, which is not configured; skipping that grant", vkID, vkName, g.RelayName)
 			continue
@@ -10815,7 +10812,7 @@ func grantableRelayGrants(grants []configstoreTables.TableVirtualKeyRelayGrant, 
 		if !routes.IsUnrestricted() {
 			kept := make(schemas.WhiteList, 0, len(routes))
 			for _, id := range routes {
-				if slices.Contains(routeIDs, id) {
+				if slices.ContainsFunc(relay.Routes, func(r schemas.RelayRouteConfig) bool { return r.ID == id }) {
 					kept = append(kept, id)
 					continue
 				}
@@ -10826,7 +10823,7 @@ func grantableRelayGrants(grants []configstoreTables.TableVirtualKeyRelayGrant, 
 			}
 			routes = kept
 		}
-		out = append(out, configstoreTables.TableVirtualKeyRelayGrant{RelayName: g.RelayName, Routes: routes})
+		out = append(out, configstoreTables.TableVirtualKeyRelayGrant{RelayID: relay.ID, Routes: routes})
 	}
 	return out
 }

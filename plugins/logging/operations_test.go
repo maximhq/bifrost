@@ -7004,16 +7004,19 @@ func TestRelayLogQueryRedaction(t *testing.T) {
 	require.True(t, strings.HasSuffix(got, "&flag"), "a parameter without a value is kept as is")
 }
 
-// The job row is filed under the relay that served the start call, even when the entry found by a
-// shared x-request-id belongs to another relay's call in flight.
+// textractRelayID is the ID of the relay the job row tests start their jobs on.
+const textractRelayID = "relay-id-textract"
+
+// The job row is filed under the ID of the relay that served the start call, even when the entry found
+// by a shared x-request-id belongs to another relay's call in flight.
 func TestRelayJobRowTakesTheRelayFromTheReply(t *testing.T) {
 	store := &endpointJobStore{jobs: map[string]*cstables.TableProviderJob{}}
 	plugin := policyTestPlugin(t, nil, nil, true)
 	plugin.batchStore = store
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-1", RequestID: "shared", RelayName: "slowrelay"}, "textract", &schemas.RelayJobHandle{ID: "j-77", Params: `{"job":{}}`}, nil)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-1", RequestID: "shared", RelayName: "slowrelay"}, textractRelayID, &schemas.RelayJobHandle{ID: "j-77", Params: `{"job":{}}`}, nil)
 	require.Len(t, store.jobs, 1)
 	for _, row := range store.jobs {
-		require.Equal(t, "textract", row.Provider)
+		require.Equal(t, textractRelayID, row.Provider)
 	}
 }
 
@@ -7025,7 +7028,7 @@ func TestRelayJobRecordKeepsOnlyTheStartDimensions(t *testing.T) {
 	plugin.batchStore = store
 	start := &logstore.RelayLog{ID: "req-1", RequestID: "req-1", RelayName: "textract", RoutePath: "/v1/textract",
 		App: schemas.Ptr("curl"), UserAgent: schemas.Ptr("curl/8.7.1"), VirtualKeyName: schemas.Ptr("team-key"), UserEmail: schemas.Ptr("a@b.c")}
-	plugin.recordEndpointJob(start, "textract", &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{"status_path":"s"}}`}, map[string]string{"region": "eu-west"})
+	plugin.recordEndpointJob(start, textractRelayID, &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{"status_path":"s"}}`}, map[string]string{"region": "eu-west"})
 	require.Len(t, store.jobs, 1)
 	for _, row := range store.jobs {
 		require.NotNil(t, row.Params)
@@ -7046,33 +7049,33 @@ func TestRelayJobRowDedupesIdempotentStarts(t *testing.T) {
 	job := &schemas.RelayJobHandle{ID: "j-1", IntervalSeconds: 30, Params: `{"job":{}}`}
 
 	first := &logstore.RelayLog{ID: "req-1", RequestID: "req-1", RelayName: "textract", BudgetIDsParsed: []string{"budget-1"}}
-	plugin.recordEndpointJob(first, "", job, nil)
+	plugin.recordEndpointJob(first, textractRelayID, job, nil)
 	require.Len(t, store.jobs, 1)
 	var row *cstables.TableProviderJob
 	for _, r := range store.jobs {
 		row = r
 	}
-	require.Equal(t, "textract", row.Provider)
+	require.Equal(t, textractRelayID, row.Provider)
 	require.Equal(t, cstables.ProviderJobKindRelay, row.Kind)
 	require.Equal(t, "j-1", schemas.RelayUpstreamJobID(row.JobID))
 	require.Equal(t, `["budget-1"]`, *row.BudgetIDs)
 	require.Equal(t, "req-1", *row.SourceLogID)
 
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-2", RequestID: "req-2", RelayName: "textract"}, "", job, nil)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-2", RequestID: "req-2", RelayName: "textract"}, textractRelayID, job, nil)
 	require.Len(t, store.jobs, 1, "a retried start while the job is open records nothing new")
 
 	row.AccountingStatus = cstables.ProviderJobAccountingStatusAccounted
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-3", RequestID: "req-3", RelayName: "textract"}, "", job, nil)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-3", RequestID: "req-3", RelayName: "textract"}, textractRelayID, job, nil)
 	require.Len(t, store.jobs, 1, "a start retried after its job was charged is not charged again")
 
 	reusing := &schemas.RelayJobHandle{ID: "j-1", IntervalSeconds: 30, Params: `{"job":{}}`, ReusedIDIsNewJob: true}
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-3b", RequestID: "req-3b", RelayName: "textract"}, "", reusing, nil)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-3b", RequestID: "req-3b", RelayName: "textract"}, textractRelayID, reusing, nil)
 	require.Len(t, store.jobs, 2, "with reused_id_is_new_job an id reused after settlement is a new job")
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-4", RequestID: "req-4", RelayName: "textract"}, "", reusing, nil)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-4", RequestID: "req-4", RelayName: "textract"}, textractRelayID, reusing, nil)
 	require.Len(t, store.jobs, 2, "a retried start of the reused job dedupes against its slot")
 
 	store.fail = errors.New("database is down")
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-5", RequestID: "req-5", RelayName: "textract"}, "", &schemas.RelayJobHandle{ID: "j-2", Params: `{"job":{}}`}, nil)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-5", RequestID: "req-5", RelayName: "textract"}, textractRelayID, &schemas.RelayJobHandle{ID: "j-2", Params: `{"job":{}}`}, nil)
 	require.Len(t, store.jobs, 2, "a lookup error records nothing rather than risk a duplicate row")
 }
 
@@ -7085,18 +7088,18 @@ func TestRelayJobRowFollowsTheStatusCheckAcrossStartRouteEdits(t *testing.T) {
 	plugin.batchStore = store
 	key := relay.JobPollKey(schemas.RelayJobPoll{Method: "GET", Path: "/jobs/{{job.id}}"})
 	before := &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{}}`, RouteKey: key}
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-1", RequestID: "req-1", RelayName: "textract"}, "", before, nil)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-1", RequestID: "req-1", RelayName: "textract"}, textractRelayID, before, nil)
 	after := &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{"usage":{"cost_per_request":0.2}}}`, RouteKey: key}
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-2", RequestID: "req-2", RelayName: "textract"}, "", after, nil)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-2", RequestID: "req-2", RelayName: "textract"}, textractRelayID, after, nil)
 	require.Len(t, store.jobs, 1, "a start retried after the start route was edited is the same job")
 
 	for _, row := range store.jobs {
 		row.AccountingStatus = cstables.ProviderJobAccountingStatusAccounted
 	}
 	reusing := &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{}}`, RouteKey: key, ReusedIDIsNewJob: true}
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-3", RequestID: "req-3", RelayName: "textract"}, "", reusing, nil)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-3", RequestID: "req-3", RelayName: "textract"}, textractRelayID, reusing, nil)
 	require.Len(t, store.jobs, 2)
-	gen2, _ := jobaccounting.RelayJobRowID("textract", key, "j-1", 2)
+	gen2, _ := jobaccounting.RelayJobRowID(textractRelayID, key, "j-1", 2)
 	require.Contains(t, store.jobs, gen2, "a reused id after settlement opens the next generation of the same job")
 }
 
@@ -7107,14 +7110,14 @@ func TestRelayJobRowPastSixtyFourGenerationsTakesTheNextSlot(t *testing.T) {
 	plugin := policyTestPlugin(t, nil, nil, true)
 	plugin.batchStore = store
 	for gen := 1; gen <= 64; gen++ {
-		id, scoped := jobaccounting.RelayJobRowID("textract", "", "j-1", gen)
+		id, scoped := jobaccounting.RelayJobRowID(textractRelayID, "", "j-1", gen)
 		store.jobs[id] = &cstables.TableProviderJob{ID: id, JobID: scoped, AccountingStatus: cstables.ProviderJobAccountingStatusAccounted}
 	}
 	reusing := &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{}}`, ReusedIDIsNewJob: true}
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "row-a", RequestID: "shared", RelayName: "textract"}, "", reusing, nil)
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "row-b", RequestID: "shared", RelayName: "textract"}, "", reusing, nil)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "row-a", RequestID: "shared", RelayName: "textract"}, textractRelayID, reusing, nil)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "row-b", RequestID: "shared", RelayName: "textract"}, textractRelayID, reusing, nil)
 	require.Len(t, store.jobs, 65)
-	gen65, _ := jobaccounting.RelayJobRowID("textract", "", "j-1", 65)
+	gen65, _ := jobaccounting.RelayJobRowID(textractRelayID, "", "j-1", 65)
 	require.Contains(t, store.jobs, gen65)
 }
 

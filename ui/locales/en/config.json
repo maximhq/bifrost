@@ -1447,11 +1447,11 @@
 		"addSheet": {
 			"toastAdded": "Relay added successfully",
 			"toastFailed": "Failed to add relay",
-			"title": "Add relay",
-			"nameLabel": "Name (Required)",
-			"nameInfo": "Callers use /relay/<name>. It cannot be changed later."
+			"title": "Add relay"
 		},
 		"fields": {
+			"nameLabel": "Name (Required)",
+			"nameInfo": "Callers use /relay/<name>/. Renaming the relay changes that address, and callers must use the new one.",
 			"baseUrlLabel": "Base URL (Required)",
 			"baseUrlInfo": "Every request is pinned under this origin and path; callers cannot reach another host.",
 			"method": "Method"
@@ -1749,6 +1749,7 @@
 			"anyPathLabel": "Relay Any Path",
 			"anyPathInfo": "Relay requests that match no route instead of refusing them with 404. Unrouted POSTs use the relay pricing.",
 			"anyPathWarning": "Every path on the upstream is reachable with this relay's credential. Prefer listing routes.",
+			"renameWarning": "Saving changes this relay's address to /relay/{{name}}/. Callers must use the new address; /relay/{{previous}}/ stops working.",
 			"pricingTitle": "Pricing",
 			"pricingInfo": "The default price of a counted call. Routes can override any field. The cost is charged to the caller's virtual key, team and customer budgets.",
 			"streamingTitle": "Streaming",

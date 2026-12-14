@@ -213,11 +213,13 @@ async function main() {
 	const echoPort = await listen(echo, "127.0.0.1");
 	const echoURL = `http://127.0.0.1:${echoPort}`;
 	const added = [];
+	// Each region's relay id, from its create answer: the management API deletes a relay by its id.
+	const relayIds = new Map();
 	const results = [];
 	try {
 		for (const region of [regions.eu, regions.us]) {
 			await addEchoProvider(region.api, providerName, echoURL);
-			await addEchoRelay(region.api, relayName, echoURL);
+			relayIds.set(region.id, (await addEchoRelay(region.api, relayName, echoURL))?.id || "");
 			added.push(region);
 		}
 		results.push({ name: "eu startup sees its us peer", failures: peerProbeFailures(regions.eu, regions.us) });
@@ -228,8 +230,9 @@ async function main() {
 		results.push({ name: "run", failures: [err.message] });
 	} finally {
 		for (const region of added) {
+			const relayId = relayIds.get(region.id);
 			for (const [method, path] of [
-				["DELETE", `/api/relays/${encodeURIComponent(relayName)}`],
+				...(relayId ? [["DELETE", `/api/relays/${encodeURIComponent(relayId)}`]] : []),
 				["DELETE", `/api/providers/${encodeURIComponent(providerName)}`],
 			]) {
 				const res = await region.api.request(method, path).catch((e) => ({ ok: false, text: e.message }));

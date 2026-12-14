@@ -14,10 +14,12 @@ import (
 	"time"
 
 	"github.com/fasthttp/router"
+	"github.com/google/uuid"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 
 	"fmt"
 
@@ -42,13 +44,14 @@ type liveRelayManager struct {
 	runtime *bifrost.Bifrost
 }
 
-// ReloadRelay re-reads the relay into the live store, then rebuilds its endpoint.
-func (m *liveRelayManager) ReloadRelay(ctx context.Context, name string, opts ...livestore.RefreshOption) error {
-	if err := lib.RefreshLiveStore(ctx, m.config.LiveStore, []livestore.Ref{{Kind: livestore.KindRelay, ID: name}}, opts...); err != nil {
+// ReloadRelay re-reads the relay with ID id into the live store, then has the runtime rebuild the
+// relay's endpoint under the name its record holds.
+func (m *liveRelayManager) ReloadRelay(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	if err := lib.RefreshLiveStore(ctx, m.config.LiveStore, []livestore.Ref{{Kind: livestore.KindRelay, ID: id}}, opts...); err != nil {
 		return err
 	}
-	if err := m.runtime.ReloadRelay(name); err != nil {
-		return &lib.NotAppliedError{Kind: livestore.KindRelay, ID: name, Err: err}
+	if err := m.runtime.ReloadRelay(id); err != nil {
+		return &lib.NotAppliedError{Kind: livestore.KindRelay, ID: id, Err: err}
 	}
 	return nil
 }
@@ -63,11 +66,11 @@ func (m *liveRelayManager) ServeRelay(ctx *schemas.BifrostContext, in relay.Requ
 	return m.runtime.ServeRelay(ctx, in)
 }
 
-// RemoveRelay drops the relay's record, the keys that granted it being re-read, then has the runtime
-// follow it, which stops serving the relay.
-func (m *liveRelayManager) RemoveRelay(ctx context.Context, name string) error {
-	err := lib.RefreshLiveStore(ctx, m.config.LiveStore, []livestore.Ref{{Kind: livestore.KindRelay, ID: name, Remove: true}})
-	_ = m.runtime.RemoveRelay(name)
+// RemoveRelay drops the record of the relay with ID id, the keys that granted it being re-read, then
+// has the runtime follow it, which stops serving the relay.
+func (m *liveRelayManager) RemoveRelay(ctx context.Context, id string) error {
+	err := lib.RefreshLiveStore(ctx, m.config.LiveStore, []livestore.Ref{{Kind: livestore.KindRelay, ID: id, Remove: true}})
+	_ = m.runtime.RemoveRelay(id)
 	return err
 }
 
@@ -97,20 +100,41 @@ func newRelaysTestHandler(t *testing.T) (*RelaysHandler, configstore.ConfigStore
 	return h, config.ConfigStore, runtime
 }
 
-func pteRequest(method, body string, name string) *fasthttp.RequestCtx {
+// pteRequest is a request to the relays API with body, addressed to the relay with ID id when id is
+// set.
+func pteRequest(method, body string, id string) *fasthttp.RequestCtx {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(method)
 	ctx.Request.SetBodyString(body)
-	if name != "" {
-		ctx.SetUserValue("name", name)
+	if id != "" {
+		ctx.SetUserValue("id", id)
 	}
 	return ctx
 }
 
-// TestRelaysHandlerCRUD walks the management API: a create stores the relay and serves it, a
-// duplicate or invalid one is refused and stores nothing, the list and get read the config store, an
-// update keeps a redacted secret sent back and renames are refused, the preview prices a saved
-// relay, and a delete stops serving it.
+// relayIDOf is the ID of the stored relay named name, which the routes address it by.
+func relayIDOf(t *testing.T, store configstore.ConfigStore, name string) string {
+	t.Helper()
+	ids, err := store.GetRelayIDsByName(context.Background(), []string{name})
+	require.NoError(t, err)
+	require.Contains(t, ids, name, "a relay named %s is stored", name)
+	return ids[name]
+}
+
+// relayStored reports whether a relay named name is stored.
+func relayStored(t *testing.T, store configstore.ConfigStore, name string) bool {
+	t.Helper()
+	ids, err := store.GetRelayIDsByName(context.Background(), []string{name})
+	require.NoError(t, err)
+	_, ok := ids[name]
+	return ok
+}
+
+// TestRelaysHandlerCRUD walks the management API, which addresses a relay by its ID: a create stores
+// the relay and serves it, a duplicate or invalid one is refused and stores nothing, the list and get
+// read the config store, an update keeps a redacted secret sent back, a rename to a taken name is
+// refused while a rename to a free one keeps the relay's ID and serves it under the new name, the
+// preview prices a saved relay, and a delete stops serving it.
 func TestRelaysHandlerCRUD(t *testing.T) {
 	h, store, runtime := newRelaysTestHandler(t)
 
@@ -127,8 +151,7 @@ func TestRelaysHandlerCRUD(t *testing.T) {
 	invalid := pteRequest(fasthttp.MethodPost, `{"name":"nocred","base_url":"https://search.example.com"}`, "")
 	h.create(invalid)
 	assert.Equal(t, fasthttp.StatusBadRequest, invalid.Response.StatusCode(), "a bearer endpoint without a credential is refused")
-	_, err := store.GetRelay(context.Background(), "nocred")
-	assert.ErrorIs(t, err, configstore.ErrNotFound, "a refused relay is not stored")
+	assert.False(t, relayStored(t, store, "nocred"), "a refused relay is not stored")
 
 	repeated := pteRequest(fasthttp.MethodPost, `{"name":"repeated","base_url":"https://search.example.com","auth":{"type":"none"},"routes":[{"method":"GET","path":"/a"},{"method":"get","path":"/a"}]}`, "")
 	h.create(repeated)
@@ -160,7 +183,7 @@ func TestRelaysHandlerCRUD(t *testing.T) {
 	h.list(bad)
 	assert.Equal(t, fasthttp.StatusBadRequest, bad.Response.StatusCode())
 
-	get := pteRequest(fasthttp.MethodGet, "", "tavily")
+	get := pteRequest(fasthttp.MethodGet, "", relayIDOf(t, h.config.ConfigStore, "tavily"))
 	h.get(get)
 	require.Equal(t, fasthttp.StatusOK, get.Response.StatusCode())
 	var view map[string]any
@@ -170,33 +193,44 @@ func TestRelaysHandlerCRUD(t *testing.T) {
 	// The UI sends back what it read: the redacted credential keeps the stored secret.
 	view["description"] = "edited"
 	edited, _ := json.Marshal(view)
-	update := pteRequest(fasthttp.MethodPut, string(edited), "tavily")
+	update := pteRequest(fasthttp.MethodPut, string(edited), relayIDOf(t, h.config.ConfigStore, "tavily"))
 	h.update(update)
 	require.Equal(t, fasthttp.StatusOK, update.Response.StatusCode(), string(update.Response.Body()))
 	assert.Contains(t, string(update.Response.Body()), `"description":"edited"`, "the answer is the relay memory now serves")
-	stored, err := store.GetRelay(context.Background(), "tavily")
+	stored, err := store.GetRelay(context.Background(), relayIDOf(t, store, "tavily"))
 	require.NoError(t, err)
 	assert.Equal(t, "edited", stored.Description)
 	assert.Equal(t, "tvly-secret-123456789", stored.Credential.Value.GetValue())
 	require.Len(t, stored.Routes, 1)
 	assert.InDelta(t, 0.008, *stored.Routes[0].Usage.CostPerUnit, 1e-12)
 
-	rename := pteRequest(fasthttp.MethodPut, `{"name":"other","base_url":"https://search.example.com","credential":{"value":"x"}}`, "tavily")
+	id := relayIDOf(t, store, "tavily")
+	view["name"] = "exa"
+	taken, _ := json.Marshal(view)
+	clash := pteRequest(fasthttp.MethodPut, string(taken), id)
+	h.update(clash)
+	assert.Equal(t, fasthttp.StatusConflict, clash.Response.StatusCode(), "a rename to a taken name is refused: %s", clash.Response.Body())
+	view["name"] = "tavily-search"
+	renamed, _ := json.Marshal(view)
+	rename := pteRequest(fasthttp.MethodPut, string(renamed), id)
 	h.update(rename)
-	assert.Equal(t, fasthttp.StatusBadRequest, rename.Response.StatusCode(), "names are immutable")
+	require.Equal(t, fasthttp.StatusOK, rename.Response.StatusCode(), string(rename.Response.Body()))
+	assert.Equal(t, id, relayIDOf(t, store, "tavily-search"), "a renamed relay keeps its ID")
+	assert.False(t, relayStored(t, store, "tavily"), "and frees its old name")
+	assert.ElementsMatch(t, []string{"exa", "tavily-search"}, runtime.RelayNames(), "it is served under its new name")
 
-	preview := pteRequest(fasthttp.MethodPost, `{"name":"tavily","sample":{"method":"POST","path":"/search","response_content_type":"application/json","response_body":"{\"usage\":{\"credits\":4}}"}}`, "")
+	preview := pteRequest(fasthttp.MethodPost, `{"id":"`+id+`","sample":{"method":"POST","path":"/search","response_content_type":"application/json","response_body":"{\"usage\":{\"credits\":4}}"}}`, "")
 	h.preview(preview)
 	require.Equal(t, fasthttp.StatusOK, preview.Response.StatusCode(), string(preview.Response.Body()))
 	var out relay.UsagePreview
 	require.NoError(t, json.Unmarshal(preview.Response.Body(), &out))
 	assert.InDelta(t, 0.001+4*0.008, out.Cost, 1e-12, "the preview prices a saved endpoint's route override")
 
-	del := pteRequest(fasthttp.MethodDelete, "", "tavily")
+	del := pteRequest(fasthttp.MethodDelete, "", id)
 	h.delete(del)
 	assert.Equal(t, fasthttp.StatusNoContent, del.Response.StatusCode())
 	assert.Equal(t, []string{"exa"}, runtime.RelayNames(), "a deleted relay stops serving; the other keeps serving")
-	missing := pteRequest(fasthttp.MethodGet, "", "tavily")
+	missing := pteRequest(fasthttp.MethodGet, "", id)
 	h.get(missing)
 	assert.Equal(t, fasthttp.StatusNotFound, missing.Response.StatusCode())
 }
@@ -227,17 +261,15 @@ func TestRelaysHandlerChecksACreateInOrder(t *testing.T) {
 	unbuildable := pteRequest(fasthttp.MethodPost, `{"name":"broken","base_url":"https://search.example.com","auth":{"type":"none"},"network":{"ca_cert_pem":"not pem"}}`, "")
 	h.create(unbuildable)
 	require.Equal(t, fasthttp.StatusBadRequest, unbuildable.Response.StatusCode(), string(unbuildable.Response.Body()))
-	_, err := store.GetRelay(context.Background(), "broken")
-	assert.ErrorIs(t, err, configstore.ErrNotFound, "a relay whose endpoint does not build leaves no row")
-	_, ok := h.config.LiveStore.Collections.Relays.Get("broken")
+	assert.False(t, relayStored(t, store, "broken"), "a relay whose endpoint does not build leaves no row")
+	_, ok := h.config.LiveStore.Collections.Relays.GetBy(registry.RelayByName, "broken")
 	assert.False(t, ok, "nor a record")
 	assert.Equal(t, []string{"tavily"}, runtime.RelayNames(), "nor an endpoint")
 	assert.Empty(t, liveAuditChanges(unbuildable), "nor an audit event")
 }
 
 // TestRelaysHandlerChecksAnUpdateInOrder checks the order an update's refusals come in: under the
-// auth bypass a change to where the relay sends its credential is refused with 403 before a rename is
-// refused, and a route ID that is not a lowercase UUID is refused as such before it is looked up
+// auth bypass a change to where the relay sends its credential is refused with 403, and a route ID that is not a lowercase UUID is refused as such before it is looked up
 // among the relay's routes.
 func TestRelaysHandlerChecksAnUpdateInOrder(t *testing.T) {
 	h, _, _ := newRelaysTestHandler(t)
@@ -245,12 +277,12 @@ func TestRelaysHandlerChecksAnUpdateInOrder(t *testing.T) {
 	h.create(create)
 	require.Equal(t, fasthttp.StatusCreated, create.Response.StatusCode(), string(create.Response.Body()))
 
-	bypassed := pteRequest(fasthttp.MethodPut, `{"name":"renamed","base_url":"https://elsewhere.example.com","auth":{"type":"none"}}`, "tavily")
+	bypassed := pteRequest(fasthttp.MethodPut, `{"name":"renamed","base_url":"https://elsewhere.example.com","auth":{"type":"none"}}`, relayIDOf(t, h.config.ConfigStore, "tavily"))
 	bypassed.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
 	h.update(bypassed)
-	assert.Equal(t, fasthttp.StatusForbidden, bypassed.Response.StatusCode(), "the dial change is refused before the rename: %s", bypassed.Response.Body())
+	assert.Equal(t, fasthttp.StatusForbidden, bypassed.Response.StatusCode(), "the dial change is refused: %s", bypassed.Response.Body())
 
-	badID := pteRequest(fasthttp.MethodPut, `{"base_url":"https://search.example.com","auth":{"type":"none"},"routes":[{"id":"abc","method":"POST","path":"/search"}]}`, "tavily")
+	badID := pteRequest(fasthttp.MethodPut, `{"base_url":"https://search.example.com","auth":{"type":"none"},"routes":[{"id":"abc","method":"POST","path":"/search"}]}`, relayIDOf(t, h.config.ConfigStore, "tavily"))
 	h.update(badID)
 	require.Equal(t, fasthttp.StatusBadRequest, badID.Response.StatusCode())
 	assert.Contains(t, string(badID.Response.Body()), "lowercase UUID", "the ID's form is checked before the relay's routes: %s", badID.Response.Body())
@@ -275,7 +307,7 @@ func TestRelaysHandlerAuditsTheRelayWithoutItsMatchOrder(t *testing.T) {
 	assert.Equal(t, "tavily", created["name"], "the create's snapshot holds the relay")
 	assert.NotContains(t, created, "match_order")
 
-	update := pteRequest(fasthttp.MethodPut, `{"description":"search","base_url":"https://search.example.com","auth":{"type":"none"},"routes":[{"method":"POST","path":"/search"},{"method":"POST","path":"/search/{id}"}]}`, "tavily")
+	update := pteRequest(fasthttp.MethodPut, `{"description":"search","base_url":"https://search.example.com","auth":{"type":"none"},"routes":[{"method":"POST","path":"/search"},{"method":"POST","path":"/search/{id}"}]}`, relayIDOf(t, h.config.ConfigStore, "tavily"))
 	h.update(update)
 	require.Equal(t, fasthttp.StatusOK, update.Response.StatusCode(), string(update.Response.Body()))
 	updated := requireSingleAuditChange(t, update, "relay.updated")
@@ -301,24 +333,24 @@ func TestRelaysHandlerKeepsRouteIDs(t *testing.T) {
 	require.NotEmpty(t, created.Routes[0].ID, "the response carries each route's ID")
 	searchID, extractID := created.Routes[0].ID, created.Routes[1].ID
 
-	update := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"id":"`+extractID+`","method":"POST","path":"/extract"},{"id":"`+searchID+`","method":"POST","path":"/search"}]}`, "ids")
+	update := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"id":"`+extractID+`","method":"POST","path":"/extract"},{"id":"`+searchID+`","method":"POST","path":"/search"}]}`, relayIDOf(t, h.config.ConfigStore, "ids"))
 	h.update(update)
 	require.Equal(t, fasthttp.StatusOK, update.Response.StatusCode(), string(update.Response.Body()))
-	stored, err := store.GetRelay(context.Background(), "ids")
+	stored, err := store.GetRelay(context.Background(), relayIDOf(t, store, "ids"))
 	require.NoError(t, err)
 	require.Len(t, stored.Routes, 2)
 	assert.Equal(t, []string{searchID, extractID}, []string{stored.Routes[0].ID, stored.Routes[1].ID}, "routes sent back keep their IDs and stored order")
 
 	// A client that predates route IDs sends routes without them; they keep their IDs by method and path.
-	noIDs := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"method":"POST","path":"/search"}]}`, "ids")
+	noIDs := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"method":"POST","path":"/search"}]}`, relayIDOf(t, h.config.ConfigStore, "ids"))
 	h.update(noIDs)
 	require.Equal(t, fasthttp.StatusOK, noIDs.Response.StatusCode(), string(noIDs.Response.Body()))
-	stored, err = store.GetRelay(context.Background(), "ids")
+	stored, err = store.GetRelay(context.Background(), relayIDOf(t, store, "ids"))
 	require.NoError(t, err)
 	require.Len(t, stored.Routes, 1)
 	assert.Equal(t, searchID, stored.Routes[0].ID, "a route sent without an ID is matched by method and path")
 
-	unknown := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"id":"`+extractID+`","method":"POST","path":"/extract"}]}`, "ids")
+	unknown := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"id":"`+extractID+`","method":"POST","path":"/extract"}]}`, relayIDOf(t, h.config.ConfigStore, "ids"))
 	h.update(unknown)
 	assert.Equal(t, fasthttp.StatusBadRequest, unknown.Response.StatusCode(), "an ID the relay no longer has is refused")
 }
@@ -337,10 +369,10 @@ func TestRelaysHandlerSettlesRouteIDsOnUpdate(t *testing.T) {
 	require.Len(t, created.Routes, 2)
 	searchID, extractID := created.Routes[0].ID, created.Routes[1].ID
 
-	edit := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"method":"GET","path":"/usage"},{"id":"`+extractID+`","method":"POST","path":"/extract/v2"},{"method":"POST","path":"/search"}]}`, "ids")
+	edit := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"method":"GET","path":"/usage"},{"id":"`+extractID+`","method":"POST","path":"/extract/v2"},{"method":"POST","path":"/search"}]}`, relayIDOf(t, h.config.ConfigStore, "ids"))
 	h.update(edit)
 	require.Equal(t, fasthttp.StatusOK, edit.Response.StatusCode(), string(edit.Response.Body()))
-	record, ok := h.config.LiveStore.Collections.Relays.Get("ids")
+	record, ok := h.config.LiveStore.Collections.Relays.GetBy(registry.RelayByName, "ids")
 	require.True(t, ok)
 	served := record.Config.Routes
 	require.Len(t, served, 3)
@@ -349,7 +381,7 @@ func TestRelaysHandlerSettlesRouteIDsOnUpdate(t *testing.T) {
 	assert.Equal(t, extractID, served[1].ID, "the route sent back keeps its ID")
 	assert.NotContains(t, []string{"", searchID, extractID}, served[2].ID, "a route that matches none is new")
 
-	repeated := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"id":"`+searchID+`","method":"POST","path":"/search"},{"id":"`+searchID+`","method":"POST","path":"/crawl"}]}`, "ids")
+	repeated := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"id":"`+searchID+`","method":"POST","path":"/search"},{"id":"`+searchID+`","method":"POST","path":"/crawl"}]}`, relayIDOf(t, h.config.ConfigStore, "ids"))
 	h.update(repeated)
 	assert.Equal(t, fasthttp.StatusBadRequest, repeated.Response.StatusCode(), "one ID sent for two routes is refused")
 }
@@ -361,8 +393,8 @@ func TestRelaysHandlerDeleteLeavesTheGrantedKeysToItsManager(t *testing.T) {
 	h, err := NewRelaysHandler(manager, config)
 	require.NoError(t, err)
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
-	require.NoError(t, config.ConfigStore.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
-	del := pteRequest("DELETE", "", "tavily")
+	require.NoError(t, config.ConfigStore.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayID: relayIDOf(t, config.ConfigStore, "tavily")}}}))
+	del := pteRequest("DELETE", "", relayIDOf(t, h.config.ConfigStore, "tavily"))
 	h.delete(del)
 	assert.Equal(t, fasthttp.StatusNoContent, del.Response.StatusCode())
 
@@ -394,8 +426,8 @@ func TestRelaysHandlerDeleteAnswers500WhenGrantedKeysCannotReload(t *testing.T) 
 	h, err := NewRelaysHandler(staleRelayRemovals{manager}, config)
 	require.NoError(t, err)
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
-	require.NoError(t, config.ConfigStore.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
-	del := pteRequest("DELETE", "", "tavily")
+	require.NoError(t, config.ConfigStore.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayID: relayIDOf(t, config.ConfigStore, "tavily")}}}))
+	del := pteRequest("DELETE", "", relayIDOf(t, h.config.ConfigStore, "tavily"))
 	h.delete(del)
 	assert.Equal(t, fasthttp.StatusInternalServerError, del.Response.StatusCode())
 	assert.Contains(t, string(del.Response.Body()), "Relay deleted in database but failed to reload in-memory state")
@@ -475,7 +507,7 @@ func TestRelaysHandlerAnswers500WhenTheWrittenRelayCannotReload(t *testing.T) {
 	assert.Contains(t, string(create.Response.Body()), "Relay created in database but failed to reload in-memory state")
 	assert.Contains(t, string(create.Response.Body()), SavedNotAppliedCode)
 	requireNoSecret(t, requireSingleAuditChange(t, create, "relay.created"), "tvly-secret-1")
-	stored, err := store.GetRelay(context.Background(), "tavily")
+	stored, err := store.GetRelay(context.Background(), relayIDOf(t, store, "tavily"))
 	require.NoError(t, err, "the created row is kept")
 	assert.Equal(t, "tvly-secret-1", stored.Credential.Value.GetValue())
 	assert.Empty(t, runtime.RelayNames(), "a relay memory did not take is not served")
@@ -484,18 +516,18 @@ func TestRelaysHandlerAnswers500WhenTheWrittenRelayCannotReload(t *testing.T) {
 	h.create(retry)
 	assert.Equal(t, fasthttp.StatusConflict, retry.Response.StatusCode(), "a retried create meets the stored row")
 
-	require.NoError(t, manager.ReloadRelay(context.Background(), "tavily"))
-	update := pteRequest(fasthttp.MethodPut, `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-secret-2"},"description":"edited"}`, "tavily")
+	require.NoError(t, manager.ReloadRelay(context.Background(), stored.ID))
+	update := pteRequest(fasthttp.MethodPut, `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-secret-2"},"description":"edited"}`, relayIDOf(t, h.config.ConfigStore, "tavily"))
 	h.update(update)
 	assert.Equal(t, fasthttp.StatusInternalServerError, update.Response.StatusCode())
 	assert.Contains(t, string(update.Response.Body()), "Relay updated in database but failed to reload in-memory state")
 	change := requireSingleAuditChange(t, update, "relay.updated")
 	requireNoSecret(t, change, "tvly-secret-1")
 	requireNoSecret(t, change, "tvly-secret-2")
-	stored, err = store.GetRelay(context.Background(), "tavily")
+	stored, err = store.GetRelay(context.Background(), relayIDOf(t, store, "tavily"))
 	require.NoError(t, err)
 	assert.Equal(t, "edited", stored.Description, "the updated row is kept")
-	record, ok := config.LiveStore.Collections.Relays.Get("tavily")
+	record, ok := config.LiveStore.Collections.Relays.GetBy(registry.RelayByName, "tavily")
 	require.True(t, ok)
 	assert.Equal(t, "tvly-secret-1", record.Config.Credential.Value.GetValue(), "memory keeps the relay as it was before the update")
 }
@@ -509,17 +541,17 @@ type unbuiltRelayReloads struct {
 }
 
 // ReloadRelay refreshes the record and answers a *lib.NotAppliedError wrapping relay.ErrInvalidConfig.
-func (m *unbuiltRelayReloads) ReloadRelay(ctx context.Context, name string, opts ...livestore.RefreshOption) error {
-	if err := lib.RefreshLiveStore(ctx, m.config.LiveStore, []livestore.Ref{{Kind: livestore.KindRelay, ID: name}}, opts...); err != nil {
+func (m *unbuiltRelayReloads) ReloadRelay(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	if err := lib.RefreshLiveStore(ctx, m.config.LiveStore, []livestore.Ref{{Kind: livestore.KindRelay, ID: id}}, opts...); err != nil {
 		return err
 	}
-	return &lib.NotAppliedError{Kind: livestore.KindRelay, ID: name, Err: fmt.Errorf("%w: global proxy: unreadable", relay.ErrInvalidConfig)}
+	return &lib.NotAppliedError{Kind: livestore.KindRelay, ID: id, Err: fmt.Errorf("%w: global proxy: unreadable", relay.ErrInvalidConfig)}
 }
 
 // RemoveRelay records the removal and removes the relay as liveRelayManager does.
-func (m *unbuiltRelayReloads) RemoveRelay(ctx context.Context, name string) error {
-	m.removed = append(m.removed, name)
-	return m.liveRelayManager.RemoveRelay(ctx, name)
+func (m *unbuiltRelayReloads) RemoveRelay(ctx context.Context, id string) error {
+	m.removed = append(m.removed, id)
+	return m.liveRelayManager.RemoveRelay(ctx, id)
 }
 
 // A create or update whose endpoint does not compile once the relay is stored is kept: the row
@@ -534,21 +566,21 @@ func TestRelaysHandlerKeepsAWriteWhoseEndpointDoesNotCompileOnceStored(t *testin
 	create := pteRequest(fasthttp.MethodPost, `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, "")
 	h.create(create)
 	requireSavedNotLoaded(t, create, "Relay created")
-	_, err = config.ConfigStore.GetRelay(context.Background(), "tavily")
+	_, err = config.ConfigStore.GetRelay(context.Background(), relayIDOf(t, config.ConfigStore, "tavily"))
 	assert.NoError(t, err, "the row is kept")
-	_, ok := config.LiveStore.Collections.Relays.Get("tavily")
+	_, ok := config.LiveStore.Collections.Relays.GetBy(registry.RelayByName, "tavily")
 	assert.True(t, ok, "memory holds the record")
 	assert.Empty(t, manager.removed, "nothing undoes the create")
 	assert.Empty(t, runtime.RelayNames(), "nothing serves the relay")
 	assert.False(t, requireSingleAuditChange(t, create, "relay.created").Discarded, "the create's event stands")
 
-	update := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"},"description":"edited"}`, "tavily")
+	update := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"},"description":"edited"}`, relayIDOf(t, h.config.ConfigStore, "tavily"))
 	h.update(update)
 	requireSavedNotLoaded(t, update, "Relay updated")
-	record, ok := config.LiveStore.Collections.Relays.Get("tavily")
+	record, ok := config.LiveStore.Collections.Relays.GetBy(registry.RelayByName, "tavily")
 	require.True(t, ok)
 	assert.Equal(t, "edited", record.Config.Description, "memory holds the update")
-	stored, err := config.ConfigStore.GetRelay(context.Background(), "tavily")
+	stored, err := config.ConfigStore.GetRelay(context.Background(), relayIDOf(t, config.ConfigStore, "tavily"))
 	require.NoError(t, err)
 	assert.Equal(t, "edited", stored.Description, "the row keeps the update")
 	assert.False(t, requireSingleAuditChange(t, update, "relay.updated").Discarded, "the update's event stands")
@@ -562,18 +594,60 @@ type relayManagerRecorder struct {
 }
 
 // ReloadRelay records the reload and does it.
-func (r *relayManagerRecorder) ReloadRelay(ctx context.Context, name string, opts ...livestore.RefreshOption) error {
-	err := r.liveRelayManager.ReloadRelay(ctx, name, opts...)
+func (r *relayManagerRecorder) ReloadRelay(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	err := r.liveRelayManager.ReloadRelay(ctx, id, opts...)
 	if err == nil {
-		r.calls = append(r.calls, "reload:"+name)
+		r.calls = append(r.calls, "reload:"+id)
 	}
 	return err
 }
 
 // RemoveRelay records the removal and does it.
-func (r *relayManagerRecorder) RemoveRelay(ctx context.Context, name string) error {
-	r.calls = append(r.calls, "remove:"+name)
-	return r.liveRelayManager.RemoveRelay(ctx, name)
+func (r *relayManagerRecorder) RemoveRelay(ctx context.Context, id string) error {
+	r.calls = append(r.calls, "remove:"+id)
+	return r.liveRelayManager.RemoveRelay(ctx, id)
+}
+
+// TestRelaysHandlerAnswersWithTheRelaysID checks that a relay answers with the ID the store gave it
+// at create, that an update keeps it whatever ID its body sends, and that a relay deleted and
+// created again under its name answers with a new one.
+func TestRelaysHandlerAnswersWithTheRelaysID(t *testing.T) {
+	config, _, manager := relaysTestConfig(t, &lib.Config{})
+	h, err := NewRelaysHandler(manager, config)
+	require.NoError(t, err)
+	answeredID := func(ctx *fasthttp.RequestCtx) string {
+		t.Helper()
+		require.Less(t, ctx.Response.StatusCode(), 300, string(ctx.Response.Body()))
+		var body struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.Unmarshal(ctx.Response.Body(), &body))
+		return body.ID
+	}
+	const relayBody = `"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}`
+
+	create := pteRequest(fasthttp.MethodPost, `{`+relayBody+`}`, "")
+	h.create(create)
+	id := answeredID(create)
+	_, err = uuid.Parse(id)
+	require.NoError(t, err, "a created relay answers with a UUID")
+	get := pteRequest(fasthttp.MethodGet, "", relayIDOf(t, h.config.ConfigStore, "tavily"))
+	h.get(get)
+	assert.Equal(t, id, answeredID(get), "a read answers with the same ID")
+
+	update := pteRequest(fasthttp.MethodPut, `{`+relayBody+`,"id":"`+uuid.NewString()+`","description":"edited"}`, relayIDOf(t, h.config.ConfigStore, "tavily"))
+	h.update(update)
+	assert.Equal(t, id, answeredID(update), "an update keeps the ID whatever its body sends")
+	record, ok := config.LiveStore.Collections.Relays.Get(id)
+	require.True(t, ok, "memory holds the relay under its ID")
+	assert.Equal(t, "edited", record.Config.Description)
+
+	h.delete(pteRequest(fasthttp.MethodDelete, "", relayIDOf(t, h.config.ConfigStore, "tavily")))
+	again := pteRequest(fasthttp.MethodPost, `{`+relayBody+`}`, "")
+	h.create(again)
+	assert.NotEqual(t, id, answeredID(again), "a relay created again under the name gets a new ID")
+	_, ok = config.LiveStore.Collections.Relays.Get(id)
+	assert.False(t, ok, "memory holds nothing under the deleted relay's ID")
 }
 
 // Every relay write is followed by one call to the RelayManager, after the write, so a clustered
@@ -586,9 +660,11 @@ func TestRelaysHandlerCallsItsManagerAfterEachWrite(t *testing.T) {
 	require.NoError(t, err)
 
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
-	h.update(pteRequest("PUT", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"},"description":"edited"}`, "tavily"))
-	h.delete(pteRequest("DELETE", "", "tavily"))
-	assert.Equal(t, []string{"reload:tavily", "reload:tavily", "remove:tavily"}, recorder.calls)
+	stored, err := config.ConfigStore.GetRelay(context.Background(), relayIDOf(t, config.ConfigStore, "tavily"))
+	require.NoError(t, err)
+	h.update(pteRequest("PUT", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"},"description":"edited"}`, relayIDOf(t, h.config.ConfigStore, "tavily")))
+	h.delete(pteRequest("DELETE", "", relayIDOf(t, h.config.ConfigStore, "tavily")))
+	assert.Equal(t, []string{"reload:" + stored.ID, "reload:" + stored.ID, "remove:" + stored.ID}, recorder.calls, "each call names the relay by its ID")
 	assert.Empty(t, runtime.RelayNames(), "the runtime followed the delete")
 }
 
@@ -612,27 +688,27 @@ func TestRelaysHandlerRequiresGenuineAuthForDialChanges(t *testing.T) {
 	// The body the UI would send back: what GET returned, credential redacted.
 	readView := func(t *testing.T) map[string]any {
 		t.Helper()
-		get := pteRequest(fasthttp.MethodGet, "", "tavily")
+		get := pteRequest(fasthttp.MethodGet, "", relayIDOf(t, h.config.ConfigStore, "tavily"))
 		h.get(get)
 		require.Equal(t, fasthttp.StatusOK, get.Response.StatusCode(), string(get.Response.Body()))
 		var view map[string]any
 		require.NoError(t, json.Unmarshal(get.Response.Body(), &view))
 		return view
 	}
-	bypassed := func(method string, body any, name string) *fasthttp.RequestCtx {
+	bypassed := func(method string, body any, id string) *fasthttp.RequestCtx {
 		raw, ok := body.(string)
 		if !ok {
 			data, err := json.Marshal(body)
 			require.NoError(t, err)
 			raw = string(data)
 		}
-		ctx := pteRequest(method, raw, name)
+		ctx := pteRequest(method, raw, id)
 		ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
 		return ctx
 	}
 	assertUnchanged := func(t *testing.T) {
 		t.Helper()
-		stored, err := store.GetRelay(context.Background(), "tavily")
+		stored, err := store.GetRelay(context.Background(), relayIDOf(t, store, "tavily"))
 		require.NoError(t, err)
 		assert.Equal(t, "https://search.example.com", stored.BaseURL)
 		assert.Equal(t, "tvly-secret-123456789", stored.Credential.Value.GetValue())
@@ -673,7 +749,7 @@ func TestRelaysHandlerRequiresGenuineAuthForDialChanges(t *testing.T) {
 		t.Run("update of "+path+" is refused", func(t *testing.T) {
 			view := readView(t)
 			mutate(view)
-			ctx := bypassed(fasthttp.MethodPut, view, "tavily")
+			ctx := bypassed(fasthttp.MethodPut, view, relayIDOf(t, store, "tavily"))
 			h.update(ctx)
 			assert.Equal(t, fasthttp.StatusForbidden, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 			assert.Contains(t, string(ctx.Response.Body()), path)
@@ -684,10 +760,10 @@ func TestRelaysHandlerRequiresGenuineAuthForDialChanges(t *testing.T) {
 	t.Run("update that keeps every dial setting passes", func(t *testing.T) {
 		view := readView(t)
 		view["description"] = "edited while auth is off"
-		ctx := bypassed(fasthttp.MethodPut, view, "tavily")
+		ctx := bypassed(fasthttp.MethodPut, view, relayIDOf(t, store, "tavily"))
 		h.update(ctx)
 		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
-		stored, err := store.GetRelay(context.Background(), "tavily")
+		stored, err := store.GetRelay(context.Background(), relayIDOf(t, store, "tavily"))
 		require.NoError(t, err)
 		assert.Equal(t, "edited while auth is off", stored.Description)
 		assertUnchanged(t)
@@ -698,10 +774,10 @@ func TestRelaysHandlerRequiresGenuineAuthForDialChanges(t *testing.T) {
 		view["base_url"] = "https://search-eu.example.com"
 		data, err := json.Marshal(view)
 		require.NoError(t, err)
-		ctx := pteRequest(fasthttp.MethodPut, string(data), "tavily")
+		ctx := pteRequest(fasthttp.MethodPut, string(data), relayIDOf(t, h.config.ConfigStore, "tavily"))
 		h.update(ctx)
 		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
-		stored, err := store.GetRelay(context.Background(), "tavily")
+		stored, err := store.GetRelay(context.Background(), relayIDOf(t, store, "tavily"))
 		require.NoError(t, err)
 		assert.Equal(t, "https://search-eu.example.com", stored.BaseURL)
 	})

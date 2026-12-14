@@ -4497,16 +4497,17 @@ func relayFailedBuildCase(t *testing.T) failedBuildCase {
 	ctx := context.Background()
 	relayTo, received := credentialUpstream(t)
 	require.NoError(t, server.Config.ConfigStore.CreateRelay(ctx, relayTo("search", "sk-first"), ""))
-	require.NoError(t, server.ReloadRelay(ctx, "search"))
+	id := relayID(t, server, "search")
+	require.NoError(t, server.ReloadRelay(ctx, id))
 	return failedBuildCase{
 		change: func() error {
 			broken.Store(true)
-			require.NoError(t, server.Config.ConfigStore.UpdateRelay(ctx, relayTo("search", "sk-second"), ""))
-			return server.ReloadRelay(ctx, "search")
+			require.NoError(t, server.Config.ConfigStore.UpdateRelay(ctx, withRelayID(t, server, relayTo("search", "sk-second")), ""))
+			return server.ReloadRelay(ctx, id)
 		},
 		repair: func() error {
 			broken.Store(false)
-			return server.ReloadRelay(ctx, "search")
+			return server.ReloadRelay(ctx, id)
 		},
 		serving: func() string {
 			return firstOrSecond(servedCredential(t, server, "search", received), "Bearer sk-first", "Bearer sk-second")

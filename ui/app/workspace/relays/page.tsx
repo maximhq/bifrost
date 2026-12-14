@@ -24,6 +24,7 @@ export default function RelaysPage() {
 	const canCreate = useRbac(RbacResource.Relays, RbacOperation.Create);
 	const { data, isLoading, isFetching, error, refetch } = useGetRelaysQuery();
 	const endpoints = data?.relays;
+	// The selected relay's ID, so the selection follows it through a rename.
 	const [selected, setSelected] = useQueryState("relay");
 	const [showAddSheet, setShowAddSheet] = useState(false);
 	useActionParam("create", () => setShowAddSheet(true), { isOpen: showAddSheet, enabled: canCreate });
@@ -34,7 +35,9 @@ export default function RelaysPage() {
 	// falling back then would move the selection off it.
 	useEffect(() => {
 		if (!endpoints?.length || isFetching) return;
-		if (!selected || !endpoints.some((e) => e.name === selected)) void setSelected(endpoints[0].name);
+		if (selected && endpoints.some((e) => e.id === selected)) return;
+		// A link that names a relay rather than its ID still opens that relay.
+		void setSelected((endpoints.find((e) => e.name === selected) ?? endpoints[0]).id);
 	}, [endpoints, isFetching, selected, setSelected]);
 
 	if (showLoadError(error, data)) {
@@ -43,7 +46,7 @@ export default function RelaysPage() {
 	if (isLoading) return <FullPageLoader />;
 
 	const addSheet = (
-		<AddEndpointSheet show={showAddSheet} onCancel={() => setShowAddSheet(false)} onCreated={(name) => void setSelected(name)} />
+		<AddEndpointSheet show={showAddSheet} onCancel={() => setShowAddSheet(false)} onCreated={(id) => void setSelected(id)} />
 	);
 	if (endpoints?.length === 0) {
 		return (
@@ -54,12 +57,13 @@ export default function RelaysPage() {
 		);
 	}
 
-	const current = endpoints?.find((e) => e.name === selected);
+	const current = endpoints?.find((e) => e.id === selected);
 	return (
 		<div className="flex w-full flex-col gap-4 md:h-[calc(var(--app-content-viewport)_-_55px)] md:flex-row">
 			{addSheet}
 			{current && (
 				<DeleteEndpointDialog
+					id={current.id}
 					name={current.name}
 					show={showDeleteDialog}
 					onCancel={() => setShowDeleteDialog(false)}
@@ -80,24 +84,24 @@ export default function RelaysPage() {
 					<div className="custom-scrollbar min-h-0 flex-1 overflow-y-auto">
 						{endpoints?.map((endpoint) => (
 							<div
-								key={endpoint.name}
+								key={endpoint.id}
 								role="button"
 								tabIndex={0}
 								data-testid="relay-list-item"
 								className={cn(
 									"mb-1 flex h-8 w-full min-w-0 cursor-pointer items-center gap-2 rounded-sm border px-3 text-sm",
-									selected === endpoint.name
+									selected === endpoint.id
 										? "bg-secondary opacity-100 hover:opacity-100"
 										: "hover:bg-secondary cursor-pointer border-transparent opacity-100 hover:border",
 								)}
 								onClick={() => {
-									void setSelected(endpoint.name);
+									void setSelected(endpoint.id);
 									if (isMobile) setMobileDetailOpen(true);
 								}}
 								onKeyDown={(e) => {
 									if (e.key === "Enter" || e.key === " ") {
 										e.preventDefault();
-										void setSelected(endpoint.name);
+										void setSelected(endpoint.id);
 									}
 								}}
 							>
@@ -127,7 +131,7 @@ export default function RelaysPage() {
 					<ArrowLeft className="size-4" />
 					{t("relays.page.back")}
 				</Button>
-				{current && <EndpointView key={current.name} endpoint={current} onRequestDelete={() => setShowDeleteDialog(true)} />}
+				{current && <EndpointView key={current.id} endpoint={current} onRequestDelete={() => setShowDeleteDialog(true)} />}
 			</div>
 		</div>
 	);

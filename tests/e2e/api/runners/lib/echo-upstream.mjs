@@ -86,13 +86,15 @@ export async function addEchoProvider(api, providerName, providerBaseURL) {
 }
 
 // addEchoRelay registers a relay that forwards /relay/<name>/... to the echo upstream's
-// /relay-echo/..., with a per-call fee so its rows are counted.
+// /relay-echo/..., with a per-call fee so its rows are counted, and returns the created relay, whose
+// id the management API and grants name it by.
 export async function addEchoRelay(api, relayName, upstreamBaseURL) {
-	await api.mustRequest("POST", "/api/relays", {
+	const res = await api.mustRequest("POST", "/api/relays", {
 		name: relayName,
 		base_url: `${upstreamBaseURL}/relay-echo`,
 		auth: { type: "none" },
 		usage: { cost_per_request: 0.001 },
 		routes: [{ method: "POST", path: "/**" }],
 	});
+	return res.json;
 }

@@ -119,27 +119,27 @@ func (baseAccount *BaseAccount) GetConfigForMCPClientByName(name string) (*schem
 	return &client.Config, nil
 }
 
-// GetConfiguredRelays returns the names of the relays in the live store. Implements the Account
+// GetConfiguredRelays returns the IDs of the relays in the live store. Implements the Account
 // interface.
 func (baseAccount *BaseAccount) GetConfiguredRelays() ([]string, error) {
 	if baseAccount.config == nil {
 		return nil, fmt.Errorf("store not initialized")
 	}
-	names := []string{}
+	ids := []string{}
 	baseAccount.config.LiveStore.Collections.Relays.Range(func(r *registry.Relay) bool {
-		names = append(names, registry.RelayName(r))
+		ids = append(ids, registry.RelayID(r))
 		return true
 	})
-	return names, nil
+	return ids, nil
 }
 
-// GetConfigForRelay returns a relay's configuration as the live store holds it, so the caller must
-// not change it. Implements the Account interface.
-func (baseAccount *BaseAccount) GetConfigForRelay(name string) (*schemas.RelayConfig, error) {
+// GetConfigForRelay returns the configuration of the relay with this ID as the live store holds it,
+// so the caller must not change it. Implements the Account interface.
+func (baseAccount *BaseAccount) GetConfigForRelay(id string) (*schemas.RelayConfig, error) {
 	if baseAccount.config == nil {
 		return nil, fmt.Errorf("store not initialized")
 	}
-	r, ok := baseAccount.config.LiveStore.Collections.Relays.Get(name)
+	r, ok := baseAccount.config.LiveStore.Collections.Relays.Get(id)
 	if !ok {
 		return nil, ErrNotFound
 	}

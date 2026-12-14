@@ -53,7 +53,7 @@ func (p *GovernancePlugin) PreRelayHook(ctx *schemas.BifrostContext, req *schema
 			Type:           bifrost.Ptr(string(DecisionRelayBlocked)),
 			StatusCode:     bifrost.Ptr(403),
 			Error: &schemas.ErrorField{
-				Message: denialReason(relayDenialMessage(req, denied), access.DeniedPermitsForRelay(req.RelayName, denied)),
+				Message: denialReason(relayDenialMessage(req, denied), access.DeniedPermitsForRelay(req.RelayID, denied)),
 			},
 			// Classified as the access denial it is (error headers, spans and metrics read it), as
 			// the other governance refusals carry their decision.
@@ -141,18 +141,18 @@ func (p *GovernancePlugin) ReportRelayUsage(ctx context.Context, report jobaccou
 	return errors.Join(errs...)
 }
 
-// relayJobStartRouteLookup names the route that started a relay job, "" when its row predates
-// recording it.
-type relayJobStartRouteLookup func(ctx context.Context, relayName, routeKey, jobID string) (string, error)
+// relayJobStartRouteLookup names the route that started a job of the relay with this ID, "" when its
+// row predates recording it.
+type relayJobStartRouteLookup func(ctx context.Context, relayID, routeKey, jobID string) (string, error)
 
 // relayJobStartRoute reads the route that started a relay job from the config store, the way the
 // provider-job ownership checks read their job rows (see providerjobs.go). With no config store it
 // names none, so the routes sharing the job's template stand in.
-func (p *GovernancePlugin) relayJobStartRoute(ctx context.Context, relayName, routeKey, jobID string) (string, error) {
+func (p *GovernancePlugin) relayJobStartRoute(ctx context.Context, relayID, routeKey, jobID string) (string, error) {
 	if p.configStore == nil {
 		return "", nil
 	}
-	return jobaccounting.RelayJobStartRoute(ctx, p.configStore, relayName, routeKey, jobID)
+	return jobaccounting.RelayJobStartRoute(ctx, p.configStore, relayID, routeKey, jobID)
 }
 
 // relayCallAllowed reports whether access allows this relay call: its matched route along with
@@ -160,9 +160,9 @@ func (p *GovernancePlugin) relayJobStartRoute(ctx context.Context, relayName, ro
 // the route that started the job. That route is read only when the matched route does not already
 // allow the call, and a failed read is returned.
 func relayCallAllowed(ctx context.Context, access schemas.Access, req *schemas.BifrostRelayRequest, startRoute relayJobStartRouteLookup) (bool, error) {
-	allowed := access.IsRelayAllowed(req.RelayName, req.RouteID)
+	allowed := access.IsRelayAllowed(req.RelayID, req.RouteID)
 	for _, routeID := range req.ShadowRouteIDs {
-		allowed = allowed && access.IsRelayAllowed(req.RelayName, routeID)
+		allowed = allowed && access.IsRelayAllowed(req.RelayID, routeID)
 	}
 	if allowed {
 		return true, nil
@@ -172,7 +172,7 @@ func relayCallAllowed(ctx context.Context, access schemas.Access, req *schemas.B
 	}
 	for _, template := range req.StatusJob.Templates {
 		routeIDs := template.FallbackRouteIDs
-		startID, err := startRoute(ctx, req.RelayName, template.RouteKey, req.StatusJob.JobID)
+		startID, err := startRoute(ctx, req.RelayID, template.RouteKey, req.StatusJob.JobID)
 		if err != nil {
 			return false, err
 		}
@@ -180,7 +180,7 @@ func relayCallAllowed(ctx context.Context, access schemas.Access, req *schemas.B
 			routeIDs = []string{startID}
 		}
 		for _, routeID := range routeIDs {
-			if access.IsRelayAllowed(req.RelayName, routeID) {
+			if access.IsRelayAllowed(req.RelayID, routeID) {
 				return true, nil
 			}
 		}
@@ -191,9 +191,9 @@ func relayCallAllowed(ctx context.Context, access schemas.Access, req *schemas.B
 // deniedRelayRoute returns the route a refusal is about: the matched route when it is not granted,
 // else the first shadow route that is not, so the reason names the permits that refused it.
 func deniedRelayRoute(access schemas.Access, req *schemas.BifrostRelayRequest) string {
-	if access.IsRelayAllowed(req.RelayName, req.RouteID) {
+	if access.IsRelayAllowed(req.RelayID, req.RouteID) {
 		for _, routeID := range req.ShadowRouteIDs {
-			if !access.IsRelayAllowed(req.RelayName, routeID) {
+			if !access.IsRelayAllowed(req.RelayID, routeID) {
 				return routeID
 			}
 		}

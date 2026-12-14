@@ -21,23 +21,26 @@ import (
 )
 
 type fakeEndpointPoller struct {
-	status int
-	body   string
-	err    *schemas.BifrostError
-	calls  int
-	onPoll func()
+	status    int
+	body      string
+	err       *schemas.BifrostError
+	calls     int
+	onPoll    func()
+	relayName string   // the relay's name as the poll answers it
+	relayIDs  []string // the relay ID each poll was sent with
 }
 
 // PollRelayJob counts the poll, runs onPoll, and answers with err, or with status and body.
-func (p *fakeEndpointPoller) PollRelayJob(_ *schemas.BifrostContext, _ string, _ relay.JobPollRequest) (*relay.JobPollResponse, *schemas.BifrostError) {
+func (p *fakeEndpointPoller) PollRelayJob(_ *schemas.BifrostContext, relayID string, _ relay.JobPollRequest) (*relay.JobPollResponse, *schemas.BifrostError) {
 	p.calls++
+	p.relayIDs = append(p.relayIDs, relayID)
 	if p.onPoll != nil {
 		p.onPoll()
 	}
 	if p.err != nil {
 		return nil, p.err
 	}
-	return &relay.JobPollResponse{StatusCode: p.status, ContentType: "application/json", Body: []byte(p.body)}, nil
+	return &relay.JobPollResponse{RelayName: p.relayName, StatusCode: p.status, ContentType: "application/json", Body: []byte(p.body)}, nil
 }
 
 type fakeEndpointLogs struct {
@@ -200,6 +203,35 @@ func TestEndpointJobSweeperSettlesOnce(t *testing.T) {
 	makeDue(job)
 	sweeper.SweepOnce(ctx)
 	assert.Len(t, reporter.reports, 1, "an accounted job is never charged twice")
+}
+
+// TestARelayJobIsPolledAndChargedUnderItsRelaysID checks a job recorded under its relay's ID is
+// polled and charged under that ID, and that its settlement row names the relay as its start call's
+// row does, or, with no start row, by the name the relay has when the poll answers.
+func TestARelayJobIsPolledAndChargedUnderItsRelaysID(t *testing.T) {
+	for _, withStartRow := range []bool{true, false} {
+		ctx := context.Background()
+		store := newFakeAccountingStore()
+		job := seedEndpointJob(t, store)
+		poller := &fakeEndpointPoller{status: 200, body: `{"status":"SUCCEEDED","pages":1}`, relayName: "textract-renamed"}
+		logs := newFakeEndpointLogs()
+		if withStartRow {
+			logs.rows["req-1"] = &logstore.RelayLog{ID: "req-1", RelayName: "textract"}
+		}
+		reporter := &fakeEndpointReporter{}
+		relaySweeper(store, poller, logs, reporter).SweepOnce(ctx)
+
+		assert.Equal(t, []string{job.Provider}, poller.relayIDs, "the poll is sent under the relay's ID")
+		require.Len(t, reporter.reports, 1)
+		assert.Equal(t, job.Provider, reporter.reports[0].RelayID, "the charge names the relay's ID")
+		row := logs.rows[relayRowID(job)]
+		require.NotNil(t, row)
+		if withStartRow {
+			assert.Equal(t, "textract", row.RelayName, "the row names the relay as its start call's row does")
+		} else {
+			assert.Equal(t, "textract-renamed", row.RelayName, "with no start row, the row names the relay as the poll found it")
+		}
+	}
 }
 
 func TestEndpointJobSweeperChargesAWrittenRowOverALaterReply(t *testing.T) {
@@ -389,6 +421,21 @@ func TestRelayJobEndingWithAMissingRelayRecordsNoCheck(t *testing.T) {
 	require.NotNil(t, job.UnpriceableReason)
 	assert.Equal(t, UnpriceableReasonRelayDeleted, *job.UnpriceableReason, "a relay still missing at the timeout was deleted, not a timeout")
 	assert.Empty(t, row.JobDebugParsed.LastStatus, "the upstream never reported a status, so none is shown")
+}
+
+// A job whose relay was deleted and whose start call's row is gone names the relay as it was named
+// when the job started, which the job's params record.
+func TestARelayJobWhoseRelayAndStartRowAreGoneKeepsTheRelaysName(t *testing.T) {
+	store := newFakeAccountingStore()
+	job := seedEndpointJob(t, store)
+	job.CreatedAt = time.Now().UTC().Add(-2 * time.Hour)
+	params := strings.Replace(*job.Params, "{", `{"relay_name":"textract-at-start",`, 1)
+	job.Params = &params
+	logs := newFakeEndpointLogs()
+	relaySweeper(store, &fakeEndpointPoller{err: relay.RelayNotFoundError("textract")}, logs, &fakeEndpointReporter{}).SweepOnce(context.Background())
+	row := logs.rows[relayRowID(job)]
+	require.NotNil(t, row)
+	assert.Equal(t, "textract-at-start", row.RelayName, "with no poll answered and no start row, the row names the relay from the job's params")
 }
 
 // A status the upstream reported is kept, even one that reads "started", when the final check fails.

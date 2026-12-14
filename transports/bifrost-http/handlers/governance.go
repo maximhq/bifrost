@@ -462,23 +462,24 @@ type CreateVirtualKeyRequest struct {
 	AgentGrants []struct {
 		AgentName string `json:"agent_name" validate:"required"`
 	} `json:"agent_grants,omitempty"` // Empty means no agents allowed (deny-by-default)
-	// RelayConfigs names the relays the key may call. Empty means no relay (deny-by-default).
+	// RelayConfigs lists the relays the key may call, by ID. Empty means no relay (deny-by-default).
 	RelayConfigs []relayConfigBody `json:"relay_configs,omitempty"`
-	// Deprecated: use RelayConfigs. Each relay named is granted on every route; ignored when
+	// Deprecated: use RelayConfigs. Each relay listed is granted on every route; ignored when
 	// relay_configs is sent.
 	RelayGrants []relayGrantBody `json:"relay_grants,omitempty"`
 }
 
-// relayConfigBody is one relay a virtual key may call, and which of its routes, as allowed_models
-// names models: ["*"] for every route, route IDs for those routes, and none when omitted or empty.
+// relayConfigBody is one relay a virtual key may call, by ID, and which of its routes, as
+// allowed_models names models: ["*"] for every route, route IDs for those routes, and none when
+// omitted or empty.
 type relayConfigBody struct {
-	RelayName string            `json:"relay_name" validate:"required"`
-	Routes    schemas.WhiteList `json:"routes,omitempty"`
+	RelayID string            `json:"relay_id" validate:"required"`
+	Routes  schemas.WhiteList `json:"routes,omitempty"`
 }
 
-// relayGrantBody is one entry of the deprecated relay_grants: a relay granted on every route.
+// relayGrantBody is one entry of the deprecated relay_grants: a relay, by ID, granted on every route.
 type relayGrantBody struct {
-	RelayName string `json:"relay_name" validate:"required"`
+	RelayID string `json:"relay_id" validate:"required"`
 }
 
 // vkModelBudgetRequest is one per-model budget/rate-limit group under a provider config
@@ -541,7 +542,7 @@ type UpdateVirtualKeyRequest struct {
 		AgentName string `json:"agent_name" validate:"required"`
 	} `json:"agent_grants,omitempty"` // Omitted leaves grants unchanged; [] clears all grants
 	RelayConfigs []relayConfigBody `json:"relay_configs,omitempty"` // Omitted leaves grants unchanged; [] clears them
-	// Deprecated: use RelayConfigs. Each relay named is granted on every route; ignored when
+	// Deprecated: use RelayConfigs. Each relay listed is granted on every route; ignored when
 	// relay_configs is sent.
 	RelayGrants []relayGrantBody `json:"relay_grants,omitempty"`
 }
@@ -2357,17 +2358,17 @@ func relayGrantRows(configs []relayConfigBody, grants []relayGrantBody) ([]confi
 	if configs == nil {
 		configs = make([]relayConfigBody, 0, len(grants))
 		for _, g := range grants {
-			configs = append(configs, relayConfigBody{RelayName: g.RelayName, Routes: schemas.WhiteList{"*"}})
+			configs = append(configs, relayConfigBody{RelayID: g.RelayID, Routes: schemas.WhiteList{"*"}})
 		}
 	}
 	seen := make(map[string]bool, len(configs))
 	rows := make([]configstoreTables.TableVirtualKeyRelayGrant, 0, len(configs))
 	for _, g := range configs {
-		if seen[g.RelayName] {
-			return nil, &badRequestError{err: fmt.Errorf("duplicate relay_name: %s", g.RelayName)}
+		if seen[g.RelayID] {
+			return nil, &badRequestError{err: fmt.Errorf("duplicate relay_id: %s", g.RelayID)}
 		}
-		seen[g.RelayName] = true
-		rows = append(rows, configstoreTables.TableVirtualKeyRelayGrant{RelayName: g.RelayName, Routes: g.Routes})
+		seen[g.RelayID] = true
+		rows = append(rows, configstoreTables.TableVirtualKeyRelayGrant{RelayID: g.RelayID, Routes: g.Routes})
 	}
 	return rows, nil
 }

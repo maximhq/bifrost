@@ -1,6 +1,6 @@
 // Relay harness cases: route matching (disabled and unlisted routes, header matchers, path globs).
 // build-relay-harness.mjs generates the collection from these; an item's name gets the " - relays-e2e" suffix.
-import { folder, item, mint, matrix } from "../lib/relay-harness.mjs";
+import { folder, item, keepRelayId, matrix, mint } from "../lib/relay-harness.mjs";
 
 export const disabledRoutes = folder("Routes: disabled, unlisted and wrong-method calls",
   "A disabled route, an unlisted path and a listed path called with another method all answer 404 before any upstream call.", [
@@ -556,13 +556,13 @@ export const headerMatcherNames = folder("Config: route header matchers accept a
       "  var value = headers['X-Amz-Storage-Class'] || headers['x-amz-storage-class'];",
       "  pm.expect(value, pm.response.text()).to.eql('GLACIER');",
       "});",
-      "pm.collectionVariables.set('relaySigv4Name', relay.name);",
+      keepRelayId("relaySigv4Id"),
     ],
   }),
   item({
     name: "[EXPECT-204] cleanup: delete the sigv4 relay",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relaySigv4Name}}",
+    url: "{{baseUrl}}/api/relays/{{relaySigv4Id}}",
     test: [
       "pm.test('sigv4 relay deleted: HTTP 204', function () { pm.expect(pm.response.code, 'expected 204, got: ' + pm.response.text()).to.eql(204); });",
     ],
@@ -678,6 +678,7 @@ export const routing = folder("Routing: specificity, globs, encoded and dot-segm
     helpers: true,
     test: [
       "expectStatus(201, 'create');",
+      keepRelayId("relayGapRoutesId"),
       "var order = json().match_order || [];",
       "pm.test('create: the gateway ranks the exact /r/latest route ahead of /r/* and /r/**', function () { var dump = JSON.stringify(order); pm.expect(order.indexOf(3), 'route 3 is ranked: ' + dump).to.not.eql(-1); pm.expect(order.indexOf(2), 'route 2 is ranked: ' + dump).to.not.eql(-1); pm.expect(order.indexOf(1), 'route 1 is ranked: ' + dump).to.not.eql(-1); pm.expect(order.indexOf(3), dump).to.be.below(order.indexOf(2)); pm.expect(order.indexOf(2), dump).to.be.below(order.indexOf(1)); pm.expect(order[order.length - 1], 'the /** catch-all is tried last: ' + dump).to.eql(0); });",
     ],
@@ -686,7 +687,7 @@ export const routing = folder("Routing: specificity, globs, encoded and dot-segm
   item({
     name: "[EXPECT-204] cleanup: delete the run-scoped routing relay",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayGapRoutes}}",
+    url: "{{baseUrl}}/api/relays/{{relayGapRoutesId}}",
     headers: { "Content-Type": "application/json" },
     helpers: true,
     test: [

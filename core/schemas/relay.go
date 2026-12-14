@@ -289,13 +289,13 @@ func (r RelayRouteConfig) EffectiveBodyOverrides(relay map[string]json.RawMessag
 // (ReloadRelays). An error refuses those relays rather than letting them connect directly around a
 // proxy that is on but cannot be read.
 //
-// JobLookup reports whether relayName started a job, open or settled, read by the status check
+// JobLookup reports whether the relay with this ID started a job, open or settled, read by the status check
 // routeKey names, with this upstream id, so only such a call is relayed free and can settle the
 // job. A lookup that could not answer returns its error, never a plain false, so a real status
 // check is not charged or refused over a blip.
 type RelaysConfig struct {
-	GlobalProxy func() (*ProxyConfig, error)                                               // proxy a relay without its own inherits; nil inherits none
-	JobLookup   func(ctx context.Context, relayName, routeKey, jobID string) (bool, error) // whether a call is a job's status check; nil treats none as one
+	GlobalProxy func() (*ProxyConfig, error)                                             // proxy a relay without its own inherits; nil inherits none
+	JobLookup   func(ctx context.Context, relayID, routeKey, jobID string) (bool, error) // whether a call is a job's status check; nil treats none as one
 }
 
 // RelayConfig is one relay: a raw HTTP relay to a non-LLM API served at
@@ -303,7 +303,8 @@ type RelaysConfig struct {
 // pins the upstream host, prices each call with the usage mapping, and charges the result to the
 // caller's overall budgets. It is not a provider: no key selection, model routers or model budgets.
 type RelayConfig struct {
-	Name               string                     `json:"name"`                           // served at /relay/{name}; immutable once created
+	ID                 string                     `json:"id,omitempty"`                   // stable identity grants, routes and memory key on; the config store assigns it at create
+	Name               string                     `json:"name"`                           // served at /relay/{name}; unique among relays, and an update may change it
 	Description        string                     `json:"description,omitempty"`          // free text shown in the UI
 	BaseURL            string                     `json:"base_url"`                       // upstream origin and base path every request is pinned under
 	Auth               RelayAuthConfig            `json:"auth"`                           // how the credential is presented

@@ -79,6 +79,8 @@ test.describe("Relays relay and pricing", () => {
   test.describe.configure({ mode: "serial" });
 
   const name = `e2e-pte-relay-${Date.now()}`;
+  // The relay's id, from its create answer: grants and the management API name the relay by it.
+  let relayId = "";
   const vkIds: string[] = [];
   let grantedKey = "";
   let grantedKeyId = "";
@@ -112,13 +114,14 @@ test.describe("Relays relay and pricing", () => {
       },
     });
     expect(created.status(), await created.text()).toBe(201);
+    relayId = (await created.json()).id;
 
     const granted = await request.post(VK_API, {
       data: {
         name: `${name}-granted`,
         is_active: true,
         budgets: [{ max_limit: 100, reset_duration: "1M" }],
-        relay_grants: [{ relay_name: name }],
+        relay_grants: [{ relay_id: relayId }],
       },
     });
     expect(granted.ok(), await granted.text()).toBeTruthy();
@@ -138,7 +141,7 @@ test.describe("Relays relay and pricing", () => {
 
   test.afterAll(async ({ request }) => {
     for (const id of vkIds) await request.delete(`${VK_API}/${id}`).catch(() => undefined);
-    await request.delete(`${ENDPOINTS_API}/${name}`).catch(() => undefined);
+    if (relayId) await request.delete(`${ENDPOINTS_API}/${relayId}`).catch(() => undefined);
     await new Promise<void>((resolve) => upstream.close(() => resolve()));
   });
 

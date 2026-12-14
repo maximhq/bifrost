@@ -1439,11 +1439,11 @@
 		"addSheet": {
 			"toastAdded": "Relay adicionado com sucesso",
 			"toastFailed": "Falha ao adicionar o relay",
-			"title": "Adicionar relay",
-			"nameLabel": "Nome (obrigatório)",
-			"nameInfo": "Quem chama utiliza /relay/<name>. Não pode ser alterado depois."
+			"title": "Adicionar relay"
 		},
 		"fields": {
+			"nameLabel": "Nome (obrigatório)",
+			"nameInfo": "Quem chama utiliza /relay/<name>/. Mudar o nome do relay altera esse endereço, e quem chama tem de utilizar o novo.",
 			"baseUrlLabel": "URL base (obrigatório)",
 			"baseUrlInfo": "Cada pedido fica fixo sob esta origem e caminho; quem chama não consegue aceder a outro host.",
 			"method": "Método"
@@ -1741,6 +1741,7 @@
 			"anyPathLabel": "Encaminhar qualquer caminho",
 			"anyPathInfo": "Encaminha os pedidos que não correspondem a nenhuma rota em vez de os recusar com 404. Os POST sem rota usam os preços do relay.",
 			"anyPathWarning": "Todos os caminhos a montante ficam acessíveis com a credencial deste relay. Prefira listar rotas.",
+			"renameWarning": "Ao guardar, o endereço deste relay passa a ser /relay/{{name}}/. Quem chama tem de utilizar o novo endereço; /relay/{{previous}}/ deixa de funcionar.",
 			"pricingTitle": "Preços",
 			"pricingInfo": "O preço predefinido de uma chamada contabilizada. As rotas podem substituir qualquer campo. O custo é cobrado aos orçamentos da chave virtual, da equipa e do cliente de quem chama.",
 			"streamingTitle": "Streaming",

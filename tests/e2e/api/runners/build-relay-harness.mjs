@@ -25,7 +25,7 @@ import { errorsAndLimits, timeouts } from "./relay-harness/network.mjs";
 import { liveMatching, previewCases } from "./relay-harness/usage-preview.mjs";
 import { streaming } from "./relay-harness/streaming.mjs";
 import { relayLogs } from "./relay-harness/relay-logs.mjs";
-import { management, validation } from "./relay-harness/management-api.mjs";
+import { management, renaming, validation } from "./relay-harness/management-api.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const OUT = resolveOutPath(join(HERE, "..", "collections", "relay-harness.json"));
@@ -39,7 +39,7 @@ const FOLDERS = [
   accessGrants, disabledRoutes, headerMatchers, formulaCost, budget, rateLimit, headerMatcherNames, globalHeaderFilter,
   forcedFields, previewedBody, relayLevelFields, routeOptOut, savedRelay, textractJobs, callerOverrides,
   errorsAndLimits, liveMatching, jobEdgeCases, auth, routing, measures, streaming, timeouts, jsonTypes,
-  statusChecks, governance, relayLogs, management, validation, previewCases,
+  statusChecks, governance, relayLogs, management, renaming, validation, previewCases,
 ];
 
 const ONLY = process.env.FOLDERS ? process.env.FOLDERS.split("|").map((p) => p.trim()).filter(Boolean) : null;

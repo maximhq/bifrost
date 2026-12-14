@@ -5,7 +5,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { getErrorMessage, usePreviewRelayUsageMutation } from "@/lib/store";
-import { RelayRouteMethods, type Relay, type UsagePreview } from "@/lib/types/relays";
+import { RelayRouteMethods, type SavedRelay, type UsagePreview } from "@/lib/types/relays";
 import { relayPreviewSampleSchema } from "@/lib/types/schemas";
 import { useEffect, useRef, useState } from "react";
 import { UsagePreviewResult } from "./usagePreviewResult";
@@ -15,7 +15,7 @@ import { useTranslation } from "react-i18next";
  * Tests the saved routes and pricing against a sample call: what route it matches, whether it is billed,
  * and what it would cost. Nothing is sent upstream.
  */
-export function UsagePreviewPanel({ endpoint }: { endpoint: Relay }) {
+export function UsagePreviewPanel({ endpoint }: { endpoint: SavedRelay }) {
 	const { t } = useTranslation("config");
 
 	const [preview, { isLoading }] = usePreviewRelayUsageMutation();
@@ -53,7 +53,7 @@ export function UsagePreviewPanel({ endpoint }: { endpoint: Relay }) {
 		setRequestError(undefined);
 		try {
 			const out = await preview({
-				name: endpoint.name,
+				id: endpoint.id,
 				sample: {
 					...sample,
 					...(Object.keys(sentHeaders).length ? { headers: sentHeaders } : {}),

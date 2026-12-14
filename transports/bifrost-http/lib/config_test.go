@@ -28704,14 +28704,18 @@ func TestLoadRelaysConfig(t *testing.T) {
 	assert.Equal(t, "changed", stored["tavily"].Description, "a changed declaration updates the row")
 }
 
-// A key's relay_grants in config.json may repeat a relay, name a relay that was never stored (a
-// typo, or a declaration skipped as invalid) or name a route the relay does not have: the store
-// would refuse each and fail the governance sync, so they are dropped first, the unknown ones with
-// a warning.
+// A key's relay_grants in config.json name relays by name, which resolve to the stored relays' IDs.
+// They may repeat a relay, name a relay that was never stored (a typo, or a declaration skipped as
+// invalid) or name a route the relay does not have: the store would refuse each and fail the
+// governance sync, so they are dropped first, the unknown ones with a warning.
 func TestGrantableRelayGrants(t *testing.T) {
 	initTestLogger()
 	const search, gone = "11111111-1111-4111-8111-111111111111", "99999999-9999-4999-8999-999999999999"
-	stored := map[string][]string{"tavily": {search}, "textract": nil}
+	const tavilyID, textractID = "aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"
+	stored := map[string]*schemas.RelayConfig{
+		"tavily":   {ID: tavilyID, Name: "tavily", Routes: []schemas.RelayRouteConfig{{ID: search, Method: "POST", Path: "/search"}}},
+		"textract": {ID: textractID, Name: "textract"},
+	}
 	grant := func(name string, routes ...string) configstoreTables.TableVirtualKeyRelayGrant {
 		g := configstoreTables.TableVirtualKeyRelayGrant{RelayName: name}
 		if routes != nil {
@@ -28723,9 +28727,9 @@ func TestGrantableRelayGrants(t *testing.T) {
 		grant("tavily", search, gone), grant("tavily"), grant("textract", "*"), grant("tavi1y"),
 	}, stored, "vk-1", "search")
 	assert.Equal(t, []configstoreTables.TableVirtualKeyRelayGrant{
-		{RelayName: "tavily", Routes: schemas.WhiteList{search}},
-		{RelayName: "textract", Routes: schemas.WhiteList{"*"}},
-	}, got, "an unknown route is dropped from its grant")
+		{RelayID: tavilyID, Routes: schemas.WhiteList{search}},
+		{RelayID: textractID, Routes: schemas.WhiteList{"*"}},
+	}, got, "an unknown route is dropped from its grant, and each grant names its relay by ID")
 	assert.Empty(t, grantableRelayGrants([]configstoreTables.TableVirtualKeyRelayGrant{grant("tavily", gone)}, stored, "vk-1", "search"),
 		"a grant left with no route is skipped")
 	assert.Equal(t, []configstoreTables.TableVirtualKeyRelayGrant{}, grantableRelayGrants(nil, stored, "vk-1", "search"), "no grants stays an explicit empty replacement")
@@ -28756,15 +28760,24 @@ func loadRelayGrantsConfig(t *testing.T, dir, sourceOfTruth, relays, virtualKeys
 	return relayGrantsInStore(t, config.ConfigStore)
 }
 
+// relayGrantsInStore returns, for each key, the names of the relays its stored grants name by ID,
+// sorted.
 func relayGrantsInStore(t *testing.T, store configstore.ConfigStore) map[string][]string {
 	t.Helper()
 	rdb, ok := store.(*configstore.RDBConfigStore)
 	require.True(t, ok, "fixture check: a sqlite config store")
+	names := map[string]string{}
+	for _, cfg := range relayNamesInStore(t, store) {
+		names[cfg.ID] = cfg.Name
+	}
 	var rows []tables.TableVirtualKeyRelayGrant
-	require.NoError(t, rdb.DB().Order("virtual_key_id, relay_name").Find(&rows).Error)
+	require.NoError(t, rdb.DB().Order("virtual_key_id").Find(&rows).Error)
 	out := map[string][]string{}
 	for _, row := range rows {
-		out[row.VirtualKeyID] = append(out[row.VirtualKeyID], row.RelayName)
+		out[row.VirtualKeyID] = append(out[row.VirtualKeyID], names[row.RelayID])
+	}
+	for _, relays := range out {
+		sort.Strings(relays)
 	}
 	return out
 }
@@ -28796,9 +28809,12 @@ func TestRelayGrantsFromConfigFile(t *testing.T) {
 		ctx := context.Background()
 		config, err := LoadConfig(ctx, dir)
 		require.NoError(t, err)
+		ids, err := config.ConfigStore.GetRelayIDsByName(ctx, names)
+		require.NoError(t, err)
 		grants := make([]configstoreTables.TableVirtualKeyRelayGrant, len(names))
 		for i, name := range names {
-			grants[i] = configstoreTables.TableVirtualKeyRelayGrant{RelayName: name, Routes: schemas.WhiteList{"*"}}
+			require.Contains(t, ids, name, "fixture check: relay %s is stored", name)
+			grants[i] = configstoreTables.TableVirtualKeyRelayGrant{RelayID: ids[name], Routes: schemas.WhiteList{"*"}}
 		}
 		require.NoError(t, config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, vkID, grants))
 		config.Close(ctx)
@@ -28865,11 +28881,15 @@ func TestRelayConfigsFromConfigFile(t *testing.T) {
 	defer config.Close(ctx)
 	rdb, ok := config.ConfigStore.(*configstore.RDBConfigStore)
 	require.True(t, ok, "fixture check: a sqlite config store")
+	names := map[string]string{}
+	for _, cfg := range relayNamesInStore(t, config.ConfigStore) {
+		names[cfg.ID] = cfg.Name
+	}
 	var rows []tables.TableVirtualKeyRelayGrant
 	require.NoError(t, rdb.DB().Find(&rows).Error)
 	got := map[string]schemas.WhiteList{}
 	for _, row := range rows {
-		got[row.VirtualKeyID+"/"+row.RelayName] = row.Routes
+		got[row.VirtualKeyID+"/"+names[row.RelayID]] = row.Routes
 	}
 	assert.Equal(t, map[string]schemas.WhiteList{
 		"vk-all/tavily":    {"*"},
@@ -28892,7 +28912,7 @@ func TestRelayFromConfigFile_DashboardEditSurvivesCredentialRotation(t *testing.
 	ctx := context.Background()
 	config, err := LoadConfig(ctx, dir)
 	require.NoError(t, err)
-	edited, err := config.ConfigStore.GetRelay(ctx, "tavily")
+	edited, err := config.ConfigStore.GetRelay(ctx, relayNamesInStore(t, config.ConfigStore)["tavily"].ID)
 	require.NoError(t, err)
 	edited.Description = "edited in the dashboard"
 	// An API edit leaves the stored hash in place, as the relays handler does.
@@ -28904,7 +28924,7 @@ func TestRelayFromConfigFile_DashboardEditSurvivesCredentialRotation(t *testing.
 	config, err = LoadConfig(ctx, dir)
 	require.NoError(t, err)
 	defer config.Close(ctx)
-	got, err := config.ConfigStore.GetRelay(ctx, "tavily")
+	got, err := config.ConfigStore.GetRelay(ctx, relayNamesInStore(t, config.ConfigStore)["tavily"].ID)
 	require.NoError(t, err)
 	assert.Equal(t, "edited in the dashboard", got.Description, "an unchanged file does not re-sync the relay over its dashboard edit")
 	assert.Equal(t, "tvly-rotated", got.Credential.Value.GetValue(), "the stored reference resolves to the rotated value")

@@ -23,6 +23,8 @@ type Stream struct {
 	StatusCode int
 	Headers    map[string]string
 
+	relayID, relayName string // the relay that sent the reply, for the post-hooks
+
 	ctx     *schemas.BifrostContext
 	body    io.ReadCloser
 	reader  io.Reader // body behind the idle-timeout guard
@@ -62,6 +64,8 @@ func newStream(ctx *schemas.BifrostContext, e *endpoint, resp *http.Response, st
 	s := &Stream{
 		StatusCode: resp.StatusCode,
 		Headers:    e.responseHeaders(resp),
+		relayID:    e.cfg.ID,
+		relayName:  e.cfg.Name,
 		ctx:        ctx,
 		body:       resp.Body,
 		start:      start,
@@ -289,6 +293,8 @@ func (s *Stream) complete(readErr error) {
 	s.once.Do(func() {
 		s.stop()
 		resp := &schemas.BifrostRelayResponse{
+			RelayID:       s.relayID,
+			RelayName:     s.relayName,
 			StatusCode:    s.StatusCode,
 			Headers:       s.Headers,
 			Streamed:      true,

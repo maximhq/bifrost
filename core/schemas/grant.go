@@ -186,9 +186,10 @@ type Access interface {
 	// IsAgentAllowed reports whether the request may call the named Agent Gateway registration.
 	IsAgentAllowed(agentName string) bool
 
-	// IsRelayAllowed reports whether the request may call routeID on the named relay. An empty
-	// routeID is a call no route matched (skip_route_check), which only an all-routes grant allows.
-	IsRelayAllowed(endpointName string, routeID string) bool
+	// IsRelayAllowed reports whether the request may call routeID on the relay with ID relayID. An
+	// empty routeID is a call no route matched (skip_route_check), which only an all-routes grant
+	// allows.
+	IsRelayAllowed(relayID string, routeID string) bool
 
 	// PermitsForModel returns the permits the request answers to for model on provider: every one
 	// of the caller's permits that permits the pair, then every capping level permit that permits
@@ -237,7 +238,7 @@ type Access interface {
 	// DeniedPermitsForAgent is DeniedPermitsForModel for an Agent Gateway registration.
 	DeniedPermitsForAgent(agentName string) []Permit
 	// DeniedPermitsForRelay is DeniedPermitsForModel for a relay route.
-	DeniedPermitsForRelay(endpointName string, routeID string) []Permit
+	DeniedPermitsForRelay(relayID string, routeID string) []Permit
 	// DeniedPermitsForMCPTool is DeniedPermitsForModel for an MCP tool pattern.
 	DeniedPermitsForMCPTool(toolPattern string) []Permit
 }
@@ -285,9 +286,9 @@ type MCPPermit struct {
 
 // RelayPermit is permission to call routes of one relay.
 type RelayPermit struct {
-	Relay  string    // relay name
-	Routes WhiteList // ["*"] allows every route, and calls no route matched; otherwise only the
-	//                  listed route IDs
+	RelayID string    // the relay's ID, so a permit of a deleted relay never reaches one created again under its name
+	Routes  WhiteList // ["*"] allows every route, and calls no route matched; otherwise only the
+	//                   listed route IDs
 }
 
 // AllowsRoute reports whether the permit allows routeID; an empty routeID needs every route.

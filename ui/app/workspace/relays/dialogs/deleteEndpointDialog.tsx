@@ -13,13 +13,15 @@ import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 
-/** Confirms deleting a relay, worded like deleting a provider. */
+/** Confirms deleting a relay, worded like deleting a provider: deletes by ID, names it by its name. */
 export function DeleteEndpointDialog({
+	id,
 	name,
 	show,
 	onCancel,
 	onDeleted,
 }: {
+	id: string;
 	name: string;
 	show: boolean;
 	onCancel: () => void;
@@ -43,7 +45,7 @@ export function DeleteEndpointDialog({
 						data-testid="relay-delete-confirm"
 						disabled={isLoading || !canDelete}
 						onClick={() =>
-							deleteEndpoint(name)
+							deleteEndpoint(id)
 								.unwrap()
 								.then(() => {
 									toast.success(t("relays.deleteDialog.toastDeleted"));

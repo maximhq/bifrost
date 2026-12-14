@@ -11634,24 +11634,25 @@ func (bifrost *Bifrost) ValidateRelay(cfg *schemas.RelayConfig) error {
 	return bifrost.relayManager.Validate(cfg)
 }
 
-// ReloadRelay rebuilds the relay named from the account once its configuration there changed: the
-// account's relay is served, and with none it is no longer served. A relay that does not compile
-// wraps relay.ErrInvalidConfig and the relay built before stays served.
-func (bifrost *Bifrost) ReloadRelay(name string) error {
+// ReloadRelay rebuilds the relay with this ID from the account once its configuration there
+// changed: the account's relay is served under its current name, and with none it is no longer
+// served. A relay that does not compile wraps relay.ErrInvalidConfig and the relay built before
+// stays served.
+func (bifrost *Bifrost) ReloadRelay(id string) error {
 	if bifrost.relayManager == nil {
 		return errRelaysNotConfigured
 	}
-	return bifrost.relayManager.ReloadRelay(name)
+	return bifrost.relayManager.ReloadRelay(id)
 }
 
-// RemoveRelay stops serving the relay named once the account no longer serves it. The runtime
-// follows the account, so a relay of the same name the account serves again (created since) is
-// built instead, and an error is that relay's failure to compile, which its own ReloadRelay reports.
-func (bifrost *Bifrost) RemoveRelay(name string) error {
+// RemoveRelay stops serving the relay with this ID once the account no longer serves it. The
+// runtime follows the account, so a relay the account still serves under the ID is built instead,
+// and an error is that relay's failure to compile, which its own ReloadRelay reports.
+func (bifrost *Bifrost) RemoveRelay(id string) error {
 	if bifrost.relayManager == nil {
 		return errRelaysNotConfigured
 	}
-	return bifrost.relayManager.ReloadRelay(name)
+	return bifrost.relayManager.ReloadRelay(id)
 }
 
 // ReloadRelays rebuilds every relay from the account, replacing the whole set; a relay without a
@@ -11684,14 +11685,14 @@ func (bifrost *Bifrost) ServeRelay(ctx *schemas.BifrostContext, in relay.Request
 	return bifrost.relayManager.Serve(ctx, in)
 }
 
-// PollRelayJob sends a job poll with the credential of the relay named, for the job sweeper and for
-// confirming a caller's finished status check. It skips the hooks and the route check: the poll is
-// the operator's own configured request, not a caller's, and is not billed by itself.
-func (bifrost *Bifrost) PollRelayJob(ctx *schemas.BifrostContext, relayName string, poll relay.JobPollRequest) (*relay.JobPollResponse, *schemas.BifrostError) {
+// PollRelayJob sends a job poll with the credential of the relay with this ID, for the job sweeper
+// and for confirming a caller's finished status check. It skips the hooks and the route check: the
+// poll is the operator's own configured request, not a caller's, and is not billed by itself.
+func (bifrost *Bifrost) PollRelayJob(ctx *schemas.BifrostContext, relayID string, poll relay.JobPollRequest) (*relay.JobPollResponse, *schemas.BifrostError) {
 	if bifrost.relayManager == nil {
 		return nil, &schemas.BifrostError{IsBifrostError: false, Error: &schemas.ErrorField{Message: errRelaysNotConfigured.Error(), Error: errRelaysNotConfigured}}
 	}
-	return bifrost.relayManager.PollJob(ctx, relayName, poll)
+	return bifrost.relayManager.PollJob(ctx, relayID, poll)
 }
 
 // AGENTS

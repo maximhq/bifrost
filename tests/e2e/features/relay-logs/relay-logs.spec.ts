@@ -73,6 +73,9 @@ test.describe("Relay Logs", () => {
 
   const relayName = relayLogsRelayName();
   const pagedRelayName = relayLogsPagedRelayName();
+  // The relays' ids, from their create answers: grants and the management API name a relay by its id.
+  let relayId = "";
+  let pagedRelayId = "";
   const vkIds: string[] = [];
   let upstream: RelayUpstream;
   let teamId = "";
@@ -101,13 +104,14 @@ test.describe("Relay Logs", () => {
 
     const created = await request.post(RELAYS_API, { data: createRelayLogsRelayPayload(relayName, upstream.url) });
     expect(created.status(), await created.text()).toBe(201);
+    relayId = (await created.json()).id;
 
     const team = await request.post(TEAMS_API, { data: createRelayLogsTeamPayload(`${relayName}-team`) });
     expect(team.ok(), await team.text()).toBeTruthy();
     teamId = (await team.json()).team.id;
 
     grantedKeyName = `${relayName}-granted`;
-    const granted = await request.post(VK_API, { data: createGrantedKeyPayload(grantedKeyName, relayName, teamId) });
+    const granted = await request.post(VK_API, { data: createGrantedKeyPayload(grantedKeyName, relayId, teamId) });
     expect(granted.ok(), await granted.text()).toBeTruthy();
     const grantedBody = await granted.json();
     grantedKey = grantedBody.virtual_key.value;
@@ -121,7 +125,7 @@ test.describe("Relay Logs", () => {
     vkIds.push(ungrantedBody.virtual_key.id);
 
     hiddenKeyName = `${relayName}-hidden`;
-    const hidden = await request.post(VK_API, { data: createContentHiddenKeyPayload(hiddenKeyName, relayName) });
+    const hidden = await request.post(VK_API, { data: createContentHiddenKeyPayload(hiddenKeyName, relayId) });
     expect(hidden.ok(), await hidden.text()).toBeTruthy();
     const hiddenBody = await hidden.json();
     hiddenKey = hiddenBody.virtual_key.value;
@@ -184,7 +188,8 @@ test.describe("Relay Logs", () => {
     // free GETs are numbered so each row is distinct.
     const paged = await request.post(RELAYS_API, { data: createRelayLogsRelayPayload(pagedRelayName, upstream.url) });
     expect(paged.status(), await paged.text()).toBe(201);
-    const pagedKey = await request.post(VK_API, { data: createGrantedKeyPayload(`${pagedRelayName}-key`, pagedRelayName, teamId) });
+    pagedRelayId = (await paged.json()).id;
+    const pagedKey = await request.post(VK_API, { data: createGrantedKeyPayload(`${pagedRelayName}-key`, pagedRelayId, teamId) });
     expect(pagedKey.ok(), await pagedKey.text()).toBeTruthy();
     const pagedKeyBody = await pagedKey.json();
     vkIds.push(pagedKeyBody.virtual_key.id);
@@ -213,8 +218,8 @@ test.describe("Relay Logs", () => {
     }
     for (const id of vkIds) await request.delete(`${VK_API}/${id}`).catch(() => undefined);
     if (teamId) await request.delete(`${TEAMS_API}/${teamId}`).catch(() => undefined);
-    await request.delete(`${RELAYS_API}/${relayName}`).catch(() => undefined);
-    await request.delete(`${RELAYS_API}/${pagedRelayName}`).catch(() => undefined);
+    if (relayId) await request.delete(`${RELAYS_API}/${relayId}`).catch(() => undefined);
+    if (pagedRelayId) await request.delete(`${RELAYS_API}/${pagedRelayId}`).catch(() => undefined);
     await upstream.close();
   });
 
@@ -230,9 +235,10 @@ test.describe("Relay Logs", () => {
     const jobRelay = `e2e-relay-job-${Date.now()}`;
     const created = await request.post(RELAYS_API, { data: createRelayLogsJobRelayPayload(jobRelay, upstream.url) });
     expect(created.status(), await created.text()).toBe(201);
+    const jobRelayId = (await created.json()).id as string;
     try {
       // Created inside the try, so a failure here still deletes the relay.
-      const key = await request.post(VK_API, { data: createGrantedKeyPayload(`${jobRelay}-key`, jobRelay, teamId) });
+      const key = await request.post(VK_API, { data: createGrantedKeyPayload(`${jobRelay}-key`, jobRelayId, teamId) });
       expect(key.ok(), await key.text()).toBeTruthy();
       const keyBody = await key.json();
       vkIds.push(keyBody.virtual_key.id);
@@ -276,7 +282,7 @@ test.describe("Relay Logs", () => {
     } finally {
       const rows = await fetchRows(request, jobRelay).catch(() => [] as RelayLogRow[]);
       if (rows.length) await request.delete(RELAY_LOGS_API, { data: { ids: rows.map((r) => r.id) } }).catch(() => undefined);
-      await request.delete(`${RELAYS_API}/${jobRelay}`).catch(() => undefined);
+      await request.delete(`${RELAYS_API}/${jobRelayId}`).catch(() => undefined);
     }
   });
 
@@ -284,8 +290,9 @@ test.describe("Relay Logs", () => {
     const unpricedRelay = `e2e-relay-unpriced-${Date.now()}`;
     const created = await request.post(RELAYS_API, { data: createRelayLogsUnpricedJobRelayPayload(unpricedRelay, upstream.url) });
     expect(created.status(), await created.text()).toBe(201);
+    const unpricedRelayId = (await created.json()).id as string;
     try {
-      const key = await request.post(VK_API, { data: createGrantedKeyPayload(`${unpricedRelay}-key`, unpricedRelay, teamId) });
+      const key = await request.post(VK_API, { data: createGrantedKeyPayload(`${unpricedRelay}-key`, unpricedRelayId, teamId) });
       expect(key.ok(), await key.text()).toBeTruthy();
       const keyBody = await key.json();
       vkIds.push(keyBody.virtual_key.id);
@@ -319,7 +326,7 @@ test.describe("Relay Logs", () => {
     } finally {
       const rows = await fetchRows(request, unpricedRelay).catch(() => [] as RelayLogRow[]);
       if (rows.length) await request.delete(RELAY_LOGS_API, { data: { ids: rows.map((r) => r.id) } }).catch(() => undefined);
-      await request.delete(`${RELAYS_API}/${unpricedRelay}`).catch(() => undefined);
+      await request.delete(`${RELAYS_API}/${unpricedRelayId}`).catch(() => undefined);
     }
   });
 
@@ -327,8 +334,9 @@ test.describe("Relay Logs", () => {
     const untrackedRelay = `e2e-relay-untracked-${Date.now()}`;
     const created = await request.post(RELAYS_API, { data: createRelayLogsUntrackedJobRelayPayload(untrackedRelay, upstream.url) });
     expect(created.status(), await created.text()).toBe(201);
+    const untrackedRelayId = (await created.json()).id as string;
     try {
-      const key = await request.post(VK_API, { data: createGrantedKeyPayload(`${untrackedRelay}-key`, untrackedRelay, teamId) });
+      const key = await request.post(VK_API, { data: createGrantedKeyPayload(`${untrackedRelay}-key`, untrackedRelayId, teamId) });
       expect(key.ok(), await key.text()).toBeTruthy();
       const keyBody = await key.json();
       vkIds.push(keyBody.virtual_key.id);
@@ -357,7 +365,7 @@ test.describe("Relay Logs", () => {
     } finally {
       const rows = await fetchRows(request, untrackedRelay).catch(() => [] as RelayLogRow[]);
       if (rows.length) await request.delete(RELAY_LOGS_API, { data: { ids: rows.map((r) => r.id) } }).catch(() => undefined);
-      await request.delete(`${RELAYS_API}/${untrackedRelay}`).catch(() => undefined);
+      await request.delete(`${RELAYS_API}/${untrackedRelayId}`).catch(() => undefined);
     }
   });
 

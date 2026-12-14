@@ -2712,8 +2712,8 @@ func (s *BifrostHTTPServer) RelaysConfig() *schemas.RelaysConfig {
 		GlobalProxy: func() (*schemas.ProxyConfig, error) { return lib.InheritedGlobalProxy(s.Config.GlobalProxyConfig()) },
 	}
 	if store, ok := s.Config.ConfigStore.(jobaccounting.SweepStore); ok {
-		config.JobLookup = func(ctx context.Context, relayName, routeKey, jobID string) (bool, error) {
-			known, err := jobaccounting.HasRelayJob(ctx, store, relayName, routeKey, jobID)
+		config.JobLookup = func(ctx context.Context, relayID, routeKey, jobID string) (bool, error) {
+			known, err := jobaccounting.HasRelayJob(ctx, store, relayID, routeKey, jobID)
 			if errors.Is(err, configstore.ErrNotFound) {
 				return false, nil
 			}
@@ -2842,41 +2842,41 @@ func (s *BifrostHTTPServer) ServeRelay(ctx *schemas.BifrostContext, in relay.Req
 	return s.Client.ServeRelay(ctx, in)
 }
 
-// ReloadRelay is the handlers.RelayManager this server passes to its relays handler: it brings a
-// relay the handler wrote into memory, then has this node's runtime build it. It re-reads the relay's
-// row into the live store through lib.RefreshLiveStore, retried with lib.RefreshRetry unless opts are
-// given, then the runtime rebuilds the relay's endpoint from the account.
-// A row gone by the time it is read was deleted meanwhile, so its record and endpoint are dropped. A
-// failed re-read is a *lib.SavedNotAppliedError, with memory and the endpoint as they were. An
-// endpoint that does not compile is a *lib.NotAppliedError wrapping relay.ErrInvalidConfig: the write
-// is in memory and the endpoint built before keeps serving. Without a relay runtime (before the
-// client is built) the record still follows the row, since the runtime is built from the account, and
+// ReloadRelay is the handlers.RelayManager this server passes to its relays handler: it brings the
+// relay with ID id the handler wrote into memory, then has this node's runtime build it. It re-reads
+// the relay's row into the live store through lib.RefreshLiveStore, retried with lib.RefreshRetry
+// unless opts are given, then the runtime rebuilds the relay's endpoint from the account, under its
+// current name, so a rename moves the endpoint to the new name. A row gone by the time it is read was
+// deleted meanwhile, so its record and endpoint are dropped. A failed re-read is a
+// *lib.SavedNotAppliedError, with memory and the endpoint as they were. An endpoint that does not
+// compile is a *lib.NotAppliedError wrapping relay.ErrInvalidConfig: the write is in memory and the
+// endpoint built before keeps serving. Without a relay runtime (before the client is built) the
+// record still follows the row, since the runtime is built from the account, and
 // errRelaysNotInitialized says no endpoint was rebuilt.
-func (s *BifrostHTTPServer) ReloadRelay(ctx context.Context, name string, opts ...livestore.RefreshOption) error {
-	if err := s.refreshRow(ctx, livestore.KindRelay, name, opts...); err != nil {
+func (s *BifrostHTTPServer) ReloadRelay(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	if err := s.refreshRow(ctx, livestore.KindRelay, id, opts...); err != nil {
 		return err
 	}
 	if !s.hasClientAndConfigStore() {
 		return errRelaysNotInitialized
 	}
-	return lib.NotApplied(livestore.KindRelay, name, s.Client.ReloadRelay(name))
+	return lib.NotApplied(livestore.KindRelay, id, s.Client.ReloadRelay(id))
 }
 
-// RemoveRelay makes memory follow a relay delete the handler committed: the relay's record is
-// dropped by name, reading nothing, and the keys that held a grant of it are re-read in the same
-// refresh (see removeRecord); then the runtime follows the record, which stops serving the relay. The record goes first, so an endpoint a rebuild built from it before it
-// went is removed too. Once the record is gone, a failed re-read is returned as a
-// *lib.SavedNotAppliedError. Without a relay runtime (before the client is built) the record is
-// dropped all the same, and errRelaysNotInitialized, joined to any re-read failure, says no endpoint
-// followed.
-func (s *BifrostHTTPServer) RemoveRelay(ctx context.Context, name string) error {
-	err := s.removeRecord(ctx, livestore.KindRelay, name)
+// RemoveRelay makes memory follow a relay delete the handler committed: the record of the relay with
+// ID id is dropped, reading nothing, and the keys that held a grant of it are re-read in the same
+// refresh (see removeRecord); then the runtime follows the record, which stops serving the relay. The
+// record goes first, so an endpoint a rebuild built from it before it went is removed too. Once the
+// record is gone, a failed re-read is returned as a *lib.SavedNotAppliedError. Without a relay
+// runtime (before the client is built) the record is dropped all the same, and
+// errRelaysNotInitialized, joined to any re-read failure, says no endpoint followed.
+func (s *BifrostHTTPServer) RemoveRelay(ctx context.Context, id string) error {
+	err := s.removeRecord(ctx, livestore.KindRelay, id)
 	if !s.hasClientAndConfigStore() {
 		return errors.Join(err, errRelaysNotInitialized)
 	}
-	// With no record the relay is no longer served and this returns nil; it fails only for a relay of
-	// the same name created meanwhile that does not compile, which that create's reload answers.
-	_ = s.Client.RemoveRelay(name)
+	// With no record the relay is no longer served and this returns nil.
+	_ = s.Client.RemoveRelay(id)
 	return err
 }
 

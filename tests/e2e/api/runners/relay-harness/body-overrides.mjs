@@ -1,6 +1,6 @@
 // Relay harness cases: request body fields a relay or route forces.
 // build-relay-harness.mjs generates the collection from these; an item's name gets the " - relays-e2e" suffix.
-import { folder, item, mint, matrix } from "../lib/relay-harness.mjs";
+import { folder, item, keepRelayId, matrix, mint } from "../lib/relay-harness.mjs";
 
 export const forcedFields = folder("Body overrides: a route forces request body fields whatever the caller sent",
   "harness-relay-pricing's POST /v1/forced route sets body_overrides {include_usage: true, options.depth: advanced}. The upstream fixture echoes the raw body it received, so each case asserts the forced fields reached the upstream: added when missing, replaced when the caller disagrees (siblings kept), and a created JSON object for an empty body. A body the relay cannot guarantee the fields in (a forced key twice, in another case, or not a JSON object) is refused with 400 before the upstream is called.", [
@@ -1090,7 +1090,7 @@ export const savedRelay = folder("Body overrides: a relay saved through the mana
     test: [
       "pm.test('invalid override: HTTP 400', function () { pm.expect(pm.response.code, 'expected 400, got: ' + pm.response.text()).to.eql(400); });",
       "pm.test('invalid override: the error names the path', function () { var text = pm.response.text(); pm.expect(text, text).to.include('items.0'); pm.expect(text, text).to.include('array index'); });",
-      "if (pm.response.code === 201) { var created = pm.collectionVariables.get('relayForcedBadName'); pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/relays/' + encodeURIComponent(created), method: 'DELETE' }, function (err, res) { pm.test('cleanup: the relay ' + created + ' that should not exist is deleted', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); }); }",
+      "if (pm.response.code === 201) { var created = pm.collectionVariables.get('relayForcedBadName'); pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/relays/' + encodeURIComponent((pm.response.json() || {}).id), method: 'DELETE' }, function (err, res) { pm.test('cleanup: the relay ' + created + ' that should not exist is deleted', function () { pm.expect(err ? String(err) : res.code, err ? String(err) : res.text()).to.eql(204); }); }); }",
     ],
   }),
   item({
@@ -1137,12 +1137,13 @@ export const savedRelay = folder("Body overrides: a relay saved through the mana
     ],
     test: [
       "pm.test('create: HTTP 201', function () { pm.expect(pm.response.code, 'expected 201, got: ' + pm.response.text()).to.eql(201); });",
+      keepRelayId("relayForcedApiId"),
     ],
   }),
   item({
     name: "the saved relay reads back with its body_overrides",
     method: "GET",
-    url: "{{baseUrl}}/api/relays/{{relayForcedApiName}}",
+    url: "{{baseUrl}}/api/relays/{{relayForcedApiId}}",
     headers: { "Content-Type": "application/json" },
     test: [
       "pm.test('read back: HTTP 200', function () { pm.expect(pm.response.code, 'expected 200, got: ' + pm.response.text()).to.eql(200); });",
@@ -1160,7 +1161,7 @@ export const savedRelay = folder("Body overrides: a relay saved through the mana
     url: "{{baseUrl}}/api/relays/usage-preview",
     headers: { "Content-Type": "application/json" },
     body: {
-      "name": "{{relayForcedApiName}}",
+      "id": "{{relayForcedApiId}}",
       "sample": {
         "method": "POST",
         "path": "/v1/gated/search",
@@ -1177,7 +1178,7 @@ export const savedRelay = folder("Body overrides: a relay saved through the mana
   item({
     name: "[EXPECT-204] cleanup: delete the API-created relay",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayForcedApiName}}",
+    url: "{{baseUrl}}/api/relays/{{relayForcedApiId}}",
     headers: { "Content-Type": "application/json" },
     test: [
       "pm.test('cleanup: HTTP 204', function () { pm.expect(pm.response.code, 'expected 204, got: ' + pm.response.text()).to.eql(204); });",
@@ -1257,6 +1258,7 @@ export const jsonTypes = folder("Body overrides: every JSON type, nested paths, 
     helpers: true,
     test: [
       "expectStatus(201, 'create');",
+      keepRelayId("relayGapBodyId"),
       "pm.test('create: the saved body_overrides read back with their JSON types', function () { var bo = json().body_overrides || {}; pm.expect(bo.nul, JSON.stringify(bo)).to.eql(null); pm.expect(bo.arr, JSON.stringify(bo)).to.eql([1, 'x']); pm.expect(bo['deep.er.leaf'], JSON.stringify(bo)).to.eql(true); });",
     ],
   }),
@@ -1327,7 +1329,7 @@ export const jsonTypes = folder("Body overrides: every JSON type, nested paths, 
   item({
     name: "[EXPECT-204] cleanup: delete the run-scoped body overrides relay",
     method: "DELETE",
-    url: "{{baseUrl}}/api/relays/{{relayGapBody}}",
+    url: "{{baseUrl}}/api/relays/{{relayGapBodyId}}",
     headers: { "Content-Type": "application/json" },
     helpers: true,
     test: [
