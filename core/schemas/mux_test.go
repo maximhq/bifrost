@@ -591,6 +591,35 @@ func TestToResponsesMessages_EmitsReasoningMessageBeforeTextContent(t *testing.T
 	}
 }
 
+// TestToChatRequest_PerMessageEffortForFallback: chat has no per-message effort, so the
+// effort-only system item must not reach a chat provider as an empty system message, and the
+// reply runs at the level in effect rather than the request-level one.
+func TestToChatRequest_PerMessageEffortForFallback(t *testing.T) {
+	var input []ResponsesMessage
+	if err := json.Unmarshal([]byte(`[
+		{"type":"message","role":"user","content":"Review this diff."},
+		{"type":"message","role":"system","content":[],"output_config":{"effort":"high"}}
+	]`), &input); err != nil {
+		t.Fatal(err)
+	}
+	req := &BifrostResponsesRequest{
+		Input:  input,
+		Params: &ResponsesParameters{Reasoning: &ResponsesParametersReasoning{Effort: Ptr("low")}},
+	}
+
+	chatReq := req.ToChatRequest()
+	if len(chatReq.Input) != 1 || chatReq.Input[0].Role != ChatMessageRoleUser {
+		raw, _ := json.Marshal(chatReq.Input)
+		t.Fatalf("expected only the user message, got %s", raw)
+	}
+	if chatReq.Params == nil || chatReq.Params.Reasoning == nil || chatReq.Params.Reasoning.Effort == nil || *chatReq.Params.Reasoning.Effort != "high" {
+		t.Fatalf("reasoning effort = %+v, want high", chatReq.Params)
+	}
+	if *req.Params.Reasoning.Effort != "low" || len(req.Input) != 2 {
+		t.Fatal("caller's request was modified")
+	}
+}
+
 func TestToChatRequest_FiltersUnsupportedResponsesToolsForFallback(t *testing.T) {
 	validName := "valid_tool"
 	invalidName := "  "
