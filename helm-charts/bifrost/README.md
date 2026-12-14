@@ -8,6 +8,10 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 
 ## Changelog
 
+### Upcoming
+
+- Added `bifrost.scim.config.disableClaimMerge` (default `false`, every SSO provider), which renders into `scim_config.config.disableClaimMerge`. When `true`, the IdP's tokens are treated as complete: an attribute a token leaves out is removed instead of keeping its last known value, and a missing role attribute, in a token or a directory sync record, removes the role.
+
 ### 2.1.53
 
 - Added `relay_configs` (`relay_configs`) to `bifrost.governance.virtualKeys[]`, `bifrost.governance.projects[]` and `bifrost.accessProfiles[]` to grant relays per route.

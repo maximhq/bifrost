@@ -3385,12 +3385,12 @@ func workloadIssuer(fields string) string {
 	return `,"workloadIdentity":{"additionalTrustedIssuers":[{"name":"IdP","issuerUrl":"https://idp.example","audiences":["a"],` + fields + `}]}`
 }
 
-// TestSchemaSCIMSharedProvisioningFields pins the fields every identity provider inherits from
-// the enterprise mapping.ProvisioningConfig: Cross App Access (crossAppAccess), workload
+// TestSchemaSCIMSharedProvisioningFields pins the fields every identity provider shares:
+// Cross App Access (crossAppAccess), workload
 // identity (workloadIdentity), the token exchange host allowlist (tokenExchangeHosts),
-// accessProfileResolutionStrategy and the minimum session lifetime (minSessionDuration). Each
-// provider's config refuses unknown keys, so a provider missing one of them rejects a config
-// the loader accepts.
+// accessProfileResolutionStrategy, the minimum session lifetime (minSessionDuration) and
+// disableClaimMerge. Each provider's config refuses unknown keys, so a provider missing one of
+// them rejects a config the loader accepts.
 func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
 	compiled := compileSchema(t)
 
@@ -3413,7 +3413,8 @@ func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
 				`"workloadIdentity":{"additionalTrustedIssuers":[{"name":"AWS prod","kind":"aws","issuerUrl":"https://abc.tokens.sts.global.api.aws","audiences":["https://bifrost.example"]}]},` +
 				`"tokenExchangeHosts":["auth.example.com","login.example.com:8443"],` +
 				`"accessProfileResolutionStrategy":"order",` +
-				`"minSessionDuration":"8h"`
+				`"minSessionDuration":"8h",` +
+				`"disableClaimMerge":true`
 			if err := validateConfig(t, compiled, scimConfig(provider, extra)); err != nil {
 				t.Fatalf("expected config to validate, got: %v", err)
 			}
@@ -3453,6 +3454,8 @@ func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
 		{name: "tokenExchangeHosts rejects a URL", extra: `,"tokenExchangeHosts":["https://auth.example.com"]`, wantError: true},
 		{name: "tokenExchangeHosts rejects a path", extra: `,"tokenExchangeHosts":["auth.example.com/oauth2"]`, wantError: true},
 		{name: "accessProfileResolutionStrategy rejects unknown values", extra: `,"accessProfileResolutionStrategy":"first"`, wantError: true},
+		{name: "disableClaimMerge false is valid", extra: `,"disableClaimMerge":false`},
+		{name: "disableClaimMerge rejects a string", extra: `,"disableClaimMerge":"true"`, wantError: true},
 		{name: "minSessionDuration accepts whole days", extra: `,"minSessionDuration":"1d"`},
 		{name: "minSessionDuration accepts compound h/m/s pairs", extra: `,"minSessionDuration":"1h30m"`},
 		{name: "minSessionDuration rejects a number", extra: `,"minSessionDuration":1800`, wantError: true},
