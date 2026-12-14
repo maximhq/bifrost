@@ -499,7 +499,7 @@ When an agent calls the [Agent Gateway](/features/agent-gateway/authentication#r
 - Nothing is recorded unless `audience`, or an additional allowed audience, is set, so that only tokens issued for Bifrost are accepted. A value equal to `clientId`, Bifrost's own sign-in client, is never recorded.
 - Empty or omitted (the default) records no calling agent.
 
-Saving the provider refuses a list of more than 5 claims, a claim longer than 128 characters, one with whitespace or an empty dot segment (`act..sub`), and any claim whose first segment is an OpenID Connect standard user claim, such as `sub`, `email`, `name` or `preferred_username` (`callingAgentClaims[0]: "sub" names the user, not a client`): a userinfo response can overwrite those, and they describe the user, not a client. Choose a claim your userinfo endpoint does not return: a custom claim that userinfo also returns is read from the userinfo response. `azp`, `cid`, `appid` and `client_id` are always read from the token.
+Saving the provider refuses a list of more than 5 claims, a claim longer than 128 characters, one with whitespace or an empty dot segment (`act..sub`), and any claim whose first segment is an OpenID Connect standard user claim, such as `sub`, `email`, `name` or `preferred_username` (`callingAgentClaims[0]: "sub" names the user, not a client`): a userinfo response can overwrite those, and they describe the user, not a client. The configured claims are always read from the signed token; a userinfo response never sets them.
 
 ## Inbound SCIM 2.0 provisioning
 
