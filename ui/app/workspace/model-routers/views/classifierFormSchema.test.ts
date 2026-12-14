@@ -23,7 +23,7 @@ import {
 	toFormValues,
 	toSuggestionsPayload,
 	withGeneratedTierCriteriaCleared,
-} from "./formSchema";
+} from "./classifierFormSchema";
 import {
 	DEFAULT_DECISION_CONFIG,
 	MAX_DECISION_CRITERIA_ITEM_CHARACTERS,

@@ -1107,14 +1107,20 @@ export function LogDetailView({
 										{statusCode}
 									</Badge>
 								)}
-								{log.routing_rule && (
+								{log.model_router_id && (
 									<Link
 										to="/workspace/logs"
-										search={(prev) => ({ ...prev, offset: 0, selected_log: "", routing_rule_ids: [log.routing_rule!.id] })}
-										data-testid="logdetails-header-routing-rule-link"
+										search={(prev) => ({
+											...prev,
+											offset: 0,
+											selected_log: "",
+											model_router_ids: [log.model_router_id!],
+											routing_rule_ids: [],
+										})}
+										data-testid="logdetails-header-model-router-link"
 									>
 										<Badge variant="outline" className="bg-card text-muted-foreground rounded-sm px-2 py-0.5 font-normal hover:underline">
-											{t("logs.detail.rule")}: {log.routing_rule.name}
+											{t("labels.modelRouter")}: {log.model_router_name || log.model_router_id}
 										</Badge>
 									</Link>
 								)}
@@ -1199,18 +1205,24 @@ export function LogDetailView({
 									<CopyInlineButton text={log.cache_debug.cache_id} testId="logdetails-copy-cache-id-button" />
 								</div>
 							)}
-							{log.routing_rule && (
+							{log.model_router_id && (
 								<div className="mt-1 flex items-center gap-2">
 									<div className="text-muted-foreground w-24 shrink-0 text-[10.5px] font-semibold tracking-wider uppercase">
-										{t("logs.detail.rule")}
+										{t("labels.modelRouter")}
 									</div>
 									<Link
 										to="/workspace/logs"
-										search={(prev) => ({ ...prev, offset: 0, selected_log: "", routing_rule_ids: [log.routing_rule!.id] })}
+										search={(prev) => ({
+											...prev,
+											offset: 0,
+											selected_log: "",
+											model_router_ids: [log.model_router_id!],
+											routing_rule_ids: [],
+										})}
 										className="truncate text-[13px] font-medium text-blue-600 hover:underline dark:text-blue-400"
-										data-testid="logdetails-header-rule-link"
+										data-testid="logdetails-header-router-link"
 									>
-										&ldquo;{log.routing_rule.name}&rdquo;
+										&ldquo;{log.model_router_name || log.model_router_id}&rdquo;
 									</Link>
 								</div>
 							)}
@@ -1775,22 +1787,6 @@ export function LogDetailView({
 										}
 									/>
 								)}
-								{log.routing_rule && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={t("labels.routingRule")}
-										value={
-											<Link
-												to="/workspace/logs"
-												search={(prev) => ({ ...prev, offset: 0, selected_log: "", routing_rule_ids: [log.routing_rule!.id] })}
-												className="text-blue-600 hover:underline dark:text-blue-400"
-												data-testid="logdetails-routing-rule-link"
-											>
-												{log.routing_rule.name}
-											</Link>
-										}
-									/>
-								)}
 								{log.model_router_id && (
 									<LogEntryDetailsView
 										className="w-full"
@@ -1798,7 +1794,13 @@ export function LogDetailView({
 										value={
 											<Link
 												to="/workspace/logs"
-												search={(prev) => ({ ...prev, offset: 0, selected_log: "", model_router_ids: [log.model_router_id!] })}
+												search={(prev) => ({
+													...prev,
+													offset: 0,
+													selected_log: "",
+													model_router_ids: [log.model_router_id!],
+													routing_rule_ids: [],
+												})}
 												className="text-blue-600 hover:underline dark:text-blue-400"
 												data-testid="logdetails-model-router-link"
 											>

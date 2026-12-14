@@ -107,6 +107,14 @@ type RoutingRulesQueryParams struct {
 	Search string
 }
 
+// ModelRoutersQueryParams holds pagination and search for listing model routers.
+type ModelRoutersQueryParams struct {
+	Limit   int
+	Offset  int
+	Search  string
+	Enabled *bool // nil lists routers whether they are on or off
+}
+
 // WebhookEndpointsQueryParams holds pagination, filtering, and search
 // parameters for webhook endpoint queries.
 type WebhookEndpointsQueryParams struct {
@@ -390,15 +398,22 @@ type ConfigStore interface {
 
 	// Model routers CRUD.
 	GetModelRouters(ctx context.Context) ([]ModelRouter, error)
+	// GetModelRoutersPaginated returns one page of the routers GetModelRouters lists and how many
+	// match the search; see RDBConfigStore.GetModelRoutersPaginated.
+	GetModelRoutersPaginated(ctx context.Context, params ModelRoutersQueryParams) ([]ModelRouter, int64, error)
 	GetModelRouter(ctx context.Context, id string) (*ModelRouter, error)
 	CreateModelRouter(ctx context.Context, router *ModelRouter, tx ...*gorm.DB) error
 	UpdateModelRouter(ctx context.Context, router *ModelRouter, tx ...*gorm.DB) error
+	// ModelRouterNameTaken reports whether a router other than routerID has
+	// the name in the scope. The store's own writes do not compare names.
+	ModelRouterNameTaken(ctx context.Context, routerID, name, scope string, scopeID *string) (bool, error)
 	// EditModelRouter applies edit to the stored router under its row lock and
 	// saves what edit changed; see RDBConfigStore.EditModelRouter.
 	EditModelRouter(ctx context.Context, id string, edit func(*ModelRouter) (bool, error)) (*ModelRouter, error)
 	DeleteModelRouter(ctx context.Context, id string, tx ...*gorm.DB) error
 	ResetModelRouter(ctx context.Context, id string, defaults *ComplexityAnalyzerConfig) (*ModelRouter, error)
-	// SetModelRouterTargets replaces the model each tier of a saved router gets.
+	// SetModelRouterTargets replaces a saved router's targets: a classifier
+	// router's model per tier, or a conditional router's one target list.
 	SetModelRouterTargets(ctx context.Context, routerID string, targets []tables.TableModelRouterTarget, tx ...*gorm.DB) error
 	// SetModelRouterRouting replaces which requests a saved router takes.
 	SetModelRouterRouting(ctx context.Context, routerID string, routing ModelRouterRouting, tx ...*gorm.DB) error

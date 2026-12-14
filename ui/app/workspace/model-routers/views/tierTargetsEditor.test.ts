@@ -14,7 +14,6 @@ import {
 const t = ((key: string, values?: Record<string, unknown>) =>
 	values ? `${key} ${JSON.stringify(values)}` : key) as unknown as TFunction<"models">;
 
-const PROVIDER_OR_MODEL = "routing.modelRouters.models.providerOrModel";
 const WEIGHT_POSITIVE = "routing.modelRouters.models.weightPositive";
 const weightsMustSum = (total: string) => `routing.modelRouters.models.weightsMustSum ${JSON.stringify({ total })}`;
 
@@ -175,9 +174,10 @@ describe("toTierTargetPayload", () => {
 		expect(wireBody([])).toEqual({ targets: [] });
 	});
 
-	test("does not send form-only fields", () => {
+	test("does not send form-only fields, and keeps a saved first-token deadline", () => {
 		const [entry] = toTierTargetPayload([target({ provider: "openai", model: "gpt-4o", key_id: "key-1", ttft_timeout_ms: 500 })]);
-		expect(Object.keys(entry).sort()).toEqual(["fallbacks", "key_id", "model", "provider", "tier", "weight"]);
+		expect(Object.keys(entry).sort()).toEqual(["fallbacks", "key_id", "model", "provider", "tier", "ttft_timeout_ms", "weight"]);
+		expect(entry.ttft_timeout_ms).toBe(500);
 	});
 });
 
@@ -220,20 +220,18 @@ describe("validateTierTargets", () => {
 		expect(validateTierTargets([target({ tier: "COMPLEX", model: "claude-opus" })], t)).toEqual({});
 	});
 
-	test("a target needs a provider, a model or both", () => {
+	// A target that names neither keeps the request's provider and model, as a routing rule's could.
+	test("a target may name a provider, a model, both or neither", () => {
 		expect(validateTierTargets([target({ provider: "openai" })], t)).toEqual({});
 		expect(validateTierTargets([target({ model: "gpt-4o" })], t)).toEqual({});
 		expect(validateTierTargets([target({ provider: "openai", model: "gpt-4o" })], t)).toEqual({});
-		expect(validateTierTargets([target()], t)).toEqual({ SIMPLE: PROVIDER_OR_MODEL });
+		expect(validateTierTargets([target()], t)).toEqual({});
+		expect(validateTierTargets([target({ tier: "MEDIUM", provider: "  ", model: " " })], t)).toEqual({});
 	});
 
-	test("a provider and model of only spaces count as not set", () => {
-		expect(validateTierTargets([target({ tier: "MEDIUM", provider: "  ", model: " " })], t)).toEqual({ MEDIUM: PROVIDER_OR_MODEL });
-	});
-
-	test("one blank target marks its tier even when the tier's other targets are set", () => {
+	test("a blank target beside set ones splits the tier with them", () => {
 		const targets = [target({ model: "gpt-4o", weight: 0.5 }), target({ weight: 0.5 })];
-		expect(validateTierTargets(targets, t)).toEqual({ SIMPLE: PROVIDER_OR_MODEL });
+		expect(validateTierTargets(targets, t)).toEqual({});
 	});
 
 	test("a weight must be above zero", () => {
@@ -298,17 +296,17 @@ describe("validateTierTargets", () => {
 			target({ tier: "COMPLEX", model: "c", weight: 0.4 }),
 			target({ tier: "COMPLEX", model: "d", weight: 0.4 }),
 		];
-		expect(validateTierTargets(targets, t)).toEqual({ SIMPLE: PROVIDER_OR_MODEL, COMPLEX: weightsMustSum("0.8000") });
+		expect(validateTierTargets(targets, t)).toEqual({ COMPLEX: weightsMustSum("0.8000") });
 	});
 
-	test("shows one problem per tier, the missing model before the weights", () => {
+	test("shows one problem per tier, a zero weight before the total", () => {
 		const targets = [target({ weight: 0 }), target({ model: "b", weight: 0.3 })];
-		expect(validateTierTargets(targets, t)).toEqual({ SIMPLE: PROVIDER_OR_MODEL });
+		expect(validateTierTargets(targets, t)).toEqual({ SIMPLE: WEIGHT_POSITIVE });
 	});
 
-	test("fallbacks do not count toward a tier's weights or stand in for its model", () => {
+	test("fallbacks do not count toward a tier's weights", () => {
 		const fallbacks = [{ provider: "anthropic", model: "claude-haiku", key_id: "" }];
-		expect(validateTierTargets([target({ fallbacks })], t)).toEqual({ SIMPLE: PROVIDER_OR_MODEL });
+		expect(validateTierTargets([target({ model: "a", weight: 0.5, fallbacks })], t)).toEqual({ SIMPLE: weightsMustSum("0.5000") });
 		expect(validateTierTargets([target({ model: "a", fallbacks })], t)).toEqual({});
 	});
 });
@@ -318,7 +316,7 @@ describe("editing a router's models", () => {
 
 	test("a second model added to a full tier has to be picked and weighted before the tier saves", () => {
 		let draft = apply(toTierTargetForms(saved), [addTargetTo("SIMPLE")]);
-		expect(validateTierTargets(draft, t), "nothing picked yet").toEqual({ SIMPLE: PROVIDER_OR_MODEL });
+		expect(validateTierTargets(draft, t), "the full tier left it no weight").toEqual({ SIMPLE: WEIGHT_POSITIVE });
 
 		// Picking a provider sets it and clears the model and key, as three edits.
 		draft = apply(draft, [

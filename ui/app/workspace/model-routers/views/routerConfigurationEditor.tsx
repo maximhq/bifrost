@@ -11,12 +11,12 @@ import {
 } from "@/components/ui/alertDialog";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { ClassifierStatusBadge } from "@/app/workspace/complexity-router/views/classifierStatusBadge";
-import ClassifierSettingsSheet from "@/app/workspace/complexity-router/views/classifierSettingsSheet";
-import EmbeddingConfigSheet from "@/app/workspace/complexity-router/views/embeddingConfigSheet";
-import { SectionHeading } from "@/app/workspace/complexity-router/views/formPrimitives";
-import { LLMClassifierFields } from "@/app/workspace/complexity-router/views/llmClassifierFields";
-import SuggestionSettingsSheet from "@/app/workspace/complexity-router/views/suggestionSettingsSheet";
+import { ClassifierStatusBadge } from "./classifierStatusBadge";
+import ClassifierSettingsSheet from "./classifierSettingsSheet";
+import EmbeddingConfigSheet from "./embeddingConfigSheet";
+import { SectionHeading } from "./formPrimitives";
+import { LLMClassifierFields } from "./llmClassifierFields";
+import SuggestionSettingsSheet from "./suggestionSettingsSheet";
 import {
 	ClassifierChoice,
 	DecisionFields,
@@ -25,7 +25,7 @@ import {
 	LLMPromptSection,
 	PhraseTierGrid,
 	SessionRoutingCard,
-} from "@/app/workspace/complexity-router/views/sections";
+} from "./sections";
 import { MAX_SEMANTIC_PHRASES } from "@/lib/types/complexityRouter";
 import { cn } from "@/lib/utils";
 import { ChevronRight, ExternalLink, Info, LoaderCircle, RotateCcw, Settings2, TriangleAlert } from "lucide-react";

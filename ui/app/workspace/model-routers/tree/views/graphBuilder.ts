@@ -1,11 +1,10 @@
 /**
- * Converts a list of RoutingRules into a React Flow node/edge graph.
+ * Converts the model routers (as TreeRoutes) into a React Flow node/edge graph.
  *
  * Pipeline:
  *   rules → buildTrie → mergeSubtrees → collectDAGStructure → Dagre LR layout → buildGraph
  */
 
-import { RoutingRule } from "@/lib/types/routingRules";
 import dagre from "@dagrejs/dagre";
 import type { Edge, Node } from "@xyflow/react";
 import { evalChainCondition, expandCEL, normalizeCond } from "./celParser";
@@ -21,6 +20,7 @@ import {
 	SRC_H,
 	SRC_W,
 	type ScopeKey,
+	type TreeRoute,
 } from "./constants";
 
 // ─── Color mixing ──────────────────────────────────────────────────────────
@@ -49,7 +49,7 @@ export interface TrieNode {
 	id: string;
 	condition: string | null;
 	children: Map<string, TrieNode>;
-	terminals: RoutingRule[];
+	terminals: TreeRoute[];
 }
 
 interface LNode {
@@ -72,7 +72,7 @@ interface LEdge {
 
 // ─── Trie construction ────────────────────────────────────────────────────
 
-export function buildTrie(rules: RoutingRule[]): TrieNode {
+export function buildTrie(rules: TreeRoute[]): TrieNode {
 	let uid = 0;
 	const mkNode = (c: string | null): TrieNode => ({
 		id: c === null ? "root" : `n${++uid}`,
@@ -83,7 +83,7 @@ export function buildTrie(rules: RoutingRule[]): TrieNode {
 	const root = mkNode(null);
 
 	// Pre-collect all (rule, normalized-path) pairs so we can compute frequencies.
-	const allPaths: { rule: RoutingRule; path: string[] }[] = [];
+	const allPaths: { rule: TreeRoute; path: string[] }[] = [];
 	for (const rule of rules) {
 		for (const path of expandCEL(rule.cel_expression ?? "")) {
 			allPaths.push({ rule, path: path.map(normalizeCond) });
@@ -161,7 +161,7 @@ export function mergeSubtrees(root: TrieNode): void {
 
 // ─── Scope colour helpers ──────────────────────────────────────────────────
 
-function collectTerminals(node: TrieNode, seen = new Set<string>()): RoutingRule[] {
+function collectTerminals(node: TrieNode, seen = new Set<string>()): TreeRoute[] {
 	if (seen.has(node.id)) return [];
 	seen.add(node.id);
 	const acc = [...node.terminals];
@@ -207,7 +207,7 @@ function collectDAGStructure(root: TrieNode): { lNodes: LNode[]; lEdges: LEdge[]
 	const addedNodes = new Set<string>(["source"]);
 	const addedEdges = new Set<string>();
 	const processed = new Set<string>();
-	const chainQueue: { ruleId: string; rule: RoutingRule; sc: string }[] = [];
+	const chainQueue: { ruleId: string; rule: TreeRoute; sc: string }[] = [];
 
 	function addEdge(src: string, tgt: string, label?: string, color?: string, opts?: Partial<LEdge>) {
 		const key = `${src}→${tgt}${opts?.isChainBack ? ":chain" : ""}`;
@@ -245,7 +245,7 @@ function collectDAGStructure(root: TrieNode): { lNodes: LNode[]; lEdges: LEdge[]
 				addedNodes.add(ruleId);
 			}
 			addEdge(selfId, ruleId, undefined, sc);
-			if (rule.chain_rule) chainQueue.push({ ruleId, rule, sc });
+			if (rule.chain) chainQueue.push({ ruleId, rule, sc });
 		}
 	}
 
@@ -425,7 +425,7 @@ function centerSourceVertically(positions: Map<string, { x: number; y: number }>
 
 // ─── Build React Flow graph ────────────────────────────────────────────────
 
-export function buildGraph(rules: RoutingRule[]): { nodes: Node[]; edges: Edge[] } {
+export function buildGraph(rules: TreeRoute[]): { nodes: Node[]; edges: Edge[] } {
 	const trie = buildTrie(rules);
 	mergeSubtrees(trie);
 	const { lNodes, lEdges } = collectDAGStructure(trie);

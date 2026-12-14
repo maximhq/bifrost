@@ -11,30 +11,34 @@ export interface RouterCondition {
 	query: RuleGroupType;
 }
 
-// RouterSheetChanges is what a save sends: the routing fields on the routing
-// endpoint, the name and description on the router's own. A part or field
+// RouterSheetChanges is what a save of a router's form sends: the routing
+// fields (and the on/off switch) on the routing endpoint, the name and
+// description on the router's own. A part or field
 // left out is unchanged and is not sent, so the gateway keeps what it has.
 export interface RouterSheetChanges {
 	routing?: Partial<ModelRouterRouting>;
 	identity?: { name?: string; description?: string };
 }
 
-// routerSheetDefaults fills the router sheet from the saved router. turnOn
-// opens it with the switch already on, for the "Turn on" button, so the save
-// that follows turns the router on once its routing has been looked over.
-export function routerSheetDefaults(router: ModelRouter, turnOn = false): ModelRouterSheetFormSchema {
+// routerSheetDefaults fills a router's form from the saved router: its details
+// (name, description, on or off) and its routing. A conditional router's sheet
+// edits only the details through it, so it leaves the routing at these saved
+// values.
+export function routerSheetDefaults(router: ModelRouter): ModelRouterSheetFormSchema {
 	return {
 		name: router.name,
 		description: router.description ?? "",
-		enabled: turnOn || router.routing.enabled,
+		enabled: router.routing.enabled,
+		chain: router.routing.chain ?? false,
+		empty_target: router.routing.empty_target ?? "original_model",
 		scope: router.routing.scope,
 		scope_id: router.routing.scope_id ?? "",
 		priority: String(router.routing.priority),
 	};
 }
 
-// routerSheetChanges compares the sheet with its baseline: the router as it
-// was when the sheet opened, with any routing this sheet has since saved
+// routerSheetChanges compares a router's form with its baseline: the router as
+// it was when the form opened, with any routing it has since saved
 // (withSavedRouting), never a copy refreshed from elsewhere. Only what
 // differs is sent, field group by field group, and the routing endpoint keeps
 // every field a body leaves out, so a change saved elsewhere meanwhile is not
@@ -67,16 +71,28 @@ export function routerSheetChanges(
 	}
 	if (priority !== saved.priority) routing.priority = priority;
 	if (values.enabled !== saved.enabled) routing.enabled = values.enabled;
+	if (values.chain !== (saved.chain ?? false)) routing.chain = values.chain;
+	if (values.empty_target !== (saved.empty_target ?? "original_model")) routing.empty_target = values.empty_target;
 
 	const changes: RouterSheetChanges = {};
 	if (Object.keys(routing).length > 0) changes.routing = routing;
+	const identity = routerIdentityChanges(baseline, values);
+	if (identity) changes.identity = identity;
+	return changes;
+}
+
+// routerIdentityChanges is the name and description a save sends: each only
+// when it differs from the baseline, and undefined when neither does.
+export function routerIdentityChanges(
+	baseline: ModelRouter,
+	values: Pick<ModelRouterSheetFormSchema, "name" | "description">,
+): RouterSheetChanges["identity"] {
 	const identity: NonNullable<RouterSheetChanges["identity"]> = {};
 	const name = values.name.trim();
 	const description = values.description.trim();
 	if (name !== baseline.name) identity.name = name;
 	if (description !== (baseline.description ?? "")) identity.description = description;
-	if (identity.name !== undefined || identity.description !== undefined) changes.identity = identity;
-	return changes;
+	return identity.name !== undefined || identity.description !== undefined ? identity : undefined;
 }
 
 // withSavedRouting is baseline with a routing update the gateway accepted
@@ -95,7 +111,23 @@ export function withSavedRouting(baseline: ModelRouter, sent: Partial<ModelRoute
 	}
 	if (sent.priority !== undefined) routing.priority = sent.priority;
 	if (sent.enabled !== undefined) routing.enabled = sent.enabled;
+	if (sent.chain !== undefined) routing.chain = sent.chain;
+	if (sent.empty_target !== undefined) routing.empty_target = sent.empty_target;
 	return { ...baseline, routing };
+}
+
+// routingSaveOrder splits a routing save around a targets save. The routing goes first, so a
+// taken priority or a bad condition is refused before the targets change, except turning the
+// router on, which waits until its new targets are saved: turned on first, it would serve the
+// targets they replace, and keep serving them if their save failed.
+export function routingSaveOrder(
+	routing: Partial<ModelRouterRouting> | undefined,
+	targetsChanged: boolean,
+): { before?: Partial<ModelRouterRouting>; after?: Partial<ModelRouterRouting> } {
+	if (!routing) return {};
+	if (routing.enabled !== true || !targetsChanged) return { before: routing };
+	const { enabled, ...rest } = routing;
+	return Object.keys(rest).length > 0 ? { before: rest, after: { enabled } } : { after: { enabled } };
 }
 
 // hasRouterSheetChanges reports whether a save would send anything.

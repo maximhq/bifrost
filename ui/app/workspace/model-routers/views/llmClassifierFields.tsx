@@ -13,8 +13,8 @@ import { ArrowRight, Info, TriangleAlert } from "lucide-react";
 import { useCallback } from "react";
 import { Controller, type Control, type FieldErrors, type UseFormRegister, type UseFormSetValue } from "react-hook-form";
 import { useTranslation } from "react-i18next";
-import type { AnalyzerFormValues, LLMFormValues } from "../formSchema";
-import { llmTimeoutFieldValue } from "../formSchema";
+import type { AnalyzerFormValues, LLMFormValues } from "./classifierFormSchema";
+import { llmTimeoutFieldValue } from "./classifierFormSchema";
 import { FieldLabel, InfoTip } from "./formPrimitives";
 
 interface LLMClassifierFieldsProps {
