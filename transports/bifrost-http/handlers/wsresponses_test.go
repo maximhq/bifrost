@@ -905,9 +905,9 @@ func TestResponsesWSRoutesOnceThroughTheHTTPBridge(t *testing.T) {
 	assert.Zero(t, xAIHits.Load(), "a second pass of the rules would have moved the turn on to C")
 }
 
-// TestResponsesWSRoutesTheNativePath covers the case from the bug report: Codex sends a bare
-// model name, which parses to OpenAI, and a routing rule moves the turn to a custom provider on
-// the OpenAI base type, which also speaks native WebSocket. The rule matches on a query parameter
+// TestResponsesWSRoutesTheNativePath checks that a routing rule applies to a bare model name on
+// the native WebSocket path: the name parses to OpenAI, and the rule moves the turn to a custom
+// provider on the OpenAI base type, which also speaks native WebSocket. The rule matches on a query parameter
 // of the upgrade request and on the websocket_responses request type, and the target provider
 // disables store. The upstream response.create must reach the target over its native socket with
 // the routed model and store=false. Without the query parameter the turn stays on OpenAI.
