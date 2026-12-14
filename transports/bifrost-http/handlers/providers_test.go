@@ -2261,36 +2261,73 @@ func TestListModels_MarksDeprecatedModelsWithoutFiltering(t *testing.T) {
 	}
 }
 
-func TestListBaseModels_IncludesDeprecatedPricingRows(t *testing.T) {
-	SetLogger(&mockLogger{})
-
-	h := providerHandlerForTest(
-		schemas.OpenAI,
-		[]schemas.Key{{ID: "key-a"}},
-		nil,
-		nil,
-	)
-	h.inMemoryStore.ModelCatalog = modelCatalogForPricingJSON(t, []byte(`{
-		"deprecated-model": {"provider":"openai","mode":"chat","base_model":"deprecated-base","is_deprecated":true},
-		"current-model": {"provider":"openai","mode":"chat","base_model":"current-base"}
-	}`))
-
+func listBaseModelsForTest(t *testing.T, h *ProviderHandler, uri string) ListBaseModelsResponse {
+	t.Helper()
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("GET")
-	ctx.Request.SetRequestURI("/api/models/base?limit=10")
+	ctx.Request.SetRequestURI(uri)
 
 	h.listBaseModels(ctx)
 
 	if ctx.Response.StatusCode() != fasthttp.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
 	}
-
 	var resp ListBaseModelsResponse
 	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
 		t.Fatalf("failed to unmarshal response: %v", err)
 	}
-	if resp.Total != 2 || !slices.Contains(resp.Models, "current-base") || !slices.Contains(resp.Models, "deprecated-base") {
-		t.Fatalf("expected both base models, got %#v", resp)
+	return resp
+}
+
+func baseModelsHandlerForTest(t *testing.T) *ProviderHandler {
+	t.Helper()
+	h := providerHandlerForTest(schemas.OpenAI, []schemas.Key{{ID: "key-a"}}, nil, nil)
+	// gpt-mixed stays live: only one of its two rows is deprecated.
+	h.inMemoryStore.ModelCatalog = modelCatalogForPricingJSON(t, []byte(`{
+		"deprecated-model": {"provider":"openai","mode":"chat","base_model":"gpt-dep","is_deprecated":true},
+		"current-model": {"provider":"openai","mode":"chat","base_model":"gpt-live"},
+		"mixed-old": {"provider":"openai","mode":"chat","base_model":"gpt-mixed","is_deprecated":true},
+		"mixed-new": {"provider":"openai","mode":"chat","base_model":"gpt-mixed"}
+	}`))
+	return h
+}
+
+func TestListBaseModels_UnsearchedListingOmitsDeprecatedBaseModels(t *testing.T) {
+	SetLogger(&mockLogger{})
+	resp := listBaseModelsForTest(t, baseModelsHandlerForTest(t), "/api/models/base?limit=10")
+
+	if resp.Total != 2 || !slices.Equal(resp.Models, []string{"gpt-live", "gpt-mixed"}) || len(resp.Deprecated) != 0 {
+		t.Fatalf("expected only the live base models, got %#v", resp)
+	}
+}
+
+func TestListBaseModels_SearchMarksDeprecatedBaseModelsBelowLiveOnes(t *testing.T) {
+	SetLogger(&mockLogger{})
+	resp := listBaseModelsForTest(t, baseModelsHandlerForTest(t), "/api/models/base?query=gpt&limit=10")
+
+	if resp.Total != 3 || !slices.Equal(resp.Models, []string{"gpt-live", "gpt-mixed", "gpt-dep"}) {
+		t.Fatalf("expected the deprecated base model sunk below the live ones, got %#v", resp)
+	}
+	if !slices.Equal(resp.Deprecated, []string{"gpt-dep"}) {
+		t.Fatalf("expected gpt-dep marked deprecated, got %#v", resp.Deprecated)
+	}
+}
+
+func TestListBaseModels_ExactMatchLeadsEvenWhenDeprecated(t *testing.T) {
+	SetLogger(&mockLogger{})
+	resp := listBaseModelsForTest(t, baseModelsHandlerForTest(t), "/api/models/base?query=GPT-DEP&limit=1")
+
+	if len(resp.Models) != 1 || resp.Models[0] != "gpt-dep" || !slices.Equal(resp.Deprecated, []string{"gpt-dep"}) {
+		t.Fatalf("expected the exact deprecated match on the first page, got %#v", resp)
+	}
+}
+
+func TestListBaseModels_IncludeDeprecatedOptsOutOfHiding(t *testing.T) {
+	SetLogger(&mockLogger{})
+	resp := listBaseModelsForTest(t, baseModelsHandlerForTest(t), "/api/models/base?limit=10&include_deprecated=true")
+
+	if resp.Total != 3 || resp.Models[2] != "gpt-dep" {
+		t.Fatalf("expected all three base models with gpt-dep last, got %#v", resp)
 	}
 }
 
@@ -3851,6 +3888,29 @@ func TestListModels_SearchIncludesDeprecatedModelsBelowLiveOnes(t *testing.T) {
 	}
 	if !resp.Models[1].IsDeprecated || !resp.Models[2].IsDeprecated {
 		t.Fatalf("expected the deprecated models to sink to the end, got %#v", resp.Models)
+	}
+}
+
+func TestListModels_SearchPutsExactMatchFirstEvenWhenDeprecated(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	// The live fuzzy matches alone fill the page, so sinking the exact one would hide it.
+	models := []string{"gpt-4", "gpt-4o", "gpt-4o-mini", "gpt-4-turbo"}
+	h := providerHandlerForTest(schemas.OpenAI, []schemas.Key{{ID: "key-a"}}, models, models)
+	h.inMemoryStore.ModelCatalog = modelCatalogForPricingJSON(t, []byte(`{
+		"gpt-4": {"provider":"openai","mode":"chat","base_model":"gpt-4","is_deprecated":true},
+		"gpt-4o": {"provider":"openai","mode":"chat","base_model":"gpt-4o"},
+		"gpt-4o-mini": {"provider":"openai","mode":"chat","base_model":"gpt-4o-mini"},
+		"gpt-4-turbo": {"provider":"openai","mode":"chat","base_model":"gpt-4-turbo"}
+	}`))
+
+	resp := listModelsForTest(t, h, "/api/models?provider=openai&query=GPT-4&limit=2")
+
+	if len(resp.Models) != 2 || resp.Models[0].Name != "gpt-4" || !resp.Models[0].IsDeprecated {
+		t.Fatalf("expected the deprecated exact match first, got %#v", resp.Models)
+	}
+	if resp.Models[1].IsDeprecated {
+		t.Fatalf("expected live models after the exact match, got %#v", resp.Models)
 	}
 }
 

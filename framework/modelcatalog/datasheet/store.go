@@ -70,6 +70,7 @@ type Store struct {
 	onModelParametersApplied func()
 	datasheetByProvider      map[schemas.ModelProvider][]string // rebuilt every reload
 	deprecatedByProvider     map[schemas.ModelProvider][]string // rebuilt every reload
+	deprecatedBaseModels     map[string]struct{}                // base names whose every row is deprecated; rebuilt every reload
 
 	// writeGen counts membership rebuilds; the composer's model→provider memo
 	// stamps it to detect staleness. Atomic so readers skip mu.
@@ -125,6 +126,7 @@ func New(configStore configstore.ConfigStore, logger schemas.Logger, cfg Config)
 		supportedParams:        make(map[string][]string),
 		datasheetByProvider:    make(map[schemas.ModelProvider][]string),
 		deprecatedByProvider:   make(map[schemas.ModelProvider][]string),
+		deprecatedBaseModels:   make(map[string]struct{}),
 		ignoreProviderCost:     make(map[schemas.ModelProvider]struct{}),
 		url:                    cfg.URL,
 		modelParametersURL:     cfg.ModelParametersURL,
@@ -303,6 +305,14 @@ func (s *Store) DistinctBaseModelNames() []string {
 		out = append(out, name)
 	}
 	return out
+}
+
+// IsBaseModelDeprecated reports whether every catalog row under the base name is deprecated.
+func (s *Store) IsBaseModelDeprecated(baseName string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.deprecatedBaseModels[baseName]
+	return ok
 }
 
 // DatasheetModelsForProvider returns the per-provider model slice derived
@@ -538,6 +548,7 @@ func (s *Store) rebuildDatasheetViewUnsafe(rows []configstoreTables.TableModelPr
 	s.baseModelIndex = make(map[string]string)
 	providerModels := make(map[schemas.ModelProvider]map[string]struct{})
 	deprecatedModels := make(map[schemas.ModelProvider]map[string]struct{})
+	baseAllDeprecated := make(map[string]bool)
 
 	for _, pricing := range rows {
 		normalized := schemas.ModelProvider(normalizeProvider(pricing.Provider))
@@ -557,6 +568,15 @@ func (s *Store) rebuildDatasheetViewUnsafe(rows []configstoreTables.TableModelPr
 
 		if pricing.BaseModel != "" {
 			s.baseModelIndex[pricing.Model] = pricing.BaseModel
+			allDeprecated, seen := baseAllDeprecated[pricing.BaseModel]
+			baseAllDeprecated[pricing.BaseModel] = (!seen || allDeprecated) && pricing.IsDeprecated
+		}
+	}
+
+	s.deprecatedBaseModels = make(map[string]struct{})
+	for base, allDeprecated := range baseAllDeprecated {
+		if allDeprecated {
+			s.deprecatedBaseModels[base] = struct{}{}
 		}
 	}
 

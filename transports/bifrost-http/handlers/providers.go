@@ -1039,7 +1039,8 @@ type listedModel struct {
 //   - limit: Maximum number of results to return (default: 5)
 //   - offset: Number of results to skip (for pagination)
 //   - include_deprecated: If true, list deprecated models even when nothing is searched for.
-//     Without it, deprecated models appear only in a search (`query`), sorted below live ones.
+//     Without it, deprecated models appear only in a search (`query`), sorted below live ones,
+//     except an exact name match, which always comes first.
 //   - decisions: If true, list only models that serve decisions natively: every model of a
 //     Typesafe-based provider, Typesafe models on OpenRouter, and models the datasheet (or
 //     built-in default) marks as decision models, such as OpenAI's gpt-6-luna.
@@ -1381,13 +1382,7 @@ func (h *ProviderHandler) listManagementModels(query modelListQuery) ([]listedMo
 		models = slices.DeleteFunc(models, func(m listedModel) bool { return m.IsDeprecated })
 	} else {
 		slices.SortStableFunc(models, func(a, b listedModel) int {
-			if a.IsDeprecated == b.IsDeprecated {
-				return 0
-			}
-			if a.IsDeprecated {
-				return 1
-			}
-			return -1
+			return compareSearchRank(a.Name, a.IsDeprecated, b.Name, b.IsDeprecated, query.Query)
 		})
 	}
 
@@ -1651,10 +1646,35 @@ func filterModelsByKeysWithAccessMap(config *configstore.ProviderConfig, provide
 // ListBaseModelsResponse represents the response for listing base models
 type ListBaseModelsResponse struct {
 	Models []string `json:"models"`
-	Total  int      `json:"total"`
+	// Deprecated names the returned models whose every catalog entry is deprecated.
+	Deprecated []string `json:"deprecated,omitempty"`
+	Total      int      `json:"total"`
 }
 
-// listBaseModels handles GET /api/models/base - List distinct base model names from the catalog
+// compareSearchRank orders search results: an exact name match first, so a deprecated model
+// typed in full is never pushed off the first page, then live models above deprecated ones.
+func compareSearchRank(aName string, aDeprecated bool, bName string, bDeprecated bool, query string) int {
+	if query != "" {
+		aExact, bExact := strings.EqualFold(aName, query), strings.EqualFold(bName, query)
+		if aExact != bExact {
+			if aExact {
+				return -1
+			}
+			return 1
+		}
+	}
+	if aDeprecated == bDeprecated {
+		return 0
+	}
+	if aDeprecated {
+		return 1
+	}
+	return -1
+}
+
+// listBaseModels handles GET /api/models/base - List distinct base model names from the catalog.
+// A base name whose every catalog entry is deprecated is hidden unless a query is given or
+// include_deprecated=true, and is named in the response's deprecated list.
 // Query parameters:
 //   - query: Filter base models by name (case-insensitive partial match)
 //   - limit: Maximum number of results to return (default: 20)
@@ -1678,23 +1698,40 @@ func (h *ProviderHandler) listBaseModels(ctx *fasthttp.RequestCtx) {
 	baseModels := modelCatalog.GetDistinctBaseModelNames()
 	sort.Strings(baseModels)
 
-	// Apply query filter if provided
-	if queryParam != "" {
-		filtered := []string{}
-		for _, model := range baseModels {
-			if matchesModelQuery(model, queryParam) {
-				filtered = append(filtered, model)
-			}
+	// Same rule as /api/models: deprecated names are left out of an unsearched listing and
+	// sink below live ones in a search.
+	hideDeprecated := queryParam == "" && string(ctx.QueryArgs().Peek("include_deprecated")) != "true"
+	filtered := make([]string, 0, len(baseModels))
+	deprecated := make(map[string]bool)
+	for _, model := range baseModels {
+		if queryParam != "" && !matchesModelQuery(model, queryParam) {
+			continue
 		}
-		baseModels = filtered
+		isDeprecated := modelCatalog.IsBaseModelDeprecated(model)
+		if isDeprecated && hideDeprecated {
+			continue
+		}
+		deprecated[model] = isDeprecated
+		filtered = append(filtered, model)
 	}
+	baseModels = filtered
+	slices.SortStableFunc(baseModels, func(a, b string) int {
+		return compareSearchRank(a, deprecated[a], b, deprecated[b], queryParam)
+	})
 
 	total := len(baseModels)
 	if limit > 0 && limit < len(baseModels) {
 		baseModels = baseModels[:limit]
 	}
 
-	SendJSON(ctx, ListBaseModelsResponse{Models: baseModels, Total: total})
+	var deprecatedPage []string
+	for _, model := range baseModels {
+		if deprecated[model] {
+			deprecatedPage = append(deprecatedPage, model)
+		}
+	}
+
+	SendJSON(ctx, ListBaseModelsResponse{Models: baseModels, Deprecated: deprecatedPage, Total: total})
 }
 
 // reloadProviderAfterCreate performs a single bounded runtime reload after provider creation.

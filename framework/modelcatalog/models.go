@@ -190,6 +190,11 @@ func (mc *ModelCatalog) GetDistinctBaseModelNames() []string {
 	return mc.datasheet.DistinctBaseModelNames()
 }
 
+// IsBaseModelDeprecated reports whether every catalog model under the base name is deprecated.
+func (mc *ModelCatalog) IsBaseModelDeprecated(baseName string) bool {
+	return mc.datasheet.IsBaseModelDeprecated(baseName)
+}
+
 // catalogMemoMaxEntries bounds each catalog memo: model/provider keys are
 // client-controlled, so an unbounded map is a memory-growth vector.
 const catalogMemoMaxEntries = 4096

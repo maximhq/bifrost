@@ -228,6 +228,8 @@ export interface ModelDatasheetResponse {
 
 export interface ListBaseModelsResponse {
 	models: string[];
+	/** The returned models whose every catalog entry is deprecated. */
+	deprecated?: string[];
 	total: number;
 }
 

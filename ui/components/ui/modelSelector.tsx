@@ -233,10 +233,11 @@ export function ModelSelector(props: ModelSelectorProps) {
 	const lastPage = useRef<{ key: string; data: NonNullable<typeof catalog.currentData> } | null>(null);
 	if (catalog.currentData) lastPage.current = { key: filterKey, data: catalog.currentData };
 	const listedModels = classifierScore || classifierText ? retainedPage(filterKey, catalog.currentData, lastPage.current) : catalog.data;
-	const rows = useMemo<ListedModel[]>(
-		() => (useBaseModels ? (baseCatalog.data?.models ?? []).map((name) => ({ name })) : (listedModels?.models ?? [])),
-		[useBaseModels, baseCatalog.data, listedModels],
-	);
+	const rows = useMemo<ListedModel[]>(() => {
+		if (!useBaseModels) return listedModels?.models ?? [];
+		const deprecated = new Set(baseCatalog.data?.deprecated ?? []);
+		return (baseCatalog.data?.models ?? []).map((name) => ({ name, is_deprecated: deprecated.has(name) }));
+	}, [useBaseModels, baseCatalog.data, listedModels]);
 	const total = (useBaseModels ? baseCatalog.data?.total : listedModels?.total) ?? 0;
 
 	const isSearching = isFetching || (serverSearch && search !== debouncedSearch && search !== seededSearch);
@@ -302,10 +303,15 @@ export function ModelSelector(props: ModelSelectorProps) {
 	);
 
 	const trimmedSearch = search.trim();
-	const exactMatch = options.some((o) => o.value === trimmedSearch) || extraValues.has(trimmedSearch) || selected.includes(trimmedSearch);
+	const lowerSearch = trimmedSearch.toLowerCase();
+	// Case-insensitive like the server's match, so "GPT-4" never slips past a deprecated "gpt-4".
+	const exactMatch =
+		options.some((o) => o.value.toLowerCase() === lowerSearch) || extraValues.has(trimmedSearch) || selected.includes(trimmedSearch);
 	const customScoreAllowed =
 		!classifierScore || classifierScoreConfirmed(trimmedSearch, effectiveSearch, listedModels?.classifier_score_supported);
-	const showCustomEntry = allowCustomModel && trimmedSearch.length > 0 && !exactMatch && customScoreAllowed;
+	// Held back until the rows for this term are in: before then the list on screen is the
+	// unsearched one, which leaves deprecated models out, so a deprecated name would look custom.
+	const showCustomEntry = allowCustomModel && trimmedSearch.length > 0 && !isSearching && !exactMatch && customScoreAllowed;
 
 	// Every row the arrow keys can land on, in the order they are rendered.
 	const navigableValues = useMemo(() => {

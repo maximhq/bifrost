@@ -1100,7 +1100,10 @@ models-base:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: List base models
     description: |
-      Returns a list of base models from the model catalog.
+      Returns a list of base models from the model catalog. A base model whose every catalog
+      entry is deprecated is left out unless `query` is set or `include_deprecated=true`; when
+      returned, it sorts below live ones (an exact name match always comes first) and is listed
+      in the response's `deprecated` array.
     tags:
       - Providers
     parameters:
@@ -1114,6 +1117,11 @@ models-base:
         description: Maximum number of results to return
         schema:
           type: integer
+      - name: include_deprecated
+        in: query
+        description: List deprecated base models even when nothing is searched for.
+        schema:
+          type: boolean
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
