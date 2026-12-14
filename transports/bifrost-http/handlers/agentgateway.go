@@ -19,6 +19,7 @@ import (
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
@@ -336,6 +337,9 @@ func (h *AgentGatewayHandler) create(ctx *fasthttp.RequestCtx) {
 		sendAgentGatewayError(ctx, fasthttp.StatusForbidden, "Changing credential origins requires dashboard authentication")
 		return
 	}
+	if h.refuseAgentTokenExchange(ctx, req.DiscoveryAuth, req.RuntimeAuth, req.ForwardAcceptedCredentialOverridesAuth, true) {
+		return
+	}
 	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
 	defer cancel()
 	bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool)
@@ -423,6 +427,9 @@ func (h *AgentGatewayHandler) update(ctx *fasthttp.RequestCtx) {
 	}
 	if bypassed {
 		req.CredentialOrigins = previous.CredentialOrigins
+	}
+	if h.refuseAgentTokenExchange(ctx, req.DiscoveryAuth, req.RuntimeAuth, req.ForwardAcceptedCredentialOverridesAuth, !usesTokenExchange(previous.RuntimeAuth)) {
+		return
 	}
 	view, err := h.manager.UpdateAgentRegistration(workCtx, name, req)
 	if err != nil {
@@ -840,6 +847,60 @@ func redactAgentHistoryValue(value any, oauthDefinition bool) {
 			redactAgentHistoryValue(child, oauthDefinition)
 		}
 	}
+}
+
+// usesTokenExchange reports whether an agent's runtime auth exchanges each
+// caller's identity-provider token.
+func usesTokenExchange(auth *schemas.UpstreamAuth) bool {
+	return auth != nil && auth.Type == schemas.MCPAuthTypeTokenExchange
+}
+
+// refuseAgentTokenExchange answers a request whose token_exchange runtime auth
+// cannot be saved, with the checks MCP clients get in the same order, and
+// reports whether it did. switching is set on create and on an update that turns
+// token_exchange on; an agent already on it only has its settings checked,
+// since its masked secrets and resend rule are resolved by the manager.
+func (h *AgentGatewayHandler) refuseAgentTokenExchange(ctx *fasthttp.RequestCtx, discoveryAuth, runtimeAuth *schemas.UpstreamAuth, overridesAuth, switching bool) bool {
+	if !usesTokenExchange(runtimeAuth) {
+		return false
+	}
+	provider := h.config.OAuthProvider
+	if switching {
+		if isEnterprise, _ := ctx.UserValue(schemas.BifrostContextKeyIsEnterprise).(bool); !isEnterprise {
+			sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, "auth_type 'token_exchange' is not supported")
+			return true
+		}
+		if provider == nil || !provider.TokenExchangeAvailable() {
+			sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, "auth_type 'token_exchange' requires user-identity authentication with an exchange client to be configured")
+			return true
+		}
+	}
+	if err := runtimeAuth.TokenExchange.Validate(); err != nil {
+		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return true
+	}
+	if provider != nil {
+		// On update the secrets are still the masked values the editor sent back:
+		// the manager restores them later. Validators check the non-secret
+		// settings only.
+		if err := provider.ValidateTokenExchangeConfig(ctx, runtimeAuth.TokenExchange); err != nil {
+			sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return true
+		}
+	}
+	if switching {
+		// Requests carrying both an identity token and a virtual key are refused
+		// under 'error', so the two settings are kept apart in both directions.
+		if h.config.ClientSettings().DualCredentialConflictBehavior == configstoreTables.DualCredentialConflictBehaviorError {
+			sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, "auth_type 'token_exchange' cannot be used while dual_credential_conflict_behavior is 'error': change it to 'prefer_idp' or 'prefer_vk' first")
+			return true
+		}
+	}
+	if err := agent.ValidateTokenExchangeAuth(discoveryAuth, runtimeAuth, overridesAuth); err != nil {
+		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return true
+	}
+	return false
 }
 
 // registrationMutationError exposes only errors that the caller can correct.

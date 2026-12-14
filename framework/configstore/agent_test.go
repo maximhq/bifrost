@@ -3,12 +3,16 @@ package configstore
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"reflect"
 	"sort"
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -381,5 +385,246 @@ func TestAgentCallerHeaderListsHash(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, hashes[hash], "lists %v / %v hash like another configuration", lists.allowed, lists.denied)
 		hashes[hash] = true
+	}
+}
+
+// fillSecrets gives every SecretVar reachable from v a distinct value named
+// after prefix, allocating the structs that hold them, and returns the values
+// in walk order.
+func fillSecrets(v reflect.Value, prefix string, values *[]string) {
+	secretType := reflect.TypeOf(schemas.SecretVar{})
+	next := func() string {
+		value := fmt.Sprintf("%s-%d", prefix, len(*values))
+		*values = append(*values, value)
+		return value
+	}
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.Type().Elem() == secretType {
+			v.Set(reflect.ValueOf(schemas.NewSecretVar(next())))
+			return
+		}
+		if v.Type().Elem().Kind() != reflect.Struct {
+			return
+		}
+		if v.IsNil() {
+			v.Set(reflect.New(v.Type().Elem()))
+		}
+		fillSecrets(v.Elem(), prefix, values)
+	case reflect.Struct:
+		if v.Type() == secretType {
+			v.Set(reflect.ValueOf(*schemas.NewSecretVar(next())))
+			return
+		}
+		for i := 0; i < v.NumField(); i++ {
+			if v.Type().Field(i).IsExported() {
+				fillSecrets(v.Field(i), prefix, values)
+			}
+		}
+	case reflect.Slice:
+		v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+		fillSecrets(v.Index(0), prefix, values)
+	case reflect.Map:
+		if v.Type().Elem() == secretType {
+			v.Set(reflect.MakeMap(v.Type()))
+			v.SetMapIndex(reflect.ValueOf("X-"+next()), reflect.ValueOf(*schemas.NewSecretVar((*values)[len(*values)-1])))
+		}
+	}
+}
+
+// secretValues returns the value of every SecretVar reachable from v, in the
+// order fillSecrets walks them.
+func secretValues(v reflect.Value) []string {
+	secretType := reflect.TypeOf(schemas.SecretVar{})
+	var values []string
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			return nil
+		}
+		if v.Type().Elem() == secretType {
+			return []string{v.Interface().(*schemas.SecretVar).GetValue()}
+		}
+		return secretValues(v.Elem())
+	case reflect.Struct:
+		if v.Type() == secretType {
+			secret := v.Interface().(schemas.SecretVar)
+			return []string{secret.GetValue()}
+		}
+		for i := 0; i < v.NumField(); i++ {
+			if v.Type().Field(i).IsExported() {
+				values = append(values, secretValues(v.Field(i))...)
+			}
+		}
+	case reflect.Slice:
+		for i := 0; i < v.Len(); i++ {
+			values = append(values, secretValues(v.Index(i))...)
+		}
+	case reflect.Map:
+		if v.Type().Elem() == secretType {
+			for _, key := range v.MapKeys() {
+				secret := v.MapIndex(key).Interface().(schemas.SecretVar)
+				values = append(values, secret.GetValue())
+			}
+		}
+	}
+	return values
+}
+
+// Every SecretVar an upstream auth can hold, including any added later, is
+// deep-copied by the store, fully masked in management reads and audit, and
+// encrypted at rest.
+func TestEveryUpstreamAuthSecretIsClonedMaskedAndEncrypted(t *testing.T) {
+	var secrets []string
+	auth := &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeTokenExchange}
+	fillSecrets(reflect.ValueOf(auth).Elem(), "secret", &secrets)
+	require.NotNil(t, auth.TokenExchange, "the walk reaches the token_exchange block")
+	require.Len(t, secrets, 11)
+	require.Equal(t, secrets, secretValues(reflect.ValueOf(auth)))
+
+	clone := cloneUpstreamAuth(auth)
+	require.Equal(t, secrets, secretValues(reflect.ValueOf(clone)))
+	var changed []string
+	fillSecrets(reflect.ValueOf(clone).Elem(), "changed", &changed)
+	require.Equal(t, secrets, secretValues(reflect.ValueOf(auth)), "changing the clone leaves the original")
+
+	for _, value := range secretValues(reflect.ValueOf(auth.Redacted())) {
+		require.Equal(t, "<REDACTED>", value)
+	}
+
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	now := time.Now().UTC()
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "every-secret", AgentCardURL: "https://example.com", Enabled: true, RuntimeAuth: auth, CreatedAt: now, UpdatedAt: now}))
+	var raw struct {
+		RuntimeAuth      string
+		EncryptionStatus string
+	}
+	require.NoError(t, store.DB().Table("config_agent_registrations").Select("runtime_auth", "encryption_status").Where("name = ?", "every-secret").Scan(&raw).Error)
+	require.Equal(t, tables.EncryptionStatusEncrypted, raw.EncryptionStatus)
+	for _, secret := range secrets {
+		require.NotContains(t, raw.RuntimeAuth, `"`+secret+`"`, "stored encrypted")
+	}
+	got, err := store.GetAgentRegistration(ctx, "every-secret")
+	require.NoError(t, err)
+	require.ElementsMatch(t, secrets, secretValues(reflect.ValueOf(got.RuntimeAuth)))
+	require.Equal(t, auth.TokenExchange.Audience, got.RuntimeAuth.TokenExchange.Audience)
+}
+
+// An env or vault secret is stored as its reference alone, with encryption on or
+// off, on create and on update, and a read resolves the reference again.
+func TestUpstreamAuthSecretReferencesAreStoredWithoutTheirValue(t *testing.T) {
+	secrets := map[string]string{
+		"AGENT_REF_HEADER":          "resolved-header-value",
+		"AGENT_REF_CLIENT_ID":       "resolved-exchange-client",
+		"AGENT_REF_CLIENT_SECRET":   "resolved-exchange-secret",
+		"AGENT_REF_RESOURCE_SECRET": "resolved-resource-secret",
+		"AGENT_REF_OAUTH_SECRET":    "resolved-oauth-secret",
+	}
+	for name, value := range secrets {
+		t.Setenv(name, value)
+	}
+	registration := func(name string) *schemas.AgentRegistration {
+		now := time.Now().UTC()
+		return &schemas.AgentRegistration{
+			Name: name, AgentCardURL: "https://example.com", Enabled: true, CreatedAt: now, UpdatedAt: now,
+			DiscoveryAuth: &schemas.UpstreamAuth{
+				Type: schemas.MCPAuthTypeOauth,
+				OAuth: &schemas.UpstreamOAuthConfig{
+					TokenURL: "https://oauth.example/token", ClientID: schemas.NewSecretVar("literal-client"), ClientSecret: schemas.NewSecretVar("env.AGENT_REF_OAUTH_SECRET"),
+				},
+			},
+			RuntimeAuth: &schemas.UpstreamAuth{
+				Type:    schemas.MCPAuthTypeTokenExchange,
+				Headers: map[string]schemas.SecretVar{"X-Agent-Key": *schemas.NewSecretVar("env.AGENT_REF_HEADER")},
+				TokenExchange: &schemas.TokenExchangeConfig{
+					Audience:             "api://agent",
+					ClientID:             schemas.NewSecretVar("env.AGENT_REF_CLIENT_ID"),
+					ClientSecret:         schemas.NewSecretVar("env.AGENT_REF_CLIENT_SECRET"),
+					ResourceClientSecret: schemas.NewSecretVar("env.AGENT_REF_RESOURCE_SECRET"),
+				},
+			},
+		}
+	}
+	for _, encrypted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("encrypted=%t", encrypted), func(t *testing.T) {
+			if !encrypted {
+				encrypt.Init("", bifrost.NewDefaultLogger(schemas.LogLevelInfo))
+				t.Cleanup(func() { encrypt.Init(testEncryptionKey, bifrost.NewDefaultLogger(schemas.LogLevelInfo)) })
+			}
+			ctx := context.Background()
+			store := setupRDBTestStore(t)
+			reg := registration("secret-refs")
+			require.NoError(t, store.CreateAgentRegistration(ctx, reg))
+			require.Equal(t, "resolved-exchange-client", reg.RuntimeAuth.TokenExchange.ClientID.GetValue(), "the caller's registration keeps its resolved values")
+			check := func(step string) {
+				var raw struct {
+					DiscoveryAuth string
+					RuntimeAuth   string
+				}
+				require.NoError(t, store.DB().Table("config_agent_registrations").Select("discovery_auth", "runtime_auth").Where("name = ?", "secret-refs").Scan(&raw).Error)
+				for name, value := range secrets {
+					require.NotContains(t, raw.DiscoveryAuth+raw.RuntimeAuth, value, "%s: the resolved value of env.%s is not stored", step, name)
+					require.Contains(t, raw.DiscoveryAuth+raw.RuntimeAuth, `"env.`+name+`"`, "%s: the reference is stored", step)
+				}
+				got, err := store.GetAgentRegistration(ctx, "secret-refs")
+				require.NoError(t, err)
+				header := got.RuntimeAuth.Headers["X-Agent-Key"]
+				require.Equal(t, "resolved-header-value", header.GetValue(), step)
+				require.Equal(t, "resolved-exchange-client", got.RuntimeAuth.TokenExchange.ClientID.GetValue(), step)
+				require.Equal(t, "resolved-exchange-secret", got.RuntimeAuth.TokenExchange.ClientSecret.GetValue(), step)
+				require.Equal(t, "resolved-resource-secret", got.RuntimeAuth.TokenExchange.ResourceClientSecret.GetValue(), step)
+				require.Equal(t, "resolved-oauth-secret", got.DiscoveryAuth.OAuth.ClientSecret.GetValue(), step)
+				require.Equal(t, "literal-client", got.DiscoveryAuth.OAuth.ClientID.GetValue(), step)
+			}
+			check("create")
+			require.NoError(t, store.UpdateAgentRegistration(ctx, registration("secret-refs")))
+			check("update")
+		})
+	}
+}
+
+// A registration without token_exchange hashes as before; adding the block or
+// changing any of its fields changes the hash.
+func TestAgentTokenExchangeHash(t *testing.T) {
+	reg := &schemas.AgentRegistration{
+		Name: "hash-exchange", AgentCardURL: "https://cards.example.com", Enabled: true,
+		RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeOauth, OAuth: &schemas.UpstreamOAuthConfig{TokenURL: "https://auth.example/token", ClientID: schemas.NewSecretVar("client"), ClientSecret: schemas.NewSecretVar("secret")}},
+	}
+	existing, err := GenerateAgentRegistrationHash(reg)
+	require.NoError(t, err)
+	require.Equal(t, "3a00e86abe95ccffe74f6f09110a842e9ab0dba221965f048b33c69d1254967d", existing, "the hash of an agent without token_exchange is unchanged")
+
+	reg.RuntimeAuth = &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeTokenExchange, TokenExchange: &schemas.TokenExchangeConfig{Audience: "api://agent", ClientID: schemas.NewSecretVar("exchange-app")}}
+	hashes := map[string]bool{existing: true}
+	for name, edit := range map[string]func(*schemas.TokenExchangeConfig){
+		"block":                    func(*schemas.TokenExchangeConfig) {},
+		"audience":                 func(c *schemas.TokenExchangeConfig) { c.Audience = "api://other" },
+		"client_id":                func(c *schemas.TokenExchangeConfig) { c.ClientID = schemas.NewSecretVar("other-app") },
+		"client_secret":            func(c *schemas.TokenExchangeConfig) { c.ClientSecret = schemas.NewSecretVar("secret") },
+		"use_idp_credentials":      func(c *schemas.TokenExchangeConfig) { c.UseIdPCredentials = true },
+		"scopes":                   func(c *schemas.TokenExchangeConfig) { c.Scopes = []string{"read"} },
+		"authorization_server_url": func(c *schemas.TokenExchangeConfig) { c.AuthorizationServerURL = schemas.Ptr("https://as.example") },
+		"profile":                  func(c *schemas.TokenExchangeConfig) { c.Profile = schemas.TokenExchangeProfileIDJAG },
+		"resource":                 func(c *schemas.TokenExchangeConfig) { c.Resource = "urn:agent" },
+		"resource_token_endpoint": func(c *schemas.TokenExchangeConfig) {
+			c.ResourceTokenEndpoint = schemas.Ptr("https://as.example/token")
+		},
+		"resource_client_id":          func(c *schemas.TokenExchangeConfig) { c.ResourceClientID = schemas.NewSecretVar("resource-app") },
+		"resource_client_secret":      func(c *schemas.TokenExchangeConfig) { c.ResourceClientSecret = schemas.NewSecretVar("resource-secret") },
+		"resource_private_key":        func(c *schemas.TokenExchangeConfig) { c.ResourcePrivateKey = schemas.NewSecretVar("key") },
+		"resource_key_id":             func(c *schemas.TokenExchangeConfig) { c.ResourceKeyID = "kid" },
+		"resource_signing_algorithm":  func(c *schemas.TokenExchangeConfig) { c.ResourceSigningAlgorithm = "ES256" },
+		"resource_assertion_audience": func(c *schemas.TokenExchangeConfig) { c.ResourceAssertionAudience = "https://as.example" },
+		"resource_client_auth_method": func(c *schemas.TokenExchangeConfig) { c.ResourceClientAuthMethod = "client_secret_post" },
+	} {
+		original := reg.RuntimeAuth.TokenExchange
+		reg.RuntimeAuth.TokenExchange = original.Clone()
+		edit(reg.RuntimeAuth.TokenExchange)
+		hash, err := GenerateAgentRegistrationHash(reg)
+		require.NoError(t, err)
+		require.False(t, hashes[hash], "%s hashes like another configuration", name)
+		hashes[hash] = true
+		reg.RuntimeAuth.TokenExchange = original
 	}
 }

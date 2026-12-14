@@ -51,11 +51,19 @@ func (TableAgentRegistration) TableName() string { return "config_agent_registra
 // is the registration's stable identity.
 func (r *TableAgentRegistration) VaultPathKey() string { return r.Name }
 
-// BeforeSave encrypts literal credential secrets so upstream credentials are never
-// stored in plaintext when encryption is enabled. Values sourced from an external
-// secret store hold only a reference and are left alone, and the status column
-// records the outcome so reads know how to interpret the row.
+// BeforeSave stores env and vault secrets as their reference alone, since reads
+// resolve the reference again, and encrypts literal credential secrets so upstream
+// credentials are never stored in plaintext when encryption is enabled. The status
+// column records the outcome so reads know how to interpret the row.
 func (r *TableAgentRegistration) BeforeSave(*gorm.DB) error {
+	for _, auth := range []*schemas.UpstreamAuth{r.DiscoveryAuth, r.RuntimeAuth} {
+		_ = forEachUpstreamAuthSecret(auth, func(ref *schemas.SecretVar) error {
+			if ref.IsFromSecret() {
+				ref.Val = ""
+			}
+			return nil
+		})
+	}
 	if !encrypt.IsEnabled() {
 		return nil
 	}
@@ -83,11 +91,27 @@ func (r *TableAgentRegistration) AfterFind(*gorm.DB) error {
 }
 
 func transformUpstreamAuthSecrets(auth *schemas.UpstreamAuth, transform func(string) (string, error)) error {
+	return forEachUpstreamAuthSecret(auth, func(ref *schemas.SecretVar) error {
+		if ref.IsFromSecret() || ref.GetValue() == "" {
+			return nil
+		}
+		value, err := transform(ref.Val)
+		if err != nil {
+			return err
+		}
+		ref.Val = value
+		return nil
+	})
+}
+
+// forEachUpstreamAuthSecret calls fn for every non-nil secret auth holds and keeps
+// what fn changed, header values included.
+func forEachUpstreamAuthSecret(auth *schemas.UpstreamAuth, fn func(*schemas.SecretVar) error) error {
 	if auth == nil {
 		return nil
 	}
 	refs := make([]*schemas.SecretVar, 0, len(auth.Headers)+5)
-	// Map values are not addressable, so transform copies and write them back after.
+	// Map values are not addressable, so fn gets copies that are written back after.
 	headerRefs := make(map[string]*schemas.SecretVar, len(auth.Headers))
 	for name := range auth.Headers {
 		value := auth.Headers[name]
@@ -97,18 +121,19 @@ func transformUpstreamAuthSecrets(auth *schemas.UpstreamAuth, transform func(str
 	if auth.OAuth != nil {
 		refs = append(refs, auth.OAuth.ClientID, auth.OAuth.ClientSecret)
 	}
+	if exchange := auth.TokenExchange; exchange != nil {
+		refs = append(refs, exchange.ClientID, exchange.ClientSecret, exchange.ResourceClientID, exchange.ResourceClientSecret, exchange.ResourcePrivateKey)
+	}
 	if auth.TLS != nil {
 		refs = append(refs, auth.TLS.CACertPEM, auth.TLS.ClientCertPEM, auth.TLS.ClientKeyPEM)
 	}
 	for _, ref := range refs {
-		if ref == nil || ref.IsFromSecret() || ref.GetValue() == "" {
+		if ref == nil {
 			continue
 		}
-		value, err := transform(ref.Val)
-		if err != nil {
+		if err := fn(ref); err != nil {
 			return err
 		}
-		ref.Val = value
 	}
 	for name, value := range headerRefs {
 		auth.Headers[name] = *value

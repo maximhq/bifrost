@@ -2,12 +2,15 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/agent"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -116,7 +119,7 @@ func TestAgentGatewayBypassedSecretReferences(t *testing.T) {
 // TestAgentGatewayBypassedRuntimeAndTLSReferences covers credentials outside discovery headers.
 func TestAgentGatewayBypassedRuntimeAndTLSReferences(t *testing.T) {
 	for _, field := range []string{"runtime_auth", "discovery_auth"} {
-		for _, auth := range []string{`{"type":"oauth","oauth":{"client_id":"env.AGENT_ID","client_secret":"vault.agent-secret"}}`, `{"type":"none","tls":{"client_cert_pem":"env.AGENT_CERT","client_key_pem":"vault.agent-key"}}`} {
+		for _, auth := range []string{`{"type":"oauth","oauth":{"client_id":"env.AGENT_ID","client_secret":"vault.agent-secret"}}`, `{"type":"none","tls":{"client_cert_pem":"env.AGENT_CERT","client_key_pem":"vault.agent-key"}}`, `{"type":"token_exchange","token_exchange":{"audience":"api://agent","client_id":"exchange-app","resource_private_key":"env.AGENT_KEY"}}`} {
 			t.Run(field+"/"+auth, func(t *testing.T) {
 				h := &AgentGatewayHandler{}
 				ctx := &fasthttp.RequestCtx{}
@@ -127,4 +130,176 @@ func TestAgentGatewayBypassedRuntimeAndTLSReferences(t *testing.T) {
 			})
 		}
 	}
+}
+
+// countingAgentRegistrations counts the writes that reach the registration manager.
+type countingAgentRegistrations struct {
+	fixedAgentRegistrationManager
+	writes int
+}
+
+func (m *countingAgentRegistrations) CreateAgentRegistration(ctx context.Context, req agent.CreateRequest) (schemas.AgentRegistrationView, error) {
+	m.writes++
+	return m.fixedAgentRegistrationManager.CreateAgentRegistration(ctx, req)
+}
+
+func (m *countingAgentRegistrations) UpdateAgentRegistration(ctx context.Context, name string, req agent.UpdateRequest) (schemas.AgentRegistrationView, error) {
+	m.writes++
+	return m.fixedAgentRegistrationManager.UpdateAgentRegistration(ctx, name, req)
+}
+
+const tokenExchangeRuntimeAuth = `{"type":"token_exchange","token_exchange":{"audience":"api://agent","client_id":"exchange-app"}}`
+
+// TestAgentGatewayTokenExchangeNeedsEnterprise refuses token_exchange runtime
+// auth outside Enterprise before anything is written, on create and on an
+// update that switches to it; an agent already on it can still be updated.
+func TestAgentGatewayTokenExchangeNeedsEnterprise(t *testing.T) {
+	store := &agentAuthStore{registrations: map[string]schemas.AgentRegistration{
+		"plain":    {Name: "plain", AgentCardURL: "https://plain.example/card"},
+		"exchange": {Name: "exchange", AgentCardURL: "https://exchange.example/card", RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeTokenExchange, TokenExchange: &schemas.TokenExchangeConfig{Audience: "api://agent", ClientID: schemas.NewSecretVar("exchange-app")}}},
+	}}
+	manager, err := agent.NewManager(context.Background(), store, nil, "", http.DefaultClient, agent.ManagerConfig{})
+	require.NoError(t, err)
+	defer manager.Close()
+	registrations := &countingAgentRegistrations{}
+	h, err := NewAgentGatewayHandler(manager, registrations, libtest.Config(t, nil, nil), pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
+
+	createCtx := &fasthttp.RequestCtx{}
+	createCtx.Request.SetBodyString(`{"name":"new","agent_card_url":"https://new.example/card","runtime_auth":` + tokenExchangeRuntimeAuth + `}`)
+	h.create(createCtx)
+	require.Equal(t, fasthttp.StatusBadRequest, createCtx.Response.StatusCode())
+	require.Contains(t, string(createCtx.Response.Body()), "auth_type 'token_exchange' is not supported")
+
+	updateCtx := &fasthttp.RequestCtx{}
+	updateCtx.SetUserValue("name", "plain")
+	updateCtx.Request.SetBodyString(`{"runtime_auth":` + tokenExchangeRuntimeAuth + `}`)
+	h.update(updateCtx)
+	require.Equal(t, fasthttp.StatusBadRequest, updateCtx.Response.StatusCode())
+	require.Contains(t, string(updateCtx.Response.Body()), "auth_type 'token_exchange' is not supported")
+	require.Zero(t, registrations.writes, "a refused request writes nothing")
+
+	updateCtx = &fasthttp.RequestCtx{}
+	updateCtx.SetUserValue("name", "exchange")
+	updateCtx.Request.SetBodyString(`{"runtime_auth":` + tokenExchangeRuntimeAuth + `}`)
+	h.update(updateCtx)
+	require.Equal(t, 1, registrations.writes, "an agent already on token_exchange is not refused by the gate")
+}
+
+// gateExchangeResolver is an identity-provider integration whose availability
+// and settings check a test sets. Its other methods panic through the nil
+// embedded interface, since a management request must not exchange anything.
+type gateExchangeResolver struct {
+	schemas.TokenExchangeIdPResolver
+	available bool
+	refuse    error
+}
+
+func (r *gateExchangeResolver) Available() bool { return r.available }
+
+func (r *gateExchangeResolver) ValidateTokenExchangeConfig(context.Context, *schemas.TokenExchangeConfig) error {
+	return r.refuse
+}
+
+// TestAgentGatewayTokenExchangeGate checks each refusal of token_exchange
+// runtime auth with its exact message, in order: each step fixes the earliest
+// fault and the next one answers, until the write goes through. An update that
+// switches to token_exchange passes the same gate; an agent already on it only
+// has its settings checked.
+func TestAgentGatewayTokenExchangeGate(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	agents := &agentAuthStore{registrations: map[string]schemas.AgentRegistration{
+		"plain":    {Name: "plain", AgentCardURL: "https://plain.example/card"},
+		"exchange": {Name: "exchange", AgentCardURL: "https://exchange.example/card", RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeTokenExchange, TokenExchange: &schemas.TokenExchangeConfig{Audience: "api://agent", ClientID: schemas.NewSecretVar("exchange-app")}}},
+	}}
+	manager, err := agent.NewManager(context.Background(), agents, nil, "", http.DefaultClient, agent.ManagerConfig{})
+	require.NoError(t, err)
+	defer manager.Close()
+	registrations := &countingAgentRegistrations{}
+	config := libtest.Config(t, nil, nil)
+	config.ConfigStore = store
+	// The handler reads the setting from the live store, which the store's settings row does not reach here.
+	setDualCredentialBehavior := func(behavior configstoreTables.DualCredentialConflictBehavior) {
+		config.ConfigStore = nil
+		libtest.SaveClientSettings(t, config, func(c *configstore.ClientConfig) { c.DualCredentialConflictBehavior = behavior })
+		config.ConfigStore = store
+	}
+	setDualCredentialBehavior(configstoreTables.DualCredentialConflictBehaviorError)
+	h, err := NewAgentGatewayHandler(manager, registrations, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
+	resolver := &gateExchangeResolver{refuse: errors.New("synthetic refusal of these token_exchange settings")}
+
+	enterprise := false
+	send := func(name, body string) (int, string) {
+		var req fasthttp.Request
+		req.SetBodyString(body)
+		// Init attaches a server, so the store's queries can use the request as their context.
+		ctx := initCtx(&req)
+		ctx.SetUserValue(schemas.BifrostContextKeyIsEnterprise, enterprise)
+		if name == "" {
+			h.create(ctx)
+		} else {
+			ctx.SetUserValue("name", name)
+			h.update(ctx)
+		}
+		return ctx.Response.StatusCode(), string(ctx.Response.Body())
+	}
+	refused := func(name, body string, status int, message string) {
+		t.Helper()
+		before := registrations.writes
+		gotStatus, gotBody := send(name, body)
+		require.Equal(t, status, gotStatus, gotBody)
+		require.Contains(t, gotBody, message)
+		require.Equal(t, before, registrations.writes, "a refused request writes nothing")
+	}
+	written := func(name, body string) {
+		t.Helper()
+		before := registrations.writes
+		_, gotBody := send(name, body)
+		require.Equal(t, before+1, registrations.writes, gotBody)
+	}
+	withAuth := func(name, auth string, overrides bool) string {
+		body := fmt.Sprintf(`"forward_accepted_credential":true,"forward_accepted_credential_overrides_auth":%t,"runtime_auth":%s}`, overrides, auth)
+		if name == "" {
+			return `{"name":"new","agent_card_url":"https://new.example/card",` + body
+		}
+		return `{` + body
+	}
+	noAudience := `{"type":"token_exchange","token_exchange":{"client_id":"exchange-app"}}`
+
+	for _, name := range []string{"", "plain"} {
+		config.OAuthProvider = nil
+		enterprise = false
+		resolver.available, resolver.refuse = false, errors.New("synthetic refusal of these token_exchange settings")
+		setDualCredentialBehavior(configstoreTables.DualCredentialConflictBehaviorError)
+
+		refused(name, withAuth(name, noAudience, true), fasthttp.StatusBadRequest, "auth_type 'token_exchange' is not supported")
+		enterprise = true
+		refused(name, withAuth(name, noAudience, true), fasthttp.StatusBadRequest, "auth_type 'token_exchange' requires user-identity authentication with an exchange client to be configured")
+		config.OAuthProvider = newTestOAuthProvider(t, store, &mockLogger{})
+		config.OAuthProvider.SetTokenExchangeIdPResolver(resolver)
+		refused(name, withAuth(name, noAudience, true), fasthttp.StatusBadRequest, "auth_type 'token_exchange' requires user-identity authentication with an exchange client to be configured")
+		resolver.available = true
+		refused(name, withAuth(name, noAudience, true), fasthttp.StatusBadRequest, "token_exchange.audience is required")
+		refused(name, withAuth(name, tokenExchangeRuntimeAuth, true), fasthttp.StatusBadRequest, "synthetic refusal of these token_exchange settings")
+		resolver.refuse = nil
+		refused(name, withAuth(name, tokenExchangeRuntimeAuth, true), fasthttp.StatusBadRequest, "auth_type 'token_exchange' cannot be used while dual_credential_conflict_behavior is 'error': change it to 'prefer_idp' or 'prefer_vk' first")
+		setDualCredentialBehavior(configstoreTables.DualCredentialConflictBehaviorPreferIDP)
+		refused(name, withAuth(name, tokenExchangeRuntimeAuth, true), fasthttp.StatusBadRequest, "forward_accepted_credential_overrides_auth cannot be used with token_exchange runtime auth: the caller's credential would replace the exchanged token")
+		written(name, withAuth(name, tokenExchangeRuntimeAuth, false))
+	}
+
+	// Already on token_exchange: the deployment checks are not repeated, the
+	// settings are.
+	enterprise = false
+	resolver.available, resolver.refuse = false, errors.New("synthetic refusal of these token_exchange settings")
+	setDualCredentialBehavior(configstoreTables.DualCredentialConflictBehaviorError)
+	refused("exchange", withAuth("exchange", noAudience, false), fasthttp.StatusBadRequest, "token_exchange.audience is required")
+	refused("exchange", withAuth("exchange", tokenExchangeRuntimeAuth, false), fasthttp.StatusBadRequest, "synthetic refusal of these token_exchange settings")
+	resolver.refuse = nil
+	refused("exchange", withAuth("exchange", tokenExchangeRuntimeAuth, true), fasthttp.StatusBadRequest, "forward_accepted_credential_overrides_auth cannot be used with token_exchange runtime auth")
+	written("exchange", withAuth("exchange", tokenExchangeRuntimeAuth, false))
+	config.OAuthProvider = nil
+	written("exchange", withAuth("exchange", tokenExchangeRuntimeAuth, false))
 }

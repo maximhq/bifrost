@@ -2606,24 +2606,8 @@ func rejectAWSSigV4IfAuthBypassed(ctx *fasthttp.RequestCtx, authType string, blo
 	return true
 }
 
-// resourceCredentialResendRequired refuses an update that changes where the
-// id_jag resource credential is sent (the audience it is discovered from,
-// resource_token_endpoint, or the client assertion's audience) while keeping
-// the stored secret or key through a masked
-// placeholder: the stored credential was never paired with the new target.
-// Mirrors oauth_config's rule for client_secret.
-func resourceCredentialResendRequired(existing, req *schemas.TokenExchangeConfig) error {
-	if req == nil {
-		return nil
-	}
-	if credentialResendRequired(req.ResourceTargetChangedFrom(existing), req.ResourceClientSecret, req.ResourcePrivateKey) {
-		return fmt.Errorf("token_exchange.resource_client_secret and resource_private_key must be resent explicitly when audience, resource_token_endpoint or resource_assertion_audience changes")
-	}
-	return nil
-}
-
-// clientCredentialsResendRequired is resourceCredentialResendRequired for a
-// client_credentials block: a changed token_url (an emptied one is discovered
+// clientCredentialsResendRequired is schemas.TokenExchangeConfig.ResourceCredentialResendError
+// for a client_credentials block: a changed token_url (an emptied one is discovered
 // again) or assertion_audience needs the secret or key resent.
 func clientCredentialsResendRequired(existing, req *schemas.MCPClientCredentialsConfig) error {
 	if existing == nil || req == nil {
@@ -4016,7 +4000,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, "token_exchange.audience must be non-empty")
 			return
 		}
-		if err := resourceCredentialResendRequired(existingConfig.TokenExchange, req.TokenExchange); err != nil {
+		if err := req.TokenExchange.ResourceCredentialResendError(existingConfig.TokenExchange); err != nil {
 			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 			return
 		}

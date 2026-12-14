@@ -306,12 +306,12 @@ func TestResourceCredentialResendRequired(t *testing.T) {
 		"masked secret, moved audience": {req: &schemas.TokenExchangeConfig{Audience: movedAud, ResourceTokenEndpoint: &endpoint, ResourceClientSecret: masked}, refused: true},
 		"resent secret, moved audience": {req: &schemas.TokenExchangeConfig{Audience: movedAud, ResourceTokenEndpoint: &endpoint, ResourceClientSecret: schemas.NewSecretVar("s3cret")}},
 	} {
-		err := resourceCredentialResendRequired(existing, tc.req)
+		err := tc.req.ResourceCredentialResendError(existing)
 		if (err != nil) != tc.refused {
 			t.Errorf("%s: err = %v, refused want %v", name, err, tc.refused)
 		}
 	}
-	if resourceCredentialResendRequired(nil, &schemas.TokenExchangeConfig{}) != nil {
+	if (&schemas.TokenExchangeConfig{}).ResourceCredentialResendError(nil) != nil {
 		t.Error("a first token_exchange block has nothing stored to carry over")
 	}
 }

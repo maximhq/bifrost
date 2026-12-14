@@ -1,11 +1,15 @@
 package fixture
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"iter"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -225,6 +229,89 @@ type Server struct {
 	gate    chan struct{}
 	once    sync.Once
 	headers atomic.Pointer[http.Header]
+
+	recordAuthorizations bool
+	callsMu              sync.Mutex
+	calls                []Call
+	rejectNext           int
+}
+
+// Call is one protocol call the fixture recorded: its JSON-RPC method ("" when
+// the body names none) and the Authorization header it carried.
+type Call struct {
+	Method        string
+	Authorization string
+}
+
+// Option configures a fixture server.
+type Option func(*Server)
+
+// WithAuthorizationLog records the method and Authorization header of every
+// protocol call, read back with Calls and Authorizations.
+func WithAuthorizationLog() Option {
+	return func(s *Server) { s.recordAuthorizations = true }
+}
+
+// Authorizations returns the Authorization header of every protocol call
+// received so far, in order; empty unless started WithAuthorizationLog.
+func (s *Server) Authorizations() []string {
+	s.callsMu.Lock()
+	defer s.callsMu.Unlock()
+	out := make([]string, len(s.calls))
+	for i, call := range s.calls {
+		out[i] = call.Authorization
+	}
+	return out
+}
+
+// Calls returns every protocol call received so far, in order, rejected ones
+// included; empty unless started WithAuthorizationLog.
+func (s *Server) Calls() []Call {
+	s.callsMu.Lock()
+	defer s.callsMu.Unlock()
+	return slices.Clone(s.calls)
+}
+
+// RejectNext makes the next n protocol calls answer 401 with
+// WWW-Authenticate: Bearer error="invalid_token", as an agent that refuses the
+// caller's token does, without running them. A non-positive n rejects none.
+func (s *Server) RejectNext(n int) {
+	s.callsMu.Lock()
+	defer s.callsMu.Unlock()
+	s.rejectNext = max(n, 0)
+}
+
+// ResetCalls forgets the recorded calls and any rejections still pending.
+func (s *Server) ResetCalls() {
+	s.callsMu.Lock()
+	defer s.callsMu.Unlock()
+	s.calls, s.rejectNext = nil, 0
+}
+
+// admit records a protocol call when the log is on and reports whether it
+// must be rejected. The JSON-RPC method is read from the body, which is put
+// back for the handler.
+func (s *Server) admit(r *http.Request) bool {
+	var call Call
+	if s.recordAuthorizations {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var envelope struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(body, &envelope)
+		call = Call{Method: envelope.Method, Authorization: r.Header.Get("Authorization")}
+	}
+	s.callsMu.Lock()
+	defer s.callsMu.Unlock()
+	if s.recordAuthorizations {
+		s.calls = append(s.calls, call)
+	}
+	if s.rejectNext == 0 {
+		return false
+	}
+	s.rejectNext--
+	return true
 }
 
 // ReleaseCheckpoint lets a held stream proceed to its second checkpoint. Call
@@ -234,7 +321,7 @@ func (s *Server) ReleaseCheckpoint() { s.once.Do(func() { close(s.gate) }) }
 // Start serves the lifecycle fixture on bind (for example "127.0.0.1:0") and
 // advertises host in its Agent Card so a gateway that cannot reach loopback can
 // still dial it. Close shuts the listener down.
-func Start(bind, host string) (*Server, error) {
+func Start(bind, host string, options ...Option) (*Server, error) {
 	listener, err := net.Listen("tcp", bind)
 	if err != nil {
 		return nil, fmt.Errorf("listen for lifecycle fixture: %w", err)
@@ -257,12 +344,20 @@ func Start(bind, host string) (*Server, error) {
 		),
 	)
 	server := &Server{CardURL: baseURL + a2asrv.WellKnownAgentCardPath, gate: gate}
+	for _, option := range options {
+		option(server)
+	}
 	jsonrpc := a2asrv.NewJSONRPCHandler(handler)
 	mux := http.NewServeMux()
 	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(publicCard))
 	mux.Handle("/jsonrpc", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		headers := r.Header.Clone()
 		server.headers.Store(&headers)
+		if server.admit(r) {
+			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+			http.Error(w, "invalid token", http.StatusUnauthorized)
+			return
+		}
 		jsonrpc.ServeHTTP(w, r)
 	}))
 	server.server = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}

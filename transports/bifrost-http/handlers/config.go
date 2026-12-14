@@ -747,8 +747,10 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// point applies live in-memory mutations before the DB write at the end
 	// of this handler, so a rejection here must happen before any of that
 	// runs — otherwise a 400 would leave runtime state changed with nothing
-	// persisted.
-	if payload.ClientConfig.DualCredentialConflictBehavior == configstoreTables.DualCredentialConflictBehaviorError {
+	// persisted. Only a change to 'error' is refused, so a save that keeps a
+	// stored 'error' goes through.
+	if payload.ClientConfig.DualCredentialConflictBehavior == configstoreTables.DualCredentialConflictBehaviorError &&
+		currentConfig.DualCredentialConflictBehavior != configstoreTables.DualCredentialConflictBehaviorError {
 		var exchanging *registry.MCPClient
 		h.store.LiveStore.Collections.MCPClients.Range(func(mcpClient *registry.MCPClient) bool {
 			if mcpClient.Config.AuthType == schemas.MCPAuthTypeTokenExchange {
@@ -760,6 +762,19 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		if exchanging != nil {
 			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("dual_credential_conflict_behavior cannot be set to 'error' while MCP client %q uses auth_type 'token_exchange'; delete that client first or choose 'prefer_idp'/'prefer_vk'", exchanging.Config.Name))
 			return
+		}
+		// An agent list that cannot be read refuses the change: an agent it
+		// would have shown could still be exchanging tokens.
+		agents, err := h.store.ConfigStore.ListAgentRegistrations(ctx)
+		if err != nil {
+			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load agents to validate dual_credential_conflict_behavior: %v", err))
+			return
+		}
+		for _, registration := range agents {
+			if usesTokenExchange(registration.RuntimeAuth) {
+				SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("dual_credential_conflict_behavior cannot be set to 'error' while agent %q uses auth_type 'token_exchange'; delete that agent first or choose 'prefer_idp'/'prefer_vk'", registration.Name))
+				return
+			}
 		}
 	}
 
