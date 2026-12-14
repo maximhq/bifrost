@@ -161,13 +161,20 @@ func (p *GovernancePlugin) filterPassthroughModelList(ctx *schemas.BifrostContex
 		return
 	}
 	// Ids a listing returns are used as written (a Bedrock inference profile id is never resolved
-	// through a key alias), so they are matched against the literal access when the route says so.
+	// through a key alias), so they are matched against the literal access when the route says so,
+	// and kept only when a key the request may use would serve a Get for the same id.
+	keep := func(model string) bool { return access != nil && access.IsModelAllowed(provider, model) }
 	if access != nil && bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeyPassthroughLiteralModel) {
 		access = literalAccessFor(access, p.modelCatalog, p.live)
+		var keys []schemas.Key
+		if list, ok := p.live.Views.ProviderKeyLists.Get(provider); ok {
+			keys, _ = pinnedKeys(contextOf(ctx), *list) // shared, read only
+		}
+		keep = func(model string) bool {
+			return access.IsModelAllowed(provider, model) && anyKeyServesLiteral(access, provider, model, keys)
+		}
 	}
-	body, err := filter(resp.Body, func(model string) bool {
-		return access != nil && access.IsModelAllowed(provider, model)
-	})
+	body, err := filter(resp.Body, keep)
 	if err != nil {
 		// Fail open: every turn is still checked against the allowlist.
 		p.logger.Warn("governance: passthrough model list left unfiltered: %v", err)
@@ -185,6 +192,26 @@ func (p *GovernancePlugin) filterPassthroughModelList(ctx *schemas.BifrostContex
 			}
 		}
 	}
+}
+
+// anyKeyServesLiteral reports whether one of keys would be picked for model named as written: enabled,
+// inside the access's key restriction for it, and admitted by its own models and blacklisted models, as
+// key selection checks them.
+func anyKeyServesLiteral(access schemas.Access, provider, model string, keys []schemas.Key) bool {
+	keyIDs, restricted := access.KeysForModel(provider, model)
+	for i := range keys {
+		key := &keys[i]
+		if key.Enabled != nil && !*key.Enabled {
+			continue
+		}
+		if restricted && !slices.Contains(keyIDs, key.ID) {
+			continue
+		}
+		if key.Models.IsAllowed(model) && !key.BlacklistedModels.IsBlocked(model) {
+			return true
+		}
+	}
+	return false
 }
 
 // validateRequiredHeaders checks that all configured required headers are present in the request.

@@ -1706,6 +1706,68 @@ func TestPassthroughLiteralModelKeepsTheKeyRestriction(t *testing.T) {
 	assert.Equal(t, []string{"k1"}, ctx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys), "only the virtual key's own key may serve it")
 }
 
+// A Bedrock control-plane listing keeps an id only when a Get for it could be served: the virtual key allows
+// it as written and a key the request may use admits it the way key selection does (enabled, inside the
+// virtual key's key restriction, the pinned key when one is pinned, listed in its models and not
+// blacklisted). An id no such key serves would answer the Get with no key found.
+func TestPassthroughLiteralListingKeepsOnlyIdsAKeyServes(t *testing.T) {
+	const (
+		listed      = "us.vendor.listed-profile"      // k1 and k2 both name it
+		blacklisted = "us.vendor.blacklisted-profile" // k2 names it and blacklists it
+		second      = "us.vendor.second-profile"      // only k2 names it
+		unserved    = "us.vendor.unserved-profile"    // only the disabled key and a key outside the virtual key serve it
+		disallowed  = "us.vendor.disallowed-profile"  // the virtual key does not allow it
+	)
+	disabled := false
+	store := &liveFixture{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, providerKeys: map[schemas.ModelProvider][]schemas.Key{
+		schemas.Bedrock: {
+			{ID: "k1", Models: schemas.WhiteList{listed}},
+			{ID: "k2", Models: schemas.WhiteList{listed, blacklisted, second}, BlacklistedModels: schemas.BlackList{blacklisted}},
+			{ID: "k3", Models: schemas.WhiteList{"*"}, Enabled: &disabled},
+			{ID: "k4", Models: schemas.WhiteList{"*"}},
+		},
+	}}
+	pc := buildProviderConfig("bedrock", []string{listed, blacklisted, second, unserved})
+	pc.Keys = []configstoreTables.TableKey{{KeyID: "k1"}, {KeyID: "k2"}, {KeyID: "k3"}}
+	vk := buildVirtualKeyWithProviders("vk-cp-list", mcpTestVKValue, "cp-list-vk", []configstoreTables.TableVirtualKeyProviderConfig{pc})
+	logger := NewMockLogger()
+	local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+	}, nil, store)
+	require.NoError(t, err)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+
+	list := strings.Join([]string{listed, blacklisted, second, unserved, disallowed}, ",")
+	for _, tc := range []struct {
+		name    string
+		literal bool
+		pin     string
+		want    string
+	}{
+		{"literal", true, "", listed + "," + second},
+		{"literal pinned to k1", true, "k1", listed},
+		{"not literal", false, "", strings.Join([]string{listed, blacklisted, second, unserved}, ",")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := presentCtx(mcpTestVKValue)
+			ctx.SetValue(schemas.BifrostContextKeyPassthroughModelListFilter, schemas.PassthroughModelListFilter(csvModelListFilter))
+			if tc.literal {
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughLiteralModel, true)
+			}
+			if tc.pin != "" {
+				ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, tc.pin)
+			}
+			access, err := plugin.ResolveAccess(ctx)
+			require.NoError(t, err)
+			resp := &schemas.BifrostPassthroughResponse{StatusCode: 200, Body: []byte(list)}
+			plugin.filterPassthroughModelList(ctx, access, "bedrock", resp)
+			assert.Equal(t, tc.want, string(resp.Body))
+		})
+	}
+}
+
 // A control-plane list names no model and skips the model check, yet the virtual key's key restriction still
 // reaches key selection: asked about no model, the access answers for the provider alone, so a list cannot be
 // served from an account whose key the virtual key may not use.
