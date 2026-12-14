@@ -1920,7 +1920,7 @@ type AgentLog struct {
 	TaskState           *string `gorm:"type:varchar(64);index:idx_agent_logs_task_state" json:"task_state,omitempty"`
 
 	// CallingAgentClientID is the identity-provider client the caller's validated token was issued to, and
-	// CallingAgentName the registered agent linked to that client when the row was written.
+	// CallingAgentName the registered agent linked to that client when the request authenticated.
 	CallingAgentClientID *string `gorm:"type:varchar(255);index:idx_agent_logs_calling_agent_client_id,where:calling_agent_client_id IS NOT NULL" json:"calling_agent_client_id,omitempty"`
 	CallingAgentName     *string `gorm:"type:varchar(255)" json:"calling_agent_name,omitempty"`
 
