@@ -219,8 +219,10 @@ type anthropicToResponsesStreamState struct {
 	// converter-built, so consuming the index would skip a number.
 	passthrough bool
 
-	pendingHostedToolSearches []hostedToolSearchCall // hosted tool_search_calls awaiting their outputs, oldest first
-	emittedToolUse            bool                   // a tool_use block went out, so an unspecified stop reason is tool_use
+	pendingHostedToolSearches []hostedToolSearchCall                    // hosted tool_search_calls awaiting their outputs, oldest first
+	heldSignature             []*schemas.BifrostResponsesStreamResponse // events of a redacted-only reasoning item after text, see holdTrailingSignature
+	emittedText               bool                                      // a text delta reached the client
+	emittedToolUse            bool                                      // a tool_use block went out, so an unspecified stop reason is tool_use
 
 	// codeExecToolNameByItem remembers each code_interpreter_call's Anthropic
 	// sub-tool name (captured at output_item.added) so the code block's input can be
@@ -295,6 +297,40 @@ func (s *anthropicToResponsesStreamState) recordEmittedText(blockIndex int, text
 	progress.emittedBytes += len(text)
 }
 
+// holdTrailingSignature holds a redacted-only reasoning item that follows text, such as the
+// signature Gemini sends after a text answer, until the next event shows whether more content
+// follows: then it is released to go out first, and at the end of the response it is dropped,
+// because clients read the last block as the answer (#5820). It reports whether resp was held.
+func (s *anthropicToResponsesStreamState) holdTrailingSignature(resp *schemas.BifrostResponsesStreamResponse) ([]*schemas.BifrostResponsesStreamResponse, bool) {
+	if s.passthrough {
+		return nil, false
+	}
+	switch resp.Type {
+	case schemas.ResponsesStreamResponseTypePing, "message_delta", schemas.ResponsesStreamResponseTypeSafeguardsUpdate,
+		schemas.ResponsesStreamResponseTypeCreated, schemas.ResponsesStreamResponseTypeInProgress, schemas.ResponsesStreamResponseTypeQueued:
+		return nil, false
+	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
+		if encrypted, hasSummary := reasoningPayloadAndSummary(resp.Item); s.emittedText &&
+			isReasoningItem(resp.Item) && encrypted != "" && !hasSummary {
+			released := s.heldSignature
+			s.heldSignature = []*schemas.BifrostResponsesStreamResponse{resp}
+			return released, true
+		}
+	case schemas.ResponsesStreamResponseTypeOutputItemDone:
+		if len(s.heldSignature) > 0 && reverseStreamItemKey(resp) == reverseStreamItemKey(s.heldSignature[0]) {
+			s.heldSignature = append(s.heldSignature, resp)
+			return nil, true
+		}
+	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete,
+		schemas.ResponsesStreamResponseTypeFailed, schemas.ResponsesStreamResponseTypeError:
+		s.heldSignature = nil
+		return nil, false
+	}
+	released := s.heldSignature
+	s.heldSignature = nil
+	return released, false
+}
+
 // recordEmittedTextEvents tracks only text deltas that survived protocol
 // validation and will reach the normalized client. Raw passthrough frames remain
 // authoritative, so the converter must neither track nor later supplement them.
@@ -308,6 +344,7 @@ func (s *anthropicToResponsesStreamState) recordEmittedTextEvents(events []*Anth
 			continue
 		}
 		s.recordEmittedText(*event.Index, *event.Delta.Text)
+		s.emittedText = s.emittedText || *event.Delta.Text != ""
 	}
 }
 
@@ -3521,6 +3558,25 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 // what the others opened, which is how a reasoning block opened as redacted_thinking
 // and a tool call opened as thinking both reached clients and aborted their turns.
 func ToAnthropicResponsesStreamResponse(ctx *schemas.BifrostContext, bifrostResp *schemas.BifrostResponsesStreamResponse) []*AnthropicStreamEvent {
+	var state *anthropicToResponsesStreamState
+	var released []*schemas.BifrostResponsesStreamResponse
+	if ctx != nil {
+		state = getOrCreateAnthropicToResponsesStreamState(ctx)
+	}
+	if state != nil && bifrostResp != nil {
+		var held bool
+		if released, held = state.holdTrailingSignature(bifrostResp); held {
+			if len(released) == 0 {
+				return nil
+			}
+			bifrostResp = nil // only an earlier held item goes out now
+		}
+	}
+	// A released item is converted first, so its block takes the next index ahead of resp's.
+	var prior []*AnthropicStreamEvent
+	for _, resp := range released {
+		prior = append(prior, toAnthropicResponsesStreamEvents(ctx, resp)...)
+	}
 	events := toAnthropicResponsesStreamEvents(ctx, bifrostResp)
 	// Restore safeguard_results (Claude Code auto-mode classifier) captured from
 	// the upstream event onto the first re-rendered frame, so re-rendering does
@@ -3528,10 +3584,12 @@ func ToAnthropicResponsesStreamResponse(ctx *schemas.BifrostContext, bifrostResp
 	if len(events) > 0 && events[0] != nil && bifrostResp != nil && len(bifrostResp.SafeguardResults) > 0 {
 		events[0].SafeguardResults = bifrostResp.SafeguardResults
 	}
-	if len(events) == 0 || ctx == nil {
+	if len(prior) > 0 {
+		events = append(prior, events...)
+	}
+	if len(events) == 0 || state == nil {
 		return events
 	}
-	state := getOrCreateAnthropicToResponsesStreamState(ctx)
 	events = enforceStreamBlockTypes(state, events)
 	state.recordEmittedTextEvents(events)
 	// The terminal frame is the last one that can carry usage worth reshaping, so
