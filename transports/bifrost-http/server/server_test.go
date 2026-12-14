@@ -236,6 +236,17 @@ func TestPersistentLiveDiscovery(t *testing.T) {
 				stored, ok := follower.Config.LiveStore.Collections.Providers.Get(string(provider))
 				require.True(t, ok)
 				require.Equal(t, string(schemas.KeyStatusListModelsFailed), stored.Config.Status)
+				// A changed list path is a new source with no persisted listing; until its discovery succeeds,
+				// the leader and the peer both keep the last-known-good listing.
+				config, err := store.GetProviderConfig(t.Context(), provider)
+				require.NoError(t, err)
+				config.CustomProviderConfig.RequestPathOverrides = map[schemas.RequestType]string{schemas.ListModelsRequest: "/v1/models"}
+				require.NoError(t, store.UpdateProvider(t.Context(), provider, *config))
+				for _, gateway := range []*BifrostHTTPServer{server, follower} {
+					_, err := gateway.ReloadProvider(t.Context(), provider, false)
+					require.NoError(t, err)
+					checkHTTPModels(gateway, false, wantModels)
+				}
 			} else {
 				loaded := follower.Config.GetProviderKeys(provider)
 				require.NotEmpty(t, loaded)

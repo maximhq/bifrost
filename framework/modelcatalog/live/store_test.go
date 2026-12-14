@@ -27,8 +27,8 @@ func BenchmarkLiveModelCacheUpsert(b *testing.B) {
 	}
 }
 
-// TestReplaceIfCurrent fences a stale database read without replacing another key or provider.
-func TestReplaceIfCurrent(t *testing.T) {
+// TestPutIfCurrent fences a stale database read and leaves entries the snapshot does not hold.
+func TestPutIfCurrent(t *testing.T) {
 	for _, mutation := range []string{"none", "write", "invalidate", "other provider"} {
 		t.Run(mutation, func(t *testing.T) {
 			s := newTestStore(t)
@@ -46,9 +46,8 @@ func TestReplaceIfCurrent(t *testing.T) {
 				s.Upsert(anthropic, "one", false, []string{"other-provider"}, nil)
 			}
 			before := s.WriteGen()
-			keyID := "one"
-			replaced := s.ReplaceIfCurrent(openai, &keyID, map[Key]Entry{
-				{Provider: openai, KeyID: keyID}: {Models: []string{"loaded"}, Created: map[string]int64{"loaded": 42}},
+			replaced := s.PutIfCurrent(openai, map[Key]Entry{
+				{Provider: openai, KeyID: "one"}: {Models: []string{"loaded"}, Created: map[string]int64{"loaded": 42}},
 			}, version)
 			want := mutation == "none" || mutation == "other provider"
 			if replaced != want {
@@ -56,10 +55,13 @@ func TestReplaceIfCurrent(t *testing.T) {
 			}
 			if replaced {
 				if got := s.ModelsForProvider(openai); !slices.Equal(got, []string{"loaded", "other-key"}) {
-					t.Fatalf("scoped replacement = %v", got)
+					t.Fatalf("snapshot entry was not applied: %v", got)
 				}
-				if len(s.UnfilteredModelsForProvider(openai)) != 0 || s.CreatedForProvider(openai, false)["loaded"] != 42 {
-					t.Fatal("replacement did not replace both modes and creation times")
+				if s.CreatedForProvider(openai, false)["loaded"] != 42 {
+					t.Fatal("snapshot entry lost its creation times")
+				}
+				if got := s.UnfilteredModelsForProvider(openai); !slices.Equal(got, []string{"old-raw"}) {
+					t.Fatalf("an entry the snapshot does not hold was dropped: %v", got)
 				}
 				if s.WriteGen() <= before {
 					t.Fatal("replacement did not invalidate composed model lookups")

@@ -333,18 +333,15 @@ func (s *Store) Version(provider schemas.ModelProvider) uint64 {
 	return v
 }
 
-// ReplaceIfCurrent applies a provider or key DB snapshot only if no local write outlived its read.
-// Entries are already independently owned by the caller and are transferred to this store.
-func (s *Store) ReplaceIfCurrent(provider schemas.ModelProvider, keyID *string, entries map[Key]Entry, version uint64) bool {
+// PutIfCurrent applies a DB snapshot's entries only if no local write outlived its read. It adds or
+// overwrites the entries it is given and leaves every other entry in place: entries leave only through
+// Invalidate, InvalidateProvider and RetainKeys, so a listing with no matching snapshot stays the
+// last-known-good until discovery replaces it. Entries are owned by the caller and transferred here.
+func (s *Store) PutIfCurrent(provider schemas.ModelProvider, entries map[Key]Entry, version uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if current, _ := s.version.Get(provider); current != version {
 		return false
-	}
-	for _, key := range s.keysOf(provider) {
-		if keyID == nil || key.KeyID == *keyID {
-			s.entries.Delete(key)
-		}
 	}
 	for key, entry := range entries {
 		s.entries.Put(key, entry)

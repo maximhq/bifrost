@@ -49,7 +49,9 @@ func (mc *ModelCatalog) PruneLiveModels(ctx context.Context, provider schemas.Mo
 // ReloadLiveModelsFromDB applies a provider or key snapshot belonging to configured, enabled keys.
 // keys are the provider's keys; config carries its settings only. Capture generation before the
 // configuration snapshot. Data writes retry, but a changed configuration discards the reload;
-// failed reads/decodes also keep the existing cache.
+// failed reads/decodes also keep the existing cache. Only listings whose source matches are applied,
+// and an entry with no matching listing is kept: removal is the invalidations' job, so a source change
+// whose discovery has not succeeded yet keeps its last-known-good listing on every node.
 func (mc *ModelCatalog) ReloadLiveModelsFromDB(ctx context.Context, provider schemas.ModelProvider, config *configstore.ProviderConfig, keys []schemas.Key, generation uint64, keyIDs ...string) error {
 	store, ok := mc.configStore.(configstore.LiveModelListingStore)
 	if !ok || config == nil {
@@ -105,7 +107,7 @@ func (mc *ModelCatalog) ReloadLiveModelsFromDB(ctx context.Context, provider sch
 			}
 			entries[live.Key{Provider: provider, KeyID: listing.KeyID, Unfiltered: listing.Unfiltered}] = entry
 		}
-		if mc.live.ReplaceIfCurrent(provider, keyID, entries, version) {
+		if mc.live.PutIfCurrent(provider, entries, version) {
 			return nil
 		}
 	}
@@ -132,9 +134,6 @@ func (mc *ModelCatalog) SyncLiveModelsForKey(ctx context.Context, expected confi
 		}
 		defer release()
 		ctx = held
-		if !mc.ShouldSync(ctx) {
-			return nil, false, nil
-		}
 		source, err := store.GetLiveModelSource(ctx, expected.Provider, expected.KeyID)
 		if errors.Is(err, configstore.ErrNotFound) {
 			return nil, false, nil
@@ -146,6 +145,10 @@ func (mc *ModelCatalog) SyncLiveModelsForKey(ctx context.Context, expected confi
 			return nil, false, nil
 		}
 		expected = *source
+		// Checked once the lease and the source are in hand, right before the provider is called.
+		if !mc.ShouldSync(ctx) {
+			return nil, false, nil
+		}
 	}
 	type result struct {
 		statuses    []schemas.KeyStatus

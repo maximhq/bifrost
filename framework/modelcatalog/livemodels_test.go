@@ -167,6 +167,9 @@ func TestLiveModelsRefreshFailures(t *testing.T) {
 			}
 			rows, err := repo.GetLiveModelListings(t.Context(), schemas.OpenAI, &source.KeyID)
 			require.NoError(t, err)
+			// Each mode keeps its row whatever the other mode's outcome, so neither check below may be skipped.
+			require.Len(t, rows, 2)
+			require.NotEqual(t, rows[0].Unfiltered, rows[1].Unfiltered, "one filtered and one unfiltered row")
 			for _, row := range rows {
 				bad := tc.filtered
 				if row.Unfiltered {
@@ -281,6 +284,31 @@ func TestLiveModelsGateAndNoSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, available)
 	require.EqualValues(t, 2, calls.Load())
+
+	// A gate that closes while the persisted source is read stops the pass before the provider is called.
+	var gate atomic.Bool
+	gate.Store(true)
+	mc.SetShouldSyncGate(func(context.Context) bool { return gate.Load() })
+	mc.configStore = &gateClosingStore{ConfigStore: store, LiveModelListingStore: store.(configstore.LiveModelListingStore), gate: &gate}
+	calls.Store(0)
+	_, available, err = mc.SyncLiveModelsForKey(t.Context(), *source, fetch)
+	require.NoError(t, err)
+	require.False(t, available)
+	require.Zero(t, calls.Load(), "no fetch after the gate closed")
+}
+
+// gateClosingStore closes the sync gate while the persisted source is read.
+type gateClosingStore struct {
+	configstore.ConfigStore
+	configstore.LiveModelListingStore
+	gate *atomic.Bool
+}
+
+// GetLiveModelSource reads the source, then closes the gate as a lost leadership would.
+func (s *gateClosingStore) GetLiveModelSource(ctx context.Context, provider schemas.ModelProvider, keyID string) (*configstore.LiveModelSource, error) {
+	source, err := s.LiveModelListingStore.GetLiveModelSource(ctx, provider, keyID)
+	s.gate.Store(false)
+	return source, err
 }
 
 // TestLiveModelsInFlightChanges discards both modes when eligibility or the captured source changes mid-fetch.
