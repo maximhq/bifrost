@@ -441,14 +441,16 @@ func (s *BifrostHTTPServer) RequiresPerCallConnection(config *schemas.MCPClientC
 	return s.Client.MCPClientRequiresPerCallConnection(config)
 }
 
-// ExecuteChatMCPTool executes an MCP tool call and returns the result as a chat message.
-func (s *BifrostHTTPServer) ExecuteChatMCPTool(ctx context.Context, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+// ExecuteChatMCPTool executes an MCP tool call and returns its response, with the result
+// as a chat message in ChatMessage.
+func (s *BifrostHTTPServer) ExecuteChatMCPTool(ctx context.Context, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	bifrostCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	return s.Client.ExecuteChatMCPTool(bifrostCtx, toolCall)
 }
 
-// ExecuteResponsesMCPTool executes an MCP tool call and returns the result as a responses message.
-func (s *BifrostHTTPServer) ExecuteResponsesMCPTool(ctx context.Context, toolCall *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError) {
+// ExecuteResponsesMCPTool executes an MCP tool call and returns its response, with the
+// result as a responses message in ResponsesMessage.
+func (s *BifrostHTTPServer) ExecuteResponsesMCPTool(ctx context.Context, toolCall *schemas.ResponsesToolMessage) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	bifrostCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	return s.Client.ExecuteResponsesMCPTool(bifrostCtx, toolCall)
 }

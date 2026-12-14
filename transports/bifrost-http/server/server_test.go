@@ -164,12 +164,12 @@ func (reloadVirtualKeyToolManager) GetAvailableMCPTools(context.Context) []schem
 }
 
 // ExecuteChatMCPTool is unused by these tests.
-func (reloadVirtualKeyToolManager) ExecuteChatMCPTool(context.Context, *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+func (reloadVirtualKeyToolManager) ExecuteChatMCPTool(context.Context, *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	return nil, nil
 }
 
 // ExecuteResponsesMCPTool is unused by these tests.
-func (reloadVirtualKeyToolManager) ExecuteResponsesMCPTool(context.Context, *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError) {
+func (reloadVirtualKeyToolManager) ExecuteResponsesMCPTool(context.Context, *schemas.ResponsesToolMessage) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	return nil, nil
 }
 

@@ -62,10 +62,10 @@ func TestErrorHandling_InProcess_ToolReturnsError(t *testing.T) {
 	} else {
 		// Option 2: Returned as successful message with error content
 		require.NotNil(t, result, "result should not be nil if no error")
-		assert.Equal(t, schemas.ChatMessageRoleTool, result.Role, "should be tool message")
+		assert.Equal(t, schemas.ChatMessageRoleTool, result.ChatMessage.Role, "should be tool message")
 		// Error content should be in the message
-		if result.Content != nil && result.Content.ContentStr != nil {
-			assert.Contains(t, *result.Content.ContentStr, "Error:", "content should indicate error")
+		if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+			assert.Contains(t, *result.ChatMessage.Content.ContentStr, "Error:", "content should indicate error")
 		}
 		t.Logf("✅ Tool error returned as message content")
 	}
@@ -104,8 +104,8 @@ func TestErrorHandling_InProcess_ToolReturnsError_ResponsesFormat(t *testing.T) 
 		// Option 2: Returned as successful message with error content
 		require.NotNil(t, result, "result should not be nil if no error")
 		// Error content should be in the message
-		if result.Content != nil && result.Content.ContentStr != nil {
-			assert.Contains(t, *result.Content.ContentStr, "Error:", "content should indicate error")
+		if result.ResponsesMessage.Content != nil && result.ResponsesMessage.Content.ContentStr != nil {
+			assert.Contains(t, *result.ResponsesMessage.Content.ContentStr, "Error:", "content should indicate error")
 		}
 		t.Logf("✅ Responses format: Tool error returned as message content")
 	}
@@ -341,9 +341,9 @@ func TestErrorHandling_STDIO_MCPErrorResponse(t *testing.T) {
 				errorHandled = true
 			} else if result != nil {
 				// Returned as message content
-				assert.Equal(t, schemas.ChatMessageRoleTool, result.Role, "should be tool message")
-				if result.Content != nil && result.Content.ContentStr != nil {
-					t.Logf("✅ %s error (as message content): %s", errorType, *result.Content.ContentStr)
+				assert.Equal(t, schemas.ChatMessageRoleTool, result.ChatMessage.Role, "should be tool message")
+				if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+					t.Logf("✅ %s error (as message content): %s", errorType, *result.ChatMessage.Content.ContentStr)
 				} else {
 					t.Logf("✅ %s error (as message content)", errorType)
 				}
@@ -535,8 +535,8 @@ func TestErrorHandling_STDIO_IntermittentFailures(t *testing.T) {
 					errorCount++
 				} else if result != nil {
 					// Check content to determine if it's a success or error
-					if result.Content != nil && result.Content.ContentStr != nil {
-						content := *result.Content.ContentStr
+					if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+						content := *result.ChatMessage.Content.ContentStr
 						// Error responses contain "Intermittent failure" or "Error:"
 						if strings.Contains(content, "Intermittent failure") || strings.Contains(content, "Error:") {
 							errorCount++

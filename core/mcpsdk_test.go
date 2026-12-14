@@ -187,11 +187,15 @@ func newCtx() *schemas.BifrostContext {
 
 // execChat runs tool with JSON arguments args through ExecuteChatMCPTool.
 func execChat(b *Bifrost, tool, args string) (*schemas.ChatMessage, *schemas.BifrostError) {
-	return b.ExecuteChatMCPTool(newCtx(), &schemas.ChatAssistantMessageToolCall{
+	resp, bErr := b.ExecuteChatMCPTool(newCtx(), &schemas.ChatAssistantMessageToolCall{
 		ID:       schemas.Ptr("c1"),
 		Type:     schemas.Ptr("function"),
 		Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(tool), Arguments: args},
 	})
+	if bErr != nil {
+		return nil, bErr
+	}
+	return resp.ChatMessage, nil
 }
 
 // contentOf returns a chat message's text content, or "" when it has none.
@@ -321,26 +325,36 @@ func testSDKConnectGating(t *testing.T) {
 }
 
 // testSDKExecution: a chat-format and a Responses-format call both reach alpha's echo_tool and
-// return its text.
+// return its text, in a response whose ExtraFields name the request type, client and tool.
 func testSDKExecution(t *testing.T) {
 	a := newAlphaServer(t)
 	b := connectedAlpha(t, a, nil)
-	msg, bErr := execChat(b, "alpha-echo_tool", `{"text":"go21 chat"}`)
+	chat, bErr := b.ExecuteChatMCPTool(newCtx(), &schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("c1"),
+		Type:     schemas.Ptr("function"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("alpha-echo_tool"), Arguments: `{"text":"go21 chat"}`},
+	})
 	if bErr != nil {
 		t.Fatalf("chat execute: %s", errorText(bErr))
 	}
-	if !strings.Contains(contentOf(msg), "go21 chat") {
-		t.Fatalf("chat content = %q, want it to contain the echo", contentOf(msg))
+	if chat == nil || !strings.Contains(contentOf(chat.ChatMessage), "go21 chat") {
+		t.Fatalf("chat execute returned %+v, want a ChatMessage containing the echo", chat)
+	}
+	if got := chat.ExtraFields; got.MCPRequestType != schemas.MCPRequestTypeChatToolCall || got.ClientName != "alpha" || got.ToolName != "echo_tool" {
+		t.Fatalf("chat ExtraFields = %+v, want chat_tool_call on alpha's echo_tool", got)
 	}
 	resp, bErr := b.ExecuteResponsesMCPTool(newCtx(), &schemas.ResponsesToolMessage{CallID: schemas.Ptr("r1"), Name: schemas.Ptr("alpha-echo_tool"), Arguments: schemas.Ptr(`{"text":"go21 responses"}`)})
 	if bErr != nil {
 		t.Fatalf("Responses execute: %s", errorText(bErr))
 	}
-	if resp == nil || resp.ResponsesToolMessage == nil || resp.ResponsesToolMessage.Output == nil || resp.ResponsesToolMessage.Output.ResponsesToolCallOutputStr == nil {
+	if resp == nil || resp.ResponsesMessage == nil || resp.ResponsesMessage.ResponsesToolMessage == nil || resp.ResponsesMessage.ResponsesToolMessage.Output == nil || resp.ResponsesMessage.ResponsesToolMessage.Output.ResponsesToolCallOutputStr == nil {
 		t.Fatalf("Responses execute returned no output: %+v", resp)
 	}
-	if got := *resp.ResponsesToolMessage.Output.ResponsesToolCallOutputStr; got != "go21 responses" {
+	if got := *resp.ResponsesMessage.ResponsesToolMessage.Output.ResponsesToolCallOutputStr; got != "go21 responses" {
 		t.Fatalf("Responses output = %q, want the echo", got)
+	}
+	if got := resp.ExtraFields; got.MCPRequestType != schemas.MCPRequestTypeResponsesToolCall || got.ClientName != "alpha" || got.ToolName != "echo_tool" {
+		t.Fatalf("Responses ExtraFields = %+v, want responses_tool_call on alpha's echo_tool", got)
 	}
 	if got := a.callCount("echo_tool"); got != 2 {
 		t.Fatalf("alpha ran echo_tool %d times, want 2", got)
@@ -793,5 +807,43 @@ func testSDKInProcessResults(t *testing.T) {
 	}
 	if after := strings.Join(toolNames(clientNamed(t, b, "results")), ","); after != before || after != "echo,error,image,slow,stops" {
 		t.Fatalf("tools after reconnect = %s (before %s), want echo,error,image,slow,stops", after, before)
+	}
+}
+
+// A tool execution's response carries its send-back cost in ExtraFields.Cost, as an inference
+// response does: the tool's price with the setting on, nothing with it off, for chat and Responses.
+func TestMCPSDKToolCost(t *testing.T) {
+	a := newAlphaServer(t)
+	b := connectedAlpha(t, a, func(c *schemas.MCPClientConfig) { c.ToolPricing = map[string]float64{"echo_tool": 0.003} })
+	echo := func() *schemas.BifrostCost {
+		t.Helper()
+		resp, bErr := b.ExecuteChatMCPTool(newCtx(), &schemas.ChatAssistantMessageToolCall{
+			ID:       schemas.Ptr("c1"),
+			Type:     schemas.Ptr("function"),
+			Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("alpha-echo_tool"), Arguments: `{"text":"priced"}`},
+		})
+		if bErr != nil {
+			t.Fatalf("chat execute: %s", errorText(bErr))
+		}
+		return resp.ExtraFields.Cost
+	}
+
+	if cost := echo(); cost != nil {
+		t.Fatalf("cost = %+v with the setting off, want none", cost)
+	}
+
+	if err := b.ReloadConfig(schemas.BifrostConfig{SendBackCost: true}); err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
+	if cost := echo(); cost == nil || cost.TotalCost != 0.003 || cost.AdditionalCostDetails == nil || cost.AdditionalCostDetails.MCPCost != 0.003 {
+		t.Fatalf("cost = %+v, want the tool's price 0.003 as mcp cost", cost)
+	}
+
+	resp, bErr := b.ExecuteResponsesMCPTool(newCtx(), &schemas.ResponsesToolMessage{CallID: schemas.Ptr("r1"), Name: schemas.Ptr("alpha-echo_tool"), Arguments: schemas.Ptr(`{"text":"priced"}`)})
+	if bErr != nil {
+		t.Fatalf("Responses execute: %s", errorText(bErr))
+	}
+	if cost := resp.ExtraFields.Cost; cost == nil || cost.TotalCost != 0.003 {
+		t.Fatalf("Responses cost = %+v, want 0.003", cost)
 	}
 }

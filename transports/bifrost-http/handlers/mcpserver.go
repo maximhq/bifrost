@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -38,14 +39,15 @@ var sseHeartbeatInterval = 15 * time.Second
 // every caller, so it carries no caller's name.
 const mcpServerName = "bifrost"
 
-// MCPToolExecutor runs MCP tools for the MCP server endpoint.
+// MCPToolExecutor runs MCP tools for the MCP server endpoint. The execute methods return
+// a non-nil response, carrying the tool message, whenever they return no error.
 type MCPToolExecutor interface {
 	GetAvailableMCPTools(ctx context.Context) []schemas.ChatTool
 	// GetMCPServerInstructions returns the upstream instructions this request may see,
 	// already aggregated and size-bounded. Scoped by the same context the tool filter reads.
 	GetMCPServerInstructions(ctx context.Context) string
-	ExecuteChatMCPTool(ctx context.Context, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError)
-	ExecuteResponsesMCPTool(ctx context.Context, toolCall *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError)
+	ExecuteChatMCPTool(ctx context.Context, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError)
+	ExecuteResponsesMCPTool(ctx context.Context, toolCall *schemas.ResponsesToolMessage) (*schemas.BifrostMCPResponse, *schemas.BifrostError)
 }
 
 // MCPGatewayAdmitter decides whether a /mcp request may be served, and what it may reach. It runs
@@ -501,7 +503,7 @@ func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, declare
 	// Execute the tool via tool executor
 	ctx = withInputResumption(withCallerCapabilities(ctx), request.Params.MultiRoundTripParams)
 	ctx = withProgressRelay(ctx, request.Params.Meta)
-	toolMessage, err := h.toolExecutor.ExecuteChatMCPTool(ctx, &toolCall)
+	resp, err := h.toolExecutor.ExecuteChatMCPTool(ctx, &toolCall)
 	if err != nil {
 		logger.Debug("[mcp-server] tool handler error tool=%q error=%s", toolName, bifrost.GetErrorMessage(err))
 		if authReq := err.ExtraFields.MCPAuthRequired; authReq != nil {
@@ -511,7 +513,8 @@ func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, declare
 	}
 	logger.Debug("[mcp-server] tool handler success tool=%q", toolName)
 
-	result := gatewayToolResult(toolMessage, declaresOutputSchema)
+	result := gatewayToolResult(resp.ChatMessage, declaresOutputSchema)
+	result.Meta = withBifrostCostMeta(result.Meta, resp.ExtraFields.Cost)
 	if result.NeedsInput() {
 		// The caller's retry names this call, so its rounds share one id in the MCP logs.
 		result.RequestState = coremcp.WrapRoundTripState(coremcp.CallRoundTripID(ctx), result.RequestState)
@@ -542,6 +545,35 @@ func withProgressRelay(ctx context.Context, meta *mcp.Meta) context.Context {
 			logger.Debug("[mcp-server] progress not relayed: %v", err)
 		}
 	}))
+}
+
+// bifrostCostMetaKey names the send-back cost in a tools/call result's _meta. Headers cannot carry it:
+// an SSE answer has already sent them, so _meta is the one per-result channel.
+const bifrostCostMetaKey = "bifrost/cost"
+
+// withBifrostCostMeta returns the _meta a tools/call result carries: a new one holding every field
+// of meta plus the call's send-back cost. With no cost, the key names no cost of Bifrost's, so a
+// bifrost/cost an upstream server set is dropped, and meta without one is returned as is.
+// gatewayToolResult's copy of an upstream result shares its _meta, so meta itself is never written.
+func withBifrostCostMeta(meta *mcp.Meta, cost *schemas.BifrostCost) *mcp.Meta {
+	if cost == nil {
+		if meta == nil {
+			return nil
+		}
+		if _, ok := meta.AdditionalFields[bifrostCostMetaKey]; !ok {
+			return meta
+		}
+		out := &mcp.Meta{ProgressToken: meta.ProgressToken, AdditionalFields: maps.Clone(meta.AdditionalFields)}
+		delete(out.AdditionalFields, bifrostCostMetaKey)
+		return out
+	}
+	out := &mcp.Meta{AdditionalFields: map[string]any{}}
+	if meta != nil {
+		out.ProgressToken = meta.ProgressToken
+		maps.Copy(out.AdditionalFields, meta.AdditionalFields)
+	}
+	out.AdditionalFields[bifrostCostMetaKey] = cost
+	return out
 }
 
 // gatewayTool is the MCP form of a Bifrost tool, as tools/list sends it.

@@ -345,5 +345,5 @@ func callMatrixEcho(t *testing.T, m *MCPManager) {
 		Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("matrix-echo"), Arguments: `{"message":"hi"}`},
 	})
 	require.Nil(t, bErr)
-	require.Equal(t, "hi", *msg.Content.ContentStr)
+	require.Equal(t, "hi", *msg.ChatMessage.Content.ContentStr)
 }

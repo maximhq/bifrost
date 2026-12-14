@@ -2185,6 +2185,9 @@ func setCoreExtraFields(ef *BifrostResponseExtraFields, requestType RequestType,
 // applies to all envelope variants. For execute-tool requests in the back-compat
 // window, the direct ChatMessage / ResponsesMessage fields are populated instead of
 // any embedded sub-response.
+//
+// Bifrost.ExecuteChatMCPTool / ExecuteResponsesMCPTool return this response, so SDK
+// callers read ChatMessage / ResponsesMessage and ExtraFields directly.
 type BifrostMCPResponse struct {
 	*BifrostMCPPingResponse
 	*BifrostMCPListToolsResponse
@@ -2204,6 +2207,17 @@ type BifrostMCPResponse struct {
 	*BifrostMCPExecuteToolResponse
 
 	ExtraFields BifrostMCPResponseExtraFields
+}
+
+// WithCost returns a copy of r with ExtraFields.Cost set to cost. Post-hook
+// plugins may still hold r, so r itself is never written.
+func (r *BifrostMCPResponse) WithCost(cost *BifrostCost) *BifrostMCPResponse {
+	if r == nil {
+		return nil
+	}
+	out := *r
+	out.ExtraFields.Cost = cost
+	return &out
 }
 
 // Latency for envelope MCP responses (ping, list_tools, execute_tool) is reported via
@@ -2383,6 +2397,7 @@ type BifrostResponseExtraFields struct {
 	RoutingMetadata           *BifrostRoutingMetadata   `json:"routing_metadata,omitempty"`
 	GuardrailDebug            *BifrostGuardrailMetadata `json:"guardrail_debug,omitempty"`
 	Cost                      *BifrostCost              `json:"cost,omitempty"`         // Bifrost's computed cost, set only when send-back-cost is on
+	InjectedToolCost          *BifrostCost              `json:"-"`                      // cost of the provider-injected tool calls the response's turns ran, added into Cost
 	ParseErrors               []BatchError              `json:"parse_errors,omitempty"` // errors encountered while parsing JSONL batch results
 	ConvertedRequestType      RequestType               `json:"converted_request_type,omitempty"`
 	DroppedCompatPluginParams []string                  `json:"dropped_compat_plugin_params,omitempty"` // params dropped by the compat plugin based on model catalog
@@ -2438,8 +2453,9 @@ type ResolvedKeyAlias struct {
 type BifrostMCPResponseExtraFields struct {
 	MCPRequestType MCPRequestType `json:"mcp_request_type"` // request type this response corresponds to — lets PostMCPHook discriminate ping/list_tools from tool execute on success too
 	ClientName     string         `json:"client_name"`
-	ToolName       string         `json:"tool_name"` // empty for all but MCPRequestTypeExecuteTool requests for backwards compat, will be a pointer from next major bump.
-	Latency        int64          `json:"latency"`   // in milliseconds
+	ToolName       string         `json:"tool_name"`      // empty for all but MCPRequestTypeExecuteTool requests for backwards compat, will be a pointer from next major bump.
+	Latency        int64          `json:"latency"`        // in milliseconds
+	Cost           *BifrostCost   `json:"cost,omitempty"` // tool_pricing cost of a successful execution, set only when send-back-cost is on
 }
 
 // BifrostCacheMetadata represents cache execution metadata.
@@ -2819,6 +2835,7 @@ type BifrostErrorExtraFields struct {
 	BilledUsage         *BifrostLLMUsage       `json:"billed_usage,omitempty"`
 	ProviderJob         *BifrostPassthroughJob `json:"-"`              // a stored run the failed request started, settled by job accounting in place of BilledUsage
 	Cost                *BifrostCost           `json:"cost,omitempty"` // Bifrost's computed cost of the failed request, set only when send-back-cost is on
+	InjectedToolCost    *BifrostCost           `json:"-"`              // cost of the provider-injected tool calls run before the failure, added into Cost
 	NativeErrorResponse json.RawMessage        `json:"-"`              // provider error body verbatim for native drop-in routes; never serialized
 
 	// ErrorType is this failure's normalized classification, declared by whoever

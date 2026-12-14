@@ -288,6 +288,10 @@ type MCPConfig struct {
 	// the same way. Nil means openapi clients fail to connect with a clear error.
 	InProcessServerFactory InProcessServerFactory `json:"-"`
 
+	// ResponseCostEnabled reports whether a tool execution on ctx should carry its
+	// send-back cost. Core sets it to its own send-back-cost check; nil means off.
+	ResponseCostEnabled func(ctx *BifrostContext) bool `json:"-"`
+
 	// SharedDiscoveryStore is where the manager keeps the discoveries of
 	// clients without per_user_discovery, one per client served to every
 	// caller. It is used only together with PerUserDiscoveryStore: when either

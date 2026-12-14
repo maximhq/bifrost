@@ -440,6 +440,8 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 					bifrost.releasePluginPipeline(pp)
 				}
 			}
+			// Tool executions follow the same send-back-cost setting as model requests.
+			mcpConfig.ResponseCostEnabled = bifrost.responseCostEnabled
 			// Create Starlark CodeMode for code execution
 			var codeModeConfig *mcp.CodeModeConfig
 			if mcpConfig.ToolManagerConfig != nil {
@@ -3285,11 +3287,13 @@ func ensureMCPTracerContext(ctx *schemas.BifrostContext, tracer schemas.Tracer) 
 	ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
 }
 
-// ExecuteChatMCPTool executes an MCP tool call and returns the result as a chat message.
-// This is the main public API for manual MCP tool execution in Chat format. All the
-// real work — request pooling, plugin gate (PreMCPHook / PostMCPHook), short-circuit
-// handling, error enrichment — lives on MCPManager.ExecuteChatTool.
-func (bifrost *Bifrost) ExecuteChatMCPTool(ctx *schemas.BifrostContext, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+// ExecuteChatMCPTool executes an MCP tool call and returns the response the plugin gate
+// produced: the tool result as a chat message in ChatMessage, and the client, tool and
+// latency in ExtraFields. This is the main public API for manual MCP tool execution in
+// Chat format. All the real work — request pooling, plugin gate (PreMCPHook /
+// PostMCPHook), short-circuit handling, error enrichment — lives on
+// MCPManager.ExecuteChatTool.
+func (bifrost *Bifrost) ExecuteChatMCPTool(ctx *schemas.BifrostContext, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	ctx, cancelCtx := bifrost.newRequestContext(ctx)
 	if cancelCtx != nil {
 		defer cancelCtx()
@@ -3307,9 +3311,10 @@ func (bifrost *Bifrost) ExecuteChatMCPTool(ctx *schemas.BifrostContext, toolCall
 	return bifrost.MCPManager.ExecuteChatTool(ctx, toolCall)
 }
 
-// ExecuteResponsesMCPTool executes an MCP tool call and returns the result as a responses
-// message. Thin delegator — see ExecuteChatMCPTool for the rationale.
-func (bifrost *Bifrost) ExecuteResponsesMCPTool(ctx *schemas.BifrostContext, toolCall *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError) {
+// ExecuteResponsesMCPTool executes an MCP tool call and returns the response the plugin
+// gate produced, with the tool result as a responses message in ResponsesMessage. Thin
+// delegator — see ExecuteChatMCPTool for the rationale.
+func (bifrost *Bifrost) ExecuteResponsesMCPTool(ctx *schemas.BifrostContext, toolCall *schemas.ResponsesToolMessage) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	ctx, cancelCtx := bifrost.newRequestContext(ctx)
 	if cancelCtx != nil {
 		defer cancelCtx()
@@ -4749,6 +4754,7 @@ func (bifrost *Bifrost) lazyMCPConfig() schemas.MCPConfig {
 		InProcessServerFactory: bifrost.mcpInProcessServerFactory,
 		SharedDiscoveryStore:   bifrost.mcpSharedDiscoveryStore,
 		PerUserDiscoveryStore:  bifrost.mcpPerUserDiscoveryStore,
+		ResponseCostEnabled:    bifrost.responseCostEnabled,
 	}
 }
 
@@ -4835,6 +4841,8 @@ func (bifrost *Bifrost) RemoveMCPClient(id string) error {
 // into the manager's CodeMode so that nested tool calls run through the plugin hooks.
 //
 // A factory registered with SetMCPInProcessServerFactory is forwarded to it.
+// The send-back-cost setting is not: a manager built here prices tool calls only
+// if its own MCPConfig.ResponseCostEnabled was set when it was created.
 //
 // Parameters:
 //   - manager: The MCP manager to set (must implement MCPManagerInterface)

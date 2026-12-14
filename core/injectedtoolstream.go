@@ -58,6 +58,7 @@ type injectedChatStream struct {
 	roleSent   bool
 	chunkIndex int
 	usage      *schemas.BifrostLLMUsage // summed over finished turns
+	toolCost   *schemas.BifrostCost     // summed over the injected calls run so far
 
 	// Current turn.
 	text      strings.Builder
@@ -123,6 +124,7 @@ func (s *injectedChatStream) onChunk(resp *schemas.BifrostChatResponse, final bo
 	}
 	terminal := s.clientChunk(resp, &schemas.ChatStreamResponseChoiceDelta{ToolCalls: client}, finish)
 	terminal.Usage = schemas.MergeBifrostLLMUsage(s.usage, s.turnUsage)
+	terminal.ExtraFields.InjectedToolCost = s.toolCost
 	return append(emits, streamEmit{resp: terminal, terminal: true})
 }
 
@@ -324,7 +326,7 @@ func sendThroughPostHooks(ctx *schemas.BifrostContext, postHookRunner schemas.Po
 
 // injectedTurnsCancelledError ends a client stream cancelled between turns, while an
 // injected tool ran and no upstream stream was open to report it.
-func injectedTurnsCancelledError(usage *schemas.BifrostLLMUsage) *schemas.BifrostError {
+func injectedTurnsCancelledError(usage *schemas.BifrostLLMUsage, toolCost *schemas.BifrostCost) *schemas.BifrostError {
 	bifrostErr := &schemas.BifrostError{
 		StatusCode: new(499), // Client Closed Request
 		Error: &schemas.ErrorField{
@@ -332,7 +334,7 @@ func injectedTurnsCancelledError(usage *schemas.BifrostLLMUsage) *schemas.Bifros
 			Type:    new(schemas.RequestCancelled),
 		},
 	}
-	billEarlierTurns(bifrostErr, usage)
+	billEarlierTurns(bifrostErr, usage, toolCost)
 	return bifrostErr
 }
 
@@ -361,9 +363,10 @@ type injectedStreamTurns struct {
 	process func(result *schemas.BifrostResponse, final bool) (emits []clientEmit, ok bool)
 	// continues reports whether the turn that just ended has injected calls pending.
 	continues func() bool
-	// usage is the usage of every turn that has finished, billed onto an error that ends
-	// the client stream.
-	usage func() *schemas.BifrostLLMUsage
+	// usage is the usage of every turn that has finished, and toolCost the cost of the
+	// injected calls they ran, both billed onto an error that ends the client stream.
+	usage    func() *schemas.BifrostLLMUsage
+	toolCost func() *schemas.BifrostCost
 	// advance executes the pending injected calls and prepares the next turn's request.
 	advance func()
 	// dispatch opens the current turn's upstream stream.
@@ -391,7 +394,7 @@ func chainInjectedStream(ctx *schemas.BifrostContext, turns injectedStreamTurns,
 		if bifrostErr != nil || result == nil {
 			if bifrostErr != nil {
 				ended.Store(true)
-				billEarlierTurns(bifrostErr, turns.usage())
+				billEarlierTurns(bifrostErr, turns.usage(), turns.toolCost())
 				c.SetValue(schemas.BifrostContextKeyStreamTurnPending, false)
 			}
 			sendThroughPostHooks(c, postHookRunner, result, bifrostErr, out)
@@ -462,7 +465,7 @@ func chainInjectedStream(ctx *schemas.BifrostContext, turns injectedStreamTurns,
 				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 				ended.Store(true)
-				sendThroughPostHooks(ctx, postHookRunner, nil, injectedTurnsCancelledError(turns.usage()), out)
+				sendThroughPostHooks(ctx, postHookRunner, nil, injectedTurnsCancelledError(turns.usage(), turns.toolCost()), out)
 				failed = true
 				return true
 			}
@@ -477,7 +480,7 @@ func chainInjectedStream(ctx *schemas.BifrostContext, turns injectedStreamTurns,
 			if bifrostErr != nil {
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 				ended.Store(true)
-				billEarlierTurns(bifrostErr, turns.usage())
+				billEarlierTurns(bifrostErr, turns.usage(), turns.toolCost())
 				sendThroughPostHooks(ctx, postHookRunner, nil, bifrostErr, out)
 				failed = true
 				return
@@ -504,11 +507,13 @@ func (bifrost *Bifrost) startInjectedChatStream(ctx *schemas.BifrostContext, pro
 		},
 		continues: session.continues,
 		usage:     func() *schemas.BifrostLLMUsage { return session.usage },
+		toolCost:  func() *schemas.BifrostCost { return session.toolCost },
 		advance: func() {
 			assistant, injected := session.endTurn()
-			results := executeInjectedCalls(injected, func(call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+			results, cost := executeInjectedCalls(injected, func(call schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost) {
 				return bifrost.executeInjectedCall(ctx, set, call)
 			})
+			session.toolCost = session.toolCost.Add(cost)
 			next := *turn
 			next.Params = relaxForcedChatChoice(turn.Params)
 			next.Input = make([]schemas.ChatMessage, 0, len(turn.Input)+1+len(results))
@@ -544,11 +549,13 @@ func (bifrost *Bifrost) startInjectedResponsesStream(ctx *schemas.BifrostContext
 		},
 		continues: session.continues,
 		usage:     func() *schemas.BifrostLLMUsage { return session.usage },
+		toolCost:  func() *schemas.BifrostCost { return session.toolCost },
 		advance: func() {
 			items, injected := session.endTurn()
-			results := executeInjectedCalls(injected, func(call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+			results, cost := executeInjectedCalls(injected, func(call schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost) {
 				return bifrost.executeInjectedCall(ctx, set, call)
 			})
+			session.toolCost = session.toolCost.Add(cost)
 			next := *turn
 			next.Params = relaxForcedResponsesChoice(nextResponsesTools(original, turn, set, session.depth).Params)
 			next.Input = make([]schemas.ResponsesMessage, 0, len(turn.Input)+len(items)+len(results))
@@ -605,6 +612,7 @@ type injectedResponsesStream struct {
 	seq         int
 	nextIndex   int
 	usage       *schemas.BifrostLLMUsage
+	toolCost    *schemas.BifrostCost       // summed over the injected calls run so far
 	output      []schemas.ResponsesMessage // completed client-visible items, all turns
 
 	// Current turn.
@@ -651,6 +659,7 @@ func (s *injectedResponsesStream) onEvent(ev *schemas.BifrostResponsesStreamResp
 			response.Usage = schemas.MergeBifrostLLMUsage(s.usage, response.Usage.ToBifrostLLMUsage()).ToResponsesResponseUsage()
 			failed.Response = &response
 		}
+		failed.ExtraFields.InjectedToolCost = s.toolCost
 		return []responsesEmit{{event: failed, terminal: true}}
 	}
 
@@ -828,6 +837,7 @@ func (s *injectedResponsesStream) onTurnEnd(ev *schemas.BifrostResponsesStreamRe
 	response.Output = s.output
 	response.Usage = s.usage.ToResponsesResponseUsage()
 	terminal.Response = &response
+	terminal.ExtraFields.InjectedToolCost = s.toolCost
 	return append(emits, responsesEmit{event: terminal, terminal: true})
 }
 

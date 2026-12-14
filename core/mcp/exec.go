@@ -98,6 +98,9 @@ func (m *MCPManager) executeToolWithHooks(
 		}
 	}
 
+	// Send back cost: the total an executeToolCode run adds up from the prices the gate gave
+	// its nested tool calls, so it is nil when the setting is off.
+	var codeModeCost *schemas.BifrostCost
 	resp, bErr := m.RunWithPluginPipeline(ctx, request, func(preReq *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
 		// A plugin may have retargeted the request; connect runs only for the
 		// tool it was decided on, and only as the plugins were told it would.
@@ -122,7 +125,7 @@ func (m *MCPManager) executeToolWithHooks(
 			resolvedToolPtr = &resolvedTool
 		}
 
-		result, opErr := m.toolsManager.executeToolWithResolved(ctx, preReq, conn, executionConfig, resolvedToolPtr)
+		result, opErr := m.toolsManager.executeToolWithResolved(ctx, preReq, conn, executionConfig, resolvedToolPtr, func(cost *schemas.BifrostCost) { codeModeCost = cost })
 		if opErr != nil {
 			return nil, opErr
 		}
@@ -135,6 +138,10 @@ func (m *MCPManager) executeToolWithHooks(
 	if bErr != nil {
 		bErr.ExtraFields.RequestType = requestType
 		return nil, bErr
+	}
+	// Attached after the PostHooks on a copy, as the gate prices every other tool.
+	if resp != nil && resp.ExtraFields.Cost == nil && codeModeCost != nil && codeModeCost.TotalCost > 0 {
+		resp = resp.WithCost(codeModeCost)
 	}
 	return resp, nil
 }
@@ -320,10 +327,10 @@ func (m *MCPManager) executeToolForAgent(ctx *schemas.BifrostContext, request *s
 // PUBLIC EXECUTE-TOOL ENTRY POINTS
 // ============================================================================
 
-// ExecuteChatTool executes an MCP tool call and returns the result as a chat message.
-// This is the canonical entry point for manual MCP tool execution in Chat format.
-// Bifrost.ExecuteChatMCPTool delegates here.
-func (m *MCPManager) ExecuteChatTool(ctx *schemas.BifrostContext, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+// ExecuteChatTool executes an MCP tool call and returns the gate's response, whose
+// ChatMessage is the result as a chat message. This is the canonical entry point for
+// manual MCP tool execution in Chat format. Bifrost.ExecuteChatMCPTool delegates here.
+func (m *MCPManager) ExecuteChatTool(ctx *schemas.BifrostContext, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	if toolCall == nil {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
@@ -348,12 +355,13 @@ func (m *MCPManager) ExecuteChatTool(ctx *schemas.BifrostContext, toolCall *sche
 			ExtraFields:    schemas.BifrostErrorExtraFields{RequestType: schemas.ChatCompletionRequest},
 		}
 	}
-	return result.ChatMessage, nil
+	return result, nil
 }
 
-// ExecuteResponsesTool executes an MCP tool call and returns the result as a responses
-// message. Bifrost.ExecuteResponsesMCPTool delegates here.
-func (m *MCPManager) ExecuteResponsesTool(ctx *schemas.BifrostContext, toolCall *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError) {
+// ExecuteResponsesTool executes an MCP tool call and returns the gate's response, whose
+// ResponsesMessage is the result as a responses message. Bifrost.ExecuteResponsesMCPTool
+// delegates here.
+func (m *MCPManager) ExecuteResponsesTool(ctx *schemas.BifrostContext, toolCall *schemas.ResponsesToolMessage) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	if toolCall == nil {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
@@ -378,5 +386,5 @@ func (m *MCPManager) ExecuteResponsesTool(ctx *schemas.BifrostContext, toolCall 
 			ExtraFields:    schemas.BifrostErrorExtraFields{RequestType: schemas.ResponsesRequest},
 		}
 	}
-	return result.ResponsesMessage, nil
+	return result, nil
 }

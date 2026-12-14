@@ -188,7 +188,7 @@ func TestAcquireClientConn_ATokenTheUpstreamRejectsIsRefreshedOnce(t *testing.T)
 		result, bErr := m.ExecuteChatTool(userContext("alice"), connectToolCall("notes-connect"))
 		require.Nil(t, bErr, "the sign-in link is a result the model relays, not an error")
 		require.NotNil(t, result)
-		assert.Equal(t, connectSignInMessage, *result.Content.ContentStr)
+		assert.Equal(t, connectSignInMessage, *result.ChatMessage.Content.ContentStr)
 		assert.Equal(t, 1, creds.refreshCount())
 		assert.Nil(t, perUser.GetDiscovery(userContext("alice"), notes))
 	})
@@ -216,7 +216,7 @@ func TestAcquireClientConn_ATokenTheUpstreamRejectsIsRefreshedOnce(t *testing.T)
 
 		result, bErr := m.ExecuteChatTool(userContext("alice"), connectToolCall("notes-connect"))
 		require.Nil(t, bErr)
-		assert.Equal(t, "Connected to notes: 1 tools are available from your next turn.", *result.Content.ContentStr)
+		assert.Equal(t, "Connected to notes: 1 tools are available from your next turn.", *result.ChatMessage.Content.ContentStr)
 		assert.NotNil(t, perUser.GetDiscovery(userContext("alice"), notes))
 		assert.Equal(t, 1, creds.refreshCount())
 		headers := rec.headerValues("Authorization")
@@ -2432,9 +2432,9 @@ func TestAddClient_OpenAPI_SynthesizesServerAndLayersHeaders(t *testing.T) {
 	})
 	require.Nil(t, bifrostErr, "tool call failed: %+v", bifrostErr)
 	require.NotNil(t, msg)
-	require.NotNil(t, msg.Content)
-	require.NotNil(t, msg.Content.ContentStr)
-	got := *msg.Content.ContentStr
+	require.NotNil(t, msg.ChatMessage.Content)
+	require.NotNil(t, msg.ChatMessage.Content.ContentStr)
+	got := *msg.ChatMessage.Content.ContentStr
 	assert.Contains(t, got, "X-Static=static-value;", "static config headers reach the upstream")
 	assert.Contains(t, got, "Authorization=Bearer shared-token;", "the shared credential is resolved through the credential store")
 	assert.Contains(t, got, "X-Trace=trace-123;", "allow-listed per-request extras are forwarded")
@@ -2704,9 +2704,9 @@ func callOpenAPIStubTool(t *testing.T, m *MCPManager, toolName string) string {
 	})
 	require.Nil(t, bifrostErr, "tool call failed: %+v", bifrostErr)
 	require.NotNil(t, msg)
-	require.NotNil(t, msg.Content)
-	require.NotNil(t, msg.Content.ContentStr)
-	return *msg.Content.ContentStr
+	require.NotNil(t, msg.ChatMessage.Content)
+	require.NotNil(t, msg.ChatMessage.Content.ContentStr)
+	return *msg.ChatMessage.Content.ContentStr
 }
 
 // TestUpdateClient_OpenAPI_HeaderEditRebuildsServer: the synthesized server's
@@ -3192,9 +3192,9 @@ func TestConnectToMCPClient_ProtocolVersionMatrix(t *testing.T) {
 				Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("matrix-echo"), Arguments: `{"message":"hi"}`},
 			})
 			require.Nil(t, bErr)
-			require.NotNil(t, msg.Content)
-			require.NotNil(t, msg.Content.ContentStr)
-			assert.Equal(t, "hi", *msg.Content.ContentStr)
+			require.NotNil(t, msg.ChatMessage.Content)
+			require.NotNil(t, msg.ChatMessage.Content.ContentStr)
+			assert.Equal(t, "hi", *msg.ChatMessage.Content.ContentStr)
 
 			checker := NewClientConnectionChecker(m, config.ID, time.Minute, true, &MockLogger{})
 			checker.performCheck()
@@ -3290,7 +3290,7 @@ func TestPerCallConnection_WireCostPerToolCall(t *testing.T) {
 					Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("matrix-echo"), Arguments: `{"message":"hi"}`},
 				})
 				require.Nil(t, bErr)
-				require.Equal(t, "hi", *msg.Content.ContentStr)
+				require.Equal(t, "hi", *msg.ChatMessage.Content.ContentStr)
 			}
 			connsAfter, after := counter.discovery()
 			delta := map[string]int{}
@@ -3341,7 +3341,7 @@ func TestPerCallConnection_UpstreamChangesProtocolVersion(t *testing.T) {
 			Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("matrix-echo"), Arguments: `{"message":"hi"}`},
 		})
 		require.Nil(t, bErr)
-		require.Equal(t, "hi", *msg.Content.ContentStr)
+		require.Equal(t, "hi", *msg.ChatMessage.Content.ContentStr)
 	}
 	known := func() string {
 		shared, ok := m.perCallConns.Load(config.ID)
@@ -3612,7 +3612,7 @@ func TestPerCallConnection_SendsParamHeadersAtModernProtocol(t *testing.T) {
 			})
 			require.Nil(t, bErr)
 			require.NotNil(t, msg)
-			require.Equal(t, "project.list", *msg.Content.ContentStr)
+			require.Equal(t, "project.list", *msg.ChatMessage.Content.ContentStr)
 
 			mu.Lock()
 			defer mu.Unlock()

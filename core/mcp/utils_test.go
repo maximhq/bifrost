@@ -1364,9 +1364,9 @@ func TestPerCallUpstreamProgressIsRelayed(t *testing.T) {
 		})
 		require.Nil(t, bErr)
 		require.NotNil(t, result)
-		require.NotNil(t, result.Content)
-		require.NotNil(t, result.Content.ContentStr)
-		return *result.Content.ContentStr
+		require.NotNil(t, result.ChatMessage.Content)
+		require.NotNil(t, result.ChatMessage.Content.ContentStr)
+		return *result.ChatMessage.Content.ContentStr
 	}
 
 	var mu sync.Mutex

@@ -208,10 +208,10 @@ func TestCodeMode_STDIO_SingleServerBasicExecution(t *testing.T) {
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			assert.Equal(t, tc.expectedResult, returnValue)
@@ -294,10 +294,10 @@ result = {"first": echo1, "second": echo2}`,
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -386,10 +386,10 @@ result = {"tools": calc1, "temp": calc2}`,
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -472,10 +472,10 @@ result = {"echo": echo, "temp": temp}`,
 			if tc.shouldSucceed {
 				require.Nil(t, bifrostErr, "execution should succeed")
 				require.NotNil(t, result)
-				require.NotNil(t, result.Content)
-				require.NotNil(t, result.Content.ContentStr)
+				require.NotNil(t, result.ChatMessage.Content)
+				require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-				content := *result.Content.ContentStr
+				content := *result.ChatMessage.Content.ContentStr
 				if tc.expectedInResult != "" {
 					assert.Contains(t, content, tc.expectedInResult)
 				}
@@ -485,14 +485,14 @@ result = {"echo": echo, "temp": temp}`,
 				if bifrostErr != nil {
 					assert.Contains(t, bifrostErr.Error.Message, tc.expectedError)
 					errorFound = true
-				} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
-					_, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+				} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+					_, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 					if hasError {
 						assert.Contains(t, errorMsg, tc.expectedError)
 						errorFound = true
 					} else {
 						// Check if return value contains error
-						returnValue, _, _ := ParseCodeModeResponse(t, *result.Content.ContentStr)
+						returnValue, _, _ := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 						if returnValue != nil {
 							if returnObj, ok := returnValue.(map[string]interface{}); ok {
 								if errorField, ok := returnObj["error"]; ok {
@@ -588,10 +588,10 @@ result = {"echo": echo, "calc": calc}`,
 			if tc.shouldSucceed {
 				require.Nil(t, bifrostErr, "execution should succeed")
 				require.NotNil(t, result)
-				require.NotNil(t, result.Content)
-				require.NotNil(t, result.Content.ContentStr)
+				require.NotNil(t, result.ChatMessage.Content)
+				require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-				content := *result.Content.ContentStr
+				content := *result.ChatMessage.Content.ContentStr
 				if tc.expectedInResult != "" {
 					assert.Contains(t, content, tc.expectedInResult)
 				}
@@ -601,8 +601,8 @@ result = {"echo": echo, "calc": calc}`,
 					if tc.expectedError != "" {
 						assert.Contains(t, bifrostErr.Error.Message, tc.expectedError)
 					}
-				} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
-					returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+				} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+					returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 					if hasError {
 						if tc.expectedError != "" {
 							assert.Contains(t, strings.ToLower(errorMsg), strings.ToLower(tc.expectedError))
@@ -686,16 +686,16 @@ result = {"echo": echo, "temp": temp}`,
 			if tc.shouldSucceed {
 				require.Nil(t, bifrostErr, "execution should succeed")
 				require.NotNil(t, result)
-				require.NotNil(t, result.Content)
-				require.NotNil(t, result.Content.ContentStr)
+				require.NotNil(t, result.ChatMessage.Content)
+				require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
 				if tc.expectedInResult != "" {
-					assert.Contains(t, *result.Content.ContentStr, tc.expectedInResult)
+					assert.Contains(t, *result.ChatMessage.Content.ContentStr, tc.expectedInResult)
 				}
 			} else {
 				// Should fail - either error or blocked execution
-				if bifrostErr == nil && result != nil && result.Content != nil && result.Content.ContentStr != nil {
-					returnValue, hasError, _ := ParseCodeModeResponse(t, *result.Content.ContentStr)
+				if bifrostErr == nil && result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+					returnValue, hasError, _ := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 					if !hasError && returnValue != nil {
 						// Check if return value contains error field
 						if returnObj, ok := returnValue.(map[string]interface{}); ok {
@@ -792,10 +792,10 @@ result = {
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -853,10 +853,10 @@ result = {"type": r["type"], "length": r["length"], "starts_with_hello": r["text
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -920,10 +920,10 @@ result = {"size": r["size"], "encoding": r["encoding"], "data_length": len(r["da
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -1000,10 +1000,10 @@ result = {"key_count": len(keys), "has_empty_string": "empty_string" in r}`,
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -1089,10 +1089,10 @@ result = {"count": len(keys), "has_mixed": "mixed" in r}`,
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -1160,10 +1160,10 @@ result = {
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -1237,10 +1237,10 @@ result = {"error_message": r.error}`,
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -1315,10 +1315,10 @@ result = {"allocated_mb": r["allocated_mb"], "has_checksum": "checksum" in r}`,
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -1380,10 +1380,10 @@ result = {
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -1448,10 +1448,10 @@ func TestCodeMode_STDIO_ErrorTestServer_IntermittentAndHandling(t *testing.T) {
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -1525,10 +1525,10 @@ func TestCodeMode_STDIO_ParallelTestServer_Sequential(t *testing.T) {
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -1604,10 +1604,10 @@ result = {"count": 5, "operations": [get_op(r1), get_op(r2), get_op(r3), get_op(
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -1690,10 +1690,10 @@ result = {"transform": transform, "unicode": unicode, "fast": fast}`,
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.Content)
-			require.NotNil(t, result.Content.ContentStr)
+			require.NotNil(t, result.ChatMessage.Content)
+			require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 			require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 			// Wrap returnValue in a map with "result" key for backward compatibility with verifyResult
@@ -1753,9 +1753,9 @@ result = {"count": 3}`,
 				require.NotNil(t, result)
 			} else {
 				// Should fail - check either bifrostErr or error in result
-				if bifrostErr == nil && result != nil && result.Content != nil && result.Content.ContentStr != nil {
+				if bifrostErr == nil && result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 					var execResult map[string]interface{}
-					err := json.Unmarshal([]byte(*result.Content.ContentStr), &execResult)
+					err := json.Unmarshal([]byte(*result.ChatMessage.Content.ContentStr), &execResult)
 					if err == nil {
 						_, hasError := execResult["error"]
 						assert.True(t, hasError, "Should have error in result")
@@ -1835,10 +1835,10 @@ func TestCodeMode_STDIO_ApprovedCallIgnoresAutoExecuteList(t *testing.T) {
 	result, bifrostErr := bf.ExecuteChatMCPTool(createTestContext(), &toolCall)
 	require.Nil(t, bifrostErr, "execution should succeed")
 	require.NotNil(t, result)
-	require.NotNil(t, result.Content)
-	require.NotNil(t, result.Content.ContentStr)
+	require.NotNil(t, result.ChatMessage.Content)
+	require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "approved call must not be denied by tools_to_auto_execute: %s", errorMsg)
 	echoed, ok := returnValue.(map[string]interface{})
 	require.True(t, ok, "result should be an object, got %T", returnValue)
@@ -1871,10 +1871,10 @@ func TestCodeMode_STDIO_PreHookRenameIsAuthorized(t *testing.T) {
 	result, bifrostErr := bf.ExecuteChatMCPTool(createTestContext(), &toolCall)
 	require.Nil(t, bifrostErr, "outer executeToolCode should complete and report the nested error")
 	require.NotNil(t, result)
-	require.NotNil(t, result.Content)
-	require.NotNil(t, result.Content.ContentStr)
+	require.NotNil(t, result.ChatMessage.Content)
+	require.NotNil(t, result.ChatMessage.Content.ContentStr)
 
-	_, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	_, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.True(t, hasError, "renamed call to a non-executable tool must be refused")
 	assert.Contains(t, errorMsg, "testToolsServer-calculator")
 	assert.Contains(t, errorMsg, "not in tools_to_execute")

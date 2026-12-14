@@ -90,12 +90,12 @@ func TestProtocol_BasicToolExecution(t *testing.T) {
 	result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
 	require.Nil(t, bifrostErr, "Echo tool should succeed")
 	require.NotNil(t, result, "Should have result")
-	assert.Equal(t, schemas.ChatMessageRoleTool, result.Role)
+	assert.Equal(t, schemas.ChatMessageRoleTool, result.ChatMessage.Role)
 
 	// Verify response
-	if result.Content != nil && result.Content.ContentStr != nil {
+	if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 		var echoResponse map[string]interface{}
-		err := json.Unmarshal([]byte(*result.Content.ContentStr), &echoResponse)
+		err := json.Unmarshal([]byte(*result.ChatMessage.Content.ContentStr), &echoResponse)
 		require.NoError(t, err, "Should parse JSON response")
 		assert.Equal(t, "Hello from protocol test", echoResponse["message"])
 	}
@@ -115,9 +115,9 @@ func TestProtocol_BasicToolExecution(t *testing.T) {
 	require.NotNil(t, result, "Should have result")
 
 	// Verify calculation
-	if result.Content != nil && result.Content.ContentStr != nil {
+	if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 		var calcResponse map[string]interface{}
-		err := json.Unmarshal([]byte(*result.Content.ContentStr), &calcResponse)
+		err := json.Unmarshal([]byte(*result.ChatMessage.Content.ContentStr), &calcResponse)
 		require.NoError(t, err, "Should parse JSON response")
 		assert.Equal(t, float64(100), calcResponse["result"])
 	}
@@ -178,9 +178,9 @@ func TestProtocol_ParallelExecution(t *testing.T) {
 			require.NotNil(t, result, "Should have result")
 
 			// Parse and verify response
-			if result.Content != nil && result.Content.ContentStr != nil {
+			if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 				var response map[string]interface{}
-				err := json.Unmarshal([]byte(*result.Content.ContentStr), &response)
+				err := json.Unmarshal([]byte(*result.ChatMessage.Content.ContentStr), &response)
 				require.NoError(t, err, "Should parse JSON response")
 
 				// Verify tool metadata (server returns unprefixed tool name in response)
@@ -236,8 +236,8 @@ func TestProtocol_ErrorHandling(t *testing.T) {
 		require.NotNil(t, result, "Should have result even for errors")
 
 		// Verify error content contains error information
-		if result.Content != nil && result.Content.ContentStr != nil {
-			assert.Contains(t, *result.Content.ContentStr, "error", "Should contain error message")
+		if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+			assert.Contains(t, *result.ChatMessage.Content.ContentStr, "error", "Should contain error message")
 		}
 	})
 
@@ -255,8 +255,8 @@ func TestProtocol_ErrorHandling(t *testing.T) {
 		require.NotNil(t, result, "Should have result")
 
 		// Verify error contains expected message
-		if result.Content != nil && result.Content.ContentStr != nil {
-			assert.Contains(t, *result.Content.ContentStr, "timeout", "Should mention timeout")
+		if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+			assert.Contains(t, *result.ChatMessage.Content.ContentStr, "timeout", "Should mention timeout")
 		}
 	})
 
@@ -276,9 +276,9 @@ func TestProtocol_ErrorHandling(t *testing.T) {
 		require.NotNil(t, result, "Should have result")
 
 		// Verify large payload was received
-		if result.Content != nil && result.Content.ContentStr != nil {
+		if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 			var response map[string]interface{}
-			err := json.Unmarshal([]byte(*result.Content.ContentStr), &response)
+			err := json.Unmarshal([]byte(*result.ChatMessage.Content.ContentStr), &response)
 			require.NoError(t, err, "Should parse large payload JSON")
 			assert.Equal(t, float64(100), response["size_kb"])
 			assert.NotEmpty(t, response["payload"], "Should have payload")
@@ -327,9 +327,9 @@ func TestProtocol_EdgeCases(t *testing.T) {
 		require.NotNil(t, result, "Should have result")
 
 		// Verify Unicode was preserved
-		if result.Content != nil && result.Content.ContentStr != nil {
+		if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 			var response map[string]interface{}
-			err := json.Unmarshal([]byte(*result.Content.ContentStr), &response)
+			err := json.Unmarshal([]byte(*result.ChatMessage.Content.ContentStr), &response)
 			require.NoError(t, err, "Should parse Unicode JSON")
 			unicodeText := response["unicode_text"].(string)
 			assert.Contains(t, unicodeText, "Ω", "Should contain Greek letters")
@@ -352,9 +352,9 @@ func TestProtocol_EdgeCases(t *testing.T) {
 		require.NotNil(t, result, "Should have result")
 
 		// Verify nested structure
-		if result.Content != nil && result.Content.ContentStr != nil {
+		if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 			var response map[string]interface{}
-			err := json.Unmarshal([]byte(*result.Content.ContentStr), &response)
+			err := json.Unmarshal([]byte(*result.ChatMessage.Content.ContentStr), &response)
 			require.NoError(t, err, "Should parse nested JSON")
 			assert.Equal(t, float64(15), response["depth"])
 			assert.NotNil(t, response["data"], "Should have nested data")
@@ -376,9 +376,9 @@ func TestProtocol_EdgeCases(t *testing.T) {
 		require.NotNil(t, result, "Should have result")
 
 		// Verify empty object
-		if result.Content != nil && result.Content.ContentStr != nil {
+		if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 			var response map[string]interface{}
-			err := json.Unmarshal([]byte(*result.Content.ContentStr), &response)
+			err := json.Unmarshal([]byte(*result.ChatMessage.Content.ContentStr), &response)
 			require.NoError(t, err, "Should parse empty response JSON")
 			assert.NotNil(t, response["data"], "Should have data field")
 		}
@@ -399,9 +399,9 @@ func TestProtocol_EdgeCases(t *testing.T) {
 		require.NotNil(t, result, "Should have result")
 
 		// Verify null fields are preserved
-		if result.Content != nil && result.Content.ContentStr != nil {
+		if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 			var response map[string]interface{}
-			err := json.Unmarshal([]byte(*result.Content.ContentStr), &response)
+			err := json.Unmarshal([]byte(*result.ChatMessage.Content.ContentStr), &response)
 			require.NoError(t, err, "Should parse null fields JSON")
 
 			// Check that null fields exist
@@ -430,9 +430,9 @@ func TestProtocol_EdgeCases(t *testing.T) {
 		require.NotNil(t, result, "Should have result")
 
 		// Verify special characters are properly escaped
-		if result.Content != nil && result.Content.ContentStr != nil {
+		if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 			var response map[string]interface{}
-			err := json.Unmarshal([]byte(*result.Content.ContentStr), &response)
+			err := json.Unmarshal([]byte(*result.ChatMessage.Content.ContentStr), &response)
 			require.NoError(t, err, "Should parse special chars JSON")
 			text := response["text"].(string)
 			assert.Contains(t, text, "quotes", "Should contain quotes text")
@@ -492,8 +492,8 @@ func TestProtocol_ToolCallIDPreservation(t *testing.T) {
 			require.NotNil(t, result, "Should have result")
 
 			// Verify tool call ID is preserved
-			if result.ToolCallID != nil {
-				assert.Equal(t, tc.callID, *result.ToolCallID, "Tool call ID should be preserved")
+			if result.ChatMessage.ToolCallID != nil {
+				assert.Equal(t, tc.callID, *result.ChatMessage.ToolCallID, "Tool call ID should be preserved")
 			}
 		})
 	}

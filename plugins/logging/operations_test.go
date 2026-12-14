@@ -2522,8 +2522,8 @@ func TestMCPConnectCallsAreNotLogged(t *testing.T) {
 		Function: schemas.ChatAssistantMessageToolCallFunction{Name: &name, Arguments: "{}"},
 	})
 	require.Nil(t, bErr)
-	require.NotNil(t, result.Content.ContentStr)
-	require.Contains(t, *result.Content.ContentStr, connectSignInLink, "the connect call answered with the sign-in link")
+	require.NotNil(t, result.ChatMessage.Content.ContentStr)
+	require.Contains(t, *result.ChatMessage.Content.ContentStr, connectSignInLink, "the connect call answered with the sign-in link")
 
 	// A connect call that fails, here for a request with no user or virtual key to connect.
 	anonymous := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)

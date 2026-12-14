@@ -918,9 +918,9 @@ func TestServerInstructions_DoNotDisturbToolDiscoveryOrExecution(t *testing.T) {
 	})
 	require.Nil(t, bifrostErr, "tool execution should succeed alongside instructions")
 	require.NotNil(t, result)
-	require.NotNil(t, result.Content)
-	require.NotNil(t, result.Content.ContentStr)
-	assert.Contains(t, *result.Content.ContentStr, "LOOPCHECK")
+	require.NotNil(t, result.ChatMessage.Content)
+	require.NotNil(t, result.ChatMessage.Content.ContentStr)
+	assert.Contains(t, *result.ChatMessage.Content.ContentStr, "LOOPCHECK")
 }
 
 // setUpstreamInstructions changes what the fixture's next handshake returns.

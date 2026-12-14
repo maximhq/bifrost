@@ -151,9 +151,9 @@ func TestToolExecution_ToolReturnsError(t *testing.T) {
 			// Should handle error gracefully
 			if bifrostErr != nil {
 				assert.Contains(t, bifrostErr.Error.Message, errMsg)
-			} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
+			} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 				// Error might be in result content
-				assert.Contains(t, *result.Content.ContentStr, errMsg)
+				assert.Contains(t, *result.ChatMessage.Content.ContentStr, errMsg)
 			}
 		})
 	}
@@ -176,8 +176,8 @@ func TestToolExecution_DivisionByZero(t *testing.T) {
 	// Should return error about division by zero
 	if bifrostErr != nil {
 		assert.Contains(t, strings.ToLower(bifrostErr.Error.Message), "zero")
-	} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
-		assert.Contains(t, strings.ToLower(*result.Content.ContentStr), "zero")
+	} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+		assert.Contains(t, strings.ToLower(*result.ChatMessage.Content.ContentStr), "zero")
 	}
 }
 
@@ -222,9 +222,9 @@ func TestToolExecution_MissingRequiredArguments(t *testing.T) {
 			// Should return error
 			if bifrostErr != nil {
 				t.Logf("Got expected error: %v", bifrostErr.Error.Message)
-			} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
+			} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 				// Error in result
-				t.Logf("Got error in result: %s", *result.Content.ContentStr)
+				t.Logf("Got error in result: %s", *result.ChatMessage.Content.ContentStr)
 			}
 		})
 	}
@@ -268,8 +268,8 @@ func TestToolExecution_WrongArgumentTypes(t *testing.T) {
 			// Should return error
 			if bifrostErr != nil {
 				t.Logf("Got expected error: %v", bifrostErr.Error.Message)
-			} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
-				t.Logf("Got error in result: %s", *result.Content.ContentStr)
+			} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+				t.Logf("Got error in result: %s", *result.ChatMessage.Content.ContentStr)
 			}
 		})
 	}
@@ -300,7 +300,7 @@ func TestToolExecution_NonExistentTool(t *testing.T) {
 	result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
 
 	// Should return error about tool not found
-	if bifrostErr == nil && (result == nil || result.Content == nil || result.Content.ContentStr == nil) {
+	if bifrostErr == nil && (result == nil || result.ChatMessage.Content == nil || result.ChatMessage.Content.ContentStr == nil) {
 		// No error and no result - tool wasn't found
 		t.Logf("Tool not found (as expected)")
 	} else if bifrostErr != nil {
@@ -308,11 +308,11 @@ func TestToolExecution_NonExistentTool(t *testing.T) {
 		errorMsg := strings.ToLower(bifrostErr.Error.Message)
 		assert.True(t, strings.Contains(errorMsg, "not found") || strings.Contains(errorMsg, "not available"),
 			"Error should mention 'not found' or 'not available': %s", bifrostErr.Error.Message)
-	} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
+	} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 		// Error in result content
-		resultStr := strings.ToLower(*result.Content.ContentStr)
+		resultStr := strings.ToLower(*result.ChatMessage.Content.ContentStr)
 		assert.True(t, strings.Contains(resultStr, "not found") || strings.Contains(resultStr, "not available"),
-			"Result should mention 'not found' or 'not available': %s", *result.Content.ContentStr)
+			"Result should mention 'not found' or 'not available': %s", *result.ChatMessage.Content.ContentStr)
 	}
 }
 
@@ -341,7 +341,7 @@ func TestToolExecution_ToolNotInExecuteList(t *testing.T) {
 	result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
 
 	// Should return error
-	if bifrostErr == nil && (result == nil || result.Content == nil || result.Content.ContentStr == nil) {
+	if bifrostErr == nil && (result == nil || result.ChatMessage.Content == nil || result.ChatMessage.Content.ContentStr == nil) {
 		// No error and no result - tool wasn't permitted
 		t.Logf("Tool not permitted (as expected)")
 	} else if bifrostErr != nil {
@@ -349,11 +349,11 @@ func TestToolExecution_ToolNotInExecuteList(t *testing.T) {
 		errorMsg := strings.ToLower(bifrostErr.Error.Message)
 		assert.True(t, strings.Contains(errorMsg, "not found") || strings.Contains(errorMsg, "not available") || strings.Contains(errorMsg, "not permitted"),
 			"Error should mention 'not found', 'not available', or 'not permitted': %s", bifrostErr.Error.Message)
-	} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
+	} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 		// Error in result content
-		resultStr := strings.ToLower(*result.Content.ContentStr)
+		resultStr := strings.ToLower(*result.ChatMessage.Content.ContentStr)
 		assert.True(t, strings.Contains(resultStr, "not found") || strings.Contains(resultStr, "not available") || strings.Contains(resultStr, "not permitted"),
-			"Result should mention 'not found', 'not available', or 'not permitted': %s", *result.Content.ContentStr)
+			"Result should mention 'not found', 'not available', or 'not permitted': %s", *result.ChatMessage.Content.ContentStr)
 	}
 }
 
@@ -390,8 +390,8 @@ func TestToolExecution_ErrorInBothFormats(t *testing.T) {
 		// Should handle error
 		if bifrostErr != nil {
 			assert.Contains(t, bifrostErr.Error.Message, errorMsg)
-		} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
-			assert.Contains(t, *result.Content.ContentStr, errorMsg)
+		} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+			assert.Contains(t, *result.ChatMessage.Content.ContentStr, errorMsg)
 		}
 	})
 
@@ -410,8 +410,8 @@ func TestToolExecution_ErrorInBothFormats(t *testing.T) {
 		// Should handle error
 		if bifrostErr != nil {
 			assert.Contains(t, bifrostErr.Error.Message, errorMsg)
-		} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
-			assert.Contains(t, *result.Content.ContentStr, errorMsg)
+		} else if result != nil && result.ResponsesMessage.Content != nil && result.ResponsesMessage.Content.ContentStr != nil {
+			assert.Contains(t, *result.ResponsesMessage.Content.ContentStr, errorMsg)
 		}
 	})
 }
@@ -519,9 +519,9 @@ func TestToolExecution_LargeErrorMessage(t *testing.T) {
 	if bifrostErr != nil {
 		assert.NotEmpty(t, bifrostErr.Error.Message)
 		t.Logf("Error message length: %d", len(bifrostErr.Error.Message))
-	} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
-		assert.NotEmpty(t, *result.Content.ContentStr)
-		t.Logf("Result content length: %d", len(*result.Content.ContentStr))
+	} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+		assert.NotEmpty(t, *result.ChatMessage.Content.ContentStr)
+		t.Logf("Result content length: %d", len(*result.ChatMessage.Content.ContentStr))
 	}
 }
 
@@ -560,8 +560,8 @@ func TestExecuteToolCode_SyntaxError(t *testing.T) {
 			// Should return error or error in result
 			if bifrostErr != nil {
 				t.Logf("Got expected error: %v", bifrostErr.Error.Message)
-			} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
-				returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+				returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 				// Syntax errors typically either:
 				// 1. Produce no return value (hasError=true), or
 				// 2. Return a string value if the code is valid but incomplete (like "return 'missing semicolon'")
@@ -614,8 +614,8 @@ func TestExecuteToolCode_RuntimeError(t *testing.T) {
 			// Should handle runtime error gracefully
 			if bifrostErr != nil {
 				t.Logf("Got bifrost error (expected): %v", bifrostErr.Error.Message)
-			} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
-				returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+				returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 				if hasError {
 					// Runtime error was caught and reported
 					t.Logf("Got expected runtime error: %s", errorMsg)

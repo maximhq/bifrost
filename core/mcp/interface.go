@@ -55,10 +55,11 @@ type MCPManagerInterface interface {
 	) (*schemas.BifrostResponsesResponse, *schemas.BifrostError)
 
 	// ExecuteChatTool / ExecuteResponsesTool run a single MCP tool call through the
-	// plugin gate and return the result in the appropriate API format. Bifrost's
-	// ExecuteChatMCPTool / ExecuteResponsesMCPTool delegate here.
-	ExecuteChatTool(ctx *schemas.BifrostContext, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError)
-	ExecuteResponsesTool(ctx *schemas.BifrostContext, toolCall *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError)
+	// plugin gate and return the gate's response, with the result in ChatMessage /
+	// ResponsesMessage. Bifrost's ExecuteChatMCPTool / ExecuteResponsesMCPTool
+	// delegate here.
+	ExecuteChatTool(ctx *schemas.BifrostContext, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError)
+	ExecuteResponsesTool(ctx *schemas.BifrostContext, toolCall *schemas.ResponsesToolMessage) (*schemas.BifrostMCPResponse, *schemas.BifrostError)
 
 	// GetInjectedTool resolves a provider-injected tool (ProviderConfig.InjectedTools)
 	// by client name and unprefixed tool name, bypassing tool filters. The tool is

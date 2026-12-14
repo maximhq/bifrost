@@ -49,7 +49,7 @@ func TestListToolFiles_ServerBinding(t *testing.T) {
 	require.NotNil(t, result)
 
 	// listToolFiles returns a text tree structure, not JSON
-	content := *result.Content.ContentStr
+	content := *result.ChatMessage.Content.ContentStr
 	assert.NotEmpty(t, content)
 
 	// Verify returns servers/<name>.pyi structure in tree format
@@ -94,7 +94,7 @@ func TestListToolFiles_ToolBinding(t *testing.T) {
 	require.NotNil(t, result)
 
 	// listToolFiles returns a text tree structure, not JSON
-	content := *result.Content.ContentStr
+	content := *result.ChatMessage.Content.ContentStr
 	assert.NotEmpty(t, content)
 	t.Logf("Files listed:\n%s", content)
 
@@ -140,7 +140,7 @@ func TestListToolFiles_WithFiltering(t *testing.T) {
 	require.NotNil(t, result)
 
 	// listToolFiles returns a text tree structure
-	content := *result.Content.ContentStr
+	content := *result.ChatMessage.Content.ContentStr
 	assert.NotEmpty(t, content)
 
 	// Should still list the server file (filtering applies to execution, not discovery)
@@ -188,7 +188,7 @@ func TestListToolFiles_MultipleServers(t *testing.T) {
 	require.NotNil(t, result)
 
 	// listToolFiles returns a text tree structure
-	content := *result.Content.ContentStr
+	content := *result.ChatMessage.Content.ContentStr
 	assert.NotEmpty(t, content)
 
 	// Verify files from both servers are listed in tree structure
@@ -235,7 +235,7 @@ func TestReadToolFile_Basic(t *testing.T) {
 	require.NotNil(t, readResult)
 
 	// readToolFile returns text content (Python stub definitions)
-	content := *readResult.Content.ContentStr
+	content := *readResult.ChatMessage.Content.ContentStr
 	assert.NotEmpty(t, content)
 
 	// Should contain Python stub declarations
@@ -283,7 +283,7 @@ func TestReadToolFile_WithFiltering(t *testing.T) {
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, readResult)
 
-	content := *readResult.Content.ContentStr
+	content := *readResult.ChatMessage.Content.ContentStr
 	// Content should show Python stub definitions, filtering is applied at execution time
 	assert.NotEmpty(t, content, "should have readable file content")
 	t.Logf("Read file content length: %d", len(content))
@@ -328,7 +328,7 @@ func TestReadToolFile_NotFound(t *testing.T) {
 		t.Log("✓ Error returned for non-existent file")
 	} else {
 		require.NotNil(t, result)
-		content := *result.Content.ContentStr
+		content := *result.ChatMessage.Content.ContentStr
 		// The tool may return an error message instead of empty content
 		// Check that the content indicates the file was not found
 		assert.True(t,
@@ -373,7 +373,7 @@ func TestReadToolFile_TypescriptDefinitions(t *testing.T) {
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, readResult)
 
-	content := *readResult.Content.ContentStr
+	content := *readResult.ChatMessage.Content.ContentStr
 	assert.NotEmpty(t, content)
 
 	// Verify Python stub is well-formed
@@ -444,7 +444,7 @@ result = {
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	resultObj, ok := returnValue.(map[string]interface{})
@@ -498,7 +498,7 @@ result = {
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	resultObj, ok := returnValue.(map[string]interface{})
@@ -549,11 +549,11 @@ func TestCodeModeFiles_ChatFormat(t *testing.T) {
 	require.NotNil(t, result)
 
 	// Verify Chat format response
-	assert.Equal(t, schemas.ChatMessageRoleTool, result.Role)
-	assert.Equal(t, "call-chat-list", *result.ToolCallID)
+	assert.Equal(t, schemas.ChatMessageRoleTool, result.ChatMessage.Role)
+	assert.Equal(t, "call-chat-list", *result.ChatMessage.ToolCallID)
 
 	// Response is a text tree structure, not JSON
-	content := *result.Content.ContentStr
+	content := *result.ChatMessage.Content.ContentStr
 	assert.NotEmpty(t, content)
 	assert.Contains(t, content, "servers/", "response should contain servers directory structure")
 }
@@ -590,10 +590,10 @@ func TestCodeModeFiles_ResponsesFormat(t *testing.T) {
 	result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &listCall)
 	require.Nil(t, bifrostErr, "listToolFiles should not error")
 	require.NotNil(t, result, "result should not be nil")
-	require.NotNil(t, result.Content, "result.Content should not be nil")
+	require.NotNil(t, result.ChatMessage.Content, "result.Content should not be nil")
 
 	// Verify we got a response
-	content := *result.Content.ContentStr
+	content := *result.ChatMessage.Content.ContentStr
 	assert.NotEmpty(t, content, "response should not be empty")
 	assert.Contains(t, content, "servers/", "response should contain servers directory structure")
 	t.Logf("Listed files:\n%s", content)
@@ -636,9 +636,9 @@ func TestCodeModeFiles_FullWorkflow(t *testing.T) {
 	listResult, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &listCall)
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, listResult)
-	require.NotNil(t, listResult.Content)
+	require.NotNil(t, listResult.ChatMessage.Content)
 
-	treeOutput := *listResult.Content.ContentStr
+	treeOutput := *listResult.ChatMessage.Content.ContentStr
 	assert.NotEmpty(t, treeOutput, "listToolFiles should return a non-empty tree structure")
 	assert.Contains(t, treeOutput, "servers/", "tree output should contain servers directory")
 	t.Logf("Step 1: Listed available files:\n%s", treeOutput)
@@ -657,9 +657,9 @@ func TestCodeModeFiles_FullWorkflow(t *testing.T) {
 	readResult, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &readCall)
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, readResult)
-	require.NotNil(t, readResult.Content)
+	require.NotNil(t, readResult.ChatMessage.Content)
 
-	fileContent := *readResult.Content.ContentStr
+	fileContent := *readResult.ChatMessage.Content.ContentStr
 	assert.NotEmpty(t, fileContent, "readToolFile should return file content")
 	t.Logf("Step 2: Read file content (%d chars)", len(fileContent))
 
@@ -682,7 +682,7 @@ result = {"completed": True, "servers": ["TestCodeModeServer"], "methodCount": l
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, execResult)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *execResult.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *execResult.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	resultObj, ok := returnValue.(map[string]interface{})

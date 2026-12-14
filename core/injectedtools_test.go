@@ -519,12 +519,12 @@ func (s *scriptedChatTurns) dispatch(req *schemas.BifrostChatRequest) (*schemas.
 	return resp, nil
 }
 
-func searchResult(call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+func searchResult(call schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost) {
 	return &schemas.ChatMessage{
 		Role:            schemas.ChatMessageRoleTool,
 		Content:         &schemas.ChatMessageContent{ContentStr: schemas.Ptr("results for " + *call.ID)},
 		ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: call.ID},
-	}
+	}, nil
 }
 
 func TestRunInjectedChatLoop_ExecutesInjectedCallsAndReturnsFinalAnswer(t *testing.T) {
@@ -534,7 +534,7 @@ func TestRunInjectedChatLoop_ExecutesInjectedCallsAndReturnsFinalAnswer(t *testi
 		chatTurnResponse("It is sunny.", "stop", 20),
 	}}
 	var executed []string
-	exec := func(call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+	exec := func(call schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost) {
 		executed = append(executed, *call.ID)
 		return searchResult(call)
 	}
@@ -894,8 +894,73 @@ func TestRunInjectedLoops_CancelledTurnKeepsEstimationWhenBillingEarlierTurns(t 
 
 	// A first-turn cancel has no earlier turn to add: the estimate passes through untouched.
 	lone := cancelled()
-	billEarlierTurns(lone, nil)
+	billEarlierTurns(lone, nil, nil)
 	assertEstimated(t, lone, 20)
+}
+
+// pricedSearchResult answers like searchResult, priced at the tool price 0.002 except for a
+// call whose ID is "free".
+func pricedSearchResult(call schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost) {
+	msg, _ := searchResult(call)
+	if *call.ID == "free" {
+		return msg, nil
+	}
+	return msg, &schemas.BifrostCost{AdditionalCost: 0.002, AdditionalCostDetails: &schemas.AdditionalCostDetails{MCPCost: 0.002}, TotalCost: 0.002}
+}
+
+// The loops return the cost of every injected call they ran in InjectedToolCost, summed over
+// the parallel calls of a turn and over turns; a call without a cost adds nothing. A turn that
+// fails after calls ran carries their cost on its error, as it carries the earlier turns' usage.
+func TestRunInjectedLoops_CarryInjectedToolCost(t *testing.T) {
+	set := testInjectedSet(t)
+	assertToolCost := func(t *testing.T, got *schemas.BifrostCost, want float64) {
+		t.Helper()
+		require.NotNil(t, got)
+		assert.InDelta(t, want, got.TotalCost, 1e-12)
+		require.NotNil(t, got.AdditionalCostDetails)
+		assert.InDelta(t, want, got.AdditionalCostDetails.MCPCost, 1e-12)
+	}
+
+	chat := &scriptedChatTurns{responses: []*schemas.BifrostChatResponse{
+		chatTurnResponse("", "tool_calls", 10, chatToolCall("c1", "web_search"), chatToolCall("c2", "web_search")),
+		chatTurnResponse("", "tool_calls", 10, chatToolCall("c3", "web_search"), chatToolCall("free", "web_search")),
+		chatTurnResponse("done", "stop", 10),
+	}}
+	resp, err := runInjectedChatLoop(&schemas.BifrostChatRequest{Model: "m"}, set, chat.dispatch, pricedSearchResult)
+	require.Nil(t, err)
+	assertToolCost(t, resp.ExtraFields.InjectedToolCost, 0.006)
+
+	unpriced := &scriptedChatTurns{responses: []*schemas.BifrostChatResponse{
+		chatTurnResponse("", "tool_calls", 10, chatToolCall("c1", "web_search")),
+		chatTurnResponse("done", "stop", 10),
+	}}
+	resp, err = runInjectedChatLoop(&schemas.BifrostChatRequest{Model: "m"}, set, unpriced.dispatch, searchResult)
+	require.Nil(t, err)
+	assert.Nil(t, resp.ExtraFields.InjectedToolCost, "calls without a cost leave none")
+
+	rcalls := 0
+	responsesDispatch := func(*schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+		rcalls++
+		if rcalls == 1 {
+			return &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{responsesFunctionCall("c1", "web_search"), responsesFunctionCall("c2", "web_search")}}, nil
+		}
+		return &schemas.BifrostResponsesResponse{}, nil
+	}
+	rresp, err := runInjectedResponsesLoop(&schemas.BifrostResponsesRequest{Model: "m"}, set, responsesDispatch, pricedSearchResult)
+	require.Nil(t, err)
+	assertToolCost(t, rresp.ExtraFields.InjectedToolCost, 0.004)
+
+	failing := 0
+	failingDispatch := func(*schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+		failing++
+		if failing == 1 {
+			return chatTurnResponse("", "tool_calls", 10, chatToolCall("c1", "web_search")), nil
+		}
+		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "upstream failed"}}
+	}
+	_, err = runInjectedChatLoop(&schemas.BifrostChatRequest{Model: "m"}, set, failingDispatch, pricedSearchResult)
+	require.NotNil(t, err)
+	assertToolCost(t, err.ExtraFields.InjectedToolCost, 0.002)
 }
 
 // The last upstream reply's raw bytes stay on the assembled response: logging
@@ -1095,8 +1160,8 @@ func TestRunInjectedResponsesLoop_GatewayToolSearchLoadsTools(t *testing.T) {
 			return &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{call("call_s1", "bifrost_tool_search", `{"query":"weather"}`)}}, nil
 		}
 		return &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{call("call_w1", "get_weather", `{"city":"Tokyo"}`)}}, nil
-	}, func(c schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
-		return set.search.Execute(c)
+	}, func(c schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost) {
+		return set.search.Execute(c), nil
 	})
 	require.Nil(t, bifrostErr)
 	require.Len(t, turns, 2)
@@ -1144,8 +1209,8 @@ func TestRunInjectedResponsesLoop_GatewayToolSearchLastTurnCannotSearch(t *testi
 			return &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{call(fmt.Sprintf("call_s%d", len(turns)), toolsearch.ToolName, `{"query":"weather"}`)}}, nil
 		}
 		return &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{call("call_w1", "get_weather", `{"city":"Tokyo"}`)}}, nil
-	}, func(c schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
-		return set.search.Execute(c)
+	}, func(c schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost) {
+		return set.search.Execute(c), nil
 	})
 	require.Nil(t, bifrostErr)
 	require.Len(t, turns, 3)
@@ -1272,8 +1337,8 @@ func TestRunInjectedResponsesLoop_GatewayToolSearchSingleTurnCannotSearch(t *tes
 			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
 			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_1"), Name: schemas.Ptr(name), Arguments: schemas.Ptr(args)},
 		}}}, nil
-	}, func(c schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
-		return set.search.Execute(c)
+	}, func(c schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost) {
+		return set.search.Execute(c), nil
 	})
 	require.Nil(t, bifrostErr)
 	require.Len(t, turns, 1)
@@ -1407,8 +1472,8 @@ func TestGatewayToolSearch_AdditionalToolsDeferredNamespaceOnVertex(t *testing.T
 			Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
 			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("done")},
 		}}}, nil
-	}, func(c schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
-		return set.search.Execute(c)
+	}, func(c schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost) {
+		return set.search.Execute(c), nil
 	})
 	require.Nil(t, bifrostErr)
 	require.Len(t, declared, 2)

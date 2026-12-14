@@ -212,10 +212,11 @@ func main() {
                 continue
             }
 
-            if toolResult.Content.ContentStr != nil { // nil when the tool returned images, audio or files
-                fmt.Printf("Tool result: %s\n", *toolResult.Content.ContentStr)
+            toolMessage := toolResult.ChatMessage
+            if toolMessage.Content != nil && toolMessage.Content.ContentStr != nil { // ContentStr is nil when the tool returned images, audio or files
+                fmt.Printf("Tool result: %s\n", *toolMessage.Content.ContentStr)
             }
-            history = append(history, *toolResult)
+            history = append(history, *toolMessage)
         }
     }
 
@@ -343,7 +344,7 @@ for _, toolCall := range *response.Choices[0].Message.ToolCalls {
         // Handle error
         continue
     }
-    history = append(history, *result)
+    history = append(history, *result.ChatMessage)
 }
 ```
 
@@ -361,7 +362,7 @@ for i, toolCall := range toolCalls {
         defer wg.Done()
         result, err := client.ExecuteChatMCPTool(ctx, tc)
         if err == nil {
-            results[idx] = result
+            results[idx] = result.ChatMessage
         }
     }(i, toolCall)
 }
@@ -442,11 +443,13 @@ Tool execution responses are designed to be directly appended to your conversati
 // Tool result is already in the correct format
 toolResult, _ := client.ExecuteChatMCPTool(ctx, toolCall)
 
-// Just append it directly
-history = append(history, *toolResult)
+// Just append its message directly
+history = append(history, *toolResult.ChatMessage)
 ```
 
-The response includes:
+`ExecuteChatMCPTool` returns a `*schemas.BifrostMCPResponse`: the tool message is in `ChatMessage` (`ResponsesMessage` for `ExecuteResponsesMCPTool`), and `ExtraFields` names the client and tool and the call's latency.
+
+The message includes:
 - Correct `role` field (`"tool"`)
 - Matching `tool_call_id` for correlation
 - Properly formatted `content`

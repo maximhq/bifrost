@@ -52,14 +52,14 @@ func TestIntegration_FullChatWorkflow(t *testing.T) {
 	echoResult, echoErr := bifrost.ExecuteChatMCPTool(ctx, &echoCall)
 	require.Nil(t, echoErr, "echo tool should execute successfully")
 	require.NotNil(t, echoResult, "echo tool should return result")
-	assert.Equal(t, schemas.ChatMessageRoleTool, echoResult.Role)
+	assert.Equal(t, schemas.ChatMessageRoleTool, echoResult.ChatMessage.Role)
 
 	// Execute calculator tool
 	calcCall := GetSampleCalculatorToolCall("call-2", "add", 10.0, 20.0)
 	calcResult, calcErr := bifrost.ExecuteChatMCPTool(ctx, &calcCall)
 	require.Nil(t, calcErr, "calculator tool should execute successfully")
 	require.NotNil(t, calcResult, "calculator tool should return result")
-	assert.Equal(t, schemas.ChatMessageRoleTool, calcResult.Role)
+	assert.Equal(t, schemas.ChatMessageRoleTool, calcResult.ChatMessage.Role)
 
 	// 4. Verify complete workflow
 	clients := manager.GetClients()
@@ -114,7 +114,7 @@ func TestIntegration_FullResponsesWorkflow(t *testing.T) {
 	echoResult, echoErr := bifrost.ExecuteResponsesMCPTool(ctx, echoToolCall.ResponsesToolMessage)
 	require.Nil(t, echoErr, "echo tool should execute successfully")
 	require.NotNil(t, echoResult, "echo tool should return result")
-	assert.Equal(t, schemas.ResponsesMessageTypeFunctionCallOutput, *echoResult.Type)
+	assert.Equal(t, schemas.ResponsesMessageTypeFunctionCallOutput, *echoResult.ResponsesMessage.Type)
 
 	// Execute calculator tool (Responses format)
 	calcToolCall := GetSampleResponsesToolCallMessage("call-2", "bifrostInternal-calculator", map[string]interface{}{
@@ -125,7 +125,7 @@ func TestIntegration_FullResponsesWorkflow(t *testing.T) {
 	calcResult, calcErr := bifrost.ExecuteResponsesMCPTool(ctx, calcToolCall.ResponsesToolMessage)
 	require.Nil(t, calcErr, "calculator tool should execute successfully")
 	require.NotNil(t, calcResult, "calculator tool should return result")
-	assert.Equal(t, schemas.ResponsesMessageTypeFunctionCallOutput, *calcResult.Type)
+	assert.Equal(t, schemas.ResponsesMessageTypeFunctionCallOutput, *calcResult.ResponsesMessage.Type)
 
 	// 3. Verify workflow
 	clients := manager.GetClients()
@@ -539,7 +539,7 @@ func TestIntegration_PartialFailure(t *testing.T) {
 	ctx := createTestContext()
 
 	// Store results
-	results := make([]*schemas.ChatMessage, 3)
+	results := make([]*schemas.BifrostMCPResponse, 3)
 	errors := make([]*schemas.BifrostError, 3)
 
 	// Tool 1: Echo (should succeed)
@@ -564,7 +564,7 @@ func TestIntegration_PartialFailure(t *testing.T) {
 	// Verify 1st tool result is preserved
 	require.Nil(t, errors[0], "first tool should succeed")
 	require.NotNil(t, results[0], "first tool should have result")
-	assert.Equal(t, schemas.ChatMessageRoleTool, results[0].Role)
+	assert.Equal(t, schemas.ChatMessageRoleTool, results[0].ChatMessage.Role)
 
 	// Verify 2nd tool completed (error may be in result or in error object)
 	if errors[1] != nil {

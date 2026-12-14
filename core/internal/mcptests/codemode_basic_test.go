@@ -102,7 +102,7 @@ result = {
 	require.NotNil(t, result, "should return result")
 
 	// Parse the code mode response
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 	require.NotNil(t, returnValue, "should have return value")
 
@@ -144,12 +144,58 @@ func TestCodeMode_NestedToolWaitCountsAsUpstream(t *testing.T) {
 	result, bifrostErr := client.ExecuteChatMCPTool(ctx, &toolCall)
 	require.Nil(t, bifrostErr, "code mode execution failed")
 	require.NotNil(t, result)
-	_, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	_, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "code mode script failed: %s", errorMsg)
 
 	upstream, ok := schemas.GetUpstreamLatency(ctx)
 	require.True(t, ok, "no upstream accumulator on the context")
 	assert.GreaterOrEqual(t, upstream, 2*toolDelay, "upstream = %v, want >= %v: the nested tool waits were reported as Bifrost overhead", upstream, 2*toolDelay)
+}
+
+// With send-back cost on, executeToolCode returns the total of the priced tools its code called:
+// each nested call is priced at the plugin gate, Starlark adds those prices up, and the total is
+// attached to executeToolCode's result after the gate. Unpriced calls add nothing; off, no cost.
+func TestCodeMode_ExecuteToolCodeCarriesNestedToolCosts(t *testing.T) {
+	t.Parallel()
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("send back cost %v", enabled), func(t *testing.T) {
+			manager := newTestManager(t, schemas.MCPConfig{
+				PluginPipelineProvider: func() interface{} { return &noopPluginPipeline{} },
+				ReleasePluginPipeline:  func(interface{}) {},
+				ResponseCostEnabled:    func(*schemas.BifrostContext) bool { return enabled },
+			}, newTestAccount())
+			require.NoError(t, RegisterEchoTool(manager))
+			free := schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{
+				Name:       "free",
+				Parameters: &schemas.ToolFunctionParameters{Type: "object"},
+			}}
+			require.NoError(t, manager.RegisterTool("free", "Answers without a price", func(any) (string, error) {
+				return "free", nil
+			}, free))
+			require.NoError(t, editInternalClient(manager, func(config *schemas.MCPClientConfig) {
+				config.IsCodeModeClient = true
+				config.ToolsToExecute = []string{"*"}
+				config.ToolPricing = map[string]float64{"echo": 0.002}
+			}))
+
+			toolCall := CreateExecuteToolCodeCall("call-nested-cost", "a = bifrostInternal.echo(message=\"a\")\nb = bifrostInternal.echo(message=\"b\")\nc = bifrostInternal.free()\nresult = [a, b, c]")
+			result, bifrostErr := manager.ExecuteChatTool(createTestContext(), &toolCall)
+			require.Nil(t, bifrostErr, "code mode execution failed")
+			require.NotNil(t, result)
+			_, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
+			require.False(t, hasError, "code mode script failed: %s", errorMsg)
+
+			cost := result.ExtraFields.Cost
+			if !enabled {
+				assert.Nil(t, cost)
+				return
+			}
+			require.NotNil(t, cost, "executeToolCode carries its nested calls' total")
+			assert.InDelta(t, 0.004, cost.TotalCost, 1e-12)
+			require.NotNil(t, cost.AdditionalCostDetails)
+			assert.InDelta(t, 0.004, cost.AdditionalCostDetails.MCPCost, 1e-12)
+		})
+	}
 }
 
 // TestCodeMode_MultiServer_ParallelExecution tests parallel execution across multiple servers
@@ -212,7 +258,7 @@ result = {
 	require.NotNil(t, result)
 
 	// Parse the code mode response
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 	require.NotNil(t, returnValue, "should have return value")
 
@@ -292,7 +338,7 @@ result = {
 	require.NotNil(t, result)
 
 	// Parse result
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	returnObj, ok := returnValue.(map[string]interface{})
@@ -380,7 +426,7 @@ result = main()
 	require.NotNil(t, result)
 
 	// Parse result
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	returnObj, ok := returnValue.(map[string]interface{})
@@ -489,7 +535,7 @@ result = main()
 	require.NotNil(t, result)
 
 	// Parse result
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	returnObj, ok := returnValue.(map[string]interface{})
@@ -594,7 +640,7 @@ result = main()
 	require.NotNil(t, result)
 
 	// Parse result
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	returnObj, ok := returnValue.(map[string]interface{})
@@ -654,9 +700,9 @@ func TestCodeMode_LimitsFromConfig(t *testing.T) {
 		msg, bifrostErr := b.ExecuteChatMCPTool(createTestContext(), &call)
 		require.Nil(t, bifrostErr)
 		require.NotNil(t, msg)
-		require.NotNil(t, msg.Content)
-		require.NotNil(t, msg.Content.ContentStr)
-		return *msg.Content.ContentStr
+		require.NotNil(t, msg.ChatMessage.Content)
+		require.NotNil(t, msg.ChatMessage.Content.ContentStr)
+		return *msg.ChatMessage.Content.ContentStr
 	}
 
 	assert.Contains(t, execute(), "source limit", "startup limits must apply")

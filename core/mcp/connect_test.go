@@ -270,8 +270,8 @@ func TestConnect_WithoutACredentialReturnsTheSignInLinkAsAResult(t *testing.T) {
 	result, bErr := m.ExecuteChatTool(userContext("alice"), connectToolCall("notes-connect"))
 	require.Nil(t, bErr, "the sign-in link is a result the model relays, not an error that stops the request")
 	require.NotNil(t, result)
-	assert.Equal(t, connectSignInMessage, *result.Content.ContentStr)
-	assert.Nil(t, result.ChatToolMessage.IsError)
+	assert.Equal(t, connectSignInMessage, *result.ChatMessage.Content.ContentStr)
+	assert.Nil(t, result.ChatMessage.ChatToolMessage.IsError)
 	assert.Nil(t, perUser.GetDiscovery(userContext("alice"), notes))
 	assert.Empty(t, rec.headerValues("Authorization"), "nothing is dialed without a credential")
 }
@@ -283,7 +283,7 @@ func TestConnect_WithACredentialStoresTheCallersDiscovery(t *testing.T) {
 
 	result, bErr := m.ExecuteChatTool(userContext("alice"), connectToolCall("notes-connect"))
 	require.Nil(t, bErr)
-	assert.Equal(t, "Connected to notes: 2 tools are available from your next turn.", *result.Content.ContentStr)
+	assert.Equal(t, "Connected to notes: 2 tools are available from your next turn.", *result.ChatMessage.Content.ContentStr)
 
 	discovery := perUser.GetDiscovery(userContext("alice"), notes)
 	require.NotNil(t, discovery, "the discovery is stored under the caller whose credential made it")
@@ -324,7 +324,7 @@ func TestConnect_WhenAlreadyConnectedSaysSo(t *testing.T) {
 
 	result, bErr := m.ExecuteChatTool(userContext("alice"), connectToolCall("notes-connect"))
 	require.Nil(t, bErr)
-	assert.Equal(t, "Already connected to notes; its tools are in your tool list.", *result.Content.ContentStr)
+	assert.Equal(t, "Already connected to notes; its tools are in your tool list.", *result.ChatMessage.Content.ContentStr)
 	assert.Empty(t, rec.headerValues("Authorization"))
 	assert.Zero(t, creds.callCount())
 }
@@ -336,12 +336,12 @@ func TestConnect_NameGoesToAnUpstreamConnectToolOnceDiscovered(t *testing.T) {
 
 	first, bErr := m.ExecuteChatTool(userContext("alice"), connectToolCall("notes-connect"))
 	require.Nil(t, bErr)
-	require.Equal(t, "Connected to notes: 1 tools are available from your next turn.", *first.Content.ContentStr)
+	require.Equal(t, "Connected to notes: 1 tools are available from your next turn.", *first.ChatMessage.Content.ContentStr)
 	assert.Nil(t, m.ConnectToolClient(userContext("alice"), "notes-connect"))
 
 	second, bErr := m.ExecuteChatTool(userContext("alice"), connectToolCall("notes-connect"))
 	require.Nil(t, bErr)
-	assert.Equal(t, "upstream connect", *second.Content.ContentStr, "the upstream's own connect tool owns the name once the caller has it")
+	assert.Equal(t, "upstream connect", *second.ChatMessage.Content.ContentStr, "the upstream's own connect tool owns the name once the caller has it")
 }
 
 // An operator can inject a caller's upstream tool that happens to be named connect. It is the
@@ -361,7 +361,7 @@ func TestConnect_AnInjectedUpstreamConnectToolKeepsItsInjectedMark(t *testing.T)
 	if bErr != nil {
 		t.Fatalf("an injected tool runs past the request's tool filters, got: %s", bErr.GetErrorString())
 	}
-	assert.Equal(t, "upstream connect", *result.Content.ContentStr)
+	assert.Equal(t, "upstream connect", *result.ChatMessage.Content.ContentStr)
 }
 
 func TestConnect_WithoutAUserOrVirtualKeyIsAToolError(t *testing.T) {
@@ -445,7 +445,7 @@ func TestConnect_NameGoesToAnUpstreamConnectToolWhenAPolicyPluginNamesTheCaller(
 
 	result, bErr := m.ExecuteChatTool(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), connectToolCall("notes-connect"))
 	require.Nil(t, bErr)
-	assert.Equal(t, "upstream connect", *result.Content.ContentStr)
+	assert.Equal(t, "upstream connect", *result.ChatMessage.Content.ContentStr)
 	assert.False(t, pipeline.marked["notes-connect"], "the plugin authorizes the upstream tool by its own permit, not as a connect")
 }
 
@@ -461,7 +461,7 @@ func TestConnect_IsBifrostsWhenAPolicyPluginNamesACallerWithoutADiscovery(t *tes
 
 	result, bErr := m.ExecuteChatTool(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), connectToolCall("notes-connect"))
 	require.Nil(t, bErr)
-	assert.Equal(t, "Connected to notes: 1 tools are available from your next turn.", *result.Content.ContentStr)
+	assert.Equal(t, "Connected to notes: 1 tools are available from your next turn.", *result.ChatMessage.Content.ContentStr)
 	assert.True(t, pipeline.marked["notes-connect"])
 	assert.NotNil(t, perUser.GetDiscovery(userContext("alice"), notes))
 }
@@ -515,7 +515,7 @@ func TestPerUserTools_WaitForTheClientsAdminVerification(t *testing.T) {
 	assert.Contains(t, toolNames(m.GetAvailableTools(userContext("alice"))), "notes-search")
 	result, bErr := m.ExecuteChatTool(userContext("alice"), connectToolCall("notes-search"))
 	require.Nil(t, bErr)
-	assert.Equal(t, "upstream search", *result.Content.ContentStr)
+	assert.Equal(t, "upstream search", *result.ChatMessage.Content.ContentStr)
 }
 
 func TestPerUserResourcesAndPrompts_WaitForTheClientsAdminVerification(t *testing.T) {

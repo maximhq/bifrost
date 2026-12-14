@@ -29,8 +29,10 @@ type CodeMode interface {
 	GetTools() []schemas.ChatTool
 
 	// ExecuteTool handles a code mode tool call by name.
-	// Returns the response message and any error that occurred.
-	ExecuteTool(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error)
+	// Returns the response message, the send-back cost the plugin gate returned for the tool
+	// calls an executeToolCode run made (nil for the other tools, or when none was priced),
+	// and any error that occurred.
+	ExecuteTool(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost, error)
 
 	// IsCodeModeTool returns true if the given tool name is a code mode tool.
 	IsCodeModeTool(toolName string) bool

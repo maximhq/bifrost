@@ -97,7 +97,7 @@ result = main()
 	require.NotNil(t, result, "should return result")
 
 	// Extract return value from formatted response
-	returnValue, err := extractReturnValue(*result.Content.ContentStr)
+	returnValue, err := extractReturnValue(*result.ChatMessage.Content.ContentStr)
 	require.NoError(t, err, "should extract return value")
 
 	returnObj, ok := returnValue.(map[string]interface{})
@@ -224,10 +224,10 @@ result = main()
 	require.NotNil(t, result)
 
 	// Debug: Log the actual content
-	t.Logf("Raw content: %s", *result.Content.ContentStr)
+	t.Logf("Raw content: %s", *result.ChatMessage.Content.ContentStr)
 
 	// Extract return value from formatted response
-	returnValue, err := extractReturnValue(*result.Content.ContentStr)
+	returnValue, err := extractReturnValue(*result.ChatMessage.Content.ContentStr)
 	require.NoError(t, err)
 
 	resultsArray, ok := returnValue.([]interface{})

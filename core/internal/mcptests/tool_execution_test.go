@@ -45,10 +45,10 @@ func TestDirectToolExecution_ChatFormat(t *testing.T) {
 	require.NotNil(t, result, "should have result")
 
 	// Verify response format
-	assert.Equal(t, schemas.ChatMessageRoleTool, result.Role)
-	assert.NotNil(t, result.Content)
-	if result.Content.ContentStr != nil {
-		assert.Contains(t, *result.Content.ContentStr, "Hello, World!")
+	assert.Equal(t, schemas.ChatMessageRoleTool, result.ChatMessage.Role)
+	assert.NotNil(t, result.ChatMessage.Content)
+	if result.ChatMessage.Content.ContentStr != nil {
+		assert.Contains(t, *result.ChatMessage.Content.ContentStr, "Hello, World!")
 	}
 }
 
@@ -75,10 +75,10 @@ func TestDirectToolExecution_ResponsesFormat(t *testing.T) {
 	require.NotNil(t, result, "should have result")
 
 	// Verify response format
-	assert.Equal(t, schemas.ResponsesMessageTypeFunctionCallOutput, *result.Type)
-	assert.NotNil(t, result.ResponsesToolMessage)
-	if result.ResponsesToolMessage.Output != nil && result.ResponsesToolMessage.Output.ResponsesToolCallOutputStr != nil {
-		assert.Contains(t, *result.ResponsesToolMessage.Output.ResponsesToolCallOutputStr, "Hello, Responses!")
+	assert.Equal(t, schemas.ResponsesMessageTypeFunctionCallOutput, *result.ResponsesMessage.Type)
+	assert.NotNil(t, result.ResponsesMessage.ResponsesToolMessage)
+	if result.ResponsesMessage.ResponsesToolMessage.Output != nil && result.ResponsesMessage.ResponsesToolMessage.Output.ResponsesToolCallOutputStr != nil {
+		assert.Contains(t, *result.ResponsesMessage.ResponsesToolMessage.Output.ResponsesToolCallOutputStr, "Hello, Responses!")
 	}
 }
 
@@ -118,8 +118,8 @@ func TestToolExecutionWithArguments(t *testing.T) {
 			require.Nil(t, bifrostErr, "calculator execution should succeed")
 			require.NotNil(t, result, "should have result")
 
-			if result.Content != nil && result.Content.ContentStr != nil {
-				assert.Contains(t, *result.Content.ContentStr, tc.expected)
+			if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+				assert.Contains(t, *result.ChatMessage.Content.ContentStr, tc.expected)
 			}
 		})
 	}
@@ -288,9 +288,9 @@ func TestToolExecutionReturnsError(t *testing.T) {
 	if bifrostErr != nil && bifrostErr.Error != nil {
 		assert.Contains(t, bifrostErr.Error.Message, errorMessage)
 		t.Logf("✅ Error properly propagated: %v", bifrostErr.Error.Message)
-	} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
+	} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 		// Error might be in result content
-		assert.Contains(t, *result.Content.ContentStr, errorMessage)
+		assert.Contains(t, *result.ChatMessage.Content.ContentStr, errorMessage)
 		t.Logf("✅ Error in result content")
 	}
 }
@@ -494,8 +494,8 @@ func TestToolExecutionPreservesCallID(t *testing.T) {
 	chatResult, chatErr := bifrost.ExecuteChatMCPTool(ctx, &chatToolCall)
 
 	require.Nil(t, chatErr, "Chat tool execution should succeed")
-	if chatResult.ChatToolMessage != nil && chatResult.ChatToolMessage.ToolCallID != nil {
-		assert.Equal(t, expectedCallID, *chatResult.ChatToolMessage.ToolCallID)
+	if chatResult.ChatMessage.ChatToolMessage != nil && chatResult.ChatMessage.ChatToolMessage.ToolCallID != nil {
+		assert.Equal(t, expectedCallID, *chatResult.ChatMessage.ChatToolMessage.ToolCallID)
 	}
 
 	// Test Responses format
@@ -504,8 +504,8 @@ func TestToolExecutionPreservesCallID(t *testing.T) {
 	responsesResult, responsesErr := bifrost.ExecuteResponsesMCPTool(ctx, &responsesToolCall)
 
 	require.Nil(t, responsesErr, "Responses tool execution should succeed")
-	if responsesResult.ResponsesToolMessage != nil && responsesResult.ResponsesToolMessage.CallID != nil {
-		assert.Equal(t, expectedCallID, *responsesResult.ResponsesToolMessage.CallID)
+	if responsesResult.ResponsesMessage.ResponsesToolMessage != nil && responsesResult.ResponsesMessage.ResponsesToolMessage.CallID != nil {
+		assert.Equal(t, expectedCallID, *responsesResult.ResponsesMessage.ResponsesToolMessage.CallID)
 	}
 }
 
@@ -696,9 +696,10 @@ func chatCompletionJSON(content string, finish string, toolCall string) string {
 // injectedToolsAccount serves one OpenAI provider pointed at a fake server, with the
 // in-process web_search tool configured as the provider's injected web search.
 type injectedToolsAccount struct {
-	provider schemas.ModelProvider
-	baseURL  string
-	tools    []schemas.InjectedTool // nil means the single web_search row
+	provider       schemas.ModelProvider
+	baseURL        string
+	tools          []schemas.InjectedTool   // nil means the single web_search row
+	internalClient *schemas.MCPClientConfig // the internal client's record, set by a test that edits it
 }
 
 func (a *injectedToolsAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
@@ -729,8 +730,11 @@ func (a *injectedToolsAccount) GetConfiguredMCPClients() ([]string, error) {
 	return nil, nil
 }
 
-// GetConfigForMCPClient finds no MCP client: this account configures none.
-func (a *injectedToolsAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+// GetConfigForMCPClient finds only the internal client's record, once a test has set one.
+func (a *injectedToolsAccount) GetConfigForMCPClient(id string) (*schemas.MCPClientConfig, error) {
+	if a.internalClient != nil && a.internalClient.ID == id {
+		return a.internalClient, nil
+	}
 	return nil, nil
 }
 
@@ -744,12 +748,19 @@ func setupInjectedToolsBifrost(t *testing.T, fake *fakeOpenAI, searches *[]strin
 }
 
 func setupInjectedToolsBifrostFor(t *testing.T, provider schemas.ModelProvider, fake *fakeOpenAI, searches *[]string) *bifrost.Bifrost {
+	return setupInjectedToolsBifrostOn(t, &injectedToolsAccount{provider: provider}, fake, searches)
+}
+
+// setupInjectedToolsBifrostOn is setupInjectedToolsBifrostFor on an account the test keeps, with
+// its baseURL pointed at the fake server.
+func setupInjectedToolsBifrostOn(t *testing.T, account *injectedToolsAccount, fake *fakeOpenAI, searches *[]string) *bifrost.Bifrost {
 	t.Helper()
 	server := httptest.NewServer(fake)
 	t.Cleanup(server.Close)
+	account.baseURL = server.URL
 
 	b, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: &injectedToolsAccount{provider: provider, baseURL: server.URL},
+		Account: account,
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
 		MCPConfig: &schemas.MCPConfig{
 			// Regular MCP auto-injection stays off: the provider config alone must put
@@ -821,6 +832,87 @@ func TestInjectedWebSearch_ChatEndToEnd(t *testing.T) {
 	assert.Equal(t, "It is sunny in Paris.", *msg.Content.ContentStr)
 	assert.True(t, msg.ChatAssistantMessage == nil || len(msg.ToolCalls) == 0, "the client never sees the injected call")
 	assert.Equal(t, 20, resp.Usage.PromptTokens, "usage covers both model turns")
+}
+
+// With send-back cost on, a response whose turns ran a priced injected tool carries the tool's
+// tool_pricing price in its cost, on the final response and on a stream's final chunk; with the
+// setting off it carries no cost. No model catalog is wired, so the tool is all there is to price.
+func TestInjectedTools_SendBackCostIncludesToolPrice(t *testing.T) {
+	request := func() *schemas.BifrostChatRequest {
+		return &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4o",
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Weather in Paris?")}}},
+		}
+	}
+	pricedBifrost := func(t *testing.T, fake *fakeOpenAI, sendBackCost bool) *bifrost.Bifrost {
+		t.Helper()
+		var searches []string
+		account := &injectedToolsAccount{provider: schemas.OpenAI}
+		b := setupInjectedToolsBifrostOn(t, account, fake, &searches)
+		clients, err := b.GetMCPClients()
+		require.NoError(t, err)
+		for _, client := range clients {
+			if client.Config.ID == "bifrostInternal" {
+				record := *client.Config
+				record.ToolPricing = map[string]float64{"web_search": 0.002}
+				account.internalClient = &record
+			}
+		}
+		require.NotNil(t, account.internalClient, "the internal client exists once a tool is registered")
+		require.NoError(t, b.UpdateMCPClient("bifrostInternal"))
+		require.NoError(t, b.ReloadConfig(schemas.BifrostConfig{SendBackCost: sendBackCost}))
+		return b
+	}
+	assertToolPrice := func(t *testing.T, cost *schemas.BifrostCost) {
+		t.Helper()
+		require.NotNil(t, cost)
+		assert.InDelta(t, 0.002, cost.TotalCost, 1e-12)
+		require.NotNil(t, cost.AdditionalCostDetails)
+		assert.InDelta(t, 0.002, cost.AdditionalCostDetails.MCPCost, 1e-12)
+	}
+
+	t.Run("chat", func(t *testing.T) {
+		b := pricedBifrost(t, &fakeOpenAI{replies: []string{
+			chatCompletionJSON("", "tool_calls", injectedSearchTool),
+			chatCompletionJSON("It is sunny in Paris.", "stop", ""),
+		}}, true)
+		resp, bifrostErr := b.ChatCompletionRequest(createTestContext(), request())
+		require.Nil(t, bifrostErr, "%v", bifrostErr)
+		assertToolPrice(t, resp.ExtraFields.Cost)
+	})
+
+	t.Run("chat stream", func(t *testing.T) {
+		b := pricedBifrost(t, &fakeOpenAI{replies: []string{
+			injectedSearchTurnSSE(),
+			sseChat("turn-2",
+				`"choices":[{"index":0,"delta":{"role":"assistant","content":"It is sunny."},"finish_reason":null}]`,
+				`"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]`,
+				`"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}`,
+			),
+		}}, true)
+		stream, bifrostErr := b.ChatCompletionStreamRequest(createTestContext(), request())
+		require.Nil(t, bifrostErr, "%v", bifrostErr)
+		var costs []*schemas.BifrostCost
+		for chunk := range stream {
+			require.Nil(t, chunk.BifrostError, "%v", chunk.BifrostError)
+			if cost := chunk.BifrostChatResponse.ExtraFields.Cost; cost != nil {
+				costs = append(costs, cost)
+			}
+		}
+		require.Len(t, costs, 1, "only the final chunk carries the cost")
+		assertToolPrice(t, costs[0])
+	})
+
+	t.Run("setting off", func(t *testing.T) {
+		b := pricedBifrost(t, &fakeOpenAI{replies: []string{
+			chatCompletionJSON("", "tool_calls", injectedSearchTool),
+			chatCompletionJSON("It is sunny in Paris.", "stop", ""),
+		}}, false)
+		resp, bifrostErr := b.ChatCompletionRequest(createTestContext(), request())
+		require.Nil(t, bifrostErr, "%v", bifrostErr)
+		assert.Nil(t, resp.ExtraFields.Cost)
+	})
 }
 
 // TestInjectedWebSearch_ClientToolCallsPassThrough pins that injection does not take
@@ -1688,9 +1780,13 @@ func TestToolExecution_InputRequiredUpstream(t *testing.T) {
 					ctx.SetValue(schemas.BifrostContextKeyMCPInputResumption, resume)
 				}
 				name := "inputs-" + tool
-				return manager.ExecuteChatTool(ctx, &schemas.ChatAssistantMessageToolCall{
+				resp, bErr := manager.ExecuteChatTool(ctx, &schemas.ChatAssistantMessageToolCall{
 					Function: schemas.ChatAssistantMessageToolCallFunction{Name: &name, Arguments: "{}"},
 				})
+				if bErr != nil {
+					return nil, bErr
+				}
+				return resp.ChatMessage, nil
 			}
 			text := func(t *testing.T, msg *schemas.ChatMessage) string {
 				t.Helper()

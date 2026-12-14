@@ -3,6 +3,7 @@ package bifrost
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -311,6 +312,55 @@ func TestSendBackCostDoesNotRepriceAPricedResult(t *testing.T) {
 	}
 	if catalog.responseCalls.Load() != 0 || catalog.errorCalls.Load() != 0 {
 		t.Fatal("an already-priced result was priced again")
+	}
+}
+
+// A response or error assembled from turns that ran provider-injected tools carries their cost in
+// InjectedToolCost, priced when the calls executed; send-back cost adds it to the model's price
+// once, as additional cost. It alone is returned when the model's price is not billable, and
+// nothing is added with the setting off.
+func TestSendBackCostAddsInjectedToolCost(t *testing.T) {
+	toolCost := &schemas.BifrostCost{AdditionalCost: 0.002, AdditionalCostDetails: &schemas.AdditionalCostDetails{MCPCost: 0.002}, TotalCost: 0.002}
+	withToolCost := func() (*schemas.BifrostResponse, *schemas.BifrostError) {
+		resp := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}
+		resp.GetExtraFields().InjectedToolCost = toolCost
+		return resp, &schemas.BifrostError{ExtraFields: schemas.BifrostErrorExtraFields{InjectedToolCost: toolCost}}
+	}
+	for _, tc := range []struct {
+		name      string
+		on        bool
+		modelCost *schemas.BifrostCost
+		wantTotal float64
+	}{
+		{"priced model", true, testCost(0.25), 0.252},
+		{"unpriced model", true, nil, 0.002},
+		{"setting off", false, testCost(0.25), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog := &costCatalog{responseCost: tc.modelCost, errorCost: tc.modelCost}
+			client := newSendBackCostClient(t, catalog, &costHookPlugin{}, tc.on)
+			ctx := newCostTestContext()
+			ctx.SetValue(schemas.BifrostContextKeyModelCatalog, catalog)
+			resp, bifrostErr := withToolCost()
+
+			for name, got := range map[string]*schemas.BifrostCost{
+				"response": client.withResponseCost(ctx, resp).GetExtraFields().Cost,
+				"error":    client.withErrorCost(ctx, bifrostErr).ExtraFields.Cost,
+			} {
+				if tc.wantTotal == 0 {
+					if got != nil {
+						t.Fatalf("%s cost = %+v, want none", name, got)
+					}
+					continue
+				}
+				if got == nil || math.Abs(got.TotalCost-tc.wantTotal) > 1e-12 || got.AdditionalCostDetails == nil || got.AdditionalCostDetails.MCPCost != 0.002 {
+					t.Fatalf("%s cost = %+v, want total %v with the tool's 0.002 as mcp cost", name, got, tc.wantTotal)
+				}
+			}
+			if resp.GetExtraFields().Cost != nil || bifrostErr.ExtraFields.Cost != nil {
+				t.Fatal("the original response or error was written")
+			}
+		})
 	}
 }
 
