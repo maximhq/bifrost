@@ -31,11 +31,24 @@ interface DimensionRankingsTabViewProps {
 	/** The user's explicit source choice for the user dimension; undefined picks governance unless it has no resolved users. */
 	userSource?: UserRankingSource;
 	onUserSourceChange?: (source: UserRankingSource) => void;
+	/** Disables the source buttons while an export reads this view's snapshot. */
+	sourceLocked?: boolean;
 }
 
 export const DimensionRankingsTabView = forwardRef<DimensionRankingsTabViewHandle, DimensionRankingsTabViewProps>(
 	function DimensionRankingsTabView(
-		{ filters, active, dimension, dimensionLabel, testIdPrefix, dataKey, pdfMode, userSource: chosenSource, onUserSourceChange },
+		{
+			filters,
+			active,
+			dimension,
+			dimensionLabel,
+			testIdPrefix,
+			dataKey,
+			pdfMode,
+			userSource: chosenSource,
+			onUserSourceChange,
+			sourceLocked,
+		},
 		ref,
 	) {
 		const { t } = useTranslation("observability");
@@ -106,6 +119,7 @@ export const DimensionRankingsTabView = forwardRef<DimensionRankingsTabViewHandl
 									size="sm"
 									variant={selected ? "default" : "outline"}
 									aria-pressed={selected}
+									disabled={sourceLocked}
 									onClick={() => onUserSourceChange?.(source)}
 									data-testid={`${testIdPrefix}-${source}`}
 								>

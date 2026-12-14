@@ -848,6 +848,7 @@ export default function DashboardPage() {
 									pdfMode={isExportingTab("user-rankings")}
 									userSource={userSource}
 									onUserSourceChange={handleUserSourceChange}
+									sourceLocked={exportBusy || exportScope !== null}
 								/>
 							</div>
 						</TabsContent>

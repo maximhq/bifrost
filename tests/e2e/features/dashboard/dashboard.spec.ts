@@ -685,7 +685,8 @@ test.describe('Config-file-only mode', () => {
 
 test.describe('Dashboard user ranking sources', () => {
   // Stubs the user rankings so the default source does not depend on the governance data in the database.
-  async function stubUserRankings(page: Page, governanceID: string) {
+  // An uncapped (export) request waits for `hold` when one is given, so a test can act while the export runs.
+  async function stubUserRankings(page: Page, governanceID: string, hold?: Promise<void>) {
     await page.route(
       (url) => url.pathname.endsWith('/api/logs/rankings/by-dimension'),
       async (route) => {
@@ -696,7 +697,9 @@ test.describe('Dashboard user ranking sources', () => {
           id, name: id, total_requests: 2, total_tokens: 25, total_cost: 0.03,
           trend: { has_previous_period: false, requests_trend: 0, tokens_trend: null, cost_trend: null },
         }
-        const rankings = params.get('all') === 'true' ? [row, { ...row, id: 'extra', name: 'extra' }] : [row]
+        const all = params.get('all') === 'true'
+        if (all && hold) await hold
+        const rankings = all ? [row, { ...row, id: 'extra', name: 'extra' }] : [row]
         await route.fulfill({ json: { dimension, rankings } })
       },
     )
@@ -762,6 +765,31 @@ test.describe('Dashboard user ranking sources', () => {
       expect(section).toContain('metadata-bob')
       expect(section).toContain('extra')
       expect(section).not.toContain('governance-alice')
+    })
+  })
+
+  test.describe('during an export', () => {
+    let release = () => {}
+    test.beforeEach(async ({ page }) => {
+      const held = new Promise<void>((resolve) => { release = resolve })
+      await stubUserRankings(page, 'governance-alice', held)
+      await page.goto('/workspace/dashboard?tab=user-rankings')
+    })
+
+    test('locks the source buttons until the export finishes', async ({ page }) => {
+      const metadataButton = page.getByTestId('dashboard-user-rankings-metadata_user')
+      await expect(table(page)).toContainText('governance-alice')
+      await expect(metadataButton).toBeEnabled()
+
+      const csv = exportCSV(page, 'export-csv-current-tab')
+      await expect(metadataButton).toBeDisabled()
+      await expect(page.getByTestId('dashboard-user-rankings-user')).toBeDisabled()
+      release()
+
+      const text = await csv
+      expect(text).toContain('governance-alice')
+      expect(text).toContain('extra')
+      await expect(metadataButton).toBeEnabled()
     })
   })
 })
