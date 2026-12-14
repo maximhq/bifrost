@@ -2,9 +2,9 @@ import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { useGetSCIMProvidersQuery } from "@enterprise/lib/store/apis/scimApi";
 
-// Entra's on-behalf-of grant requires use_idp_credentials: see the
-// Prerequisites warning in docs/mcp/auth/token-exchange.mdx for why a
-// dedicated exchange app can't work there.
+// Entra's on-behalf-of grant requires use_idp_credentials: see the Microsoft
+// Entra ID section of docs/enterprise/token-exchange-identity-providers.mdx for
+// why a dedicated exchange app can't work there.
 const ENTRA_PROVIDER_NAMES = ["entra", "azure", "azuread"];
 
 /**

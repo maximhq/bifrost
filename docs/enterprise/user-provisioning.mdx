@@ -454,7 +454,7 @@ A request can carry an identity-provider token in `Authorization` and a virtual 
 | Value | Dashboard label | Behavior | Use when |
 | --- | --- | --- | --- |
 | `prefer_idp` (default) | Prefer IDP token | Bifrost validates the token and attributes the request to the user. The virtual key is ignored for that request. | Usage, budgets, and rate limits should follow the individual user |
-| `prefer_vk` | Prefer virtual key | Bifrost authenticates and governs the request with the virtual key. The identity token is used only for [MCP token exchange](/mcp/auth/token-exchange). | A shared application authenticates with its own virtual key but forwards each user's token for MCP token exchange |
+| `prefer_vk` | Prefer virtual key | Bifrost authenticates and governs the request with the virtual key. The identity token is used only for token exchange, by [MCP clients](/mcp/auth/token-exchange) and [agents](/features/agent-gateway/authentication#call-the-agent-as-the-caller-token-exchange). | A shared application authenticates with its own virtual key but forwards each user's token for token exchange |
 | `error` | Reject request | Bifrost rejects the request with `400`. | You require exactly one credential per request |
 
 ```json
@@ -473,7 +473,7 @@ With Helm, set `bifrost.client.dualCredentialConflictBehavior`.
 
 The setting applies only when the bearer token is an identity-provider JWT and another header carries a virtual key. Sending the same virtual key in both `Authorization` and `x-bf-vk` is not a conflict. Bifrost session tokens (`ck-bf-agent-…`) are also not subject to this setting.
 
-You cannot choose `error` while any MCP client uses `token_exchange` authentication, because token exchange relies on requests that carry both credentials. Bifrost rejects the change until those clients are removed.
+You cannot choose `error` while any MCP client uses `token_exchange` authentication or any agent's `runtime_auth` uses `token_exchange`, because token exchange relies on requests that carry both credentials. Bifrost rejects the change until those clients and agents are removed or switched to another authentication type, and it refuses a new token-exchange MCP client or agent while the behavior is `error`.
 
 ## Inbound SCIM 2.0 provisioning
 

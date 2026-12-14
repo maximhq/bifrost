@@ -142,10 +142,10 @@ Declare A2A registrations in the top-level `agents` array. Registrations are rec
 | `credential_origins` | array of strings | `[]` | Up to 32 unique additional runtime origins. Include scheme and optional port, without a path, userinfo, query, or fragment. The card origin is automatically permitted. |
 | `allowed_caller_headers` | array of strings | `["*"]` | Caller headers forwarded to the agent: header names or `regex:<pattern>` entries, `["*"]` for all, `[]` for none. See [caller headers](/features/agent-gateway/authentication#choose-which-caller-headers-reach-the-agent). |
 | `denied_caller_headers` | array of strings | `[]` | Caller headers never forwarded, even when allowed. `["*"]` blocks every caller header. |
-| `discovery_auth` | object | None | Authentication and TLS settings for card discovery. |
-| `runtime_auth` | object | None | Authentication and TLS settings for runtime requests. |
+| `discovery_auth` | object | None | Authentication and TLS settings for card discovery. `type` is `none`, `headers`, or `oauth`; `token_exchange` is not accepted here. |
+| `runtime_auth` | object | None | Authentication and TLS settings for runtime requests. `type` is `none`, `headers`, `oauth`, or `token_exchange` (Bifrost Enterprise) with a `token_exchange` block of the same shape as an MCP client's; see [token exchange for agents](/features/agent-gateway/authentication#call-the-agent-as-the-caller-token-exchange). |
 | `forward_accepted_credential` | boolean | `false` | Forward the accepted caller credential to the agent. |
-| `forward_accepted_credential_overrides_auth` | boolean | `false` | Prefer the forwarded credential on a header collision. |
+| `forward_accepted_credential_overrides_auth` | boolean | `false` | Prefer the forwarded credential on a header collision. Not allowed with `runtime_auth.type` `token_exchange`. |
 | `virtual_key_ids` | array of strings | `[]` | Exact set of virtual keys granted access to this registration. |
 
 For a card at `https://cards.example.com/.well-known/agent-card.json` advertising `https://research.internal:9000`, configure both the network permission and the additional origin:
