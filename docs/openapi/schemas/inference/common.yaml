@@ -259,6 +259,20 @@ BifrostErrorExtraFields:
     billed_usage:
       $ref: './usage.yaml#/BifrostLLMUsage'
       description: Usage the provider reported and billed even though the request failed
+    cost:
+      $ref: './usage.yaml#/BifrostCost'
+      description: >-
+        Bifrost's computed cost of the failed request (billed usage plus side calls), sent when
+        send back cost is on for the request (x-bf-send-back-cost when sent, which overrides
+        client.send_back_cost in either direction, else client.send_back_cost) and the request cost
+        something. On a stream, the error chunk that ends it carries it: an upstream error, or a
+        StreamInterceptionError a stream plugin returns to stop the stream, which Bifrost prices on
+        native /v1 routes; on the OpenAI-compatible routes it is not priced, but a cost the plugin
+        already attached to its error is passed on. A plain plugin error carries none, and so do
+        streams with extra_fields_placement set to headers and streams on the SDK routes other than
+        the OpenAI-compatible ones. An upstream error chunk on an OpenAI-served stream with send back
+        raw response on still carries it. A non-streaming error's body omits it when
+        extra_fields_placement is headers, and x-bifrost-cost carries the total instead.
 
 BifrostResponseExtraFields:
   type: object
@@ -324,6 +338,22 @@ BifrostResponseExtraFields:
                 type: boolean
     guardrail_debug:
       $ref: '#/BifrostGuardrailMetadata'
+    cost:
+      $ref: './usage.yaml#/BifrostCost'
+      description: >-
+        Bifrost's computed cost of the request, sent when send back cost is on for the request
+        (x-bf-send-back-cost when sent, which overrides client.send_back_cost in either direction, so
+        false turns it off even when the setting is true; else client.send_back_cost) and the request
+        cost something. On a stream, the final chunk carries it on success. A stream that ends in an
+        error carries the error's cost on its error chunk instead: an upstream error, or a
+        StreamInterceptionError a stream plugin returns (priced on native /v1 routes; on the
+        OpenAI-compatible routes only a cost the plugin attached); a plain plugin error carries none.
+        Streams with extra_fields_placement set to headers and streams on the SDK routes other than
+        the OpenAI-compatible ones carry no cost. With send back raw response on, an OpenAI-served
+        response's raw body and a stream's raw chunks are returned as is, without it; an upstream
+        error chunk on that stream still carries its cost. A non-streaming body omits it when
+        extra_fields_placement is headers or the raw body is returned, and x-bifrost-cost carries the
+        total instead.
     parse_errors:
       type: array
       description: Errors hit while parsing JSONL batch results
