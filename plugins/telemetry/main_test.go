@@ -10,10 +10,10 @@ import (
 	"os"
 	"reflect"
 	"runtime"
-	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,7 +24,9 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/push"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/common/expfmt"
 	"github.com/valyala/fasthttp"
 )
 
@@ -33,6 +35,16 @@ import (
 func newTestPlugin(t *testing.T) *PrometheusPlugin {
 	t.Helper()
 	p, err := Init(&Config{}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	return p
+}
+
+// newKeyLabelPlugin is newTestPlugin with the virtual key labels turned on.
+func newKeyLabelPlugin(t *testing.T) *PrometheusPlugin {
+	t.Helper()
+	p, err := Init(&Config{VirtualKeyLabelsEnabled: boolPtr(true)}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	if err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -677,11 +689,22 @@ func TestPushGatewayPushesBifrostButNotRuntimeCollectors(t *testing.T) {
 	}
 	waitForCounter(t, p.registry, "bifrost_input_tokens_total", 3)
 
-	bodies := make(chan []byte, 4)
+	// A family that spans several batches must still reach the gateway as one family.
+	for i := range 2*scrapeBatch + 7 {
+		p.ObserveWarmupRoutingEmbedding("openai", "model-"+strconv.Itoa(i), 0)
+	}
+
+	type pushed struct {
+		method, path, contentType, encoding, user string
+		length                                    int64
+		body                                      []byte
+	}
+	pushes := make(chan pushed, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		user, _, _ := r.BasicAuth()
 		select {
-		case bodies <- body:
+		case pushes <- pushed{r.Method, r.URL.EscapedPath(), r.Header.Get("Content-Type"), r.Header.Get("Content-Encoding"), user, r.ContentLength, body}:
 		default:
 		}
 		w.WriteHeader(http.StatusOK)
@@ -691,7 +714,9 @@ func TestPushGatewayPushesBifrostButNotRuntimeCollectors(t *testing.T) {
 	cfg := &PushGatewayConfig{
 		Enabled:        true,
 		PushGatewayURL: schemas.NewSecretVar(srv.URL),
+		InstanceID:     "gw-1",
 		PushInterval:   3600, // long, so only the immediate initial push fires during the test
+		BasicAuth:      &BasicAuthConfig{Username: schemas.NewSecretVar("pusher"), Password: schemas.NewSecretVar("secret")},
 	}
 	if err := p.EnablePushGateway(cfg); err != nil {
 		t.Fatalf("EnablePushGateway: %v", err)
@@ -699,15 +724,201 @@ func TestPushGatewayPushesBifrostButNotRuntimeCollectors(t *testing.T) {
 	defer p.DisablePushGateway()
 
 	select {
-	case body := <-bodies:
-		if !bytes.Contains(body, []byte("bifrost_input_tokens_total")) {
-			t.Error("pushed payload missing Bifrost metric bifrost_input_tokens_total")
+	case got := <-pushes:
+		if got.method != http.MethodPut || got.path != "/metrics/job/bifrost/instance/gw-1" {
+			t.Errorf("push was %s %s, want PUT /metrics/job/bifrost/instance/gw-1", got.method, got.path)
 		}
+		if got.contentType != "text/plain; version=0.0.4; charset=utf-8" || got.encoding != "gzip" {
+			t.Errorf("push was sent as %q with encoding %q, want gzip-compressed text", got.contentType, got.encoding)
+		}
+		if got.user != "pusher" {
+			t.Errorf("basic auth user = %q, want pusher", got.user)
+		}
+		// Streamed: the length is not known when the request starts.
+		if got.length != -1 {
+			t.Errorf("Content-Length = %d, want a chunked body", got.length)
+		}
+		body := gunzip(t, got.body)
 		if bytes.Contains(body, []byte("go_goroutines")) || bytes.Contains(body, []byte("process_cpu_seconds_total")) {
 			t.Error("pushed payload unexpectedly contains Go/process runtime collectors (should be push-excluded)")
 		}
+		// The same families, one header each and the same lines as a gather of the registry.
+		// Scraping it would add to the http_* metrics, so the registry is encoded directly.
+		mfs, err := p.registry.Gather()
+		if err != nil {
+			t.Fatalf("Gather: %v", err)
+		}
+		var want bytes.Buffer
+		if _, err := encodeMetrics(&want, mfs, nil, expfmt.NewFormat(expfmt.TypeTextPlain), false); err != nil {
+			t.Fatalf("encodeMetrics: %v", err)
+		}
+		families, lines := scrapeShape(body)
+		wantFamilies, wantLines := scrapeShape(want.Bytes())
+		if len(families) == 0 || !slices.Equal(families, wantFamilies) {
+			t.Errorf("pushed families = %q, registry holds %q", families, wantFamilies)
+		}
+		if !slices.Equal(lines, wantLines) {
+			t.Errorf("pushed lines differ from the registry's: got %d, want %d", len(lines), len(wantLines))
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("fake push gateway received no push within 5s")
+	}
+}
+
+// The push URL must be the one client_golang's pusher builds, which the gateway decodes.
+func TestPushGatewayURLMatchesClientGolang(t *testing.T) {
+	paths := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.EscapedPath()
+	}))
+	defer srv.Close()
+	cases := []struct{ job, instance string }{
+		{"bifrost", "host-1"},
+		{"team/gateway", "host-1"},
+		{"bifrost", "eu/west/1"},
+		{"bifrost", ""},
+		{"job name+1", "host?a=b&c"},
+	}
+	for _, tc := range cases {
+		if err := push.New(srv.URL+"/", tc.job).Grouping("instance", tc.instance).Push(); err != nil {
+			t.Fatalf("client_golang push for %+v: %v", tc, err)
+		}
+		want := srv.URL + <-paths
+		if got := pushGatewayURL(srv.URL+"/", tc.job, tc.instance); got != want {
+			t.Errorf("pushGatewayURL(%q, %q) = %q, client_golang pushes to %q", tc.job, tc.instance, got, want)
+		}
+	}
+	if got := pushGatewayURL("pushgateway:9091", "bifrost", "h"); got != "http://pushgateway:9091/metrics/job/bifrost/instance/h" {
+		t.Errorf("a URL without a scheme became %q, want http:// added", got)
+	}
+}
+
+// A gateway that stops answering must not hold a push forever: the push ends when its context
+// is cancelled (DisablePushGateway, shutdown) or its deadline passes, and leaves nothing running.
+func TestPushGatewayPushEndsWhenTheGatewayHangs(t *testing.T) {
+	p := newTestPlugin(t)
+	for i := range 2000 { // more than the connection buffers, so the encoder is mid-write
+		p.ObserveWarmupRoutingEmbedding("openai", "model-"+strconv.Itoa(i), 0)
+	}
+	arrived, release := make(chan struct{}, 2), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-release // never reads the body, never answers
+	}))
+	defer srv.Close()
+	idle := runtime.NumGoroutine()
+
+	t.Run("cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- p.push(ctx, &pushTarget{url: srv.URL + "/metrics/job/bifrost", timeout: time.Minute}) }()
+		<-arrived
+		cancel()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Error("push to a hung gateway reported success")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("push did not return after its context was cancelled")
+		}
+	})
+	t.Run("deadline", func(t *testing.T) {
+		start := time.Now()
+		err := p.push(context.Background(), &pushTarget{url: srv.URL + "/metrics/job/bifrost", timeout: 100 * time.Millisecond})
+		if err == nil {
+			t.Error("push to a hung gateway reported success")
+		}
+		if took := time.Since(start); took > 5*time.Second {
+			t.Errorf("push took %v, want it to stop at its 100ms deadline", took)
+		}
+	})
+	close(release) // the handlers are goroutines too
+	http.DefaultClient.CloseIdleConnections()
+	srv.CloseClientConnections()
+	for deadline := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > idle; {
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines = %d, want %d: a push left its encoder running", runtime.NumGoroutine(), idle)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A push the gateway rejects is an error carrying the gateway's answer.
+func TestPushGatewayPushReportsARejectedPush(t *testing.T) {
+	p := newTestPlugin(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		http.Error(w, "pushed metrics are invalid", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	err := p.push(context.Background(), &pushTarget{url: srv.URL + "/metrics/job/bifrost", timeout: time.Minute})
+	if err == nil || !strings.Contains(err.Error(), "400") || !strings.Contains(err.Error(), "pushed metrics are invalid") {
+		t.Errorf("push error = %v, want the 400 and the gateway's message", err)
+	}
+}
+
+// A gateway URL that answers 307 or 308 is followed with the whole payload sent again, for the
+// plugin's own registry and for a supplied one. A redirect that never ends is an error.
+func TestPushGatewayPushFollowsMethodPreservingRedirects(t *testing.T) {
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	for _, supplied := range []bool{false, true} {
+		for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			t.Run(fmt.Sprintf("supplied registry %v, %d", supplied, code), func(t *testing.T) {
+				cfg := &Config{}
+				if supplied {
+					cfg.Registry = prometheus.NewRegistry()
+				}
+				p, err := Init(cfg, nil, logger)
+				if err != nil {
+					t.Fatalf("Init: %v", err)
+				}
+				for i := range 2*scrapeBatch + 7 {
+					p.ObserveWarmupRoutingEmbedding("openai", "model-"+strconv.Itoa(i), 0)
+				}
+				type pushed struct {
+					method, path string
+					body         []byte
+				}
+				pushes := make(chan pushed, 1)
+				final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					pushes <- pushed{r.Method, r.URL.Path, body}
+				}))
+				defer final.Close()
+				front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, final.URL+r.URL.Path, code)
+				}))
+				defer front.Close()
+				if err := p.push(context.Background(), &pushTarget{url: front.URL + "/metrics/job/bifrost", timeout: time.Minute}); err != nil {
+					t.Fatalf("push: %v", err)
+				}
+				got := <-pushes
+				if got.method != http.MethodPut || got.path != "/metrics/job/bifrost" {
+					t.Errorf("redirected request = %s %s, want PUT /metrics/job/bifrost", got.method, got.path)
+				}
+				_, lines := scrapeShape(gunzip(t, got.body))
+				series := 0
+				for _, line := range lines {
+					if strings.HasPrefix(line, "bifrost_routing_embedding_requests_total{") {
+						series++
+					}
+				}
+				if want := 2*scrapeBatch + 7; series != want {
+					t.Errorf("redirected push carries %d routing embedding series, want %d", series, want)
+				}
+			})
+		}
+	}
+
+	p := newTestPlugin(t)
+	var loop *httptest.Server
+	loop = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, loop.URL+r.URL.Path, http.StatusPermanentRedirect)
+	}))
+	defer loop.Close()
+	if err := p.push(context.Background(), &pushTarget{url: loop.URL + "/metrics/job/bifrost", timeout: time.Minute}); err == nil || !strings.Contains(err.Error(), "redirects") {
+		t.Errorf("push through a redirect loop = %v, want the client's redirect limit", err)
 	}
 }
 
@@ -781,6 +992,210 @@ func TestApplyCustomLabels(t *testing.T) {
 // (is_success / status_code+error_type / cache_type), then the custom labels. Metric
 // vectors match values to label names purely by position, so any reordering here
 // silently attributes values to the wrong labels.
+// A custom-dimension header whose value is not valid UTF-8 is recorded with the bad bytes
+// replaced, so the HTTP metrics take it and the scrape stays valid.
+func TestHTTPMiddlewareReplacesInvalidUTF8InDimensionHeaders(t *testing.T) {
+	p, err := Init(&Config{CustomLabels: []string{"env"}}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	var req fasthttp.Request
+	req.SetRequestURI("http://bifrost/v1/chat/completions")
+	req.Header.SetBytesKV([]byte("x-bf-dim-env"), []byte("bad\xffval"))
+	var ctx fasthttp.RequestCtx
+	ctx.Init(&req, nil, nil)
+	p.HTTPMiddleware(func(*fasthttp.RequestCtx) {})(&ctx)
+
+	mfs, err := p.registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != "http_requests_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "env" && l.GetValue() == "bad\ufffdval" && m.GetCounter().GetValue() == 1 {
+					return
+				}
+			}
+		}
+	}
+	t.Fatal("no http_requests_total series with env=\"bad\ufffdval\"")
+}
+
+// BenchmarkDimensionHeaders measures reading a request's labels in the HTTP middleware: with no
+// x-bf-dim-* header, with three valid ones, and with one whose value is not valid UTF-8.
+func BenchmarkDimensionHeaders(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		dims map[string]string
+	}{
+		{"no dimensions", nil},
+		{"three valid", map[string]string{"x-bf-dim-env": "production", "x-bf-dim-team": "platform-payments", "x-bf-dim-region": "eu-west-1"}},
+		{"one invalid", map[string]string{"x-bf-dim-env": "bad\xffvalue"}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var req fasthttp.Request
+			req.SetRequestURI("http://bifrost/v1/chat/completions")
+			req.Header.SetMethod(fasthttp.MethodPost)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer sk-bf-example")
+			for k, v := range tc.dims {
+				req.Header.Set(k, v)
+			}
+			var ctx fasthttp.RequestCtx
+			ctx.Init(&req, nil, nil)
+			b.ReportAllocs()
+			for b.Loop() {
+				collectPrometheusKeyValues(&ctx)
+			}
+		})
+	}
+}
+
+// BenchmarkTraceMetrics measures recording one A2A operation and one relay call from a finished
+// trace, for a label set that already has its series, with the virtual key labels on and off.
+func BenchmarkTraceMetrics(b *testing.B) {
+	for _, scenario := range []string{"a2a", "relay"} {
+		for _, enabled := range []bool{true, false} {
+			b.Run(fmt.Sprintf("%s/key labels %v", scenario, enabled), func(b *testing.B) {
+				p, err := Init(&Config{VirtualKeyLabelsEnabled: boolPtr(enabled)}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+				if err != nil {
+					b.Fatalf("Init: %v", err)
+				}
+				record := p.recordA2AMetrics
+				if scenario == "relay" {
+					record = p.recordRelayMetrics
+				}
+				trace := footprintTrace(scenario, 1)
+				record(trace)
+				b.ReportAllocs()
+				for b.Loop() {
+					record(trace)
+				}
+			})
+		}
+	}
+}
+
+// Concurrent requests read the plugin's label names and never write them, with the virtual key
+// labels off or on and custom labels configured. Run with -race.
+func TestHooksDoNotWriteSharedLabelNames(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		p, err := Init(&Config{CustomLabels: []string{"env", "region"}, VirtualKeyLabelsEnabled: boolPtr(enabled)}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		mcpResp := &schemas.BifrostMCPResponse{ExtraFields: schemas.BifrostMCPResponseExtraFields{
+			MCPRequestType: schemas.MCPRequestTypeChatToolCall, ClientName: "ctx7", ToolName: "query-docs", Latency: 250,
+		}}
+		var wg sync.WaitGroup
+		for key := range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 50 {
+					ctx := footprintContext(schemas.ChatCompletionRequest, key)
+					if _, _, err := p.PostLLMHook(ctx, footprintResponse(schemas.ChatCompletionRequest, 0), nil); err != nil {
+						t.Errorf("PostLLMHook: %v", err)
+					}
+					if _, _, err := p.PostMCPHook(ctx, mcpResp, nil); err != nil {
+						t.Errorf("PostMCPHook: %v", err)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		waitForCounter(t, p.registry, "bifrost_upstream_requests_total", 400)
+		_ = p.Cleanup()
+	}
+}
+
+// The virtual key labels are on every per-key metric family only when the setting is on. With
+// it off, the default, requests by different keys land on the same series.
+func TestVirtualKeyLabelsFollowTheSetting(t *testing.T) {
+	families := []string{
+		"bifrost_upstream_requests_total", "bifrost_upstream_latency_seconds",
+		"bifrost_mcp_client_operation_duration_seconds", "bifrost_a2a_client_operation_duration_seconds",
+		"bifrost_relay_operation_duration_seconds", "bifrost_relay_cost_total",
+	}
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%v", enabled), func(t *testing.T) {
+			cfg := &Config{CustomLabels: []string{"virtual_key_id", "region"}}
+			if enabled {
+				cfg.VirtualKeyLabelsEnabled = boolPtr(true)
+			}
+			p, err := Init(cfg, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+			if err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			defer p.Cleanup()
+			mcpResp := &schemas.BifrostMCPResponse{ExtraFields: schemas.BifrostMCPResponseExtraFields{
+				MCPRequestType: schemas.MCPRequestTypeChatToolCall, ClientName: "ctx7", ToolName: "query-docs", Latency: 250,
+			}}
+			for key := range 2 {
+				ctx := footprintContext(schemas.ChatCompletionRequest, key)
+				// A dimension named like the label must not bring it back as a custom label.
+				ctx.SetValue(schemas.BifrostContextKeyDimensions, map[string]string{"virtual_key_id": "from-header", "region": "eu"})
+				if _, _, err := p.PostLLMHook(ctx, footprintResponse(schemas.ChatCompletionRequest, 0), nil); err != nil {
+					t.Fatalf("PostLLMHook: %v", err)
+				}
+				if _, _, err := p.PostMCPHook(ctx, mcpResp, nil); err != nil {
+					t.Fatalf("PostMCPHook: %v", err)
+				}
+				for _, scenario := range []string{"a2a", "relay"} {
+					if err := p.Inject(context.Background(), footprintTrace(scenario, key)); err != nil {
+						t.Fatalf("Inject %s: %v", scenario, err)
+					}
+				}
+			}
+			waitForCounter(t, p.registry, "bifrost_upstream_requests_total", 2)
+			waitForSamples(t, p, "bifrost_upstream_latency_seconds", 2)
+
+			mfs, err := p.registry.Gather()
+			if err != nil {
+				t.Fatalf("Gather: %v", err)
+			}
+			wantSeries := 1
+			if enabled {
+				wantSeries = 2
+			}
+			keyIDs := []string{fmt.Sprintf("%s%012d", footprintKeyPrefix, 0), fmt.Sprintf("%s%012d", footprintKeyPrefix, 1)}
+			seen := map[string]int{}
+			for _, mf := range mfs {
+				if !slices.Contains(families, mf.GetName()) {
+					continue
+				}
+				seen[mf.GetName()] = len(mf.GetMetric())
+				for i, m := range mf.GetMetric() {
+					labels := map[string]string{}
+					for _, l := range m.GetLabel() {
+						labels[l.GetName()] = l.GetValue()
+					}
+					id, hasID := labels["virtual_key_id"]
+					_, hasName := labels["virtual_key_name"]
+					if hasID != enabled || hasName != enabled {
+						t.Errorf("%s series %d: virtual_key_id present=%v virtual_key_name present=%v, want both %v", mf.GetName(), i, hasID, hasName, enabled)
+					}
+					if enabled && !slices.Contains(keyIDs, id) {
+						t.Errorf("%s series %d: virtual_key_id = %q, want one of %v", mf.GetName(), i, id, keyIDs)
+					}
+					if labels["team_name"] != "engineering" {
+						t.Errorf("%s series %d: team_name = %q, want engineering", mf.GetName(), i, labels["team_name"])
+					}
+				}
+			}
+			for _, name := range families {
+				if seen[name] != wantSeries {
+					t.Errorf("%s has %d series for two keys, want %d", name, seen[name], wantSeries)
+				}
+			}
+		})
+	}
+}
+
 func TestSpliceLabelValues(t *testing.T) {
 	defaults := []string{"openai", "gpt-4o", "chat"} // provider, model, method
 	custom := []string{"team-a", "env-prod"}         // custom dimension labels
@@ -1566,6 +1981,8 @@ func footprintContext(reqType schemas.RequestType, i int) *schemas.BifrostContex
 	ctx.SetValue(activeRequestTypeKey, reqType)
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, fmt.Sprintf("%s%012d", footprintKeyPrefix, i))
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, "user-"+strconv.Itoa(i)+"-key")
+	ctx.SetValue(schemas.BifrostContextKeyUserID, fmt.Sprintf("%s%012d", footprintKeyPrefix, i)) // counted by footprintSink too
+	ctx.SetValue(schemas.BifrostContextKeyUserName, "Example User "+strconv.Itoa(i))
 	ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, "11111111-0000-4000-8000-000000000001")
 	ctx.SetValue(schemas.BifrostContextKeySelectedKeyName, "openai-primary")
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamID, "22222222-0000-4000-8000-000000000002")
@@ -1580,10 +1997,9 @@ func footprintContext(reqType schemas.RequestType, i int) *schemas.BifrostContex
 }
 
 // footprintMeasure runs f and returns the bytes it allocated and the peak heap above the starting
-// live heap. GC runs often meanwhile, so the peak is close to what f keeps reachable.
+// live heap. The sampler collects before every reading, so the peak is what f keeps reachable.
 func footprintMeasure(f func()) (allocated, peak uint64) {
 	base := liveHeap()
-	defer debug.SetGCPercent(debug.SetGCPercent(10))
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	top := base
@@ -1597,9 +2013,9 @@ func footprintMeasure(f func()) (allocated, peak uint64) {
 				return
 			default:
 			}
+			runtime.GC()
 			runtime.ReadMemStats(&m)
 			top = max(top, m.HeapAlloc)
-			time.Sleep(time.Millisecond)
 		}
 	}()
 	f()
@@ -1640,7 +2056,7 @@ func (s *footprintSink) Write(p []byte) (int, error) {
 
 // footprintScrape serves one /metrics scrape through the plugin's handler, reads the body to the
 // end as a scraper would, and returns what was sent with what footprintMeasure saw.
-func footprintScrape(p *PrometheusPlugin, encoding string) (sink *footprintSink, allocated, peak uint64) {
+func footprintScrape(b testing.TB, p *PrometheusPlugin, encoding string) (sink *footprintSink, allocated, peak uint64) {
 	var req fasthttp.Request
 	req.SetRequestURI("http://bifrost/metrics")
 	if encoding != "" {
@@ -1649,11 +2065,38 @@ func footprintScrape(p *PrometheusPlugin, encoding string) (sink *footprintSink,
 	var ctx fasthttp.RequestCtx
 	ctx.Init(&req, nil, nil)
 	sink = &footprintSink{}
+	var err error
 	allocated, peak = footprintMeasure(func() {
 		p.ServeMetrics(&ctx)
-		_ = ctx.Response.BodyWriteTo(sink)
+		err = ctx.Response.BodyWriteTo(sink)
 	})
+	footprintScrapeOK(b, &ctx, err)
 	return sink, allocated, peak
+}
+
+// footprintScrapeTime times one uncompressed scrape with no heap sampling running beside it.
+func footprintScrapeTime(b testing.TB, p *PrometheusPlugin) time.Duration {
+	var req fasthttp.Request
+	req.SetRequestURI("http://bifrost/metrics")
+	var ctx fasthttp.RequestCtx
+	ctx.Init(&req, nil, nil)
+	start := time.Now()
+	p.ServeMetrics(&ctx)
+	err := ctx.Response.BodyWriteTo(&footprintSink{})
+	took := time.Since(start)
+	footprintScrapeOK(b, &ctx, err)
+	return took
+}
+
+// footprintScrapeOK fails the benchmark unless the scrape answered 200 and its body was sent whole.
+func footprintScrapeOK(b testing.TB, ctx *fasthttp.RequestCtx, err error) {
+	b.Helper()
+	if code := ctx.Response.StatusCode(); code != fasthttp.StatusOK {
+		b.Fatalf("scrape answered %d", code)
+	}
+	if err != nil {
+		b.Fatalf("scrape body: %v", err)
+	}
 }
 
 // footprintKeyCount is the number of virtual keys the footprint benchmarks record: BIFROST_TELEMETRY_BENCH_KEYS, default 7001.
@@ -1688,6 +2131,32 @@ func footprintDrain(b *testing.B, idle int) {
 	}
 }
 
+// footprintTrace is a completed trace of one A2A operation or one priced relay call by virtual key i.
+func footprintTrace(scenario string, i int) *schemas.Trace {
+	attrs := map[string]any{
+		schemas.AttrBifrostVirtualKeyID:   fmt.Sprintf("%s%012d", footprintKeyPrefix, i),
+		schemas.AttrBifrostVirtualKeyName: "user-" + strconv.Itoa(i) + "-key",
+		schemas.AttrBifrostTeamID:         "22222222-0000-4000-8000-000000000002",
+		schemas.AttrBifrostTeamName:       "engineering",
+		schemas.AttrBifrostCustomerID:     "33333333-0000-4000-8000-000000000003",
+		schemas.AttrBifrostCustomerName:   "example-co",
+	}
+	span := &schemas.Span{Kind: schemas.SpanKindA2AOperation, Status: schemas.SpanStatusOk, Attributes: attrs}
+	trace := &schemas.Trace{Spans: []*schemas.Span{span}}
+	if scenario == "a2a" {
+		attrs[schemas.AttrBifrostA2AOperationName], attrs[schemas.AttrA2AMethodName] = "SendMessage", "SendMessage"
+		attrs[schemas.AttrBifrostA2AUpstreamTransport], attrs[schemas.AttrBifrostA2AOperationDurationMs] = "GRPC", int64(250)
+		return trace
+	}
+	span.Kind = schemas.SpanKindRelay
+	attrs[schemas.AttrBifrostRelayName], attrs[schemas.AttrHTTPRequestMethod] = "tavily", "POST"
+	attrs[schemas.AttrBifrostRelayRoutePath], attrs[schemas.AttrHTTPResponseStatusCode] = "/search", 200
+	attrs[schemas.AttrBifrostRelayUpstreamDurationMs], attrs[schemas.AttrBifrostRelayDurationMs] = 500.0, 750.0
+	attrs[schemas.AttrBifrostRelayCost] = 0.002
+	trace.RootSpan = &schemas.Span{Attributes: map[string]any{schemas.AttrBifrostOverheadDurationMs: 3.0}}
+	return trace
+}
+
 // footprintPopulate records one request per key and waits for the metrics to land. unary is one
 // completed request; stream adds a first and a later chunk before the final one.
 func footprintPopulate(b *testing.B, p *PrometheusPlugin, scenario string, keys int) {
@@ -1697,12 +2166,28 @@ func footprintPopulate(b *testing.B, p *PrometheusPlugin, scenario string, keys 
 			b.Fatalf("PostLLMHook: %v", err)
 		}
 	}
-	if scenario == "unary" {
+	switch scenario {
+	case "unary":
 		resp := footprintResponse(schemas.ChatCompletionRequest, 0)
 		for i := range keys {
 			post(footprintContext(schemas.ChatCompletionRequest, i), resp)
 		}
-	} else {
+	case "mcp":
+		resp := &schemas.BifrostMCPResponse{ExtraFields: schemas.BifrostMCPResponseExtraFields{
+			MCPRequestType: schemas.MCPRequestTypeChatToolCall, ClientName: "ctx7", ToolName: "query-docs", Latency: 250,
+		}}
+		for i := range keys {
+			if _, _, err := p.PostMCPHook(footprintContext(schemas.ChatCompletionRequest, i), resp, nil); err != nil {
+				b.Fatalf("PostMCPHook: %v", err)
+			}
+		}
+	case "a2a", "relay":
+		for i := range keys {
+			if err := p.Inject(context.Background(), footprintTrace(scenario, i)); err != nil {
+				b.Fatalf("Inject: %v", err)
+			}
+		}
+	default:
 		first := footprintResponse(schemas.ChatCompletionStreamRequest, 0)
 		later := footprintResponse(schemas.ChatCompletionStreamRequest, 1)
 		for i := range keys {
@@ -1723,27 +2208,30 @@ func footprintPopulate(b *testing.B, p *PrometheusPlugin, scenario string, keys 
 func BenchmarkPerKeyFootprint(b *testing.B) {
 	keys := footprintKeyCount(b)
 	mc := footprintCatalog(b)
-	for _, scenario := range []string{"unary", "stream"} {
+	// unary-nokeys is unary with the virtual key labels off, the default: nothing grows with keys.
+	for _, scenario := range []string{"unary", "stream", "mcp", "a2a", "relay", "unary-nokeys"} {
 		b.Run(scenario, func(b *testing.B) {
-			var heap, series, text, alloc, peak, gzText, gzAlloc, gzPeak float64
+			keyLabels := scenario != "unary-nokeys"
+			var heap, series, text, alloc, peak, gzText, gzAlloc, gzPeak, scrapeTime float64
 			for b.Loop() {
 				before := liveHeap()
-				p, err := Init(&Config{}, mc, bifrost.NewDefaultLogger(schemas.LogLevelError))
+				p, err := Init(&Config{VirtualKeyLabelsEnabled: &keyLabels}, mc, bifrost.NewDefaultLogger(schemas.LogLevelError))
 				if err != nil {
 					b.Fatalf("Init: %v", err)
 				}
-				footprintPopulate(b, p, scenario, keys)
+				footprintPopulate(b, p, strings.TrimSuffix(scenario, "-nokeys"), keys)
 				heap += float64(liveHeap() - before)
 
-				sink, allocated, top := footprintScrape(p, "")
+				sink, allocated, top := footprintScrape(b, p, "")
 				series += float64(sink.series)
 				text += float64(sink.text)
 				alloc += float64(allocated)
 				peak += float64(top)
-				sink, allocated, top = footprintScrape(p, "gzip")
+				sink, allocated, top = footprintScrape(b, p, "gzip")
 				gzText += float64(sink.bytes)
 				gzAlloc += float64(allocated)
 				gzPeak += float64(top)
+				scrapeTime += float64(footprintScrapeTime(b, p))
 				runtime.KeepAlive(p)
 			}
 			per := float64(b.N) * float64(keys)
@@ -1753,6 +2241,7 @@ func BenchmarkPerKeyFootprint(b *testing.B) {
 			b.ReportMetric(text/per, "scrape-B/key")
 			b.ReportMetric(alloc/per, "scrape-alloc-B/key")
 			b.ReportMetric(peak/per, "scrape-peak-B/key")
+			b.ReportMetric(scrapeTime/per, "scrape-ns/key")
 			b.ReportMetric(gzText/per, "gzip-scrape-B/key")
 			b.ReportMetric(gzAlloc/per, "gzip-scrape-alloc-B/key")
 			b.ReportMetric(gzPeak/per, "gzip-scrape-peak-B/key")
@@ -1764,7 +2253,7 @@ func BenchmarkPerKeyFootprint(b *testing.B) {
 // many keys present: the hook plus the metric goroutine it starts, which the loop waits for.
 func BenchmarkRecordPerKey(b *testing.B) {
 	keys := footprintKeyCount(b)
-	p, err := Init(&Config{}, footprintCatalog(b), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	p, err := Init(&Config{VirtualKeyLabelsEnabled: boolPtr(true)}, footprintCatalog(b), bifrost.NewDefaultLogger(schemas.LogLevelError))
 	if err != nil {
 		b.Fatalf("Init: %v", err)
 	}
@@ -1793,7 +2282,7 @@ func BenchmarkRecordPerKey(b *testing.B) {
 // building it needs. Run it with -benchtime=1x.
 func BenchmarkPushGatewayPush(b *testing.B) {
 	keys := footprintKeyCount(b)
-	p, err := Init(&Config{}, footprintCatalog(b), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	p, err := Init(&Config{VirtualKeyLabelsEnabled: boolPtr(true)}, footprintCatalog(b), bifrost.NewDefaultLogger(schemas.LogLevelError))
 	if err != nil {
 		b.Fatalf("Init: %v", err)
 	}
@@ -1822,7 +2311,7 @@ func BenchmarkPushGatewayPush(b *testing.B) {
 	var sent, alloc, peak float64
 	for b.Loop() {
 		start := received.Load()
-		allocated, top := footprintMeasure(p.doPush)
+		allocated, top := footprintMeasure(func() { p.doPush(context.Background()) })
 		sent += float64(received.Load() - start)
 		alloc += float64(allocated)
 		peak += float64(top)
