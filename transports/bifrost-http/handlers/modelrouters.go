@@ -416,16 +416,17 @@ func routingSendsPriority(body []byte) bool {
 
 // sentModelRouterFields reports which top-level fields a router body sends,
 // by their JSON names, and whether it sends any classifier setting: every
-// field besides the id, name, description, mode, targets and routing. The body
-// has already been decoded strictly, so every field is a known one. The
-// decoder matches a field name in any letter case, so this does too.
+// field besides the id, name, description, mode, targets, routing and the
+// read-only migrated_from_routing_rules flag. The body has already been
+// decoded strictly, so every field is a known one. The decoder matches a
+// field name in any letter case, so this does too.
 func sentModelRouterFields(body []byte) (sent map[string]bool, sentConfig bool) {
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(body, &fields)
 	sent = make(map[string]bool, len(fields))
 	for name := range fields {
 		known := false
-		for _, field := range []string{"id", "name", "description", "mode", "targets", "routing"} {
+		for _, field := range []string{"id", "name", "description", "mode", "targets", "routing", "migrated_from_routing_rules"} {
 			if strings.EqualFold(name, field) {
 				name, known = field, true
 				break

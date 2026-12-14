@@ -2,6 +2,7 @@ package configstore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -368,6 +369,26 @@ func TestModelRouterUnreadableRows(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestResetKeepsAMigratedRouterMarkedMigrated pins that a router made from
+// routing rules is returned as migrated by a reset that has to rebuild its
+// config from the defaults, as it reads back.
+func TestResetKeepsAMigratedRouterMarkedMigrated(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("support", "Support")))
+	require.NoError(t, store.DB().Model(&tables.TableModelRouter{ID: "support"}).
+		Updates(&tables.TableModelRouter{Meta: &tables.ModelRouterMeta{RoutingRuleIDs: []string{"rule-1"}}}).Error)
+	require.NoError(t, store.DB().Model(&tables.TableModelRouter{}).Where("id = ?", "support").
+		Update("simple_phrases_json", `["unterminated`).Error)
+
+	reset, err := store.ResetModelRouter(ctx, "support", testComplexityAnalyzerConfig())
+	require.NoError(t, err)
+	assert.True(t, reset.MigratedFromRoutingRules)
+	got, err := store.GetModelRouter(ctx, "support")
+	require.NoError(t, err)
+	assert.True(t, got.MigratedFromRoutingRules)
+}
+
 // setupModelRouterMigrationDB is the exemplar migration's test database pinned
 // to one connection: :memory: SQLite gives every pooled connection its own
 // database, and these tests open transactions after the migration.
@@ -626,6 +647,31 @@ func TestModelRouterModeIsSetOnCreate(t *testing.T) {
 	got, err := store.GetModelRouter(ctx, "support")
 	require.NoError(t, err)
 	assert.Equal(t, tables.ModelRouterModeClassifier, got.Mode, "a router created without a mode is a classifier")
+
+	t.Run("meta is set once and kept by every later save", func(t *testing.T) {
+		fromRule := testModelRouter("from-rule", "From a rule")
+		fromRule.Meta = &tables.ModelRouterMeta{RoutingRuleIDs: []string{"rule-7", "rule-8"}}
+		require.NoError(t, store.CreateModelRouter(ctx, fromRule))
+		want := []string{"rule-7", "rule-8"}
+
+		update := testModelRouter("from-rule", "From a rule, renamed")
+		require.NoError(t, store.UpdateModelRouter(ctx, update), "an update carries no meta")
+		_, err := store.EditModelRouter(ctx, "from-rule", func(r *ModelRouter) (bool, error) {
+			r.Description, r.Meta = "edited", nil
+			return true, nil
+		})
+		require.NoError(t, err)
+		_, err = store.ResetModelRouter(ctx, "from-rule", testComplexityAnalyzerConfig())
+		require.NoError(t, err)
+
+		got, err := store.GetModelRouter(ctx, "from-rule")
+		require.NoError(t, err)
+		require.NotNil(t, got.Meta)
+		assert.Equal(t, want, got.Meta.RoutingRuleIDs)
+		raw, err := json.Marshal(got)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), "routing_rule_ids", "meta is internal, never in the API")
+	})
 
 	t.Run("a router stored before modes existed reads as a classifier", func(t *testing.T) {
 		require.NoError(t, store.DB().Model(&tables.TableModelRouter{}).Where("id = ?", "support").UpdateColumn("mode", "").Error)
