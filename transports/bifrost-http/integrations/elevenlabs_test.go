@@ -72,6 +72,16 @@ func (a elevenlabsAccount) GetConfigForRelay(string) (*schemas.RelayConfig, erro
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (a elevenlabsAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a elevenlabsAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // elevenlabsUpstreamRequest is what reached the fake ElevenLabs.
 type elevenlabsUpstreamRequest struct {
 	method, path, query, body string

@@ -271,6 +271,16 @@ func (baseAccount *BaseAccount) GetConfigForRelay(string) (*schemas.RelayConfig,
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (baseAccount *BaseAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (baseAccount *BaseAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // getMockRules returns a list of mock rules for the semantic cache tests
 func getMockRules() []mocker.MockRule {
 	return []mocker.MockRule{

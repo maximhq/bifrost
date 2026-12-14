@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
-	"github.com/maximhq/bifrost/core/agent"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/livestore"
@@ -54,6 +53,8 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 	withLiveStore := &lib.Config{LiveStore: &livestore.Store{}}
 	withProviders := &lib.Config{OAuthProvider: &oauth2.OAuth2Provider{}, MCPHeadersProvider: &mcp_headers.Provider{}}
 	withDiscovery := &lib.Config{MCPPerUserDiscoveryStore: &mcpdiscovery.PerUserStore{}}
+	withConfigStore := &lib.Config{ConfigStore: struct{ configstore.ConfigStore }{}}
+	withStores := &lib.Config{ConfigStore: struct{ configstore.ConfigStore }{}, LiveStore: liveStoreForTest(t)}
 	pool := &bfws.Pool{}
 	ctx := context.Background()
 	var noContext context.Context
@@ -61,6 +62,7 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 	mcpManager := struct{ MCPManager }{}
 	providerManager := struct{ ProviderManager }{}
 	governanceManager := struct{ GovernanceManager }{}
+	agentManager := struct{ AgentManager }{}
 	resolver := struct{ RedactedKeysResolver }{}
 	logManager := struct{ logging.LogManager }{}
 	toolExecutor := struct{ MCPToolExecutor }{}
@@ -70,11 +72,11 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 		handler, param string
 		err            error
 	}{
-		{"agent gateway", "runtime", constructorErr(NewAgentGatewayHandler(nil, nil, config, nil))},
-		{"agent gateway", "config", constructorErr(NewAgentGatewayHandler(&agent.Manager{}, nil, nil, nil))},
-		{"agent gateway", "config.LiveStore", constructorErr(NewAgentGatewayHandler(&agent.Manager{}, nil, config, nil))},
-		{"agent gateway", "governanceManager", constructorErr(NewAgentGatewayHandler(&agent.Manager{}, nil, withLiveStore, nil))},
-		{"agent gateway", "manager", constructorErr(NewAgentGatewayHandler(&agent.Manager{}, nil, withLiveStore, governanceManager))},
+		{"agent gateway", "manager", constructorErr(NewAgentGatewayHandler(nil, config, nil))},
+		{"agent gateway", "config", constructorErr(NewAgentGatewayHandler(agentManager, nil, nil))},
+		{"agent gateway", "config.ConfigStore", constructorErr(NewAgentGatewayHandler(agentManager, config, nil))},
+		{"agent gateway", "config.LiveStore", constructorErr(NewAgentGatewayHandler(agentManager, withConfigStore, nil))},
+		{"agent gateway", "governanceManager", constructorErr(NewAgentGatewayHandler(agentManager, withStores, nil))},
 		{"async", "client", constructorErr(NewAsyncHandler(nil, config))},
 		{"async", "config", constructorErr(NewAsyncHandler(client, nil))},
 		{"bifrost mcp", "m", constructorErr(NewBifrostMCPHandler(nil))},

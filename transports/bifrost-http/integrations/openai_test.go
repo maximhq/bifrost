@@ -561,6 +561,16 @@ func (a speechTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, erro
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (a speechTestAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a speechTestAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // TestOpenAISpeechRoutesReturnRawAudio pins that every OpenAI-integration speech route
 // answers with the audio bytes, as the OpenAI and Azure OpenAI SDKs expect. The Azure-style
 // /openai/deployments/{deployment}/audio/speech route used to serialize the whole
@@ -1329,6 +1339,16 @@ func (a openAISpeechTestAccount) GetConfiguredRelays() ([]string, error) {
 
 // GetConfigForRelay finds no relay: this account configures none.
 func (a openAISpeechTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a openAISpeechTestAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a openAISpeechTestAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
 	return nil, nil
 }
 
