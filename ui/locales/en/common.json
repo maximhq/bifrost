@@ -1,4 +1,5 @@
 {
+	"providerLogo": "{{provider}} logo",
 	"save": "Save",
 	"cancel": "Cancel",
 	"loading": "Loading…",

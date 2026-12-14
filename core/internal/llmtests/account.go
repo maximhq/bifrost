@@ -162,6 +162,8 @@ type ComprehensiveTestConfig struct {
 	// reject a function schema whose properties object is empty or absent (e.g. Runware, whose
 	// OpenAI-compatible endpoint requires a non-empty properties object).
 	SkipEmptyToolSchemas bool
+
+	ResponsesMaxOutputTokens *int // Optional cap for Responses fixtures on quota-limited accounts.
 }
 
 // ComprehensiveTestAccount provides a test implementation of the Account interface for comprehensive testing.
@@ -193,6 +195,7 @@ func (account *ComprehensiveTestAccount) GetConfiguredProviders() ([]schemas.Mod
 		schemas.Parasail,
 		schemas.Elevenlabs,
 		schemas.Perplexity,
+		schemas.Gnani,
 		schemas.Cerebras,
 		schemas.DeepSeek,
 		schemas.Gemini,
@@ -513,6 +516,9 @@ func (account *ComprehensiveTestAccount) GetKeysForProvider(ctx context.Context,
 				UseForBatchAPI: bifrost.Ptr(true),
 			},
 		}, nil
+	case schemas.Gnani:
+		// Let the unsupported batch and file tests reach the provider after key selection.
+		return []schemas.Key{{Value: *schemas.NewSecretVar("env.GNANI_API_KEY"), Models: []string{"*"}, Weight: 1, UseForBatchAPI: bifrost.Ptr(true)}}, nil
 	case schemas.Cerebras:
 		return []schemas.Key{
 			{
@@ -982,6 +988,11 @@ func (account *ComprehensiveTestAccount) GetConfigForProvider(providerKey schema
 				Concurrency: Concurrency,
 				BufferSize:  10,
 			},
+		}, nil
+	case schemas.Gnani:
+		return &schemas.ProviderConfig{
+			NetworkConfig:            schemas.NetworkConfig{MaxRetries: 2, RetryBackoffInitial: 1500 * time.Millisecond, RetryBackoffMax: 3 * time.Second},
+			ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},
 		}, nil
 	case schemas.Cerebras:
 		return &schemas.ProviderConfig{

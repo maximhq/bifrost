@@ -43,6 +43,7 @@ export const MATCH_ORDER = [
   // After huggingface, whose router serves Baseten-hosted models; ahead of anthropic and
   // openai, which Baseten rows name through the /anthropic route and OpenAI-only fields.
   "baseten",
+  "gnani",
   "vertex",
   "azure",
   "bedrock_mantle",

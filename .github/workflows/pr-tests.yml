@@ -95,6 +95,7 @@ jobs:
             api.groq.com:443
             api.mistral.ai:443
             api.openai.com:443
+            api.vachana.ai:443
             api.parasail.io:443
             api.perplexity.ai:443
             api.replicate.com:443
@@ -231,6 +232,7 @@ jobs:
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
+          GNANI_API_KEY: ${{ secrets.GNANI_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
