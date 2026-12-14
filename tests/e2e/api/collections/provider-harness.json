@@ -9862,6 +9862,107 @@
               ]
             }
           }
+        },
+        {
+          "name": "[EXPECT-400] POST /v1/alpha/search openai gpt-5.6-luna web search without id - OpenAI rejects it after passthrough dispatch",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Codex's standalone web search posts to {base_url}/alpha/search, which Bifrost serves as an",
+                  "// OpenAI passthrough. The body lacks the required id, so OpenAI refuses it with its own 400",
+                  "// without searching; a 405 or any other status from Bifrost itself fails the case.",
+                  "pm.test('OpenAI rejects the search without an id', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  var err = (pm.response.json() || {}).error || {};",
+                  "  pm.expect(err.code, 'failed: ' + pm.response.text()).to.equal('missing_required_parameter');",
+                  "  pm.expect(err.param, 'failed: ' + pm.response.text()).to.equal('id');",
+                  "});",
+                  "pm.test('the search is dispatched as a passthrough to /v1/alpha/search', function () {",
+                  "  pm.expect(pm.response.headers.get('x-bifrost-request-type'), pm.response.text()).to.equal('passthrough');",
+                  "  pm.expect(pm.response.headers.get('x-bifrost-passthrough-path'), pm.response.text()).to.equal('/v1/alpha/search');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gpt-5.6-luna\",\n  \"commands\": {\n    \"search_query\": [\n      {\n        \"q\": \"bifrost\"\n      }\n    ]\n  },\n  \"settings\": {\n    \"search_context_size\": \"low\",\n    \"external_web_access\": true\n  },\n  \"max_output_tokens\": 200\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/alpha/search",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "alpha",
+                "search"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] POST /openai/v1/alpha/search openai gpt-5.6-luna web search without id - OpenAI rejects it after passthrough dispatch",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Codex's standalone web search posts to {base_url}/alpha/search, which Bifrost serves as an",
+                  "// OpenAI passthrough. The body lacks the required id, so OpenAI refuses it with its own 400",
+                  "// without searching; a 405 or any other status from Bifrost itself fails the case.",
+                  "pm.test('OpenAI rejects the search without an id', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  var err = (pm.response.json() || {}).error || {};",
+                  "  pm.expect(err.code, 'failed: ' + pm.response.text()).to.equal('missing_required_parameter');",
+                  "  pm.expect(err.param, 'failed: ' + pm.response.text()).to.equal('id');",
+                  "});",
+                  "pm.test('the search is dispatched as a passthrough to /v1/alpha/search', function () {",
+                  "  pm.expect(pm.response.headers.get('x-bifrost-request-type'), pm.response.text()).to.equal('passthrough');",
+                  "  pm.expect(pm.response.headers.get('x-bifrost-passthrough-path'), pm.response.text()).to.equal('/v1/alpha/search');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gpt-5.6-luna\",\n  \"commands\": {\n    \"search_query\": [\n      {\n        \"q\": \"bifrost\"\n      }\n    ]\n  },\n  \"settings\": {\n    \"search_context_size\": \"low\",\n    \"external_web_access\": true\n  },\n  \"max_output_tokens\": 200\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/alpha/search",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "alpha",
+                "search"
+              ]
+            }
+          }
         }
       ]
     },
