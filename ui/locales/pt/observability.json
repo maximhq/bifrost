@@ -1258,6 +1258,7 @@
 		"filters": "Filtros",
 		"hideFilters": "Ocultar filtros",
 		"noResults": "Sem resultados",
+		"unassigned": "Não atribuído",
 		"searchOrAddAStopReason": "Procurar ou adicionar uma razão de paragem",
 		"toolCalls": "Chamadas de Ferramentas",
 		"searchOrAddAFunctionName": "Procurar ou adicionar um nome de função",
