@@ -1317,3 +1317,16 @@ func TestWrapConvertedStreamPostHookRunner_ToolCallIndexes(t *testing.T) {
 		assert.Equal(t, []uint16{0, 0, 1, 1}, got)
 	})
 }
+
+// A fallback refused by a plugin's short-circuit keeps the Go error the plugin raised, so an
+// in-process caller can tell it from a provider answer with the same status and text; the cause
+// never reaches the wire.
+func TestFallbackAttemptOfKeepsTheCause(t *testing.T) {
+	refused := errors.New("refused by a plugin")
+	attempt := fallbackAttemptOf(schemas.Fallback{Provider: "prov-b", Model: "m-b"},
+		&schemas.BifrostError{StatusCode: schemas.Ptr(http.StatusForbidden), Error: &schemas.ErrorField{Message: "blocked", Error: refused}})
+	assert.ErrorIs(t, attempt.Cause, refused)
+	wire, err := sonic.Marshal(attempt)
+	assert.NoError(t, err)
+	assert.NotContains(t, string(wire), "refused by a plugin")
+}
