@@ -3,7 +3,7 @@ import { Progress } from "@/components/ui/progress";
 import { getLocale } from "@/lib/i18n";
 import { getErrorMessage } from "@/lib/store";
 import { useCancelComplexitySuggestionRunMutation } from "@/lib/store/apis/governanceApi";
-import { SuggestionRun } from "@/lib/types/complexityRouter";
+import { SuggestionRun } from "@/lib/types/modelRouters";
 import { cn } from "@/lib/utils";
 import { formatDistanceToNow } from "date-fns";
 import { LoaderCircle, Play, Settings2 } from "lucide-react";

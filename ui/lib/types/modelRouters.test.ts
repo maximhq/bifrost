@@ -1,5 +1,5 @@
 import { describe, test, expect } from "vitest";
-import { DEFAULT_SEMANTIC_TIMEOUT_MS, formatSemanticTimeout, parseSemanticTimeoutMs } from "./complexityRouter";
+import { DEFAULT_SEMANTIC_TIMEOUT_MS, formatSemanticTimeout, parseSemanticTimeoutMs } from "./modelRouters";
 
 describe("parseSemanticTimeoutMs", () => {
 	test("parses single-unit durations", () => {

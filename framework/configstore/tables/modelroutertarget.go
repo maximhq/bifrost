@@ -44,7 +44,7 @@ type TableModelRouterTarget struct {
 	Weight          float64 `gorm:"not null;default:1" json:"weight"`
 	TTFTTimeoutMs   *int    `gorm:"column:ttft_timeout_ms" json:"ttft_timeout_ms,omitempty"` // streaming first-token deadline; nil = off
 
-	Fallbacks       *string           `gorm:"type:text" json:"-"` // replace the request's chain when chosen; none keeps the routing rules' chain
+	Fallbacks       *string           `gorm:"type:text" json:"-"` // replace the request's chain when chosen; none keeps the request's own chain
 	ParsedFallbacks []RoutingFallback `gorm:"-" json:"fallbacks,omitempty"`
 }
 

@@ -1,5 +1,5 @@
 // Unified async customer selector — the single way to pick a governance
-// customer (routing rules, model limits, pricing overrides).
+// customer (model routers, model limits, pricing overrides).
 //
 // Lives in OSS because /governance/customers is an OSS endpoint; there is no
 // enterprise customers API.

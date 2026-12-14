@@ -15,7 +15,7 @@ import (
 )
 
 // modelRouterTiersKey keys the per-request record of each classifier's answer,
-// keyed by runtime id ("" for the Complexity Router page's config). A request
+// keyed by router id. A request
 // can be classified by several routers on its way through the walk; the record
 // keeps each answer, so each router has its own continuation tier persisted
 // (persistComplexityTurnTier), and a classifier asked again within the request
@@ -113,8 +113,6 @@ func (p *RoutingPlugin) applyModelRouters(ctx *schemas.BifrostContext, req *sche
 	if arrivedModel == "" {
 		return ""
 	}
-	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
-	queryParams, _ := ctx.Value(schemas.BifrostContextKeyRequestQuery).(map[string]string)
 
 	provider, model := arrivedProvider, arrivedModel
 	var (
@@ -133,37 +131,8 @@ func (p *RoutingPlugin) applyModelRouters(ctx *schemas.BifrostContext, req *sche
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
 				fmt.Sprintf("Chain step %d: re-evaluating with provider=%s, model=%s", step, provider, model))
 		}
-		evaluation := &rules.EvaluationContext{
-			Scope:       scope,
-			Provider:    provider,
-			Model:       model,
-			RequestType: string(req.RequestType),
-			Headers:     headers,
-			QueryParams: queryParams,
-			// Read for the provider and model of this pass, so a chained
-			// router's choice is tested against its own budget and limits.
-			BudgetAndRateLimitStatus: p.governance.GetBudgetAndRateLimitStatus(ctx, provider, model, nil, nil, nil),
-		}
-		// A router that fired is passed over by its own id, which needs no record, so one
-		// whose record is deleted during the walk is passed over too. A router whose
-		// routing rule fired is passed over when it is visited, on the record it decides with.
-		var skip func(routerID string) bool
-		if len(fired) > 0 {
-			skip = func(routerID string) bool {
-				_, done := fired[routerOwnFireKey(routerID)]
-				return done
-			}
-		}
-		var choice *routerChoice
-		err := p.routerMatcher.Walk(ctx, evaluation, skip, func(matched rules.MatchedRouter) bool {
-			var outcome routerStep
-			choice, outcome = p.visitModelRouter(ctx, req, matched, provider, model, largePayload, fired)
-			if outcome == routerPassed {
-				return false
-			}
-			took = took || outcome != routerMissing
-			return true
-		})
+		choice, tookThisPass, err := p.walkModelRouters(ctx, req, scope, provider, model, largePayload, fired)
+		took = took || tookThisPass
 		if err != nil {
 			p.logger.Error("failed to match model routers: %v", err)
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelError, fmt.Sprintf("Model router matching error: %v", err))
@@ -176,13 +145,7 @@ func (p *RoutingPlugin) applyModelRouters(ctx *schemas.BifrostContext, req *sche
 		if !choice.chain {
 			break
 		}
-		if fired == nil {
-			fired = make(map[string]struct{}, 2)
-		}
-		fired[routerOwnFireKey(choice.routerID)] = struct{}{}
-		if choice.ruleKey != "" {
-			fired[choice.ruleKey] = struct{}{}
-		}
+		fired = rememberFired(fired, choice)
 	}
 	if took {
 		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineModelRouter)
@@ -204,14 +167,83 @@ func (p *RoutingPlugin) applyModelRouters(ctx *schemas.BifrostContext, req *sche
 	return ""
 }
 
+// walkModelRouters is one pass of the walk, on the provider and model the
+// request has at this point of the chain: the routers whose routing matches are
+// visited in order until one decides (visitModelRouter). It returns the choice
+// of the router that picked a target, nil when none did, and whether a router
+// took the request, by choosing a target or by keeping it.
+func (p *RoutingPlugin) walkModelRouters(
+	ctx *schemas.BifrostContext,
+	req *schemas.BifrostRequest,
+	scope rules.GovernanceScope,
+	provider schemas.ModelProvider,
+	model string,
+	largePayload bool,
+	fired map[string]struct{},
+) (choice *routerChoice, took bool, err error) {
+	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
+	queryParams, _ := ctx.Value(schemas.BifrostContextKeyRequestQuery).(map[string]string)
+	evaluation := &rules.EvaluationContext{
+		Scope:       scope,
+		Provider:    provider,
+		Model:       model,
+		RequestType: string(req.RequestType),
+		Headers:     headers,
+		QueryParams: queryParams,
+		// Read for the provider and model of this pass, so a chained
+		// router's choice is tested against its own budget and limits.
+		BudgetAndRateLimitStatus: p.governance.GetBudgetAndRateLimitStatus(ctx, provider, model, nil, nil, nil),
+	}
+	// A router that fired is passed over by its own id, which needs no record, so one
+	// whose record is deleted during the walk is passed over too. A router whose
+	// routing rule fired is passed over when it is visited, on the record it decides with.
+	var skip func(routerID string) bool
+	if len(fired) > 0 {
+		skip = func(routerID string) bool {
+			_, done := fired[routerOwnFireKey(routerID)]
+			return done
+		}
+	}
+	err = p.routerMatcher.Walk(ctx, evaluation, skip, func(matched rules.MatchedRouter) bool {
+		var outcome routerStep
+		choice, outcome = p.visitModelRouter(ctx, req, matched, provider, model, largePayload, fired)
+		if outcome == routerPassed {
+			return false
+		}
+		took = took || outcome != routerMissing
+		return true
+	})
+	return choice, took, err
+}
+
+// rememberFired adds a chained router's choice to what the next passes skip:
+// the router by its own id, and the routing rule it was made from, if any.
+func rememberFired(fired map[string]struct{}, choice *routerChoice) map[string]struct{} {
+	if fired == nil {
+		fired = make(map[string]struct{}, 2)
+	}
+	fired[routerOwnFireKey(choice.routerID)] = struct{}{}
+	if choice.ruleKey != "" {
+		fired[choice.ruleKey] = struct{}{}
+	}
+	return fired
+}
+
 // visitModelRouter lets one router whose routing matched decide on the
 // request, which has provider and model at this point of the walk. matched
-// carries the chain and empty_target of the routing it matched under. It returns
-// the router's choice when it picked a target, and what the walk does next.
+// carries the chain and empty_target of the routing it matched under. It
+// returns the router's choice when it picked a target, and what the walk does
+// next. A router decides in three steps:
+//
+//  1. which router it is (visitedRouter): one that cannot decide passes the
+//     request on, or keeps it when its classifier is not loaded;
+//  2. its tier and the target for it: a classifier router classifies the
+//     request, a conditional router has no tier, and a router with no tier or
+//     no target passes the request on or keeps it (passOrKeep);
+//  3. its choice of that target (newRouterChoice).
+//
 // A router that takes the request, by choosing a target or by keeping it, is
-// recorded on the request; one that passes it on is not. fired holds what
-// chained routers that chose in earlier passes are remembered by: a router made
-// from a routing rule that fired passes the request on.
+// recorded on the request; one that passes it on is not.
 func (p *RoutingPlugin) visitModelRouter(
 	ctx *schemas.BifrostContext,
 	req *schemas.BifrostRequest,
@@ -221,86 +253,124 @@ func (p *RoutingPlugin) visitModelRouter(
 	largePayload bool,
 	fired map[string]struct{},
 ) (*routerChoice, routerStep) {
-	routerID := matched.ID
-	// A classifier router is served by its runtime, and read from its saved
-	// record for its name, targets and routing. One whose record the live
-	// store does not hold still classifies, as a router with no targets. A
-	// conditional router is served from its record alone. A router with
-	// neither has been deleted, and its route is left only until the deletion
-	// reaches the matcher: it decides nothing, as once the route is gone.
-	router := &configstore.ModelRouter{ID: routerID}
-	record, saved := p.routerRecord(routerID)
-	if saved {
-		router = &record.Router
-	}
-	// Routers made from one routing rule fire once between them, as the rule did.
-	if len(fired) > 0 {
-		if ruleKey := routerRuleFireKey(router); ruleKey != "" {
-			if _, done := fired[ruleKey]; done {
-				return nil, routerPassed
-			}
-		}
-	}
-	conditional := isConditionalRouter(router)
-	rt, served := p.modelRouter(routerID)
-	if !saved && !served {
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
-			fmt.Sprintf("Model router %q matched but has been deleted; trying the next router", routerID))
-		return nil, routerPassed
-	}
-	if !conditional && !served {
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelWarn,
-			fmt.Sprintf("Model router %q matched but is not loaded; keeping provider=%s, model=%s", routerID, provider, model))
-		return nil, routerMissing
+	router, rt, step := p.visitedRouter(ctx, matched.ID, provider, model, fired)
+	if router == nil {
+		return nil, step
 	}
 	name := router.Name
 	if name == "" {
-		name = routerID
+		name = router.ID
 	}
-	nextRouter := matched.NextRouter
-	passesOn := conditional || largePayload || nextRouter
+	conditional := isConditionalRouter(router)
 
 	tier := ""
 	if !conditional {
 		result := p.computeRouterComplexity(ctx, req, rt)
 		if result == nil {
-			if passesOn {
-				ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
-					fmt.Sprintf("Model router '%s' produced no tier; trying the next router", name))
-				return nil, routerPassed
-			}
-			recordModelRouter(ctx, routerID, name)
-			ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
-				fmt.Sprintf("Model router '%s' produced no tier; keeping provider=%s, model=%s", name, provider, model))
-			return nil, routerKept
+			// A large payload has nothing to classify, so a router with no tier the session
+			// remembers passes it on.
+			return passOrKeep(ctx, router.ID, name, "produced no tier", largePayload || matched.NextRouter, provider, model)
 		}
 		tier = result.Tier
 	}
-
 	target, ok := rules.SelectModelRouterTarget(router.Targets, tier)
 	if !ok {
-		switch {
-		case conditional:
-			ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
-				fmt.Sprintf("Model router '%s' has no target; trying the next router", name))
-			return nil, routerPassed
-		case nextRouter:
-			// A tier the session remembers on a large payload is followed as on any request.
-			ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
-				fmt.Sprintf("Model router '%s' has no model for tier=%s; trying the next router", name, tier))
-			return nil, routerPassed
+		if conditional {
+			return passOrKeep(ctx, router.ID, name, "has no target", true, provider, model)
 		}
-		recordModelRouter(ctx, routerID, name)
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
-			fmt.Sprintf("Model router '%s' has no model for tier=%s; keeping provider=%s, model=%s", name, tier, provider, model))
-		return nil, routerKept
+		// A tier the session remembers on a large payload is followed as on any request.
+		return passOrKeep(ctx, router.ID, name, "has no model for tier="+tier, matched.NextRouter, provider, model)
 	}
 
+	choice := newRouterChoice(router, name, matched.Chain, target, provider, model)
+	recordModelRouter(ctx, router.ID, name)
+	ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo, matchedRouterLine(router, name, tier, choice))
+	return choice, routerApplied
+}
+
+// visitedRouter is the router a match names, read from its saved record, with
+// the classifier runtime that serves it. A router that cannot decide on the
+// request is nil, with the step its visit ends with:
+//
+//   - a router made from a routing rule that already fired in this request
+//     passes it on, as the rule fired once;
+//   - a router with neither a record nor a runtime has been deleted, and its
+//     route is left only until the deletion reaches the matcher: it passes the
+//     request on, as once the route is gone;
+//   - a classifier router whose classifier is not loaded keeps the request
+//     (routerMissing).
+//
+// A classifier router whose record the live store does not hold still
+// classifies, as a router with no targets; a conditional router is served
+// from its record alone.
+func (p *RoutingPlugin) visitedRouter(
+	ctx *schemas.BifrostContext,
+	routerID string,
+	provider schemas.ModelProvider,
+	model string,
+	fired map[string]struct{},
+) (*configstore.ModelRouter, *modelRouterRuntime, routerStep) {
+	record, saved := p.routerRecord(routerID)
+	var router *configstore.ModelRouter
+	if saved {
+		router = &record.Router
+	} else {
+		router = &configstore.ModelRouter{ID: routerID}
+	}
+	if len(fired) > 0 {
+		if ruleKey := routerRuleFireKey(router); ruleKey != "" {
+			if _, done := fired[ruleKey]; done {
+				return nil, nil, routerPassed
+			}
+		}
+	}
+	rt, served := p.modelRouter(routerID)
+	if !saved && !served {
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
+			fmt.Sprintf("Model router %q matched but has been deleted; trying the next router", routerID))
+		return nil, nil, routerPassed
+	}
+	if !isConditionalRouter(router) && !served {
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelWarn,
+			fmt.Sprintf("Model router %q matched but is not loaded; keeping provider=%s, model=%s", routerID, provider, model))
+		return nil, nil, routerMissing
+	}
+	return router, rt, routerApplied
+}
+
+// passOrKeep ends the visit of a router that decided nothing: why says what it
+// could not do, as the routing trail words it. When passesOn, the walk goes on
+// to the next router; otherwise the router keeps the request as it is, is
+// recorded on it, and the walk ends.
+func passOrKeep(ctx *schemas.BifrostContext, routerID, name, why string, passesOn bool, provider schemas.ModelProvider, model string) (*routerChoice, routerStep) {
+	if passesOn {
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
+			fmt.Sprintf("Model router '%s' %s; trying the next router", name, why))
+		return nil, routerPassed
+	}
+	recordModelRouter(ctx, routerID, name)
+	ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
+		fmt.Sprintf("Model router '%s' %s; keeping provider=%s, model=%s", name, why, provider, model))
+	return nil, routerKept
+}
+
+// newRouterChoice is a router's choice of target, on the request as the walk has
+// it: a target field left unset keeps the request's provider or model. Its
+// fallbacks are the target's own for a classifier router and the router's for a
+// conditional router.
+func newRouterChoice(
+	router *configstore.ModelRouter,
+	name string,
+	chain bool,
+	target configstoreTables.TableModelRouterTarget,
+	provider schemas.ModelProvider,
+	model string,
+) *routerChoice {
 	choice := &routerChoice{
-		routerID:   routerID,
+		routerID:   router.ID,
 		routerName: name,
 		ruleKey:    routerRuleFireKey(router),
-		chain:      matched.Chain,
+		chain:      chain,
 		provider:   provider,
 		model:      model,
 		target:     target,
@@ -311,14 +381,11 @@ func (p *RoutingPlugin) visitModelRouter(
 	if target.Model != nil && strings.TrimSpace(*target.Model) != "" {
 		choice.model = strings.TrimSpace(*target.Model)
 	}
-	recordModelRouter(ctx, routerID, name)
-	ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo, matchedRouterLine(router, name, tier, choice))
-	return choice, routerApplied
+	return choice
 }
 
 // matchedRouterLine is the routing trail's line for a router that chose a
-// target, written as a matched routing rule's was: the router and its
-// condition, the tier a classifier router gave the request, then the target's
+// target: the router and its condition, the tier a classifier router gave the request, then the target's
 // weight, the provider and model the request has once it is applied, and the
 // fallbacks and first-token deadline the choice brings.
 func matchedRouterLine(router *configstore.ModelRouter, name, tier string, choice *routerChoice) string {
@@ -379,7 +446,7 @@ func (p *RoutingPlugin) applyModelRouterChoice(
 		ctx.SetValue(schemas.BifrostContextKeyStreamFirstTokenTimeout, time.Duration(*ms)*time.Millisecond)
 	}
 	if len(target.ParsedFallbacks) > 0 {
-		req.SetFallbacks(resolveRuleFallbacks(ctx, schemas.RoutingEngineModelRouter, "Model router '"+choice.routerName+"'", target.ParsedFallbacks, model))
+		req.SetFallbacks(resolveRouterFallbacks(ctx, schemas.RoutingEngineModelRouter, "Model router '"+choice.routerName+"'", target.ParsedFallbacks, model))
 		return true
 	}
 	return false
@@ -437,11 +504,11 @@ func (p *RoutingPlugin) routerChainMaxDepth() int {
 	return rules.DefaultChainMaxDepth
 }
 
-// resolveRuleFallbacks turns a rule's fallback chain into the request's. A
+// resolveRouterFallbacks turns a router's fallback chain into the request's. A
 // fallback that omits its model keeps model, the one the step received, as
 // "provider/" documents; one that names no provider is skipped and logged
-// under engine with the rule's label.
-func resolveRuleFallbacks(ctx *schemas.BifrostContext, engine, label string, fallbacks []configstoreTables.RoutingFallback, model string) []schemas.Fallback {
+// under engine with the router's label.
+func resolveRouterFallbacks(ctx *schemas.BifrostContext, engine, label string, fallbacks []configstoreTables.RoutingFallback, model string) []schemas.Fallback {
 	resolved := make([]schemas.Fallback, 0, len(fallbacks))
 	for _, fb := range fallbacks {
 		fallback := fb.Resolved()

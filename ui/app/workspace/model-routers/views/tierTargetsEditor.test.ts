@@ -1,4 +1,4 @@
-import type { ModelRouterTarget } from "@/lib/types/complexityRouter";
+import type { ModelRouterTarget } from "@/lib/types/modelRouters";
 import type { TFunction } from "i18next";
 import { describe, expect, test } from "vitest";
 import { addTargetTo, removeTargetAt, updateTargetAt } from "./tierTargets";
@@ -220,7 +220,7 @@ describe("validateTierTargets", () => {
 		expect(validateTierTargets([target({ tier: "COMPLEX", model: "claude-opus" })], t)).toEqual({});
 	});
 
-	// A target that names neither keeps the request's provider and model, as a routing rule's could.
+	// A target that names neither keeps the request's provider and model.
 	test("a target may name a provider, a model, both or neither", () => {
 		expect(validateTierTargets([target({ provider: "openai" })], t)).toEqual({});
 		expect(validateTierTargets([target({ model: "gpt-4o" })], t)).toEqual({});

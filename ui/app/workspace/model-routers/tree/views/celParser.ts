@@ -1,7 +1,7 @@
 /**
  * CEL (Common Expression Language) parsing and evaluation helpers.
  *
- * Only handles the subset of CEL actually used in routing rule conditions:
+ * Only handles the subset of CEL actually used in router conditions:
  * equality/inequality, startsWith, contains, in-list, header access, and
  * simple numeric comparisons.
  */

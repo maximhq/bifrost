@@ -7,7 +7,7 @@ describe("deriveTitleFromPathname", () => {
 	});
 
 	it("splits hyphenated segments into words", () => {
-		expect(deriveTitleFromPathname("/workspace/routing-rules")).toBe("Routing Rules");
+		expect(deriveTitleFromPathname("/workspace/model-routers")).toBe("Model Routers");
 	});
 
 	it("shouts known acronyms", () => {

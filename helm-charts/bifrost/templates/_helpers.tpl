@@ -882,8 +882,12 @@ false
 {{- if hasKey .Values.bifrost.governance "projects" }}
 {{- $_ := set $governance "projects" (default (list) .Values.bifrost.governance.projects) }}
 {{- end }}
+{{- /* Deprecated and ignored: rendered so the gateway warns that it drops them and names the migration command. */}}
 {{- if .Values.bifrost.governance.routingRules }}
 {{- $_ := set $governance "routing_rules" .Values.bifrost.governance.routingRules }}
+{{- end }}
+{{- if .Values.bifrost.governance.complexityAnalyzerConfig }}
+{{- $_ := set $governance "complexity_analyzer_config" .Values.bifrost.governance.complexityAnalyzerConfig }}
 {{- end }}
 {{- if .Values.bifrost.governance.modelConfigs }}
 {{- $_ := set $governance "model_configs" .Values.bifrost.governance.modelConfigs }}
@@ -893,9 +897,6 @@ false
 {{- end }}
 {{- if .Values.bifrost.governance.pricingOverrides }}
 {{- $_ := set $governance "pricing_overrides" .Values.bifrost.governance.pricingOverrides }}
-{{- end }}
-{{- if .Values.bifrost.governance.complexityAnalyzerConfig }}
-{{- $_ := set $governance "complexity_analyzer_config" .Values.bifrost.governance.complexityAnalyzerConfig }}
 {{- end }}
 {{- if .Values.bifrost.governance.authConfig }}
 {{- $authConfig := dict }}

@@ -23,15 +23,15 @@ const (
 	reservedModelRouterID    = "defaults" // a route of its own beside the by-id routes
 )
 
-// ModelRouter is one router: its identity, its mode, and the classifier
-// configuration the Complexity Router page edits, phrase suggestions
-// included. The config is embedded so a router reads, in config.json and over
+// ModelRouter is one router: its identity, its mode, and its classifier
+// configuration, phrase suggestions included. The config is embedded so a router reads, in config.json and over
 // the API, as that config with an id, a name and a description beside it. A
 // conditional router classifies nothing: it carries the config's defaults and
 // never reads them.
 //
-// Routers are separate from the Complexity Router page's config, which stays
-// in governance_config and is the one routing rules read complexity_tier from.
+// The Complexity Router settings an earlier release kept in governance_config
+// are not read by routers; the upgrade from routing rules copies them into the
+// classifier routers it makes.
 //
 // Mode and Meta are set when the router is created and kept by every later
 // save. MigratedFromRoutingRules is read-only: it is true for a router the
@@ -60,8 +60,8 @@ type ModelRouter struct {
 // ValidateModelRouterIdentity trims a router's id, name and description in
 // place, reads an empty mode as classifier, and checks them; the
 // store's create and update run the same check. An id is any text of up to
-// 255 characters, as a routing rule's is, so a rule keeps its id when it
-// becomes a router: stores that key data by a router's id hash it or bind it
+// 255 characters, so the upgrade keeps a routing rule's id for the router
+// it makes: stores that key data by a router's id hash it or bind it
 // as a value, and none builds a name from it. The id `defaults` is reserved:
 // GET /api/routing/model-routers/defaults serves what a new router starts
 // from, so a router with that id could not be read by id.

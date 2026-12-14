@@ -118,9 +118,8 @@ reviews:
         - Store.Collections holds config-store collections only; flag methods added to it that merge records or hide state.
         - Store.Views holds tables derived from collections that several packages read, rebuilt by a subscriber once per
           publish; a table only one component uses stays with that component.
-        - Settings (client with the MCP settings, framework, global proxy, auth, complexity analyzer) are live-store
-          records read through their lib.Config accessor (ClientSettings, FrameworkSettings, GlobalProxyConfig,
-          AuthSettings, ComplexitySettings), or, in a plugin, framework package or handler given the live store, from
+        - Settings (client with the MCP settings, framework, global proxy, auth) are live-store records read through
+          their lib.Config accessor (ClientSettings, FrameworkSettings, GlobalProxyConfig, AuthSettings), or, in a plugin, framework package or handler given the live store, from
           its singleton (live.Singletons.ClientSettings.Get()). Flag a new plain settings field on lib.Config, a settings
           value read on the request path any other way (a collection Get, a config store read), a write that changes a
           value either one returned, and a plugin config, framework package or handler that takes a pointer into settings
@@ -130,7 +129,7 @@ reviews:
           the setting, on each read. Flag a component that does neither, and do not ask for a check on each read of one
           that refuses nil when it is built.
         - A settings write saves the rows, then its manager reload (ReloadClientConfigFromConfigStore, UpdateSyncConfig,
-          ReloadProxyConfig, ReloadAuthConfig, ReloadComplexityAnalyzerConfig) re-reads the record through
+          ReloadProxyConfig, ReloadAuthConfig) re-reads the record through
           lib.RefreshLiveStore and applies the runtime (header matcher, HTTP client factories, auth middleware, routing
           plugin, tool manager, refreshers) from the record. Flag a setting applied to the runtime from the request or
           before its row commits, a manager reload that takes the new value as a parameter, a failed re-read answered with
@@ -385,18 +384,19 @@ reviews:
         harness cases", skill .claude/skills/routing-harness/SKILL.md).
 
         Review only behaviour the PR adds or changes, and only when it changes how a request is routed in a way a client can
-        observe (routing rules, model routers and the complexity router, the model catalog and key aliases, a model named
+        observe (model routers, conditional and classifier, the model catalog and key aliases, a model named
         without a provider, virtual key provider configs and governance load balancing, key selection and key pins, direct
         keys, session affinity, fallbacks and retries, extra_fields.routing_info, the x-bifrost-routing-info-* headers, the
         routing log trail). Check that the PR adds or updates scenarios in tests/e2e/api/runners/build-routing-wiring.mjs
-        (and build-model-catalog-wiring.mjs for catalog reads) covering what the skill's section 3 lists for that kind of
-        change:
-        - Routing rule: a match and a no-match for each CEL input it reads; each scope that can hold it and the order between
-          scopes; priority; each target shape (provider and model, model only, a key pin, weights, a first-token cutoff);
-          its fallbacks replacing the caller's, one the virtual key refuses and one whose provider was deleted; chains;
-          created, edited, disabled and deleted between requests; an invalid CEL refused with 400.
-        - Model router or complexity router: each classifier picking each tier and its fallback chain; tier targets and
-          fallbacks; a router after a rule; complexity_tier in a rule; the request types that classify.
+        (build-model-catalog-wiring.mjs for catalog reads, build-model-router-wiring.mjs for model routers) covering what
+        the skill's section 3 lists for that kind of change:
+        - Conditional router: a match and a no-match for each CEL input it reads; each scope that can hold it and the order
+          between scopes; priority; each target shape (provider and model, either alone, neither, a key pin, weights, a
+          first-token cutoff); its fallbacks replacing the caller's, one the virtual key refuses and one whose provider was
+          deleted; chains; created, edited, disabled and deleted between requests; an invalid CEL refused with 400.
+        - Classifier router: each classifier picking each tier; a request it cannot classify and a tier with no model, kept
+          or passed on; tier targets and fallbacks; a classifier router after a chained one; session tiers; the request
+          types that classify.
         - Catalog and aliases: provider and key mutations reaching /api/models and /api/models/details and the next route;
           exact, case-insensitive and regex aliases; a bare model resolved through the catalog, with its inferred fallbacks.
         - Virtual key routing: weighted, zero and allow-list-only configs; allowed and blacklisted models; a candidate that
