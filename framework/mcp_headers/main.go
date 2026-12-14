@@ -75,11 +75,13 @@ func NewProvider(configStore configstore.ConfigStore, live *livestore.Store, log
 	if logger == nil {
 		logger = bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 	}
-	credentials, err := newHeaderCredentialCache(live)
+	p := &Provider{configStore: configStore, logger: logger, clientSettings: live.Singletons.ClientSettings}
+	credentials, err := newHeaderCredentialCache(live, p.loadCredentialByMode)
 	if err != nil {
 		return nil, err
 	}
-	return &Provider{configStore: configStore, logger: logger, clientSettings: live.Singletons.ClientSettings, credentials: credentials}, nil
+	p.credentials = credentials
+	return p, nil
 }
 
 // SetTempTokenService installs the temp-token service used by
@@ -138,23 +140,17 @@ func (p *Provider) GetCredentialByMode(ctx context.Context, mode schemas.MCPAuth
 		// evict one of them.
 		identity = ""
 	}
-	key := headerCredentialCacheKey(mode, identity, mcpClientID)
-	if cached, ok := p.credentials.Get(key); ok {
-		return copyHeaderCredential(cached.credential), nil
-	}
-	cached, err := p.credentials.Fill(ctx, key, func() (cachedHeaderCredential, error) {
-		return p.loadCredentialByMode(ctx, mode, identity, mcpClientID)
-	})
+	cached, err := p.credentials.Get(ctx, headerCredentialRequest{mode: mode, identity: identity, mcpClientID: mcpClientID})
 	if err != nil {
 		return nil, err
 	}
 	return copyHeaderCredential(cached.credential), nil
 }
 
-// loadCredentialByMode is GetCredentialByMode's cache-miss path: the full
-// database lookup plus row-to-schema conversion.
-func (p *Provider) loadCredentialByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (cachedHeaderCredential, error) {
-	row, err := p.configStore.GetMCPPerUserHeaderCredentialByMode(ctx, mode, identity, mcpClientID)
+// loadCredentialByMode is the credential cache's loader, GetCredentialByMode's
+// cache-miss path: the full database lookup plus row-to-schema conversion.
+func (p *Provider) loadCredentialByMode(ctx context.Context, req headerCredentialRequest) (cachedHeaderCredential, error) {
+	row, err := p.configStore.GetMCPPerUserHeaderCredentialByMode(ctx, req.mode, req.identity, req.mcpClientID)
 	if err != nil {
 		return cachedHeaderCredential{}, fmt.Errorf("load mcp per-user header credential: %w", err)
 	}

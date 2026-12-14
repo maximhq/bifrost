@@ -48,7 +48,7 @@ type Manager struct {
 	// from cache.
 	ttl    time.Duration
 	errTTL time.Duration
-	cache  *livestore.Cache[*feedResult]
+	cache  *livestore.Cache[string, *feedResult]
 }
 
 // NewManager returns a Manager that refuses private and link-local targets,
@@ -64,13 +64,14 @@ func NewManager(live *livestore.Store) (*Manager, error) {
 		ttl:      DefaultTTL,
 		errTTL:   errorTTL,
 	}
-	// Concurrent readers of one feed cause one fetch and share its result.
-	cache, err := live.NewCache[*feedResult](context.Background(), itemsCache, livestore.WithSharedFills[*feedResult](), livestore.WithCacheTTL(func(r *feedResult) time.Duration {
-		if r.err != nil {
-			return m.errTTL
-		}
-		return m.ttl
-	}))
+	// The cache is keyed by URL. Concurrent readers of one feed cause one fetch and share its result.
+	cache, err := live.NewCache[string, *feedResult](context.Background(), itemsCache, func(url string) string { return url }, m.fetchResult,
+		livestore.WithSharedFills[*feedResult](), livestore.WithCacheTTL(func(r *feedResult) time.Duration {
+			if r.err != nil {
+				return m.errTTL
+			}
+			return m.ttl
+		}))
 	if err != nil {
 		return nil, err
 	}
@@ -93,22 +94,22 @@ func NewManagerWithClient(live *livestore.Store, client *http.Client) (*Manager,
 // Get returns the items for url, serving from cache while fresh. Concurrent
 // callers for the same URL share one upstream fetch.
 func (m *Manager) Get(ctx context.Context, url string) ([]Item, error) {
-	if r, ok := m.cache.Get(url); ok {
-		return r.items, r.err
-	}
 	// The fetch is shared and its result cached, so one caller's cancellation must
-	// not fail it for the rest, and waiters wait for it as before; Fetch still
-	// bounds it with fetchTimeout. A Forget that lands mid-fetch wins: the result
-	// is returned but not cached.
-	detached := context.WithoutCancel(ctx)
-	r, err := m.cache.Fill(detached, url, func() (*feedResult, string, error) {
-		items, err := m.Fetch(detached, url)
-		return &feedResult{items: items, err: err}, "", nil
-	})
+	// not fail it for the rest, and waiters wait for it; Fetch still bounds it
+	// with fetchTimeout. A Forget that lands mid-fetch wins: the result is
+	// returned but not cached.
+	r, err := m.cache.Get(context.WithoutCancel(ctx), url)
 	if err != nil {
 		return nil, err
 	}
 	return r.items, r.err
+}
+
+// fetchResult is the feed cache's loader: it fetches url and keeps the items or the error the fetch
+// failed with, so a failed fetch is cached too, for errTTL.
+func (m *Manager) fetchResult(ctx context.Context, url string) (*feedResult, string, error) {
+	items, err := m.Fetch(ctx, url)
+	return &feedResult{items: items, err: err}, "", nil
 }
 
 // Fetch downloads and parses url without touching the cache. Used directly to

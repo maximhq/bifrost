@@ -137,19 +137,19 @@ func NewOAuth2Provider(configStore configstore.ConfigStore, live *livestore.Stor
 		logger = bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 	}
 	SetLogger(logger)
-	tokens, err := newUserTokenCache(live)
-	if err != nil {
+	p := &OAuth2Provider{configStore: configStore, clientSettings: live.Singletons.ClientSettings, retryBaseDelay: time.Second}
+	var err error
+	if p.userTokens, err = newUserTokenCache(live, p.loadUserToken); err != nil {
 		return nil, err
 	}
-	grants, err := newIDJAGGrantCache(live)
-	if err != nil {
+	if p.idjagGrants, err = newIDJAGGrantCache(live, func(ctx context.Context, req idjagGrantRequest) (*idjagGrant, error) {
+		return p.issueIDJAG(ctx, req.config, req.subject)
+	}); err != nil {
 		return nil, err
 	}
-	endpoints, err := live.NewTable[string, *resourceEndpoint](context.Background(), resourceEndpointsTable, livestore.KeyedBy(livestore.KindMCPClient), livestore.WithTTL(resourceEndpointTTL))
-	if err != nil {
+	if p.resourceEndpoints, err = live.NewTable[string, *resourceEndpoint](context.Background(), resourceEndpointsTable, livestore.KeyedBy(livestore.KindMCPClient), livestore.WithTTL(resourceEndpointTTL)); err != nil {
 		return nil, err
 	}
-	p := &OAuth2Provider{configStore: configStore, clientSettings: live.Singletons.ClientSettings, retryBaseDelay: time.Second, userTokens: tokens, idjagGrants: grants, resourceEndpoints: endpoints}
 	if configStore != nil {
 		p.refreshLocks = configstore.NewDistributedLockManager(
 			configStore,
@@ -2165,20 +2165,14 @@ func (p *OAuth2Provider) CompleteUserOAuthFlow(ctx context.Context, state string
 // lookups are never cached, so a caller completing OAuth (or a token being
 // reactivated) becomes visible on the very next call.
 func (p *OAuth2Provider) GetUserAccessTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (string, error) {
-	key := userTokenCacheKey(mode, identity, mcpClientID, "")
-	if cached, ok := p.userTokens.Get(key); ok {
-		return cached.accessToken, nil
-	}
-	cached, err := p.userTokens.Fill(ctx, key, func() (cachedUserToken, error) {
-		return p.loadUserAccessTokenByMode(ctx, mode, identity, mcpClientID)
-	})
+	cached, err := p.userTokens.Get(ctx, userTokenRequest{source: storedUserToken, mode: mode, identity: identity, mcpClientID: mcpClientID})
 	if err != nil {
 		return "", err
 	}
 	return cached.accessToken, nil
 }
 
-// loadUserAccessTokenByMode is GetUserAccessTokenByMode's cache-miss path:
+// loadUserAccessTokenByMode is GetUserAccessTokenByMode's cache-miss path (see loadUserToken):
 // the full database lookup, including the lazy pre-flight refresh for a
 // known-expired row with a refresh token available.
 func (p *OAuth2Provider) loadUserAccessTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (cachedUserToken, error) {
