@@ -6,11 +6,11 @@ icon: "wifi-slash"
 
 ## Overview
 
-Bifrost reaches out to `getbifrost.ai` for two things:
+By default, Bifrost fetches the following catalog data from `getbifrost.ai`.
 
 | Data | Default source | Startup behaviour if unreachable |
 | --- | --- | --- |
-| Pricing and model parameter datasheets | `https://getbifrost.ai/datasheet` | Bifrost cannot start |
+| Pricing and model parameter datasheets | `https://getbifrost.ai/datasheet` and `https://getbifrost.ai/datasheet/model-parameters` | Bifrost needs stored data for each unreachable datasheet to start |
 | MCP server library catalog | `https://getbifrost.ai/mcp-library` | Bifrost starts, MCP Library page stays empty |
 
 Every one of these URLs accepts a `file://` value in `config.json`, so you can load the data from the local filesystem instead. `file://` values are only honoured when they come from `config.json`: the Web UI and `PUT /api/config` accept `http://` and `https://` URLs only.
@@ -18,6 +18,8 @@ Every one of these URLs accepts a `file://` value in `config.json`, so you can l
 ---
 
 ## Datasheets
+
+### Sync from local files
 
 **1. Download the datasheets** on a machine with internet access:
 
@@ -47,6 +49,26 @@ An absolute `file://` URL takes three slashes followed by the path. Relative ref
 </Note>
 
 **3. Ensure the files are accessible** to the Bifrost process at the configured paths before starting.
+
+### Use stored datasheets without automatic updates
+
+Set `pricing_sync_interval` to `0` to skip both startup and periodic syncs, including reads from `file://` sources. Bifrost serves pricing and model parameters already in the config store. With an empty store or no store, Bifrost starts without those datasheets.
+
+With a config store, select **Force Sync Now** in **Model Settings** to load both datasheets once from the configured sources. On an isolated host, point both URLs at local files before doing so. This leaves automatic sync off.
+
+To disable automatic datasheet and MCP library syncs together, and turn off periodic provider model discovery, use these independent settings.
+
+```json
+{
+  "framework": {
+    "pricing": {
+      "pricing_sync_interval": 0,
+      "mcp_library_sync_interval": 0,
+      "live_models_sync_interval": 0
+    }
+  }
+}
+```
 
 ---
 
@@ -111,7 +133,7 @@ If you do not want a server catalog at all, set the interval to `0`:
 }
 ```
 
-Bifrost then skips the catalog fetch at startup and never schedules a background sync, so no requests go to `getbifrost.ai`. Anything already stored in the database is still served, MCP servers can still be added manually, and **Force Sync Now** in the UI still runs on demand.
+Bifrost then skips startup and background syncs of the MCP library. Stored entries remain available. You can still add MCP servers manually or select **Force Sync Now** to update the library on demand.
 
 <Note>
 Catalog entries carry an `icon_url` pointing at a remote image. On an air-gapped host those images do not load and the UI falls back to a generic MCP icon. This is cosmetic and does not affect server connectivity.
@@ -121,9 +143,9 @@ Catalog entries carry an `icon_url` pointing at a remote image. On an air-gapped
 
 ## Keeping local data current
 
-Bifrost re-reads each local file on every sync tick, so updating a file on disk is enough. No restart is needed.
+When automatic sync is enabled, Bifrost reads each local file again at the next scheduled sync. With the interval set to `0`, run a manual sync after updating the files.
 
 | Setting | Cadence | Minimum | Disable |
 | --- | --- | --- | --- |
-| `pricing_sync_interval` | Default 24 h | 3600 s | Not supported |
+| `pricing_sync_interval` | Default 24 h | 3600 s | Set to `0` |
 | `mcp_library_sync_interval` | Default 24 h | 3600 s | Set to `0` |

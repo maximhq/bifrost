@@ -27,7 +27,8 @@ const (
 )
 
 // Config groups the values the composer hands to New / UpdateSyncConfig.
-// Zero values fall back to the Default* constants.
+// Empty URLs use their defaults. The composer supplies DefaultSyncInterval
+// for an omitted interval and zero for manual sync only.
 type Config struct {
 	URL                string
 	ModelParametersURL string
@@ -47,7 +48,7 @@ func (c Config) resolved() Config {
 	if c.ModelParametersURL == "" {
 		c.ModelParametersURL = DefaultModelParametersURL
 	}
-	if c.SyncInterval <= 0 {
+	if c.SyncInterval < 0 {
 		c.SyncInterval = DefaultSyncInterval
 	}
 	return c
@@ -193,7 +194,7 @@ func (s *Store) ModelParametersURLPublicOnly() bool {
 	return s.paramsURLPublicOnly
 }
 
-// SyncInterval returns the minimum elapsed time between background syncs.
+// SyncInterval returns the minimum elapsed time between background syncs, or zero when disabled.
 func (s *Store) SyncInterval() time.Duration {
 	s.syncCfgMu.RLock()
 	defer s.syncCfgMu.RUnlock()

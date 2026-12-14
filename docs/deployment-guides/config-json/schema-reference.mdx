@@ -401,7 +401,8 @@ Controls model pricing catalog sync and background model discovery:
 {
   "framework": {
     "pricing": {
-      "pricing_url": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "pricing_url": "https://getbifrost.ai/datasheet",
+      "model_parameters_url": "https://getbifrost.ai/datasheet/model-parameters",
       "pricing_sync_interval": 86400,
       "live_models_sync_interval": 3600
     }
@@ -411,10 +412,18 @@ Controls model pricing catalog sync and background model discovery:
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `pricing.pricing_url` | LiteLLM catalog | URL of a model pricing JSON file |
-| `pricing.pricing_sync_interval` | `86400` | Sync interval in seconds (minimum: `3600`) |
+| `pricing.pricing_url` | Bifrost datasheet | URL of a model pricing JSON file |
+| `pricing.model_parameters_url` | Bifrost model parameters | URL of the model parameters JSON file |
+| `pricing.pricing_sync_interval` | `86400` | Seconds between pricing and model parameter syncs. Set to `0` for manual sync only or at least `3600` for automatic sync. |
+| `pricing.mcp_library_sync_interval` | `86400` | Seconds between MCP library syncs. Set to `0` for manual sync only or at least `3600` for automatic sync. |
 | `pricing.live_models_sync_interval` | `3600` | How often each provider's model list is re-fetched, in seconds. `0` disables it (minimum when enabled: `60`) |
 | `pricing.openapi_url` | Unset | OpenAPI spec `/v1/mcp` builds its tools from: an http(s) URL, or a path relative to the app directory for air-gapped installs (absolute paths and paths leaving it are refused). Unset reads `https://getbifrost.ai/openapi-oss.json`. Saving a new value rebuilds `/v1/mcp` from it. If the new spec cannot be loaded, the previous tools stay in service and the new spec is tried again on a later settings save or on restart. A save that also turns off `client.bifrost_mcp_allow_writes` or clears `client.bifrost_url` never leaves the previous, broader tools in service: `/v1/mcp` either serves within the new settings or answers `503` and retries in the background |
+
+### Manual datasheet sync
+
+Set `framework.pricing.pricing_sync_interval` to `0` to skip pricing and model parameter downloads at startup, on settings changes and in the background. Bifrost loads any rows already in the config store. With an empty store, the datasheets stay empty until you select **Force Sync Now** in **Model Settings** or call `POST /api/pricing/force-sync`. A manual sync updates both datasheets and leaves automatic sync off.
+
+The MCP library and provider model lists have independent intervals. See [Air-gapped deployment](/deployment-guides/how-to/airgapped) for local file sources.
 
 ### Background model discovery
 

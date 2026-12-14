@@ -222,7 +222,8 @@ force-sync-pricing:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Force pricing sync
     description: |
-      Triggers an immediate pricing sync and resets the pricing sync timer.
+      Syncs pricing and model parameters immediately, even when pricing_sync_interval is 0.
+      A manual sync leaves automatic sync disabled if it was off.
     tags:
       - Configuration
     security:

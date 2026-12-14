@@ -7498,7 +7498,7 @@ func syncPluginsFromFile(ctx context.Context, config *Config, configData *Config
 //
 // DB values are authoritative once written — this allows runtime changes via the
 // management API to persist across restarts without requiring a config.json edit.
-// When the DB is absent or contains a corrupted/zero value the file config is used,
+// When the DB is absent or contains an invalid value the file config is used,
 // with the DB backfilled so the next startup finds a valid value.
 //
 // pricing_url supports the "env.VAR_NAME" prefix for full-string env substitution.
@@ -7515,11 +7515,8 @@ func syncPluginsFromFile(ctx context.Context, config *Config, configData *Config
 // built-in default is unmarked, so private-network mirrors and file:// keep
 // working.
 //
-// NOTE on pricingSyncInterval naming:
-// Despite its name, pricingSyncInterval is NOT a scheduling frequency.
-// It defines the minimum allowed elapsed time between sync executions.
-// The actual check occurs on a fixed ticker (syncWorkerTickerPeriod).
-// Effective sync frequency = max(syncWorkerTickerPeriod, pricingSyncInterval).
+// A zero sync interval disables automatic sync. Positive intervals specify
+// the minimum time between syncs, checked on a fixed ticker.
 func ResolveFrameworkPricingConfig(
 	dbConfig *configstoreTables.TableFrameworkConfig,
 	fileConfig *framework.FrameworkConfig,
@@ -7578,9 +7575,9 @@ func ResolveFrameworkPricingConfig(
 		if fileConfig.Pricing.PricingSyncInterval != nil {
 			val := *fileConfig.Pricing.PricingSyncInterval
 			switch {
-			case val <= 0:
+			case val < 0:
 				logger.Warn("pricing_sync_interval in config.json is invalid (%d seconds), ignoring — using default (%d seconds)", val, defaultSyncSeconds)
-			case val < modelcatalog.MinimumPricingSyncIntervalSec:
+			case val != modelcatalog.PricingSyncDisabled && val < modelcatalog.MinimumPricingSyncIntervalSec:
 				clamped := modelcatalog.MinimumPricingSyncIntervalSec
 				logger.Warn("pricing_sync_interval in config.json is below minimum (%d seconds), clamping to %d seconds", val, clamped)
 				fileSyncSeconds = &clamped
@@ -7782,10 +7779,10 @@ func ResolveFrameworkPricingConfig(
 
 		if dbConfig.PricingSyncInterval != nil {
 			val := *dbConfig.PricingSyncInterval
-			if val <= 0 {
+			if val < 0 {
 				logger.Warn("pricing_sync_interval in DB is corrupted (%d seconds), ignoring — backfilling with %d seconds", val, *resolvedSyncSeconds)
 				needsDBUpdate = true
-			} else if val < modelcatalog.MinimumPricingSyncIntervalSec {
+			} else if val != modelcatalog.PricingSyncDisabled && val < modelcatalog.MinimumPricingSyncIntervalSec {
 				logger.Warn("pricing_sync_interval in DB is below minimum (%d seconds) — backfilling", val)
 				if !fileChanged || fileSyncSeconds == nil {
 					clamped := modelcatalog.MinimumPricingSyncIntervalSec

@@ -24,6 +24,10 @@ const routingWiring = JSON.parse(
   readFileSync(join(here, "bifrost-routing-wiring.postman_collection.json"), "utf8"),
 );
 
+const modelCatalogWiring = JSON.parse(
+  readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"),
+);
+
 // Locate a request by "Folder / Request Name" and return one of its scripts.
 function scriptFor(path, listen, source = collection) {
   const wanted = path.split(" / ");
@@ -997,6 +1001,25 @@ const catalogBefore = JSON.stringify({
     mcp_library_url: "https://example.com/mcp",
     pricing_sync_interval: 86400,
   },
+});
+
+test("manual datasheet sync preserves client settings and restores the original interval, including zero", () => {
+  const script = (name, event) => scriptFor(
+    `Manual datasheet sync with automatic sync disabled / ${name} [manual-datasheet-sync]`, event, modelCatalogWiring,
+  );
+  for (const interval of [0, 7200]) {
+    const { vars } = run(script("01. read stored sync settings", "test"), {
+      responseBody: catalogBefore.replace("86400", String(interval)),
+    });
+    const payload = (name) => JSON.parse(run(script(name, "prerequest"), { variables: vars }).pm.request.body.raw);
+    const client = { log_retention_days: 1, compat: { should_drop_params: true } };
+    assert.deepStrictEqual(payload("02. disable automatic datasheet sync"), {
+      client_config: client, framework_config: { pricing_sync_interval: 0 },
+    });
+    assert.deepStrictEqual(payload("Cleanup / cleanup: restore pricing sync interval"), {
+      client_config: client, framework_config: { pricing_sync_interval: interval },
+    });
+  }
 });
 
 test("catalog read stores a restore payload holding exactly the three earlier catalog URLs", () => {

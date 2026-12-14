@@ -22113,20 +22113,16 @@ func TestResolveFrameworkPricingConfig(t *testing.T) {
 		require.Equal(t, defaultSyncSeconds, *normalizedModelCatalog.MCPLibrarySyncInterval)
 	})
 
-	t.Run("invalid db interval (zero) falls back and requests db update", func(t *testing.T) {
-		invalidDBSync := int64(0)
-		dbConfig := &tables.TableFrameworkConfig{
-			ID:                  5,
-			PricingURL:          &dbURL,
-			PricingSyncInterval: &invalidDBSync,
+	t.Run("zero db interval survives restart and an unchanged file", func(t *testing.T) {
+		file := &framework.FrameworkConfig{Pricing: &modelcatalog.Config{PricingSyncInterval: &fileSyncSeconds}}
+		db, _, _ := ResolveFrameworkPricingConfig(nil, file)
+		db.PricingSyncInterval = new(int64(0))
+		for _, source := range []*framework.FrameworkConfig{nil, file} {
+			table, catalog, update := ResolveFrameworkPricingConfig(db, source)
+			require.False(t, update)
+			require.Zero(t, *table.PricingSyncInterval)
+			require.Zero(t, *catalog.PricingSyncInterval)
 		}
-
-		normalizedTable, normalizedModelCatalog, needsDBUpdate := ResolveFrameworkPricingConfig(dbConfig, nil)
-		require.True(t, needsDBUpdate)
-		require.Equal(t, dbURL, *normalizedTable.PricingURL)
-		require.Equal(t, defaultSyncSeconds, *normalizedTable.PricingSyncInterval)
-		require.Equal(t, dbURL, *normalizedModelCatalog.PricingURL)
-		require.Equal(t, defaultSyncSeconds, *normalizedModelCatalog.PricingSyncInterval)
 	})
 
 	t.Run("invalid db interval (negative) falls back and requests db update", func(t *testing.T) {
@@ -22157,18 +22153,13 @@ func TestResolveFrameworkPricingConfig(t *testing.T) {
 		require.Equal(t, modelcatalog.MinimumPricingSyncIntervalSec, *normalizedModelCatalog.PricingSyncInterval)
 	})
 
-	t.Run("file interval of zero is ignored and defaults apply", func(t *testing.T) {
-		zero := int64(0)
-		fileConfig := &framework.FrameworkConfig{
-			Pricing: &modelcatalog.Config{
-				PricingSyncInterval: &zero,
-			},
-		}
-
-		normalizedTable, normalizedModelCatalog, needsDBUpdate := ResolveFrameworkPricingConfig(nil, fileConfig)
-		require.False(t, needsDBUpdate)
-		require.Equal(t, defaultSyncSeconds, *normalizedTable.PricingSyncInterval)
-		require.Equal(t, defaultSyncSeconds, *normalizedModelCatalog.PricingSyncInterval)
+	t.Run("file interval of zero disables automatic sync", func(t *testing.T) {
+		file := &framework.FrameworkConfig{Pricing: &modelcatalog.Config{PricingSyncInterval: new(int64(0))}}
+		table, catalog, update := ResolveFrameworkPricingConfig(nil, file)
+		require.False(t, update)
+		require.Zero(t, *table.PricingSyncInterval)
+		require.Zero(t, *catalog.PricingSyncInterval)
+		require.NotEmpty(t, table.ConfigHash)
 	})
 
 	t.Run("file interval negative is ignored and defaults apply", func(t *testing.T) {
@@ -22266,39 +22257,18 @@ func TestResolveFrameworkPricingConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("db corrupted (zero) with valid file interval uses file value and requests db backfill", func(t *testing.T) {
-		// Real-world recovery scenario: a pre-fix Bifrost wrote 0 nanoseconds (interpreted
-		// as 0 seconds) to the DB. The new code must heal this by preferring the valid
-		// file value and flagging the DB for an update so the next restart finds a sane
-		// value without requiring manual DB intervention.
-		corruptedDBSync := int64(0)
-		fileSync := int64(7200) // 2 hours — valid, above minimum
-
-		dbConfig := &tables.TableFrameworkConfig{
-			ID:                  9,
-			PricingURL:          &dbURL,
-			PricingSyncInterval: &corruptedDBSync,
+	t.Run("a changed file can disable and re-enable a stored interval", func(t *testing.T) {
+		file := &framework.FrameworkConfig{Pricing: &modelcatalog.Config{PricingSyncInterval: &fileSyncSeconds}}
+		db, _, _ := ResolveFrameworkPricingConfig(nil, file)
+		for _, interval := range []int64{0, 7200} {
+			file.Pricing.PricingSyncInterval = &interval
+			table, catalog, update := ResolveFrameworkPricingConfig(db, file)
+			require.True(t, update)
+			require.NotEqual(t, db.ConfigHash, table.ConfigHash)
+			require.Equal(t, interval, *table.PricingSyncInterval)
+			require.Equal(t, interval, *catalog.PricingSyncInterval)
+			db = table
 		}
-		fileConfig := &framework.FrameworkConfig{
-			Pricing: &modelcatalog.Config{
-				PricingSyncInterval: &fileSync,
-			},
-		}
-
-		tableOut, catalogOut, needsDBUpdate := ResolveFrameworkPricingConfig(dbConfig, fileConfig)
-
-		// DB corruption must be detected and flagged for backfill.
-		require.True(t, needsDBUpdate, "corrupted DB interval (zero) must trigger a DB backfill")
-
-		// The file-configured value (7200 s) must win over the corrupted DB value.
-		require.Equal(t, int64(7200), *tableOut.PricingSyncInterval,
-			"table output must reflect valid file interval, not corrupted DB value")
-		require.Equal(t, int64(7200), *catalogOut.PricingSyncInterval,
-			"catalog output must reflect valid file interval, not corrupted DB value")
-
-		// URL should still come from DB (only the interval was corrupted).
-		require.Equal(t, dbURL, *tableOut.PricingURL,
-			"URL from a valid DB field must still be used")
 	})
 
 	t.Run("openapi_url has no default to backfill; file applies, then DB wins until the file changes", func(t *testing.T) {

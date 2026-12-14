@@ -553,7 +553,7 @@ bifrost:
       pricingUrl: "https://getbifrost.ai/datasheet"
       # Custom model parameters URL
       modelParametersUrl: "https://getbifrost.ai/datasheet/model-parameters"
-      # Sync interval in seconds (default: 86400 = 24 hours, minimum: 3600)
+      # Pricing and model parameters sync in seconds (default 24h, min 3600). Use 0 for manual sync only.
       pricingSyncInterval: 86400
       # MCP server catalog URL (empty = default Bifrost catalog; accepts file:// for air-gapped)
       # mcpLibraryUrl: ""

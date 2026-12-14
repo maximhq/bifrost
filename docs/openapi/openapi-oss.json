@@ -40783,7 +40783,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Settings:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Force pricing sync",
-        "description": "Triggers an immediate pricing sync and resets the pricing sync timer.\n",
+        "description": "Syncs pricing and model parameters immediately, even when pricing_sync_interval is 0.\nA manual sync leaves automatic sync disabled if it was off.\n",
         "tags": [
           "Configuration"
         ],
@@ -118047,7 +118047,15 @@
               "pricing_sync_interval": {
                 "type": "integer",
                 "format": "int64",
-                "description": "Pricing sync interval in seconds"
+                "anyOf": [
+                  {
+                    "const": 0
+                  },
+                  {
+                    "minimum": 3600
+                  }
+                ],
+                "description": "Pricing and model parameters sync interval in seconds. Set to 0 for manual sync only or at least 3600 for automatic sync. Defaults to 86400."
               },
               "model_parameters_url": {
                 "type": "string",
@@ -119613,7 +119621,15 @@
               "pricing_sync_interval": {
                 "type": "integer",
                 "format": "int64",
-                "description": "Pricing sync interval in seconds"
+                "anyOf": [
+                  {
+                    "const": 0
+                  },
+                  {
+                    "minimum": 3600
+                  }
+                ],
+                "description": "Pricing and model parameters sync interval in seconds. Set to 0 for manual sync only or at least 3600 for automatic sync. Defaults to 86400."
               },
               "model_parameters_url": {
                 "type": "string",

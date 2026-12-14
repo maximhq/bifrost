@@ -2,6 +2,8 @@ package modelcatalog
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -13,12 +15,104 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet/datasheettest"
 	"github.com/maximhq/bifrost/framework/modelcatalog/keyconfig"
 	"github.com/maximhq/bifrost/framework/modelcatalog/live"
 	"github.com/stretchr/testify/require"
 )
+
+func TestPricingSyncDisabled(t *testing.T) {
+	ctx := t.Context()
+	logger := bifrost.NewNoOpLogger()
+	cs, err := configstore.NewConfigStore(ctx, &configstore.Config{
+		Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+		Config: &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
+	}, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cs.Close(context.Background()) })
+
+	var pricing, params, library atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/pricing":
+			pricing.Add(1)
+			_, _ = w.Write([]byte(`{"gpt-4o":{"provider":"openai","mode":"chat","input_cost_per_token":0.0000025}}`))
+		case "/params":
+			params.Add(1)
+			_, _ = w.Write([]byte(`{"gpt-4o":{"provider":"openai","mode":"chat","model_parameters":[{"id":"temperature"}]}}`))
+		case "/library":
+			library.Add(1)
+			_, _ = w.Write([]byte(`{"servers":[]}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	cfg := &Config{
+		PricingURL: new(srv.URL + "/pricing"), ModelParametersURL: new(srv.URL + "/params"),
+		MCPLibraryURL: new(srv.URL + "/library"), MCPLibrarySyncInterval: new(int64(0)),
+		PricingSyncInterval: new(int64(0)),
+	}
+	start := func(store configstore.ConfigStore) *ModelCatalog {
+		t.Helper()
+		live := livestoretest.New(t)
+		if store != nil {
+			require.NoError(t, live.LoadAll(ctx, store.DB()))
+		}
+		mc, err := Init(ctx, cfg, store, live, logger)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = mc.Cleanup() })
+		return mc
+	}
+	checkFetches := func(want int32) {
+		t.Helper()
+		require.Equal(t, want, pricing.Load(), "pricing fetches")
+		require.Equal(t, want, params.Load(), "model parameter fetches")
+	}
+
+	// An empty store starts without a download. A manual sync seeds both tables.
+	mc := start(cs)
+	checkFetches(0)
+	require.Nil(t, mc.syncTicker)
+	require.True(t, mc.datasheet.LastSyncedAt().IsZero())
+	require.NoError(t, mc.ForceReloadPricing(ctx))
+	checkFetches(1)
+	require.NoError(t, mc.Cleanup())
+
+	// A restart serves the saved rows without launching either background fetch.
+	mc = start(cs)
+	require.Nil(t, mc.syncTicker)
+	mc.wg.Wait()
+	require.True(t, mc.hasPricingData())
+	require.Contains(t, mc.GetSupportedParameters("gpt-4o"), "temperature")
+	checkFetches(1)
+
+	// An unrelated settings change can enable the shared worker for MCP alone.
+	cfg.MCPLibrarySyncInterval = new(int64(3600))
+	require.NoError(t, mc.UpdateSyncConfig(ctx, cfg))
+	require.NotNil(t, mc.syncTicker)
+	require.NoError(t, mc.ForceReloadPricing(ctx))
+	checkFetches(2)
+	mc.datasheet.MarkSynced(time.Time{})
+	mc.syncTick(ctx)
+	require.EqualValues(t, 1, library.Load())
+	checkFetches(2)
+	require.NoError(t, mc.Cleanup())
+
+	// Without a database the opt-out also covers the direct in-memory fetches.
+	mc = start(nil)
+	checkFetches(2)
+	require.Nil(t, mc.syncTicker)
+	cfg.PricingSyncInterval = nil
+	require.NoError(t, mc.UpdateSyncConfig(ctx, cfg))
+	require.Equal(t, DefaultSyncInterval, mc.datasheet.SyncInterval())
+	require.NotNil(t, mc.syncTicker)
+	checkFetches(3)
+	cfg.PricingSyncInterval = new(int64(0))
+	require.NoError(t, mc.UpdateSyncConfig(ctx, cfg))
+	require.Nil(t, mc.syncTicker)
+	checkFetches(3)
+}
 
 // newSyncTestCatalog builds a catalog whose pricing and model-parameters URLs
 // point at local files, with no config store. A lock manager without a store
@@ -194,6 +288,7 @@ func TestForceReloadPricingGateClosedSkipsHook(t *testing.T) {
 	require.NoError(t, mc.ForceReloadPricing(context.Background()))
 
 	require.Equal(t, 0, *hookCalls, "after-sync hook fired on a force reload whose sync was gated off")
+	require.True(t, mc.datasheet.LastSyncedAt().IsZero())
 }
 
 func TestForceReloadPricingGateOpenFiresHookOnce(t *testing.T) {
@@ -201,6 +296,7 @@ func TestForceReloadPricingGateOpenFiresHookOnce(t *testing.T) {
 
 	require.NoError(t, mc.ForceReloadPricing(context.Background()))
 
+	mc.syncTick(context.Background())
 	require.Equal(t, 1, *hookCalls)
 }
 

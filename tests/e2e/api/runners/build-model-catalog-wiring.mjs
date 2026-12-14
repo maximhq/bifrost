@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Generate the model-catalog wiring Postman collection.
 //
-// Each scenario stands up an isolated, run-namespaced custom provider backed by
+// Each provider scenario stands up an isolated, run-namespaced custom provider backed by
 // a real upstream (OpenAI, Anthropic, or Gemini), drives provider/key mutations
 // through the management API, and asserts the catalog read endpoints reflect
 // each mutation. The live-model cache is populated asynchronously by the key
@@ -162,12 +162,21 @@ function expandScenario(sc) {
   const sid = sc.id;
   const provider = sc.provider;
   const seg = providerSeg(sid);
-  const cleanupName = `cleanup: delete provider [${sid}]`;
+  const changesInterval = sc.steps.some((step) => step.type === "disablePricingSync");
+  const cleanupName = changesInterval ? `cleanup: restore pricing sync interval [${sid}]` : `cleanup: delete provider [${sid}]`;
   const items = [];
   let counter = 0;
   let ordinal = 0;
   const nextId = (tag) => `catwiring-${sid}-${String(++counter).padStart(2, "0")}-${tag}`;
   const uniq = (label) => `${String(++ordinal).padStart(2, "0")}. ${label} [${sid}]`;
+
+  const saveInterval = (name, interval) => item(
+    nextId("save-interval"), name, request("PUT", url(["api", "config"]), {}),
+    events([
+      "var client = JSON.parse(pm.collectionVariables.get('catalog_client'));",
+      `pm.request.body.raw = JSON.stringify({ client_config: client, framework_config: { pricing_sync_interval: ${interval} } });`,
+    ], mutationTest(name, [200], name === cleanupName ? null : cleanupName))
+  );
 
   const addKey = (k) => {
     const name = uniq("add key " + k.id);
@@ -181,6 +190,36 @@ function expandScenario(sc) {
 
   for (const step of sc.steps) {
     switch (step.type) {
+      case "disablePricingSync": {
+        const name = uniq("read stored sync settings");
+        items.push(item(nextId("read-interval"), name, request("GET", url(["api", "config"], [{ key: "from_db", value: "true" }])),
+          events(null, singleTest(name, [
+            "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+            "var config = pm.response.json(), client = config.client_config, interval = config.framework_config.pricing_sync_interval;",
+            "pm.expect(interval).to.be.a('number');",
+            "if (!(client.log_retention_days >= 1)) { client.log_retention_days = 1; }",
+            "pm.collectionVariables.set('catalog_client', JSON.stringify(client));",
+            "pm.collectionVariables.set('catalog_interval', String(interval));",
+          ], null))));
+        items.push(saveInterval(uniq("disable automatic datasheet sync"), "0"));
+        break;
+      }
+      case "forcePricingSync": {
+        const name = uniq("manually sync pricing and model parameters");
+        items.push(item(nextId("force-sync"), name, request("POST", url(["api", "pricing", "force-sync"])),
+          events(null, mutationTest(name, [200], cleanupName))));
+        break;
+      }
+      case "assertPricingSyncDisabled": {
+        const name = uniq(step.fromDB ? "stored interval remains disabled" : "automatic sync is disabled");
+        const query = step.fromDB ? [{ key: "from_db", value: "true" }] : undefined;
+        items.push(item(nextId("assert-interval"), name, request("GET", url(["api", "config"], query)),
+          events(null, singleTest(name, [
+            "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+            "pm.expect(pm.response.json().framework_config.pricing_sync_interval).to.equal(0);",
+          ], cleanupName))));
+        break;
+      }
       case "addProvider": {
         const customProviderConfig = { base_provider_type: provider.type, is_key_less: !!step.keyless };
         if (step.allowedRequests) customProviderConfig.allowed_requests = step.allowedRequests;
@@ -270,7 +309,7 @@ function expandScenario(sc) {
     }
   }
 
-  const cleanupItem = item(
+  const cleanupItem = changesInterval ? saveInterval(cleanupName, "Number(pm.collectionVariables.get('catalog_interval'))") : item(
     `catwiring-${sid}-cleanup`,
     cleanupName,
     request("DELETE", url(["api", "providers", seg]), null),
@@ -424,9 +463,20 @@ function scenariosFor(provider) {
   ].map((sc) => ({ ...sc, provider }));
 }
 
-// Scenarios whose wiring is base-type independent run once instead of per
-// provider; they all use the first provider entry as an arbitrary base type.
+// Scenarios independent of the provider type run only once.
 const GLOBAL_SCENARIOS = [
+  {
+    id: "manual-datasheet-sync",
+    title: "Manual datasheet sync with automatic sync disabled",
+    description: "Turn off automatic pricing and model parameter syncs, force one sync and verify the opt-out persists.",
+    steps: [
+      { type: "disablePricingSync" },
+      { type: "assertPricingSyncDisabled" },
+      { type: "forcePricingSync" },
+      { type: "assertPricingSyncDisabled", fromDB: true },
+      { type: "cleanup" },
+    ],
+  },
   // A keyless custom provider is gate-unrestricted at request time but
   // contributes no rows to the catalog read: there is no live discovery
   // without keys, and datasheet rows are keyed by standard provider names only.
@@ -493,7 +543,7 @@ const collection = buildCollection({
   id: "bifrost-model-catalog-wiring",
   name: "Bifrost Model Catalog Wiring",
   description:
-    "End-to-end wiring tests between the management API and the model catalog. Each scenario stands up " +
+    "End-to-end wiring tests for datasheet sync settings and provider changes. Each provider scenario stands up " +
     "an isolated, run-namespaced custom provider backed by a real upstream (OpenAI, Anthropic, or Gemini), " +
     "mutates its providers/keys, and asserts the catalog read endpoints reflect each mutation. Reads that " +
     "depend on the asynchronously populated live-model cache poll with exponential backoff. " +

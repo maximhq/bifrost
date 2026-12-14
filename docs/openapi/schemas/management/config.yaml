@@ -668,7 +668,10 @@ FrameworkConfig:
     pricing_sync_interval:
       type: integer
       format: int64
-      description: Pricing sync interval in seconds
+      anyOf:
+        - const: 0
+        - minimum: 3600
+      description: Pricing and model parameters sync interval in seconds. Set to 0 for manual sync only or at least 3600 for automatic sync. Defaults to 86400.
     model_parameters_url:
       type: string
       description: URL for model parameters data. An empty string resets it to the default.

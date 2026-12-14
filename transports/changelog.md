@@ -1,3 +1,5 @@
+[feat]: Accept 0 for manual datasheet syncs and require at least 3600 seconds for automatic syncs [@Constantine3](https://github.com/Constantine3)
+
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security

@@ -23,19 +23,9 @@ The Model Catalog is a foundational component of Bifrost that provides a unified
 
 ### **1. Automatic Pricing Synchronization**
 
-The Model Catalog manages pricing data through a two-phase approach:
+By default, the catalog syncs pricing and model parameters at startup and every 24 hours. With a config store, it loads saved rows first and refreshes each populated datasheet in the background. For an empty datasheet, startup waits for the initial download. Without a config store, the catalog loads the datasheets directly into memory.
 
-**Startup Behavior:**
-
-- **With ConfigStore**: Downloads a pricing sheet from Maxim's datasheet, persists it to the config store, and then loads it into memory for fast lookups.
-- **Without ConfigStore**: Downloads the pricing sheet directly into memory on every startup.
-
-**Ongoing Synchronization:**
-
-- When ConfigStore is available, an automatic sync occurs every 24 hours to keep pricing data current.
-- All pricing data is cached in memory for O(1) lookup performance during cost calculations.
-
-This ensures that cost calculations always use the latest pricing information from AI providers while maintaining optimal performance.
+Set `PricingSyncInterval` to a pointer to `0` to load only stored data at startup and skip automatic updates. Call `ForceReloadPricing` to refresh both datasheets on demand.
 
 ### **2. Multi-Modal Cost Calculation**
 
@@ -81,19 +71,19 @@ The `ModelCatalog` can be configured during initialization by passing a `Config`
 
 ```go
 type Config struct {
-	PricingURL          *string        `json:"pricing_url,omitempty"`
-	PricingSyncInterval *time.Duration `json:"pricing_sync_interval,omitempty"`
+	PricingURL          *string `json:"pricing_url,omitempty"`
+	PricingSyncInterval *int64  `json:"pricing_sync_interval,omitempty"`
 }
 ```
 
 - **`PricingURL`**: Overrides the default URL (`https://getbifrost.ai/datasheet`) for downloading the pricing sheet.
-- **`PricingSyncInterval`**: Customizes the interval for periodic pricing data synchronization. The default is 24 hours.
+- `PricingSyncInterval` controls automatic syncs in seconds. A nil pointer uses the 24-hour default.
 
 This configuration is passed during the initialization of the `ModelCatalog`:
 
 ```go
 config := &modelcatalog.Config{
-    PricingURL: "https://my-custom-url.com/pricing.json",
+    PricingURL: new("https://my-custom-url.com/pricing.json"),
 }
 modelCatalog, err := modelcatalog.Init(context.Background(), config, configStore, live, logger)
 ```
@@ -422,7 +412,7 @@ You can reload the pricing configuration at runtime if you need to change the pr
 
 ```go
 newConfig := &modelcatalog.Config{
-    PricingSyncInterval: 12 * time.Hour,
+    PricingSyncInterval: new(int64(12 * 3600)),
 }
 err := modelCatalog.UpdateSyncConfig(ctx, newConfig)
 ```

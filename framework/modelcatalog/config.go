@@ -11,6 +11,8 @@ import (
 const (
 	DefaultSyncInterval           = datasheet.DefaultSyncInterval
 	MinimumPricingSyncIntervalSec = int64(3600)
+	// PricingSyncDisabled leaves pricing and model parameter syncs to explicit requests.
+	PricingSyncDisabled = int64(0)
 
 	// DefaultLiveModelsSyncInterval is how often the gateway re-fetches each
 	// provider's list-models response in the background.

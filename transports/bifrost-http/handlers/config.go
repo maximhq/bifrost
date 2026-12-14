@@ -497,10 +497,10 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	// Checking the pricing sync interval
-	if payload.FrameworkConfig.PricingSyncInterval != nil && *payload.FrameworkConfig.PricingSyncInterval <= 0 {
-		logger.Warn("pricing sync interval must be greater than 0")
-		SendError(ctx, fasthttp.StatusBadRequest, "pricing sync interval must be greater than 0")
+	if v := payload.FrameworkConfig.PricingSyncInterval; v != nil && *v != modelcatalog.PricingSyncDisabled && *v < modelcatalog.MinimumPricingSyncIntervalSec {
+		msg := fmt.Sprintf("pricing sync interval must be 0 (disabled) or at least %d seconds", modelcatalog.MinimumPricingSyncIntervalSec)
+		logger.Warn(msg)
+		SendError(ctx, fasthttp.StatusBadRequest, msg)
 		return
 	}
 
@@ -521,8 +521,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, msg)
 		return
 	}
-	// Checking the live models sync interval. Unlike the intervals above, 0 is
-	// accepted: it is the documented way to turn the background refresher off.
+	// The live models refresher has its own minimum interval.
 	if payload.FrameworkConfig.LiveModelsSyncInterval != nil {
 		interval := *payload.FrameworkConfig.LiveModelsSyncInterval
 		if interval < 0 {

@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { getErrorMessage, useForcePricingSyncMutation, useGetCoreConfigQuery, useUpdateCoreConfigMutation } from "@/lib/store";
+import { pricingSyncHours } from "@/lib/types/config";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { useEffect, useMemo } from "react";
 import { useForm } from "react-hook-form";
@@ -43,7 +44,7 @@ export default function PricingConfigView() {
 		if (bifrostConfig && config) {
 			reset({
 				pricing_datasheet_url: config.pricing_url || "",
-				pricing_sync_interval_hours: Math.round(config.pricing_sync_interval / 3600) || 24,
+				pricing_sync_interval_hours: pricingSyncHours(config.pricing_sync_interval),
 				model_parameters_url: config.model_parameters_url || "",
 			});
 		}
@@ -52,7 +53,7 @@ export default function PricingConfigView() {
 	const hasChanges = useMemo(() => {
 		if (!config || !isDirty) return false;
 		const serverUrl = config.pricing_url || "";
-		const serverInterval = Math.round(config.pricing_sync_interval / 3600);
+		const serverInterval = pricingSyncHours(config.pricing_sync_interval);
 		const serverModelParamsUrl = config.model_parameters_url || "";
 		return (
 			formValues.pricing_datasheet_url !== serverUrl ||
@@ -164,10 +165,7 @@ export default function PricingConfigView() {
 								className={errors.pricing_sync_interval_hours ? "border-destructive" : ""}
 								{...register("pricing_sync_interval_hours", {
 									required: t("pricing.syncIntervalRequired"),
-									min: {
-										value: 1,
-										message: t("pricing.syncIntervalMin"),
-									},
+									validate: (value) => value === 0 || value >= 1 || t("pricing.syncIntervalMin"),
 									max: {
 										value: 8760,
 										message: t("pricing.syncIntervalMax"),

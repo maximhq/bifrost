@@ -506,6 +506,30 @@ func withSettingsSaveCatalog(t *testing.T, s *BifrostHTTPServer, store configsto
 	return failing
 }
 
+func TestFrameworkSettingsManualPricingSyncWhenDisabled(t *testing.T) {
+	silenceSettingsSaveLoggers(t)
+	s, r, store := settingsSaveServer(t, "", "framework_configs")
+	withSettingsSaveCatalog(t, s, store)
+	var syncs atomic.Int32
+	s.Config.ModelCatalog.SetAfterSyncHook(func(context.Context) { syncs.Add(1) })
+
+	requireOK(t, serveSettings(r, "PUT", "/api/config", `{"client_config":{"log_retention_days":7},"framework_config":{"pricing_sync_interval":0}}`))
+	require.Zero(t, syncs.Load())
+	for _, path := range []string{"/api/config", "/api/config?from_db=true"} {
+		ctx := serveSettings(r, "GET", path, "")
+		requireOK(t, ctx)
+		require.Contains(t, string(ctx.Response.Body()), `"pricing_sync_interval":0`)
+	}
+
+	ctx := serveSettings(r, "POST", "/api/pricing/force-sync", "")
+	requireOK(t, ctx)
+	require.EqualValues(t, 1, syncs.Load())
+	changes, _ := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
+	require.Len(t, changes, 1)
+	require.Equal(t, "pricing.synced", changes[0].EventName)
+	require.Zero(t, *s.Config.FrameworkSettings().Pricing.PricingSyncInterval)
+}
+
 // TestFrameworkSettingsSaveSucceedsWhenThePricingSyncFails checks that a framework settings save is
 // applied and answers 200 when the pricing sync it starts fails: the next sync retries it.
 func TestFrameworkSettingsSaveSucceedsWhenThePricingSyncFails(t *testing.T) {
