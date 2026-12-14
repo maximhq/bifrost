@@ -2572,6 +2572,37 @@ func BenchmarkGetExchangedAccessToken(b *testing.B) {
 	})
 }
 
+// BenchmarkEvictExchangedTokenBinding measures the eviction an upstream rejection of an exchanged
+// token triggers: one binding, cached under two subject tokens, is filled and evicted again in a
+// cache holding a thousand other callers' tokens for the same target.
+func BenchmarkEvictExchangedTokenBinding(b *testing.B) {
+	const callers = 1000
+	c := newTestTokenCache(b)
+	ctx := context.Background()
+	expiresAt := time.Now().Add(time.Hour)
+	fill := func(identity, subject string) {
+		key := userTokenCacheKey(schemas.MCPAuthModeUser, identity, schemas.TokenExchangeTargetMCPClient, "client-1", subject)
+		if _, err := c.Fill(ctx, key, func() (cachedUserToken, error) {
+			return cachedUserToken{accessToken: "exchanged", expiresAt: &expiresAt}, nil
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for i := range callers {
+		fill(fmt.Sprintf("user-%04d", i), "subject")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		fill("rejected", "subject-a")
+		fill("rejected", "subject-b")
+		c.EvictByBinding(schemas.MCPAuthModeUser, "rejected", schemas.TokenExchangeTargetMCPClient, "client-1")
+	}
+	if c.Len() != callers {
+		b.Fatalf("cache holds %d entries, want the %d other callers'", c.Len(), callers)
+	}
+}
+
 // agentTarget is an agent target sharing exchangeTestClientConfig's ID and
 // name, so any key that ignored the kind would collide with the MCP client's.
 func agentTarget(config *schemas.TokenExchangeConfig) schemas.TokenExchangeTarget {

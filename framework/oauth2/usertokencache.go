@@ -57,21 +57,21 @@ type userTokenCache struct {
 // presenting the same virtual key but different (e.g. different end users')
 // bearer tokens would collide on one cache entry and one caller's exchanged
 // upstream token would be served to the other. Callers outside token
-// exchange pass "" here, and the scoped eviction predicates
-// below ignore this component so VK-/user-level bulk eviction still matches
-// every subject sharing that identity.
+// exchange pass "" here, and the labels in userTokenLabels ignore this
+// component so caller- and binding-level eviction still matches every subject
+// sharing that identity.
 func userTokenCacheKey(mode schemas.MCPAuthMode, identity string, kind schemas.TokenExchangeTargetKind, targetID, subjectDiscriminator string) string {
 	return livestore.EncodeKey(string(mode), identity, string(kind), targetID, subjectDiscriminator)
 }
 
 // userTokenBinding is a decoded cache key without its subject discriminator,
-// for the scoped eviction predicates.
+// for the labels in userTokenLabels.
 type userTokenBinding struct {
 	mode, identity, kind, targetID string
 }
 
-// splitUserTokenCacheKey is userTokenCacheKey's inverse, for the scoped
-// eviction predicates.
+// splitUserTokenCacheKey is userTokenCacheKey's inverse, for the labels in
+// userTokenLabels.
 func splitUserTokenCacheKey(key string) (userTokenBinding, bool) {
 	parts, ok := livestore.DecodeKey(key, 5)
 	if !ok {
@@ -110,9 +110,10 @@ func newUserTokenCache(live *livestore.Store) (*userTokenCache, error) {
 	return &userTokenCache{cache: cache}, nil
 }
 
-// userTokenLabels files a cached token under its target and, when the key names one, its caller,
-// read from its key, so the caller's removal (Store.DeleteByLabel with registry.CallerLabel) and a
-// target-level change (EvictByTarget) drop it without a sweep.
+// userTokenLabels files a cached token under its target and, when the key names one, its caller
+// and its binding, read from its key, so the caller's removal (Store.DeleteByLabel with
+// registry.CallerLabel), a target-level change (EvictByTarget) and an upstream rejection
+// (EvictByBinding) drop it without a sweep.
 func userTokenLabels(key string, _ cachedUserToken) []string {
 	b, ok := splitUserTokenCacheKey(key)
 	if !ok {
@@ -120,9 +121,16 @@ func userTokenLabels(key string, _ cachedUserToken) []string {
 	}
 	labels := []string{exchangeTargetLabel(schemas.TokenExchangeTargetKind(b.kind), b.targetID)}
 	if b.identity != "" {
-		labels = append(labels, registry.CallerLabel(schemas.MCPAuthMode(b.mode), b.identity))
+		labels = append(labels, registry.CallerLabel(schemas.MCPAuthMode(b.mode), b.identity),
+			userTokenBindingLabel(schemas.MCPAuthMode(b.mode), b.identity, schemas.TokenExchangeTargetKind(b.kind), b.targetID))
 	}
 	return labels
+}
+
+// userTokenBindingLabel is the label of the tokens cached for one (mode, identity, target)
+// binding, across every subject discriminator.
+func userTokenBindingLabel(mode schemas.MCPAuthMode, identity string, kind schemas.TokenExchangeTargetKind, targetID string) string {
+	return livestore.EncodeKey("oauth_token_binding", string(mode), identity, string(kind), targetID)
 }
 
 // exchangeTargetLabel is the label of the tokens and Cross App Access grants held for one token
@@ -179,10 +187,7 @@ func (c *userTokenCache) EvictByBinding(mode schemas.MCPAuthMode, identity strin
 	if identity == "" || targetID == "" {
 		return
 	}
-	c.cache.EvictWhere(func(key string) bool {
-		b, ok := splitUserTokenCacheKey(key)
-		return ok && b.mode == string(mode) && b.identity == identity && b.kind == string(kind) && b.targetID == targetID
-	})
+	c.cache.EvictByLabel(userTokenBindingLabel(mode, identity, kind, targetID))
 }
 
 // Len reports the number of cached entries.
