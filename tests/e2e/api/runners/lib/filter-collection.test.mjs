@@ -53,6 +53,14 @@ try {
     execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", provider], { stdio: "pipe" });
     partitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8")));
   }
+  test("filtering by issue includes both Gemini stream error routes", () => {
+    const out = join(scratch, "gemini-stream-errors.json");
+    execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", "gemini", "--feature", "8283"], { stdio: "pipe" });
+    const rows = rowNames(JSON.parse(readFileSync(out, "utf8")));
+    for (const id of ["154.11", "154.12"]) {
+      assert.ok(rows.some((name) => name.includes(` / ${id} `)), `missing Gemini case ${id}`);
+    }
+  });
   test("all five Vertex OAuth checks run together only in the Vertex serial pass", () => {
     const out = join(scratch, "vertex-oauth.json");
     for (const [provider, pass, expected] of [

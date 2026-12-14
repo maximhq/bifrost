@@ -200286,7 +200286,7 @@
           }
         },
         {
-          "name": "154.11 [EXPECT-504] gemini native stream reports an idle error body (gemini interactions error body)",
+          "name": "154.11 [EXPECT-504] gemini native stream reports an idle error body (gemini interactions error body) - #8283",
           "event": [
             {
               "listen": "prerequest",
@@ -200326,7 +200326,7 @@
           }
         },
         {
-          "name": "154.12 [EXPECT-504] gemini Responses stream reports an idle error body (gemini interactions error body)",
+          "name": "154.12 [EXPECT-504] gemini Responses stream reports an idle error body (gemini interactions error body) - #8283",
           "event": [
             {
               "listen": "prerequest",
