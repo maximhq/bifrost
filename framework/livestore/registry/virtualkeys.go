@@ -182,7 +182,7 @@ func VirtualKeyFromTable(t *tables.TableVirtualKey, budgetIDs []string, virtualM
 	for i := range t.MCPConfigs {
 		mc := &t.MCPConfigs[i]
 		set.MCP = append(set.MCP, MCPGrant{
-			ClientRowID: mc.MCPClientID, ClientID: mc.MCPClient.ClientID, ClientName: mc.MCPClient.Name, Tools: mc.ToolsToExecute,
+			ClientRowID: mc.MCPClientID, ClientID: mc.MCPClient.ClientID, Tools: mc.ToolsToExecute,
 		})
 	}
 	if t.AgentGrants != nil {
@@ -211,7 +211,7 @@ func readVirtualKeys(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gor
 			return k.Select("id, key_id")
 		}).
 		Preload("MCPConfigs").
-		Preload("MCPConfigs.MCPClient", func(c *gorm.DB) *gorm.DB { return c.Select("id, client_id, name") }).
+		Preload("MCPConfigs.MCPClient", func(c *gorm.DB) *gorm.DB { return c.Select("id, client_id") }).
 		Preload("AgentGrants").
 		Preload("RelayConfigs")
 	if err := where(q).Find(&rows).Error; err != nil {
