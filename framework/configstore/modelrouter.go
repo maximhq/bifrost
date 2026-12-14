@@ -404,14 +404,19 @@ func decodeModelRouterRow(row *tables.TableModelRouter) (*ModelRouter, error) {
 	return r, nil
 }
 
-// GetModelRouters returns every stored router, oldest first. A row this
-// version cannot read is logged and left out rather than failing the list.
-// The rows are read on ScopedDB, so a request-driven read honors the
+// modelRouterListOrder lists routers by priority, lowest first, as routing
+// rules were listed. A priority is unique within a scope, so a tie is between
+// routers of different scopes: the newer comes first, then the id decides.
+const modelRouterListOrder = "priority ASC, created_at DESC, id ASC"
+
+// GetModelRouters returns every stored router in modelRouterListOrder. A row
+// this version cannot read is logged and left out rather than failing the
+// list. The rows are read on ScopedDB, so a request-driven read honors the
 // row-visibility scope the enterprise DAC wrapper puts on ctx; startup and
 // background reads carry none and see every router.
 func (s *RDBConfigStore) GetModelRouters(ctx context.Context) ([]ModelRouter, error) {
 	var rows []tables.TableModelRouter
-	if err := s.ScopedDB(ctx).Order("created_at ASC, id ASC").Find(&rows).Error; err != nil {
+	if err := s.ScopedDB(ctx).Order(modelRouterListOrder).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	return s.modelRoutersFromRows(ctx, rows)
@@ -444,7 +449,7 @@ func (s *RDBConfigStore) GetModelRoutersPaginated(ctx context.Context, params Mo
 		limit = 100
 	}
 	var rows []tables.TableModelRouter
-	if err := query.Order("created_at ASC, id ASC").Offset(max(params.Offset, 0)).Limit(limit).Find(&rows).Error; err != nil {
+	if err := query.Order(modelRouterListOrder).Offset(max(params.Offset, 0)).Limit(limit).Find(&rows).Error; err != nil {
 		return nil, 0, err
 	}
 	routers, err := s.modelRoutersFromRows(ctx, rows)
