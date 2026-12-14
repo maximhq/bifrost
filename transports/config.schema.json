@@ -1052,6 +1052,9 @@
         "cloudflare": {
           "$ref": "#/$defs/provider_with_cloudflare_config"
         },
+        "zro": {
+          "$ref": "#/$defs/provider"
+        },
         "typesafe": {
           "$ref": "#/$defs/provider"
         },

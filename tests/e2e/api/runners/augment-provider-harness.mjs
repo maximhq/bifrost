@@ -356,6 +356,12 @@ const generatedNames = new Set(generatedFolders.map((f) => f.name));
 backlog.item = (backlog.item || []).filter((entry) => !generatedNames.has(entry.name));
 backlog.item.push(...generatedFolders);
 
+// Keep the native Zro cases in their own source file, but run them as a
+// normal top-level provider-harness folder with the standard collection scripts.
+const zroFolder = JSON.parse(readFileSync(new URL("../collections/zro-provider-harness-folder.json", import.meta.url), "utf8"));
+collection.item = collection.item.filter((entry) => entry.name !== zroFolder.name);
+collection.item.push(zroFolder);
+
 // Extends the existing hand-written Round 16 folder in place (not a new generated folder -
 // see prompt-caching-extension.mjs for why) with real cache-hit verification rows. Idempotent
 // regen: strip any rows this generator previously added (by name prefix) before re-adding, same
@@ -412,5 +418,5 @@ collection.event.unshift({
 const tokenRoutedScripts = routeScriptCallsThroughSetupToken(collection, SETUP_TOKEN_VAR);
 
 writeFileSync(out, `${JSON.stringify(collection, null, 2)}\n`);
-const generatedCount = generatedFolders.reduce((sum, folder) => sum + folder.item.length, 0) + cachingItems.length;
+const generatedCount = generatedFolders.reduce((sum, folder) => sum + folder.item.length, 0) + cachingItems.length + zroFolder.item.length;
 console.error(`[augment-provider-harness] wrote ${out} with ${generatedCount} generated requests, ${guardedCount} chained-var guards, ${tokenRoutedScripts} scripts sending the setup token`);
