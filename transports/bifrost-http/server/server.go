@@ -88,6 +88,7 @@ type Managers interface {
 	handlers.RelayManager
 	handlers.RoutingManager
 	handlers.UserAgentMappingReloader
+	handlers.VectorStoreManager
 	handlers.WebhookEndpointManager
 }
 
@@ -1395,6 +1396,13 @@ func (s *BifrostHTTPServer) DeleteComplexityGeneration(ctx context.Context, name
 	return routingPlugin.DeleteComplexityGeneration(ctx, namespace)
 }
 
+// ReloadVectorStoreSettings re-reads one vector store's settings into the live store after a
+// write. Every node sweeps its stores under these settings, so a server that embeds this one
+// may override it to have its other nodes reload them too.
+func (s *BifrostHTTPServer) ReloadVectorStoreSettings(ctx context.Context, name string, opts ...livestore.RefreshOption) error {
+	return s.Config.ReloadVectorStoreSettings(ctx, name, opts...)
+}
+
 // ReloadWebhookEndpoint re-reads a single webhook endpoint into the live store
 // after a mutation. A row that is gone answers configstore.ErrNotFound, as
 // reading it from the config store did. A server that embeds this one may
@@ -2487,10 +2495,10 @@ type vectorRetentionSetter interface {
 }
 
 // effectiveVectorRetentionDays is how long vector store entries tied to logs
-// are kept: client_config.vector_retention_days, but never longer than the
-// logs, since a vector that outlives its log keeps the deleted request's
-// metadata and turns up in search with nothing behind its id. 0 for either
-// side means unbounded on that side; 0 overall means no sweep.
+// are kept: the store's retention_days, but never longer than the logs, since a
+// vector that outlives its log keeps the deleted request's metadata and turns
+// up in search with nothing behind its id. 0 for either side means unbounded
+// on that side; 0 overall means no sweep.
 func effectiveVectorRetentionDays(logDays, vectorDays int) int {
 	switch {
 	case vectorDays <= 0:
@@ -2502,30 +2510,56 @@ func effectiveVectorRetentionDays(logDays, vectorDays int) int {
 	}
 }
 
-// vectorRetentionDays reads the effective vector retention now. It is read at
-// each sweep rather than once: LogsCleaner is built later in Bootstrap, may be
-// absent (logs kept forever), and both retentions can change at runtime.
-func (s *BifrostHTTPServer) vectorRetentionDays() int {
-	logDays := 0
-	if s.LogsCleaner != nil {
-		logDays = s.LogsCleaner.RetentionDays()
+// vectorStoreSettings reads a configured vector store's retention_days and
+// max_size_mb now, from the live store; zero for a store with no settings.
+func (s *BifrostHTTPServer) vectorStoreSettings(name string) (retentionDays, maxSizeMB int) {
+	if s.Config == nil || s.Config.LiveStore == nil || name == "" {
+		return 0, 0
 	}
-	vectorDays := 0
-	if s.Config != nil {
-		vectorDays = s.Config.ClientSettings().VectorRetentionDays
+	settings, ok := s.Config.LiveStore.Collections.VectorStoreSettings.Get(name)
+	if !ok {
+		return 0, 0
 	}
-	return effectiveVectorRetentionDays(logDays, vectorDays)
+	return settings.RetentionDays, settings.MaxSizeMB
+}
+
+// primaryVectorStoreName is the name of the store a consumer that selects none
+// uses, "" when no vector_store is configured.
+func (s *BifrostHTTPServer) primaryVectorStoreName() string {
+	if s.Config == nil {
+		return ""
+	}
+	if primary := s.Config.VectorStores.Primary(); primary != nil {
+		return primary.Name
+	}
+	return ""
+}
+
+// vectorRetentionDaysFor returns a reader of the effective retention of the
+// vectors in the named store. It reads at each sweep rather than once:
+// LogsCleaner is built later in Bootstrap, may be absent (logs kept forever),
+// and both retentions can change at runtime.
+func (s *BifrostHTTPServer) vectorRetentionDaysFor(name string) func() int {
+	return func() int {
+		logDays := 0
+		if s.LogsCleaner != nil {
+			logDays = s.LogsCleaner.RetentionDays()
+		}
+		vectorDays, _ := s.vectorStoreSettings(name)
+		return effectiveVectorRetentionDays(logDays, vectorDays)
+	}
 }
 
 // applyRoutingVectorRetention tells a plugin that keeps per-log data how long
-// its vectors live, so captured request vectors never outlive their logs. It
-// runs at bootstrap and on every reload, since a reload builds a fresh plugin.
+// its vectors live, so captured request vectors never outlive their logs: the
+// retention of the primary store, where captures are kept. It runs at
+// bootstrap and on every reload, since a reload builds a fresh plugin.
 func (s *BifrostHTTPServer) applyRoutingVectorRetention(plugin any) {
 	setter, ok := plugin.(vectorRetentionSetter)
 	if !ok {
 		return
 	}
-	setter.SetVectorRetention(s.vectorRetentionDays)
+	setter.SetVectorRetention(s.vectorRetentionDaysFor(s.primaryVectorStoreName()))
 }
 
 // captureDropTimeout bounds dropping complexity request capture's vectors
@@ -3069,8 +3103,9 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 			loggingHandler.SetTopicLister(h.Service())
 		}
 		// Read at each sweep rather than once: the cleaner is built in Bootstrap,
-		// after this, and both retentions can change at runtime.
-		h.Service().SetVectorRetention(s.vectorRetentionDays)
+		// after this, and both retentions can change at runtime. Warp's log index is
+		// in the primary store.
+		h.Service().SetVectorRetention(s.vectorRetentionDaysFor(s.primaryVectorStoreName()))
 		// config.json's warp section saves through the service, so it is validated and provisions its
 		// vector namespace exactly like a save from the settings page.
 		s.Config.ApplyWarpFileConfig(s.Ctx, h.Service())
@@ -3140,6 +3175,11 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 		if s.WebSocketHandler != nil {
 			h.SetDashboardSockets(s.WebSocketHandler)
 		}
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+	// Vector store routes take middlewares alone: the listing serves without a config store,
+	// and the write route adds RequireConfigStoreMiddleware itself.
+	if h, ok := CreateHandler(handlers.NewVectorStoresHandler(managers, s.Config)); ok {
 		h.RegisterRoutes(s.Router, middlewares...)
 	}
 	if h, ok := CreateHandler(handlers.NewPluginsHandler(managers, s.Config.ConfigStore)); ok {

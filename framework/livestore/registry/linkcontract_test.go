@@ -24,6 +24,7 @@ var heldTables = map[string]livestore.Kind{
 	"config_mcp_clients":                          livestore.KindMCPClient,
 	"config_agent_registrations":                  livestore.KindAgent,
 	"config_webhook_endpoints":                    livestore.KindWebhookEndpoint,
+	"config_vector_store_settings":                livestore.KindVectorStoreSettings,
 	"model_routers":                               livestore.KindModelRouter,
 	"model_router_targets":                        livestore.KindModelRouter,
 	"governance_pricing_overrides":                livestore.KindPricingOverride,
