@@ -894,12 +894,13 @@ func wellKnownMetadataIssuer(metadataURL string) (issuer string, ok bool) {
 		return "", false
 	}
 	origin := u.Scheme + "://" + u.Host
+	path := u.EscapedPath()
 	for _, prefix := range []string{"/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"} {
-		if rest, found := strings.CutPrefix(u.Path, prefix); found && (rest == "" || strings.HasPrefix(rest, "/")) {
+		if rest, found := strings.CutPrefix(path, prefix); found && (rest == "" || strings.HasPrefix(rest, "/")) {
 			return origin + rest, true
 		}
 	}
-	if before, found := strings.CutSuffix(u.Path, "/.well-known/openid-configuration"); found {
+	if before, found := strings.CutSuffix(path, "/.well-known/openid-configuration"); found {
 		return origin + before, true
 	}
 	return "", false

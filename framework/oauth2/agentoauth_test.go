@@ -190,6 +190,8 @@ func TestWellKnownMetadataIssuer(t *testing.T) {
 		{"https://as.example.com/.well-known/oauth-authorization-server/tenant", "https://as.example.com/tenant", true},
 		{"https://as.example.com/.well-known/openid-configuration", "https://as.example.com", true},
 		{"https://as.example.com/realms/x/.well-known/openid-configuration", "https://as.example.com/realms/x", true},
+		{"https://idp.example/.well-known/oauth-authorization-server/tenant%20one", "https://idp.example/tenant%20one", true},
+		{"https://idp.example/realms/tenant%20one/.well-known/openid-configuration", "https://idp.example/realms/tenant%20one", true},
 		{"https://as.example.com/.well-known/oauth-authorization-serverx", "", false},
 		{"https://as.example.com/metadata.json", "", false},
 		{"https://as.example.com/.well-known/openid-configuration?x=1", "", false},
