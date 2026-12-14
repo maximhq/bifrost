@@ -1026,6 +1026,26 @@ export const ProviderIcons = {
 			</svg>
 		);
 	},
+	inferencenet: ({ size = "md", className = "" }: IconProps) => {
+		const resolvedSize = resolveSize(size);
+
+		return (
+			<svg
+				width={resolvedSize}
+				height={resolvedSize}
+				viewBox="0 0 94 88"
+				fill="none"
+				xmlns="http://www.w3.org/2000/svg"
+				className={className}
+			>
+				<title>Inference.net</title>
+				<path d="M93.9997 0H70.981V88H93.9997V0Z" fill="currentColor" />
+				<path d="M59.2716 0H42.9436V88H59.2716V0Z" fill="currentColor" />
+				<path d="M31.9893 0H19.4658V88H31.9893V0Z" fill="currentColor" />
+				<path d="M8.95592 0H0V88H8.95592V0Z" fill="currentColor" />
+			</svg>
+		);
+	},
 	databricks: ({ size = "md", className = "" }: IconProps) => {
 		const resolvedSize = resolveSize(size);
 

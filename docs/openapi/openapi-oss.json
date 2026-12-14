@@ -102457,6 +102457,7 @@
           "machgen",
           "baseten",
           "kimchi",
+          "inferencenet",
           "soniox"
         ]
       },

@@ -1,0 +1,188 @@
+---
+title: "Inference.net"
+description: "Inference.net API conversion guide - OpenAI-compatible format, streaming, tool calling, reasoning, and Responses fallback"
+icon: "i"
+---
+
+## Overview
+
+[Inference.net](https://inference.net) is an **OpenAI-compatible provider** that serves frontier open-weight models such as DeepSeek V4.1 Flash, Kimi K3.1 Pro, and GLM-5.3. Bifrost delegates to the shared OpenAI implementation with standard parameter handling. Key characteristics:
+- **OpenAI API compatibility** - Same request and response format as OpenAI
+- **Full streaming support** - Server-Sent Events with usage tracking
+- **Tool calling** - Function definitions and tool choice in the OpenAI schema
+- **Reasoning** - Reasoning models return `reasoning_content`, which Bifrost maps to the message's `reasoning`
+- **Responses API** - Converted to Chat Completions
+
+### Supported Operations
+
+| Operation | Non-Streaming | Streaming | Endpoint |
+|-----------|---------------|-----------|----------|
+| Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
+| Responses API | ✅ | ✅ | `/v1/chat/completions` |
+| List Models | ✅ | - | `/v1/models` |
+| Text Completions | ❌ | ❌ | - |
+| Embeddings | ❌ | - | - |
+| Image Generation | ❌ | ❌ | - |
+| Speech (TTS) | ❌ | ❌ | - |
+| Transcriptions (STT) | ❌ | ❌ | - |
+| Files | ❌ | - | - |
+| Batch | ❌ | - | - |
+
+<Note>
+**Unsupported Operations** (❌): Text Completions, Embeddings, Image Generation, Speech, Transcriptions, Files, Batch, Containers, Video, Rerank, Decisions, OCR, Count Tokens, and Passthrough return `UnsupportedOperationError`.
+</Note>
+
+## Setup & Configuration
+
+Bifrost calls `https://api.inference.net` by default and sends the Inference.net API key as a bearer token. Bifrost appends the `/v1/...` paths itself. To create an API key, see the [Inference.net documentation](https://inference.net/docs).
+
+<Tabs>
+<Tab title="Web UI">
+
+1. Navigate to **Models** > **Model Providers**. Look for **Inference.net** under **Configured Providers**. If it is missing, click on **Add New Provider** and select **Inference.net**.
+2. Click **Add Key** or edit an existing key.
+3. Set a name for your key.
+4. Paste your API key directly or use an environment variable (for example, `env.INFERENCE_API_KEY`).
+5. Set **Allowed Models** to **All Models** (default) or the specific model allowlist you want this key to serve.
+6. Save the provider configuration.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "inferencenet": {
+      "keys": [
+        {
+          "name": "inferencenet-key-1",
+          "value": "env.INFERENCE_API_KEY",
+          "models": [
+            "*"
+          ],
+          "weight": 1.0
+        }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+<Tab title="API">
+Refer to the API documentation for [Provider Keys Management](https://docs.getbifrost.ai/api-reference/providers/create-a-key-for-a-provider).
+</Tab>
+<Tab title="Go SDK">
+
+```go
+case schemas.InferenceNet:
+    return []schemas.Key{{
+        Name:   "inferencenet-key-1",
+        Value:  *schemas.NewSecretVar("env.INFERENCE_API_KEY"),
+        Models: []string{"*"},
+        Weight: 1.0,
+    }}, nil
+```
+
+</Tab>
+</Tabs>
+
+---
+
+# 1. Chat Completions
+
+## Request Parameters
+
+Inference.net supports the standard OpenAI chat completion parameters. For the full parameter reference and behavior, see [OpenAI Chat Completions](/providers/supported-providers/openai#1-chat-completions).
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "inferencenet/glm-5.3-flash",
+    "messages": [{"role": "user", "content": "Hello!"}]
+  }'
+```
+
+### Filtered Parameters
+
+Removed before the request is sent, as for other OpenAI-compatible providers:
+- `prediction`
+- `prompt_cache_key`, `prompt_cache_retention`, `prompt_cache_options`
+- `verbosity`
+- `store`
+- `web_search_options`
+
+### Reasoning
+
+Reasoning models such as `glm-5.3-flash` and `moonshotai/kimi-k3.1-pro` return their thinking in `reasoning_content`, both in full responses and in stream deltas. Bifrost maps it to the message's `reasoning` field and returns it under both `reasoning` and `reasoning_content`. Reasoning tokens are reported in `usage.completion_tokens_details.reasoning_tokens`.
+
+---
+
+# 2. Responses API
+
+Converted internally to Chat Completions:
+
+```
+ResponsesRequest -> ChatRequest -> ChatCompletion -> ResponsesResponse
+```
+
+Same parameter support as Chat Completions. Because Inference.net bridges Responses over stateless Chat Completions, requests that supply `previous_response_id` or `conversation` are rejected with HTTP `400` instead of silently dropping prior conversation state. Pass the full conversation history in `input`. Unary responses set `extra_fields.converted_request_type` to `chat_completion`, and reasoning from chat responses becomes a `reasoning` output item.
+
+---
+
+# 3. List Models
+
+Lists the models available to your key from Inference.net's `/v1/models` endpoint, prefixed with `inferencenet/`.
+
+---
+
+## Streaming and Timeouts
+
+- Streaming requests use Bifrost's streaming HTTP client governed by `stream_idle_timeout_in_seconds` (default 120).
+- Non-streaming requests are bounded by `default_request_timeout_in_seconds` (default 300). Raise it in the provider's [network configuration](/deployment-guides/config-json/providers) for long generations.
+- To retry transient upstream errors automatically, configure `max_retries` under `network_config`:
+
+```json
+{
+  "providers": {
+    "inferencenet": {
+      "network_config": {
+        "max_retries": 2
+      }
+    }
+  }
+}
+```
+
+---
+
+## Unsupported Features
+
+| Feature | Reason |
+|---------|--------|
+| Text Completions | Not offered by the Inference.net API |
+| Embeddings | Not offered by the Inference.net API |
+| Image Generation | Not offered by the Inference.net API |
+| Speech/TTS | Not offered by the Inference.net API |
+| Transcription/STT | Not offered by the Inference.net API |
+| Batch Operations | Not supported by the Inference.net provider |
+| File Management | Not supported by the Inference.net provider |
+
+---
+
+## Caveats
+
+<Accordion title="Pricing">
+**Severity**: Low
+**Behavior**: Costs are computed from Bifrost's model catalog
+**Impact**: An Inference.net model without a catalog price is not costed
+**Fix**: Add the model's price as a [pricing override](/providers/custom-pricing)
+</Accordion>
+
+<Accordion title="Parameter Filtering">
+**Severity**: Low
+**Behavior**: OpenAI-specific parameters filtered out
+**Impact**: `prompt_cache_key`, `verbosity`, `store` and the other fields listed above are removed
+**Code**: `filterOpenAISpecificParameters`
+</Accordion>
