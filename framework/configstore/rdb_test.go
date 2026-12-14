@@ -99,16 +99,137 @@ func setupRDBTestStore(t *testing.T) *RDBConfigStore {
 
 func testComplexityAnalyzerConfig() *ComplexityAnalyzerConfig {
 	return &ComplexityAnalyzerConfig{
-		TierBoundaries: ComplexityTierBoundaries{
-			SimpleMedium:  0.10,
-			MediumComplex: 0.30,
-		},
 		Keywords: ComplexityEditableKeywordConfig{
 			SimpleKeywords:  []string{"hello"},
 			MediumKeywords:  []string{" Function ", "api", "API", "latency"},
 			ComplexKeywords: []string{"tradeoffs"},
 		},
 	}
+}
+
+// DefaultComplexityComplexReasoningBoundary is the third boundary the
+// pre-semantic analyzer required, which the analyzer row written for it carries.
+const DefaultComplexityComplexReasoningBoundary = 0.60
+
+// legacyComplexReasoningBoundary returns a third boundary that satisfies the
+// pre-semantic validation rule 0 < simple_medium < medium_complex <
+// complex_reasoning < 1.
+//
+// The released default is used whenever it fits, so a rolled-back Bifrost
+// behaves as it would on a fresh install. It does not fit when an operator has
+// raised medium_complex above it, and a persisted value that fails the old
+// validator is exactly the breakage this exists to prevent, so the midpoint of
+// the remaining range is used instead.
+func legacyComplexReasoningBoundary(mediumComplex float64) float64 {
+	if DefaultComplexityComplexReasoningBoundary > mediumComplex &&
+		DefaultComplexityComplexReasoningBoundary < 1 {
+		return DefaultComplexityComplexReasoningBoundary
+	}
+	return mediumComplex + (1-mediumComplex)/2
+}
+
+// complexityAnalyzerConfigPersistedRecord is the shape written to the
+// ConfigComplexityAnalyzerConfigKey row: exactly what a Bifrost predating the
+// semantic router expects, and nothing else. Everything in it is either a value
+// that version reads or a value it requires in order to validate.
+type complexityAnalyzerConfigPersistedRecord struct {
+	TierBoundaries persistedComplexityTierBoundaries     `json:"tier_boundaries"`
+	Keywords       legacyComplexityEditableKeywordConfig `json:"keywords"`
+}
+
+// persistedComplexityTierBoundaries adds the third boundary the pre-semantic
+// validator requires. Nothing in this version reads ComplexReasoning.
+type persistedComplexityTierBoundaries struct {
+	SimpleMedium     float64 `json:"simple_medium"`
+	MediumComplex    float64 `json:"medium_complex"`
+	ComplexReasoning float64 `json:"complex_reasoning"`
+}
+
+// encodeComplexityAnalyzerConfig writes the analyzer row in the pre-semantic
+// shape, as a release that saved Complexity Router settings left it: the default
+// tier boundaries, and keyword lists that are always the frozen released
+// defaults, since an older Bifrost scores lexically against whatever is in them
+// -- what an operator edits is exemplars, which belong to the semantic row.
+func encodeComplexityAnalyzerConfig(ComplexityAnalyzerConfig) ([]byte, error) {
+	boundaries := DefaultComplexityTierBoundaries()
+	record := complexityAnalyzerConfigPersistedRecord{
+		TierBoundaries: persistedComplexityTierBoundaries{
+			SimpleMedium:     boundaries.SimpleMedium,
+			MediumComplex:    boundaries.MediumComplex,
+			ComplexReasoning: legacyComplexReasoningBoundary(boundaries.MediumComplex),
+		},
+		Keywords: legacyComplexityEditableKeywordConfig{
+			CodeKeywords:      legacyCodeKeywords,
+			ReasoningKeywords: legacyReasoningKeywords,
+			TechnicalKeywords: legacyTechnicalKeywords,
+			SimpleKeywords:    legacySimpleKeywords,
+		},
+	}
+	data, err := json.Marshal(record)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal complexity analyzer config: %w", err)
+	}
+	return data, nil
+}
+
+// encodeComplexitySemanticConfigRow writes the semantic row.
+func encodeComplexitySemanticConfigRow(config ComplexityAnalyzerConfig) ([]byte, error) {
+	decision, minConfidence := config.Decision, 0.0
+	if decision != nil {
+		stripped := *decision
+		minConfidence, stripped.MinConfidence = stripped.MinConfidence, 0
+		decision = &stripped
+	}
+	record := complexitySemanticConfigRecord{
+		Keywords:              config.Keywords,
+		Classifier:            config.Classifier,
+		Semantic:              config.Semantic,
+		Decision:              decision,
+		DecisionMinConfidence: minConfidence,
+		LLM:                   config.LLM,
+		Session:               config.Session,
+		Suggestions:           config.Suggestions,
+		ConfigHashes: complexitySemanticRowHashes{
+			SimpleKeywords:      config.ConfigHashes.SimpleKeywords,
+			MediumKeywords:      config.ConfigHashes.MediumKeywords,
+			ComplexKeywords:     config.ConfigHashes.ComplexKeywords,
+			SemanticSettings:    config.ConfigHashes.SemanticSettings,
+			ClassifierSettings:  config.ConfigHashes.ClassifierSettings,
+			DecisionSettings:    config.ConfigHashes.DecisionSettings,
+			LLMSettings:         config.ConfigHashes.LLMSettings,
+			SessionSettings:     config.ConfigHashes.SessionSettings,
+			SuggestionsSettings: config.ConfigHashes.SuggestionsSettings,
+		},
+		EmbeddingFingerprint: config.EmbeddingFingerprint,
+	}
+	data, err := json.Marshal(record)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal complexity semantic config: %w", err)
+	}
+	return data, nil
+}
+
+// storeComplexityAnalyzerConfig writes cfg, normalized, to the analyzer and semantic
+// governance_config rows that the stored Complexity Router settings are read from.
+func storeComplexityAnalyzerConfig(t *testing.T, db *gorm.DB, cfg *ComplexityAnalyzerConfig) {
+	t.Helper()
+	normalized := cfg.Normalized()
+	require.NoError(t, normalized.Validate())
+	analyzerRaw, err := encodeComplexityAnalyzerConfig(normalized)
+	require.NoError(t, err)
+	semanticRaw, err := encodeComplexitySemanticConfigRow(normalized)
+	require.NoError(t, err)
+	require.NoError(t, db.Save(&tables.TableGovernanceConfig{Key: tables.ConfigComplexityAnalyzerConfigKey, Value: string(analyzerRaw)}).Error)
+	require.NoError(t, db.Save(&tables.TableGovernanceConfig{Key: tables.ConfigComplexitySemanticConfigKey, Value: string(semanticRaw)}).Error)
+}
+
+// readStoredComplexityRouterSettings reads the stored Complexity Router settings the way the
+// upgrade to model routers reads them, failing the test on a database error.
+func readStoredComplexityRouterSettings(t *testing.T, db *gorm.DB) *ComplexityAnalyzerConfig {
+	t.Helper()
+	settings, err := storedComplexityRouterSettings(db, testMigrationLogger, "test")
+	require.NoError(t, err)
+	return settings
 }
 
 func TestRDBConfigStore_UpsertModelPricesSyncsIsDeprecated(t *testing.T) {
@@ -141,36 +262,29 @@ func TestRDBConfigStore_UpsertModelPricesSyncsIsDeprecated(t *testing.T) {
 	assert.False(t, prices[0].IsDeprecated)
 }
 
+// TestRDBConfigStore_ComplexityAnalyzerConfigRoundTrip pins that settings written to the two
+// governance_config rows read back normalized, with their config.json hashes.
 func TestRDBConfigStore_ComplexityAnalyzerConfigRoundTrip(t *testing.T) {
 	store := setupRDBTestStore(t)
-	ctx := context.Background()
 
 	cfg := testComplexityAnalyzerConfig()
 	cfg.ConfigHashes = ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  "tier-hash-1",
 		SimpleKeywords:  "simple-hash-1",
 		MediumKeywords:  "medium-hash-1",
 		ComplexKeywords: "complex-hash-1",
 	}
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, cfg))
+	storeComplexityAnalyzerConfig(t, store.DB(), cfg)
 
-	got, err := store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
+	got := readStoredComplexityRouterSettings(t, store.DB())
 	require.NotNil(t, got)
-	assert.Equal(t, ComplexityTierBoundaries{
-		SimpleMedium:  0.10,
-		MediumComplex: 0.30,
-	}, got.TierBoundaries)
 	assert.Equal(t, []string{"api", "function", "latency"}, got.Keywords.MediumKeywords)
 	assert.Equal(t, cfg.ConfigHashes, got.ConfigHashes)
 }
 
-// TestRDBConfigStore_GetComplexityAnalyzerConfigMarksUnreadableRows pins that a
-// stored config this version cannot run is reported as unreadable rather than as
-// a plain error. The API handler degrades to defaults on that distinction and
-// still fails on anything else, so losing it here turns a recoverable page into
-// a 500 without any test noticing.
-func TestRDBConfigStore_GetComplexityAnalyzerConfigMarksUnreadableRows(t *testing.T) {
+// TestStoredComplexityRouterSettingsSkipsUnreadableRows pins that stored settings this version
+// cannot run read as no settings, with a warning and no error, so the upgrade still makes its
+// routers (with default phrases) instead of failing the start.
+func TestStoredComplexityRouterSettingsSkipsUnreadableRows(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("analyzer row", func(t *testing.T) {
@@ -180,25 +294,33 @@ func TestRDBConfigStore_GetComplexityAnalyzerConfigMarksUnreadableRows(t *testin
 			Value: `{"tier_boundaries":{"simple_medium":0.9,"medium_complex":0.1}}`,
 		}))
 
-		_, err := store.GetComplexityAnalyzerConfig(ctx)
-		require.ErrorIs(t, err, ErrConfigUnreadable)
+		logger := newMockLogger()
+		got, err := storedComplexityRouterSettings(store.DB(), logger, "test")
+		require.NoError(t, err)
+		assert.Nil(t, got)
+		require.Len(t, logger.warnMessages, 1)
+		assert.Contains(t, logger.warnMessages[0], "cannot be read")
 	})
 
 	t.Run("semantic row", func(t *testing.T) {
 		store := setupRDBTestStore(t)
-		require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, testComplexityAnalyzerConfig()))
+		storeComplexityAnalyzerConfig(t, store.DB(), testComplexityAnalyzerConfig())
 		require.NoError(t, store.UpdateConfig(ctx, &tables.TableGovernanceConfig{
 			Key:   tables.ConfigComplexitySemanticConfigKey,
 			Value: `{"keywords":`,
 		}))
 
-		_, err := store.GetComplexityAnalyzerConfig(ctx)
-		require.ErrorIs(t, err, ErrConfigUnreadable)
+		logger := newMockLogger()
+		got, err := storedComplexityRouterSettings(store.DB(), logger, "test")
+		require.NoError(t, err)
+		assert.Nil(t, got)
+		require.Len(t, logger.warnMessages, 1)
+		assert.Contains(t, logger.warnMessages[0], "cannot be read")
 	})
 
 	t.Run("rows that do not combine into a runnable config", func(t *testing.T) {
 		store := setupRDBTestStore(t)
-		require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, testComplexityAnalyzerConfig()))
+		storeComplexityAnalyzerConfig(t, store.DB(), testComplexityAnalyzerConfig())
 		// Each row is well formed on its own; the pair is not, because one
 		// phrase claims two tiers. The semantic block has to be present for the
 		// phrase rules to apply at all — without a classifier to embed them,
@@ -210,14 +332,18 @@ func TestRDBConfigStore_GetComplexityAnalyzerConfigMarksUnreadableRows(t *testin
 				`"medium_keywords":["shared phrase"],"complex_keywords":["complex"]}}`,
 		}))
 
-		_, err := store.GetComplexityAnalyzerConfig(ctx)
-		require.ErrorIs(t, err, ErrConfigUnreadable)
+		logger := newMockLogger()
+		got, err := storedComplexityRouterSettings(store.DB(), logger, "test")
+		require.NoError(t, err)
+		assert.Nil(t, got)
+		require.Len(t, logger.warnMessages, 1)
+		assert.Contains(t, logger.warnMessages[0], "are not valid")
 	})
 
 	t.Run("stored semantic config exceeds phrase limit", func(t *testing.T) {
 		store := setupRDBTestStore(t)
 		base := testComplexityAnalyzerConfig()
-		require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, base))
+		storeComplexityAnalyzerConfig(t, store.DB(), base)
 
 		oversized := *base
 		oversized.Semantic = &ComplexitySemanticConfig{
@@ -237,44 +363,25 @@ func TestRDBConfigStore_GetComplexityAnalyzerConfigMarksUnreadableRows(t *testin
 			Value: string(semanticRaw),
 		}))
 
-		_, err = store.GetComplexityAnalyzerConfig(ctx)
-		require.ErrorIs(t, err, ErrConfigUnreadable)
-		require.ErrorContains(t, err, "contains 751 phrases")
+		logger := newMockLogger()
+		got, err := storedComplexityRouterSettings(store.DB(), logger, "test")
+		require.NoError(t, err)
+		assert.Nil(t, got)
+		require.Len(t, logger.warnMessages, 1)
+		assert.Contains(t, logger.warnMessages[0], "are not valid")
 	})
 }
 
-func TestRDBConfigStore_GetComplexityAnalyzerConfigMissingReturnsNil(t *testing.T) {
+// TestStoredComplexityRouterSettingsMissingReturnsNil pins that a database with no saved
+// settings reads as none, without a warning.
+func TestStoredComplexityRouterSettingsMissingReturnsNil(t *testing.T) {
 	store := setupRDBTestStore(t)
-	ctx := context.Background()
+	logger := newMockLogger()
 
-	got, err := store.GetComplexityAnalyzerConfig(ctx)
+	got, err := storedComplexityRouterSettings(store.DB(), logger, "test")
 	require.NoError(t, err)
 	assert.Nil(t, got)
-}
-
-func TestRDBConfigStore_UpdateComplexityAnalyzerConfigPreservesExistingHashesOnRuntimeUpdate(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	fileConfig := testComplexityAnalyzerConfig()
-	fileConfig.ConfigHashes = ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  "tier-hash-1",
-		SimpleKeywords:  "simple-hash-1",
-		MediumKeywords:  "medium-hash-1",
-		ComplexKeywords: "complex-hash-1",
-	}
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, fileConfig))
-
-	runtimeConfig := testComplexityAnalyzerConfig()
-	runtimeConfig.TierBoundaries.SimpleMedium = 0.12
-	runtimeConfig.ConfigHashes = ComplexityAnalyzerConfigHashes{}
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, runtimeConfig))
-
-	got, err := store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	assert.Equal(t, 0.12, got.TierBoundaries.SimpleMedium)
-	assert.Equal(t, fileConfig.ConfigHashes, got.ConfigHashes)
+	assert.Empty(t, logger.warnMessages)
 }
 
 func TestGenerateComplexityAnalyzerConfigHashesCanonicalizesKeywords(t *testing.T) {
@@ -292,13 +399,9 @@ func TestGenerateComplexityAnalyzerConfigHashesCanonicalizesKeywords(t *testing.
 	assert.Equal(t, leftHashes, rightHashes)
 }
 
-func TestMergeComplexityAnalyzerConfigAddsKeywordsAndOverlaysBoundaries(t *testing.T) {
+func TestMergeComplexityAnalyzerConfigAddsKeywords(t *testing.T) {
 	base := testComplexityAnalyzerConfig()
 	file := testComplexityAnalyzerConfig()
-	file.TierBoundaries = ComplexityTierBoundaries{
-		SimpleMedium:  0.20,
-		MediumComplex: 0.40,
-	}
 	file.Keywords.MediumKeywords = []string{"GraphQL", "api", "latency", "kubernetes"}
 	file.Keywords.ComplexKeywords = []string{"tradeoffs", "step by step"}
 	file.Keywords.SimpleKeywords = []string{"hello", "thanks"}
@@ -307,7 +410,6 @@ func TestMergeComplexityAnalyzerConfigAddsKeywordsAndOverlaysBoundaries(t *testi
 	require.NoError(t, err)
 	require.NotNil(t, merged)
 
-	assert.Equal(t, file.TierBoundaries, merged.TierBoundaries)
 	assert.Equal(t, []string{"api", "function", "graphql", "kubernetes", "latency"}, merged.Keywords.MediumKeywords)
 	assert.Equal(t, []string{"step by step", "tradeoffs"}, merged.Keywords.ComplexKeywords)
 	assert.Equal(t, []string{"hello", "thanks"}, merged.Keywords.SimpleKeywords)
@@ -316,19 +418,16 @@ func TestMergeComplexityAnalyzerConfigAddsKeywordsAndOverlaysBoundaries(t *testi
 func TestMergeComplexityAnalyzerConfigByHashesOnlyAppliesChangedSections(t *testing.T) {
 	base := testComplexityAnalyzerConfig()
 	base.ConfigHashes = ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  "tier-hash-1",
 		SimpleKeywords:  "simple-hash-1",
 		MediumKeywords:  "medium-hash-1",
 		ComplexKeywords: "complex-hash-1",
 	}
-	base.TierBoundaries.SimpleMedium = 0.12
 	base.Keywords.MediumKeywords = []string{"ui-medium"}
 	base.Keywords.ComplexKeywords = []string{"ui-complex"}
 
 	file := testComplexityAnalyzerConfig()
 	file.ConfigHashes = base.ConfigHashes
 	file.ConfigHashes.MediumKeywords = "medium-hash-2"
-	file.TierBoundaries.SimpleMedium = 0.20
 	file.Keywords.MediumKeywords = []string{"file-medium"}
 	file.Keywords.ComplexKeywords = []string{"file-complex"}
 
@@ -336,78 +435,27 @@ func TestMergeComplexityAnalyzerConfigByHashesOnlyAppliesChangedSections(t *test
 	require.NoError(t, err)
 	require.NotNil(t, merged)
 
-	assert.Equal(t, 0.12, merged.TierBoundaries.SimpleMedium)
 	assert.Equal(t, []string{"file-medium", "ui-medium"}, merged.Keywords.MediumKeywords)
 	assert.Equal(t, []string{"ui-complex"}, merged.Keywords.ComplexKeywords)
 	assert.Equal(t, "medium-hash-2", merged.ConfigHashes.MediumKeywords)
 	assert.Equal(t, "complex-hash-1", merged.ConfigHashes.ComplexKeywords)
 }
 
-func TestRDBConfigStore_GetGovernanceConfigIncludesComplexityAnalyzerConfig(t *testing.T) {
+// TestRDBConfigStore_CreateModelRouterRejectsInvalidClassifierSettings pins that a classifier
+// router is refused when its phrase lists are invalid, while the same settings without the fault
+// are stored.
+func TestRDBConfigStore_CreateModelRouterRejectsInvalidClassifierSettings(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
-
-	cfg := testComplexityAnalyzerConfig()
-	cfg.ConfigHashes = ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  "tier-hash-2",
-		SimpleKeywords:  "simple-hash-2",
-		MediumKeywords:  "medium-hash-2",
-		ComplexKeywords: "complex-hash-2",
+	classifierRouter := func(id string, cfg *ComplexityAnalyzerConfig) *ModelRouter {
+		return &ModelRouter{ID: id, Name: id, Mode: tables.ModelRouterModeClassifier, ComplexityAnalyzerConfig: *cfg}
 	}
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, cfg))
-
-	governanceConfig, err := store.GetGovernanceConfig(ctx)
-	require.NoError(t, err)
-	require.NotNil(t, governanceConfig)
-	require.NotNil(t, governanceConfig.ComplexityAnalyzerConfig)
-	assert.Equal(t, 0.30, governanceConfig.ComplexityAnalyzerConfig.TierBoundaries.MediumComplex)
-	assert.Equal(t, cfg.ConfigHashes, governanceConfig.ComplexityAnalyzerConfig.ConfigHashes)
-}
-
-func TestRDBConfigStore_UpdateComplexityAnalyzerConfigRejectsInvalidConfig(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
+	require.NoError(t, store.CreateModelRouter(ctx, classifierRouter("valid", testComplexityAnalyzerConfig())))
 
 	tests := []struct {
 		name   string
 		mutate func(*ComplexityAnalyzerConfig)
 	}{
-		{
-			name: "simple medium below minimum",
-			mutate: func(cfg *ComplexityAnalyzerConfig) {
-				cfg.TierBoundaries.SimpleMedium = -0.1
-			},
-		},
-		{
-			name: "simple medium at minimum",
-			mutate: func(cfg *ComplexityAnalyzerConfig) {
-				cfg.TierBoundaries.SimpleMedium = 0
-			},
-		},
-		{
-			name: "medium complex at minimum",
-			mutate: func(cfg *ComplexityAnalyzerConfig) {
-				cfg.TierBoundaries.MediumComplex = 0
-			},
-		},
-		{
-			name: "medium complex at maximum",
-			mutate: func(cfg *ComplexityAnalyzerConfig) {
-				cfg.TierBoundaries.MediumComplex = 1.0
-			},
-		},
-		{
-			name: "boundaries out of order",
-			mutate: func(cfg *ComplexityAnalyzerConfig) {
-				cfg.TierBoundaries.MediumComplex = cfg.TierBoundaries.SimpleMedium - 0.05
-			},
-		},
-		{
-			name: "boundaries equal",
-			mutate: func(cfg *ComplexityAnalyzerConfig) {
-				cfg.TierBoundaries.MediumComplex = cfg.TierBoundaries.SimpleMedium
-			},
-		},
 		{
 			name: "empty medium keywords",
 			mutate: func(cfg *ComplexityAnalyzerConfig) {
@@ -433,7 +481,7 @@ func TestRDBConfigStore_UpdateComplexityAnalyzerConfigRejectsInvalidConfig(t *te
 			invalid := testComplexityAnalyzerConfig()
 			tt.mutate(invalid)
 
-			err := store.UpdateComplexityAnalyzerConfig(ctx, invalid)
+			err := store.CreateModelRouter(ctx, classifierRouter("invalid", invalid))
 			require.Error(t, err)
 		})
 	}
@@ -5728,112 +5776,6 @@ func TestWebhookEndpointTuningRoundTripAndHash(t *testing.T) {
 	assert.Error(t, invalid.Validate())
 }
 
-// TestRDBConfigStore_SyncRoutingRules covers the batch path used by config-file reloads.
-// It defers the unique-priority-per-scope check to the final state, so a valid permutation
-// (e.g. swapping two priorities) succeeds despite a transient intermediate collision, while a
-// genuine end-state duplicate still errors and a missing update target returns ErrNotFound.
-func TestRDBConfigStore_SyncRoutingRules(t *testing.T) {
-	ctx := context.Background()
-
-	rule := func(id string, priority int) tables.TableRoutingRule {
-		return *routingRuleFixture(id, priority, "openai")
-	}
-
-	tests := []struct {
-		name       string
-		toAdd      []tables.TableRoutingRule
-		toUpdate   []tables.TableRoutingRule
-		wantErrIs  error
-		wantErrSub string
-		wantFinal  map[string]int // expected priority per rule ID after the call
-	}{
-		{
-			name:      "valid priority swap succeeds",
-			toUpdate:  []tables.TableRoutingRule{rule("rule-a", 1), rule("rule-b", 0)},
-			wantFinal: map[string]int{"rule-a": 1, "rule-b": 0},
-		},
-		{
-			name:      "batch add plus swap succeeds",
-			toAdd:     []tables.TableRoutingRule{rule("rule-c", 2)},
-			toUpdate:  []tables.TableRoutingRule{rule("rule-a", 1), rule("rule-b", 0)},
-			wantFinal: map[string]int{"rule-a": 1, "rule-b": 0, "rule-c": 2},
-		},
-		{
-			name:       "final-state duplicate priority fails and rolls back",
-			toUpdate:   []tables.TableRoutingRule{rule("rule-a", 1), rule("rule-b", 1)},
-			wantErrSub: "already exists",
-			wantFinal:  map[string]int{"rule-a": 0, "rule-b": 1}, // unchanged (rolled back)
-		},
-		{
-			name:      "missing update ID returns ErrNotFound",
-			toUpdate:  []tables.TableRoutingRule{rule("rule-missing", 5)},
-			wantErrIs: ErrNotFound,
-			wantFinal: map[string]int{"rule-a": 0, "rule-b": 1}, // unchanged
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			store := setupRDBTestStore(t)
-			require.NoError(t, store.CreateRoutingRule(ctx, routingRuleFixture("rule-a", 0, "openai")))
-			require.NoError(t, store.CreateRoutingRule(ctx, routingRuleFixture("rule-b", 1, "openai")))
-
-			err := store.SyncRoutingRules(ctx, tc.toAdd, tc.toUpdate)
-			switch {
-			case tc.wantErrIs != nil:
-				require.ErrorIs(t, err, tc.wantErrIs)
-			case tc.wantErrSub != "":
-				require.Error(t, err)
-				require.Contains(t, err.Error(), tc.wantErrSub)
-			default:
-				require.NoError(t, err)
-			}
-
-			for id, want := range tc.wantFinal {
-				got, getErr := store.GetRoutingRule(ctx, id)
-				require.NoError(t, getErr)
-				require.Equalf(t, want, got.Priority, "priority for %s", id)
-			}
-		})
-	}
-}
-
-// TestRDBConfigStore_RoutingRuleUpdateOmittedEnabled pins the update path for a rule whose
-// enabled field is omitted, as every config.json rule without "enabled" is. Save writes every
-// column, so a nil Enabled used to write NULL into the NOT NULL column and fail startup.
-func TestRDBConfigStore_RoutingRuleUpdateOmittedEnabled(t *testing.T) {
-	ctx := context.Background()
-
-	updaters := map[string]func(store *RDBConfigStore, rule *tables.TableRoutingRule) error{
-		"SyncRoutingRules": func(store *RDBConfigStore, rule *tables.TableRoutingRule) error {
-			return store.SyncRoutingRules(ctx, nil, []tables.TableRoutingRule{*rule})
-		},
-		"UpdateRoutingRule": func(store *RDBConfigStore, rule *tables.TableRoutingRule) error {
-			return store.UpdateRoutingRule(ctx, rule)
-		},
-	}
-
-	for name, update := range updaters {
-		for _, stored := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s/stored=%t", name, stored), func(t *testing.T) {
-				store := setupRDBTestStore(t)
-				created := routingRuleFixture("rule-a", 0, "openai")
-				created.Enabled = new(stored)
-				require.NoError(t, store.CreateRoutingRule(ctx, created))
-
-				incoming := routingRuleFixture("rule-a", 0, "openai")
-				incoming.Enabled = nil
-				require.NoError(t, update(store, incoming))
-
-				got, err := store.GetRoutingRule(ctx, "rule-a")
-				require.NoError(t, err)
-				require.NotNil(t, got.Enabled)
-				require.Equal(t, stored, *got.Enabled, "omitted enabled must keep the stored value")
-			})
-		}
-	}
-}
-
 // TestUpsertModelPricesBatch_InputCostPerQuerySurvivesResync guards the ON CONFLICT DO UPDATE
 // column list. Create() writes every column, so a first sync looks correct even when a field is
 // missing from pricingSyncUpdateColumns - the value only disappears on the next resync of an
@@ -5932,118 +5874,21 @@ func TestUpsertModelPricesBatch_SizeQualityImageColumnsSurviveResync(t *testing.
 	assert.InDelta(t, 0.014, *updated.OutputCostPerImageAbove1536x1024PixelsStandardQuality, 1e-9)
 }
 
-// TestRDBConfigStore_RoutingRuleCreatedAtSurvivesUpdate guards created_at against GORM's Save,
-// which selects every column: rules arriving from a config.json reload carry no created_at, so
-// without an explicit carry-forward the original insert timestamp is overwritten with the zero
-// time. Both the batch (SyncRoutingRules) and single (UpdateRoutingRule) paths are covered.
-func TestRDBConfigStore_RoutingRuleCreatedAtSurvivesUpdate(t *testing.T) {
-	ctx := context.Background()
-
-	assertCreatedAt := func(t *testing.T, store *RDBConfigStore, id string, want time.Time) {
-		t.Helper()
-		got, err := store.GetRoutingRule(ctx, id)
-		require.NoError(t, err)
-		require.False(t, got.CreatedAt.IsZero(), "created_at must not be zeroed by an update")
-		require.Equal(t, want, got.CreatedAt, "created_at must be preserved")
+// routingRuleFixture builds a routing rule with one deterministic target.
+func routingRuleFixture(id string, priority int, provider string) *tables.TableRoutingRule {
+	enabled := true
+	model := "gpt-test"
+	return &tables.TableRoutingRule{
+		ID:            id,
+		Name:          id,
+		Enabled:       &enabled,
+		CelExpression: "true",
+		Scope:         "global",
+		Priority:      priority,
+		Targets: []tables.TableRoutingTarget{
+			{Provider: &provider, Model: &model, Weight: 1.0},
+		},
 	}
-
-	t.Run("SyncRoutingRules preserves created_at", func(t *testing.T) {
-		store := setupRDBTestStore(t)
-		require.NoError(t, store.CreateRoutingRule(ctx, routingRuleFixture("rule-a", 0, "openai")))
-		created, err := store.GetRoutingRule(ctx, "rule-a")
-		require.NoError(t, err)
-		require.False(t, created.CreatedAt.IsZero())
-
-		// Shape of a config-file rule: no created_at, changed payload.
-		fileRule := routingRuleFixture("rule-a", 3, "anthropic")
-		fileRule.Description = "edited in config.json"
-		require.NoError(t, store.SyncRoutingRules(ctx, nil, []tables.TableRoutingRule{*fileRule}))
-
-		assertCreatedAt(t, store, "rule-a", created.CreatedAt)
-	})
-
-	t.Run("UpdateRoutingRule preserves created_at", func(t *testing.T) {
-		store := setupRDBTestStore(t)
-		require.NoError(t, store.CreateRoutingRule(ctx, routingRuleFixture("rule-a", 0, "openai")))
-		created, err := store.GetRoutingRule(ctx, "rule-a")
-		require.NoError(t, err)
-		require.False(t, created.CreatedAt.IsZero())
-
-		partial := routingRuleFixture("rule-a", 3, "anthropic")
-		partial.Description = "updated without reading the row first"
-		require.NoError(t, store.UpdateRoutingRule(ctx, partial))
-
-		assertCreatedAt(t, store, "rule-a", created.CreatedAt)
-	})
-}
-
-// TestRDBConfigStore_RoutingRuleDuplicatePriority pins the conflict two rules sharing a priority in
-// one scope raise on create and update: it is ErrAlreadyExists, so the API answers 409 rather than
-// 500, and its message names the scope ID rather than the address of the pointer that holds it.
-func TestRDBConfigStore_RoutingRuleDuplicatePriority(t *testing.T) {
-	ctx := context.Background()
-	store := setupRDBTestStore(t)
-	scoped := func(id string, priority int, scopeID string) *tables.TableRoutingRule {
-		rule := routingRuleFixture(id, priority, "openai")
-		rule.Scope = "virtual_key"
-		rule.ScopeID = &scopeID
-		return rule
-	}
-
-	require.NoError(t, store.CreateRoutingRule(ctx, routingRuleFixture("global-a", 5, "openai")))
-	err := store.CreateRoutingRule(ctx, routingRuleFixture("global-b", 5, "openai"))
-	require.ErrorIs(t, err, ErrAlreadyExists)
-	require.ErrorIs(t, err, ErrRoutingRulePriorityTaken, "a priority conflict is told apart from other conflicts")
-	require.Contains(t, err.Error(), "priority 5")
-	require.Contains(t, err.Error(), "scope 'global'")
-
-	require.NoError(t, store.CreateRoutingRule(ctx, scoped("vk-a", 7, "vk-1")))
-	err = store.CreateRoutingRule(ctx, scoped("vk-b", 7, "vk-1"))
-	require.ErrorIs(t, err, ErrAlreadyExists)
-	require.Contains(t, err.Error(), "'vk-1'")
-	require.NotContains(t, err.Error(), "0x", "the scope ID must be printed, not its pointer")
-
-	// The same priority in another scope, or under another scope ID, is no conflict.
-	require.NoError(t, store.CreateRoutingRule(ctx, scoped("vk-c", 5, "vk-1")))
-	require.NoError(t, store.CreateRoutingRule(ctx, scoped("vk-d", 7, "vk-2")))
-
-	require.NoError(t, store.CreateRoutingRule(ctx, routingRuleFixture("global-c", 8, "openai")))
-	err = store.UpdateRoutingRule(ctx, routingRuleFixture("global-c", 5, "openai"))
-	require.ErrorIs(t, err, ErrAlreadyExists)
-	err = store.UpdateRoutingRule(ctx, scoped("vk-d", 7, "vk-1"))
-	require.ErrorIs(t, err, ErrAlreadyExists)
-	require.Contains(t, err.Error(), "'vk-1'")
-	require.NotContains(t, err.Error(), "0x", "the scope ID must be printed, not its pointer")
-}
-
-// TestRDBConfigStore_RoutingTargetTTFTTimeoutRoundTrip pins a target's
-// ttft_timeout_ms through create, read, update and clearing it back to nil.
-func TestRDBConfigStore_RoutingTargetTTFTTimeoutRoundTrip(t *testing.T) {
-	ctx := context.Background()
-	store := setupRDBTestStore(t)
-
-	rule := routingRuleFixture("rule-ttft", 0, "openai")
-	require.NotEmpty(t, rule.Targets)
-	rule.Targets[0].TTFTTimeoutMs = new(1500)
-	require.NoError(t, store.CreateRoutingRule(ctx, rule))
-	got, err := store.GetRoutingRule(ctx, "rule-ttft")
-	require.NoError(t, err)
-	require.NotEmpty(t, got.Targets)
-	require.NotNil(t, got.Targets[0].TTFTTimeoutMs)
-	require.Equal(t, 1500, *got.Targets[0].TTFTTimeoutMs)
-
-	got.Targets[0].TTFTTimeoutMs = new(800)
-	require.NoError(t, store.UpdateRoutingRule(ctx, got))
-	got, err = store.GetRoutingRule(ctx, "rule-ttft")
-	require.NoError(t, err)
-	require.NotNil(t, got.Targets[0].TTFTTimeoutMs)
-	require.Equal(t, 800, *got.Targets[0].TTFTTimeoutMs)
-
-	got.Targets[0].TTFTTimeoutMs = nil
-	require.NoError(t, store.UpdateRoutingRule(ctx, got))
-	got, err = store.GetRoutingRule(ctx, "rule-ttft")
-	require.NoError(t, err)
-	require.Nil(t, got.Targets[0].TTFTTimeoutMs, "clearing the field must persist as NULL")
 }
 
 // TestGenerateRoutingRuleHash_TargetTTFTTimeout: a rule whose targets carry no
@@ -7190,6 +7035,22 @@ func TestPerUserDiscovery_CascadesWithClientAndVirtualKey(t *testing.T) {
 	assert.Nil(t, got)
 }
 
+// TestDeleteMCPClientConfigRunsInTheCallersTransaction checks that a client delete given a
+// transaction is undone with it.
+func TestDeleteMCPClientConfigRunsInTheCallersTransaction(t *testing.T) {
+	store := setupMCPSessionsTestStore(t)
+	require.NoError(t, store.DB().AutoMigrate(&tables.TableMCPPerUserDiscovery{}))
+	seedMCPSessionsFixture(t, store)
+	ctx := context.Background()
+	undo := errors.New("the caller's own write failed")
+	require.ErrorIs(t, store.DB().Transaction(func(tx *gorm.DB) error {
+		require.NoError(t, store.DeleteMCPClientConfig(ctx, "github-prod", tx))
+		return undo
+	}), undo)
+	_, err := store.GetMCPClientByID(ctx, "github-prod")
+	require.NoError(t, err, "the client is back with the caller's rollback")
+}
+
 // seedCredentialDiscoveries stores clients "notes" (OAuth config "cfg-notes")
 // and "wiki" (OAuth config "cfg-wiki"), the virtual key vk-1, OAuth tokens and
 // header credentials for alice and vk-1 on notes and for alice on wiki, and a
@@ -7911,6 +7772,37 @@ func TestMCPClientServerTypeOnSlugRoundTrip(t *testing.T) {
 	assert.Equal(t, schemas.MCPServerTypeOnSlugInherit, stored(), "an update can clear the override back to inherit")
 }
 
+// TestMCPClientDescriptionRoundTrip pins that the description is stored and read back by id and by the
+// boot-time GetMCPClients load. Changing and clearing it through an update is pinned by the handler test.
+func TestMCPClientDescriptionRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID:               "desc-client",
+		Name:             "desc_client",
+		Description:      "Dashboards, alerts, Prometheus and Loki queries",
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
+		AuthType:         schemas.MCPAuthTypeHeaders,
+	}, nil))
+	row, err := store.GetMCPClientByID(ctx, "desc-client")
+	require.NoError(t, err)
+	byID := MCPClientConfigFromTable(row)
+	assert.Equal(t, "Dashboards, alerts, Prometheus and Loki queries", byID.Description, "the client config read by id carries the description")
+
+	rows, err := store.GetMCPClients(ctx)
+	require.NoError(t, err)
+	var loaded *schemas.MCPClientConfig
+	for i := range rows {
+		if rows[i].ClientID == "desc-client" {
+			config := MCPClientConfigFromTable(&rows[i])
+			loaded = &config
+		}
+	}
+	require.NotNil(t, loaded)
+	assert.Equal(t, "Dashboards, alerts, Prometheus and Loki queries", loaded.Description, "the loaded client config carries the description")
+}
+
 // Saving by target updates the existing row in place: same ID and created_at,
 // new patches. Delete reports a missing row as ErrNotFound.
 func TestDatasheetOverride_UpsertByTargetAndDelete(t *testing.T) {
@@ -8133,5 +8025,25 @@ func TestSafeguardsClassifierRollback(t *testing.T) {
 	require.NoError(t, runner.Migrate())
 	for _, model := range models {
 		require.True(t, db.Migrator().HasColumn(model, "safeguards_classifier"))
+	}
+}
+
+func TestUpdateClientConfig_DisableBifrostUserAgentRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	for _, disabled := range []bool{true, false} {
+		err := store.UpdateClientConfig(ctx, &ClientConfig{
+			EnableLogging:           new(true),
+			InitialPoolSize:         100,
+			LogRetentionDays:        30,
+			MaxRequestBodySizeMB:    50,
+			DisableBifrostUserAgent: disabled,
+		})
+		require.NoError(t, err)
+
+		result, err := store.GetClientConfig(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, disabled, result.DisableBifrostUserAgent)
 	}
 }

@@ -225,8 +225,9 @@ func TestSupportsSafeguards_CloudOverrideEnables(t *testing.T) {
 
 func TestSupportsSafeguards_OverrideAbsent_FallbackTakesOver(t *testing.T) {
 	// Anthropic direct: supported on the auto-mode models (Sonnet 5, Opus 4.7+
-	// covering 4.8 and 5, Fable); Haiku, Sonnet 4.6 and Opus 4.5 are out.
+	// covering 4.8 and 5, Haiku 5.5, Fable); Haiku 4.5, Sonnet 4.6 and Opus 4.5 are out.
 	assert.True(t, schemas.ResolveModelCaps(schemas.Anthropic, "claude-sonnet-5").SupportsSafeguards(DefaultSupportsSafeguards(schemas.Anthropic, "claude-sonnet-5")))
+	assert.True(t, schemas.ResolveModelCaps(schemas.Anthropic, "claude-haiku-5-5").SupportsSafeguards(DefaultSupportsSafeguards(schemas.Anthropic, "claude-haiku-5-5")))
 	assert.True(t, schemas.ResolveModelCaps(schemas.Anthropic, "claude-opus-4-7-20260401").SupportsSafeguards(DefaultSupportsSafeguards(schemas.Anthropic, "claude-opus-4-7-20260401")))
 	assert.True(t, schemas.ResolveModelCaps(schemas.Anthropic, "claude-opus-4-8").SupportsSafeguards(DefaultSupportsSafeguards(schemas.Anthropic, "claude-opus-4-8")))
 	assert.True(t, schemas.ResolveModelCaps(schemas.Anthropic, "claude-opus-5").SupportsSafeguards(DefaultSupportsSafeguards(schemas.Anthropic, "claude-opus-5")))
@@ -237,7 +238,7 @@ func TestSupportsSafeguards_OverrideAbsent_FallbackTakesOver(t *testing.T) {
 
 	// Claude cloud surfaces share the supported model families.
 	for _, provider := range []schemas.ModelProvider{schemas.Bedrock, schemas.BedrockMantle, schemas.Vertex, schemas.Azure} {
-		for _, model := range []string{"claude-sonnet-5", "claude-opus-4-8", "claude-fable-5-1", "claude-haiku-4-5"} {
+		for _, model := range []string{"claude-sonnet-5", "claude-opus-4-8", "claude-haiku-5-5", "claude-fable-5-1", "claude-haiku-4-5"} {
 			assert.Equal(t, model != "claude-haiku-4-5", schemas.ResolveModelCaps(provider, model).SupportsSafeguards(DefaultSupportsSafeguards(provider, model)),
 				"%s/%s must respect the model gate", provider, model)
 		}

@@ -566,7 +566,8 @@ func TestStreamRawResponseDeclaresAnthropicFormat(t *testing.T) {
 	key := schemas.Key{Value: *schemas.NewSecretVar("test-key")}
 	body := anthropicMessageStart + anthropicTextDelta + anthropicMessageStop
 
-	// assertDeclared fails on any raw payload without the Anthropic format and on a stream that carried none.
+	// assertDeclared fails on a raw payload of one event without the Anthropic format, on one carrying several
+	// (held frames riding ahead of the stream's last event) that declares it, and on a stream that carried none.
 	assertDeclared := func(t *testing.T, extras []*schemas.BifrostResponseExtraFields) {
 		t.Helper()
 		withRaw := 0
@@ -575,8 +576,12 @@ func TestStreamRawResponseDeclaresAnthropicFormat(t *testing.T) {
 				continue
 			}
 			withRaw++
-			if extra.RawResponseFormat != schemas.RawResponseFormatAnthropicMessagesStreamEvent {
-				t.Errorf("chunk %d carries raw %v with format %q", extra.ChunkIndex, extra.RawResponse, extra.RawResponseFormat)
+			want := schemas.RawResponseFormatAnthropicMessagesStreamEvent
+			if raw, _ := extra.RawResponse.(string); strings.Contains(raw, "\n\n") {
+				want = ""
+			}
+			if extra.RawResponseFormat != want {
+				t.Errorf("chunk %d carries raw %v with format %q, want %q", extra.ChunkIndex, extra.RawResponse, extra.RawResponseFormat, want)
 			}
 		}
 		if withRaw == 0 {

@@ -294,9 +294,15 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 			m.logger.Debug("%s Added %d tools for MCP client %s", MCPLogPrefix, len(clientTools), clientName)
 
 			// A client with a visible tool is one the caller can reach, so its
-			// instructions apply. A code mode client's ride in its stub instead
-			// (see GetAggregatedServerInstructions for the scoping rule).
-			if withInstructions && !client.ExecutionConfig.CodeModeFor(ctx) {
+			// instructions apply. A code mode client's ride in its stub instead,
+			// and it is only named (see GetAggregatedServerInstructions for the
+			// scoping rule). clientNames is sorted, so CodeModeClients is too.
+			if withInstructions && client.ExecutionConfig.CodeModeFor(ctx) {
+				// Only a client with a tool code mode can call is worth naming.
+				if modelVisibleTools(clientTools) > 0 {
+					result.CodeModeClients = append(result.CodeModeClients, clientName)
+				}
+			} else if withInstructions {
 				if instructions := discovery.GetInstructions(); instructions != "" {
 					if result.Instructions == nil {
 						result.Instructions = make([]schemas.MCPServerInstructions, 0, len(clientNames))
@@ -2054,8 +2060,13 @@ func ValidatePerUserDiscovery(config *schemas.MCPClientConfig) error {
 	return nil
 }
 
-// validateMCPClientConfig validates an MCP client configuration.
-func validateMCPClientConfig(config *schemas.MCPClientConfig) error {
+// ValidateClientConfig is the one check every MCP client record passes: a write runs it on the
+// record it is about to store, and the manager runs it again on the record the Account serves
+// before it connects or edits the client (AddClient, UpdateClient), so a record it refuses never
+// reaches the runtime and a held client keeps running as it was. It requires an ID, a valid name and
+// a known connection type with what that type connects to, and checks the TLS settings and what each
+// auth type needs. It reads config and changes nothing.
+func ValidateClientConfig(config *schemas.MCPClientConfig) error {
 	if strings.TrimSpace(config.ID) == "" {
 		return fmt.Errorf("id is required for MCP client config")
 	}

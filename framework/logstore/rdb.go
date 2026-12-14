@@ -50,6 +50,10 @@ const (
 	defaultFilterDataCutoffDays = 30
 )
 
+// DefaultRankingLimit is the number of groups a ranking returns when the caller names no limit,
+// for a caller that ranks with no limit and cuts the result itself.
+const DefaultRankingLimit = defaultMaxRankingsLimit
+
 var terminalLogStatuses = []string{"success", "error", "cancelled"}
 
 // maxRankingPairFilter is the most (model, provider) pairs a previous-period
@@ -203,6 +207,43 @@ func multiValueDimensionFilterSQL(scalarCol, arrayCol string, ids []string) (str
 	return sql, args
 }
 
+// splitUnassignedID removes UnassignedDimensionID from ids and reports whether
+// it was there. The rollup dimensions (team, customer, business unit, user,
+// virtual key, project) accept it as a filter value meaning "no owner on this
+// dimension", the rows the rankings put in the Unassigned bucket.
+func splitUnassignedID(ids []string) ([]string, bool) {
+	if !slices.Contains(ids, unassignedDimensionID) {
+		return ids, false
+	}
+	rest := make([]string, 0, len(ids)-1)
+	for _, id := range ids {
+		if id != unassignedDimensionID {
+			rest = append(rest, id)
+		}
+	}
+	return rest, true
+}
+
+// emptyColumnSQL matches a NULL or empty id column.
+func emptyColumnSQL(col string) string {
+	return fmt.Sprintf("(%[1]s IS NULL OR %[1]s = '')", col)
+}
+
+// scalarDimensionFilterSQL matches rows whose single-owner dimension column
+// (user, virtual key, project) is one of ids. UnassignedDimensionID in ids
+// also matches rows with the column NULL or empty, the rows bucketedIDExpr
+// ranks as Unassigned. col is an internal constant.
+func scalarDimensionFilterSQL(col string, ids []string) (string, []interface{}) {
+	rest, unassigned := splitUnassignedID(ids)
+	switch {
+	case !unassigned:
+		return col + " IN ?", []interface{}{ids}
+	case len(rest) == 0:
+		return emptyColumnSQL(col), nil
+	}
+	return fmt.Sprintf("(%s IN ? OR %s)", col, emptyColumnSQL(col)), []interface{}{rest}
+}
+
 // dimensionMembershipFilterSQL matches logs whose team, customer or business
 // unit is one of ids, on the scalar column or in the JSON-array column, in the
 // dialect's own terms. It mirrors dimensionFanoutFrom: every backend whose
@@ -212,7 +253,44 @@ func multiValueDimensionFilterSQL(scalarCol, arrayCol string, ids []string) (str
 // both is ranked under its array ids alone. Malformed or non-array JSON counts
 // as no array, as it does in the fan-out. A dialect with no fan-out filters on
 // the scalar column alone, matching its rankings.
+//
+// UnassignedDimensionID in ids also matches the rows the rankings put in the
+// Unassigned bucket: no valid array and a NULL or empty scalar column.
 func dimensionMembershipFilterSQL(dialect, scalarCol, arrayCol string, ids []string) (string, []interface{}) {
+	rest, unassigned := splitUnassignedID(ids)
+	if !unassigned {
+		return dimensionMembershipIDsFilterSQL(dialect, scalarCol, arrayCol, ids)
+	}
+	unassignedSQL := unassignedMembershipFilterSQL(dialect, scalarCol, arrayCol)
+	if len(rest) == 0 {
+		return unassignedSQL, nil
+	}
+	sql, args := dimensionMembershipIDsFilterSQL(dialect, scalarCol, arrayCol, rest)
+	return "(" + sql + " OR " + unassignedSQL + ")", args
+}
+
+// unassignedMembershipFilterSQL matches rows with no owner on a team, customer
+// or business unit dimension: the JSON-array column holds no valid array (the
+// same test dimensionMembershipIDsFilterSQL uses) and the scalar column is
+// NULL or empty. A dialect with no fan-out tests the scalar column alone.
+func unassignedMembershipFilterSQL(dialect, scalarCol, arrayCol string) string {
+	var isArray string
+	switch dialect {
+	case "postgres":
+		isArray = fmt.Sprintf("%[1]s IS NOT NULL AND %[1]s IS JSON ARRAY", arrayCol)
+	case "clickhouse":
+		isArray = fmt.Sprintf("isValidJSON(ifNull(%[1]s, '')) AND JSONType(ifNull(%[1]s, '')) = 'Array'", arrayCol)
+	case "sqlite":
+		isArray = fmt.Sprintf("%[1]s IS NOT NULL AND json_valid(%[1]s) AND json_type(%[1]s) = 'array'", arrayCol)
+	default:
+		return emptyColumnSQL(scalarCol)
+	}
+	return fmt.Sprintf("(%s AND NOT (%s))", emptyColumnSQL(scalarCol), isArray)
+}
+
+// dimensionMembershipIDsFilterSQL is dimensionMembershipFilterSQL for real
+// entity ids only.
+func dimensionMembershipIDsFilterSQL(dialect, scalarCol, arrayCol string, ids []string) (string, []interface{}) {
 	switch dialect {
 	case "postgres":
 		return multiValueDimensionFilterSQL(scalarCol, arrayCol, ids)
@@ -328,6 +406,90 @@ func isBucketedDimension(idCol string) bool {
 // internal constant, so the interpolation carries no user input.
 func bucketedIDExpr(idCol string) string {
 	return fmt.Sprintf("COALESCE(NULLIF(%s, ''), '%s')", idCol, unassignedDimensionID)
+}
+
+// ModelRouterOrRuleID and ModelRouterOrRuleName read a log's router: the model router that took
+// it, or for a row with no router (written before model routers replaced routing rules, or by a
+// node still on that release) its routing rule, whose id the router it became kept or lists in
+// its meta. The model router filter list and ranking read them as their id and name columns.
+const (
+	ModelRouterOrRuleID   = "CASE WHEN COALESCE(model_router_id, '') = '' THEN routing_rule_id ELSE model_router_id END"
+	ModelRouterOrRuleName = "CASE WHEN COALESCE(model_router_id, '') = '' THEN routing_rule_name ELSE model_router_name END"
+)
+
+// noModelRouter holds for a row no model router took: one from before model routers replaced
+// routing rules, or from a node still on that release.
+const noModelRouter = "(model_router_id IS NULL OR model_router_id = '')"
+
+// modelRouterOrRulePresent and modelRouterOrRuleNamed hold for the rows whose ModelRouterOrRuleID
+// is set, and whose ModelRouterOrRuleName is too. They select the same rows as those CASE
+// expressions compared with the empty string, but on the columns themselves, which the planner
+// has statistics for and an index on either can serve.
+const (
+	modelRouterOrRulePresent = "(model_router_id <> '' OR routing_rule_id <> '')"
+	modelRouterOrRuleNamed   = "((model_router_id <> '' AND model_router_name <> '') OR (" + noModelRouter + " AND routing_rule_id <> '' AND routing_rule_name <> ''))"
+)
+
+// idPresent is the condition for a row whose idCol is set: modelRouterOrRulePresent for the model
+// router dimension, whose id is an expression, else the column compared with NULL and the empty
+// string.
+func idPresent(idCol string) string {
+	if idCol == ModelRouterOrRuleID {
+		return modelRouterOrRulePresent
+	}
+	return fmt.Sprintf("%s IS NOT NULL AND %s != ''", idCol, idCol)
+}
+
+// applyModelRouterFilter narrows q to the rows of the model routers and routing rules f names. A
+// router's rows are the rows it took and, from before model routers, the rows with no router whose
+// routing rule is one the caller names for it (its own id, or one in its meta). The logs table and
+// mv_logs_hourly carry both columns, so both read through this one predicate. "No router" is
+// written on the column itself (noModelRouter), which the planner has statistics for. searchLogs
+// reads the logs table without the rules' half when none of their rows falls in its window
+// (routerFilterForRawReads).
+func applyModelRouterFilter(q *gorm.DB, f SearchFilters) *gorm.DB {
+	switch {
+	case len(f.ModelRouterIDs) > 0 && len(f.RoutingRuleIDs) > 0:
+		return q.Where("(model_router_id IN ? OR ("+noModelRouter+" AND routing_rule_id IN ?))", f.ModelRouterIDs, f.RoutingRuleIDs)
+	case len(f.ModelRouterIDs) > 0:
+		return q.Where("model_router_id IN ?", f.ModelRouterIDs)
+	case len(f.RoutingRuleIDs) > 0:
+		return q.Where(noModelRouter+" AND routing_rule_id IN ?", f.RoutingRuleIDs)
+	}
+	return q
+}
+
+// routerFilterForRawReads drops the routing rules from a model router filter when none of their
+// rows falls in the window. The filter's OR across model_router_id and routing_rule_id stops the
+// list from reading either index newest-first; without the rules it reads idx_logs_model_router_ts
+// like any other filter. Otherwise, including when the probe fails, filters are returned as given.
+//
+// The probe leaves out every other condition, so finding no row proves the rules match none. Its
+// ORDER BY keeps the planner on idx_logs_routing_rule_ts instead of a table scan. A request ID
+// lookup ignores the window and ClickHouse has no index on routing_rule_id, so both skip it.
+func (s *RDBLogStore) routerFilterForRawReads(ctx context.Context, filters SearchFilters) SearchFilters {
+	if len(filters.ModelRouterIDs) == 0 || len(filters.RoutingRuleIDs) == 0 || filters.RequestID != "" {
+		return filters
+	}
+	dialect := s.db.Dialector.Name()
+	if dialect != "postgres" && dialect != "sqlite" {
+		return filters
+	}
+	probe := s.db.WithContext(ctx).Model(&Log{}).Select("1").Where("routing_rule_id IN ?", filters.RoutingRuleIDs)
+	if filters.StartTime != nil {
+		placeholder, arg := timestampBound(dialect, *filters.StartTime, lowerTimeBound)
+		probe = probe.Where("timestamp >= "+placeholder, arg)
+	}
+	if filters.EndTime != nil {
+		placeholder, arg := timestampBound(dialect, *filters.EndTime, upperTimeBound)
+		probe = probe.Where("timestamp <= "+placeholder, arg)
+	}
+	var found []int
+	if err := probe.Order("routing_rule_id DESC, timestamp DESC").Limit(1).Find(&found).Error; err != nil || len(found) > 0 {
+		return filters
+	}
+	filters.RoutingRuleIDs = nil
+	return filters
 }
 
 // dimensionReadSource describes how the aggregate dimension readers (rankings +
@@ -486,9 +648,7 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 	if len(filters.ComplexityMechanisms) > 0 {
 		baseQuery = baseQuery.Where("complexity_mechanism IN ?", filters.ComplexityMechanisms)
 	}
-	if len(filters.ModelRouterIDs) > 0 {
-		baseQuery = baseQuery.Where("model_router_id IN ?", filters.ModelRouterIDs)
-	}
+	baseQuery = applyModelRouterFilter(baseQuery, filters)
 	if len(filters.AgentNames) > 0 {
 		baseQuery = s.applyAgentContextFilter(baseQuery, filters.AgentNames, filters.StartTime, filters.EndTime)
 	}
@@ -521,10 +681,8 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 		baseQuery = baseQuery.Where("selected_key_id IN ?", filters.SelectedKeyIDs)
 	}
 	if len(filters.VirtualKeyIDs) > 0 {
-		baseQuery = baseQuery.Where("virtual_key_id IN ?", filters.VirtualKeyIDs)
-	}
-	if len(filters.RoutingRuleIDs) > 0 {
-		baseQuery = baseQuery.Where("routing_rule_id IN ?", filters.RoutingRuleIDs)
+		sql, args := scalarDimensionFilterSQL("virtual_key_id", filters.VirtualKeyIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.TeamIDs) > 0 {
 		sql, args := dimensionMembershipFilterSQL(s.db.Dialector.Name(), "team_id", "team_ids", filters.TeamIDs)
@@ -535,12 +693,14 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.UserIDs) > 0 {
-		baseQuery = baseQuery.Where("user_id IN ?", filters.UserIDs)
+		sql, args := scalarDimensionFilterSQL("user_id", filters.UserIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	// Scalar, unlike the team, customer and business-unit dimensions: a request is scoped to at most
 	// one project, so there is no array column to OR against.
 	if len(filters.ProjectIDs) > 0 {
-		baseQuery = baseQuery.Where("project_id IN ?", filters.ProjectIDs)
+		sql, args := scalarDimensionFilterSQL("project_id", filters.ProjectIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.TopicIDs) > 0 {
 		baseQuery = applyTopicFilter(baseQuery, filters.TopicIDs)
@@ -1502,7 +1662,8 @@ func logsOrderClause(sortBy, order string) string {
 	}
 }
 
-// searchLogs runs scoped log searches with the requested projection.
+// searchLogs runs scoped log searches with the requested projection. The reads of the logs table
+// take filters through routerFilterForRawReads; the matview count reads them as given.
 func (s *RDBLogStore) searchLogs(ctx context.Context, filters SearchFilters, pagination PaginationOptions, selectColumns string) (*SearchResult, error) {
 	// Build order clause up front (needed by the data goroutine).
 	orderClause := logsOrderClause(pagination.SortBy, pagination.Order)
@@ -1512,6 +1673,7 @@ func (s *RDBLogStore) searchLogs(ctx context.Context, filters SearchFilters, pag
 		limit = defaultMaxSearchLimit
 	}
 	pagination.Limit = limit
+	rawFilters := s.routerFilterForRawReads(ctx, filters)
 
 	// Run COUNT and data fetch concurrently — the COUNT on large tables is the
 	// bottleneck, so overlapping it with the (fast) data query halves wall time.
@@ -1536,14 +1698,14 @@ func (s *RDBLogStore) searchLogs(ctx context.Context, filters SearchFilters, pag
 				}
 			}
 			countQuery := s.scopedLogsDB(gCtx).Model(&Log{})
-			countQuery = s.applyFilters(countQuery, filters)
+			countQuery = s.applyFilters(countQuery, rawFilters)
 			return countQuery.Count(&totalCount).Error
 		})
 	}
 
 	g.Go(func() error {
 		dataQuery := s.scopedLogsDB(gCtx).Model(&Log{})
-		dataQuery = s.applyFilters(dataQuery, filters)
+		dataQuery = s.applyFilters(dataQuery, rawFilters)
 		dataQuery = applyKeysetCursor(dataQuery, s.db.Dialector.Name(), pagination)
 		dataQuery = dataQuery.Order(orderClause).Select(selectColumns).Limit(limit)
 		if pagination.Offset > 0 {
@@ -1561,12 +1723,12 @@ func (s *RDBLogStore) searchLogs(ctx context.Context, filters SearchFilters, pag
 	}
 
 	if filters.RootsOnly {
-		if err := s.attachChildAggregates(ctx, logs, filters); err != nil {
+		if err := s.attachChildAggregates(ctx, logs, rawFilters); err != nil {
 			return nil, err
 		}
 	}
 	if filters.SessionGroupingActive() {
-		if err := s.attachSessionAggregates(ctx, logs, filters); err != nil {
+		if err := s.attachSessionAggregates(ctx, logs, rawFilters); err != nil {
 			return nil, err
 		}
 	}
@@ -1954,8 +2116,7 @@ func normalizeAggregateTimestamp(value any) string {
 //
 // Columns only the log detail sheet reads are left out: alias_model_family,
 // server_side_fallback_model, served_model, routing_engines_used,
-// complexity_mechanism, model_router_id, model_router_name,
-// video_generation_input and cache_debug. The sheet waits for
+// complexity_mechanism, video_generation_input and cache_debug. The sheet waits for
 // GET /api/logs/{id}, which selects every column, before it renders, so
 // carrying them on every list row only grows the response. Each backs an
 // omitempty field, so a list row leaves the key out rather than reporting a
@@ -1970,7 +2131,8 @@ func (s *RDBLogStore) listSelectColumns() string {
 		// only when both the id and the name are present.
 		"selected_key_id", "selected_key_name",
 		"virtual_key_id", "virtual_key_name",
-		"tool_call_names", "routing_rule_id", "routing_rule_name",
+		// routing_rule_id and routing_rule_name name the router of a row from before routers.
+		"tool_call_names", "model_router_id", "model_router_name", "routing_rule_id", "routing_rule_name",
 		"complexity_tier", "session_id", "agent_correlation_id",
 		"user_id", "user_name", "user_email", "team_id", "team_name", "customer_id", "customer_name",
 		"business_unit_id", "business_unit_name",
@@ -3859,7 +4021,7 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 	currentQuery = currentQuery.Where("status IN ?", terminalLogStatuses)
 	currentQuery = applyDimensionCeiling(ctx, currentQuery, src, idCol)
 	if !src.Bucketed {
-		currentQuery = currentQuery.Where(fmt.Sprintf("%s IS NOT NULL AND %s != ''", idCol, idCol))
+		currentQuery = currentQuery.Where(idPresent(idCol))
 	}
 
 	var currentResults []dimensionRankingRow
@@ -3941,7 +4103,7 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 		prevQuery = s.applyFilters(prevQuery, prevFilters)
 		prevQuery = prevQuery.Where("status IN ?", terminalLogStatuses)
 		if !src.Bucketed {
-			prevQuery = prevQuery.Where(fmt.Sprintf("%s IS NOT NULL AND %s != ''", idCol, idCol))
+			prevQuery = prevQuery.Where(idPresent(idCol))
 		}
 
 		if len(currentResults) > 0 {
@@ -5112,8 +5274,6 @@ var allowedKeyPairColumns = map[string]struct{}{
 	"selected_key_name":  {},
 	"virtual_key_id":     {},
 	"virtual_key_name":   {},
-	"routing_rule_id":    {},
-	"routing_rule_name":  {},
 	"team_id":            {},
 	"team_name":          {},
 	"customer_id":        {},
@@ -5124,6 +5284,9 @@ var allowedKeyPairColumns = map[string]struct{}{
 	"business_unit_name": {},
 	"project_id":         {},
 	"project_name":       {},
+
+	ModelRouterOrRuleID:   {},
+	ModelRouterOrRuleName: {},
 }
 
 // GetDistinctKeyPairs returns unique non-empty ID-Name pairs for the given columns using SELECT DISTINCT.
@@ -5148,9 +5311,13 @@ func (s *RDBLogStore) GetDistinctKeyPairs(ctx context.Context, idCol, nameCol st
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -defaultFilterDataCutoffDays)
 	var results []KeyPairResult
+	named := fmt.Sprintf("%s IS NOT NULL AND %s != '' AND %s IS NOT NULL AND %s != ''", idCol, idCol, nameCol, nameCol)
+	if idCol == ModelRouterOrRuleID {
+		named = modelRouterOrRuleNamed
+	}
 	q := s.scopedLogsDB(ctx).Model(&Log{}).
 		Select(fmt.Sprintf("DISTINCT %s as id, %s as name", idCol, nameCol)).
-		Where(fmt.Sprintf("%s IS NOT NULL AND %s != '' AND %s IS NOT NULL AND %s != '' AND timestamp >= ?", idCol, idCol, nameCol, nameCol), cutoff)
+		Where(named+" AND timestamp >= ?", cutoff)
 	if query != "" {
 		q = s.applyLikeFilter(q, nameCol, query)
 	}
@@ -5516,7 +5683,7 @@ var allowedDistinctLogColumns = map[string]struct{}{
 	"provider": {}, "model": {}, "number_of_retries": {}, "fallback_index": {},
 	"selected_key_id": {}, "selected_key_name": {},
 	"virtual_key_id": {}, "virtual_key_name": {},
-	"routing_engines_used": {}, "routing_rule_id": {}, "routing_rule_name": {},
+	"routing_engines_used": {}, "routing_rule_id": {}, "routing_rule_name": {}, "model_router_id": {}, "model_router_name": {},
 	"status": {}, "stream": {},
 }
 
@@ -5837,7 +6004,8 @@ func (s *RDBLogStore) DeleteLogs(ctx context.Context, ids []string) error {
 // applyMCPFilters applies search filters to a GORM query for MCP tool logs
 func (s *RDBLogStore) applyMCPFilters(baseQuery *gorm.DB, filters MCPToolLogSearchFilters) *gorm.DB {
 	if len(filters.UserIDs) > 0 {
-		baseQuery = baseQuery.Where("user_id IN ?", filters.UserIDs)
+		sql, args := scalarDimensionFilterSQL("user_id", filters.UserIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	// A call settled under several teams, customers or business units carries them in the JSON-array
 	// columns, often with the scalar left empty, so it matches on any of them, as on logs (applyFilters).
@@ -5854,7 +6022,8 @@ func (s *RDBLogStore) applyMCPFilters(baseQuery *gorm.DB, filters MCPToolLogSear
 		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.ProjectIDs) > 0 {
-		baseQuery = baseQuery.Where("project_id IN ?", filters.ProjectIDs)
+		sql, args := scalarDimensionFilterSQL("project_id", filters.ProjectIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.DeviceIDs) > 0 {
 		baseQuery = baseQuery.Where("device_id IN ?", filters.DeviceIDs)
@@ -5870,7 +6039,8 @@ func (s *RDBLogStore) applyMCPFilters(baseQuery *gorm.DB, filters MCPToolLogSear
 		baseQuery = baseQuery.Where("status IN ?", filters.Status)
 	}
 	if len(filters.VirtualKeyIDs) > 0 {
-		baseQuery = baseQuery.Where("virtual_key_id IN ?", filters.VirtualKeyIDs)
+		sql, args := scalarDimensionFilterSQL("virtual_key_id", filters.VirtualKeyIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.LLMRequestIDs) > 0 {
 		baseQuery = baseQuery.Where("llm_request_id IN ?", filters.LLMRequestIDs)

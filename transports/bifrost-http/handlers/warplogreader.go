@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/warp"
 	"github.com/maximhq/bifrost/plugins/logging"
@@ -22,8 +23,111 @@ import (
 // The adapter also has to exist somewhere: plugins/logging depends on framework,
 // so framework/warp cannot import it back. handlers sits above both, which makes
 // this the one place that can see both types.
+//
+// It also reads model routers the way the logs API does, through live: a router
+// filter is resolved with WithRouterRules, a row from before model routers is
+// shown under its router, and the router filter list and ranking list each
+// routing rule's rows under the router they belong to.
 type warpLogReader struct {
 	logging.LogManager
+	live *livestore.Store
+}
+
+// routed returns a copy of filters with its router filter resolved (WithRouterRules), leaving
+// the filters Warp holds, and links from, as they were.
+func (r warpLogReader) routed(filters *logstore.SearchFilters) *logstore.SearchFilters {
+	if filters == nil || r.live == nil {
+		return filters
+	}
+	resolved := *filters
+	return WithRouterRules(r.live, &resolved)
+}
+
+// Search resolves the router filter and shows each row from before model routers under its router.
+func (r warpLogReader) Search(ctx context.Context, filters *logstore.SearchFilters, pagination *logstore.PaginationOptions) (*logstore.SearchResult, error) {
+	result, err := r.LogManager.Search(ctx, r.routed(filters), pagination)
+	if err == nil && result != nil {
+		for i := range result.Logs {
+			readRuleRowAsRouter(r.live, &result.Logs[i])
+		}
+	}
+	return result, err
+}
+
+// GetLog shows a row from before model routers under its router.
+func (r warpLogReader) GetLog(ctx context.Context, id string) (*logstore.Log, error) {
+	entry, err := r.LogManager.GetLog(ctx, id)
+	if err == nil {
+		readRuleRowAsRouter(r.live, entry)
+	}
+	return entry, err
+}
+
+// GetStats resolves the router filter.
+func (r warpLogReader) GetStats(ctx context.Context, filters *logstore.SearchFilters) (*logstore.SearchStats, error) {
+	return r.LogManager.GetStats(ctx, r.routed(filters))
+}
+
+// GetHistogram resolves the router filter.
+func (r warpLogReader) GetHistogram(ctx context.Context, filters *logstore.SearchFilters, bucketSizeSeconds int64) (*logstore.HistogramResult, error) {
+	return r.LogManager.GetHistogram(ctx, r.routed(filters), bucketSizeSeconds)
+}
+
+// GetCostHistogram resolves the router filter.
+func (r warpLogReader) GetCostHistogram(ctx context.Context, filters *logstore.SearchFilters, bucketSizeSeconds int64) (*logstore.CostHistogramResult, error) {
+	return r.LogManager.GetCostHistogram(ctx, r.routed(filters), bucketSizeSeconds)
+}
+
+// GetTokenHistogram resolves the router filter.
+func (r warpLogReader) GetTokenHistogram(ctx context.Context, filters *logstore.SearchFilters, bucketSizeSeconds int64) (*logstore.TokenHistogramResult, error) {
+	return r.LogManager.GetTokenHistogram(ctx, r.routed(filters), bucketSizeSeconds)
+}
+
+// GetLatencyHistogram resolves the router filter.
+func (r warpLogReader) GetLatencyHistogram(ctx context.Context, filters *logstore.SearchFilters, bucketSizeSeconds int64) (*logstore.LatencyHistogramResult, error) {
+	return r.LogManager.GetLatencyHistogram(ctx, r.routed(filters), bucketSizeSeconds)
+}
+
+// GetThroughputHistogram resolves the router filter.
+func (r warpLogReader) GetThroughputHistogram(ctx context.Context, filters *logstore.SearchFilters, bucketSizeSeconds int64) (*logstore.ThroughputHistogramResult, error) {
+	return r.LogManager.GetThroughputHistogram(ctx, r.routed(filters), bucketSizeSeconds)
+}
+
+// GetProviderCostHistogram resolves the router filter.
+func (r warpLogReader) GetProviderCostHistogram(ctx context.Context, filters *logstore.SearchFilters, bucketSizeSeconds int64) (*logstore.ProviderCostHistogramResult, error) {
+	return r.LogManager.GetProviderCostHistogram(ctx, r.routed(filters), bucketSizeSeconds)
+}
+
+// GetProviderLatencyHistogram resolves the router filter.
+func (r warpLogReader) GetProviderLatencyHistogram(ctx context.Context, filters *logstore.SearchFilters, bucketSizeSeconds int64) (*logstore.ProviderLatencyHistogramResult, error) {
+	return r.LogManager.GetProviderLatencyHistogram(ctx, r.routed(filters), bucketSizeSeconds)
+}
+
+// GetProviderThroughputHistogram resolves the router filter.
+func (r warpLogReader) GetProviderThroughputHistogram(ctx context.Context, filters *logstore.SearchFilters, bucketSizeSeconds int64) (*logstore.ProviderThroughputHistogramResult, error) {
+	return r.LogManager.GetProviderThroughputHistogram(ctx, r.routed(filters), bucketSizeSeconds)
+}
+
+// GetProviderTokenHistogram resolves the router filter.
+func (r warpLogReader) GetProviderTokenHistogram(ctx context.Context, filters *logstore.SearchFilters, bucketSizeSeconds int64) (*logstore.ProviderTokenHistogramResult, error) {
+	return r.LogManager.GetProviderTokenHistogram(ctx, r.routed(filters), bucketSizeSeconds)
+}
+
+// GetModelRankings resolves the router filter.
+func (r warpLogReader) GetModelRankings(ctx context.Context, filters *logstore.SearchFilters) (*logstore.ModelRankingResult, error) {
+	return r.LogManager.GetModelRankings(ctx, r.routed(filters))
+}
+
+// GetDimensionRankings resolves the router filter, and ranks model routers as the logs API does
+// (rankModelRouters).
+func (r warpLogReader) GetDimensionRankings(ctx context.Context, filters *logstore.SearchFilters, dimension logstore.RankingDimension) (*logstore.DimensionRankingResult, error) {
+	rank := func(f *logstore.SearchFilters) (*logstore.DimensionRankingResult, error) {
+		return r.LogManager.GetDimensionRankings(ctx, f, dimension)
+	}
+	if dimension == logstore.RankingDimensionModelRouter {
+		return rankModelRouters(r.live, r.routed(filters), rank)
+	}
+	return rank(r.routed(filters))
 }
 
 // GetLogsByIDs preserves the vector result order while routing every read
@@ -36,7 +140,7 @@ func (r warpLogReader) GetLogsByIDs(ctx context.Context, ids []string) ([]logsto
 	}
 	logs := make([]logstore.Log, 0, len(ids))
 	for _, id := range ids {
-		entry, err := r.LogManager.GetLog(ctx, id)
+		entry, err := r.GetLog(ctx, id)
 		if errors.Is(err, logstore.ErrNotFound) {
 			continue
 		}
@@ -74,8 +178,12 @@ func (r warpLogReader) GetAvailableVirtualKeys(ctx context.Context, limit int, q
 // The routing lookups that return pairs need the same conversion; the ones that
 // return plain strings (aliases, routing engines, tool call names, metadata
 // keys) are promoted from the embedded manager as they are.
-func (r warpLogReader) GetAvailableRoutingRules(ctx context.Context, limit int, query string) ([]warp.KeyPair, error) {
-	return convertWarpKeyPairs(r.LogManager.GetAvailableRoutingRules(ctx, limit, query))
+func (r warpLogReader) GetAvailableModelRouters(ctx context.Context, limit int, query string) ([]warp.KeyPair, error) {
+	routers, err := r.LogManager.GetAvailableModelRouters(ctx, limit, query)
+	if err != nil {
+		return nil, err
+	}
+	return convertWarpKeyPairs(currentModelRouterNames(r.live, routers), nil)
 }
 
 func (r warpLogReader) GetAvailableSelectedKeys(ctx context.Context, limit int, query string) ([]warp.KeyPair, error) {

@@ -107,6 +107,8 @@ Supported providers can redact detected text instead of only detecting or blocki
 
 For the full behavior matrix, reveal permissions, and connector export caveats, see [Guardrail Redaction](/enterprise/guardrails/redaction).
 
+[Semantic caching](/features/semantic-caching) runs before guardrails. In semantic mode, the cache embeds the request before any guardrail inspects it, so the embedding provider receives the request as the client sent it, including content a guardrail then redacts or blocks. Direct-only caching makes no embedding call.
+
 ### Navigating Guardrails in the UI
 
 Access Guardrails from the Bifrost dashboard:
@@ -125,7 +127,7 @@ Every rule has one execution target. Existing rules and rules that omit `target`
 | `llm` | Before the request reaches the model provider | After the model provider responds | `model`, `provider`, `params`, `service_tier` |
 | `mcp` | Before the MCP tool executes; guardrails can inspect or redact its arguments | After the tool returns; guardrails can inspect or redact its result | `mcp_client`, `mcp_tool`, `mcp_arguments` |
 
-Both targets also expose `headers`, `virtual_key`, `customer`, `team`, and `user`. Target-specific CEL variables are intentionally isolated: an MCP rule cannot reference `model`, and an LLM rule cannot reference `mcp_tool`.
+Both targets also expose `headers`, `virtual_key`, `customer`, `team`, `teams`, `user`, and `business_units`. The identity variables hold IDs, not names: `virtual_key` is the virtual key's ID, and `teams` and `business_units` list the IDs of every team and business unit the request belongs to. A rule that compares one of them to a name never matches. The rule builder lets you pick each entity by name and writes its ID into the expression. Target-specific CEL variables are intentionally isolated: an MCP rule cannot reference `model`, and an LLM rule cannot reference `mcp_tool`.
 
 `service_tier` is the tier the request asks for, such as `auto`, `default`, `flex`, `priority`, `fast`, or `ultrafast`, in Bifrost's naming (Anthropic's `standard_only` arrives as `default`). It is `""` when the request sets no tier or has no tier concept, such as embeddings. Rules are selected before the provider call, so it reflects the requested tier, not the one the provider served.
 
@@ -532,7 +534,12 @@ provider == "openai" && ("x-environment" in headers) && headers["x-environment"]
 
 **Apply to a Team:**
 ```cel
-team == "team-platform"
+team == "<team-id>"
+```
+
+**Apply to Virtual Keys:**
+```cel
+virtual_key in ["<virtual-key-id>", "<another-virtual-key-id>"]
 ```
 
 **Skip Fast-Tier OpenAI Traffic:**
@@ -627,6 +634,7 @@ Profiles are reusable configurations for guardrail providers. External providers
 | `provider_name` | string | Yes | Provider type: `regex`, `secrets`, `prompt-guardrail`, `presidio`, `azure-pii`, `bedrock`, `azure`, `model-armor`, `crowdstrike-aidr`, `grayswan`, `patronus-ai`, `lakera`, `repelloai-argus`, `singulr-ai`, `noma-security`, `dash-security`, or `a10` |
 | `policy_name` | string | Yes | Descriptive name for the policy |
 | `enabled` | boolean | Yes | Whether the profile is active |
+| `timeout` | integer | No | Provider call timeout in seconds. Over the API, send it inside `config` |
 | `config` | object | No | Provider-specific configuration |
 
 ### Creating Profiles
@@ -659,6 +667,8 @@ Profiles are reusable configurations for guardrail providers. External providers
 <Tab title="API">
 
 Profiles are managed per provider type at `/api/guardrails/{provider}`, where `{provider}` is one of `secrets`, `regex`, `prompt-guardrail`, `presidio`, `azure-pii`, `bedrock`, `azure`, `model-armor`, `crowdstrike-aidr`, `grayswan`, `patronus-ai`, `lakera`, `repelloai-argus`, `singulr-ai`, `noma-security`, `dash-security`, or `a10`. The API assigns the configuration ID after creation.
+
+The request body holds `name`, `enabled`, and `config`, plus `id` when updating. Every provider setting goes inside `config`, including `action`, `timeout` (in seconds), and `sampling_rate`. List and get responses return each profile's settings flattened next to `id`, `name`, and `enabled`, so nest them under `config` again when you send an update.
 
 **Create a Profile:**
 ```bash
