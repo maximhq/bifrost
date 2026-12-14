@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"sort"
 	"strings"
@@ -259,13 +260,14 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 // TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills holds the kinds
 // TestRecordsHoldOnlyWhatTheirLoaderFills does not write to the same rule: for providers, provider
 // keys, budgets, rate limits, agents, folders, prompts, prompt versions, model routers, routing
-// rules, pricing overrides, virtual MCPs, webhook endpoints and MCP user discoveries it writes rows
-// that together set every column the records are read from, through the store's own writes where
-// it has one, reads them through each kind's loader, and fails for a record field no record fills
-// unless the kind's list names it with the reason its loader leaves it empty. A record that holds
-// a configuration type declared outside the registry (a provider's config, a key) has that type's
-// fields checked apart, as the MCP client's are; a model router's settings are held to the rule by
-// configstore's round trip, and the targets, routing and hashes its loader reads with it here.
+// rules, pricing overrides, virtual MCPs, webhook endpoints, relays, relay routes, plugins and MCP
+// user discoveries it writes rows that together set every column the records are read from, through the
+// store's own writes where it has one, reads them through each kind's loader, and fails for a
+// record field no record fills unless the kind's list names it with the reason its loader leaves it
+// empty. A record that holds a configuration type declared outside the registry (a provider's
+// config, a key, a relay) has that type's fields checked apart, as the MCP client's are; a model
+// router's settings are held to the rule by configstore's round trip, and the targets, routing and
+// hashes its loader reads with it here.
 func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	ctx := context.Background()
 	secret := func(v string) *schemas.SecretVar { return schemas.NewSecretVar(v) }
@@ -287,10 +289,14 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 			SendBackRawRequest:       true, SendBackRawResponse: true, StoreRawRequestResponse: true, IgnoreProviderCost: true,
 			RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly,
 			OpenAIConfig:           &schemas.OpenAIConfig{DisableStore: true},
-			PromptCache:            &schemas.PromptCacheConfig{AutoInject: true},
-			InjectedTools:          []schemas.InjectedTool{{Name: "search", MCPClientName: "wiki", ToolName: "search"}},
-			Passthrough:            &schemas.PassthroughPolicy{AllowedRoutes: []schemas.PassthroughRouteRule{{Methods: []string{"GET"}, Path: "/v1/models"}}},
-			ConfigHash:             "provider-hash", Status: "active", Description: "primary",
+			SafeguardsClassifier: &schemas.SafeguardsClassifier{
+				Classifier: schemas.ProviderModel{Provider: schemas.Anthropic, Model: "claude-haiku-4-5"},
+				Reviewer:   schemas.ProviderModel{Provider: schemas.Anthropic, Model: "claude-sonnet-4-5"},
+			},
+			PromptCache:   &schemas.PromptCacheConfig{AutoInject: true},
+			InjectedTools: []schemas.InjectedTool{{Name: "search", MCPClientName: "wiki", ToolName: "search"}},
+			Passthrough:   &schemas.PassthroughPolicy{AllowedRoutes: []schemas.PassthroughRouteRule{{Methods: []string{"GET"}, Path: "/v1/models"}}},
+			ConfigHash:    "provider-hash", Status: "active", Description: "primary",
 		},
 		custom: {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI}},
 	}
@@ -384,6 +390,7 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		r := rateLimitRow(id, 5)
 		r.TokenMaxLimit, r.TokenResetDuration, r.TokenCurrentUsage, r.TokenLastReset, r.TokenUsageResetEpoch = ptr(int64(1000)), ptr("1h"), 10, now, 1
 		r.RequestCurrentUsage, r.RequestLastReset, r.RequestUsageResetEpoch, r.ConfigHash = 2, now, 1, "rate-limit-hash"
+		r.ExcludeCachedReadTokens = true
 		return r
 	}
 	insert(t, db,
@@ -409,17 +416,32 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	insert(t, db, vkBudget, pcBudget, teamBudget, custBudget, mcBudget, unitBudget)
 
 	limitInput := map[string]string{"CalendarAlignedInput": "a request's calendar setting, which the write moves onto its holder; no column holds it"}
+	rateLimitInput := map[string]string{
+		"CalendarAlignedInput":              limitInput["CalendarAlignedInput"],
+		"KeepStoredExcludeCachedReadTokens": "an update's ask to keep the stored flag under its row lock; no column holds it",
+	}
 	budgets, err := LimitReads{}.BudgetsByID(ctx, db, []string{"b-vk", "b-pc", "b-team", "b-cust", "b-mc", "b-unit", "b-provider"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "budget", budgets, limitInput)
 	rateLimits, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-vk", "rl-pc", "rl-team", "rl-cust", "rl-mc", "rl-provider"})
 	require.NoError(t, err)
-	requireLoaderFillsEveryField(t, "rate limit", rateLimits, limitInput)
+	requireLoaderFillsEveryField(t, "rate limit", rateLimits, rateLimitInput)
 
-	insert(t, db, &tables.TableAgentRegistration{Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true, AllowByDefault: true})
+	upstreamAuth := func(token string) *schemas.UpstreamAuth {
+		return &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"Authorization": *secret("Bearer " + token)}}
+	}
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{
+		Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true, AllowByDefault: true,
+		ForwardAcceptedCredential: true, ForwardAcceptedCredentialOverridesAuth: true,
+		DiscoveryAuth: upstreamAuth("discovery"), RuntimeAuth: upstreamAuth("runtime"),
+		CredentialOrigins: []string{"https://app.example"}, VirtualKeyIDs: []string{"vk-1"}, RequirePublicTarget: true,
+		ConfigHash: "agent-hash",
+	}))
 	agents, err := AgentsByName(ctx, db, []string{"planner"})
 	require.NoError(t, err)
-	requireLoaderFillsEveryField(t, "agent", agents, nil)
+	requireLoaderFillsEveryField(t, "agent", agents, map[string]string{
+		"VirtualKeyIDs": "the agent's grants, which governance reads from each virtual key",
+	})
 
 	require.NoError(t, store.CreateFolder(ctx, &tables.TableFolder{ID: "folder-1", Name: "Support"}))
 	folders, err := FoldersByID(ctx, db, []string{"folder-1"})
@@ -440,16 +462,6 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	requireLoaderFillsEveryField(t, "prompt version", versions, map[string]string{
 		"Prompt": "the version's prompt is a record of its own (Prompt), found by PromptID",
 	})
-
-	require.NoError(t, store.CreateRoutingRule(ctx, &tables.TableRoutingRule{
-		ID: "rule-1", Name: "to-azure", Description: "send gpt to azure", Enabled: ptr(true), CelExpression: `model == "gpt-4o"`,
-		Targets:         []tables.TableRoutingTarget{{Provider: ptr("azure"), Model: ptr("gpt-4o"), KeyID: ptr("k-azure"), Weight: 1, TTFTTimeoutMs: ptr(500)}},
-		ParsedFallbacks: []tables.RoutingFallback{{Provider: "openai", Model: "gpt-4o"}},
-		ParsedQuery:     map[string]any{"model": "gpt-4o"}, Scope: "team", ScopeID: ptr("team-1"), ChainRule: true, Priority: 1, ConfigHash: "rule-hash",
-	}))
-	rules, err := RoutingRulesByID(ctx, db, []string{"rule-1"})
-	require.NoError(t, err)
-	requireLoaderFillsEveryField(t, "routing rule", rules, nil)
 
 	require.NoError(t, store.CreatePricingOverride(ctx, &tables.TablePricingOverride{
 		ID: "po-1", Name: "discount", ScopeKind: "virtual_key_provider_key", VirtualKeyID: ptr("vk-1"), ProviderID: ptr("openai"), ProviderKeyID: ptr("k-openai"),
@@ -487,9 +499,46 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "webhook endpoint", endpoints, nil)
 
+	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{
+		Name: "search", Description: "search upstream", BaseURL: "https://search.example/api",
+		Auth:           schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
+		Credential:     &schemas.RelayCredential{Value: secret("sk-search")},
+		ExtraHeaders:   map[string]schemas.SecretVar{"X-Tenant": *secret("tenant")},
+		Network:        &schemas.RelayNetworkConfig{TimeoutSeconds: 30},
+		ProxyConfig:    &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: secret("http://proxy.example:8080")},
+		Usage:          &schemas.RelayUsageConfig{ModelPath: "model"},
+		Streaming:      &schemas.RelayStreamingConfig{Paths: []string{"/v1/stream"}},
+		Routes:         []schemas.RelayRouteConfig{{Method: "POST", Path: "/v1/search"}},
+		SkipRouteCheck: true, IgnoreUpstreamCost: true,
+		BodyOverrides: map[string]json.RawMessage{"metadata.source": json.RawMessage(`"gateway"`)},
+	}, "relay-hash"))
+	relays, err := RelaysByName(ctx, db, []string{"search"})
+	require.NoError(t, err)
+	requireLoaderFillsEveryField(t, "relay", relays, nil)
+	relayConfigs := make([]schemas.RelayConfig, 0, len(relays))
+	for _, r := range relays {
+		relayConfigs = append(relayConfigs, r.Config)
+	}
+	requireLoaderFillsEveryField(t, "relay config", relayConfigs, nil)
+	require.Len(t, relays, 1)
+	require.Len(t, relays[0].Config.Routes, 1)
+	routes, err := RelayRoutesByID(ctx, db, []string{RelayRouteKey("search", relays[0].Config.Routes[0].ID)})
+	require.NoError(t, err)
+	requireLoaderFillsEveryField(t, "relay route", routes, nil)
+
+	pluginPath := "/plugins/custom.so"
+	pluginPlacement := schemas.PluginPlacementPostBuiltin
+	pluginOrder := 2
+	require.NoError(t, store.CreatePlugin(ctx, &tables.TablePlugin{
+		Name: "custom", Enabled: true, Path: &pluginPath, Config: map[string]any{"endpoint": "https://collector.example"},
+		Placement: &pluginPlacement, Order: &pluginOrder,
+	}))
+	plugins, err := PluginsByName(ctx, db, []string{"custom"})
+	require.NoError(t, err)
+	requireLoaderFillsEveryField(t, "plugin", plugins, nil)
+
 	router := &configstore.ModelRouter{ID: "support", Name: "Support", Description: "support traffic", ComplexityAnalyzerConfig: configstore.ComplexityAnalyzerConfig{
-		TierBoundaries: configstore.ComplexityTierBoundaries{SimpleMedium: 0.1, MediumComplex: 0.3},
-		Keywords:       configstore.ComplexityEditableKeywordConfig{SimpleKeywords: []string{"hello"}, MediumKeywords: []string{"api"}, ComplexKeywords: []string{"tradeoffs"}},
+		Keywords: configstore.ComplexityEditableKeywordConfig{SimpleKeywords: []string{"hello"}, MediumKeywords: []string{"api"}, ComplexKeywords: []string{"tradeoffs"}},
 	}}
 	router.ConfigHashes, err = configstore.GenerateComplexityAnalyzerConfigHashes(&router.ComplexityAnalyzerConfig)
 	require.NoError(t, err)

@@ -153,6 +153,8 @@ Controls which `x-bf-eh-*` extra headers are forwarded to upstream LLM providers
 
 When both `allowlist` and `denylist` are empty, all `x-bf-eh-*` headers pass through. Specifying an `allowlist` enables strict whitelist mode - only listed headers are forwarded.
 
+The same lists apply to a caller's own headers on [relays](/relays/configuration#authentication) (`/relay/*`). Baseline headers such as `Content-Type`, `Accept` and `User-Agent` are always forwarded there.
+
 ```json
 {
   "client": {
@@ -276,6 +278,18 @@ The max MCP protocol version is set under `mcp`, not `client`: use `mcp.max_prot
 |-------|------|---------|-------------|
 | `async_job_result_ttl` | integer | `3600` | TTL (seconds) for async job results |
 | `disable_db_pings_in_health` | boolean | `false` | Exclude database connectivity from `/health` endpoint checks |
+
+---
+
+## Bifrost User-Agent
+
+HTTP requests to provider APIs and [relay](/relays/configuration) requests (`/relay/*`) carry a `bifrost/<version>` User-Agent, so a provider can tell the traffic comes from Bifrost. A User-Agent the request already has is kept, for example one a provider sets itself, one from `extra_headers`, or one the caller sends. The exception is Go's default `Go-http-client/1.1` on relay requests and most Bedrock requests, which Bifrost sends with Go's own HTTP client: there it counts as no User-Agent and is replaced.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `disable_bifrost_user_agent` | boolean | `false` | Send the HTTP library's default User-Agent to providers and relays instead of `bifrost/<version>` |
+
+Bifrost reads this setting at startup, so a change takes effect after a restart. It covers HTTP requests to provider APIs and relay requests only. Remote files Bifrost downloads to pass inline to a provider are sent with their own `bifrost-fetch/1` User-Agent, which this setting does not change. Provider sign-in token requests (OAuth and workload identity exchanges) and WebSocket connections to providers (realtime over WebSocket, Gemini Live and speech sessions) do not carry `bifrost/<version>`, and MCP connections, webhooks, OAuth discovery, pricing sync and OTel export use their own clients.
 
 ---
 

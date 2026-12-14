@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -2577,6 +2579,36 @@ func TestMigrationAddMCPClientServerTypeOnSlugColumn(t *testing.T) {
 	require.NoError(t, migrationAddMCPClientServerTypeOnSlugColumn(ctx, db, testMigrationLogger))
 }
 
+// TestMigrationAddMCPClientDescriptionColumn adds the column with the empty default, so every existing
+// client has no description, and re-runs cleanly.
+func TestMigrationAddMCPClientDescriptionColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+	require.NoError(t, db.AutoMigrate(&tables.TableMCPClient{}))
+	require.NoError(t, mg.DropColumn(&tables.TableMCPClient{}, "description"))
+	now := time.Now()
+	require.NoError(t, db.Exec(
+		`INSERT INTO config_mcp_clients (client_id, name, endpoint_slug, connection_type, auth_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		"existing", "existing", "existing", "http", "headers", now, now).Error)
+
+	require.NoError(t, migrationAddMCPClientDescriptionColumn(ctx, db, testMigrationLogger))
+
+	require.True(t, mg.HasColumn(&tables.TableMCPClient{}, "description"))
+	var row tables.TableMCPClient
+	require.NoError(t, db.Where("client_id = ?", "existing").First(&row).Error)
+	assert.Empty(t, row.Description, "existing rows must have no description")
+
+	// Idempotent: a re-run on an already-migrated schema is a no-op.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_mcp_client_description_column").Error)
+	require.NoError(t, migrationAddMCPClientDescriptionColumn(ctx, db, testMigrationLogger))
+}
+
 // TestMigrationAddMCPClientPendingVerificationColumnBoundsLockWait pins that on postgres the
 // pending_verification column's ALTER on config_mcp_clients gives up on a held lock instead of
 // queueing every later query on the table behind it.
@@ -3554,7 +3586,6 @@ func TestMigrationBackfillDefaultComplexityExemplars(t *testing.T) {
 			ComplexKeywords: []string{"custom complex"},
 		}
 		config.ConfigHashes = ComplexityAnalyzerConfigHashes{
-			TierBoundaries:   "tier-hash",
 			SimpleKeywords:   "simple-hash",
 			MediumKeywords:   "medium-hash",
 			ComplexKeywords:  "complex-hash",
@@ -6284,6 +6315,32 @@ func TestMigrationAddModelRoutersTable(t *testing.T) {
 	require.True(t, db.Migrator().HasTable(&tables.TableModelRouter{}))
 }
 
+// TestMigrationAddModelRouterMetaColumn pins the column the upgrade from routing rules records them
+// in: a database from before it gains it, a router stored before it has no meta, and the step is
+// safe to run again.
+func TestMigrationAddModelRouterMetaColumn(t *testing.T) {
+	ctx := context.Background()
+	store, db := setupFullMigrationDB(t)
+	mg := db.Migrator()
+	// The state before the step: not applied, the table without the column, and a router stored
+	// that way.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_model_router_meta_column").Error)
+	require.NoError(t, db.Exec("ALTER TABLE model_routers DROP COLUMN meta").Error)
+	require.False(t, mg.HasColumn(&tables.TableModelRouter{}, "meta"))
+	require.NoError(t, db.Exec(`INSERT INTO model_routers (id, name, mode, classifier, scope, enabled, priority, created_at, updated_at)
+		VALUES ('support', 'Support', 'conditional', '', 'global', false, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`).Error)
+
+	// The step as registered, so a database that already ran the earlier steps gets the column.
+	step := configstoreMigrationSteps[migrationStepIndex(t, "add_model_router_meta_column")]
+	require.NoError(t, step.run(ctx, db, testMigrationLogger))
+	assert.True(t, mg.HasColumn(&tables.TableModelRouter{}, "meta"))
+	require.NoError(t, step.run(ctx, db, testMigrationLogger), "running again is a no-op")
+
+	router, err := store.GetModelRouter(ctx, "support")
+	require.NoError(t, err)
+	assert.Nil(t, router.Meta, "a router from before the column was not made from routing rules")
+}
+
 // setupContentLoggingColumnsTestDB creates an in-memory SQLite database holding every table that
 // carries a disable_content_logging column, each in its shape before the column existed. Built by
 // hand because GORM's SQLite DropColumn reports success without dropping anything.
@@ -6661,6 +6718,29 @@ func TestRollbackFrameworkConfigURLPublicOnlyColumnsKeepsTheMarks(t *testing.T) 
 	assert.True(t, cfg.PricingURLPublicOnly, "the mark on the API-saved URL survives")
 }
 
+// TestMigrationAddDisableBifrostUserAgentColumn pins that the migration adds the column, that an
+// existing row reads back as false so an upgrade keeps sending the Bifrost User-Agent, and that a
+// re-run is harmless.
+func TestMigrationAddDisableBifrostUserAgentColumn(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableClientConfig{}))
+	require.NoError(t, db.Create(&tables.TableClientConfig{}).Error)
+	mg := db.Migrator()
+	require.NoError(t, mg.DropColumn(&tables.TableClientConfig{}, "disable_bifrost_user_agent"))
+	require.False(t, mg.HasColumn(&tables.TableClientConfig{}, "disable_bifrost_user_agent"))
+
+	require.NoError(t, migrationAddDisableBifrostUserAgentColumn(ctx, db, testMigrationLogger))
+	require.True(t, mg.HasColumn(&tables.TableClientConfig{}, "disable_bifrost_user_agent"))
+
+	var cfg tables.TableClientConfig
+	require.NoError(t, db.First(&cfg).Error)
+	assert.False(t, cfg.DisableBifrostUserAgent, "an existing row keeps the User-Agent on")
+
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_disable_bifrost_user_agent_column").Error)
+	require.NoError(t, migrationAddDisableBifrostUserAgentColumn(ctx, db, testMigrationLogger))
+}
+
 // TestRateLimitExcludeCachedReadTokensColumnUpgradesAPopulatedDatabase: on a database that already
 // holds a rate limit and has no exclude_cached_read_tokens column, the migration chain adds the
 // column, the existing row reads false with its limits and usage untouched, and running the chain
@@ -6929,4 +7009,828 @@ func TestMigrationAddAgentPushConfigSecretStorageColumnBoundsLockWait(t *testing
 	err = step.run(migrateCtx, db, testMigrationLogger)
 	require.Error(t, err)
 	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}
+
+// seedRoutingRule writes a rule and its targets as the store holds them. The targets are written
+// one by one: saved with the rule, Postgres is sent an upsert without a conflict target. An insert
+// stores a weight of 0 as the column's default of 1, so a 0 is written after it, on the row's
+// unique columns.
+func seedRoutingRule(t *testing.T, db *gorm.DB, rule tables.TableRoutingRule) {
+	t.Helper()
+	targets := rule.Targets
+	rule.Targets = nil
+	require.NoError(t, db.Create(&rule).Error)
+	for _, target := range targets {
+		target.RuleID = rule.ID
+		weight := target.Weight // the insert sets the default on target too
+		require.NoError(t, db.Create(&target).Error)
+		if weight == 0 {
+			row := db.Model(&tables.TableRoutingTarget{}).Where("rule_id = ?", rule.ID)
+			for column, value := range map[string]*string{"provider": target.Provider, "model": target.Model, "key_id": target.KeyID} {
+				if value == nil {
+					row = row.Where(column + " IS NULL")
+				} else {
+					row = row.Where(column+" = ?", *value)
+				}
+			}
+			require.NoError(t, row.Update("weight", 0).Error)
+		}
+	}
+}
+
+// TestRoutingRulesMigrationNamesOnlyItsColumns pins that routing_rules_to_model_routers names no
+// model_routers or model_router_targets column beyond the ones it was written for, so a column a
+// later release adds cannot fail it when an upgrade skips this release: every insert names its
+// frozen column list, and the routers already stored are read for the few columns the mapping
+// needs, from that one table.
+func TestRoutingRulesMigrationNamesOnlyItsColumns(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("existing routers are read for the columns the mapping needs", func(t *testing.T) {
+		store, db := setupFullMigrationDB(t)
+		require.NoError(t, store.CreateModelRouter(ctx, testModelRouterWithRouting("existing", "Existing", ModelRouterRouting{Enabled: true, Scope: "global", Priority: 0})))
+		seedRoutingRule(t, db, migrationRule("support", `headers["x-app"] == "support"`, 0, migrationRuleTarget("openai", "gpt-4o", 1)))
+		require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "routing_rules_to_model_routers").Error)
+		// Every read of model_routers the step makes, with the columns it names: a read of the whole
+		// row names none.
+		var reads [][]string
+		capture := func(tx *gorm.DB) {
+			if tx.Statement.Table == (tables.TableModelRouter{}).TableName() {
+				reads = append(reads, append([]string(nil), tx.Statement.Selects...))
+			}
+		}
+		require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:capture_router_queries", capture))
+		require.NoError(t, db.Callback().Row().Before("gorm:row").Register("test:capture_router_rows", capture))
+		require.NoError(t, migrationRoutingRulesToModelRouters(ctx, db, testMigrationLogger))
+		require.NotEmpty(t, reads, "the step reads the routers already stored")
+		for _, columns := range reads {
+			assert.ElementsMatch(t, []string{"id", "enabled", "scope", "scope_id", "priority"}, columns)
+		}
+	})
+
+	t.Run("each insert names its frozen columns", func(t *testing.T) {
+		_, db := setupFullMigrationDB(t)
+		seedRoutingRule(t, db, migrationRule("support", `headers["x-app"] == "support"`, 0, migrationRuleTarget("openai", "gpt-4o", 1)))
+		seedRoutingRule(t, db, migrationRule("simple", `complexity_tier == "SIMPLE"`, 1, migrationRuleTarget("openai", "gpt-4o-mini", 1)))
+		require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "routing_rules_to_model_routers").Error)
+		// The columns every insert was told to write: a plain Create names none, and writes whatever
+		// columns the struct has when it runs.
+		inserts := map[string][][]string{}
+		require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:capture_insert_columns", func(tx *gorm.DB) {
+			if table := tx.Statement.Table; table == "model_routers" || table == "model_router_targets" {
+				inserts[table] = append(inserts[table], append([]string(nil), tx.Statement.Selects...))
+			}
+		}))
+		require.NoError(t, migrationRoutingRulesToModelRouters(ctx, db, testMigrationLogger))
+		// The columns the two tables have when the step runs, written out here rather than taken
+		// from the step, so a column added to its lists fails this test until it is added on purpose.
+		want := map[string][]string{
+			"model_routers": {
+				"id", "name", "description", "mode", "meta", "classifier", "enabled", "scope", "scope_id", "cel_expression", "query",
+				"priority", "chain_router", "empty_target", "simple_medium_boundary", "medium_complex_boundary",
+				"simple_phrases_json", "medium_phrases_json", "complex_phrases_json",
+				"semantic_provider", "semantic_embedding_model", "semantic_timeout_ns", "semantic_min_similarity",
+				"semantic_message_history_count", "semantic_count_toward_budgets", "semantic_vector_store", "semantic_fallback",
+				"decision_provider", "decision_model", "decision_previous_message_count", "decision_timeout_ns",
+				"decision_min_confidence", "decision_criteria_json",
+				"llm_provider", "llm_model", "llm_timeout_ns", "llm_prompt", "llm_message_history_count", "llm_count_toward_budgets",
+				"session_enabled", "suggestions_enabled", "suggestions_sample_rate", "suggestions_lookback_days",
+				"suggestions_max_clustered_requests", "suggestions_min_cluster_requests", "suggestions_provider", "suggestions_model",
+				"suggestions_instructions", "suggestions_schedule_every", "suggestions_schedule_start_at",
+				"suggestions_tier_classifier", "suggestions_tier_provider", "suggestions_tier_model", "suggestions_tier_instructions",
+				"suggestions_tier_prompt", "suggestions_tier_criteria_json", "config_hashes_json", "config_hash", "created_at", "updated_at",
+			},
+			"model_router_targets": {"router_id", "tier", "provider", "model", "key_id", "weight", "ttft_timeout_ms", "fallbacks"},
+		}
+		for table, columns := range want {
+			require.Greater(t, len(inserts[table]), 1, "the step writes several rows to %s", table)
+			for i, named := range inserts[table] {
+				assert.ElementsMatch(t, columns, named, "insert %d into %s", i, table)
+			}
+		}
+	})
+}
+
+// TestRoutingRulesMigrationClearsTargetsStoredUnderARouterID pins that a router made from a rule
+// holds only the targets the mapping gives it, even when target rows without a router are stored
+// under its id.
+func TestRoutingRulesMigrationClearsTargetsStoredUnderARouterID(t *testing.T) {
+	ctx := context.Background()
+	store, db := setupFullMigrationDB(t)
+	require.NoError(t, db.Create(&tables.TableModelRouterTarget{RouterID: "support", Provider: bifrost.Ptr("anthropic"), Model: bifrost.Ptr("claude-haiku"), Weight: 1}).Error)
+	seedRoutingRule(t, db, migrationRule("support", `headers["x-app"] == "support"`, 0, migrationRuleTarget("openai", "gpt-4o", 1)))
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "routing_rules_to_model_routers").Error)
+	require.NoError(t, migrationRoutingRulesToModelRouters(ctx, db, testMigrationLogger))
+
+	router, err := store.GetModelRouter(ctx, "support")
+	require.NoError(t, err)
+	require.Len(t, router.Targets, 1, "the stored row is not merged into the router")
+	assert.Equal(t, "openai", *router.Targets[0].Provider)
+	assert.Equal(t, "gpt-4o", *router.Targets[0].Model)
+}
+
+// TestRoutingRulesMigrationMergesTargetsHeaviestFirst pins that targets a router takes as one (they
+// differ only by spaces) are merged in the order the routing rules read them, heaviest first: the
+// router keeps the first-token deadline of the target that carried most of the traffic, whatever
+// order the rows were stored in.
+func TestRoutingRulesMigrationMergesTargetsHeaviestFirst(t *testing.T) {
+	ctx := context.Background()
+	store, db := setupFullMigrationDB(t)
+	// " gpt-4o" sorts before "gpt-4o", so only the weight puts the heavier target first.
+	light := migrationRuleTarget("openai", " gpt-4o", 0.25)
+	light.TTFTTimeoutMs = bifrost.Ptr(500)
+	heavy := migrationRuleTarget("openai", "gpt-4o", 0.75)
+	heavy.TTFTTimeoutMs = bifrost.Ptr(2000)
+	// The lighter target is stored first, so a read in storage order would merge into it.
+	seedRoutingRule(t, db, migrationRule("promo", `headers["x-app"] == "promo"`, 0, light, heavy))
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "routing_rules_to_model_routers").Error)
+	require.NoError(t, migrationRoutingRulesToModelRouters(ctx, db, testMigrationLogger))
+
+	router, err := store.GetModelRouter(ctx, "promo")
+	require.NoError(t, err)
+	require.Len(t, router.Targets, 1, "targets that differ only by spaces are one target")
+	assert.Equal(t, "gpt-4o", *router.Targets[0].Model)
+	assert.InDelta(t, 1.0, router.Targets[0].Weight, 1e-9, "the merged target carries both weights")
+	require.NotNil(t, router.Targets[0].TTFTTimeoutMs)
+	assert.Equal(t, 2000, *router.Targets[0].TTFTTimeoutMs, "the heavier target's deadline")
+}
+
+// TestRoutingRulesBecomeModelRoutersAtStartUp pins the upgrade itself: a database that holds
+// routing rules and has not run the migration yet gets its routers from the ordinary migration
+// run at start-up, the migration being the last step of the list.
+func TestRoutingRulesBecomeModelRoutersAtStartUp(t *testing.T) {
+	ctx := context.Background()
+	const step = "routing_rules_to_model_routers"
+	assert.Equal(t, []string{step}, configstoreMigrationSteps[len(configstoreMigrationSteps)-1].IDs)
+
+	store, db := setupFullMigrationDB(t)
+	// The state of a gateway on the release before: rules stored, the step not applied.
+	seedRoutingRule(t, db, migrationRule("gpt", `model == "gpt-4o"`, 0, migrationRuleTarget("azure", "gpt-4o", 1)))
+	seedRoutingRule(t, db, migrationRule("simple", `complexity_tier == "SIMPLE"`, 1, migrationRuleTarget("openai", "gpt-4o-mini", 1)))
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", step).Error)
+
+	require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+
+	routers, err := store.GetModelRouters(ctx)
+	require.NoError(t, err)
+	ids := make([]string, 0, len(routers))
+	for _, router := range routers {
+		ids = append(ids, router.ID+" "+router.Mode)
+	}
+	assert.ElementsMatch(t, []string{"gpt conditional", "simple classifier"}, ids)
+
+	require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+	again, err := store.GetModelRouters(ctx)
+	require.NoError(t, err)
+	assert.Len(t, again, 2, "a later start runs nothing")
+}
+
+// TestMigrationRoutingRulesToModelRouters runs the migration on a database: the rules stored there
+// become the routers the mapping gives, the routers already there keep their place after them, the
+// rules are left as they were, and a second run changes nothing.
+func TestMigrationRoutingRulesToModelRouters(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a database with no rules is left as it is", func(t *testing.T) {
+		store, db := setupFullMigrationDB(t)
+		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("existing", "Existing")))
+		require.NoError(t, migrationRoutingRulesToModelRouters(ctx, db, testMigrationLogger))
+		routers, err := store.GetModelRouters(ctx)
+		require.NoError(t, err)
+		require.Len(t, routers, 1)
+	})
+
+	t.Run("rules become routers", func(t *testing.T) {
+		store, db := setupFullMigrationDB(t)
+		settings := testSessionAnalyzerConfig()
+		storeComplexityAnalyzerConfig(t, db, settings)
+		existing := testModelRouterWithRouting("existing", "Existing", ModelRouterRouting{Enabled: true, Scope: "global", Priority: 1})
+		require.NoError(t, store.CreateModelRouter(ctx, existing))
+		require.NoError(t, store.SetModelRouterTargets(ctx, "existing", testModelRouterTargets()))
+
+		pinned := migrationRuleTarget("azure", "gpt-4o", 1)
+		pinned.KeyID = bifrost.Ptr("azure-key")
+		pinned.TTFTTimeoutMs = bifrost.Ptr(2000)
+		copied := scopedMigrationRule(migrationRule("support rule/1", `headers["X-App"] == "support"`, 0, pinned), "team", "team-1")
+		copied.Description = "Support traffic"
+		copied.ChainRule = true
+		require.NoError(t, json.Unmarshal([]byte(`["anthropic/claude-sonnet","openai/"]`), &copied.ParsedFallbacks))
+		copied.ParsedQuery = map[string]any{"combinator": "and", "rules": []any{}}
+		rules := []tables.TableRoutingRule{
+			copied,
+			migrationRule("simple", `complexity_tier == "SIMPLE"`, 0, migrationRuleTarget("openai", "gpt-4o-mini", 0.5), migrationRuleTarget("groq", "llama", 0.5)),
+			migrationRule("complex", `complexity_tier == "COMPLEX"`, 1, migrationRuleTarget("anthropic", "claude-opus", 1)),
+			migrationRule("pro", `headers["x-plan"] == "pro" || complexity_tier == "MEDIUM"`, 2, migrationRuleTarget("openai", "gpt-4o", 1)),
+			migrationRule("off", `model == "o3"`, 3, migrationRuleTarget("openai", "o3-mini", 1)),
+			migrationRule("broken", `model ==`, 4, migrationRuleTarget("openai", "gpt-4o", 1)),
+		}
+		rules[4].Enabled = bifrost.Ptr(false)
+		rules[1].ParsedQuery = map[string]any{"combinator": "and", "rules": []any{map[string]any{"field": "complexity_tier", "operator": "=", "value": "SIMPLE"}}}
+		for _, rule := range rules {
+			seedRoutingRule(t, db, rule)
+		}
+
+		// What the mapping gives for the rows as they are stored.
+		var stored []tables.TableRoutingRule
+		require.NoError(t, db.Preload("Targets").Order("id").Find(&stored).Error)
+		before, err := store.GetModelRouters(ctx)
+		require.NoError(t, err)
+		saved := readStoredComplexityRouterSettings(t, db)
+		require.NotNil(t, saved)
+		want, err := ModelRoutersFromRoutingRules(stored, saved, before)
+		require.NoError(t, err)
+
+		// The database was opened before it had rules, which applied the step. Take it back to
+		// where a gateway with rules is when it upgrades: the step not applied yet.
+		require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "routing_rules_to_model_routers").Error)
+		require.NoError(t, migrationRoutingRulesToModelRouters(ctx, db, testMigrationLogger))
+
+		routers, err := store.GetModelRouters(ctx)
+		require.NoError(t, err)
+		byID := make(map[string]ModelRouter, len(routers))
+		for _, router := range routers {
+			byID[router.ID] = router
+		}
+		require.Len(t, routers, len(want.Routers)+1, "every mapped router is stored beside the one that was there")
+		for _, mapped := range want.Routers {
+			got, ok := byID[mapped.ID]
+			require.True(t, ok, "router %q was not stored", mapped.ID)
+			assert.Equal(t, mapped.Name, got.Name, mapped.ID)
+			assert.Equal(t, mapped.Description, got.Description, mapped.ID)
+			assert.Equal(t, mapped.Mode, got.Mode, mapped.ID)
+			assert.Equal(t, mapped.Meta, got.Meta, mapped.ID)
+			assert.Equal(t, mapped.Routing, got.Routing, mapped.ID)
+			assert.ElementsMatch(t, describeModelRouterTargets(mapped.Targets), describeModelRouterTargets(got.Targets), mapped.ID)
+			if mapped.Mode == tables.ModelRouterModeClassifier {
+				assert.Equal(t, mapped.ComplexityAnalyzerConfig, got.ComplexityAnalyzerConfig, mapped.ID)
+			}
+		}
+
+		// The rule copied as it was: an id with a space and a slash, a key, a deadline, fallbacks.
+		support, ok := byID["support rule/1"]
+		require.True(t, ok, "the rule's router keeps its id")
+		assert.Equal(t, []string{"support rule/1"}, support.Meta.RoutingRuleIDs)
+		assert.Equal(t, `headers["X-App"] == "support"`, support.Routing.CelExpression)
+		assert.Equal(t, map[string]any{"combinator": "and", "rules": []any{}}, support.Routing.Query)
+		require.Len(t, support.Targets, 1)
+		assert.Equal(t, 2000, *support.Targets[0].TTFTTimeoutMs)
+		assert.Equal(t, []string{"anthropic/claude-sonnet", "openai/"}, tables.RoutingFallbackStrings(support.Targets[0].ParsedFallbacks))
+		// Two tier rules next to each other are one router; the split rule is two.
+		assert.ElementsMatch(t, []string{"SIMPLE openai/gpt-4o-mini@ 0.5", "SIMPLE groq/llama@ 0.5", "COMPLEX anthropic/claude-opus@ 1"}, describeModelRouterTargets(byID["simple"].Targets))
+		assert.NotContains(t, byID, "complex")
+		assert.Equal(t, map[string]any{"combinator": "and", "rules": []any{}}, byID["simple"].Routing.Query, "a tier rule made in the builder opens in the builder, without the tier")
+		assert.Equal(t, []string{"pro"}, byID["pro-2"].Meta.RoutingRuleIDs)
+		assert.Equal(t, []string{"simple", "complex"}, byID["simple"].Meta.RoutingRuleIDs, "a router two tier rules share names both")
+		assert.Nil(t, byID["existing"].Meta, "a router that was not made from rules has no meta")
+		simple := byID["simple"]
+		assert.True(t, simple.SessionRoutingEnabled(), "session memory is part of the settings a router is given")
+		assert.False(t, byID["off"].Routing.Enabled)
+		assert.NotContains(t, byID, "broken")
+
+		// The router that was there keeps everything but its priority, which the rules took.
+		kept := byID["existing"]
+		assert.Greater(t, kept.Routing.Priority, byID["off"].Routing.Priority)
+		assert.ElementsMatch(t, describeModelRouterTargets(testModelRouterTargets()), describeModelRouterTargets(kept.Targets))
+
+		var remaining, targets int64
+		require.NoError(t, db.Model(&tables.TableRoutingRule{}).Count(&remaining).Error)
+		require.NoError(t, db.Model(&tables.TableRoutingTarget{}).Count(&targets).Error)
+		assert.EqualValues(t, len(rules), remaining, "the rules are left for a release that still has them")
+		assert.EqualValues(t, 7, targets)
+
+		require.NoError(t, migrationRoutingRulesToModelRouters(ctx, db, testMigrationLogger))
+		again, err := store.GetModelRouters(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, describeModelRouters(t, routers), describeModelRouters(t, again), "a second run changes no router")
+	})
+
+	t.Run("routers made from rules read as migrated, and the rollback removes only them", func(t *testing.T) {
+		store, db := setupFullMigrationDB(t)
+		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("existing", "Existing")))
+		seedRoutingRule(t, db, migrationRule("support", `headers["X-App"] == "support"`, 0, migrationRuleTarget("openai", "gpt-4o", 1)))
+		// A database opened before it had rules may have applied the step already; take it back to
+		// where a gateway with rules is when it upgrades.
+		require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "routing_rules_to_model_routers").Error)
+		require.NoError(t, migrationRoutingRulesToModelRouters(ctx, db, testMigrationLogger))
+
+		routers, err := store.GetModelRouters(ctx)
+		require.NoError(t, err)
+		migrated := map[string]bool{}
+		for _, router := range routers {
+			migrated[router.ID] = router.MigratedFromRoutingRules
+		}
+		require.Equal(t, map[string]bool{"existing": false, "support": true}, migrated)
+
+		require.NoError(t, deleteModelRoutersMadeFromRoutingRules(db))
+		left, err := store.GetModelRouters(ctx)
+		require.NoError(t, err)
+		require.Len(t, left, 1)
+		assert.Equal(t, "existing", left[0].ID, "a router the upgrade did not make is kept")
+		var madeTargets, rules int64
+		require.NoError(t, db.Model(&tables.TableModelRouterTarget{}).Where("router_id = ?", "support").Count(&madeTargets).Error)
+		require.NoError(t, db.Model(&tables.TableRoutingRule{}).Count(&rules).Error)
+		assert.Zero(t, madeTargets, "the removed router's targets go with it")
+		assert.EqualValues(t, 1, rules, "the rules are left as they were")
+	})
+}
+
+// TestPlanRoutingRulesMigrationIsWhatTheMigrationWrites pins that PlanRoutingRulesMigration writes
+// nothing and returns what the migration then stores: the same routers with the same ids, routing,
+// meta and targets, the same left-out routers, and the same moved priorities.
+func TestPlanRoutingRulesMigrationIsWhatTheMigrationWrites(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a database with no rules has no plan", func(t *testing.T) {
+		_, db := setupFullMigrationDB(t)
+		plan, err := PlanRoutingRulesMigration(ctx, db, testMigrationLogger, RoutingRulesMigrationName)
+		require.NoError(t, err)
+		assert.Nil(t, plan)
+	})
+
+	t.Run("a database from before model routers is planned with none", func(t *testing.T) {
+		_, db := setupFullMigrationDB(t)
+		for _, rule := range []tables.TableRoutingRule{
+			migrationRule("support", `headers["X-App"] == "support"`, 0, migrationRuleTarget("openai", "gpt-4o", 1)),
+			migrationRule("simple", `complexity_tier == "SIMPLE"`, 1, migrationRuleTarget("openai", "gpt-4o-mini", 1)),
+		} {
+			seedRoutingRule(t, db, rule)
+		}
+		withTable, err := PlanRoutingRulesMigration(ctx, db, testMigrationLogger, RoutingRulesMigrationName)
+		require.NoError(t, err)
+		require.NotNil(t, withTable)
+		require.NoError(t, db.Migrator().DropTable(&tables.TableModelRouterTarget{}, &tables.TableModelRouter{}))
+		withoutTable, err := PlanRoutingRulesMigration(ctx, db, testMigrationLogger, RoutingRulesMigrationName)
+		require.NoError(t, err)
+		require.NotNil(t, withoutTable, "the stored rules are planned, not dropped")
+		assert.Equal(t, describeModelRouters(t, withTable.Routers), describeModelRouters(t, withoutTable.Routers), "the upgrade creates the table empty, so the plan is the one an empty table gives")
+		assert.Empty(t, withoutTable.Moved)
+	})
+
+	t.Run("the plan is written as it is", func(t *testing.T) {
+		store, db := setupFullMigrationDB(t)
+		storeComplexityAnalyzerConfig(t, db, testSessionAnalyzerConfig())
+		existing := testModelRouterWithRouting("existing", "Existing", ModelRouterRouting{Enabled: true, Scope: "global", Priority: 1})
+		require.NoError(t, store.CreateModelRouter(ctx, existing))
+		pinned := migrationRuleTarget("azure", "gpt-4o", 1)
+		pinned.KeyID = bifrost.Ptr("azure-key")
+		rules := []tables.TableRoutingRule{
+			migrationRule("support", `headers["X-App"] == "support"`, 0, pinned),
+			migrationRule("simple", `complexity_tier == "SIMPLE"`, 1, migrationRuleTarget("openai", "gpt-4o-mini", 1)),
+			migrationRule("complex", `complexity_tier == "COMPLEX"`, 2, migrationRuleTarget("anthropic", "claude-opus", 1)),
+			migrationRule("pro", `headers["x-plan"] == "pro" || complexity_tier == "MEDIUM"`, 3, migrationRuleTarget("openai", "gpt-4o", 1)),
+		}
+		for _, rule := range rules {
+			seedRoutingRule(t, db, rule)
+		}
+		require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", RoutingRulesMigrationName).Error)
+
+		plan, err := PlanRoutingRulesMigration(ctx, db, testMigrationLogger, RoutingRulesMigrationName)
+		require.NoError(t, err)
+		require.NotNil(t, plan)
+		assert.Len(t, plan.Rules, len(rules))
+		assert.NotEmpty(t, plan.Moved, "the existing router gives its priority to the rules")
+		before, err := store.GetModelRouters(ctx)
+		require.NoError(t, err)
+		require.Len(t, before, 1, "planning writes no router")
+		pending, err := migrator.PendingIDs(ctx, db, nil, []string{RoutingRulesMigrationName})
+		require.NoError(t, err)
+		assert.Equal(t, []string{RoutingRulesMigrationName}, pending, "planning does not record the migration")
+
+		require.NoError(t, migrationRoutingRulesToModelRouters(ctx, db, testMigrationLogger))
+		routers, err := store.GetModelRouters(ctx)
+		require.NoError(t, err)
+		byID := make(map[string]ModelRouter, len(routers))
+		for _, router := range routers {
+			byID[router.ID] = router
+		}
+		require.Len(t, routers, len(plan.Routers)+1)
+		for _, planned := range plan.Routers {
+			got, ok := byID[planned.ID]
+			require.True(t, ok, "router %q was not stored", planned.ID)
+			assert.Equal(t, planned.Name, got.Name, planned.ID)
+			assert.Equal(t, planned.Mode, got.Mode, planned.ID)
+			assert.Equal(t, planned.Meta, got.Meta, planned.ID)
+			assert.Equal(t, planned.Routing, got.Routing, planned.ID)
+			assert.ElementsMatch(t, describeModelRouterTargets(planned.Targets), describeModelRouterTargets(got.Targets), planned.ID)
+		}
+		for _, left := range plan.LeftOut {
+			assert.NotContains(t, byID, left.ID, "a left-out router is not stored")
+		}
+		for _, moved := range plan.Moved {
+			assert.Equal(t, moved.Routing.Priority, byID[moved.RouterID].Routing.Priority, moved.RouterID)
+		}
+	})
+}
+
+// rulesMigrationPGSchema isolates TestMigrationRoutingRulesToModelRoutersOnAnyRuleSet from the other
+// Postgres-backed tests of this package.
+const rulesMigrationPGSchema = "configstore_rules_migration_test"
+
+// rulesMigrationStores returns a SQLite store and, when the local test Postgres is reachable, a
+// Postgres store in a schema of its own that is dropped afterwards, each through the real
+// migration chain.
+func rulesMigrationStores(t *testing.T) []namedStore {
+	t.Helper()
+	sqliteStore, _ := setupFullMigrationDB(t)
+	stores := []namedStore{{name: "sqlite", store: sqliteStore}}
+
+	dsn := strings.Replace(postgresDSN, "search_path="+pgTestSchema, "search_path="+rulesMigrationPGSchema, 1)
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		return stores
+	}
+	sqlDB, err := db.DB()
+	if err != nil || sqlDB.Ping() != nil {
+		return stores
+	}
+	t.Cleanup(func() {
+		db.Exec("DROP SCHEMA IF EXISTS " + rulesMigrationPGSchema + " CASCADE")
+		_ = sqlDB.Close()
+	})
+	require.NoError(t, db.Exec("DROP SCHEMA IF EXISTS "+rulesMigrationPGSchema+" CASCADE").Error)
+	require.NoError(t, db.Exec("CREATE SCHEMA "+rulesMigrationPGSchema).Error)
+	require.NoError(t, triggerMigrations(context.Background(), db, testMigrationLogger))
+	store := &RDBConfigStore{logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
+	store.db.Store(db)
+	store.migrateOnFreshFn = func(ctx context.Context, fn func(context.Context, *gorm.DB) error) error {
+		return fn(ctx, store.DB())
+	}
+	store.refreshPoolFn = func(ctx context.Context) error { return nil }
+	return append(stores, namedStore{name: "postgres", store: store})
+}
+
+// describeRoutingRules writes each stored rule and its targets as one line, so two reads of the
+// rules table can be compared whatever order a database returns the targets in.
+func describeRoutingRules(rules []tables.TableRoutingRule) []string {
+	lines := make([]string, 0, len(rules))
+	for _, rule := range rules {
+		targets := make([]string, 0, len(rule.Targets))
+		for _, target := range rule.Targets {
+			ttft := 0
+			if target.TTFTTimeoutMs != nil {
+				ttft = *target.TTFTTimeoutMs
+			}
+			targets = append(targets, fmt.Sprintf("%s/%s@%s %v ttft=%d", derefStr(target.Provider), derefStr(target.Model), derefStr(target.KeyID), target.Weight, ttft))
+		}
+		slices.Sort(targets)
+		lines = append(lines, fmt.Sprintf("%q %q %q %q %s/%s p=%d enabled=%v chain=%v query=%s fallbacks=%v hash=%q created=%s targets=%v", rule.ID, rule.Name, rule.Description, rule.CelExpression, rule.Scope, derefStr(rule.ScopeID), rule.Priority, rule.Enabled == nil || *rule.Enabled, rule.ChainRule, derefStr(rule.Query), describeFallbacks(rule.ParsedFallbacks), rule.ConfigHash, rule.CreatedAt.UTC().Format(time.RFC3339Nano), targets))
+	}
+	return lines
+}
+
+// describeFallbacks writes a fallback chain in its order, each entry with the key it pins, so a
+// lost pin or a reordered chain changes the description.
+func describeFallbacks(fallbacks []tables.RoutingFallback) []string {
+	out := make([]string, 0, len(fallbacks))
+	for _, fallback := range fallbacks {
+		out = append(out, fallback.String()+"@"+fallback.KeyID)
+	}
+	return out
+}
+
+// describeModelRouters writes each router and everything it is configured with as one line: its
+// name, description, mode, meta, routing, a classifier router's settings, the config.json hashes it
+// was last synced under, and its targets with their cutoffs and fallbacks, in a fixed order. Two reads of the routers then compare in one
+// assertion whatever order a database returns them and their targets in.
+func describeModelRouters(t *testing.T, routers []ModelRouter) []string {
+	t.Helper()
+	lines := make([]string, 0, len(routers))
+	for _, router := range routers {
+		targets := make([]string, 0, len(router.Targets))
+		for _, target := range router.Targets {
+			ttft := 0
+			if target.TTFTTimeoutMs != nil {
+				ttft = *target.TTFTTimeoutMs
+			}
+			targets = append(targets, fmt.Sprintf("%s %s/%s@%s %g ttft=%d fallbacks=%v", target.Tier, derefStr(target.Provider), derefStr(target.Model), derefStr(target.KeyID), target.Weight, ttft, describeFallbacks(target.ParsedFallbacks)))
+		}
+		slices.Sort(targets)
+		routing, err := json.Marshal(router.Routing)
+		require.NoError(t, err)
+		meta, err := json.Marshal(router.Meta)
+		require.NoError(t, err)
+		settings := []byte("none")
+		if router.Mode == tables.ModelRouterModeClassifier {
+			settings, err = json.Marshal(router.ComplexityAnalyzerConfig)
+			require.NoError(t, err)
+		}
+		hashes, err := json.Marshal(router.ConfigHashes)
+		require.NoError(t, err)
+		lines = append(lines, fmt.Sprintf("%q %q %q mode=%s meta=%s routing=%s settings=%s hash=%q hashes=%s targets=%v", router.ID, router.Name, router.Description, router.Mode, meta, routing, settings, router.ConfigHash, hashes, targets))
+	}
+	slices.Sort(lines)
+	return lines
+}
+
+// majorMigrationRules is one rule set with each kind of rule a gateway is likely to have: a
+// condition on the model, a tier ladder with a catch-all, tiers beside a header, a chain, weighted
+// targets with a key, a deadline and fallbacks, every scope, a disabled rule, a rule with no
+// target, conditions that never matched, a rule whose id and priority an existing router holds,
+// an id with spaces around it whose targets differ only by case, an id of 85 characters and one
+// with a dot, a slash and a space, both of which a router keeps, and an id as long as a router's
+// may be on a rule that becomes two routers, the second cut to fit its number.
+func majorMigrationRules() []tables.TableRoutingRule {
+	weighted := []tables.TableRoutingTarget{migrationRuleTarget("openai", "gpt-4.1", 0.7), migrationRuleTarget("anthropic", "claude-sonnet", 0.3), migrationRuleTarget("groq", "llama", 0)}
+	weighted[0].KeyID = bifrost.Ptr("key-1")
+	weighted[0].TTFTTimeoutMs = bifrost.Ptr(1500)
+	longest := migrationRule(strings.Repeat("s", maxModelRouterIDLength), `model == "o3" || complexity_tier == "SIMPLE"`, 17, migrationRuleTarget("openai", "o3", 1))
+	longest.Name = "Longest id"
+	rules := []tables.TableRoutingRule{
+		migrationRule("by-model", `model == "gpt-4o"`, 0, migrationRuleTarget("anthropic", "claude-sonnet", 1)),
+		migrationRule("tier-simple", `complexity_tier == "SIMPLE"`, 1, migrationRuleTarget("openai", "gpt-4o-mini", 1)),
+		migrationRule("tier-medium", `complexity_tier == "MEDIUM"`, 2, migrationRuleTarget("openai", "gpt-4o", 1)),
+		migrationRule("tier-complex", `complexity_tier == "COMPLEX"`, 3, migrationRuleTarget("anthropic", "claude-opus", 1)),
+		migrationRule("catch-all", "", 4, migrationRuleTarget("openai", "gpt-4o-mini", 1)),
+		migrationRule("support-complex", `headers["x-app"] == "support" && complexity_tier == "COMPLEX"`, 5, migrationRuleTarget("anthropic", "claude-opus", 1)),
+		migrationRule("pro-or-medium", `headers["x-plan"] == "pro" || complexity_tier == "MEDIUM"`, 6, migrationRuleTarget("openai", "gpt-4o", 1)),
+		migrationRule("chain-a", `model == "o3"`, 7, migrationRuleTarget("openai", "o3-mini", 1)),
+		migrationRule("chain-b", `model == "o3-mini"`, 8, migrationRuleTarget("azure", "o3-mini", 1)),
+		migrationRule("weighted", `model == "gpt-4.1" && budget_used < 90.0`, 9, weighted...),
+		scopedMigrationRule(migrationRule("team-rule", `model == "gpt-4o"`, 0, migrationRuleTarget("openai", "gpt-4o-mini", 1)), "team", "team-1"),
+		scopedMigrationRule(migrationRule("customer-rule", `params["region"] == "eu"`, 0, migrationRuleTarget("azure", "gpt-4o", 1)), "customer", "customer-1"),
+		scopedMigrationRule(migrationRule("vk-rule", `request_type == "chat_completion"`, 0, migrationRuleTarget("openai", "gpt-4o", 1)), "virtual_key", "vk-1"),
+		scopedMigrationRule(migrationRule("user-rule", `complexity_tier == "COMPLEX"`, 0, migrationRuleTarget("anthropic", "claude-opus", 1)), "user", "user-1"),
+		migrationRule("disabled", `model == "gpt-4o"`, 10, migrationRuleTarget("openai", "gpt-4o-mini", 1)),
+		migrationRule("no-targets", `headers["x-skip"] == "1"`, 11),
+		migrationRule("lower-tier", `complexity_tier == "simple"`, 12, migrationRuleTarget("openai", "gpt-4o-mini", 1)),
+		migrationRule("broken", `model ==`, 13, migrationRuleTarget("openai", "gpt-4o", 1)),
+		migrationRule("rule-3", `model == "gpt-5"`, 2, migrationRuleTarget("openai", "gpt-5", 1)),
+		migrationRule(" padded ", `model == "gpt-4o-mini"`, 14, migrationRuleTarget("openai", "gpt-4o", 0.5), migrationRuleTarget("OpenAI", "GPT-4o", 0.5)),
+		migrationRule(strings.Repeat("checkout-premium-", 5), `model == "gpt-4.1-mini"`, 15, migrationRuleTarget("openai", "gpt-4.1", 1)),
+		migrationRule("eu.prod/support team", `model == "o1"`, 16, migrationRuleTarget("azure", "o1", 1)),
+		longest,
+	}
+	rules[7].ChainRule = true
+	rules[9].ParsedFallbacks = []tables.RoutingFallback{
+		{Fallback: schemas.Fallback{Provider: schemas.Anthropic, Model: "claude-haiku"}},
+		{Fallback: schemas.Fallback{Provider: schemas.OpenAI, Model: "gpt-4o-mini", KeyID: "key-backup"}},
+	}
+	rules[9].Description = "Weighted split with fallbacks, one pinned to a key"
+	rules[9].ConfigHash = "hash-of-the-config-json-entry"
+	rules[1].ParsedQuery = map[string]any{"combinator": "and", "rules": []any{map[string]any{"field": "complexity_tier", "operator": "=", "value": "SIMPLE"}}}
+	rules[14].Enabled = bifrost.Ptr(false)
+	return rules
+}
+
+// TestMigrationRoutingRulesToModelRoutersOnAnyRuleSet runs the real migration on SQLite and, when it
+// is reachable, Postgres, for a set of every major kind of rule and for generated rule sets, beside
+// routers that already hold a rule's id and priorities. On each it must succeed and store exactly
+// the routers the mapping gives, none left out; leave the routers that were there in place, moved
+// only as the mapping says; give no two routers in a scope one priority; leave the rules as they
+// were; change nothing when run again; and its rollback must remove only the routers it made.
+func TestMigrationRoutingRulesToModelRoutersOnAnyRuleSet(t *testing.T) {
+	ctx := context.Background()
+	quiet := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	sets := []struct {
+		name  string
+		rules []tables.TableRoutingRule
+	}{{"major cases", majorMigrationRules()}}
+	for seed := uint64(1); seed <= 60; seed++ {
+		sets = append(sets, struct {
+			name  string
+			rules []tables.TableRoutingRule
+		}{fmt.Sprintf("seed %d", seed), generatedMigrationRules(seed, 40)})
+	}
+
+	for _, backend := range rulesMigrationStores(t) {
+		store, db := backend.store, backend.store.DB()
+		t.Run(backend.name, func(t *testing.T) {
+			for _, set := range sets {
+				at := backend.name + " " + set.name
+				for _, table := range []any{&tables.TableModelRouterTarget{}, &tables.TableModelRouter{}, &tables.TableRoutingTarget{}, &tables.TableRoutingRule{}} {
+					require.NoError(t, db.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error, at)
+				}
+				require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "routing_rules_to_model_routers").Error, at)
+
+				storeComplexityAnalyzerConfig(t, db, testSessionAnalyzerConfig())
+				for _, existing := range []*ModelRouter{
+					testModelRouterWithRouting("rule-3", "Holds a rule's id", ModelRouterRouting{Enabled: true, Scope: "global", Priority: 2}),
+					testModelRouterWithRouting("existing", "Existing", ModelRouterRouting{Enabled: true, Scope: "team", ScopeID: bifrost.Ptr("team-1"), Priority: 0}),
+				} {
+					require.NoError(t, store.CreateModelRouter(ctx, existing), at)
+					require.NoError(t, store.SetModelRouterTargets(ctx, existing.ID, testModelRouterTargets()), at)
+					// As config.json left them: a move that lost them would read as an edit on the next boot.
+					require.NoError(t, db.Model(&tables.TableModelRouter{}).Where("id = ?", existing.ID).Updates(map[string]any{
+						"config_hash":        "entry-hash-" + existing.ID,
+						"config_hashes_json": `{"simple_keywords":"section-hash-` + existing.ID + `"}`,
+					}).Error, at)
+				}
+				for _, rule := range set.rules {
+					seedRoutingRule(t, db, rule)
+				}
+				if set.name == "major cases" {
+					var longest int64
+					require.NoError(t, db.Model(&tables.TableRoutingRule{}).Where("id = ?", strings.Repeat("s", maxModelRouterIDLength)).Count(&longest).Error, at)
+					require.EqualValues(t, 1, longest, "%s: a rule id as long as a router's is stored", at)
+					var zero int64
+					require.NoError(t, db.Model(&tables.TableRoutingTarget{}).Where("weight = 0").Count(&zero).Error, at)
+					require.EqualValues(t, 1, zero, "%s: the target weighted 0 is stored as 0", at)
+				}
+
+				// What the mapping gives for the rows as the migration reads them.
+				stored, err := readRoutingRulesForMigration(db)
+				require.NoError(t, err, at)
+				before, err := store.GetModelRouters(ctx)
+				require.NoError(t, err, at)
+				saved := readStoredComplexityRouterSettings(t, db)
+				require.NotNil(t, saved, at)
+				want, err := ModelRoutersFromRoutingRules(stored, saved, before)
+				require.NoError(t, err, at)
+
+				require.NoError(t, migrationRoutingRulesToModelRouters(ctx, db, quiet), at)
+
+				routers, err := store.GetModelRouters(ctx)
+				require.NoError(t, err, at)
+				require.Len(t, routers, len(before)+len(want.Routers), "%s: every mapped router is stored, none left out", at)
+				byID := make(map[string]ModelRouter, len(routers))
+				for _, router := range routers {
+					byID[router.ID] = router
+				}
+				for _, mapped := range want.Routers {
+					got, ok := byID[mapped.ID]
+					require.True(t, ok, "%s: router %q was not stored", at, mapped.ID)
+					require.Equal(t, describeModelRouters(t, []ModelRouter{mapped}), describeModelRouters(t, []ModelRouter{got}), "%s: router %q is stored as mapped", at, mapped.ID)
+				}
+				if set.name == "major cases" {
+					_, ok := byID[strings.Repeat("s", maxModelRouterIDLength-2)+"-2"]
+					require.True(t, ok, "%s: the second router of a rule whose id is as long as a router's is cut to fit its number", at)
+				}
+				moved := make(map[string]int, len(want.Moved))
+				for _, m := range want.Moved {
+					moved[m.RouterID] = m.Routing.Priority
+				}
+				for _, existing := range before {
+					if p, ok := moved[existing.ID]; ok {
+						routing := *existing.Routing
+						routing.Priority = p
+						existing.Routing = &routing
+					}
+					require.Equal(t, describeModelRouters(t, []ModelRouter{existing}), describeModelRouters(t, []ModelRouter{byID[existing.ID]}), "%s: router %q is kept as it was, moved only as the mapping says", at, existing.ID)
+				}
+				slots := map[string]string{}
+				for _, router := range routers {
+					slot := fmt.Sprintf("%s/%s#%d", router.Routing.Scope, derefStr(router.Routing.ScopeID), router.Routing.Priority)
+					holder, taken := slots[slot]
+					require.False(t, taken, "%s: routers %q and %q share priority %s", at, holder, router.ID, slot)
+					slots[slot] = router.ID
+				}
+				var after []tables.TableRoutingRule
+				require.NoError(t, db.Preload("Targets").Order("id").Find(&after).Error, at)
+				require.Equal(t, describeRoutingRules(stored), describeRoutingRules(after), "%s: the rules are left as they were", at)
+
+				require.NoError(t, migrationRoutingRulesToModelRouters(ctx, db, quiet), at)
+				again, err := store.GetModelRouters(ctx)
+				require.NoError(t, err, at)
+				require.Equal(t, describeModelRouters(t, routers), describeModelRouters(t, again), "%s: a second run changes no router", at)
+
+				// The rollback removes the routers made from rules and leaves the others as they are
+				// now; it does not move them back.
+				var kept []ModelRouter
+				for _, router := range again {
+					if router.Meta == nil {
+						kept = append(kept, router)
+					}
+				}
+				require.Len(t, kept, len(before), at)
+				require.NoError(t, deleteModelRoutersMadeFromRoutingRules(db), at)
+				left, err := store.GetModelRouters(ctx)
+				require.NoError(t, err, at)
+				require.Equal(t, describeModelRouters(t, kept), describeModelRouters(t, left), "%s: the rollback removes only the routers it made", at)
+				var rules int64
+				require.NoError(t, db.Model(&tables.TableRoutingRule{}).Count(&rules).Error, at)
+				require.EqualValues(t, len(set.rules), rules, "%s: the rollback leaves the rules", at)
+			}
+		})
+	}
+}
+
+// The telemetry plugin keeps its virtual key labels only in a database that already holds
+// virtual keys, and only where the setting was never stored.
+func TestKeepVirtualKeyMetricLabelsMigration(t *testing.T) {
+	ctx := context.Background()
+	stored := func(t *testing.T, db *gorm.DB) (map[string]any, *tables.TablePlugin) {
+		t.Helper()
+		var plugins []tables.TablePlugin
+		require.NoError(t, db.Where("name = ?", "telemetry").Find(&plugins).Error)
+		if len(plugins) == 0 {
+			return nil, nil
+		}
+		require.Len(t, plugins, 1)
+		config, _ := plugins[0].Config.(map[string]any)
+		return config, &plugins[0]
+	}
+	for _, tc := range []struct {
+		name    string
+		keys    bool
+		config  map[string]any // the stored telemetry config; nil for no plugin row
+		want    map[string]any // nil for no plugin row afterwards
+		created bool
+	}{
+		{name: "no virtual keys, no row", want: nil},
+		{name: "no virtual keys, a row", config: map[string]any{"custom_labels": []any{"env"}}, want: map[string]any{"custom_labels": []any{"env"}}},
+		{name: "virtual keys, no row", keys: true, want: map[string]any{"virtual_key_labels_enabled": true}, created: true},
+		{
+			name: "virtual keys, a row without the setting", keys: true,
+			config: map[string]any{"custom_labels": []any{"env"}, "user_labels_enabled": true},
+			want:   map[string]any{"custom_labels": []any{"env"}, "user_labels_enabled": true, "virtual_key_labels_enabled": true},
+		},
+		{name: "virtual keys, an empty config", keys: true, config: map[string]any{}, want: map[string]any{"virtual_key_labels_enabled": true}},
+		{
+			name: "virtual keys, the setting stored as off", keys: true,
+			config: map[string]any{"virtual_key_labels_enabled": false},
+			want:   map[string]any{"virtual_key_labels_enabled": false},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTestDB(t)
+			require.NoError(t, db.AutoMigrate(&tables.TableVirtualKey{}, &tables.TablePlugin{}))
+			if tc.keys {
+				require.NoError(t, db.Table("governance_virtual_keys").Create(map[string]any{
+					"id": "vk-1", "name": "vk-1", "value": "sk-bf-1", "is_active": true, "created_at": time.Now(), "updated_at": time.Now(),
+				}).Error)
+			}
+			if tc.config != nil {
+				require.NoError(t, db.Create(&tables.TablePlugin{Name: "telemetry", Enabled: false, Config: tc.config, ConfigHash: "file-hash"}).Error)
+			}
+			// Twice: the second run must change nothing.
+			for range 2 {
+				require.NoError(t, migrationKeepVirtualKeyMetricLabels(ctx, db, testMigrationLogger))
+			}
+			config, plugin := stored(t, db)
+			if tc.want == nil {
+				require.Nil(t, plugin, "no plugin row is created without virtual keys")
+				return
+			}
+			require.NotNil(t, plugin)
+			require.Equal(t, tc.want, config)
+			if tc.created {
+				require.True(t, plugin.Enabled, "a created row leaves the plugin on, as a missing row does")
+				require.Equal(t, virtualKeyLabelsMigrationHash, plugin.ConfigHash)
+			} else {
+				require.False(t, plugin.Enabled, "the stored enabled flag is kept")
+				require.Equal(t, "file-hash", plugin.ConfigHash, "the config.json baseline is kept")
+			}
+		})
+	}
+}
+
+// Stored otel profiles keep their virtual key labels only in a database that already holds
+// virtual keys, and only where a profile never stored the setting.
+func TestKeepVirtualKeyOtelMetricLabelsMigration(t *testing.T) {
+	ctx := context.Background()
+	profile := func(name string, extra map[string]any) map[string]any {
+		out := map[string]any{"service_name": name, "metrics_enabled": true}
+		maps.Copy(out, extra)
+		return out
+	}
+	on, off := map[string]any{"virtual_key_labels_enabled": true}, map[string]any{"virtual_key_labels_enabled": false}
+	for _, tc := range []struct {
+		name   string
+		keys   bool
+		config map[string]any // the stored otel config; nil for no plugin row
+		want   map[string]any
+	}{
+		{name: "no virtual keys, no row"},
+		{name: "virtual keys, no row", keys: true},
+		{
+			name:   "no virtual keys, profiles",
+			config: map[string]any{"profiles": []any{profile("a", nil)}},
+			want:   map[string]any{"profiles": []any{profile("a", nil)}},
+		},
+		{
+			name: "virtual keys, profiles", keys: true,
+			config: map[string]any{"profiles": []any{profile("a", nil), profile("b", off), profile("c", on)}, "export_overhead_spans": true},
+			want:   map[string]any{"profiles": []any{profile("a", on), profile("b", off), profile("c", on)}, "export_overhead_spans": true},
+		},
+		{name: "virtual keys, a single profile object", keys: true, config: profile("a", nil), want: profile("a", on)},
+		{name: "virtual keys, a single profile object with the setting off", keys: true, config: profile("a", off), want: profile("a", off)},
+		{name: "virtual keys, no profiles", keys: true, config: map[string]any{"profiles": []any{}}, want: map[string]any{"profiles": []any{}}},
+		{name: "virtual keys, an empty config", keys: true, config: map[string]any{}, want: map[string]any{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTestDB(t)
+			require.NoError(t, db.AutoMigrate(&tables.TableVirtualKey{}, &tables.TablePlugin{}))
+			if tc.keys {
+				require.NoError(t, db.Table("governance_virtual_keys").Create(map[string]any{
+					"id": "vk-1", "name": "vk-1", "value": "sk-bf-1", "is_active": true, "created_at": time.Now(), "updated_at": time.Now(),
+				}).Error)
+			}
+			if tc.config != nil {
+				require.NoError(t, db.Create(&tables.TablePlugin{Name: "otel", Enabled: true, Config: tc.config, ConfigHash: "file-hash"}).Error)
+			}
+			// Twice: the second run must change nothing.
+			for range 2 {
+				require.NoError(t, migrationKeepVirtualKeyOtelMetricLabels(ctx, db, testMigrationLogger))
+			}
+			var plugins []tables.TablePlugin
+			require.NoError(t, db.Where("name = ?", "otel").Find(&plugins).Error)
+			if tc.config == nil {
+				require.Empty(t, plugins, "no otel row is created")
+				return
+			}
+			require.Len(t, plugins, 1)
+			require.Equal(t, tc.want, plugins[0].Config)
+			require.Equal(t, "file-hash", plugins[0].ConfigHash, "the config.json baseline is kept")
+		})
+	}
 }

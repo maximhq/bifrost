@@ -54,6 +54,9 @@ var (
 	// each user manages their own auth and there is no shared upstream
 	// connection to "reconnect". Distinct from "not implemented".
 	ErrMCPReconnectNotApplicable = errors.New("reconnect is not applicable for this client type")
+	// ErrMCPStdioCommandUnavailable signals that a stdio client's configured command is not found,
+	// so its process cannot be started.
+	ErrMCPStdioCommandUnavailable = errors.New("the stdio command cannot be started")
 	// ErrMCPClientNotFound signals that no MCP client is registered under the
 	// given ID. Callers that surface this to an operator should map it to a
 	// 404 rather than a generic failure.
@@ -613,6 +616,10 @@ const (
 	// on every request.
 	DefaultMaxInstructionsPerClient = 4096
 	DefaultMaxInstructionsTotal     = 16384
+
+	// MaxMCPClientDescriptionLength bounds an MCP client's description in characters (runes), as JSON Schema's maxLength counts. It is sent to the
+	// model in the code mode catalogue on every request that reaches the client, so it stays one line.
+	MaxMCPClientDescriptionLength = 200
 
 	DefaultCodeModeMaxSourceBytes  = 64 << 10
 	DefaultCodeModeMaxSteps        = 1_000_000
@@ -1270,6 +1277,7 @@ func (c *MCPTokenExchangeConfig) DiffersFrom(resolved *MCPTokenExchangeConfig) b
 type MCPClientConfig struct {
 	ID                string            `json:"client_id"`                     // Client ID
 	Name              string            `json:"name"`                          // Client name
+	Description       string            `json:"description,omitempty"`         // What the server is for, shown to models in the code mode catalogue
 	EndpointSlug      string            `json:"endpoint_slug"`                 // URL-safe, immutable; serves /mcp/<slug>
 	IsCodeModeClient  bool              `json:"is_code_mode_client"`           // Whether the client is a code mode client
 	ConnectionType    MCPConnectionType `json:"connection_type"`               // How to connect (HTTP, STDIO, SSE, or InProcess)

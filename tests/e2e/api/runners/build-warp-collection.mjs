@@ -26,7 +26,8 @@
 //
 // Answers come from a live model, so checks are structural (no error, the right
 // tools ran, the right filter was applied) plus keyword checks against seeded
-// facts, and each question case is retried once before it fails. The retry and
+// facts, and each question case is retried once before it fails (a provider's
+// upstream_error is re-sent on a separate budget first). The retry and
 // ask_user handling live in lib/warp-case.mjs, which this script embeds in the
 // collection as source text.
 //
@@ -152,9 +153,9 @@ const FOLDERS = [
   },
   {
     name: "Latency",
-    description: "The pinned slowest request is a 45s opus call in the last 24 hours; mini/haiku models are fastest.",
+    description: "The pinned slowest request is a 750s (12.5 minute) opus call in the last 24 hours, above the 300s request timeout that bounds Warp's own logged calls; mini/haiku models are fastest.",
     cases: [
-      { id: "latency-slowest", name: "Finds the pinned slowest request", ask: "Show me the slowest requests across the whole deployment in the last 24 hours.", expect: { toolsAny: ["query_logs"], answerAll: ["opus"], answerAny: ["45[,.]?0{3}\\s*ms", "45(\\.0+)?\\s*s(ec|\\b)", "{{warp_slowest_id}}"] } },
+      { id: "latency-slowest", name: "Finds the pinned slowest request", ask: "Show me the slowest requests across the whole deployment in the last 24 hours.", expect: { toolsAny: ["query_logs"], answerAll: ["opus"], answerAny: ["750[,.]?0{3}\\s*ms", "750(\\.0+)?\\s*s(ec|\\b)", "12\\.5\\s*min", "{{warp_slowest_id}}"] } },
       { id: "latency-providers", name: "Compares openai and anthropic latency", ask: "Compare latency between openai and anthropic this week.", expect: { toolsAny: ["query_metrics", "query_model_performance"], answerAll: ["openai", "anthropic"], answerAny: ["slower|faster|higher|lower"] } },
       { id: "latency-fastest-model", name: "Names a mini or haiku model as fastest", ask: "Which model responds fastest on average this week?", expect: { toolsAny: ["query_model_performance", "query_metrics"], answerAny: ["mini|haiku"] } },
       { id: "latency-trend", name: "Says whether latency got worse or better", ask: "Has latency gotten worse or better this week across the whole deployment?", expect: { toolsAny: ANY_DATA, answerAny: ["worse|better|increas|decreas|stable|flat|similar|unchanged|higher|lower|steady"] } },
@@ -210,7 +211,7 @@ const FOLDERS = [
     cases: [
       // query_logs rows already carry model, latency, tokens and cost, so the
       // details can come from the sorted listing without a drill-down call.
-      { id: "drill-slowest-today", name: "Opens the slowest request today", ask: "Show me the details of the slowest request today.", expect: { toolsAny: ["query_logs", ...DRILL_DOWN], answerAll: ["opus"], answerAny: ["45[,.]?0{3}\\s*ms", "45(\\.0+)?\\s*s(ec|\\b)", "{{warp_slowest_id}}"] } },
+      { id: "drill-slowest-today", name: "Opens the slowest request today", ask: "Show me the details of the slowest request today.", expect: { toolsAny: ["query_logs", ...DRILL_DOWN], answerAll: ["opus"], answerAny: ["750[,.]?0{3}\\s*ms", "750(\\.0+)?\\s*s(ec|\\b)", "12\\.5\\s*min", "{{warp_slowest_id}}"] } },
       { id: "drill-failed-openai", name: "Explains one failed openai request", ask: "Pick one of the failed openai requests from this week and explain exactly why it failed.", expect: { toolsAny: ["get_request_trace", "get_log_detail", "query_logs"], answerAll: ["openai|gpt"] } },
       { id: "drill-most-expensive", name: "Opens the most expensive request", ask: "Open the most expensive request from this week and tell me what happened.", expect: { toolsAny: ["query_logs"], answerAny: ["liabil|agreement|contract|indemnit|\\$2\\.", "{{warp_most_expensive_id}}"] } },
     ],
@@ -239,7 +240,7 @@ const FOLDERS = [
       { id: "chain-teams-platform", name: "Platform Engineering's spend", chain: "teams", chainStart: true, ask: "What did Platform Engineering spend this week?", expect: { argsMatch: [{ pattern: "team-platform|platform" }], answerAll: ["\\$"] } },
       { id: "chain-teams-all", name: "Widens to every team", chain: "teams", ask: "Actually, show me all teams, not just that one.", expect: { toolsAny: ["query_usage_by"], answerAll: ["Support", "Growth", "Platform Engineering"] } },
       { id: "chain-teams-top", name: "Picks the top-spending team", chain: "teams", ask: "Which one spent the most?", expect: { answerAll: ["Platform Engineering"] } },
-      { id: "chain-latency-slowest", name: "Slowest request today", chain: "latency", chainStart: true, ask: "Show me the slowest request today.", expect: { toolsAny: ["query_logs"], answerAny: ["45[,.]?0{3}\\s*ms", "45(\\.0+)?\\s*s(ec|\\b)", "{{warp_slowest_id}}"] } },
+      { id: "chain-latency-slowest", name: "Slowest request today", chain: "latency", chainStart: true, ask: "Show me the slowest request today.", expect: { toolsAny: ["query_logs"], answerAny: ["750[,.]?0{3}\\s*ms", "750(\\.0+)?\\s*s(ec|\\b)", "12\\.5\\s*min", "{{warp_slowest_id}}"] } },
       { id: "chain-latency-outlier", name: "Calls the slowest request an outlier", chain: "latency", ask: "Is that typical, or an outlier?", expect: { toolsAny: ANY_DATA, answerAny: ["outlier|unusual|atypical|not typical|far (above|slower)|much slower"] } },
       { id: "chain-latency-normal", name: "Gives normal latency for that model", chain: "latency", ask: "What's normal latency for that model?", expect: { toolsAny: ["query_model_performance", "query_metrics", "query_logs"], answerAll: ["opus"], answerAny: ["ms|second"] } },
     ],
