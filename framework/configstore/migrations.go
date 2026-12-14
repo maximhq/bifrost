@@ -19479,7 +19479,9 @@ func agentIdPClientIDColumnMigration(ctx context.Context, migrationName string, 
 }
 
 // migrationAddAgentIdPClientIDIndex builds the unique index on idp_client_id outside a
-// transaction, so Postgres builds it concurrently without blocking registration writes.
+// transaction, so Postgres can build it concurrently without blocking registration writes;
+// a small table gets a plain build under a bounded lock wait instead (see
+// ensureIndexConcurrently).
 func migrationAddAgentIdPClientIDIndex(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "add_agent_idp_client_id_index"
 	logger.Info("[configstore] starting migration %s", migrationName)
