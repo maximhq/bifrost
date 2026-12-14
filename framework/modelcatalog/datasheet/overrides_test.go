@@ -532,6 +532,26 @@ func TestPatchPricing_CostPerRequest(t *testing.T) {
 	assert.Equal(t, 0.02, *patched.CostPerRequest)
 }
 
+func TestPatchPricing_DeferredTierFields(t *testing.T) {
+	base := configstoreTables.TableModelPricing{Model: "gemini-3.1-pro-preview", Provider: "vertex", Mode: "chat"}
+	patched := patchPricing(base, Options{
+		InputCostPerTokenDeferred:                      bifrost.Ptr(0.000001),
+		OutputCostPerTokenDeferred:                     bifrost.Ptr(0.000006),
+		InputCostPerTokenAbove200kTokensDeferred:       bifrost.Ptr(0.000002),
+		OutputCostPerTokenAbove200kTokensDeferred:      bifrost.Ptr(0.000009),
+		CacheReadInputTokenCostDeferred:                bifrost.Ptr(0.0000001),
+		CacheReadInputTokenCostAbove200kTokensDeferred: bifrost.Ptr(0.0000002),
+	})
+	for name, got := range map[string]*float64{
+		"input": patched.InputCostPerTokenDeferred, "output": patched.OutputCostPerTokenDeferred,
+		"input_above_200k": patched.InputCostPerTokenAbove200kTokensDeferred, "output_above_200k": patched.OutputCostPerTokenAbove200kTokensDeferred,
+		"cache_read": patched.CacheReadInputTokenCostDeferred, "cache_read_above_200k": patched.CacheReadInputTokenCostAbove200kTokensDeferred,
+	} {
+		require.NotNil(t, got, name)
+	}
+	assert.Equal(t, 0.000009, *patched.OutputCostPerTokenAbove200kTokensDeferred)
+}
+
 func TestPatchPricing_CostPerRequestZero(t *testing.T) {
 	base := configstoreTables.TableModelPricing{
 		CostPerRequest: bifrost.Ptr(0.02),

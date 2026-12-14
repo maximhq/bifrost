@@ -628,6 +628,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_regional_processing_uplift_columns"}, run: migrationAddRegionalProcessingUpliftColumns},
 	{IDs: []string{"add_mcp_oauth_return_url_columns"}, run: migrationAddMCPOAuthReturnURLColumns},
 	{IDs: []string{"add_vertex_use_native_structured_output_column"}, run: migrationAddVertexUseNativeStructuredOutputColumn},
+	{IDs: []string{"add_deferred_tier_pricing_columns"}, run: migrationAddDeferredTierPricingColumns},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18436,6 +18437,49 @@ func migrationAddVertexUseNativeStructuredOutputColumn(ctx context.Context, db *
 	}})
 	if err := m.Migrate(); err != nil {
 		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddDeferredTierPricingColumns adds the Vertex deferred-tier rates.
+func migrationAddDeferredTierPricingColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_deferred_tier_pricing_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	columns := []string{
+		"input_cost_per_token_deferred",
+		"output_cost_per_token_deferred",
+		"input_cost_per_token_above_200k_tokens_deferred",
+		"output_cost_per_token_above_200k_tokens_deferred",
+		"cache_read_input_token_cost_deferred",
+		"cache_read_input_token_cost_above_200k_tokens_deferred",
+	}
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, field := range columns {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableModelPricing{}, field); err != nil {
+					return fmt.Errorf("failed to add column %s: %w", field, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			for _, field := range columns {
+				if err := dropColumnIfExists(tx, logger, &tables.TableModelPricing{}, field); err != nil {
+					return fmt.Errorf("failed to drop column %s: %w", field, err)
+				}
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while running deferred tier pricing columns migration: %s", err.Error())
 	}
 	return nil
 }

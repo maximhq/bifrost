@@ -2241,6 +2241,8 @@ func tierFromResponse(s *schemas.BifrostServiceTier, speed *string, inferenceGeo
 			tier.isPriority = true
 		case schemas.BifrostServiceTierFlex:
 			tier.isFlex = true
+		case schemas.BifrostServiceTierDeferred:
+			tier.isDeferred = true
 		case schemas.BifrostServiceTierUltrafast:
 			tier.isUltrafast = true
 		}
@@ -2302,6 +2304,14 @@ func tieredInputRate(pricing *configstoreTables.TableModelPricing, totalTokens i
 			return *pricing.InputCostPerTokenUltrafast
 		}
 	}
+	if tier.isDeferred {
+		if totalTokens > TokenTierAbove200K && pricing.InputCostPerTokenAbove200kTokensDeferred != nil {
+			return *pricing.InputCostPerTokenAbove200kTokensDeferred
+		}
+		if pricing.InputCostPerTokenDeferred != nil {
+			return *pricing.InputCostPerTokenDeferred
+		}
+	}
 	if tier.isFlex {
 		if totalTokens > TokenTierAbove272K && pricing.InputCostPerTokenFlexAbove272kTokens != nil {
 			return *pricing.InputCostPerTokenFlexAbove272kTokens
@@ -2359,6 +2369,14 @@ func tieredOutputRate(pricing *configstoreTables.TableModelPricing, totalTokens 
 		}
 		if pricing.OutputCostPerTokenUltrafast != nil {
 			return *pricing.OutputCostPerTokenUltrafast
+		}
+	}
+	if tier.isDeferred {
+		if totalTokens > TokenTierAbove200K && pricing.OutputCostPerTokenAbove200kTokensDeferred != nil {
+			return *pricing.OutputCostPerTokenAbove200kTokensDeferred
+		}
+		if pricing.OutputCostPerTokenDeferred != nil {
+			return *pricing.OutputCostPerTokenDeferred
 		}
 	}
 	if tier.isFlex {
@@ -2483,6 +2501,15 @@ func tieredCacheReadInputTokenRate(pricing *configstoreTables.TableModelPricing,
 		}
 		if pricing.CacheReadInputTokenCostUltrafast != nil {
 			return *pricing.CacheReadInputTokenCostUltrafast
+		}
+	}
+	// Deferred (Vertex) has its own >200k rate; with no deferred rate it bills at the standard rates below.
+	if tier.isDeferred {
+		if totalTokens > TokenTierAbove200K && pricing.CacheReadInputTokenCostAbove200kTokensDeferred != nil {
+			return *pricing.CacheReadInputTokenCostAbove200kTokensDeferred
+		}
+		if pricing.CacheReadInputTokenCostDeferred != nil {
+			return *pricing.CacheReadInputTokenCostDeferred
 		}
 	}
 	if tier.isFlex {

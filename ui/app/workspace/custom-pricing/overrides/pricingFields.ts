@@ -113,6 +113,18 @@ export const PRICING_FIELDS = [
 		requestTypeGroups: ["chat"],
 	},
 	{
+		key: "input_cost_per_token_deferred",
+		labelKey: "customPricing.fields.input_cost_per_token_deferred",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
+		key: "output_cost_per_token_deferred",
+		labelKey: "customPricing.fields.output_cost_per_token_deferred",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
 		key: "input_cost_per_token_decisions",
 		labelKey: "customPricing.fields.input_cost_per_token_decisions",
 		group: "chat",
@@ -181,6 +193,18 @@ export const PRICING_FIELDS = [
 	{
 		key: "output_cost_per_token_above_200k_tokens_priority",
 		labelKey: "customPricing.fields.output_cost_per_token_above_200k_tokens_priority",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
+		key: "input_cost_per_token_above_200k_tokens_deferred",
+		labelKey: "customPricing.fields.input_cost_per_token_above_200k_tokens_deferred",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
+		key: "output_cost_per_token_above_200k_tokens_deferred",
+		labelKey: "customPricing.fields.output_cost_per_token_above_200k_tokens_deferred",
 		group: "chat",
 		requestTypeGroups: ["chat"],
 	},
@@ -305,6 +329,12 @@ export const PRICING_FIELDS = [
 		requestTypeGroups: ["chat"],
 	},
 	{
+		key: "cache_read_input_token_cost_deferred",
+		labelKey: "customPricing.fields.cache_read_input_token_cost_deferred",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
 		key: "cache_creation_input_token_cost_fast",
 		labelKey: "customPricing.fields.cache_creation_input_token_cost_fast",
 		group: "chat",
@@ -373,6 +403,12 @@ export const PRICING_FIELDS = [
 	{
 		key: "cache_read_input_token_cost_above_200k_tokens_priority",
 		labelKey: "customPricing.fields.cache_read_input_token_cost_above_200k_tokens_priority",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
+		key: "cache_read_input_token_cost_above_200k_tokens_deferred",
+		labelKey: "customPricing.fields.cache_read_input_token_cost_above_200k_tokens_deferred",
 		group: "chat",
 		requestTypeGroups: ["chat"],
 	},
