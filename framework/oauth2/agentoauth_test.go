@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,6 +31,10 @@ type agentAuthServer struct {
 	registrations atomic.Int32
 	refreshes     atomic.Int32
 	issuer        string // the issuer the metadata names; the server URL when empty
+	// registering, when set, is signalled as each registration starts, and the
+	// response waits until registerGate is closed.
+	registering  chan struct{}
+	registerGate chan struct{}
 }
 
 func newAgentAuthServer(t *testing.T) *agentAuthServer {
@@ -54,7 +59,10 @@ func newAgentAuthServer(t *testing.T) *agentAuthServer {
 	mux.HandleFunc("/missing/metadata", http.NotFound)
 	mux.HandleFunc("/register", func(w http.ResponseWriter, _ *http.Request) {
 		n := as.registrations.Add(1)
-		time.Sleep(50 * time.Millisecond) // widen the window two preparations could overlap in
+		if as.registering != nil {
+			as.registering <- struct{}{}
+			<-as.registerGate
+		}
 		w.WriteHeader(http.StatusCreated)
 		json.NewEncoder(w).Encode(map[string]any{"client_id": fmt.Sprintf("registered-%d", n)})
 	})
@@ -86,13 +94,32 @@ func newAgentOAuthStore(t *testing.T) configstore.ConfigStore {
 	return store
 }
 
+// contendedLockStore reports, once, a refused attempt to take a lock whose
+// key contains key, so a test knows a second caller is waiting on it.
+type contendedLockStore struct {
+	configstore.ConfigStore
+	key       string
+	contended chan struct{}
+	once      sync.Once
+}
+
+func (s *contendedLockStore) TryAcquireLock(ctx context.Context, lock *tables.TableDistributedLock) (bool, error) {
+	acquired, err := s.ConfigStore.TryAcquireLock(ctx, lock)
+	if err == nil && !acquired && strings.Contains(lock.LockKey, s.key) {
+		s.once.Do(func() { close(s.contended) })
+	}
+	return acquired, err
+}
+
 // TestPrepareAgentOAuthClient_RegistersOncePerAgent pins that the first
 // sign-ins for an agent, racing on two nodes, register one client from the
 // entered metadata document and store it under the agent's derived ID, and
-// that later sign-ins reuse it.
+// that later sign-ins reuse it. The first registration is held open until the
+// other node has been refused the agent's client lock, so the two overlap.
 func TestPrepareAgentOAuthClient_RegistersOncePerAgent(t *testing.T) {
 	as := newAgentAuthServer(t)
-	store := newAgentOAuthStore(t)
+	as.registering, as.registerGate = make(chan struct{}, 2), make(chan struct{})
+	store := &contendedLockStore{ConfigStore: newAgentOAuthStore(t), key: agentClientLockPrefix + "github", contended: make(chan struct{})}
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
 	nodes := []*OAuth2Provider{newCachingProvider(t, store, logger), newCachingProvider(t, store, logger)}
 	spec := AgentOAuthClientSpec{MetadataURL: as.URL + "/.well-known/oauth-authorization-server", ClientName: "Bifrost Agent Gateway", RedirectURI: agentTestRedirect}
@@ -107,6 +134,13 @@ func TestPrepareAgentOAuthClient_RegistersOncePerAgent(t *testing.T) {
 			}
 		})
 	}
+	<-as.registering
+	select {
+	case <-store.contended:
+	case <-time.After(10 * time.Second):
+		t.Error("the second preparation never waited on the agent's client lock")
+	}
+	close(as.registerGate)
 	wg.Wait()
 
 	assert.Equal(t, int32(1), as.registrations.Load(), "one client per agent across nodes")
