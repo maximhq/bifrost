@@ -941,6 +941,21 @@ func TestValidateMCPClientConfig_STDIONeedsACommand(t *testing.T) {
 	}
 }
 
+// TestValidateMCPClientConfig_InheritableSettings pins that an unknown server_type_on_slug or
+// last_user_credential is refused.
+func TestValidateMCPClientConfig_InheritableSettings(t *testing.T) {
+	base := func() *schemas.MCPClientConfig {
+		return &schemas.MCPClientConfig{ID: "c", Name: "notes", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("http://localhost:3001/mcp")}
+	}
+	require.NoError(t, validateMCPClientConfig(base()))
+	slug := base()
+	slug.ServerTypeOnSlug = "on"
+	require.ErrorContains(t, validateMCPClientConfig(slug), `invalid server_type_on_slug "on"`)
+	credential := base()
+	credential.LastUserCredential = "on"
+	require.ErrorContains(t, validateMCPClientConfig(credential), `invalid last_user_credential "on"`)
+}
+
 // TestValidateMCPClientConfig_PerUserDiscovery pins where the flag is valid: on
 // a per-user auth type, which has a credential per caller to discover with,
 // and not on an openapi client, whose tools come from its document.

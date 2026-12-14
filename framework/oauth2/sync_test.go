@@ -49,6 +49,8 @@ type testConfigStore struct {
 	clientConfig *configstore.ClientConfig
 	mcpClients   map[string]*schemas.MCPClientConfig
 	locks        map[string]tables.TableDistributedLock
+
+	standInWrites int // SetOauthStandInToken calls
 }
 
 func newTestConfigStore() *testConfigStore {

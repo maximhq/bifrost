@@ -227,6 +227,8 @@ type TableMCPOauthToken struct {
 	ExpiresAt        *time.Time `gorm:"index" json:"expires_at,omitempty"`                        // Token expiration (nil means unknown/non-expiring)
 	Scopes           string     `gorm:"type:text" json:"scopes"`                                  // JSON array of granted scopes
 	LastRefreshedAt  *time.Time `gorm:"index" json:"last_refreshed_at,omitempty"`                 // Track when token was last refreshed
+	SignedInAt       *time.Time `gorm:"index" json:"signed_in_at,omitempty"`                      // When consent last completed for this row; unlike UpdatedAt, a refresh does not move it
+	StoodInAt        *time.Time `gorm:"index" json:"stood_in_at,omitempty"`                       // When this row last stood in for the client's dead admin credential on a tool-list refresh; NULL on every other row
 	EncryptionStatus string     `gorm:"type:varchar(20);default:'plain_text'" json:"-"`
 	CreatedAt        time.Time  `gorm:"index;not null" json:"created_at"`
 	UpdatedAt        time.Time  `gorm:"index;not null" json:"updated_at"`

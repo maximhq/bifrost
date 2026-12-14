@@ -635,6 +635,22 @@ func TestGenerateMCPClientHash_PerUserDiscovery(t *testing.T) {
 	assert.NotEqual(t, offHash, onHash, "flipping per_user_discovery must drift the hash")
 }
 
+// TestGenerateMCPClientHash_LastUserCredential: an inherited last_user_credential
+// leaves the hash as it was, and each override drifts it.
+func TestGenerateMCPClientHash_LastUserCredential(t *testing.T) {
+	hash := func(mode schemas.MCPLastUserCredential) string {
+		h, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "per_user_oauth", LastUserCredential: mode})
+		require.NoError(t, err)
+		return h
+	}
+	base, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "per_user_oauth"})
+	require.NoError(t, err)
+	assert.Equal(t, base, hash(schemas.MCPLastUserCredentialInherit), "inherit must not change an existing hash")
+	assert.NotEqual(t, base, hash(schemas.MCPLastUserCredentialEnabled))
+	assert.NotEqual(t, base, hash(schemas.MCPLastUserCredentialDisabled))
+	assert.NotEqual(t, hash(schemas.MCPLastUserCredentialEnabled), hash(schemas.MCPLastUserCredentialDisabled))
+}
+
 // TestGenerateMCPClientHash_CodeMode: is_code_mode_client false and an inherited server_type_on_slug leave
 // stored hashes as they were; turning code mode on, or overriding it on the slug, drifts the hash so a
 // config.json edit is synced.

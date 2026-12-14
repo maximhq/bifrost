@@ -261,6 +261,8 @@ var narrowedEnumPaths = map[string]struct {
 var wireRenamedEnumConsts = map[string]map[string]string{
 	// MCPServerTypeOnSlugInherit is "" in Go and storage, written as "inherit" (MCPServerTypeOnSlug.String).
 	"/properties/mcp/properties/client_configs/items/properties/server_type_on_slug": {"": "inherit"},
+	// MCPLastUserCredentialInherit is "" in Go and storage, written as "inherit" (MCPLastUserCredential.String).
+	"/properties/mcp/properties/client_configs/items/properties/last_user_credential": {"": "inherit"},
 }
 
 // opaqueLeafTypes are named Go types that have custom JSON marshalling and

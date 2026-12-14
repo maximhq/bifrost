@@ -243,7 +243,7 @@ The admin's one-time bootstrap token is not thrown away after verification: Bifr
 - **Proactively refreshed.** The background token refresh worker keeps it alive alongside shared-client tokens, so tool discovery keeps working without anyone logging in again.
 - **Invisible on the sessions page.** Admin credentials are excluded from [MCP Sessions](../sessions); they are managed from the server's view sheet and actions menu instead.
 
-If the admin credential permanently dies (refresh rejected, provider-side revocation, or a credential rotation), the server's state shows as **`needs_reauth`** in the servers table and on its view sheet. This is a display-level state: end-user credentials and tool calls keep working, only tool-list refresh pauses until an admin repairs it. Clients verified before Bifrost retained admin credentials have no admin row and simply stay healthy.
+If the admin credential permanently dies (refresh rejected, provider-side revocation, or a credential rotation), the server's state shows as **`needs_reauth`** in the servers table and on its view sheet. This is a display-level state: end-user credentials and tool calls keep working, only tool-list refresh pauses until an admin repairs it, unless a [user's sign-in is allowed to stand in](#keep-the-tool-list-refreshing-with-a-users-sign-in). Clients verified before Bifrost retained admin credentials have no admin row and simply stay healthy.
 
 To repair it, open the server's actions menu (**⋯**) in the MCP Server Catalog and choose **Refresh admin credential**: Bifrost redoes the admin consent flow, verifies the fresh token upstream, re-discovers tools, and installs the token as the new admin credential. If verification fails, the fresh token is revoked and the previous credential and tool set are left untouched, so the repair is safely retryable.
 
@@ -252,6 +252,111 @@ To repair it, open the server's actions menu (**⋯**) in the MCP Server Catalog
 </Frame>
 
 The same repair is scriptable via `POST /api/mcp/client/{id}/reauthorize` (`{id}` = MCP client ID). It runs a fresh admin consent flow against the client's stored OAuth config whether or not the current admin credential needs repair, and end-user tokens are untouched either way. The response is the standard `pending_oauth` payload (`authorize_url`, `status_url`, `complete_url`); complete it the same way as the [scriptable verification flow](#setup). A client still in its first sign-in gets `400` (use `initiate-verification` instead), and so does a client with Per-Caller Discovery on, which has no admin credential to refresh.
+
+### Keep the tool list refreshing with a user's sign-in
+
+By default, a server whose admin credential has died stops refreshing its tool list until an admin repairs it. With **Use last signed-in user's credential** on, Bifrost refreshes the tool list with the credential of the user who signed in to the server most recently instead, so nobody has to wait for an admin.
+
+Only the tool-list refresh changes. Tool calls still run under each caller's own token, and a caller who has not signed in is still asked to.
+
+What to expect while a user's sign-in is standing in:
+
+- **Everyone sees that user's tool list.** If their account can see fewer tools than the admin's could, the list shrinks for every caller; if it can see more, it grows. A caller whose own account cannot use a listed tool gets the upstream service's error when they call it.
+- **"Most recent" means the latest sign-in, not the latest use.** A user who signed in yesterday is picked over one who signed in last month, however often either has called tools since.
+- **An unusable sign-in is skipped.** An expired token is refreshed first. If that fails, Bifrost tries the sign-in before it, going back up to five.
+- **The admin credential always comes first.** Once an admin runs **Refresh admin credential**, the tool list is refreshed with the admin credential again.
+- **The server leaves `needs_reauth`** once a refresh has used a user's sign-in. Until then, and whenever no user's sign-in is usable, it shows `needs_reauth` as before.
+
+The setting exists in two places. The global one is the default, and each server either follows it or overrides it:
+
+| Server setting          | Result                                                    |
+| ----------------------- | --------------------------------------------------------- |
+| **Use global setting**  | Follows the global setting. This is the default.          |
+| **Enabled**             | On for this server, whatever the global setting is.       |
+| **Disabled**            | Off for this server, whatever the global setting is.      |
+
+<Tabs>
+<Tab title="Web UI">
+
+To set the default for every per-user OAuth server:
+
+1. Navigate to **MCP Gateway → MCP Settings** in the sidebar
+2. Turn on **Use last signed-in user's credential by default**
+3. Save
+
+To set it for one server:
+
+1. In the **MCP Server Catalog**, open the server's edit sheet
+2. On the **General** tab, choose a value for **Use last signed-in user's credential**
+3. Save
+
+<Frame>
+  <img src="/media/ui-mcp-last-user-credential-select.png" alt="MCP server edit sheet, General tab, with Use last signed-in user's credential set to Enabled" />
+</Frame>
+
+The same field is on the create form when the auth type is per-user OAuth.
+
+</Tab>
+<Tab title="API">
+
+Send `last_user_credential` when creating the server, or on its own to change an existing one. Fields left out of the body keep their values:
+
+```bash
+curl -X PUT http://localhost:8080/api/mcp/client/{id} \
+  -H "Content-Type: application/json" \
+  -d '{ "last_user_credential": "enabled" }'
+```
+
+Accepted values are `inherit`, `enabled` and `disabled`. `enabled` on a server that is not per-user OAuth is refused with `400`.
+
+The global default is the `mcp_last_user_credential` client setting, changed from **MCP Settings** or `config.json`.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "client": {
+    "mcp_last_user_credential": true
+  },
+  "mcp": {
+    "client_configs": [
+      {
+        "name": "notion",
+        "connection_type": "http",
+        "connection_string": "https://mcp.notion.com/mcp",
+        "auth_type": "per_user_oauth",
+        "oauth_config": {
+          "client_id": "your-client-id",
+          "scopes": ["read"]
+        },
+        "last_user_credential": "disabled",
+        "tools_to_execute": ["*"]
+      }
+    ]
+  }
+}
+```
+
+| Field                             | Type    | Required | Description                                                                                                  |
+| --------------------------------- | ------- | -------- | ------------------------------------------------------------------------------------------------------------ |
+| `client.mcp_last_user_credential` | boolean | No       | The default for servers that inherit it. Default `false`.                                                    |
+| `last_user_credential`            | string  | No       | `inherit`, `enabled` or `disabled`, per server. `enabled` is only for `per_user_oauth`. Default `inherit`.   |
+
+A server entry that leaves `last_user_credential` out inherits the global setting. An entry that enables it on another auth type is skipped at startup with an error in the log.
+
+</Tab>
+</Tabs>
+
+**Seeing whose sign-in is in use.** While a user's sign-in is standing in, the server's row in the MCP Server Catalog carries a marker next to its state, and the **Configuration** section of its view sheet shows **Tool list refreshed with** followed by the user or virtual key, when they signed in, and when their sign-in last refreshed the tool list. A sign-in made without a user or virtual key shows as **A session sign-in**.
+
+<Frame>
+  <img src="/media/ui-mcp-last-user-credential-in-use.png" alt="MCP server view sheet showing Tool list refreshed with a user's sign-in, with when they signed in and when it was last used" />
+</Frame>
+
+<Note>
+The setting has no effect on a server with [Per-Caller Discovery](../per-caller-discovery) on, which keeps no admin credential, and it is not offered for any other auth type.
+</Note>
 
 ### Periodic tool sync
 

@@ -2406,6 +2406,10 @@ func (signInCredStore) ForceRefresh(*schemas.BifrostContext, *schemas.MCPClientC
 func (signInCredStore) AdminConnectionHeaders(context.Context, *schemas.MCPClientConfig) (http.Header, error) {
 	return http.Header{}, nil
 }
+func (signInCredStore) TryAdminConnectionHeaders(_ context.Context, _ *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	_, err := try(http.Header{})
+	return err
+}
 
 // noCallerDiscoveries keeps no caller's discovery, so every caller is offered the connect tool.
 type noCallerDiscoveries struct{}

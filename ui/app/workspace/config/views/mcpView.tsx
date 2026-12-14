@@ -134,6 +134,7 @@ export default function MCPView() {
 			!codeModeLimitsEqual(localConfig.mcp_code_mode_limits, config.mcp_code_mode_limits) ||
 			localConfig.mcp_disable_auto_tool_inject !== (config.mcp_disable_auto_tool_inject ?? false) ||
 			localConfig.mcp_enable_temp_token_auth !== (config.mcp_enable_temp_token_auth ?? false) ||
+			(localConfig.mcp_last_user_credential ?? false) !== (config.mcp_last_user_credential ?? false) ||
 			!stringListEquals(localConfig.mcp_oauth_private_allowlist, config.mcp_oauth_private_allowlist) ||
 			!stringListEquals(localConfig.mcp_oauth_return_url_allowlist, config.mcp_oauth_return_url_allowlist) ||
 			clientURLChanged ||
@@ -225,6 +226,13 @@ export default function MCPView() {
 		setLocalConfig((prev) => ({
 			...prev,
 			mcp_enable_temp_token_auth: checked,
+		}));
+	}, []);
+
+	const handleLastUserCredentialChange = useCallback((checked: boolean) => {
+		setLocalConfig((prev) => ({
+			...prev,
+			mcp_last_user_credential: checked,
 		}));
 	}, []);
 
@@ -531,6 +539,23 @@ export default function MCPView() {
 						onCheckedChange={handleTempTokenAuthChange}
 						disabled={!hasSettingsUpdateAccess}
 						data-testid="mcp-enable-temp-token-auth-switch"
+					/>
+				</div>
+
+				{/* Last signed-in user's credential default */}
+				<div className="flex items-center justify-between space-x-2 rounded-sm border p-4">
+					<div className="space-y-0.5">
+						<label htmlFor="mcp-last-user-credential" className="text-sm font-medium">
+							{t("mcpSettings.lastUserCredential")}
+						</label>
+						<p className="text-muted-foreground text-sm">{t("mcpSettings.lastUserCredentialHelp")}</p>
+					</div>
+					<Switch
+						id="mcp-last-user-credential"
+						checked={localConfig.mcp_last_user_credential ?? false}
+						onCheckedChange={handleLastUserCredentialChange}
+						disabled={!hasSettingsUpdateAccess}
+						data-testid="mcp-last-user-credential-default-switch"
 					/>
 				</div>
 

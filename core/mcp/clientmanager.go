@@ -1675,11 +1675,22 @@ func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schema
 //     real tool call would (see each resolver's AdminConnectionHeaders —
 //     there is no separate "admin" concept for these types).
 func (m *MCPManager) performAdminToolDiscovery(ctx context.Context, config *schemas.MCPClientConfig, eachList time.Duration) (*schemas.MCPDiscovery, error) {
-	headers, err := m.credStore.AdminConnectionHeaders(ctx, config)
-	if err != nil {
+	// last_user_credential: a stand-in sign-in the MCP server rejects is followed by the one before it.
+	var discovery *schemas.MCPDiscovery
+	tried := false
+	err := m.credStore.TryAdminConnectionHeaders(ctx, config, func(headers http.Header) (bool, error) {
+		tried = true
+		var discErr error
+		discovery, discErr = m.discoverWithHeaders(ctx, config, headers, eachList)
+		return discErr != nil && isAuthFailureErrorText(discErr.Error()), discErr
+	})
+	if err != nil && !tried {
 		return nil, fmt.Errorf("failed to resolve admin credential: %w", err)
 	}
-	return m.discoverWithHeaders(ctx, config, headers, eachList)
+	if err != nil {
+		return nil, err
+	}
+	return discovery, nil
 }
 
 // discoverWithHeaders runs the one-shot connect-discover-close cycle with a
@@ -2318,6 +2329,15 @@ func (m *MCPManager) UpdateClient(id string, updatedConfig *schemas.MCPClientCon
 		if err := ValidatePerUserDiscovery(&schemas.MCPClientConfig{Name: updatedConfig.Name, AuthType: oldAuthType, ConnectionType: client.ExecutionConfig.ConnectionType, PerUserDiscovery: perUserDiscovery}); err != nil {
 			return fmt.Errorf("invalid MCP client configuration: %w", err)
 		}
+		if err := updatedConfig.ServerTypeOnSlug.Validate(); err != nil {
+			return fmt.Errorf("invalid MCP client configuration: %w", err)
+		}
+		if err := updatedConfig.LastUserCredential.Validate(); err != nil {
+			return fmt.Errorf("invalid MCP client configuration: %w", err)
+		}
+		if err := ValidateLastUserCredential(&schemas.MCPClientConfig{Name: updatedConfig.Name, AuthType: oldAuthType, LastUserCredential: updatedConfig.LastUserCredential}); err != nil {
+			return fmt.Errorf("invalid MCP client configuration: %w", err)
+		}
 		wasPerUserDiscovery := perUserDiscoveryOn(client.ExecutionConfig)
 		perUserDiscoveryChanged = wasPerUserDiscovery != (perUserDiscovery != nil && *perUserDiscovery)
 		pendingVerification := client.ExecutionConfig.PendingVerification
@@ -2385,6 +2405,7 @@ func (m *MCPManager) UpdateClient(id string, updatedConfig *schemas.MCPClientCon
 			Description:            updatedConfig.Description,
 			IsCodeModeClient:       updatedConfig.IsCodeModeClient,
 			ServerTypeOnSlug:       updatedConfig.ServerTypeOnSlug,
+			LastUserCredential:     updatedConfig.LastUserCredential,
 			Headers:                maps.Clone(updatedConfig.Headers),
 			ToolsToExecute:         slices.Clone(updatedConfig.ToolsToExecute),
 			ToolsToAutoExecute:     slices.Clone(updatedConfig.ToolsToAutoExecute),

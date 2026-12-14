@@ -138,6 +138,7 @@ type ClientConfig struct {
 	MCPServerMaxProtocolVersion             string                                `json:"mcp_server_max_protocol_version,omitempty"`     // Cap on the MCP protocol version Bifrost's /mcp serves ("" or "auto" = newest)
 	MCPDisableAutoToolInject                bool                                  `json:"mcp_disable_auto_tool_inject"`                  // When true, MCP tools are not injected into requests by default
 	MCPEnableTempTokenAuth                  bool                                  `json:"mcp_enable_temp_token_auth"`                    // When true, scoped temp tokens can authorize MCP per-user OAuth and per-user-headers auth pages. User-mode flows never mint regardless.
+	MCPLastUserCredential                   bool                                  `json:"mcp_last_user_credential"`                      // Default for per_user_oauth MCP clients' last_user_credential
 	HeaderFilterConfig                      *tables.GlobalHeaderFilterConfig      `json:"header_filter_config,omitempty"`                // Global header filtering configuration for x-bf-eh-* headers
 	AsyncJobResultTTL                       int                                   `json:"async_job_result_ttl"`                          // Default TTL for async job results in seconds (default: 3600 = 1 hour)
 	RequiredHeaders                         []string                              `json:"required_headers,omitempty"`                    // Headers that must be present on every request (case-insensitive)
@@ -351,6 +352,11 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 	// Only hash non-default value to avoid legacy config hash churn on upgrade.
 	if c.MCPEnableTempTokenAuth {
 		hash.Write([]byte("mcpEnableTempTokenAuth:true"))
+	}
+
+	// Only hash non-default value to avoid legacy config hash churn on upgrade.
+	if c.MCPLastUserCredential {
+		hash.Write([]byte("mcpLastUserCredential:true"))
 	}
 
 	// Only hash non-default value to avoid legacy config hash churn on upgrade.
@@ -2710,6 +2716,10 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 	// that time must keep matching a file that still omits the field.
 	if m.PerUserDiscovery != nil && *m.PerUserDiscovery {
 		hash.Write([]byte("per_user_discovery:true"))
+	}
+	// Inherit contributes nothing, so existing hashes are unchanged.
+	if m.LastUserCredential != schemas.MCPLastUserCredentialInherit {
+		hash.Write([]byte("last_user_credential:" + m.LastUserCredential.String()))
 	}
 
 	// will enable it in the future with a migration

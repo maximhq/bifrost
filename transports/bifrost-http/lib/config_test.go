@@ -25095,6 +25095,93 @@ func TestLoadMCPConfig_PerUserDiscoveryFollowsSourceOfTruth(t *testing.T) {
 	}
 }
 
+// TestLoadMCPConfig_LastUserCredential: the file's last_user_credential replaces
+// the stored one in both modes, an entry that omits it inherits the global
+// setting, and enabling it off per_user_oauth skips the entry.
+func TestLoadMCPConfig_LastUserCredential(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+
+	fileMCP := func(mode schemas.MCPLastUserCredential) *schemas.MCPConfig {
+		return &schemas.MCPConfig{ClientConfigs: []*schemas.MCPClientConfig{{
+			Name:               "notes",
+			ConnectionType:     schemas.MCPConnectionTypeHTTP,
+			ConnectionString:   schemas.NewSecretVar("http://localhost:3001/mcp"),
+			AuthType:           schemas.MCPAuthTypePerUserOauth,
+			ToolsToExecute:     schemas.WhiteList{"*"},
+			LastUserCredential: mode,
+		}}}
+	}
+
+	for _, sot := range []string{SourceOfTruthSplit, SourceOfTruthConfigJSON} {
+		for _, second := range []schemas.MCPLastUserCredential{schemas.MCPLastUserCredentialInherit, schemas.MCPLastUserCredentialDisabled, schemas.MCPLastUserCredentialEnabled} {
+			t.Run(sot+"/"+second.String(), func(t *testing.T) {
+				store := createTestSQLiteConfigStore(t, createTempDir(t))
+
+				first := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+				loadMCPConfig(ctx, first, &ConfigData{SourceOfTruth: sot, MCP: fileMCP(schemas.MCPLastUserCredentialEnabled)})
+				require.Len(t, first.MCPConfig.ClientConfigs, 1)
+				require.Equal(t, schemas.MCPLastUserCredentialEnabled, first.MCPConfig.ClientConfigs[0].LastUserCredential, "fixture check: the first boot enables it")
+
+				next := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+				loadMCPConfig(ctx, next, &ConfigData{SourceOfTruth: sot, MCP: fileMCP(second)})
+				require.Len(t, next.MCPConfig.ClientConfigs, 1)
+				runtime := next.MCPConfig.ClientConfigs[0]
+				assert.Equal(t, second, runtime.LastUserCredential, "runtime config")
+				stored, err := store.GetMCPClientConfigByID(ctx, runtime.ID)
+				require.NoError(t, err)
+				assert.Equal(t, second, stored.LastUserCredential, "stored config")
+			})
+		}
+	}
+
+	// Refused on an auth type other than per_user_oauth: the entry is skipped.
+	rejected := &Config{ConfigStore: createTestSQLiteConfigStore(t, createTempDir(t)), ClientConfig: &configstore.ClientConfig{}}
+	headers := fileMCP(schemas.MCPLastUserCredentialEnabled)
+	headers.ClientConfigs[0].AuthType = schemas.MCPAuthTypeHeaders
+	loadMCPConfig(ctx, rejected, &ConfigData{SourceOfTruth: SourceOfTruthConfigJSON, MCP: headers})
+	if rejected.MCPConfig != nil {
+		assert.Empty(t, rejected.MCPConfig.ClientConfigs, "a headers client enabling the setting must not be loaded")
+	}
+
+	// An unknown value of either inherit/enabled/disabled setting skips the entry.
+	for _, set := range []func(*schemas.MCPClientConfig){
+		func(c *schemas.MCPClientConfig) { c.LastUserCredential = "on" },
+		func(c *schemas.MCPClientConfig) { c.ServerTypeOnSlug = "on" },
+	} {
+		unknown := &Config{ConfigStore: createTestSQLiteConfigStore(t, createTempDir(t)), ClientConfig: &configstore.ClientConfig{}}
+		file := fileMCP(schemas.MCPLastUserCredentialInherit)
+		set(file.ClientConfigs[0])
+		loadMCPConfig(ctx, unknown, &ConfigData{SourceOfTruth: SourceOfTruthConfigJSON, MCP: file})
+		if unknown.MCPConfig != nil {
+			assert.Empty(t, unknown.MCPConfig.ClientConfigs, "a client with an unknown setting value must not be loaded")
+		}
+	}
+
+	// A stored client keeps its auth type, so a file that redeclares it as
+	// per_user_oauth cannot enable the setting on it.
+	for _, sot := range []string{SourceOfTruthSplit, SourceOfTruthConfigJSON} {
+		t.Run(sot+"/stored auth type refuses it", func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, createTempDir(t))
+			stored := fileMCP(schemas.MCPLastUserCredentialInherit)
+			stored.ClientConfigs[0].AuthType = schemas.MCPAuthTypeHeaders
+			first := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+			loadMCPConfig(ctx, first, &ConfigData{SourceOfTruth: sot, MCP: stored})
+			require.Len(t, first.MCPConfig.ClientConfigs, 1)
+
+			next := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+			loadMCPConfig(ctx, next, &ConfigData{SourceOfTruth: sot, MCP: fileMCP(schemas.MCPLastUserCredentialEnabled)})
+			require.Len(t, next.MCPConfig.ClientConfigs, 1)
+			runtime := next.MCPConfig.ClientConfigs[0]
+			assert.Equal(t, schemas.MCPAuthTypeHeaders, runtime.AuthType)
+			assert.Equal(t, schemas.MCPLastUserCredentialInherit, runtime.LastUserCredential, "runtime config")
+			kept, err := store.GetMCPClientConfigByID(ctx, runtime.ID)
+			require.NoError(t, err)
+			assert.Equal(t, schemas.MCPLastUserCredentialInherit, kept.LastUserCredential, "stored config")
+		})
+	}
+}
+
 // TestLoadMCPConfig_PerUserHeaderKeysAreLowercased: per_user_header_keys
 // declared with mixed case in config.json reach the runtime and the store
 // lowercase, on the boot that creates the client and on every boot after.
@@ -27882,6 +27969,25 @@ func TestUpdateMCPClient_UnsetPerUserDiscoveryKeepsStored(t *testing.T) {
 	assert.False(t, *got)
 }
 
+// TestUpdateMCPClient_LastUserCredential: an update replaces the management
+// copy's last_user_credential, and enabling it off per_user_oauth is refused.
+func TestUpdateMCPClient_LastUserCredential(t *testing.T) {
+	cfg, stored := newOpenAPIUpdateTestConfig(t, false)
+	for _, mode := range []schemas.MCPLastUserCredential{schemas.MCPLastUserCredentialDisabled, schemas.MCPLastUserCredentialInherit, schemas.MCPLastUserCredentialDisabled} {
+		update := *stored
+		update.LastUserCredential = mode
+		require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID, &update))
+		assert.Equal(t, mode, cfg.MCPConfig.ClientConfigs[0].LastUserCredential)
+	}
+
+	on := *stored
+	on.LastUserCredential = schemas.MCPLastUserCredentialEnabled
+	err := cfg.UpdateMCPClient(context.Background(), stored.ID, &on)
+	require.Error(t, err, "enabling it is refused on a client that is not per_user_oauth")
+	assert.Contains(t, err.Error(), "last_user_credential")
+	assert.Equal(t, schemas.MCPLastUserCredentialDisabled, cfg.MCPConfig.ClientConfigs[0].LastUserCredential, "a refused update leaves the management copy as it was")
+}
+
 // TestGetMCPClientOpenAPISpec_ReadsUnderLock: the stored document is copied out
 // under the MCP config lock, so a concurrent update that replaces the block
 // cannot race the read (run with -race).
@@ -27937,6 +28043,41 @@ func TestLoadClientConfigExplicitEmptySkillsURL(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, stored.SkillsExternalClientURL.GetValue())
 	require.Empty(t, start(`{"client":{"log_retention_days":7,"skills_external_client_url":""}}`).GetSkillsExternalClientURL())
+}
+
+// TestLoadClientConfigMCPLastUserCredential loads client.mcp_last_user_credential from config.json into the
+// runtime and the store, keeps a dashboard edit while the file is unchanged, and applies the file when it changes.
+func TestLoadClientConfigMCPLastUserCredential(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	ctx := context.Background()
+	start := func(raw string) bool {
+		t.Helper()
+		cfg := &Config{ConfigStore: store}
+		require.NoError(t, loadClientConfig(ctx, cfg, parseConfigData(t, raw)))
+		return cfg.ClientConfig.MCPLastUserCredential
+	}
+	stored := func() bool {
+		t.Helper()
+		clientConfig, err := store.GetClientConfig(ctx)
+		require.NoError(t, err)
+		return clientConfig.MCPLastUserCredential
+	}
+	require.False(t, start(`{"client":{"log_retention_days":7}}`), "off unless the file turns it on")
+	on := `{"client":{"log_retention_days":7,"mcp_last_user_credential":true}}`
+	require.True(t, start(on))
+	require.True(t, stored())
+
+	clientConfig, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	clientConfig.MCPLastUserCredential = false
+	require.NoError(t, store.UpdateClientConfig(ctx, clientConfig))
+	require.False(t, start(on), "an unchanged file keeps the dashboard's value")
+
+	clientConfig.MCPLastUserCredential = true
+	require.NoError(t, store.UpdateClientConfig(ctx, clientConfig))
+	require.False(t, start(`{"client":{"log_retention_days":7,"mcp_last_user_credential":false}}`), "a changed file is applied")
+	require.False(t, stored())
 }
 
 // TestLoadClientConfigMCPClientMetadataURL loads the hosted document URL from config.json into the store,

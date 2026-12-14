@@ -357,6 +357,7 @@ func (s *RDBConfigStore) UpdateClientConfig(ctx context.Context, config *ClientC
 		MCPServerMaxProtocolVersion:               config.MCPServerMaxProtocolVersion,
 		MCPDisableAutoToolInject:                  config.MCPDisableAutoToolInject,
 		MCPEnableTempTokenAuth:                    config.MCPEnableTempTokenAuth,
+		MCPLastUserCredential:                     config.MCPLastUserCredential,
 		AsyncJobResultTTL:                         config.AsyncJobResultTTL,
 		RequiredHeaders:                           config.RequiredHeaders,
 		LoggingHeaders:                            config.LoggingHeaders,
@@ -692,6 +693,7 @@ func (s *RDBConfigStore) GetClientConfig(ctx context.Context) (*ClientConfig, er
 		MCPServerMaxProtocolVersion:             dbConfig.MCPServerMaxProtocolVersion,
 		MCPDisableAutoToolInject:                dbConfig.MCPDisableAutoToolInject,
 		MCPEnableTempTokenAuth:                  dbConfig.MCPEnableTempTokenAuth,
+		MCPLastUserCredential:                   dbConfig.MCPLastUserCredential,
 		AsyncJobResultTTL:                       dbConfig.AsyncJobResultTTL,
 		RequiredHeaders:                         dbConfig.RequiredHeaders,
 		LoggingHeaders:                          dbConfig.LoggingHeaders,
@@ -1864,6 +1866,7 @@ func (s *RDBConfigStore) GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, 
 					EndpointSlug:           dbClient.EndpointSlug,
 					IsCodeModeClient:       dbClient.IsCodeModeClient,
 					ServerTypeOnSlug:       dbClient.ServerTypeOnSlug,
+					LastUserCredential:     dbClient.LastUserCredential,
 					ConnectionType:         schemas.MCPConnectionType(dbClient.ConnectionType),
 					ConnectionString:       dbClient.ConnectionString,
 					StdioConfig:            dbClient.StdioConfig,
@@ -1936,6 +1939,7 @@ func (s *RDBConfigStore) GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, 
 			EndpointSlug:           dbClient.EndpointSlug,
 			IsCodeModeClient:       dbClient.IsCodeModeClient,
 			ServerTypeOnSlug:       dbClient.ServerTypeOnSlug,
+			LastUserCredential:     dbClient.LastUserCredential,
 			ConnectionType:         schemas.MCPConnectionType(dbClient.ConnectionType),
 			ConnectionString:       dbClient.ConnectionString,
 			StdioConfig:            dbClient.StdioConfig,
@@ -2401,6 +2405,7 @@ func (s *RDBConfigStore) GetMCPClientConfigByID(ctx context.Context, id string) 
 		EndpointSlug:           dbClient.EndpointSlug,
 		IsCodeModeClient:       dbClient.IsCodeModeClient,
 		ServerTypeOnSlug:       dbClient.ServerTypeOnSlug,
+		LastUserCredential:     dbClient.LastUserCredential,
 		ConnectionType:         schemas.MCPConnectionType(dbClient.ConnectionType),
 		ConnectionString:       dbClient.ConnectionString,
 		StdioConfig:            dbClient.StdioConfig,
@@ -2606,6 +2611,7 @@ func (s *RDBConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig
 			EndpointSlug:           endpointSlug,
 			IsCodeModeClient:       clientConfigCopy.IsCodeModeClient,
 			ServerTypeOnSlug:       clientConfigCopy.ServerTypeOnSlug,
+			LastUserCredential:     clientConfigCopy.LastUserCredential,
 			ConnectionType:         string(clientConfigCopy.ConnectionType),
 			ConnectionString:       clientConfigCopy.ConnectionString,
 			StdioConfig:            clientConfigCopy.StdioConfig,
@@ -2841,6 +2847,7 @@ func (s *RDBConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, c
 			"description":                clientConfigCopy.Description,
 			"is_code_mode_client":        clientConfigCopy.IsCodeModeClient,
 			"server_type_on_slug":        clientConfigCopy.ServerTypeOnSlug,
+			"last_user_credential":       clientConfigCopy.LastUserCredential,
 			"tools_to_execute_json":      string(toolsToExecuteJSON),
 			"tools_to_auto_execute_json": string(toolsToAutoExecuteJSON),
 			"prompts_to_expose_json":     promptsToExposeJSON,
@@ -8466,6 +8473,72 @@ func (s *RDBConfigStore) GetAdminOauthTokenByMCPClientID(ctx context.Context, mc
 	return &token, nil
 }
 
+// GetLastSignedInOauthUserTokens returns up to limit active per-identity token
+// rows of an MCP client, most recent sign-in first. Rows from before
+// signed_in_at existed order by created_at.
+func (s *RDBConfigStore) GetLastSignedInOauthUserTokens(ctx context.Context, mcpClientID string, limit int) ([]tables.TableMCPOauthToken, error) {
+	if mcpClientID == "" || limit <= 0 {
+		return nil, nil
+	}
+	var tokens []tables.TableMCPOauthToken
+	if err := s.DB().WithContext(ctx).
+		Where("mcp_client_id = ? AND auth_mode IN ? AND status = ?", mcpClientID, perUserOauthAuthModes, "active").
+		Order("COALESCE(signed_in_at, created_at) DESC, id DESC").
+		Limit(limit).
+		Find(&tokens).Error; err != nil {
+		return nil, fmt.Errorf("failed to get last signed-in oauth user tokens: %w", err)
+	}
+	return tokens, nil
+}
+
+// SetOauthStandInToken records tokenID as the caller sign-in standing in for
+// the MCP client's dead admin credential, and clears the mark from the client's
+// other rows. An empty tokenID clears it from all of them.
+func (s *RDBConfigStore) SetOauthStandInToken(ctx context.Context, mcpClientID, tokenID string, at time.Time) error {
+	if mcpClientID == "" {
+		return nil
+	}
+	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// UpdateColumn: a stand-in mark is not an edit of the credential, so updated_at stays.
+		if err := tx.Model(&tables.TableMCPOauthToken{}).
+			Where("mcp_client_id = ? AND id <> ? AND stood_in_at IS NOT NULL", mcpClientID, tokenID).
+			UpdateColumn("stood_in_at", nil).Error; err != nil {
+			return fmt.Errorf("failed to clear the oauth stand-in token: %w", err)
+		}
+		if tokenID == "" {
+			return nil
+		}
+		if err := tx.Model(&tables.TableMCPOauthToken{}).
+			Where("mcp_client_id = ? AND id = ?", mcpClientID, tokenID).
+			UpdateColumn("stood_in_at", at).Error; err != nil {
+			return fmt.Errorf("failed to record the oauth stand-in token: %w", err)
+		}
+		return nil
+	})
+}
+
+// GetOauthStandInTokensByMCPClientIDs returns, for each of the given MCP
+// clients that has one, the active caller token row recorded as standing in
+// for its admin credential, with its virtual key preloaded for display.
+func (s *RDBConfigStore) GetOauthStandInTokensByMCPClientIDs(ctx context.Context, mcpClientIDs []string) (map[string]*tables.TableMCPOauthToken, error) {
+	result := make(map[string]*tables.TableMCPOauthToken, len(mcpClientIDs))
+	if len(mcpClientIDs) == 0 {
+		return result, nil
+	}
+	var tokens []tables.TableMCPOauthToken
+	if err := s.DB().WithContext(ctx).Preload("VirtualKey").
+		Where("mcp_client_id IN ? AND auth_mode IN ? AND status = ? AND stood_in_at IS NOT NULL", mcpClientIDs, perUserOauthAuthModes, "active").
+		Order("stood_in_at ASC").
+		Find(&tokens).Error; err != nil {
+		return nil, fmt.Errorf("failed to get oauth stand-in tokens: %w", err)
+	}
+	// Ascending, so the latest mark wins should two rows of a client carry one.
+	for i := range tokens {
+		result[tokens[i].MCPClientID] = &tokens[i]
+	}
+	return result, nil
+}
+
 // GetAdminOauthTokensByMCPClientIDs is GetAdminOauthTokenByMCPClientID's
 // batch counterpart, styled after GetOauthConfigsByIDs: one query resolving
 // the retained admin-mode token row for each of the given MCP client IDs,
@@ -8531,6 +8604,12 @@ func (s *RDBConfigStore) PromoteSharedOauthTokenToAdmin(ctx context.Context, oau
 		}
 		if shared.Status != "active" {
 			return fmt.Errorf("shared oauth token for config %s has status %q, expected 'active'", oauthConfigID, shared.Status)
+		}
+		// A fresh admin credential ends any caller sign-in's stand-in for it.
+		if err := tx.Model(&tables.TableMCPOauthToken{}).
+			Where("mcp_client_id = ? AND stood_in_at IS NOT NULL", mcpClientID).
+			UpdateColumn("stood_in_at", nil).Error; err != nil {
+			return fmt.Errorf("failed to clear the oauth stand-in token for MCP client %s: %w", mcpClientID, err)
 		}
 
 		var admin tables.TableMCPOauthToken
@@ -8673,12 +8752,18 @@ func (s *RDBConfigStore) CreateOauthToken(ctx context.Context, token *tables.Tab
 		// upsert, which always means new credentials replacing old).
 		now := time.Now()
 		token.LastRefreshedAt = &now
+		token.SignedInAt = &now
+		token.StoodInAt = existing.StoodInAt // a new sign-in on the binding keeps its stand-in mark
 		return txDB.Save(token).Error
 	}
 	if !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
 		return fmt.Errorf("failed to query oauth token: %w", lookupErr)
 	}
 
+	if token.SignedInAt == nil {
+		now := time.Now()
+		token.SignedInAt = &now
+	}
 	if err := txDB.Create(token).Error; err != nil {
 		return fmt.Errorf("failed to create oauth token: %w", err)
 	}

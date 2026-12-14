@@ -574,6 +574,9 @@ false
 {{- if hasKey .Values.bifrost.client "mcpEnableTempTokenAuth" }}
 {{- $_ := set $client "mcp_enable_temp_token_auth" .Values.bifrost.client.mcpEnableTempTokenAuth }}
 {{- end }}
+{{- if hasKey .Values.bifrost.client "mcpLastUserCredential" }}
+{{- $_ := set $client "mcp_last_user_credential" .Values.bifrost.client.mcpLastUserCredential }}
+{{- end }}
 {{- if .Values.bifrost.client.routingChainMaxDepth }}
 {{- $_ := set $client "routing_chain_max_depth" .Values.bifrost.client.routingChainMaxDepth }}
 {{- end }}
@@ -1801,6 +1804,9 @@ false
 {{- end }}
 {{- if $client.serverTypeOnSlug }}
 {{- $_ := set $cc "server_type_on_slug" $client.serverTypeOnSlug }}
+{{- end }}
+{{- if $client.lastUserCredential }}
+{{- $_ := set $cc "last_user_credential" $client.lastUserCredential }}
 {{- end }}
 {{- if $client.toolSyncInterval }}
 {{- $_ := set $cc "tool_sync_interval" $client.toolSyncInterval }}
@@ -3168,6 +3174,9 @@ Call this template at the beginning of deployment/stateful templates
 {{- end }}
 {{- if and (eq $ccAuth "aws_sigv4") (not (and $client.awsSigV4 $client.awsSigV4.region)) }}
 {{- fail (printf "ERROR: bifrost.mcp.clientConfigs[%d].awsSigV4.region is required for authType 'aws_sigv4' (client '%s')." $idx $client.name) }}
+{{- end }}
+{{- if and (eq (toString $client.lastUserCredential) "enabled") (ne $ccAuth "per_user_oauth") }}
+{{- fail (printf "ERROR: bifrost.mcp.clientConfigs[%d].lastUserCredential 'enabled' requires authType per_user_oauth (client '%s' has '%s')." $idx $client.name $ccAuth) }}
 {{- end }}
 {{- if $client.perUserDiscovery }}
 {{- if eq $client.connectionType "openapi" }}

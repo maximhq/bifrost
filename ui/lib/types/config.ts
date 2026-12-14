@@ -1013,6 +1013,7 @@ export interface CoreConfig {
 	bifrost_mcp_allow_writes?: boolean;
 	mcp_code_mode_limits?: MCPCodeModeLimits;
 	mcp_enable_temp_token_auth: boolean;
+	mcp_last_user_credential: boolean;
 	mcp_oauth_private_allowlist?: string[];
 	mcp_oauth_return_url_allowlist?: string[];
 	a2a_private_allowlist?: string[];
