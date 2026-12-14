@@ -17,6 +17,7 @@ import { getScopeLabel } from "@/lib/utils/labels";
 import { showLoadError } from "@/lib/utils/loadError";
 import { truncateCELExpression } from "@/lib/utils/routing";
 import { useDebouncedValue } from "@/hooks/useDebounce";
+import { useProviderIconKey } from "@/hooks/useProviderIconKey";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { ChevronLeft, ChevronRight, GitBranch, Plus, Search, Sparkles } from "lucide-react";
 import { Link } from "@tanstack/react-router";
@@ -100,6 +101,7 @@ const TIER_LABEL_KEYS = { SIMPLE: "tierSimple", MEDIUM: "tierMedium", COMPLEX: "
 function RouterTargets({ router }: { router: ModelRouter }) {
 	const { t } = useTranslation("models", { keyPrefix: "routing.modelRouters" });
 	const { t: tcpx } = useTranslation("models", { keyPrefix: "routing.complexityUi" });
+	const iconOf = useProviderIconKey();
 	const targets = router.targets ?? [];
 
 	if (isConditionalRouter(router)) {
@@ -109,7 +111,7 @@ function RouterTargets({ router }: { router: ModelRouter }) {
 		return (
 			<div className="flex min-w-0 flex-col gap-0.5" data-testid={`model-router-row-${router.id}-targets`}>
 				<div className="flex min-w-0 items-center gap-1.5">
-					{heaviest.provider && <TargetGlyph provider={heaviest.provider} />}
+					{heaviest.provider && <TargetGlyph iconKey={iconOf(heaviest.provider)} />}
 					<span className="truncate text-sm" title={name}>
 						{name}
 					</span>
@@ -144,7 +146,7 @@ function RouterTargets({ router }: { router: ModelRouter }) {
 							>
 								<span className="text-muted-foreground font-medium">{label.charAt(0)}</span>
 								{tierTargets.length > 0 ? (
-									<TargetGlyph provider={tierTargets[0].provider} />
+									<TargetGlyph iconKey={iconOf(tierTargets[0].provider)} />
 								) : (
 									<span className="text-muted-foreground">-</span>
 								)}
@@ -159,7 +161,7 @@ function RouterTargets({ router }: { router: ModelRouter }) {
 									const share = targetShare(target, tierTargets);
 									return (
 										<p key={index} className="flex items-center gap-1.5">
-											<TargetGlyph provider={target.provider} />
+											<TargetGlyph iconKey={iconOf(target.provider)} />
 											<span className="truncate">{targetName(target, t)}</span>
 											{tierTargets.length > 1 && share !== undefined && <span className="tabular-nums">{share}%</span>}
 										</p>
