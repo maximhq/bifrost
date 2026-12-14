@@ -6768,7 +6768,10 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 					}
 				}
 				queuePendingReasoning()
-				pendingToolCalls = append(pendingToolCalls, toolSearchBlocks...)
+				// A finished search that follows a client tool_use leaves that call
+				// in the middle of the turn. Anthropic then rejects the next user
+				// tool_result: the tool_use is not immediately before it (#10623).
+				pendingToolCalls = placeToolSearchBeforeClientToolUse(pendingToolCalls, toolSearchBlocks)
 				if toolSearchBlocks[0].ID != nil {
 					if currentToolCallIDs == nil {
 						currentToolCallIDs = make(map[string]bool)
@@ -9511,6 +9514,26 @@ func convertBifrostAdvisorCallToAnthropicBlocks(msg *schemas.ResponsesMessage) [
 	}
 
 	return []AnthropicContentBlock{serverToolUseBlock, resultBlock}
+}
+
+// placeToolSearchBeforeClientToolUse puts a finished tool search ahead of any
+// client tool_use already queued in this assistant turn, so the turn still ends
+// on the client call. A search that is already first is appended unchanged.
+func placeToolSearchBeforeClientToolUse(pending, search []AnthropicContentBlock) []AnthropicContentBlock {
+	idx := len(pending)
+	for i, block := range pending {
+		if block.Type == AnthropicContentBlockTypeToolUse {
+			idx = i
+			break
+		}
+	}
+	if idx == len(pending) {
+		return append(pending, search...)
+	}
+	out := make([]AnthropicContentBlock, 0, len(pending)+len(search))
+	out = append(out, pending[:idx]...)
+	out = append(out, search...)
+	return append(out, pending[idx:]...)
 }
 
 // convertBifrostToolSearchCallToAnthropicBlocks rebuilds the tool_search
