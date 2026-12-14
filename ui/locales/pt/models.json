@@ -446,6 +446,8 @@
 			"tokenPlaceholder": "dapi... ou env.DATABRICKS_TOKEN"
 		},
 		"custom": {
+			"supportsStructuredToolOutputs": "Imagens estruturadas das ferramentas",
+			"supportsStructuredToolOutputsHelp": "Manter imagens com URL nos resultados das ferramentas para provedores personalizados compatíveis com OpenAI",
 			"waitForUsage": "Esperar pelo chunk de utilização final?",
 			"waitForUsageHelp": "Continuar a ler após finish_reason para recolher o chunk de utilização final. Sem isto, o pedido regista zero tokens e zero custo"
 		},

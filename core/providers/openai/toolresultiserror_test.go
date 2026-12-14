@@ -56,6 +56,154 @@ func TestToolResultIsErrorStrippedFromOpenAIWire(t *testing.T) {
 	}
 }
 
+func TestToOpenAIChatRequest_CustomProviderCanKeepStructuredToolOutputMedia(t *testing.T) {
+	data := schemas.Ptr("data:image/png;base64,iVBORw0KGgo=")
+	request := structuredToolOutputChatRequest(data)
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeySupportsStructuredToolOutputs, true)
+	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
+
+	converted := ToOpenAIChatRequest(ctx, request)
+	if len(converted.Messages) != 1 {
+		t.Fatalf("opted-in tool image should stay in the tool message, got %d messages", len(converted.Messages))
+	}
+	if converted.Messages[0].Content == nil || len(converted.Messages[0].Content.ContentBlocks) != 1 {
+		t.Fatalf("structured tool output media should stay as a content block: %#v", converted.Messages[0].Content)
+	}
+	if converted.Messages[0].Content.ContentBlocks[0].Type != schemas.ChatContentBlockTypeImage {
+		t.Fatalf("expected image block to survive, got %q", converted.Messages[0].Content.ContentBlocks[0].Type)
+	}
+
+	wire, err := schemas.MarshalSorted(converted)
+	if err != nil {
+		t.Fatalf("marshal converted request: %v", err)
+	}
+	if !strings.Contains(string(wire), `"image_url"`) || !strings.Contains(string(wire), *data) {
+		t.Fatalf("serialized request must preserve the tool-result image block, got: %s", wire)
+	}
+}
+
+func TestToOpenAIChatRequest_StructuredToolOutputKeepsRefusalAsText(t *testing.T) {
+	data := "data:image/png;base64,iVBORw0KGgo="
+	request := structuredToolOutputChatRequest(&data)
+	refusal := schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeRefusal, Refusal: schemas.Ptr("not available")}
+	request.Input[0].Content.ContentBlocks = append([]schemas.ChatContentBlock{refusal}, request.Input[0].Content.ContentBlocks...)
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeySupportsStructuredToolOutputs, true)
+	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
+
+	converted := ToOpenAIChatRequest(ctx, request)
+	if len(converted.Messages) != 1 || converted.Messages[0].Content == nil {
+		t.Fatalf("expected one tool message, got %#v", converted.Messages)
+	}
+	blocks := converted.Messages[0].Content.ContentBlocks
+	if len(blocks) != 2 || blocks[0].Type != schemas.ChatContentBlockTypeText || blocks[0].Text == nil || *blocks[0].Text != "not available" {
+		t.Fatalf("refusal must become tool text, got %#v", blocks)
+	}
+	if blocks[1].Type != schemas.ChatContentBlockTypeImage || blocks[1].ImageURLStruct == nil || blocks[1].ImageURLStruct.URL != data {
+		t.Fatalf("tool image must keep its URL, got %#v", blocks[1])
+	}
+	wire, err := schemas.MarshalSorted(converted)
+	if err != nil {
+		t.Fatalf("marshal converted request: %v", err)
+	}
+	if strings.Contains(string(wire), `"type":"refusal"`) {
+		t.Fatalf("tool refusal must not reach the OpenAI wire: %s", wire)
+	}
+	if request.Input[0].Content.ContentBlocks[0].Type != schemas.ChatContentBlockTypeRefusal {
+		t.Fatal("conversion must not mutate the caller's refusal block")
+	}
+}
+
+func TestConvertBifrostMessagesToOpenAIMessages_ReplacesImagesWithoutURLWhenOptedIn(t *testing.T) {
+	imageURL := "https://example.com/image.png"
+	typ := schemas.ResponsesMessageTypeFunctionCallOutput
+	responsesMessage := schemas.ResponsesMessage{
+		Type: &typ,
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID: schemas.Ptr("call_1"),
+			Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{
+				{
+					Type:                                   schemas.ResponsesInputMessageContentBlockTypeImage,
+					FileID:                                 schemas.Ptr("file_image_1"),
+					ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{},
+				},
+				{
+					Type:                                   schemas.ResponsesInputMessageContentBlockTypeImage,
+					ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: &imageURL},
+				},
+			}},
+		},
+	}
+	chatMessages := schemas.ToChatMessages([]schemas.ResponsesMessage{responsesMessage}, nil)
+	converted := convertBifrostMessagesToOpenAIMessages(chatMessages, false, true)
+
+	if len(converted) != 1 || converted[0].Content == nil || len(converted[0].Content.ContentBlocks) != 2 {
+		t.Fatalf("expected one placeholder and one URL-backed image, got %#v", converted)
+	}
+	placeholder := converted[0].Content.ContentBlocks[0]
+	if placeholder.Type != schemas.ChatContentBlockTypeText || placeholder.Text == nil || !strings.Contains(*placeholder.Text, "image") {
+		t.Fatalf("file-ID-only image should become a text placeholder, got %#v", placeholder)
+	}
+	image := converted[0].Content.ContentBlocks[1]
+	if image.Type != schemas.ChatContentBlockTypeImage || image.ImageURLStruct == nil || image.ImageURLStruct.URL != imageURL {
+		t.Fatalf("URL-backed image should be preserved, got %#v", image)
+	}
+}
+
+func TestToOpenAIChatRequest_CustomProviderDefaultsToFlattenedToolOutputMedia(t *testing.T) {
+	data := schemas.Ptr("data:image/png;base64,iVBORw0KGgo=")
+	request := structuredToolOutputChatRequest(data)
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+
+	converted := ToOpenAIChatRequest(ctx, request)
+	if converted.Messages[0].Content == nil || converted.Messages[0].Content.ContentStr == nil {
+		t.Fatalf("tool output media should be flattened to the default text placeholder: %#v", converted.Messages[0].Content)
+	}
+	if !strings.Contains(*converted.Messages[0].Content.ContentStr, "image/png") {
+		t.Fatalf("expected image placeholder in flattened tool output, got %q", *converted.Messages[0].Content.ContentStr)
+	}
+	if strings.Contains(*converted.Messages[0].Content.ContentStr, *data) {
+		t.Fatal("flattened tool output must not include the image data URL")
+	}
+}
+
+func structuredToolOutputChatRequest(data *string) *schemas.BifrostChatRequest {
+	return &schemas.BifrostChatRequest{
+		Provider: schemas.ModelProvider("my_custom_provider"),
+		Model:    "vision-model",
+		Input: []schemas.ChatMessage{{
+			Role: schemas.ChatMessageRoleTool,
+			Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{
+				Type:           schemas.ChatContentBlockTypeImage,
+				ImageURLStruct: &schemas.ChatInputImage{URL: *data},
+			}}},
+		}},
+	}
+}
+
+func BenchmarkToOpenAIChatRequest_StructuredToolOutput(b *testing.B) {
+	for _, enabled := range []bool{false, true} {
+		name := "default"
+		if enabled {
+			name = "opted_in"
+		}
+		b.Run(name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+			if enabled {
+				ctx.SetValue(schemas.BifrostContextKeySupportsStructuredToolOutputs, true)
+			}
+			request := structuredToolOutputChatRequest(schemas.Ptr("data:image/png;base64,iVBORw0KGgo="))
+			b.ReportAllocs()
+			for b.Loop() {
+				if converted := ToOpenAIChatRequest(ctx, request); converted == nil {
+					b.Fatal("nil OpenAI request")
+				}
+			}
+		})
+	}
+}
+
 // TestToolResultIsErrorSurvivesAnthropicToOpenAIResponsesRoundTrip walks a
 // tool_result flagged is_error through the whole /anthropic/v1/messages ->
 // /v1/responses path. The Anthropic converter carries the flag as
@@ -153,7 +301,7 @@ func TestToolResultMediaFlattenedOnOpenAIWire(t *testing.T) {
 	}}
 	for name, converted := range map[string][]OpenAIMessage{
 		"exported":       ConvertBifrostMessagesToOpenAIMessages(input),
-		"hoist disabled": convertBifrostMessagesToOpenAIMessages(input, false),
+		"hoist disabled": convertBifrostMessagesToOpenAIMessages(input, false, false),
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Len(t, converted, 1, "no user turn may be added")
@@ -276,7 +424,7 @@ func TestToolResultImagesHoistedOnOpenAIWire(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			before, err := schemas.MarshalSorted(tt.input)
 			require.NoError(t, err)
-			converted := convertBifrostMessagesToOpenAIMessages(tt.input, true)
+			converted := convertBifrostMessagesToOpenAIMessages(tt.input, true, false)
 			wire, err := schemas.MarshalSorted(converted)
 			require.NoError(t, err)
 			var messages []OpenAIMessage
@@ -329,11 +477,11 @@ func TestToolResultImagesHoistedOnOpenAIWire(t *testing.T) {
 			after, err := schemas.MarshalSorted(tt.input)
 			require.NoError(t, err)
 			require.Equal(t, string(before), string(after), "caller input was mutated")
-			repeated, err := schemas.MarshalSorted(convertBifrostMessagesToOpenAIMessages(tt.input, true))
+			repeated, err := schemas.MarshalSorted(convertBifrostMessagesToOpenAIMessages(tt.input, true, false))
 			require.NoError(t, err)
 			require.Equal(t, string(wire), string(repeated), "serialization must be deterministic")
 			if len(tt.wantImages) > 0 {
-				roundTrip, err := schemas.MarshalSorted(convertBifrostMessagesToOpenAIMessages(ConvertOpenAIMessagesToBifrostMessages(messages), true))
+				roundTrip, err := schemas.MarshalSorted(convertBifrostMessagesToOpenAIMessages(ConvertOpenAIMessagesToBifrostMessages(messages), true, false))
 				require.NoError(t, err)
 				require.Equal(t, string(wire), string(roundTrip), "already hoisted images must not be duplicated")
 			}
@@ -341,16 +489,20 @@ func TestToolResultImagesHoistedOnOpenAIWire(t *testing.T) {
 	}
 }
 
-func TestHoistedToolImagesStripProviderMetadata(t *testing.T) {
+func TestToolImagesStripProviderMetadata(t *testing.T) {
 	const imageURL = "data:image/png;base64,iVBORw0KGgo="
 	for _, tt := range []struct {
-		name  string
-		guard bool
-		cache bool
+		name       string
+		guard      bool
+		cache      bool
+		structured bool
 	}{
-		{"guard content", true, false},
-		{"cache point", false, true},
-		{"both", true, true},
+		{"hoisted guard content", true, false, false},
+		{"hoisted cache point", false, true, false},
+		{"hoisted both", true, true, false},
+		{"structured guard content", true, false, true},
+		{"structured cache point", false, true, true},
+		{"structured both", true, true, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			image := schemas.ChatContentBlock{
@@ -374,6 +526,9 @@ func TestHoistedToolImagesStripProviderMetadata(t *testing.T) {
 			before, err := schemas.MarshalSorted(req)
 			require.NoError(t, err)
 			ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+			if tt.structured {
+				ctx.SetValue(schemas.BifrostContextKeySupportsStructuredToolOutputs, true)
+			}
 			wire, err := ToOpenAIChatRequest(ctx, req).MarshalJSON()
 			require.NoError(t, err)
 			require.Contains(t, string(wire), imageURL)

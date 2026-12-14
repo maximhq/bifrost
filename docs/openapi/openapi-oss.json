@@ -119964,6 +119964,10 @@
                 "type": "boolean",
                 "description": "With does_not_send_done_marker, keep reading past finish_reason so the trailing usage-only chunk is not dropped. A silent upstream then ends the stream on network_config.stream_idle_timeout_in_seconds."
               },
+              "supports_structured_tool_outputs": {
+                "type": "boolean",
+                "description": "Whether the custom provider accepts image blocks with nonempty URLs in chat tool results. Audio and file blocks remain text placeholders. When omitted or disabled, vision models receive tool images in a following user message and text-only models receive placeholders."
+              },
               "base_provider_type": {
                 "$ref": "#/components/schemas/ModelProvider"
               },
@@ -120497,6 +120501,10 @@
                 "type": "boolean",
                 "description": "With does_not_send_done_marker, keep reading past finish_reason so the trailing usage-only chunk is not dropped. A silent upstream then ends the stream on network_config.stream_idle_timeout_in_seconds."
               },
+              "supports_structured_tool_outputs": {
+                "type": "boolean",
+                "description": "Whether the custom provider accepts image blocks with nonempty URLs in chat tool results. Audio and file blocks remain text placeholders. When omitted or disabled, vision models receive tool images in a following user message and text-only models receive placeholders."
+              },
               "base_provider_type": {
                 "$ref": "#/components/schemas/ModelProvider"
               },
@@ -121000,6 +121008,10 @@
                   "wait_for_usage": {
                     "type": "boolean",
                     "description": "With does_not_send_done_marker, keep reading past finish_reason so the trailing usage-only chunk is not dropped. A silent upstream then ends the stream on network_config.stream_idle_timeout_in_seconds."
+                  },
+                  "supports_structured_tool_outputs": {
+                    "type": "boolean",
+                    "description": "Whether the custom provider accepts image blocks with nonempty URLs in chat tool results. Audio and file blocks remain text placeholders. When omitted or disabled, vision models receive tool images in a following user message and text-only models receive placeholders."
                   },
                   "base_provider_type": {
                     "$ref": "#/components/schemas/ModelProvider"

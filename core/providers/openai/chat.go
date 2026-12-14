@@ -53,9 +53,13 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
 	caps := schemas.ResolveModelCaps(schemas.ResolveBaseProvider(ctx, bifrostReq.Provider), capModel)
 
+	supportsStructuredToolOutputs := false
+	if ctx != nil {
+		supportsStructuredToolOutputs, _ = ctx.Value(schemas.BifrostContextKeySupportsStructuredToolOutputs).(bool)
+	}
 	openaiReq := &OpenAIChatRequest{
 		Model:    bifrostReq.Model,
-		Messages: convertBifrostMessagesToOpenAIMessages(bifrostReq.Input, chatToolImagesSupported(ctx, caps, bifrostReq.Provider)),
+		Messages: convertBifrostMessagesToOpenAIMessages(bifrostReq.Input, !supportsStructuredToolOutputs && chatToolImagesSupported(ctx, caps, bifrostReq.Provider), supportsStructuredToolOutputs),
 		Provider: bifrostReq.Provider,
 	}
 

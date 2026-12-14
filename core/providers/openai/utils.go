@@ -337,21 +337,21 @@ func ConvertOpenAIMessagesToBifrostMessages(messages []OpenAIMessage) []schemas.
 // instead when the destination model accepts images.
 // The caller's messages are never mutated: shared pointers are cloned before edit.
 func ConvertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage) []OpenAIMessage {
-	return convertBifrostMessagesToOpenAIMessages(messages, false)
+	return convertBifrostMessagesToOpenAIMessages(messages, false, false)
 }
 
 // convertBifrostMessagesToOpenAIMessages is ConvertBifrostMessagesToOpenAIMessages
-// with hoistToolImages choosing what happens to a tool's images. When it is
-// true they move into user content after the run of tool results; when false
-// they become placeholders, because a model without image input rejects an
-// image_url part outright and the placeholder keeps the request valid.
-func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hoistToolImages bool) []OpenAIMessage {
+// with separate options to hoist URL-backed images for vision models or keep
+// them in tool results for a custom provider that explicitly accepts them.
+func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hoistToolImages, supportsStructuredToolOutputs bool) []OpenAIMessage {
 	hasToolImages := false
 	keepToolImage := func(block schemas.ChatContentBlock) bool {
-		if !hoistToolImages || !schemas.IsImageBlock(block) || block.ImageURLStruct.URL == "" {
+		if (!hoistToolImages && !supportsStructuredToolOutputs) || !schemas.IsImageBlock(block) || block.ImageURLStruct == nil || block.ImageURLStruct.URL == "" {
 			return false
 		}
-		hasToolImages = true
+		if hoistToolImages {
+			hasToolImages = true
+		}
 		return true
 	}
 	openaiMessages := make([]OpenAIMessage, len(messages))
@@ -362,10 +362,41 @@ func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hois
 			Content:         message.Content,
 			ChatToolMessage: message.ChatToolMessage,
 		}
-		// Preserve portable images until they can be moved after all tool results.
-		// Other media still becomes a text placeholder.
+		// Keep portable images for the selected destination; other media becomes a placeholder.
 		if message.Role == schemas.ChatMessageRoleTool {
 			openaiMessages[i].Content = schemas.FlattenToolResultMedia(message.Content, keepToolImage)
+			if supportsStructuredToolOutputs && openaiMessages[i].Content != nil {
+				content := openaiMessages[i].Content
+				cloned := false
+				for j, block := range content.ContentBlocks {
+					isRefusal := block.Type == schemas.ChatContentBlockTypeRefusal
+					isImageWithProviderFields := block.Type == schemas.ChatContentBlockTypeImage && (block.CachePoint != nil || block.GuardContent != nil)
+					if !isRefusal && !isImageWithProviderFields {
+						continue
+					}
+					if !cloned {
+						copyContent := *content
+						copyContent.ContentBlocks = slices.Clone(content.ContentBlocks)
+						content = &copyContent
+						openaiMessages[i].Content = content
+						cloned = true
+					}
+					if isRefusal {
+						block.Type = schemas.ChatContentBlockTypeText
+						if block.Text == nil {
+							block.Text = block.Refusal
+						}
+						if block.Text == nil {
+							block.Text = schemas.Ptr("")
+						}
+						block.Refusal = nil
+					} else {
+						block.CachePoint = nil
+						block.GuardContent = nil
+					}
+					content.ContentBlocks[j] = block
+				}
+			}
 		}
 		// Strip provider reasoning signatures (e.g. Gemini thoughtSignatures embedded in
 		// call_id as "<baseID>_ts_<sig>") from the tool result's tool_call_id, but only when it
