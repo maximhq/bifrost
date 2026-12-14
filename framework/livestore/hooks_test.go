@@ -506,7 +506,9 @@ func TestStoreChangesFromInsideAHookReturnErrInSubscriber(t *testing.T) {
 		}
 		_, _, got["Load"] = f.items.Load(ctx, "i9")
 		_, got["NewTable"] = f.s.NewTable[string, int](ctx, "from-hook")
-		_, got["NewCache"] = f.s.NewCache[int](ctx, "from-hook-cache")
+		_, got["NewCache"] = f.s.NewCache[int, int](ctx, "from-hook-cache",
+			func(int) string { return "k" },
+			func(context.Context, int) (int, string, error) { return 0, "", nil })
 		mu.Lock()
 		errs[hook] = got
 		mu.Unlock()
