@@ -55,6 +55,9 @@ const KindRelay Kind = "relay"
 // KindRelayRoute names the relay route collection, whose records are children of relays.
 const KindRelayRoute Kind = "relay_route"
 
+// KindPlugin names the plugin collection, keyed by plugin name.
+const KindPlugin Kind = "plugin"
+
 // KindModelRouter names the model router collection.
 const KindModelRouter Kind = "model_router"
 
@@ -103,7 +106,8 @@ type Collections struct {
 	ModelConfigs       *Collection[registry.ModelConfig]
 	VirtualMCPs        *Collection[registry.VirtualMCP]
 	Agents             *Collection[registry.Agent]
-	Relays             *Collection[registry.Relay] // every relay by name, its secrets decrypted
+	Relays             *Collection[registry.Relay]  // every relay by name, its secrets decrypted
+	Plugins            *Collection[registry.Plugin] // every saved plugin by name, its config decrypted
 	ModelRouters       *Collection[registry.ModelRouter]
 	// Folders holds every prompt folder; removing one removes the prompts in it.
 	Folders *Collection[registry.Folder]
@@ -131,7 +135,7 @@ type Collections struct {
 // loads from config.json.
 func (c *Collections) FileRecords(fc *registry.FileRecords) []Record {
 	recs := make([]Record, 0, len(fc.Providers)+len(fc.ProviderKeys)+len(fc.VirtualKeys)+len(fc.Teams)+
-		len(fc.Customers)+len(fc.Budgets)+len(fc.RateLimits)+len(fc.ModelConfigs)+len(fc.PricingOverrides))
+		len(fc.Customers)+len(fc.Budgets)+len(fc.RateLimits)+len(fc.ModelConfigs)+len(fc.PricingOverrides)+len(fc.Plugins))
 	for _, p := range fc.Providers {
 		recs = append(recs, Rec(c.Providers, p))
 	}
@@ -158,6 +162,9 @@ func (c *Collections) FileRecords(fc *registry.FileRecords) []Record {
 	}
 	for _, o := range fc.PricingOverrides {
 		recs = append(recs, Rec(c.PricingOverrides, o))
+	}
+	for _, p := range fc.Plugins {
+		recs = append(recs, Rec(c.Plugins, p))
 	}
 	return recs
 }
@@ -362,6 +369,13 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		Page: registry.RelayRoutesPage,
 		ByID: registry.RelayRoutesByID,
 	}, ChildOf(KindRelay, registry.RelayRouteRelay, registry.RelayRoutesByRelays, Cascade)); err != nil {
+		return nil, err
+	}
+	if c.Plugins, err = s.Register(KindPlugin, nil, Loader[registry.Plugin]{
+		ID:   registry.PluginName,
+		Page: registry.PluginsPage,
+		ByID: registry.PluginsByName,
+	}); err != nil {
 		return nil, err
 	}
 	if c.ModelRouters, err = s.Register(KindModelRouter, nil, Loader[registry.ModelRouter]{

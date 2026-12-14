@@ -1788,7 +1788,12 @@ components:
         example `Team updated in database but failed to reload in-memory state`. The saved
         change is kept, not rolled back. Until it is applied, the gateway can keep serving the
         previous state of what the change touched; saving the affected record again, or
-        restarting Bifrost, applies it.
+        restarting Bifrost, applies it. A configuration the gateway itself refuses to build (a
+        plugin whose configuration does not load, such as a semantic cache whose dimension does
+        not match its namespace, or a relay endpoint that does not compile) keeps failing the
+        same way on a restart, until it is changed. A plugin that did not load because something
+        it depends on could not be reached (its vector store, for example) loads on a restart
+        once that is reachable again.
       content:
         application/json:
           schema:

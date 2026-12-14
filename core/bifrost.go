@@ -5264,25 +5264,22 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 // It initializes the request queue and starts worker goroutines for processing requests.
 // Note: This function assumes the caller has already acquired the appropriate mutex for the provider.
 func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, config *schemas.ProviderConfig) error {
+	// The instance is built before the queue is stored, so a provider that cannot be built leaves no
+	// queue behind for a request to wait on with no worker reading it.
+	provider, err := bifrost.createBaseProvider(providerKey, config)
+	if err != nil {
+		return fmt.Errorf("failed to create provider for the given key: %v", err)
+	}
+
 	// Create ProviderQueue with lifecycle management
 	pq := &ProviderQueue{
 		queue:      make(chan *ChannelMessage, config.ConcurrencyAndBufferSize.BufferSize),
 		done:       make(chan struct{}),
 		signalOnce: sync.Once{},
 	}
-
+	currentWaitGroup := &sync.WaitGroup{}
 	bifrost.requestQueues.Store(providerKey, pq)
-
-	// Start specified number of workers
-	bifrost.waitGroups.Store(providerKey, &sync.WaitGroup{})
-
-	provider, err := bifrost.createBaseProvider(providerKey, config)
-	if err != nil {
-		return fmt.Errorf("failed to create provider for the given key: %v", err)
-	}
-
-	waitGroupValue, _ := bifrost.waitGroups.Load(providerKey)
-	currentWaitGroup := waitGroupValue.(*sync.WaitGroup)
+	bifrost.waitGroups.Store(providerKey, currentWaitGroup)
 
 	// Atomically append provider to the providers slice
 	for {
@@ -11412,7 +11409,8 @@ func (bifrost *Bifrost) RemoveRelay(name string) error {
 
 // ReloadRelays rebuilds every relay from the account, replacing the whole set; a relay without a
 // proxy of its own resolves the inherited global proxy again, so it runs after that proxy changes. A
-// relay that does not compile is left out and reported; the rest are served.
+// relay that does not compile is reported and keeps the endpoint built before, if any; the rest are
+// served.
 func (bifrost *Bifrost) ReloadRelays() error {
 	if bifrost.relayManager == nil {
 		return errRelaysNotConfigured

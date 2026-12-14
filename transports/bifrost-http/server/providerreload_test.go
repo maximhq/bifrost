@@ -153,19 +153,34 @@ func TestProviderAndKeyReloadsRearmTheComplexityClassifier(t *testing.T) {
 	require.Equal(t, []schemas.ModelProvider{reloadTestProvider, reloadTestProvider, reloadTestProvider, reloadTestProvider, reloadTestProvider}, recorder.rearmed)
 }
 
-// TestReloadProviderRebuildsAnEditedProvider checks the provider reload rebuilds an edited
-// provider's instance, so a rebuild the runtime refuses is reported as saved but not applied,
-// while an added provider is left to be prepared on its first request.
-func TestReloadProviderRebuildsAnEditedProvider(t *testing.T) {
+// TestReloadProviderBuildsAnAddedOrEditedProvider checks the provider reload builds the provider's
+// instance whether the write added or edited it, and answers an instance the client cannot build as
+// not applied, which is saved but not applied, with the record in memory.
+func TestReloadProviderBuildsAnAddedOrEditedProvider(t *testing.T) {
 	ctx := context.Background()
 	server := newReloadProviderServer(t, catalogForTest(t, nil), reloadTestProvider, nil, true)
-	// A client that is shutting down refuses every rebuild.
-	server.Client.Shutdown()
+	require.NoError(t, server.Client.RemoveProvider(reloadTestProvider))
 
-	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider, true), "an added provider is not rebuilt")
+	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider, true))
+	require.Contains(t, runningProviders(t, server), reloadTestProvider, "an added provider is built at once")
+
+	// A client that is shutting down refuses every build.
+	server.Client.Shutdown()
 	err := server.ReloadProvider(ctx, reloadTestProvider, false)
-	require.Error(t, err)
-	require.True(t, lib.IsSavedNotApplied(err), "a refused rebuild is saved but not applied: %v", err)
+	require.True(t, lib.IsNotApplied(err), "a refused build is not applied: %v", err)
+	require.True(t, lib.IsSavedNotApplied(err), "the route answers it as saved but not applied: %v", err)
+	require.Contains(t, err.Error(), "shutting down")
+	require.True(t, server.Config.IsProviderConfigured(reloadTestProvider), "memory holds the write")
+}
+
+// runningProviders lists the providers the client runs an instance of, without preparing any.
+func runningProviders(t *testing.T, server *BifrostHTTPServer) []schemas.ModelProvider {
+	t.Helper()
+	running, err := server.Client.GetConfiguredProviders()
+	if err != nil {
+		return nil
+	}
+	return running
 }
 
 // TestReloadProviderStopsAProviderWhoseRowIsGone checks that a reload whose refresh finds the

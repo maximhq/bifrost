@@ -291,6 +291,29 @@ reviews:
         telemetry. Each one is listed in tests/managersplit/allowlist.txt with its reason, and
         TestRepositoryKeepsHandlersAndManagersApart fails on a crossing the allowlist does not name; ask for the move or
         the entry.
+    - path: "{core,transports/bifrost-http/handlers,transports/bifrost-http/server,transports/bifrost-http/lib,plugins/routing}/**/*.go"
+      instructions: |
+        Rule: Runtimes behave alike (AGENTS.md "Runtimes behave alike", skill .claude/skills/live-store/SKILL.md
+        section "Runtime kinds"). Whatever a saved record builds on a node (a provider's instance, a relay's endpoint,
+        an agent's runtime, a model router's classifiers, a plugin's instance) is validated before the write, never
+        rolled back after it, and built by its manager once memory holds the record.
+
+        Review only code the PR adds or changes. Flag:
+        - a handler that writes the config store again in the branch of its manager's failure (a rollback, a restore
+          of the previous row, a delete of the row it wrote), or that answers a *lib.NotAppliedError with anything but
+          SendReloadFailure;
+        - a create path that skips the validator its update runs (RelayManager.ValidateRelay, AgentManager.ValidateAgent,
+          PluginManager.ValidatePlugin);
+        - a create, or an update that renames, that runs its validator or any other check that builds, fetches or dials
+          (a relay's endpoint build, an agent's card fetch, a model router's classifier check) before it checks that the
+          name is free, so a taken name would answer that check's error instead of 409;
+        - a manager Reload<X> or Remove<X> for one of these kinds that does not re-read the row (refreshRow) or drop the
+          record (removeRecord) before it has the runtime build, or that returns a failed build as anything but a
+          *lib.NotAppliedError, or a failed re-read as anything but a *lib.SavedNotAppliedError;
+        - a core Reload<X> that stops or replaces the running runtime before the new one is built, or drops it when a
+          build fails.
+        TestAFailedBuildKeepsThePreviousRuntime and TestRepositoryHandlersRollBackNothingAfterACommit pin this; the writes that do not take the shape yet are queued
+        entries in tests/managersplit/allowlist.txt. Do not flag an entry there; flag a new crossing it does not name.
     - path: "{core/mcp/**,core/internal/mcptests/**,framework/mcpcatalog/**,framework/oauth2/**,framework/modelcatalog/mcp_library_sync.go,plugins/governance/mcp*.go,transports/bifrost-http/handlers/mcp*.go,transports/bifrost-http/handlers/bifrostmcp.go,transports/bifrost-http/handlers/virtualmcp.go,transports/bifrost-http/lib/config_virtual_mcp.go}"
       instructions: |
         Rule: Every MCP change ships with MCP harness cases (AGENTS.md "Every MCP change ships with MCP harness cases",

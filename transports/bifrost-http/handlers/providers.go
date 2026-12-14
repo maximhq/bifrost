@@ -52,9 +52,11 @@ func validateProviderBaseURLShape(raw string) error {
 // ProviderManager applies saved provider, key and model changes to the running server.
 type ProviderManager interface {
 	// ReloadProvider makes memory and the runtime follow a provider write the handler committed: the
-	// provider is re-read with its keys, an edited provider's instance is rebuilt, and the catalog
+	// provider is re-read with its keys, its instance is built from the record, and the catalog
 	// follows. isNew is set when the add endpoint created it, and unset when the update endpoint
-	// edited it. A failed re-read or rebuild is a *lib.SavedNotAppliedError.
+	// edited it. A failed re-read is a *lib.SavedNotAppliedError; an instance that cannot be built
+	// is a *lib.NotAppliedError, with the write in memory and the instance built before, if any,
+	// still serving. Both are saved but not applied (lib.IsSavedNotApplied).
 	ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) error
 	// RemoveProvider makes memory and the runtime follow a provider delete the handler committed:
 	// the provider is dropped without reading the database, with the records it owns, the records
@@ -67,15 +69,17 @@ type ProviderManager interface {
 	// A failure means memory did not follow the saved write.
 	ReloadPricing(ctx context.Context) error
 	// OnKeyAdded makes memory and the runtime follow a key the handler added: the key is re-read and
-	// the provider's instance rebuilt, then the catalog follows. A failed re-read or rebuild is a
-	// *lib.SavedNotAppliedError; any other error is the catalog's.
+	// the provider's instance rebuilt, then the catalog follows. A failed re-read is a
+	// *lib.SavedNotAppliedError and a failed rebuild a *lib.NotAppliedError, both saved but not
+	// applied (lib.IsSavedNotApplied); any other error is the catalog's.
 	OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, opts ...livestore.RefreshOption) error
 	// OnKeyUpdated makes memory and the runtime follow a key the handler updated, as OnKeyAdded does.
 	OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, opts ...livestore.RefreshOption) error
 	// OnKeyDeleted makes memory and the runtime follow a key delete the handler committed: the key is
 	// dropped without reading the database, the live store re-reading the virtual keys that granted
-	// it, the provider's instance is rebuilt and the catalog follows. A failed re-read or rebuild is
-	// a *lib.SavedNotAppliedError; the removal stands either way.
+	// it, the provider's instance is rebuilt and the catalog follows. A failed re-read is a
+	// *lib.SavedNotAppliedError and a failed rebuild a *lib.NotAppliedError; the removal stands
+	// either way.
 	OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error
 	// RefreshLiveModelsForKey re-fetches list-models for a single key on
 	// demand. Returns ErrRefreshInProgress when the provider is already being
@@ -122,10 +126,9 @@ type ProviderHandler struct {
 // memory is constant and nothing has to be freed when a provider goes away.
 const providerLockStripes = 64
 
-// lockProvider serializes create, update and delete for one provider name and returns the unlock.
-// A rolled-back create removes the configuration before it stops the runtime provider; without
-// this, a concurrent create for the same name could store its configuration in that gap and the
-// rollback would then stop its runtime and unregister its prefix.
+// lockProvider serializes create, update and delete for one provider name and returns the unlock,
+// so a create's existence check, its write and the reload that builds the instance never interleave
+// with another write of the same name on this node.
 func (h *ProviderHandler) lockProvider(provider schemas.ModelProvider) func() {
 	hash := fnv.New32a()
 	_, _ = hash.Write([]byte(provider))
@@ -533,7 +536,7 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 			}
 		}
 	}
-	defer h.lockProvider(payload.Provider)() // covers the existence check through any rollback
+	defer h.lockProvider(payload.Provider)() // covers the existence check through the reload
 	// Check if provider already exists
 	if _, exists := h.config.LiveStore.Collections.Providers.Get(string(payload.Provider)); exists {
 		SendError(ctx, fasthttp.StatusConflict, fmt.Sprintf("Provider %s already exists", payload.Provider))
@@ -603,34 +606,22 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	logger.Info("Provider %s added successfully", payload.Provider)
+	rec := lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
 
+	// The provider is saved whatever the reload returns, and nothing undoes the write: a re-read or
+	// an instance build that fails is answered with SendReloadFailure.
 	if err := h.reloadProviderAfterCreate(ctx, payload.Provider); err != nil {
-		logger.Warn("Failed to reload provider %s after add: %v", payload.Provider, err)
 		if lib.IsSavedNotApplied(err) {
-			// The provider is saved; only memory did not follow, so the row stays.
-			lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
+			logger.Warn("Failed to reload provider %s after add: %v", payload.Provider, err)
 			SendReloadFailure(ctx, "Provider created")
 			return
 		}
-		// Configuration first: while it is stored, a request can lazily prepare a stopped provider again.
-		rollbackErr := h.config.RemoveProvider(context.Background(), payload.Provider)
-		h.stopRuntimeProvider(payload.Provider)
-		if rollbackErr != nil && !errors.Is(rollbackErr, lib.ErrNotFound) {
-			logger.Error("Failed to rollback provider %s after reload failure: %v", payload.Provider, rollbackErr)
-			if !lib.IsSavedNotApplied(rollbackErr) { // the delete failed, so the add is still stored
-				lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
-			}
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to initialize provider after add: %v (rollback failed: %v)", err, rollbackErr))
-			return
-		}
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to initialize provider after add: %v", err))
-		return
+		logger.Warn("Provider %s added, but this node did not fully apply it: %v", payload.Provider, err)
 	}
 	// Get redacted config for response (in-memory store is now updated by updateKeyStatus)
 	stored, ok := h.config.LiveStore.Collections.Providers.Get(string(payload.Provider))
 	if !ok {
 		logger.Warn("Failed to get redacted config for provider %s: %v", payload.Provider, lib.ErrNotFound)
-		lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
 		// Fall back to the saved config, redacted
 		sanitized := config.Redacted()
 		response := h.getProviderResponseFromConfig(payload.Provider, *sanitized, ProviderStatusActive)
@@ -641,7 +632,7 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 	redactedConfig := stored.Config.Redacted()
 	response := h.getProviderResponseFromConfig(payload.Provider, *redactedConfig, ProviderStatusActive)
 
-	lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(redactedConfig))
+	rec.SetAfter(auditProviderConfig(redactedConfig))
 	SendJSON(ctx, response)
 }
 
@@ -1853,16 +1844,6 @@ func (h *ProviderHandler) listBaseModels(ctx *fasthttp.RequestCtx) {
 	}
 
 	SendJSON(ctx, ListBaseModelsResponse{Models: baseModels, Total: total})
-}
-
-// stopRuntimeProvider stops a provider the client may have prepared lazily, for a create that is
-// being rolled back. lib.Config registers the prefix before the reload, so an inference request in
-// that window can start workers that removing the configuration alone would leave running. Call it
-// after the configuration is removed, so getProviderQueue cannot prepare the provider again.
-func (h *ProviderHandler) stopRuntimeProvider(provider schemas.ModelProvider) {
-	if err := h.client.RemoveProvider(provider); err != nil {
-		logger.Error("Failed to stop runtime provider %s during rollback: %v", provider, err)
-	}
 }
 
 // reloadProviderAfterCreate performs a single bounded runtime reload after provider creation.
