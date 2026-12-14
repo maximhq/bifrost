@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"reflect"
 	"slices"
@@ -7677,6 +7678,137 @@ func TestMigrationRoutingRulesToModelRoutersOnAnyRuleSet(t *testing.T) {
 				require.NoError(t, db.Model(&tables.TableRoutingRule{}).Count(&rules).Error, at)
 				require.EqualValues(t, len(set.rules), rules, "%s: the rollback leaves the rules", at)
 			}
+		})
+	}
+}
+
+// The telemetry plugin keeps its virtual key labels only in a database that already holds
+// virtual keys, and only where the setting was never stored.
+func TestKeepVirtualKeyMetricLabelsMigration(t *testing.T) {
+	ctx := context.Background()
+	stored := func(t *testing.T, db *gorm.DB) (map[string]any, *tables.TablePlugin) {
+		t.Helper()
+		var plugins []tables.TablePlugin
+		require.NoError(t, db.Where("name = ?", "telemetry").Find(&plugins).Error)
+		if len(plugins) == 0 {
+			return nil, nil
+		}
+		require.Len(t, plugins, 1)
+		config, _ := plugins[0].Config.(map[string]any)
+		return config, &plugins[0]
+	}
+	for _, tc := range []struct {
+		name    string
+		keys    bool
+		config  map[string]any // the stored telemetry config; nil for no plugin row
+		want    map[string]any // nil for no plugin row afterwards
+		created bool
+	}{
+		{name: "no virtual keys, no row", want: nil},
+		{name: "no virtual keys, a row", config: map[string]any{"custom_labels": []any{"env"}}, want: map[string]any{"custom_labels": []any{"env"}}},
+		{name: "virtual keys, no row", keys: true, want: map[string]any{"virtual_key_labels_enabled": true}, created: true},
+		{
+			name: "virtual keys, a row without the setting", keys: true,
+			config: map[string]any{"custom_labels": []any{"env"}, "user_labels_enabled": true},
+			want:   map[string]any{"custom_labels": []any{"env"}, "user_labels_enabled": true, "virtual_key_labels_enabled": true},
+		},
+		{name: "virtual keys, an empty config", keys: true, config: map[string]any{}, want: map[string]any{"virtual_key_labels_enabled": true}},
+		{
+			name: "virtual keys, the setting stored as off", keys: true,
+			config: map[string]any{"virtual_key_labels_enabled": false},
+			want:   map[string]any{"virtual_key_labels_enabled": false},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTestDB(t)
+			require.NoError(t, db.AutoMigrate(&tables.TableVirtualKey{}, &tables.TablePlugin{}))
+			if tc.keys {
+				require.NoError(t, db.Table("governance_virtual_keys").Create(map[string]any{
+					"id": "vk-1", "name": "vk-1", "value": "sk-bf-1", "is_active": true, "created_at": time.Now(), "updated_at": time.Now(),
+				}).Error)
+			}
+			if tc.config != nil {
+				require.NoError(t, db.Create(&tables.TablePlugin{Name: "telemetry", Enabled: false, Config: tc.config, ConfigHash: "file-hash"}).Error)
+			}
+			// Twice: the second run must change nothing.
+			for range 2 {
+				require.NoError(t, migrationKeepVirtualKeyMetricLabels(ctx, db, testMigrationLogger))
+			}
+			config, plugin := stored(t, db)
+			if tc.want == nil {
+				require.Nil(t, plugin, "no plugin row is created without virtual keys")
+				return
+			}
+			require.NotNil(t, plugin)
+			require.Equal(t, tc.want, config)
+			if tc.created {
+				require.True(t, plugin.Enabled, "a created row leaves the plugin on, as a missing row does")
+				require.Equal(t, virtualKeyLabelsMigrationHash, plugin.ConfigHash)
+			} else {
+				require.False(t, plugin.Enabled, "the stored enabled flag is kept")
+				require.Equal(t, "file-hash", plugin.ConfigHash, "the config.json baseline is kept")
+			}
+		})
+	}
+}
+
+// Stored otel profiles keep their virtual key labels only in a database that already holds
+// virtual keys, and only where a profile never stored the setting.
+func TestKeepVirtualKeyOtelMetricLabelsMigration(t *testing.T) {
+	ctx := context.Background()
+	profile := func(name string, extra map[string]any) map[string]any {
+		out := map[string]any{"service_name": name, "metrics_enabled": true}
+		maps.Copy(out, extra)
+		return out
+	}
+	on, off := map[string]any{"virtual_key_labels_enabled": true}, map[string]any{"virtual_key_labels_enabled": false}
+	for _, tc := range []struct {
+		name   string
+		keys   bool
+		config map[string]any // the stored otel config; nil for no plugin row
+		want   map[string]any
+	}{
+		{name: "no virtual keys, no row"},
+		{name: "virtual keys, no row", keys: true},
+		{
+			name:   "no virtual keys, profiles",
+			config: map[string]any{"profiles": []any{profile("a", nil)}},
+			want:   map[string]any{"profiles": []any{profile("a", nil)}},
+		},
+		{
+			name: "virtual keys, profiles", keys: true,
+			config: map[string]any{"profiles": []any{profile("a", nil), profile("b", off), profile("c", on)}, "export_overhead_spans": true},
+			want:   map[string]any{"profiles": []any{profile("a", on), profile("b", off), profile("c", on)}, "export_overhead_spans": true},
+		},
+		{name: "virtual keys, a single profile object", keys: true, config: profile("a", nil), want: profile("a", on)},
+		{name: "virtual keys, a single profile object with the setting off", keys: true, config: profile("a", off), want: profile("a", off)},
+		{name: "virtual keys, no profiles", keys: true, config: map[string]any{"profiles": []any{}}, want: map[string]any{"profiles": []any{}}},
+		{name: "virtual keys, an empty config", keys: true, config: map[string]any{}, want: map[string]any{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTestDB(t)
+			require.NoError(t, db.AutoMigrate(&tables.TableVirtualKey{}, &tables.TablePlugin{}))
+			if tc.keys {
+				require.NoError(t, db.Table("governance_virtual_keys").Create(map[string]any{
+					"id": "vk-1", "name": "vk-1", "value": "sk-bf-1", "is_active": true, "created_at": time.Now(), "updated_at": time.Now(),
+				}).Error)
+			}
+			if tc.config != nil {
+				require.NoError(t, db.Create(&tables.TablePlugin{Name: "otel", Enabled: true, Config: tc.config, ConfigHash: "file-hash"}).Error)
+			}
+			// Twice: the second run must change nothing.
+			for range 2 {
+				require.NoError(t, migrationKeepVirtualKeyOtelMetricLabels(ctx, db, testMigrationLogger))
+			}
+			var plugins []tables.TablePlugin
+			require.NoError(t, db.Where("name = ?", "otel").Find(&plugins).Error)
+			if tc.config == nil {
+				require.Empty(t, plugins, "no otel row is created")
+				return
+			}
+			require.Len(t, plugins, 1)
+			require.Equal(t, tc.want, plugins[0].Config)
+			require.Equal(t, "file-hash", plugins[0].ConfigHash, "the config.json baseline is kept")
 		})
 	}
 }
