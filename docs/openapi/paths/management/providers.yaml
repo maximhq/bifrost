@@ -86,7 +86,7 @@ providers:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -202,7 +202,7 @@ providers-by-name:
           and dashboard authentication is disabled or unconfigured (the request was not
           genuinely authenticated)
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -248,7 +248,7 @@ providers-by-name:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -372,7 +372,7 @@ provider-keys:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -503,7 +503,7 @@ provider-key-by-id:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -555,7 +555,7 @@ provider-key-by-id:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -1295,6 +1295,6 @@ models-catalog:
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'

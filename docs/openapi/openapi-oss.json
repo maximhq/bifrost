@@ -40168,7 +40168,7 @@
             "description": "auth_config was changed without the required proof: the first admin account needs a valid setup_token, and re-enabling authentication or changing the admin credentials while dashboard authentication is disabled needs current_password or a valid setup_token; or client_config.mcp_oauth_private_allowlist was changed without an authenticated admin session"
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -40499,7 +40499,7 @@
             "description": "A new proxy url was supplied or skip_tls_verify was turned on, and dashboard authentication is disabled or unconfigured (the request was not genuinely authenticated)"
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -40625,7 +40625,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `FeatureFlags:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Update a feature flag",
-        "description": "Turns a feature flag on or off and persists the override so it survives restarts.\nA flag pinned by config.json or Helm is locked and refused with 409.\n",
+        "description": "Turns a feature flag on or off and persists the override so it survives restarts.\nA flag pinned by config.json or Helm is locked and refused with 409.\nThe override is saved before the gateway applies it, so a refused or failed save\nleaves the flag as it was.\n",
         "tags": [
           "Configuration"
         ],
@@ -40764,7 +40764,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -40912,7 +40912,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| None | Any authenticated caller - exempt from RBAC |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Logout",
-        "description": "Logs out the current user and invalidates the session token.\n",
+        "description": "Logs out the current user and invalidates the session token. WebSocket tickets issued\nfor the session and not used yet stop working as well.\n",
         "tags": [
           "Session"
         ],
@@ -41340,7 +41340,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -41509,7 +41509,7 @@
             "description": "network_config.base_url, a proxy URL, a CA certificate, or an absolute request path override was changed, or allow_private_network or insecure_skip_verify was turned on, and dashboard authentication is disabled or unconfigured (the request was not genuinely authenticated)"
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -41591,7 +41591,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -41864,7 +41864,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -42061,7 +42061,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -42152,7 +42152,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -43947,7 +43947,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -51334,7 +51334,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -51363,7 +51363,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `MCPGateway:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Edit MCP client",
-        "description": "Updates an existing MCP client's configuration. All fields are optional\n(PATCH semantics); connection_type, auth_type, connection_string,\nstdio_config, and oauth_config_id are immutable after creation.\nUnlike client creation, tool_pricing can be included to set per-tool execution costs since tools are already fetched.\nFor OAuth-based clients, providing oauth_config rotates the stored OAuth\nconfiguration in place and flips every bound token to needs_reauth when\na field actually changes (see MCPClientUpdateRequest.oauth_config).\nOptionally provide vk_configs to manage which virtual keys have access to this MCP server and with which tools. When provided, this fully replaces all existing VK assignments in a single atomic transaction.\nSet disabled: true to shut down the client's connection and workers without removing it. Set disabled: false to reconnect a previously disabled client.\n",
+        "description": "Updates an existing MCP client's configuration. All fields are optional\n(PATCH semantics): a field the request omits keeps its saved value.\nconnection_type, auth_type, connection_string,\nstdio_config, and oauth_config_id are immutable after creation.\nUnlike client creation, tool_pricing can be included to set per-tool execution costs since tools are already fetched.\nFor OAuth-based clients, providing oauth_config rotates the stored OAuth\nconfiguration in place and flips every bound token to needs_reauth when\na field actually changes (see MCPClientUpdateRequest.oauth_config).\nOptionally provide vk_configs to manage which virtual keys have access to this MCP server and with which tools. When provided, this fully replaces all existing VK assignments in a single atomic transaction.\nSet disabled: true to shut down the client's connection and workers without removing it. Set disabled: false to reconnect a previously disabled client.\n",
         "tags": [
           "MCP"
         ],
@@ -52673,6 +52673,16 @@
           "403": {
             "description": "The request was not genuinely authenticated (dashboard authentication is disabled or unconfigured) and changes how an aws_sigv4 client signs with Bifrost's own AWS identity: it carries aws_sigv4, or, for an existing aws_sigv4 client, changes the TLS settings or the spec, spec_url or base_url of an OpenAPI client, whether or not aws_sigv4 is sent. That needs an admin session."
           },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "409": {
             "description": "Nothing is applied. Either another MCP client already has the requested name, or the request changes oauth_config on a client whose OAuth verification has not completed.\n",
             "content": {
@@ -52684,7 +52694,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -52755,8 +52765,18 @@
               }
             }
           },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -53028,7 +53048,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -53113,7 +53133,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -53198,16 +53218,6 @@
               }
             }
           },
-          "503": {
-            "description": "OAuth provider not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BifrostError"
-                }
-              }
-            }
-          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -53273,16 +53283,6 @@
           },
           "404": {
             "description": "MCP client not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BifrostError"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "OAuth provider not configured",
             "content": {
               "application/json": {
                 "schema": {
@@ -53413,7 +53413,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -53522,7 +53522,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -55569,16 +55569,6 @@
               }
             }
           },
-          "503": {
-            "description": "OAuth provider not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ManagementErrorResponse"
-                }
-              }
-            }
-          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -56392,7 +56382,7 @@
           {
             "name": "from_memory",
             "in": "query",
-            "description": "If true, returns virtual keys from in-memory cache instead of database. Filtering, sorting and pagination parameters are not applied in this mode; combining it with user_id is rejected with a 400.",
+            "description": "If true, lists every virtual key as the database holds it, with the budget and rate-limit usage the gateway is tracking live rather than the last stored figures. Answers 500 (\"Governance data is not available\") when governance data cannot be read. Metadata filters still apply; other filtering, sorting and pagination parameters are not applied in this mode, and combining it with user_id is rejected with a 400.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -56639,7 +56629,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -56777,7 +56767,7 @@
           {
             "name": "from_memory",
             "in": "query",
-            "description": "If true, returns virtual key from in-memory cache instead of database",
+            "description": "If true, returns the virtual key as the database holds it, with the budget and rate-limit usage the gateway is tracking live rather than the last stored figures. Answers 500 (\"Governance data is not available\") when governance data cannot be read.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -56923,7 +56913,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -56995,7 +56985,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -57025,7 +57015,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `VirtualKeys:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Rotate virtual key",
-        "description": "Generates a new credential value for the virtual key while leaving its configuration,\nassignments, budgets, and rate limits unchanged.\n\nWhen the client `vk_rotation_cooldown` setting is non-zero, the previous value keeps\nauthenticating until `previous_value_expires_at`. Otherwise, on the node handling the\nrequest, the previous value is invalidated before a successful response is returned.\nIf the cooldown setting cannot be read, rotation proceeds with a zero cooldown, so check\n`previous_value_expires_at` in the response before relying on a grace period. Only the\nmost recently retired value is kept: rotating again during the cooldown replaces it, and\nthe older value stops authenticating immediately.\n\nRotation also revokes the key's MCP OAuth grants (pending authorization codes and active\nrefresh tokens) in the same transaction, regardless of the cooldown. MCP clients that\nauthorized with this virtual key must authorize again.\n\nIn a clustered deployment, peer invalidation is asynchronous. Until each peer processes the\ncluster update and reloads the virtual key, that peer may continue to accept the previous\nvalue. There is no fixed upper bound when a peer is unavailable, so wait for cluster\nconvergence before treating the previous credential as revoked cluster-wide.\n\nThe new credential is returned in `virtual_key.value`. Store it securely and update clients\nthat use the previous value.\n",
+        "description": "Generates a new credential value for the virtual key while leaving its configuration,\nassignments, budgets, and rate limits unchanged.\n\nWhen the client `vk_rotation_cooldown` setting is non-zero, the previous value keeps\nauthenticating until `previous_value_expires_at`. Otherwise, on the node handling the\nrequest, the previous value is invalidated before a response with `loaded: true` is returned.\nIf the cooldown setting cannot be read, rotation proceeds with a zero cooldown, so check\n`previous_value_expires_at` in the response before relying on a grace period. Only the\nmost recently retired value is kept: rotating again during the cooldown replaces it, and\nthe older value stops authenticating immediately.\n\nRotation also revokes the key's MCP OAuth grants (pending authorization codes and active\nrefresh tokens) in the same transaction, regardless of the cooldown. MCP clients that\nauthorized with this virtual key must authorize again.\n\nIn a clustered deployment, peer invalidation is asynchronous. Until each peer processes the\ncluster update and reloads the virtual key, that peer may continue to accept the previous\nvalue. There is no fixed upper bound when a peer is unavailable, so wait for cluster\nconvergence before treating the previous credential as revoked cluster-wide.\n\nThe new credential is returned in `virtual_key.value`. Store it securely and update clients\nthat use the previous value.\n",
         "tags": [
           "Governance"
         ],
@@ -57057,10 +57047,13 @@
                     },
                     {
                       "type": "object",
+                      "required": [
+                        "loaded"
+                      ],
                       "properties": {
-                        "warning": {
-                          "type": "string",
-                          "description": "Set when the new value was saved but the in-memory reload failed. The old value may still work until the key is saved again or Bifrost restarts"
+                        "loaded": {
+                          "type": "boolean",
+                          "description": "Whether the gateway applied the new value. `false` when the new value was saved but the gateway could not apply it yet: the response still returns the new value, and the old value may keep working until the key is saved again or Bifrost restarts."
                         }
                       }
                     }
@@ -57183,7 +57176,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -57264,7 +57257,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -57354,11 +57347,11 @@
                         "type": "string"
                       }
                     },
-                    "warnings": {
+                    "loaded": {
                       "type": "object",
-                      "description": "Map of virtual key ID to warning for keys whose new value was saved but whose in-memory reload failed. The old value may still work until the key is saved again or Bifrost restarts",
+                      "description": "Map of the ID of every rotated key to whether the gateway applied its new value. `false` marks a key whose new value was saved but could not be applied yet: its new value is still in `virtual_keys`, and its old value may keep working until the key is saved again or Bifrost restarts. Keys listed in `errors` are not in this map.",
                       "additionalProperties": {
-                        "type": "string"
+                        "type": "boolean"
                       }
                     }
                   }
@@ -57609,7 +57602,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -57780,7 +57773,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -57852,7 +57845,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58051,7 +58044,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58222,7 +58215,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58294,7 +58287,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58474,7 +58467,7 @@
           {
             "name": "scope",
             "in": "query",
-            "description": "Comma-separated scopes to filter by. `project`, `access_profile` and the legacy `user` are Enterprise only.",
+            "description": "Scope to filter by. Without `from_memory`, a comma-separated list is accepted and returns model limits in any of the listed scopes (for example `team,customer`). With `from_memory=true`, the value is one scope matched exactly, so a comma-separated list matches no model limit. `project`, `access_profile` and the legacy `user` are Enterprise only.",
             "schema": {
               "type": "string"
             }
@@ -58498,7 +58491,7 @@
           {
             "name": "from_memory",
             "in": "query",
-            "description": "If true, returns data from in-memory cache (faster, may lag DB by one poll cycle)",
+            "description": "If true, lists the model configs as the database holds them, with the budget and rate-limit usage the gateway is tracking live rather than the last stored figures. Answers 500 (\"Governance data is not available\") when governance data cannot be read.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -58598,7 +58591,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58769,7 +58762,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58841,7 +58834,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -58878,7 +58871,7 @@
           {
             "name": "from_memory",
             "in": "query",
-            "description": "If true, returns provider governance from in-memory cache instead of database",
+            "description": "If true, lists provider governance as the database holds it, with the budget and rate-limit usage the gateway is tracking live rather than the last stored figures. Answers 500 (\"Governance data is not available\") when governance data cannot be read.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -58999,7 +58992,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -59026,7 +59019,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Governance:Delete` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Delete provider governance",
-        "description": "Removes governance settings (budget and rate limits) for a specific provider.\n",
+        "description": "Removes governance settings (budget and rate limits) for a specific provider.\nA provider with no provider-level governance answers 404.\n",
         "tags": [
           "Governance"
         ],
@@ -59061,7 +59054,7 @@
             }
           },
           "404": {
-            "description": "Provider not found",
+            "description": "The provider has no provider-level governance to delete",
             "content": {
               "application/json": {
                 "schema": {
@@ -59071,7 +59064,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -59266,7 +59259,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -59360,7 +59353,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -59421,8 +59414,18 @@
               }
             }
           },
+          "404": {
+            "description": "Pricing override not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -59610,7 +59613,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -59793,7 +59796,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -59871,7 +59874,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -60274,7 +60277,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -60667,7 +60670,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -60750,7 +60753,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -60853,7 +60856,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -60944,7 +60947,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -63463,7 +63466,7 @@
             }
           },
           "500": {
-            "description": "The suggestions named could not be read, the save failed, or the phrases were saved but the router could not be served; a retry saves nothing more and reaches the reload again",
+            "description": "The suggestions named could not be read, the save failed, or the phrases were saved but the router could not be served (error code `saved_not_applied`); a retry saves nothing more and reaches the reload again",
             "content": {
               "application/json": {
                 "schema": {
@@ -63655,7 +63658,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -63884,7 +63887,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -63956,7 +63959,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -64040,7 +64043,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -64134,7 +64137,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -64292,7 +64295,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -79710,7 +79713,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -80330,7 +80333,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -80964,8 +80967,18 @@
               }
             }
           },
+          "404": {
+            "description": "Prompt not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -81036,7 +81049,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -81332,8 +81345,18 @@
               }
             }
           },
+          "404": {
+            "description": "Prompt not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -81538,7 +81561,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -81844,8 +81867,18 @@
               }
             }
           },
+          "404": {
+            "description": "Prompt not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -82154,8 +82187,18 @@
               }
             }
           },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -82227,7 +82270,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -82380,8 +82423,18 @@
               }
             }
           },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -82539,8 +82592,18 @@
               }
             }
           },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -84690,7 +84753,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -84755,7 +84818,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -84793,7 +84856,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Webhooks:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Rotate a webhook signing secret",
-        "description": "Generates a new signing secret for the endpoint and returns it once. The\nprevious secret stops verifying immediately — there is no grace window, so\nupdate your receiver in the same change.\n",
+        "description": "Generates a new signing secret for the endpoint and returns it once. The\nprevious secret stops verifying immediately, with no grace window, so\nupdate your receiver in the same change. When the response carries\n`loaded: false`, the new secret is saved but deliveries keep being signed\nwith the previous one until the endpoint is saved again or Bifrost restarts.\n",
         "tags": [
           "Webhooks"
         ],
@@ -87019,7 +87082,7 @@
       "post": {
         "operationId": "agents_post",
         "summary": "Register agent",
-        "description": "Fetch and validate an upstream A2A v1 Agent Card, then persist the registration. Enabled defaults to true. Uses management authentication.",
+        "description": "Fetch and validate an upstream A2A v1 Agent Card, then persist the registration. Enabled defaults to true. A name another registration already has answers 409. Uses management authentication.",
         "tags": [
           "Agent Gateway"
         ],
@@ -87072,8 +87135,18 @@
               }
             }
           },
+          "409": {
+            "description": "Conflict with the current state of the resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -87319,7 +87392,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -87403,7 +87476,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -91344,7 +91417,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Relays:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Create relay",
-        "description": "Validates and stores a relay, then serves it at `/relay/{name}` immediately. Secrets are written through\nthe config store so vault and encryption hooks apply; the response returns them redacted. A relay that\nstores but cannot go live (an unparseable CA or proxy) is rolled back and reported as 400.\nRequires the config store; returns 503 when it is disabled.\n",
+        "description": "Validates and stores a relay, then serves it at `/relay/{name}` immediately. Secrets are written through\nthe config store so vault and encryption hooks apply; the response returns them redacted. A relay that\nstores but cannot go live (an unparseable CA or proxy) is rolled back and reported as 400. A relay\nthat is stored but could not be applied answers 500 with error code `saved_not_applied` and is not\nserved until it is saved again or Bifrost restarts.\nRequires the config store; returns 503 when it is disabled.\n",
         "tags": [
           "Relays"
         ],
@@ -91418,7 +91491,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -91539,7 +91612,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Relays:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Update relay",
-        "description": "Replaces the relay's configuration. The body is the whole relay, not a patch. `name` may be omitted or\nmust equal the path name - a relay cannot be renamed. A secret sent back in its redacted form keeps the\nstored value, so a client that only ever sees redacted values can save an edit without holding the\ncredential; an `env.` or `vault.` reference is a real change. The new configuration goes live before it\nis stored; if the save fails the previous configuration is restored. Requires the config store; returns\n503 when it is disabled.\n",
+        "description": "Replaces the relay's configuration. The body is the whole relay, not a patch. `name` may be omitted or\nmust equal the path name - a relay cannot be renamed. A secret sent back in its redacted form keeps the\nstored value, so a client that only ever sees redacted values can save an edit without holding the\ncredential; an `env.` or `vault.` reference is a real change. The new configuration is validated and\nstored first, then served; the previous configuration keeps serving until then, and also when the new\none is stored but could not be applied, which answers 500 with error code `saved_not_applied`. Requires\nthe config store; returns 503 when it is disabled.\n",
         "tags": [
           "Relays"
         ],
@@ -91624,7 +91697,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -91709,7 +91782,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -94575,6 +94648,16 @@
       },
       "InternalError": {
         "description": "Internal server error",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/BifrostError"
+            }
+          }
+        }
+      },
+      "SavedNotApplied": {
+        "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it.\n",
         "content": {
           "application/json": {
             "schema": {
@@ -123718,12 +123801,9 @@
           "budget": {
             "$ref": "#/components/schemas/BudgetRequestBudgetSnapshot"
           },
-          "live_reload": {
-            "type": "string",
-            "description": "`retrying` when the approval is saved but applying it to live governance state failed and is being\nretried in the background. Omitted otherwise.\n",
-            "enum": [
-              "retrying"
-            ]
+          "loaded": {
+            "type": "boolean",
+            "description": "Returned only by the approve answer: whether the gateway applied the approved override. `false` when\nthe approval is saved but not applied yet, so the previous limit is still enforced until the virtual\nkey or the requester's access profile is saved again or Bifrost restarts. Nothing retries it in the\nbackground.\n"
           }
         }
       },
@@ -131716,6 +131796,10 @@
             "type": "string",
             "description": "The full key value, shown only once. Send it in the `Authorization` header\nas `Bearer <key>`.\n",
             "example": "bfst-A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2"
+          },
+          "loaded": {
+            "type": "boolean",
+            "description": "Whether the gateway applied the new key. `false` when the key is saved but not usable yet: the full\nkey value is still returned, and the key starts authenticating once it is saved again or Bifrost\nrestarts.\n"
           }
         }
       },
@@ -131978,6 +132062,10 @@
           "secret": {
             "type": "string",
             "description": "The signing secret in whsec_ format. Store it now; it is never returned again."
+          },
+          "loaded": {
+            "type": "boolean",
+            "description": "Whether the gateway applied the change. `false` when the endpoint was saved but the gateway could not apply it yet: the secret is still returned, but until the endpoint is saved again or Bifrost restarts, a new endpoint receives no deliveries and a rotated one keeps being signed with its previous secret."
           }
         }
       },

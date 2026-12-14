@@ -318,7 +318,8 @@ The dashboard includes a visual query builder for CEL expressions:
 GET /api/routing/rules
 
 # Optional query parameters:
-?scope=global&scope_id=<id>&from_memory=true
+?scope=team&scope_id=<id>           # only the enabled rules in that scope (limit, offset and search are ignored)
+?limit=25&offset=0&search=premium   # one page; search matches the rule name or CEL expression
 ```
 
 **Response:**
@@ -948,7 +949,7 @@ Two rules in the same scope cannot share a priority: creating or updating a rule
     2. Verify provider/model exist in your setup
     3. Check fallbacks are valid providers
     4. Confirm scope_id matches actual entity
-    5. Test with `from_memory=true` to verify in-memory state
+    5. Send a test request and open its **Routing** tab in the logs: every rule evaluated is listed with whether it matched
 
     ❌ **Don't:**
     - Deploy rules without testing
@@ -982,12 +983,12 @@ Two rules in the same scope cannot share a priority: creating or updating a rule
 1. Check if rule is **enabled** (`enabled: true`)
 2. Verify **scope matches** (check VirtualKey's team/customer hierarchy)
 3. Check rule **priority** vs other rules in scope (lower priority evaluates first)
-4. Verify **variable values**: Use `from_memory=true` to debug
+4. Verify **variable values**: open the request's **Routing** tab in the logs. A rule that did not match lists the model, provider and request type the request carried and, for each header or param its expression reads, whether the request carried it (`<present>` or `<missing>`), not its value
 
 **Solutions**:
 ```bash
-# Get current routing rules in memory
-GET /api/routing/rules?from_memory=true
+# List the enabled rules in the scope you expect to match
+GET /api/routing/rules?scope=team&scope_id=<team-id>
 
 # Check if your variables are present
 # Example: Is team_name actually set?
@@ -1196,10 +1197,13 @@ curl http://localhost:8080/api/routing/rules \
   --data-urlencode "scope_id=team-uuid-123"
 ```
 
-#### Get In-Memory Rules (Debug)
+#### Search Rules
 ```bash
-curl http://localhost:8080/api/routing/rules?from_memory=true \
-  -H "Authorization: Bearer your-token"
+curl http://localhost:8080/api/routing/rules \
+  -H "Authorization: Bearer your-token" \
+  -G \
+  --data-urlencode "search=premium" \
+  --data-urlencode "limit=25"
 ```
 
 ---
