@@ -2440,8 +2440,8 @@ func keyByID(keys []schemas.Key, id string) ([]schemas.Key, bool) {
 	return nil, false
 }
 
-// pinnedKeys narrows keys to the one a pinned request is served from, in core's order: a routing-rule
-// pin, then the caller's key id, then the caller's key name. Unpinned, keys is returned as is. A pin
+// pinnedKeys narrows keys to the one a pinned request is served from, in core's order: a model
+// router's pin, then the caller's key id, then the caller's key name. Unpinned, keys is returned as is. A pin
 // that names no key returns false: core refuses that request, so no alias of it applies. The result
 // is a subslice, so nothing is allocated.
 func pinnedKeys(ctx context.Context, keys []schemas.Key) ([]schemas.Key, bool) {

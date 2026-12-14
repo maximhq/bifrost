@@ -25,7 +25,6 @@ import (
 	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/objectstore"
-	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
@@ -1861,26 +1860,6 @@ func TestCommitPoint_ModelRouterUpdateSuccessRecordsReadBack(t *testing.T) {
 	requireCommitPointChange(t, ctx, "model_router.updated", "name", "Renamed")
 }
 
-func TestCommitPoint_ComplexityResetRecordedWhenReloadFails(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := setupPricingOverrideHandlerStore(t)
-	h := &RoutingHandler{configStore: store, manager: &mockRoutingManager{reloadErr: errors.New("plugin is not wired")}}
-	custom := complexity.DefaultAnalyzerConfig()
-	custom.TierBoundaries.MediumComplex = 0.55
-	if err := store.UpdateComplexityAnalyzerConfig(context.Background(), &custom); err != nil {
-		t.Fatalf("seed config: %v", err)
-	}
-
-	ctx := newTestRequestCtx("")
-	h.resetComplexityAnalyzerConfig(ctx)
-
-	requireStatus(t, ctx, fasthttp.StatusInternalServerError)
-	changes := liveAuditChanges(ctx)
-	if len(changes) != 1 || changes[0].EventName != "complexity_analyzer_config.reset" {
-		t.Fatalf("want one reset change, got %+v", changes)
-	}
-}
-
 // failingReloadPluginsLoader refuses every plugin load.
 type failingReloadPluginsLoader struct {
 	noopPluginManager
@@ -1968,67 +1947,6 @@ func TestCommitPoint_PluginEnableRecordsConfigRedactedByTheLoadedPlugin(t *testi
 	requireNoSecret(t, change, secret)
 	if !strings.Contains(string(change.After), `"token":"redacted"`) {
 		t.Fatalf("after = %s, want the redacted config", change.After)
-	}
-}
-
-// failingRuleReloadManager fails the in-memory reload after a routing rule write commits.
-type failingRuleReloadManager struct {
-	RoutingManager
-}
-
-func (failingRuleReloadManager) ReloadRoutingRule(context.Context, string, ...livestore.RefreshOption) error {
-	return errCommitPointInjected
-}
-
-func TestCommitPoint_RoutingRuleWritesRecordedWhenReloadFails(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := setupPricingOverrideHandlerStore(t)
-	ok := &RoutingHandler{configStore: store, manager: &reloadRecordingRoutingManager{}}
-	failing := &RoutingHandler{configStore: store, manager: failingRuleReloadManager{}}
-
-	createCtx := newTestRequestCtx(`{"name":"audit-rule","cel_expression":"true","targets":[{"provider":"openai","weight":1}]}`)
-	failing.createRoutingRule(createCtx)
-	requireSavedNotLoaded(t, createCtx, "Routing rule created")
-	created := requireCommitPointChange(t, createCtx, "routing_rule.created", "name", "audit-rule")
-
-	updateCtx := newTestRequestCtx(`{"name":"audit-rule-renamed","cel_expression":"true","targets":[{"provider":"openai","weight":1}]}`)
-	updateCtx.SetUserValue("rule_id", created.TargetID)
-	failing.updateRoutingRule(updateCtx)
-	requireSavedNotLoaded(t, updateCtx, "Routing rule updated")
-	requireCommitPointChange(t, updateCtx, "routing_rule.updated", "name", "audit-rule-renamed")
-
-	successCtx := newTestRequestCtx(`{"name":"audit-rule-final","cel_expression":"true","targets":[{"provider":"openai","weight":1}]}`)
-	successCtx.SetUserValue("rule_id", created.TargetID)
-	ok.updateRoutingRule(successCtx)
-	requireStatus(t, successCtx, fasthttp.StatusOK)
-	requireCommitPointChange(t, successCtx, "routing_rule.updated", "name", "audit-rule-final")
-}
-
-func TestCommitPoint_ComplexityUpdateRecordedWhenReloadFails(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		reloadErr  error
-		wantStatus int
-	}{
-		{"reload fails", errCommitPointInjected, fasthttp.StatusInternalServerError},
-		{"reload succeeds", nil, fasthttp.StatusOK},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			SetLogger(&mockLogger{})
-			store := setupPricingOverrideHandlerStore(t)
-			h := &RoutingHandler{configStore: store, manager: &mockRoutingManager{reloadErr: tc.reloadErr}}
-			custom := complexity.DefaultAnalyzerConfig()
-			custom.TierBoundaries.MediumComplex = 0.55
-
-			ctx := newTestRequestCtx(testComplexityAnalyzerPayload(t, custom))
-			h.updateComplexityAnalyzerConfig(ctx)
-
-			requireStatus(t, ctx, tc.wantStatus)
-			change := requireCommitPointChange(t, ctx, "complexity_analyzer_config.updated", "", nil)
-			if !strings.Contains(string(change.After), "0.55") {
-				t.Fatalf("after = %s, want the saved boundary", change.After)
-			}
-		})
 	}
 }
 

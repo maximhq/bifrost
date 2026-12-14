@@ -725,6 +725,13 @@ func (p *OtelPlugin) buildTarget(index int, profile *Profile) (*otelTarget, erro
 			}
 			return nil, fmt.Errorf("profile %d: failed to initialize metrics exporter: %w", index, err)
 		}
+		if target.client != nil {
+			if err := target.metricsExporter.registerTraceExportMetrics(target, index); err != nil {
+				_ = target.metricsExporter.Shutdown(context.Background())
+				_ = target.client.Close()
+				return nil, fmt.Errorf("profile %d: failed to register trace export metrics: %w", index, err)
+			}
+		}
 		logger.Info("OTEL metrics push enabled for profile %d, pushing to %s every %d seconds", index, profile.MetricsEndpoint.GetValue(), pushInterval)
 	}
 
@@ -1258,8 +1265,8 @@ func buildSpanAttrs(span *schemas.Span) []attribute.KeyValue {
 		VirtualKeyName:      enrichedStr(e, attrs, schemas.AttrBifrostVirtualKeyName, func(e *schemas.SpanEnrichment) string { return e.VirtualKeyName }),
 		SelectedKeyID:       enrichedStr(e, attrs, schemas.AttrBifrostSelectedKeyID, func(e *schemas.SpanEnrichment) string { return e.SelectedKeyID }),
 		SelectedKeyName:     enrichedStr(e, attrs, schemas.AttrBifrostSelectedKeyName, func(e *schemas.SpanEnrichment) string { return e.SelectedKeyName }),
-		RoutingRuleID:       enrichedStr(e, attrs, schemas.AttrBifrostRoutingRuleID, func(e *schemas.SpanEnrichment) string { return e.RoutingRuleID }),
-		RoutingRuleName:     enrichedStr(e, attrs, schemas.AttrBifrostRoutingRuleName, func(e *schemas.SpanEnrichment) string { return e.RoutingRuleName }),
+		ModelRouterID:       enrichedStr(e, attrs, schemas.AttrBifrostModelRouterID, func(e *schemas.SpanEnrichment) string { return e.ModelRouterID }),
+		ModelRouterName:     enrichedStr(e, attrs, schemas.AttrBifrostModelRouterName, func(e *schemas.SpanEnrichment) string { return e.ModelRouterName }),
 		ComplexityTier:      enrichedStr(e, attrs, schemas.AttrBifrostComplexityTier, func(e *schemas.SpanEnrichment) string { return e.ComplexityTier }),
 		ComplexityMechanism: enrichedStr(e, attrs, schemas.AttrBifrostComplexityMechanism, func(e *schemas.SpanEnrichment) string { return e.ComplexityMechanism }),
 		TeamIDs:             teamIDs,
@@ -1364,8 +1371,8 @@ func buildContextAttrs(ctx context.Context, resp *schemas.BifrostResponse, bifro
 		VirtualKeyName:      bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyName),
 		SelectedKeyID:       bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeySelectedKeyID),
 		SelectedKeyName:     bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeySelectedKeyName),
-		RoutingRuleID:       bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceRoutingRuleID),
-		RoutingRuleName:     bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceRoutingRuleName),
+		ModelRouterID:       bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyModelRouterID),
+		ModelRouterName:     bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyModelRouterName),
 		ComplexityTier:      bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceComplexityTier),
 		ComplexityMechanism: bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceComplexityMechanism),
 		TeamIDs:             teamIDs,

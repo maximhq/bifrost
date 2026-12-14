@@ -3,8 +3,8 @@ module github.com/maximhq/bifrost/plugins/modelcatalogresolver
 go 1.27.4
 
 require (
-	github.com/maximhq/bifrost/core v1.19.0
-	github.com/maximhq/bifrost/framework v1.16.0
+	github.com/maximhq/bifrost/core v1.20.0
+	github.com/maximhq/bifrost/framework v1.17.0
 )
 
 require (
