@@ -150,6 +150,7 @@ func TestUpdateMCPClient_DisabledToEnabled_WithInvalidReplacementHeaders_Preflig
 		ID:                "client-1",
 		Name:              "Test",
 		ConnectionType:    schemas.MCPConnectionTypeHTTP,
+		ConnectionString:  schemas.NewSecretVar("https://upstream.example/mcp"),
 		AuthType:          schemas.MCPAuthTypeHeaders,
 		Disabled:          true,
 		Headers:           map[string]schemas.SecretVar{"Authorization": plain("Bearer old")},
