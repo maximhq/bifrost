@@ -121,7 +121,7 @@ On Bifrost Enterprise, an operation whose caller authenticated with an identity-
 
 Both rows are absent when no calling agent was recorded, for example for a virtual-key caller. Rows keep the agent name resolved when their request authenticated, so relinking or deleting a registration changes only later rows.
 
-To find every call an agent made, open the **Calling agent** filter. It lists each client once, named by the agent recorded on its rows, or by its client ID when none was, and its search matches either. Through the API, pass `calling_agent_client_id` (repeat it for several clients; each value is one client ID) to `GET /api/agents/history` and its `stats`, `histogram` and `top-agents` views, and read the available values from the `calling_agents` dimension of `GET /api/agents/history/filterdata`.
+To find the calls made with tokens issued to one identity-provider client, open the **Calling agent** filter. It filters by client ID, not by agent, so a client that was relinked from one agent to another returns the calls made under both. It lists each client once, named by an agent recorded on its rows, or by its client ID when none was, and its search matches either. Through the API, pass `calling_agent_client_id` (repeat it for several clients; each value is one client ID) to `GET /api/agents/history` and its `stats`, `histogram` and `top-agents` views, and read the available values from the `calling_agents` dimension of `GET /api/agents/history/filterdata`.
 
 Agent operation timing measures the agent-facing work. Tokens and model cost belong to the correlated LLM logs; they are not separate token charges on the A2A operation itself.
 
