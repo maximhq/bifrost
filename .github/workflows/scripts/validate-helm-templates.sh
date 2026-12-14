@@ -1673,6 +1673,285 @@ expect_render_failure "gateways: enabled telemetry needs a destination" "destina
   --set "$GW.issuerUrl=https://bifrost.example.com" --set "$GW.gateways.claudeCode.enabled=true" \
   --set "$GW.gateways.claudeCode.telemetry.enabled=true"
 
+# NetworkPolicy: off by default. When enabled, the bundled stores admit only the Bifrost pods,
+# the API port is open unless allowExternal is false, and egress is restricted only when
+# egress.enabled is set, then allowing DNS, egress.ports, the bundled stores, cluster peers and
+# the ports of the external stores configured in the values.
+NP='nps = {d["metadata"]["name"]: d for d in docs if d.get("kind") == "NetworkPolicy"}
+server = {"app.kubernetes.io/name": "bifrost", "app.kubernetes.io/instance": "bifrost", "app.kubernetes.io/component": "server"}
+OPENSHIFT_DNS = [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "openshift-dns"}}}]
+egress_ports = lambda np: sorted(p["port"] for rule in np["spec"].get("egress", []) if rule.get("to") != OPENSHIFT_DNS for p in rule.get("ports", []))
+'
+NP_BUNDLED=(--set networkPolicy.enabled=true --set storage.mode=postgres --set postgresql.enabled=true "${REDIS_BUNDLED[@]}")
+check_workload "networkPolicy: omitted by default" \
+  'assert not any(d.get("kind") == "NetworkPolicy" for d in docs), "NetworkPolicy rendered without being enabled"'
+check_workload "networkPolicy: a release without networkPolicy values (helm upgrade --reuse-values) still renders" \
+  'assert not any(d.get("kind") == "NetworkPolicy" for d in docs), "NetworkPolicy rendered without values"' \
+  --set networkPolicy=null
+check_workload "networkPolicy: enabling it on a release with only networkPolicy.enabled (--reuse-values) uses the defaults" \
+  "$NP"'
+spec = nps["bifrost"]["spec"]
+assert spec["policyTypes"] == ["Ingress"], "policy types: %r" % spec["policyTypes"]
+assert spec["ingress"] == [{"ports": [{"port": 8080, "protocol": "TCP"}]}], "API rule: %r" % spec["ingress"]' \
+  --set networkPolicy.enabled=true --set networkPolicy.allowExternal=null --set networkPolicy.ingressFrom=null --set networkPolicy.egress=null
+check_workload "networkPolicy: egress.enabled alone (--reuse-values) keeps the default TCP 443 rule" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 443], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set networkPolicy.egress.ports=null --set networkPolicy.egress.to=null
+check_workload "networkPolicy: API open to all, bundled stores only from Bifrost, egress left alone" \
+  "$NP"'
+assert sorted(nps) == ["bifrost", "bifrost-database", "bifrost-redis"], "unexpected policies: %r" % sorted(nps)
+spec = nps["bifrost"]["spec"]
+assert spec["policyTypes"] == ["Ingress"], "egress restricted by default: %r" % spec["policyTypes"]
+assert spec["ingress"] == [{"ports": [{"port": 8080, "protocol": "TCP"}]}], "API rule: %r" % spec["ingress"]
+for name, ports in (("bifrost-database", [5432]), ("bifrost-redis", [6379])):
+    rule = nps[name]["spec"]["ingress"][0]
+    assert rule["from"] == [{"podSelector": {"matchLabels": server}}], "%s admits more than Bifrost: %r" % (name, rule)
+    assert [p["port"] for p in rule["ports"]] == ports, "%s ports: %r" % (name, rule["ports"])' \
+  "${NP_BUNDLED[@]}"
+check_workload "networkPolicy: allowExternal false admits only ingressFrom to the API port" \
+  "$NP"'
+assert nps["bifrost"]["spec"]["ingress"][0]["from"] == [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}}], "ingressFrom not applied"' \
+  --set networkPolicy.enabled=true --set networkPolicy.allowExternal=false \
+  --set-json 'networkPolicy.ingressFrom=[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"ingress-nginx"}}}]'
+check_workload "networkPolicy: allowExternal false with no ingressFrom admits nobody, not everybody" \
+  "$NP"'
+assert "ingress" not in nps["bifrost"]["spec"], "an API rule rendered: %r" % nps["bifrost"]["spec"].get("ingress")' \
+  --set networkPolicy.enabled=true --set networkPolicy.allowExternal=false --set-json 'networkPolicy.ingressFrom=[]'
+# Kubernetes rejects a peer that names nothing, and an ipBlock together with a selector.
+expect_render_failure "networkPolicy: schema rejects an empty ingressFrom peer" \
+  "/networkPolicy/ingressFrom/0" \
+  --set networkPolicy.enabled=true --set networkPolicy.allowExternal=false --set-json 'networkPolicy.ingressFrom=[{}]'
+expect_render_failure "networkPolicy: schema rejects a null selector as a peer" \
+  "/networkPolicy/ingressFrom/0" \
+  --set networkPolicy.enabled=true --set networkPolicy.allowExternal=false --set-json 'networkPolicy.ingressFrom=[{"podSelector":null}]'
+expect_render_failure "networkPolicy: schema rejects an egress.to ipBlock without cidr" \
+  "/networkPolicy/egress/to/0" \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.to=[{"ipBlock":{}}]'
+expect_render_failure "networkPolicy: schema rejects a malformed ipBlock cidr" \
+  "/networkPolicy/ingressFrom/0/ipBlock/cidr" \
+  --set networkPolicy.enabled=true --set networkPolicy.allowExternal=false --set-json 'networkPolicy.ingressFrom=[{"ipBlock":{"cidr":"not-a-cidr"}}]'
+expect_render_failure "networkPolicy: schema rejects a cidr with an out-of-range prefix" \
+  "/networkPolicy/ingressFrom/0/ipBlock/cidr" \
+  --set networkPolicy.enabled=true --set networkPolicy.allowExternal=false --set-json 'networkPolicy.ingressFrom=[{"ipBlock":{"cidr":"10.0.0.0/33"}}]'
+expect_render_failure "networkPolicy: schema rejects a malformed ipBlock except entry" \
+  "/networkPolicy/egress/to/0/ipBlock/except/0" \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true \
+  --set-json 'networkPolicy.egress.to=[{"ipBlock":{"cidr":"10.0.0.0/8","except":["10.1.0.0"]}}]'
+check_workload "networkPolicy: IPv4 and IPv6 ipBlocks with except are accepted" \
+  "$NP"'
+assert nps["bifrost"]["spec"]["ingress"][0]["from"] == [{"ipBlock": {"cidr": "10.0.0.0/8", "except": ["10.1.0.0/16"]}}, {"ipBlock": {"cidr": "2001:db8::/32"}}], "from: %r" % nps["bifrost"]["spec"]["ingress"][0].get("from")' \
+  --set networkPolicy.enabled=true --set networkPolicy.allowExternal=false \
+  --set-json 'networkPolicy.ingressFrom=[{"ipBlock":{"cidr":"10.0.0.0/8","except":["10.1.0.0/16"]}},{"ipBlock":{"cidr":"2001:db8::/32"}}]'
+check_workload "networkPolicy: IPv6 CIDRs with a dotted-decimal tail are accepted in cidr and except" \
+  "$NP"'
+assert nps["bifrost"]["spec"]["ingress"][0]["from"] == [{"ipBlock": {"cidr": "2001:db8::192.0.2.0/120", "except": ["2001:db8::192.0.2.128/121"]}}], "from: %r" % nps["bifrost"]["spec"]["ingress"][0].get("from")' \
+  --set networkPolicy.enabled=true --set networkPolicy.allowExternal=false \
+  --set-json 'networkPolicy.ingressFrom=[{"ipBlock":{"cidr":"2001:db8::192.0.2.0/120","except":["2001:db8::192.0.2.128/121"]}}]'
+expect_render_failure "networkPolicy: schema rejects a dotted-decimal IPv6 tail with an octet over 255" \
+  "/networkPolicy/ingressFrom/0/ipBlock/cidr" \
+  --set networkPolicy.enabled=true --set networkPolicy.allowExternal=false --set-json 'networkPolicy.ingressFrom=[{"ipBlock":{"cidr":"2001:db8::192.0.2.256/120"}}]'
+check_workload "networkPolicy: an empty selector is a valid peer (all pods in the namespace)" \
+  "$NP"'
+assert nps["bifrost"]["spec"]["ingress"][0]["from"] == [{"podSelector": {}}], "from: %r" % nps["bifrost"]["spec"]["ingress"][0].get("from")' \
+  --set networkPolicy.enabled=true --set networkPolicy.allowExternal=false --set-json 'networkPolicy.ingressFrom=[{"podSelector":{}}]'
+expect_render_failure "networkPolicy: schema rejects an egress.to peer with ipBlock and a selector" \
+  "/networkPolicy/egress/to/0" \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true \
+  --set-json 'networkPolicy.egress.to=[{"ipBlock":{"cidr":"10.0.0.0/8"},"namespaceSelector":{}}]'
+expect_render_failure "networkPolicy: ingressFrom while allowExternal is true fails instead of being ignored" \
+  "networkPolicy.ingressFrom is set while networkPolicy.allowExternal is true" \
+  --set networkPolicy.enabled=true \
+  --set-json 'networkPolicy.ingressFrom=[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"ingress-nginx"}}}]'
+expect_render_failure "networkPolicy: schema rejects an unknown key" \
+  "additional properties 'ingressFromm' not allowed" \
+  --set networkPolicy.enabled=true --set-json 'networkPolicy.ingressFromm=[]'
+expect_render_failure "networkPolicy: schema rejects an unknown egress key" \
+  "additional properties 'allowDNS' not allowed" \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.allowDNS=true
+check_workload "networkPolicy: egress allows DNS, egress.ports and the bundled stores" \
+  "$NP"'
+spec = nps["bifrost"]["spec"]
+assert spec["policyTypes"] == ["Ingress", "Egress"], "egress not restricted"
+assert egress_ports(nps["bifrost"]) == [53, 53, 443, 5432, 6379], "egress ports: %r" % egress_ports(nps["bifrost"])
+stores = [r for r in spec["egress"] if "to" in r and r["to"] != OPENSHIFT_DNS]
+assert all(r["to"][0]["podSelector"]["matchLabels"]["app.kubernetes.io/component"] in ("database", "redis") for r in stores), "bundled store egress not limited to the store pods"' \
+  "${NP_BUNDLED[@]}" --set networkPolicy.egress.enabled=true
+check_workload "networkPolicy: egress allows OpenShift's DNS pods on 5353, only in openshift-dns" \
+  "$NP"'
+rules = [r for r in nps["bifrost"]["spec"]["egress"] if r.get("to") == OPENSHIFT_DNS]
+assert [sorted((p["port"], p["protocol"]) for p in r["ports"]) for r in rules] == [[(5353, "TCP"), (5353, "UDP")]], "OpenShift DNS rule: %r" % rules' \
+  "${NP_BUNDLED[@]}" --set networkPolicy.egress.enabled=true
+check_workload "networkPolicy: an empty egress.ports adds no rule that would allow every port" \
+  "$NP"'
+assert all(r.get("ports") for r in nps["bifrost"]["spec"]["egress"]), "an egress rule without ports allows all: %r" % nps["bifrost"]["spec"]["egress"]
+assert egress_ports(nps["bifrost"]) == [53, 53, 5432, 6379], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  "${NP_BUNDLED[@]}" --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]'
+check_workload "networkPolicy: external PostgreSQL and Redis ports are allowed to any destination" \
+  "$NP"'
+assert sorted(nps) == ["bifrost"], "store policies rendered for external stores: %r" % sorted(nps)
+external = [r for r in nps["bifrost"]["spec"]["egress"] if "to" not in r and r["ports"][0]["port"] != 53]
+assert [p["port"] for r in external for p in r["ports"]] == [443, 15432, 16379], "external ports: %r" % external' \
+  "${NP_BUNDLED[@]}" --set networkPolicy.egress.enabled=true \
+  --set postgresql.external.enabled=true --set postgresql.external.host=db.example.com --set postgresql.external.port=15432 \
+  --set vectorStore.redis.external.enabled=true --set vectorStore.redis.external.host=redis.example.com --set vectorStore.redis.external.port=16379
+check_workload "networkPolicy: ClickHouse logs store uses the native TLS port by default" \
+  "$NP"'
+assert 9440 in egress_ports(nps["bifrost"]), "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true \
+  --set storage.logsStore.type=clickhouse --set storage.logsStore.clickhouse.host=ch.example.com --set storage.logsStore.clickhouse.secure=true
+check_workload "networkPolicy: ClickHouse with an empty port allows the client's protocol default" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 9440], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set storage.logsStore.type=clickhouse --set storage.logsStore.clickhouse.host=ch.example.com --set storage.logsStore.clickhouse.secure=true \
+  --set-json 'storage.logsStore.clickhouse.port=""'
+check_workload "networkPolicy: Weaviate port comes only from a host:port suffix" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 80, 443], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.external.enabled=true --set vectorStore.weaviate.external.host=weaviate-0
+check_workload "networkPolicy: Weaviate gRPC host without a port gets 443 when grpcSecured" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 443, 8080], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.external.enabled=true --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
+  --set vectorStore.weaviate.external.grpcHost=grpc.example.com --set vectorStore.weaviate.external.grpcSecured=true
+check_workload "networkPolicy: Weaviate gRPC host without a port gets 80 when not secured, explicit ports kept" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 80, 8080], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.external.enabled=true --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
+  --set vectorStore.weaviate.external.grpcHost=grpc.example.com
+check_workload "networkPolicy: Weaviate gRPC host with an explicit port keeps that port" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 8080, 50051], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.external.enabled=true --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
+  --set vectorStore.weaviate.external.grpcHost=grpc.example.com:50051 --set vectorStore.weaviate.external.grpcSecured=true
+check_workload "networkPolicy: Weaviate gRPC bare IPv6 host gets grpc-go's default 443, not its last group" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 443, 8080], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.external.enabled=true --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
+  --set-json 'vectorStore.weaviate.external.grpcHost="2001:db8::10"'
+check_workload "networkPolicy: Weaviate gRPC bracketed IPv6 host with a port keeps that port" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 8080, 50051], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.external.enabled=true --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
+  --set-json 'vectorStore.weaviate.external.grpcHost="[2001:db8::10]:50051"' --set vectorStore.weaviate.external.grpcSecured=true
+check_workload "networkPolicy: Weaviate gRPC bracketed IPv6 host without a port gets 443" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 443, 8080], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.external.enabled=true --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
+  --set-json 'vectorStore.weaviate.external.grpcHost="[2001:db8::10]"'
+check_workload "networkPolicy: Weaviate gRPC target with a scheme keeps the endpoint's port" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 8080, 50051], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.external.enabled=true --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
+  --set-json 'vectorStore.weaviate.external.grpcHost="dns:///weaviate.example.com:50051"'
+check_workload "networkPolicy: Weaviate gRPC target with a scheme and no port gets 443 even when not secured" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 443, 8080], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.external.enabled=true --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
+  --set-json 'vectorStore.weaviate.external.grpcHost="dns:///weaviate.example.com"'
+check_workload "networkPolicy: Weaviate gRPC dns: target without slashes keeps the endpoint's port" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 8080, 50051], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.external.enabled=true --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
+  --set-json 'vectorStore.weaviate.external.grpcHost="dns:weaviate.example.com:50051"'
+check_workload "networkPolicy: external pgvector database port is allowed" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 15433], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set storage.mode=sqlite --set vectorStore.enabled=true --set vectorStore.type=pgvector \
+  --set vectorStore.pgvector.external.enabled=true --set vectorStore.pgvector.external.host=vec.example.com \
+  --set vectorStore.pgvector.external.port=15433 --set vectorStore.pgvector.external.user=vec \
+  --set vectorStore.pgvector.external.database=vectors
+check_workload "networkPolicy: external pgvector with an empty port allows the client's default 5432" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 5432], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set storage.mode=sqlite --set vectorStore.enabled=true --set vectorStore.type=pgvector \
+  --set vectorStore.pgvector.external.enabled=true --set vectorStore.pgvector.external.host=vec.example.com \
+  --set-json 'vectorStore.pgvector.external.port=""' --set vectorStore.pgvector.external.user=vec \
+  --set vectorStore.pgvector.external.database=vectors
+check_workload "networkPolicy: pgvector on the external PostgreSQL allows its port when storage is not postgres" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 15432], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set storage.mode=sqlite --set vectorStore.enabled=true --set vectorStore.type=pgvector \
+  --set postgresql.external.enabled=true --set postgresql.external.host=db.example.com --set postgresql.external.port=15432
+check_workload "networkPolicy: pgvector on the bundled PostgreSQL reaches the database pod" \
+  "$NP"'
+stores = [r for r in nps["bifrost"]["spec"]["egress"] if "to" in r and r["to"] != OPENSHIFT_DNS]
+assert [(r["to"][0]["podSelector"]["matchLabels"]["app.kubernetes.io/component"], [p["port"] for p in r["ports"]]) for r in stores] == [("database", [5432])], "store egress: %r" % stores' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set storage.mode=postgres --set postgresql.enabled=true --set vectorStore.enabled=true --set vectorStore.type=pgvector
+check_workload "networkPolicy: egress.ports accepts named ports, UDP and a numeric endPort range" \
+  "$NP"'
+rule = [r for r in nps["bifrost"]["spec"]["egress"] if any(p.get("port") == "https" for p in r["ports"])]
+assert rule and rule[0]["ports"] == [{"port": "https", "protocol": "TCP"}, {"port": 4317, "protocol": "UDP"}, {"port": 30000, "endPort": 32767}], "ports: %r" % rule' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true \
+  --set-json 'networkPolicy.egress.ports=[{"port":"https","protocol":"TCP"},{"port":4317,"protocol":"UDP"},{"port":30000,"endPort":32767}]'
+expect_render_failure "networkPolicy: schema rejects egress port 0" \
+  "/networkPolicy/egress/ports/0/port" \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[{"port":0}]'
+expect_render_failure "networkPolicy: schema rejects an unknown egress protocol" \
+  "/networkPolicy/egress/ports/0/protocol" \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[{"port":443,"protocol":"HTPS"}]'
+expect_render_failure "networkPolicy: schema rejects endPort with a named port" \
+  "/networkPolicy/egress/ports/0" \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[{"port":"https","endPort":8443}]'
+expect_render_failure "networkPolicy: template rejects endPort with a named port when the schema is skipped (as on Helm 3)" \
+  "networkPolicy.egress.ports\[0\] sets endPort without a numeric port" --skip-schema-validation \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[{"port":"https","endPort":8443}]'
+expect_render_failure "networkPolicy: template rejects endPort without a port when the schema is skipped (as on Helm 3)" \
+  "networkPolicy.egress.ports\[0\] sets endPort without a numeric port" --skip-schema-validation \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[{"endPort":8443}]'
+expect_render_failure "networkPolicy: rejects an endPort below port" \
+  "networkPolicy.egress.ports\[1\] has endPort 443 below port 8443" \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[{"port":443},{"port":8443,"endPort":443}]'
+check_workload "networkPolicy: egress.ports accepts an endPort equal to port" \
+  "$NP"'
+rule = [r for r in nps["bifrost"]["spec"]["egress"] if any(p.get("endPort") for p in r["ports"])]
+assert rule and rule[0]["ports"] == [{"port": 8443, "endPort": 8443}], "ports: %r" % rule' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[{"port":8443,"endPort":8443}]'
+expect_render_failure "networkPolicy: schema rejects a misspelled egress port key" \
+  "/networkPolicy/egress/ports/0" \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[{"prot":443}]'
+check_workload "networkPolicy: cluster gossip and gRPC only between Bifrost pods" \
+  "$NP"'
+peers = [r for r in nps["bifrost"]["spec"]["ingress"] if "from" in r]
+assert peers == [{"from": [{"podSelector": {"matchLabels": server}}], "ports": [{"port": 7946, "protocol": "TCP"}, {"port": 7946, "protocol": "UDP"}, {"port": 10102, "protocol": "TCP"}]}], "cluster rule: %r" % peers' \
+  --set networkPolicy.enabled=true --set bifrost.cluster.enabled=true
+check_workload "networkPolicy: broker cluster transport can reach the broker's port" \
+  "$NP"'
+assert 50051 in egress_ports(nps["bifrost"]), "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set bifrost.cluster.enabled=true \
+  --set bifrost.cluster.type=broker --set bifrost.cluster.broker.address=broker.example.com:50051
+check_workload "networkPolicy: the A2A gRPC listener gets the API port's sources" \
+  "$NP"'
+api = [r for r in nps["bifrost"]["spec"]["ingress"] if any(p["port"] == 8080 for p in r["ports"])]
+assert api == [{"ports": [{"port": 8080, "protocol": "TCP"}, {"port": 9095, "protocol": "TCP"}], "from": [{"podSelector": {"matchLabels": {"app": "gw"}}}]}], "API rule: %r" % api' \
+  --set networkPolicy.enabled=true --set networkPolicy.allowExternal=false --set-json 'networkPolicy.ingressFrom=[{"podSelector":{"matchLabels":{"app":"gw"}}}]' \
+  --set bifrost.server.a2aGrpcBaseDomain=a2a.example.com --set bifrost.server.a2aGrpcPort=9095
+
 # pgvector renders its own Postgres connection: the external block when enabled,
 # otherwise the chart's PostgreSQL, and refuses to render with neither.
 echo ""

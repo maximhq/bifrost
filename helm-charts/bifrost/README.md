@@ -11,6 +11,7 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 ### Upcoming
 
 - Added `rbac.licenseCheck.create` (default `true`): a ClusterRole and ClusterRoleBinding (`<release>-license-check-<hash>`, unique per namespace and release) that let the pod `get` the `kube-system` namespace and the OpenShift `ClusterVersion` `version`. Bifrost Enterprise licenses bound to a Kubernetes or OpenShift cluster need them. **Upgrade note:** these are the chart's first cluster-scoped objects, so `helm upgrade` now needs rights to create ClusterRoles. If the deploying account cannot, set `rbac.licenseCheck.create=false`; a cluster-bound license then needs the same rule applied by hand, or it reports a mismatch.
+- Added `networkPolicy.*` (default off): NetworkPolicies for the Bifrost pods and the stores this chart deploys, with optional egress restriction. See [Network Policy Configuration](#network-policy-configuration) for what each setting allows.
 
 ### 2.1.53
 
@@ -1332,6 +1333,17 @@ ingress:
       hosts:
         - bifrost.example.com
 ```
+
+### Network Policy Configuration
+
+| Parameter                         | Description                                                                                                                                                                                                                 | Default             |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `networkPolicy.enabled`           | **[Upcoming]** Create NetworkPolicies for the Bifrost pods and the stores this chart deploys. The bundled stores' ports then accept connections only from the Bifrost pods; the Redis exporter port follows the API port's rule.                                                         | `false`             |
+| `networkPolicy.allowExternal`     | **[Upcoming]** Accept connections to the Bifrost API port (and the A2A gRPC port, when configured) from any source. When `false`, only `networkPolicy.ingressFrom` can connect.                                                                                      | `true`              |
+| `networkPolicy.ingressFrom`       | **[Upcoming]** NetworkPolicyPeers that can reach the Bifrost API port (and the Redis exporter) when `allowExternal` is `false`. Must be empty while `allowExternal` is `true`; the chart fails otherwise.                     | `[]`                |
+| `networkPolicy.egress.enabled`    | **[Upcoming]** Restrict the Bifrost pods' egress. Always allowed: DNS (port 53, plus 5353 to the `openshift-dns` namespace); the bundled stores and cluster peers, to their pods only; and the ports of configured external stores (PostgreSQL, pgvector, Redis, Qdrant, Weaviate, ClickHouse) and of a cluster broker, to any destination. Ports given as `env.VAR` references are unknown at render time; add them to `egress.ports`, and their destination to `egress.to` unless it is empty.         | `false`             |
+| `networkPolicy.egress.ports`      | **[Upcoming]** Additional NetworkPolicyPorts the Bifrost pods can connect to, e.g. self-hosted models, MCP servers, OTLP (4317) or Vault (8200).                                                                            | `[{port: 443, protocol: TCP}]` |
+| `networkPolicy.egress.to`         | **[Upcoming]** NetworkPolicyPeers for `egress.ports`. Empty allows any destination.                                                                                                                                         | `[]`                |
 
 ### Auto-scaling Configuration
 
