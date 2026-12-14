@@ -133,6 +133,8 @@ make dev PORT=8790 APP_DIR="$TASK_CONTENT_LENGTH_APP_DIR"
 
 The isolated profile obtains pricing metadata from the fixture and uses dummy provider
 keys. It does not require the backing services used by the normal integration profile.
+Like the python integration profile, it sets `client.enforce_auth_on_inference` to `false`: a fresh
+gateway otherwise requires a virtual key on every inference request, and the fixture cases send none.
 After `/health` responds, run the three cases in a third terminal:
 
 ```bash
@@ -407,7 +409,11 @@ returns 200 with `"\n"`, whatever the `response_format`. Folder 341 runs on thes
 into `--folder` above to run it.
 The same gateway config also registers an Azure key; the fixture answers model `azure-filtered` on
 `/openai/v1/chat/completions` with Azure `prompt_filter_results` and per-choice `content_filter_results`,
-which is how the dropped-annotation defect was measured.
+which is how the dropped-annotation defect was measured. Model `azure-prompt-blocked` answers the way
+Azure does when its content filter blocks a prompt: HTTP 400 with code `content_filter`, the
+classification under `innererror.content_filter_result` on `/openai/v1/chat/completions` and
+`/openai/v1/completions`, and under `content_filters` on `/openai/v1/responses`. Folder 270 runs against
+it (`FEATURE="azure content filter errors"`).
 The cases are skipped unless `providerErrorFixture=1`.
 
 Cases 154.9 and 154.10 (`anthropic error code`) use the same isolated profile's Anthropic key.

@@ -60,7 +60,8 @@
           "name": "local-error-fixture",
           "value": "test-key",
           "models": [
-            "azure-filtered"
+            "azure-filtered",
+            "azure-prompt-blocked"
           ],
           "weight": 1,
           "azure_key_config": {
