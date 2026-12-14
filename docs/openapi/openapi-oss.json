@@ -124114,38 +124114,6 @@
             "readOnly": true,
             "description": "True for a router the upgrade from routing rules made. Set on every read and never stored, so a body that sends it changes nothing. Omitted when false."
           },
-          "tier_boundaries": {
-            "allOf": [
-              {
-                "type": "object",
-                "deprecated": true,
-                "description": "Deprecated score thresholds for the retired lexical complexity classifier.\nThis block is optional and ignored by semantic classification, but remains\naccepted for backward compatibility. When supplied, values must satisfy\n0 < simple_medium < medium_complex < 1.\n",
-                "additionalProperties": false,
-                "required": [
-                  "simple_medium",
-                  "medium_complex"
-                ],
-                "properties": {
-                  "simple_medium": {
-                    "type": "number",
-                    "deprecated": true,
-                    "description": "Deprecated score boundary between SIMPLE and MEDIUM tiers (ignored by semantic classification)",
-                    "exclusiveMinimum": 0,
-                    "exclusiveMaximum": 1
-                  },
-                  "medium_complex": {
-                    "type": "number",
-                    "deprecated": true,
-                    "description": "Deprecated score boundary between MEDIUM and COMPLEX tiers (ignored by semantic classification)",
-                    "exclusiveMinimum": 0,
-                    "exclusiveMaximum": 1
-                  }
-                }
-              }
-            ],
-            "deprecated": true,
-            "description": "Classifier routers only. Deprecated - stored and returned, but no classifier reads it."
-          },
           "keywords": {
             "allOf": [
               {
@@ -124880,9 +124848,6 @@
           }
         ],
         "dependentRequired": {
-          "tier_boundaries": [
-            "keywords"
-          ],
           "classifier": [
             "keywords"
           ],
@@ -124932,38 +124897,6 @@
             "type": "boolean",
             "readOnly": true,
             "description": "True for a router the upgrade from routing rules made. Set on every read and never stored, so a body that sends it changes nothing. Omitted when false."
-          },
-          "tier_boundaries": {
-            "allOf": [
-              {
-                "type": "object",
-                "deprecated": true,
-                "description": "Deprecated score thresholds for the retired lexical complexity classifier.\nThis block is optional and ignored by semantic classification, but remains\naccepted for backward compatibility. When supplied, values must satisfy\n0 < simple_medium < medium_complex < 1.\n",
-                "additionalProperties": false,
-                "required": [
-                  "simple_medium",
-                  "medium_complex"
-                ],
-                "properties": {
-                  "simple_medium": {
-                    "type": "number",
-                    "deprecated": true,
-                    "description": "Deprecated score boundary between SIMPLE and MEDIUM tiers (ignored by semantic classification)",
-                    "exclusiveMinimum": 0,
-                    "exclusiveMaximum": 1
-                  },
-                  "medium_complex": {
-                    "type": "number",
-                    "deprecated": true,
-                    "description": "Deprecated score boundary between MEDIUM and COMPLEX tiers (ignored by semantic classification)",
-                    "exclusiveMinimum": 0,
-                    "exclusiveMaximum": 1
-                  }
-                }
-              }
-            ],
-            "deprecated": true,
-            "description": "Classifier routers only. Deprecated - stored and returned, but no classifier reads it."
           },
           "keywords": {
             "allOf": [
@@ -125549,7 +125482,7 @@
       },
       "ModelRouterRead": {
         "type": "object",
-        "description": "A model router as Bifrost returns it, with ModelRouter's fields read back as stored. A conditional router has no classifier settings, so its keywords lists are null and its tier_boundaries are 0; in a list read with include_keywords=false every router's keywords lists are null. ModelRouter's cross-field rules bind what a request sends, not this.",
+        "description": "A model router as Bifrost returns it, with ModelRouter's fields read back as stored. A conditional router has no classifier settings, so its keywords lists are null; in a list read with include_keywords=false every router's keywords lists are null. ModelRouter's cross-field rules bind what a request sends, not this.",
         "required": [
           "id",
           "name"
@@ -125586,19 +125519,6 @@
             "type": "boolean",
             "readOnly": true,
             "description": "True for a router the upgrade from routing rules made. Set on every read and never stored, so a body that sends it changes nothing. Omitted when false."
-          },
-          "tier_boundaries": {
-            "type": "object",
-            "deprecated": true,
-            "description": "Classifier routers only. Deprecated - stored and returned, but no classifier reads it. A conditional router returns 0 for both.",
-            "properties": {
-              "simple_medium": {
-                "type": "number"
-              },
-              "medium_complex": {
-                "type": "number"
-              }
-            }
           },
           "keywords": {
             "type": "object",
@@ -126496,32 +126416,6 @@
               }
             ],
             "properties": {
-              "tier_boundaries": {
-                "type": "object",
-                "deprecated": true,
-                "description": "Deprecated score thresholds for the retired lexical complexity classifier.\nThis block is optional and ignored by semantic classification, but remains\naccepted for backward compatibility. When supplied, values must satisfy\n0 < simple_medium < medium_complex < 1.\n",
-                "additionalProperties": false,
-                "required": [
-                  "simple_medium",
-                  "medium_complex"
-                ],
-                "properties": {
-                  "simple_medium": {
-                    "type": "number",
-                    "deprecated": true,
-                    "description": "Deprecated score boundary between SIMPLE and MEDIUM tiers (ignored by semantic classification)",
-                    "exclusiveMinimum": 0,
-                    "exclusiveMaximum": 1
-                  },
-                  "medium_complex": {
-                    "type": "number",
-                    "deprecated": true,
-                    "description": "Deprecated score boundary between MEDIUM and COMPLEX tiers (ignored by semantic classification)",
-                    "exclusiveMinimum": 0,
-                    "exclusiveMaximum": 1
-                  }
-                }
-              },
               "keywords": {
                 "type": "object",
                 "description": "Reference phrases for semantic complexity classification, one list per tier.\nEach request is embedded and takes the tier of its nearest phrase. Entries\nshould be whole example prompts rather than individual keywords. Each phrase\nis limited to 2000 characters, the normalized lists may contain at most 750\nphrases combined, and the same phrase cannot appear in two tiers. The field\nnames predate semantic classification and are kept for backward compatibility.\n",

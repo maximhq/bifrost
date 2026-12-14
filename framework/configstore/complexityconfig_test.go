@@ -228,18 +228,6 @@ func TestComplexityAnalyzerConfigNormalizedPreservesLexicalCrossTierDuplicates(t
 	require.NoError(t, normalized.Validate())
 }
 
-// TestComplexityAnalyzerConfigNormalizedDefaultsOmittedLegacyBoundaries keeps
-// the deprecated boundary block optional without leaving the dormant analyzer
-// in an invalid zero-value state.
-func TestComplexityAnalyzerConfigNormalizedDefaultsOmittedLegacyBoundaries(t *testing.T) {
-	cfg := testComplexityAnalyzerConfig()
-	cfg.TierBoundaries = ComplexityTierBoundaries{}
-
-	normalized := cfg.Normalized()
-	assert.Equal(t, DefaultComplexityTierBoundaries(), normalized.TierBoundaries)
-	require.NoError(t, normalized.Validate())
-}
-
 // roundTripComplexityAnalyzerConfig persists a config through both
 // governance_config rows and reads it back the way the store does, so tests
 // exercise the split rather than one row in isolation.
@@ -348,7 +336,6 @@ func TestDecodeComplexityAnalyzerConfigSemanticRoundTrip(t *testing.T) {
 	cfg := testSemanticAnalyzerConfig()
 	cfg.Session = &ComplexitySessionConfig{Enabled: true}
 	cfg.ConfigHashes = ComplexityAnalyzerConfigHashes{
-		TierBoundaries:   "tier-hash",
 		SimpleKeywords:   "simple-hash",
 		MediumKeywords:   "medium-hash",
 		ComplexKeywords:  "complex-hash",
@@ -641,20 +628,6 @@ func TestPersistedAnalyzerRowStaysReadableByPreSemanticBifrost(t *testing.T) {
 		assert.NotContains(t, string(raw), "medium_keywords")
 		assert.NotContains(t, string(raw), "complex_keywords")
 	})
-
-	t.Run("operator raised medium_complex above the released default", func(t *testing.T) {
-		cfg := testSemanticAnalyzerConfig()
-		cfg.TierBoundaries = ComplexityTierBoundaries{SimpleMedium: 0.7, MediumComplex: 0.8}
-
-		raw, err := encodeComplexityAnalyzerConfig(cfg.Normalized())
-		require.NoError(t, err)
-
-		var row preSemanticAnalyzerRow
-		require.NoError(t, json.Unmarshal(raw, &row))
-		require.NoError(t, row.validate(),
-			"a synthesized third boundary must satisfy the old validator at any medium_complex")
-		assert.Greater(t, row.TierBoundaries.ComplexReasoning, 0.8)
-	})
 }
 
 func TestLegacyComplexReasoningBoundary(t *testing.T) {
@@ -718,10 +691,6 @@ func TestPreSemanticRewriteOfAnalyzerRowLeavesSemanticRowIntact(t *testing.T) {
 	assert.Equal(t, cfg.Normalized().Semantic, combined.Semantic)
 	assert.Equal(t, "settings-hash", combined.ConfigHashes.SemanticSettings)
 	assert.Equal(t, "fingerprint-1", combined.EmbeddingFingerprint)
-
-	// Its own edits are respected for the one thing it does own.
-	assert.Equal(t, 0.15, combined.TierBoundaries.SimpleMedium)
-	assert.Equal(t, 0.35, combined.TierBoundaries.MediumComplex)
 }
 
 // TestGetComplexityConfigNeedsSemanticRow pins that an analyzer row on its own
@@ -1344,7 +1313,7 @@ func TestComplexitySuggestionsPersistOutsideTheStrictSemanticBlock(t *testing.T)
 
 	row, err := decodeComplexitySemanticConfigRow(data)
 	require.NoError(t, err)
-	combined := applyComplexitySemanticConfigRow(&ComplexityAnalyzerConfig{TierBoundaries: cfg.TierBoundaries}, row)
+	combined := applyComplexitySemanticConfigRow(&ComplexityAnalyzerConfig{}, row)
 	assert.Equal(t, cfg.Normalized().Suggestions, combined.Suggestions)
 }
 

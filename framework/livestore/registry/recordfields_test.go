@@ -538,8 +538,7 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	requireLoaderFillsEveryField(t, "plugin", plugins, nil)
 
 	router := &configstore.ModelRouter{ID: "support", Name: "Support", Description: "support traffic", ComplexityAnalyzerConfig: configstore.ComplexityAnalyzerConfig{
-		TierBoundaries: configstore.ComplexityTierBoundaries{SimpleMedium: 0.1, MediumComplex: 0.3},
-		Keywords:       configstore.ComplexityEditableKeywordConfig{SimpleKeywords: []string{"hello"}, MediumKeywords: []string{"api"}, ComplexKeywords: []string{"tradeoffs"}},
+		Keywords: configstore.ComplexityEditableKeywordConfig{SimpleKeywords: []string{"hello"}, MediumKeywords: []string{"api"}, ComplexKeywords: []string{"tradeoffs"}},
 	}}
 	router.ConfigHashes, err = configstore.GenerateComplexityAnalyzerConfigHashes(&router.ComplexityAnalyzerConfig)
 	require.NoError(t, err)

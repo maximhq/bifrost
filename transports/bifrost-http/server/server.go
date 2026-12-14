@@ -3844,7 +3844,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	// Initialize high-performance configuration store with dedicated database
 	s.Config, err = lib.LoadConfig(ctx, configDir)
 	if err != nil {
-		return fmt.Errorf("failed to load config %v", err)
+		return fmt.Errorf("failed to load config: %w", err)
 	}
 	// Set once, before bifrost.Init builds the provider clients: fasthttp clients read the
 	// User-Agent when they are built. Changing disable_bifrost_user_agent takes a restart.

@@ -2258,10 +2258,6 @@ func TestMergeGovernanceConfig_ForceFileSyncPreservesBudgetRuntimeState(t *testi
 
 func testFileComplexityAnalyzerConfig() *configstore.ComplexityAnalyzerConfig {
 	return &configstore.ComplexityAnalyzerConfig{
-		TierBoundaries: configstore.ComplexityTierBoundaries{
-			SimpleMedium:  0.20,
-			MediumComplex: 0.40,
-		},
 		Keywords: configstore.ComplexityEditableKeywordConfig{
 			MediumKeywords:  []string{"file-code"},
 			ComplexKeywords: []string{"file-reason"},
@@ -13593,25 +13589,32 @@ func TestSQLite_Budget_NewFromFile(t *testing.T) {
 	t.Log("✓ New budget from file added to DB with hash")
 }
 
-// TestLoadConfig_IgnoresRoutingRulesAndComplexityRouterSettings pins that a gateway starts on a
-// config.json that still declares routing rules or the Complexity Router settings, with or without
-// a config store. Both became model routers, so the file's entries are dropped: no rule in the file
-// becomes a model router. An empty routing_rules list loads the same way.
-func TestLoadConfig_IgnoresRoutingRulesAndComplexityRouterSettings(t *testing.T) {
+// TestLoadConfig_RefusesRoutingRulesAndComplexityRouterSettings pins that a gateway does not start
+// on a config.json that still declares routing rules, the Complexity Router settings or a model
+// router's tier_boundaries, with or without a config store: v3.0.0 removed them, and the error names
+// the migration command. An empty routing_rules list declares nothing, so the gateway starts.
+func TestLoadConfig_RefusesRoutingRulesAndComplexityRouterSettings(t *testing.T) {
 	initTestLogger()
 	rules := []tables.TableRoutingRule{{
 		ID: "rr-1", Name: "alias", Scope: "global", CelExpression: `model == "assistant"`, Enabled: schemas.Ptr(true),
 		Targets: []tables.TableRoutingTarget{{Provider: schemas.Ptr("openai"), Model: schemas.Ptr("gpt-4o"), Weight: 1}},
 	}}
+	tierRouter := json.RawMessage(`[{"id":"support","name":"Support","keywords":{"simple_keywords":["hi"],"medium_keywords":["build a form"],"complex_keywords":["design a system"]},"tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4}}]`)
 	cases := []struct {
-		name       string
-		governance *configstore.GovernanceConfig
-		noStore    bool
+		name         string
+		governance   *configstore.GovernanceConfig
+		modelRouters json.RawMessage
+		noStore      bool
+		want         []string
 	}{
-		{name: "routing rules", governance: &configstore.GovernanceConfig{RoutingRules: rules}},
-		{name: "the Complexity Router settings", governance: &configstore.GovernanceConfig{ComplexityAnalyzerConfig: testFileComplexityAnalyzerConfig()}},
-		{name: "both", governance: &configstore.GovernanceConfig{RoutingRules: rules, ComplexityAnalyzerConfig: testFileComplexityAnalyzerConfig()}},
-		{name: "both, without a config store", governance: &configstore.GovernanceConfig{RoutingRules: rules, ComplexityAnalyzerConfig: testFileComplexityAnalyzerConfig()}, noStore: true},
+		{name: "routing rules", governance: &configstore.GovernanceConfig{RoutingRules: rules},
+			want: []string{"config.json declares governance.routing_rules, which v3.0.0 removed: routing rules are now model routers. To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config "}},
+		{name: "the Complexity Router settings", governance: &configstore.GovernanceConfig{ComplexityAnalyzerConfig: testFileComplexityAnalyzerConfig()},
+			want: []string{"config.json declares governance.complexity_analyzer_config, which v3.0.0 removed"}},
+		{name: "both, without a config store", governance: &configstore.GovernanceConfig{RoutingRules: rules, ComplexityAnalyzerConfig: testFileComplexityAnalyzerConfig()}, noStore: true,
+			want: []string{"governance.routing_rules and governance.complexity_analyzer_config, which v3.0.0 removed", "(model routers also need config_store enabled)"}},
+		{name: "a model router's tier boundaries", modelRouters: tierRouter,
+			want: []string{`config.json declares tier_boundaries on model router "support", which v3.0.0 removed. To update config.json, run: `}},
 		{name: "an empty routing rules list", governance: &configstore.GovernanceConfig{RoutingRules: []tables.TableRoutingRule{}}},
 	}
 	for _, tc := range cases {
@@ -13623,18 +13626,29 @@ func TestLoadConfig_IgnoresRoutingRulesAndComplexityRouterSettings(t *testing.T)
 				configData.ConfigStoreConfig = &configstore.Config{Enabled: false}
 			}
 			createConfigFile(t, tempDir, configData)
+			if tc.modelRouters != nil {
+				configPath := filepath.Join(tempDir, "config.json")
+				raw, err := os.ReadFile(configPath)
+				require.NoError(t, err)
+				var sections map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(raw, &sections))
+				sections["model_routers"] = tc.modelRouters
+				raw, err = json.MarshalIndent(sections, "", "  ")
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(configPath, raw, 0644))
+			}
 
 			ctx := context.Background()
 			config, err := LoadConfig(ctx, tempDir)
-			require.NoError(t, err, "the gateway starts and drops the keys")
-			defer config.Close(ctx)
-			if config.ConfigStore == nil {
-				require.True(t, tc.noStore, "only the case without a config store has none")
+			if len(tc.want) == 0 {
+				require.NoError(t, err, "a file that declares nothing removed starts")
+				defer config.Close(ctx)
 				return
 			}
-			routers, err := config.ConfigStore.GetModelRouters(ctx)
-			require.NoError(t, err)
-			require.Empty(t, routers, "a rule declared in the file becomes no model router")
+			require.Error(t, err, "the gateway does not start")
+			for _, want := range tc.want {
+				assert.Contains(t, err.Error(), want)
+			}
 		})
 	}
 }
@@ -20689,16 +20703,13 @@ var excludedGoFields = map[string]map[string]bool{
 		"mcp_server_max_protocol_version": true,
 	},
 	"configstore.ProviderConfig": {"ConfigHash": true},
-	// Score thresholds no classifier reads. The router API still accepts and returns them;
-	// config.json's schema does not declare them.
-	"configstore.ComplexityAnalyzerConfig": {"tier_boundaries": true},
 	// GovernanceConfig - some fields are internal/enterprise
 	"configstore.GovernanceConfig": {
 		"model_configs": true, // Internal
 		"providers":     true, // Internal
-		// Read only so the loader can drop them with a warning: routing rules and the Complexity
-		// Router settings became model routers, and the schema accepts both as deprecated and
-		// ignored without describing their fields.
+		// Read only so the loader can refuse a file that declares them: v3.0.0 removed routing
+		// rules and the Complexity Router settings, which became model routers, and the schema
+		// does not declare them.
 		"routing_rules":              true,
 		"complexity_analyzer_config": true,
 	},
@@ -28793,57 +28804,62 @@ func TestIgnoreBudgetBusinessUnitIDs(t *testing.T) {
 	ignoreBudgetBusinessUnitIDs(&ConfigData{}, func(string, ...any) { t.Fatal("no warning without governance") })
 }
 
-// TestIgnoreRemovedRoutingConfig pins that governance.routing_rules and
-// governance.complexity_analyzer_config are cleared with one warning, which names the keys found,
-// says whether rules saved in the config store still become model routers, and gives the migration
-// command for the file. An empty routing_rules list is cleared without a warning, and the rest of
-// governance is kept.
-func TestIgnoreRemovedRoutingConfig(t *testing.T) {
+// TestRefuseRemovedRoutingConfig pins the error for a config.json that declares what v3.0.0
+// removed: one sentence naming every removed key the file declares and every model router that sets
+// tier_boundaries, that routing rules are now model routers (with the config store they need when
+// the file turns it off), and the migration command for the file, quoted when the shell would split
+// the path. An empty routing_rules list and a null tier_boundaries declare nothing.
+func TestRefuseRemovedRoutingConfig(t *testing.T) {
 	rules := []configstoreTables.TableRoutingRule{{ID: "rr-1", Name: "alias", CelExpression: "true"}}
 	budgets := []configstoreTables.TableBudget{{ID: "b-1", MaxLimit: 10, ResetDuration: "1M"}}
-	capture := func(data *ConfigData) []string {
-		var warned []string
-		ignoreRemovedRoutingConfig(data, "/srv/bifrost/config.json", func(format string, args ...any) {
-			warned = append(warned, fmt.Sprintf(format, args...))
-		})
-		return warned
+	refuse := func(file string, data *ConfigData, path string) string {
+		t.Helper()
+		err := refuseRemovedRoutingConfig([]byte(file), data, path)
+		require.Error(t, err)
+		return err.Error()
 	}
 
 	data := &ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: rules, ComplexityAnalyzerConfig: &configstore.ComplexityAnalyzerConfig{}, Budgets: budgets}}
-	warned := capture(data)
-	require.Len(t, warned, 1)
-	assert.Contains(t, warned[0], "governance.routing_rules and governance.complexity_analyzer_config")
-	assert.Contains(t, warned[0], "saved in the config store are turned into model routers")
-	assert.Contains(t, warned[0], "the file's routing rules are not applied")
-	assert.Contains(t, warned[0], "routers --values <values.yaml> --config-db")
-	assert.Contains(t, warned[0], "npx @maximhq/bifrost-migration-cli routers --config /srv/bifrost/config.json")
-	assert.Nil(t, data.Governance.RoutingRules)
-	assert.Nil(t, data.Governance.ComplexityAnalyzerConfig)
+	assert.Equal(t, "config.json declares governance.routing_rules and governance.complexity_analyzer_config, which v3.0.0 removed: routing rules are now model routers. "+
+		"To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config /srv/bifrost/config.json",
+		refuse(`{}`, data, "/srv/bifrost/config.json"))
 	assert.Equal(t, budgets, data.Governance.Budgets, "the rest of governance is kept")
 
 	data = &ConfigData{
 		ConfigStoreConfig: &configstore.Config{Enabled: false},
 		Governance:        &configstore.GovernanceConfig{ComplexityAnalyzerConfig: &configstore.ComplexityAnalyzerConfig{}},
 	}
-	warned = capture(data)
-	require.Len(t, warned, 1)
-	assert.Contains(t, warned[0], "declares governance.complexity_analyzer_config, which")
-	assert.Contains(t, warned[0], "no config store")
+	assert.Equal(t, "config.json declares governance.complexity_analyzer_config, which v3.0.0 removed: routing rules are now model routers (model routers also need config_store enabled). "+
+		"To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config /srv/bifrost/config.json",
+		refuse(`{}`, data, "/srv/bifrost/config.json"))
+
+	routers := `{"model_routers":[
+		{"id":"support","tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4}},
+		{"id":"kept","tier_boundaries":null},
+		{"name":"no id","tier_boundaries":{"simple_medium":0.3,"medium_complex":0.6}},
+		{"id":"plain"}]}`
+	assert.Equal(t, `config.json declares tier_boundaries on model routers "support", model_routers[2], which v3.0.0 removed. `+
+		"To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config /srv/bifrost/config.json",
+		refuse(routers, &ConfigData{}, "/srv/bifrost/config.json"))
+
+	assert.Equal(t, `config.json declares governance.routing_rules and tier_boundaries on model router "support", which v3.0.0 removed: routing rules are now model routers. `+
+		"To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config /srv/bifrost/config.json",
+		refuse(`{"model_routers":[{"id":"support","tier_boundaries":{}}]}`, &ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: rules}}, "/srv/bifrost/config.json"))
+
+	assert.Contains(t, refuse(`{"model_routers":[{"id":"support","tier_boundaries":{}}]}`,
+		&ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: rules, ComplexityAnalyzerConfig: &configstore.ComplexityAnalyzerConfig{}}}, "/srv/bifrost/config.json"),
+		`declares governance.routing_rules, governance.complexity_analyzer_config and tier_boundaries on model router "support", which`)
 
 	data = &ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: []configstoreTables.TableRoutingRule{}}}
-	assert.Empty(t, capture(data), "an empty list declares no rule")
+	require.NoError(t, refuseRemovedRoutingConfig([]byte(`{"model_routers":[{"id":"kept","tier_boundaries":null}]}`), data, "/srv/bifrost/config.json"), "an empty list and a null declare nothing")
 	assert.Nil(t, data.Governance.RoutingRules)
 
-	assert.Empty(t, capture(nil))
-	assert.Empty(t, capture(&ConfigData{}))
+	require.NoError(t, refuseRemovedRoutingConfig([]byte(`{}`), nil, "/srv/bifrost/config.json"))
+	require.NoError(t, refuseRemovedRoutingConfig([]byte(`{}`), &ConfigData{}, "/srv/bifrost/config.json"))
 
-	// A path the shell would split is quoted, so the printed command runs as copied; a plain path
-	// is printed as it is, as the first case above checks.
-	var spaced []string
-	ignoreRemovedRoutingConfig(&ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: rules}}, "/srv/bifrost data/it's/config.json",
-		func(format string, args ...any) { spaced = append(spaced, fmt.Sprintf(format, args...)) })
-	require.Len(t, spaced, 1)
-	assert.Contains(t, spaced[0], `routers --config '/srv/bifrost data/it'\''s/config.json'`)
+	// A path the shell would split is quoted, so the printed command runs as copied.
+	assert.Contains(t, refuse(`{}`, &ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: rules}}, "/srv/bifrost data/it's/config.json"),
+		`routers --config '/srv/bifrost data/it'\''s/config.json'`)
 }
 
 // TestReconcileFileVirtualMCPsForClient_KeepsFirstDuplicate verifies that registering a client

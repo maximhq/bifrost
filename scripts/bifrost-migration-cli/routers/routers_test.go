@@ -434,6 +434,48 @@ func TestRunReportsAndWritesNothingWhenItShouldNot(t *testing.T) {
 	assert.Equal(t, testConfigJSON, string(written))
 }
 
+// TestRunRemovesTierBoundaries pins that a file whose only removed key is a model router's
+// tier_boundaries is written without it, with a REMOVE line, and without reading a config store,
+// since it has no rules to match; with rules as well, the key goes with them.
+func TestRunRemovesTierBoundaries(t *testing.T) {
+	dir, dbPath := newUpgradeFixture(t)
+	input := filepath.Join(dir, "tiers.json")
+	writeFile(t, input, `{
+  "config_store": {"enabled": true, "type": "sqlite", "config": {"path": "`+filepath.Join(dir, "missing.db")+`"}},
+  "model_routers": [
+    {"id": "support", "name": "Support", "tier_boundaries": {"simple_medium": 0.2, "medium_complex": 0.4},
+     "keywords": {"simple_keywords": ["hi"], "medium_keywords": ["build"], "complex_keywords": ["design a system"]}}
+  ]
+}`)
+	report := runRouters(t, Options{ConfigPath: input})
+	assert.Contains(t, report, `REMOVE model_routers[0].tier_boundaries (model router "support")`)
+	assert.NotContains(t, report, "config store:", "no rule needs the store")
+	written, err := os.ReadFile(filepath.Join(dir, "tiers.migrated.json"))
+	require.NoError(t, err)
+	routers := fileRouters(t, written)
+	require.Len(t, routers, 1)
+	assert.NotContains(t, routers[0], "tier_boundaries")
+	assert.Equal(t, "support", routers[0]["id"])
+
+	withRules := filepath.Join(dir, "config.json")
+	var file map[string]any
+	require.NoError(t, json.Unmarshal([]byte(testConfigJSON), &file))
+	declared, _ := file["model_routers"].([]any)
+	require.NotEmpty(t, declared, "the fixture declares a router")
+	first, _ := declared[0].(map[string]any)
+	first["tier_boundaries"] = map[string]any{"simple_medium": 0.2, "medium_complex": 0.4}
+	data, err := json.MarshalIndent(file, "", "  ")
+	require.NoError(t, err)
+	writeFile(t, withRules, string(data))
+	report = runRouters(t, Options{ConfigPath: withRules, ConfigDB: dbPath})
+	assert.Contains(t, report, "REMOVE model_routers[0].tier_boundaries")
+	assert.Contains(t, report, "PLAN rule")
+	written, err = os.ReadFile(filepath.Join(dir, "config.migrated.json"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(written), "tier_boundaries")
+	assert.NotContains(t, string(written), "routing_rules")
+}
+
 // TestRunRefusesToWriteOverTheStore pins that --out cannot name the SQLite store being read, its
 // write-ahead log, or a link to either, while any other path is written.
 func TestRunRefusesToWriteOverTheStore(t *testing.T) {

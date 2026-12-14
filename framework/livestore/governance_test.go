@@ -371,7 +371,6 @@ func TestUnreadableModelRouterFailsTheLoadAndKeepsItsRecordOnRefresh(t *testing.
 	ctx := context.Background()
 	cs := governanceDB(t)
 	config := configstore.ComplexityAnalyzerConfig{
-		TierBoundaries: configstore.ComplexityTierBoundaries{SimpleMedium: 0.10, MediumComplex: 0.30},
 		Keywords: configstore.ComplexityEditableKeywordConfig{
 			SimpleKeywords: []string{"hello"}, MediumKeywords: []string{"api"}, ComplexKeywords: []string{"tradeoffs"},
 		},
