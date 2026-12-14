@@ -1436,6 +1436,61 @@ def test_agent_per_user_oauth_client_metadata_document_rule():
     assert not wrong, "AgentPerUserOAuthConfig drifted from the server:\n    " + "\n    ".join(wrong)
 
 
+def test_agent_requests_match_server_validation():
+    """The agent request rules core/agent/manager.go enforces: ValidateCallerBoundAuth refuses
+    forward_accepted_credential_overrides_auth true with token_exchange or per_user_oauth runtime
+    auth; validatePerUserOAuth skips an empty URL and otherwise requires an absolute HTTP(S) URL
+    without user info or fragment; the connect handler treats an empty origin as an omitted one."""
+    try:
+        import jsonschema
+    except ImportError as exc:
+        raise AssertionError("needs the jsonschema package: pip install jsonschema") from exc
+    agents = load(HERE / "schemas" / "management" / "agents.yaml")
+    wrong = []
+
+    def expect(label, schema, body, want):
+        got = jsonschema.Draft202012Validator(schema).is_valid(body)
+        if got != want:
+            wrong.append(f"{label}: OpenAPI says {'valid' if got else 'invalid'}, server says {'valid' if want else 'invalid'}")
+
+    override_cases = [
+        ("overrides with per_user_oauth", {"forward_accepted_credential_overrides_auth": True, "runtime_auth": {"type": "per_user_oauth"}}, False),
+        ("overrides with token_exchange", {"forward_accepted_credential_overrides_auth": True, "runtime_auth": {"type": "token_exchange"}}, False),
+        ("overrides with headers", {"forward_accepted_credential_overrides_auth": True, "runtime_auth": {"type": "headers"}}, True),
+        ("overrides without runtime_auth", {"forward_accepted_credential_overrides_auth": True}, True),
+        ("false with per_user_oauth", {"forward_accepted_credential_overrides_auth": False, "runtime_auth": {"type": "per_user_oauth"}}, True),
+        ("omitted with token_exchange", {"runtime_auth": {"type": "token_exchange"}}, True),
+    ]
+    for request in ("AgentCreateRequest", "AgentUpdateRequest"):
+        rule = agents[request].get("not")
+        if rule is None:
+            wrong.append(f"{request} has no forward_accepted_credential_overrides_auth rule")
+            continue
+        for name, body, want in override_cases:
+            expect(f"{request} {name}", {"not": rule}, body, want)
+
+    url_cases = [
+        ("empty", "", True),
+        ("https", "https://as.example.com/token", True),
+        ("http with port and query", "http://as.example.com:8080/token?tenant=a", True),
+        ("host only", "https://as.example.com", True),
+        ("user info", "https://user@as.example.com/token", False),
+        ("fragment", "https://as.example.com/token#x", False),
+        ("another scheme", "ftp://as.example.com/token", False),
+        ("relative", "/token", False),
+    ]
+    fields = agents["AgentPerUserOAuthConfig"]["properties"]
+    for field in ("authorization_server_metadata_url", "authorize_url", "token_url", "registration_url", "resource"):
+        for name, value, want in url_cases:
+            expect(f"per_user_oauth.{field} {name}", fields[field], value, want)
+
+    origin = agents["AgentConnectRequest"]["properties"]["origin"]
+    for value, want in (("", True), ("home", True), ("elsewhere", False)):
+        expect(f"origin {value!r}", origin, value, want)
+
+    assert not wrong, "agent requests drifted from the server:\n    " + "\n    ".join(wrong)
+
+
 def test_token_exchange_client_ids_must_be_set():
     """TokenExchangeConfig.Validate (core/schemas/tokenexchange.go) refuses an empty client_id
     unless the exchange runs as the SSO application, and an empty resource_client_id for id_jag."""
@@ -1543,6 +1598,7 @@ check("oauth_key_config grant rules match server validation", test_oauth_key_con
 check("mcp client_credentials rules match server validation", test_mcp_client_credentials_contract_matches_server_validation)
 check("mcp aws_sigv4 rules match server validation", test_mcp_aws_sigv4_contract_matches_server_validation)
 check("agent per_user_oauth refuses only a set client_id with the client metadata document", test_agent_per_user_oauth_client_metadata_document_rule)
+check("agent requests: overrides_auth with caller-bound runtime auth, per_user_oauth URLs and connect origin match the server", test_agent_requests_match_server_validation)
 check("token exchange client IDs must be set, as Validate requires", test_token_exchange_client_ids_must_be_set)
 check("oauth token_url descriptions state the loopback and URL-part rules", test_oauth_token_url_descriptions_state_the_server_rules)
 check("adaptive routing legacy alias declares Link and Warning on every response", test_adaptive_routing_legacy_alias_declares_deprecation_headers_on_every_response)

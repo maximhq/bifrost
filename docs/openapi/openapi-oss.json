@@ -87974,7 +87974,7 @@
             }
           },
           "403": {
-            "description": "`Connecting to an agent needs a signed-in user.`",
+            "description": "`Connecting to an agent needs a signed-in user.` Also `the settings of agent <name> changed while its sign-in was prepared: retry the request`, when an admin changed the agent's settings while the sign-in started; retrying starts it with the new settings.",
             "content": {
               "application/json": {
                 "schema": {
@@ -88075,7 +88075,7 @@
             }
           },
           "403": {
-            "description": "`Only the user a connection belongs to can reconnect it.`",
+            "description": "`Only the user a connection belongs to can reconnect it.` Also `the settings of agent <name> changed while its sign-in was prepared: retry the request`, when an admin changed the agent's settings while the sign-in started; retrying starts it with the new settings.",
             "content": {
               "application/json": {
                 "schema": {
@@ -95115,7 +95115,32 @@
         "required": [
           "name",
           "agent_card_url"
-        ]
+        ],
+        "not": {
+          "description": "forward_accepted_credential_overrides_auth true is refused with token_exchange or per_user_oauth runtime auth.",
+          "required": [
+            "forward_accepted_credential_overrides_auth",
+            "runtime_auth"
+          ],
+          "properties": {
+            "forward_accepted_credential_overrides_auth": {
+              "const": true
+            },
+            "runtime_auth": {
+              "required": [
+                "type"
+              ],
+              "properties": {
+                "type": {
+                  "enum": [
+                    "token_exchange",
+                    "per_user_oauth"
+                  ]
+                }
+              }
+            }
+          }
+        }
       },
       "AgentUpstreamAuth": {
         "type": "object",
@@ -95236,25 +95261,27 @@
       },
       "AgentPerUserOAuthConfig": {
         "type": "object",
-        "description": "Per-user OAuth settings. Every field is optional. Endpoints left out are read from authorization_server_metadata_url or discovered from the agent (RFC 9728, RFC 8414). Without client_id, Bifrost registers itself at the first sign-in with its Client ID Metadata Document (<a2a_external_client_url>/api/oauth/agent-client-metadata.json) when the authorization server supports it or use_client_metadata_document is true, else with Dynamic Client Registration (RFC 7591). Callers are sent back to <a2a_external_client_url>/api/oauth/callback. URLs must be absolute HTTP(S) URLs without user info or fragment. When authorize_url and token_url are both set, nothing is discovered, so Bifrost registers itself only with registration_url or use_client_metadata_document; leave one of them out to discover the endpoints. Changing any field, or the agent card URL, asks every caller to sign in again.",
+        "description": "Per-user OAuth settings. Every field is optional. Endpoints left out are read from authorization_server_metadata_url or discovered from the agent (RFC 9728, RFC 8414). Without client_id, Bifrost registers itself at the first sign-in with its Client ID Metadata Document (<a2a_external_client_url>/api/oauth/agent-client-metadata.json) when the authorization server supports it or use_client_metadata_document is true, else with Dynamic Client Registration (RFC 7591). Callers are sent back to <a2a_external_client_url>/api/oauth/callback. URLs must be absolute HTTP(S) URLs without user info or fragment. When authorize_url and token_url are both set, nothing is discovered, so Bifrost registers itself only with registration_url, use_client_metadata_document, or the authorization_server_metadata_url document when it names token_url as its token endpoint; leave one of them out to discover the endpoints. Changing any field, or the agent card URL, asks every caller to sign in again.",
         "properties": {
           "authorization_server_metadata_url": {
             "type": "string",
-            "format": "uri",
-            "description": "Authorization server metadata (RFC 8414) to read the endpoints from instead of discovering them."
+            "pattern": "^$|^https?://[^/?#@\\s]+([/?][^#\\s]*)?$",
+            "description": "Authorization server metadata (RFC 8414) to read the endpoints from instead of discovering them. Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out."
           },
           "authorize_url": {
             "type": "string",
-            "format": "uri"
+            "pattern": "^$|^https?://[^/?#@\\s]+([/?][^#\\s]*)?$",
+            "description": "Authorization endpoint. Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out."
           },
           "token_url": {
             "type": "string",
-            "format": "uri"
+            "pattern": "^$|^https?://[^/?#@\\s]+([/?][^#\\s]*)?$",
+            "description": "Token endpoint. Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out."
           },
           "registration_url": {
             "type": "string",
-            "format": "uri",
-            "description": "Dynamic Client Registration endpoint (RFC 7591)."
+            "pattern": "^$|^https?://[^/?#@\\s]+([/?][^#\\s]*)?$",
+            "description": "Dynamic Client Registration endpoint (RFC 7591). Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out."
           },
           "client_id": {
             "description": "A client registered by hand at the authorization server. Leave empty to let Bifrost register itself.",
@@ -95289,7 +95316,7 @@
             ]
           },
           "client_secret": {
-            "description": "Secret of a confidential client. Requires client_id.",
+            "description": "Secret of a confidential client. Requires client_id. Responses mask it; send the masked value back to keep the stored secret, except on an update that changes authorization_server_metadata_url, authorize_url, token_url, registration_url or the agent's agent_card_url, which must send the secret again explicitly (a value or an env./vault. reference) or is refused with 400.",
             "oneOf": [
               {
                 "type": "string",
@@ -95329,8 +95356,8 @@
           },
           "resource": {
             "type": "string",
-            "format": "uri",
-            "description": "Resource indicator (RFC 8707) sent with the sign-in."
+            "pattern": "^$|^https?://[^/?#@\\s]+([/?][^#\\s]*)?$",
+            "description": "Resource indicator (RFC 8707) sent with the sign-in. Must be an absolute HTTP(S) URL without user info or fragment; an empty value is the same as leaving it out."
           },
           "use_client_metadata_document": {
             "type": "boolean",
@@ -95691,6 +95718,31 @@
           "agent_card_url",
           "enabled"
         ],
+        "not": {
+          "description": "forward_accepted_credential_overrides_auth true is refused with token_exchange or per_user_oauth runtime auth.",
+          "required": [
+            "forward_accepted_credential_overrides_auth",
+            "runtime_auth"
+          ],
+          "properties": {
+            "forward_accepted_credential_overrides_auth": {
+              "const": true
+            },
+            "runtime_auth": {
+              "required": [
+                "type"
+              ],
+              "properties": {
+                "type": {
+                  "enum": [
+                    "token_exchange",
+                    "per_user_oauth"
+                  ]
+                }
+              }
+            }
+          }
+        },
         "description": "Full replacement. Omitted optional fields are cleared, except allowed_caller_headers and denied_caller_headers, which keep their stored values when omitted. Masked credential placeholders preserve stored secrets."
       },
       "AgentInspectRequest": {
@@ -96502,9 +96554,11 @@
           "origin": {
             "type": "string",
             "enum": [
+              "",
               "home"
             ],
-            "description": "Return the browser to the dashboard's Home page after the sign-in, which adds sign_in=connected|failed, agent and, on failure, error. Without it, the sign-in returns to the Agent Connections page."
+            "default": "",
+            "description": "home returns the browser to the dashboard's Home page after the sign-in, which adds sign_in=connected|failed, agent and, on failure, error. An empty value, the default, is the same as leaving it out, and the sign-in returns to the Agent Connections page."
           }
         },
         "required": [

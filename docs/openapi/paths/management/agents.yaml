@@ -2669,7 +2669,7 @@ agent-connections-connect:
       '401':
         $ref: ../../openapi.yaml#/components/responses/Unauthorized
       '403':
-        description: '`Connecting to an agent needs a signed-in user.`'
+        description: '`Connecting to an agent needs a signed-in user.` Also `the settings of agent <name> changed while its sign-in was prepared: retry the request`, when an admin changed the agent''s settings while the sign-in started; retrying starts it with the new settings.'
         content:
           application/json:
             schema:
@@ -2731,7 +2731,7 @@ agent-connection-reauth:
       '401':
         $ref: ../../openapi.yaml#/components/responses/Unauthorized
       '403':
-        description: '`Only the user a connection belongs to can reconnect it.`'
+        description: '`Only the user a connection belongs to can reconnect it.` Also `the settings of agent <name> changed while its sign-in was prepared: retry the request`, when an admin changed the agent''s settings while the sign-in started; retrying starts it with the new settings.'
         content:
           application/json:
             schema:
