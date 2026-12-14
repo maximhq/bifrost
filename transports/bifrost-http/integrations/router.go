@@ -55,6 +55,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -583,7 +584,8 @@ type PassthroughConfig struct {
 	// ModelList, when it returns a filter, is a model-list request whose response governance trims to the caller's access.
 	ModelList func(method, path string) schemas.PassthroughModelListFilter
 	// DropHeaders lists client headers (lowercase) this router never forwards upstream, on top of
-	// the ones PassthroughSafeHeaders always drops.
+	// the ones PassthroughSafeHeaders always drops. They are also withheld when the caller asks
+	// for them as extra headers, through x-bf-eh-* or the direct-header allowlist.
 	DropHeaders []string
 	// RequireModel refuses a request whose body names no model. Governance counts a passthrough
 	// against request-rate limits, and checks the virtual key's model allowlist, through the model
@@ -4056,6 +4058,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	}
 
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
+	dropPassthroughExtraHeaders(bifrostCtx, cfg.DropHeaders)
 	applyPassthroughCallerAuth(bifrostCtx, safeHeaders, provider, callerAuth, cfg.UpstreamURL)
 	if cfg.ModelFreePath != nil && cfg.ModelFreePath(string(ctx.Method()), path) {
 		bifrostCtx.SetValue(schemas.BifrostContextKeySkipModelCheck, true)
@@ -4091,6 +4094,40 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	} else {
 		g.handlePassthroughNonStream(ctx, bifrostCtx, cancel, provider, passthroughReq)
 	}
+}
+
+// dropPassthroughExtraHeaders removes drop from the extra headers the request asked Bifrost to
+// forward (x-bf-eh-* or the direct-header allowlist). The provider sets those on the upstream
+// request on top of the copied client headers, so a header a router withholds must leave both.
+// The map is replaced, not edited, and left alone when it holds none of drop.
+func dropPassthroughExtraHeaders(bifrostCtx *schemas.BifrostContext, drop []string) {
+	if len(drop) == 0 {
+		return
+	}
+	extra, ok := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	if !ok || len(extra) == 0 {
+		return
+	}
+	dropped := func(name string) bool {
+		return slices.ContainsFunc(drop, func(d string) bool { return strings.EqualFold(d, name) })
+	}
+	found := false
+	for name := range extra {
+		if dropped(name) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+	kept := make(map[string][]string, len(extra))
+	for name, values := range extra {
+		if !dropped(name) {
+			kept[name] = values
+		}
+	}
+	bifrostCtx.SetValue(schemas.BifrostContextKeyExtraHeaders, kept)
 }
 
 func (g *GenericRouter) handlePassthroughNonStream(
