@@ -3216,10 +3216,10 @@ func TestCapturedVectorsFollowLogDeletesAndTheRoutingPlugin(t *testing.T) {
 	}
 	newRouting := func() *routing.RoutingPlugin {
 		t.Helper()
-		ruleStore, err := rules.NewTestRules(ctx, t.TempDir(), quiet)
+		ruleStore, err := rules.NewTestStores(ctx, t.TempDir(), quiet)
 		require.NoError(t, err)
 		t.Cleanup(ruleStore.Close)
-		p, err := routing.InitFromStore(ctx, &routing.Config{}, quiet, nil, ruleStore.Store, unusedGovernance{})
+		p, err := routing.Init(ctx, &routing.Config{}, quiet, nil, ruleStore.Live(), unusedGovernance{})
 		require.NoError(t, err)
 		p.SetComplexityWarmupDependencies(vs, nil)
 		return p
