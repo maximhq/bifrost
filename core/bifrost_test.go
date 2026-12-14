@@ -4225,6 +4225,32 @@ func TestRunPreRequestHooksWithoutContextLeavesTheSharedContextUnmarked(t *testi
 	}
 }
 
+// BenchmarkPluginPipelineRunPreRequestHooks measures the shared PreRequestHook runner, which
+// every inference request and the WebSocket Responses handler pass through, with no-op plugins.
+func BenchmarkPluginPipelineRunPreRequestHooks(b *testing.B) {
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesStreamRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-5.5",
+		},
+	}
+	for _, count := range []int{0, 1, 5} {
+		b.Run(fmt.Sprintf("plugins=%d", count), func(b *testing.B) {
+			plugins := make([]schemas.LLMPlugin, count)
+			for i := range plugins {
+				plugins[i] = &preRequestCountingPlugin{}
+			}
+			pipeline := newRoutingCommitPipeline(plugins...)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.ReportAllocs()
+			for b.Loop() {
+				pipeline.RunPreRequestHooks(ctx, req)
+			}
+		})
+	}
+}
+
 // modelRewritingPlugin rewrites the model in PreRequestHook the way a routing rule does, and
 // records what its PreLLMHook then reads for the caller's original route.
 type modelRewritingPlugin struct {

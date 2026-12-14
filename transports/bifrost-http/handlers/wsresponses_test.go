@@ -276,6 +276,33 @@ func BenchmarkCreateBifrostContextFromHeaders(b *testing.B) {
 	}
 }
 
+// BenchmarkCaptureSessionHeaders measures the copy of the upgrade request a WebSocket session
+// keeps for its turns, once per connection, with a growing number of query parameters.
+func BenchmarkCaptureSessionHeaders(b *testing.B) {
+	for _, params := range []int{0, 3, 20} {
+		b.Run(fmt.Sprintf("query=%d", params), func(b *testing.B) {
+			uri := "/v1/responses"
+			for i := range params {
+				sep := "&"
+				if i == 0 {
+					sep = "?"
+				}
+				uri += fmt.Sprintf("%sParam%d=value%d", sep, i, i)
+			}
+			requestCtx := &fasthttp.RequestCtx{}
+			requestCtx.Request.SetRequestURI(uri)
+			requestCtx.Request.Header.Set("Authorization", "Bearer sk-bf-test")
+			requestCtx.Request.Header.Set("X-Bf-Lh-Tenant", "acme")
+			requestCtx.Request.Header.Set("Connection", "Upgrade")
+			requestCtx.Request.Header.Set("Upgrade", "websocket")
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = captureSessionHeaders(requestCtx)
+			}
+		})
+	}
+}
+
 func TestCreateBifrostContextFromHeaders_EmptyBaggageSessionIDIgnored(t *testing.T) {
 	ctx, cancel := createBifrostContextFromHeaders(testWSHandlerStore{}, &sessionHeaders{
 		baggage: "session-id=   ",
