@@ -41,8 +41,11 @@ func (m *fakeUpdateCredsMCPManager) RefreshMCPClientTools(_ context.Context, _ s
 func (m *fakeUpdateCredsMCPManager) CloseAndMarkNeedsReauth(_ context.Context, _ string) error {
 	return nil
 }
-func (m *fakeUpdateCredsMCPManager) DisableMCPClient(_ context.Context, _ string) error { return nil }
-func (m *fakeUpdateCredsMCPManager) EnableMCPClient(_ context.Context, _ string) error  { return nil }
+
+// ReloadMCPClient leaves memory as it is.
+func (m *fakeUpdateCredsMCPManager) ReloadMCPClient(_ context.Context, _ string, _ ...livestore.RefreshOption) error {
+	return nil
+}
 func (m *fakeUpdateCredsMCPManager) VerifyPerUserOAuthConnection(_ context.Context, _ *schemas.MCPClientConfig, _ string) (*schemas.MCPDiscovery, error) {
 	return &schemas.MCPDiscovery{}, nil
 }
