@@ -747,6 +747,75 @@ func TestResponsesWebSocketKeepsIdleConnectionAlive(t *testing.T) {
 	require.Contains(t, string(message), "unsupported event type: response.unknown")
 }
 
+type responsesHeartbeatTestListener struct {
+	net.Listener
+	failWrites  <-chan struct{}
+	writeFailed chan<- struct{}
+}
+
+func (l responsesHeartbeatTestListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return responsesHeartbeatTestConn{Conn: conn, failWrites: l.failWrites, writeFailed: l.writeFailed}, nil
+}
+
+type responsesHeartbeatTestConn struct {
+	net.Conn
+	failWrites  <-chan struct{}
+	writeFailed chan<- struct{}
+}
+
+func (c responsesHeartbeatTestConn) Write(p []byte) (int, error) {
+	select {
+	case <-c.failWrites:
+		select {
+		case c.writeFailed <- struct{}{}:
+		default:
+		}
+		return 0, io.ErrClosedPipe
+	default:
+		return c.Conn.Write(p)
+	}
+}
+
+func TestResponsesWebSocketFailedHeartbeatReleasesSession(t *testing.T) {
+	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
+	handler := &WSResponsesHandler{
+		sessions:          bfws.NewSessionManager(1),
+		heartbeatInterval: 20 * time.Millisecond,
+	}
+
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	failWrites := make(chan struct{})
+	writeFailed := make(chan struct{}, 1)
+	// Leave fasthttp in charge of closing the socket after the upgrade callback returns.
+	server := &fasthttp.Server{Handler: handler.handleUpgrade}
+	go func() {
+		_ = server.Serve(responsesHeartbeatTestListener{
+			Listener: listener, failWrites: failWrites, writeFailed: writeFailed,
+		})
+	}()
+	t.Cleanup(func() { require.NoError(t, server.Shutdown()) })
+
+	conn, _, err := websocket.DefaultDialer.Dial("ws://"+listener.Addr().String()+"/v1/responses", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.Eventually(t, func() bool { return handler.sessions.Count() == 1 }, time.Second, time.Millisecond)
+
+	// Fail the server's next ping write while leaving the read side connected.
+	close(failWrites)
+	select {
+	case <-writeFailed:
+	case <-time.After(time.Second):
+		t.Fatal("heartbeat did not attempt a write")
+	}
+	require.Eventually(t, func() bool { return handler.sessions.Count() == 0 },
+		time.Second, time.Millisecond, "heartbeat failure should release the session")
+}
+
 func TestEventLoopIgnoresResponseInterrupt(t *testing.T) {
 	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
 	h := &WSResponsesHandler{sessions: bfws.NewSessionManager(10)}

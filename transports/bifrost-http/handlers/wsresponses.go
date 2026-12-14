@@ -170,6 +170,9 @@ func (h *WSResponsesHandler) startClientHeartbeat(conn *ws.Conn) func() {
 			case <-ticker.C:
 				// WriteControl is safe alongside the response writer.
 				if err := conn.WriteControl(ws.PingMessage, nil, time.Now().Add(websocketWriteTimeout)); err != nil {
+					// fasthttp closes the hijacked socket after the upgrade handler returns.
+					// Expire both deadlines to wake a blocked reader or response writer.
+					_ = conn.NetConn().SetDeadline(time.Now())
 					_ = conn.Close()
 					return
 				}
