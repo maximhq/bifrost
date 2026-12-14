@@ -879,8 +879,12 @@ false
 {{- if hasKey .Values.bifrost.governance "projects" }}
 {{- $_ := set $governance "projects" (default (list) .Values.bifrost.governance.projects) }}
 {{- end }}
+{{- /* Deprecated and ignored: rendered so the gateway warns that it drops them and names the migration command. */}}
 {{- if .Values.bifrost.governance.routingRules }}
 {{- $_ := set $governance "routing_rules" .Values.bifrost.governance.routingRules }}
+{{- end }}
+{{- if .Values.bifrost.governance.complexityAnalyzerConfig }}
+{{- $_ := set $governance "complexity_analyzer_config" .Values.bifrost.governance.complexityAnalyzerConfig }}
 {{- end }}
 {{- if .Values.bifrost.governance.modelConfigs }}
 {{- $_ := set $governance "model_configs" .Values.bifrost.governance.modelConfigs }}
@@ -890,9 +894,6 @@ false
 {{- end }}
 {{- if .Values.bifrost.governance.pricingOverrides }}
 {{- $_ := set $governance "pricing_overrides" .Values.bifrost.governance.pricingOverrides }}
-{{- end }}
-{{- if .Values.bifrost.governance.complexityAnalyzerConfig }}
-{{- $_ := set $governance "complexity_analyzer_config" .Values.bifrost.governance.complexityAnalyzerConfig }}
 {{- end }}
 {{- if .Values.bifrost.governance.authConfig }}
 {{- $authConfig := dict }}
@@ -2153,6 +2154,12 @@ false
 {{- end }}
 {{- if hasKey $inputConfig "overhead_breakdown_enabled" }}
 {{- $_ := set $otelConfig "overhead_breakdown_enabled" $inputConfig.overhead_breakdown_enabled }}
+{{- end }}
+{{- if hasKey $inputConfig "virtual_key_labels_enabled" }}
+{{- $_ := set $otelConfig "virtual_key_labels_enabled" $inputConfig.virtual_key_labels_enabled }}
+{{- end }}
+{{- if hasKey $inputConfig "user_labels_enabled" }}
+{{- $_ := set $otelConfig "user_labels_enabled" $inputConfig.user_labels_enabled }}
 {{- end }}
 {{- end }}
 {{- $plugin := dict "enabled" true "name" "otel" "config" $otelConfig }}

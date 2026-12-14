@@ -1323,8 +1323,6 @@ rate-limits:
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
-# Routing Rules CRUD
-
 model-configs:
   get:
     operationId: listModelConfigs
@@ -1951,5 +1949,3 @@ pricing-overrides-by-id:
         $ref: "../../openapi.yaml#/components/responses/InternalError"
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
-
-# Complexity Analyzer Config

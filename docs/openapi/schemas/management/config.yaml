@@ -351,7 +351,7 @@ ClientConfig:
     routing_chain_max_depth:
       type: integer
       minimum: 0
-      description: Maximum depth for routing rule chain evaluation (default 10). 0 or omitted keeps the stored value.
+      description: The most times the model routers are walked for one request, the first walk included (default 10). A chained router's choice is walked again only while fewer walks than this have run. 0 or omitted keeps the stored value.
     a2a_store_raw_request_response:
       type: boolean
       default: false
