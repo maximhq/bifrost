@@ -144,6 +144,13 @@ type TableMCPClient struct {
 	// Every time we sync the config.json file, we will update the config hash
 	ConfigHash string `gorm:"type:varchar(255);null" json:"config_hash"`
 
+	// ReplaceConnection asks UpdateMCPClientConfig to write the row's connection and auth
+	// (connection type, connection string, stdio config, auth type and its blocks), its discovery
+	// and PendingVerification exactly as this value holds them, as an edit that changes what the
+	// client connects to or how it authenticates needs, and as rolling that edit back needs. Without
+	// it an update leaves those columns as stored. Not stored.
+	ReplaceConnection bool `gorm:"-" json:"-"`
+
 	EncryptionStatus string `gorm:"type:varchar(20);default:'plain_text'" json:"-"`
 
 	CreatedAt time.Time `gorm:"index;not null" json:"created_at"`

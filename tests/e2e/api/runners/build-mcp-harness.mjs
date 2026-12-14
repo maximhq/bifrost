@@ -14080,6 +14080,31 @@ const ADM94 = folder("ADM-94 Client description validation", "Setup: dashboard a
   deleteClient("ADM-94", "adm94-c"),
 ]);
 
+// ADM-95 edits a client's connection and auth in place: the client keeps its ID and is reconnected from the new values.
+const ADM95_ECHO = { connection_type: "http", connection_string: `${CHAOS}/s/adm95a/mcp`, auth_type: "none", tools_to_execute: ["*"] };
+const ADM95 = folder("ADM-95 Connection and auth edited in place", "Setup: fleet servers adm95a (echo_tool) over http and adm95b (add_tool) over sse; client adm95 created over http on adm95a, auth none, tools_to_execute [\"*\"]. The client is switched to sse on adm95b, sent back the settings it holds, switched into per_user_headers, refused a switch into oauth, and refused a stdio command from a caller with no credential (its path in whitelisted_routes).", [
+  ...freshServer("ADM-95", "adm95a", ["echo_tool"]),
+  ...freshServer("ADM-95", "adm95b", ["add_tool"]),
+  createClient("ADM-95", httpClient("adm95-c", "adm95", "adm95a", { tools_to_execute: ["*"] }), "setup: create client adm95 over http on adm95a"),
+  getClient("ADM-95", "adm95-c", "it starts healthy with adm95a's tool", [clientState("healthy"), toolNamesAre(["echo_tool"])]),
+  clientPut("ADM-95", "a no-op PUT that sends back the connection settings it holds is accepted", "adm95-c", ADM95_ECHO, [A.status(200), A.jsonEquals("requires_verification", false)]),
+  getClient("ADM-95", "adm95-c", "it stays healthy on adm95a, with its tool", [clientState("healthy"), toolNamesAre(["echo_tool"]), clientField("config.connection_type", "http")]),
+  clientPut("ADM-95", "switching to sse on adm95b is accepted", "adm95-c", { connection_type: "sse", connection_string: `${CHAOS}/s/adm95b/sse` }, [A.status(200), A.jsonEquals("requires_verification", false)]),
+  getClient("ADM-95", "adm95-c", "it is reconnected over sse to adm95b, listing only adm95b's tool", [clientState("healthy"), toolNamesAre(["add_tool"]), clientField("config.connection_type", "sse")],
+    { pre: waitForClient("adm95-c", "c.state === 'healthy' && (c.tools || []).length === 1 && c.tools[0].name === 'add_tool'") }),
+  clientPut("ADM-95", "switching into oauth is refused", "adm95-c", { auth_type: "oauth" }, [A.status(400), A.msgEquals("auth_type of client adm95-c cannot be changed to oauth; create a new client instead")]),
+  getClient("ADM-95", "adm95-c", "the refused switch left the client as it was", [clientState("healthy"), clientField("config.auth_type", "none"), toolNamesAre(["add_tool"])]),
+  readConfig("ADM-95"), whitelist("ADM-95", ["/api/mcp/client/adm95-c"]),
+  unauthReq("ADM-95", "a stdio command without a credential is refused", "PUT", "/api/mcp/client/adm95-c",
+    { connection_type: "stdio", stdio_config: { command: "{{chaos_bin}}", args: ["-stdio", "-fleet", CHAOS, "-server", "adm95a"], envs: [] } },
+    [A.status(403), A.msgStartsWith("Registering a stdio MCP client requires an authenticated admin session")]),
+  restoreConfig("ADM-95"),
+  getClient("ADM-95", "adm95-c", "the refused stdio switch left the client on sse", [clientState("healthy"), clientField("config.connection_type", "sse")]),
+  clientPut("ADM-95", "switching into per_user_headers is accepted and asks for verification", "adm95-c", { auth_type: "per_user_headers", per_user_header_keys: ["x-api-key"] }, [A.status(200), A.jsonEquals("requires_verification", true)]),
+  getClient("ADM-95", "adm95-c", "it is parked in pending_verification with no tools", [clientState("pending_verification"), toolNamesAre([]), clientField("config.auth_type", "per_user_headers")]),
+  deleteClient("ADM-95", "adm95-c"),
+]);
+
 // POINTER_HEAD opens the pointer line; noPointer and reqNoPointer check an answer or a logged request names no code mode server.
 const POINTER_HEAD = "MCP servers available through code mode";
 const noPointer = () => A.custom("the instructions carry no code mode pointer", [`pm.expect(String((pm.response.json().result || {}).instructions || ''), 'body: ' + pm.response.text()).to.not.include(${lit(POINTER_HEAD)});`]);
@@ -15281,7 +15306,7 @@ const collection = {
     { key: "admin_auth_header", value: "" },
   ],
   item: [
-    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94]),
+    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94, ADM95]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),

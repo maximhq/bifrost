@@ -323,6 +323,8 @@
 			"stateDegraded": "Instances of this deployment disagree about this server's state. Tool calls are still attempted on every instance.",
 			"stateDefault": "MCP server configuration and available tools",
 			"updated": "MCP client updated successfully",
+			"updatedRequiresVerification": "MCP client updated. Verify it again before it can be used: its new connection or authentication needs a one-time admin step.",
+			"connectionEditHelp": "Changing the connection type, URL or command reconnects this server and rediscovers its tools.",
 			"tabGeneral": "General",
 			"tabAuthentication": "Authentication",
 			"tabTools": "Tools",

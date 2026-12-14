@@ -706,6 +706,17 @@ const (
 	MCPAuthTypeTokenExchange     MCPAuthType = "token_exchange"     // Delegated token exchange: the caller's identity-provider token is exchanged for a short-lived upstream token scoped to this server's audience; requires user-identity authentication to be available
 )
 
+// IsKnown reports whether t is one of the MCPAuthType values above. The empty value, which means
+// headers, is known too.
+func (t MCPAuthType) IsKnown() bool {
+	switch t {
+	case "", MCPAuthTypeNone, MCPAuthTypeHeaders, MCPAuthTypeOauth, MCPAuthTypePerUserOauth, MCPAuthTypePerUserHeaders,
+		MCPAuthTypeClientCredentials, MCPAuthTypeAWSSigV4, MCPAuthTypeTokenExchange:
+		return true
+	}
+	return false
+}
+
 // IsPerUser reports whether callers of a client with this auth type
 // authenticate individually, each with a credential of their own, as opposed
 // to every caller riding one shared credential the admin set up. These are

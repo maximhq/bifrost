@@ -2535,9 +2535,13 @@ func (s *RDBConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, c
 			updates["openapi_spec"] = openAPISpec
 			updates["openapi_config_json"] = openAPIConfigJSON
 		}
-		// Config-file driven reconciliation passes ConfigHash. In this mode we should
-		// also sync connection/auth metadata from config.json and persist the hash.
-		if clientConfigCopy.ConfigHash != "" {
+		// Two writes replace the connection and auth columns: config-file driven
+		// reconciliation, which passes ConfigHash and persists it, and an API edit
+		// that changed what the client connects to or how it authenticates (or
+		// rolls such an edit back), which sets ReplaceConnection. ReplaceConnection
+		// is read from clientConfig: it is json:"-", so deepCopy drops it.
+		replaceConnection := clientConfig.ReplaceConnection
+		if clientConfigCopy.ConfigHash != "" || replaceConnection {
 			connectionStringToPersist := clientConfigCopy.ConnectionString
 			if encrypt.IsEnabled() && connectionStringToPersist != nil &&
 				!connectionStringToPersist.IsFromSecret() && connectionStringToPersist.GetValue() != "" {
@@ -2551,7 +2555,10 @@ func (s *RDBConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, c
 				connectionStringToPersist = &cs
 			}
 
-			updates["config_hash"] = clientConfigCopy.ConfigHash
+			// Only config-file reconciliation owns the hash.
+			if clientConfigCopy.ConfigHash != "" {
+				updates["config_hash"] = clientConfigCopy.ConfigHash
+			}
 			updates["connection_type"] = clientConfigCopy.ConnectionType
 			updates["connection_string"] = connectionStringToPersist
 			updates["stdio_config_json"] = stdioConfigJSON
@@ -2585,9 +2592,45 @@ func (s *RDBConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, c
 			}
 			updates["pending_oauth_config_json"] = pendingOAuthConfigJSON
 			// Config-file mode syncs the full connection block, so nil here
-			// means "clear" for openapi_config too.
-			updates["openapi_spec"] = openAPISpec
-			updates["openapi_config_json"] = openAPIConfigJSON
+			// means "clear" for openapi_config too. An API edit cannot switch a
+			// client to or from openapi, so it keeps the PATCH rule above.
+			if clientConfigCopy.ConfigHash != "" {
+				updates["openapi_spec"] = openAPISpec
+				updates["openapi_config_json"] = openAPIConfigJSON
+			}
+		}
+		// An edit that changed the connection or auth writes the discovery and the
+		// record of the admin step as given: the handler gives none and the step
+		// the new auth type has, since what was discovered came from the old target
+		// or with the old credential, and a rollback gives back what the row held.
+		// Callers' own discoveries were made against the old target too; each
+		// caller discovers again on their next request.
+		if replaceConnection {
+			listed := &tables.TableMCPClient{
+				DiscoveredResources:         clientConfig.DiscoveredResources,
+				DiscoveredResourceTemplates: clientConfig.DiscoveredResourceTemplates,
+				DiscoveredPrompts:           clientConfig.DiscoveredPrompts,
+			}
+			if err := listed.EncodeDiscoveredLists(); err != nil {
+				return fmt.Errorf("failed to marshal discovered resources and prompts: %w", err)
+			}
+			updates["discovered_tools_json"] = discoveredToolsJSON
+			updates["discovered_tool_details_json"] = discoveredToolDetailsJSON
+			updates["discovered_instructions"] = clientConfig.DiscoveredInstructions
+			updates["discovered_resources_json"] = listed.DiscoveredResourcesJSON
+			updates["discovered_resource_templates_json"] = listed.DiscoveredResourceTemplatesJSON
+			updates["discovered_prompts_json"] = listed.DiscoveredPromptsJSON
+			updates["pending_verification"] = clientConfig.PendingVerification
+			// A client moved off http may drop its needs_session_stickiness, which
+			// the PATCH rule below would otherwise keep.
+			var needsSessionStickiness any
+			if clientConfigCopy.NeedsSessionStickiness != nil {
+				needsSessionStickiness = *clientConfigCopy.NeedsSessionStickiness
+			}
+			updates["needs_session_stickiness"] = needsSessionStickiness
+			if err := tx.WithContext(ctx).Where("mcp_client_id = ?", existingClient.ClientID).Delete(&tables.TableMCPPerUserDiscovery{}).Error; err != nil {
+				return fmt.Errorf("failed to delete the per-user discoveries of mcp client %s: %w", id, err)
+			}
 		}
 
 		// Only update is_ping_available if explicitly provided (non-nil)

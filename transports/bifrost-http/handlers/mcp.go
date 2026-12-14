@@ -2427,9 +2427,15 @@ const maxToolSyncIntervalMinutes = int64(math.MaxInt64) / int64(time.Minute)
 
 // MCPClientUpdateRequest is the body for PUT /api/mcp/client/{id}.
 // All fields are optional — omitting a field retains its existing value (PATCH semantics).
-// Immutable fields (connection_type, auth_type, connection_string, stdio_config) are not
-// accepted here; they cannot be changed after creation.
+// connection_type, connection_string, stdio_config and auth_type change the client in place: the
+// client is reconnected from the new values under the same ID and its discovered tools are dropped
+// (see mcp.ConnectionOrAuthChanged). A client cannot be switched to or from openapi, into oauth or
+// per_user_oauth, or pointed at a new server while it uses oauth or per_user_oauth.
 type MCPClientUpdateRequest struct {
+	ConnectionType         *string                             `json:"connection_type,omitempty"`
+	ConnectionString       *schemas.SecretVar                  `json:"connection_string,omitempty"`
+	StdioConfig            *schemas.MCPStdioConfig             `json:"stdio_config,omitempty"`
+	AuthType               *string                             `json:"auth_type,omitempty"`
 	Name                   *string                             `json:"name,omitempty"`
 	Description            *string                             `json:"description,omitempty"` // "" clears it
 	Disabled               *bool                               `json:"disabled,omitempty"`
@@ -3665,6 +3671,98 @@ func (h *MCPHandler) storedMCPClientConfig(ctx context.Context, id string, runti
 	return &config, row, true, nil
 }
 
+// mcpConnectionEdit is what an update resolves a client's connection and auth to: the request's
+// connection_type, connection_string, stdio_config and auth_type over the stored values.
+type mcpConnectionEdit struct {
+	ConnectionType   schemas.MCPConnectionType
+	ConnectionString *schemas.SecretVar
+	StdioConfig      *schemas.MCPStdioConfig
+	AuthType         schemas.MCPAuthType
+	// Changed reports a change mcp.ConnectionOrAuthChanged sees, which reconnects the client.
+	Changed bool
+	// TargetChanged reports a change to what the client connects to (type, URL or stdio command).
+	TargetChanged bool
+	// AuthChanged reports a change of auth type (an empty one is headers).
+	AuthChanged bool
+}
+
+// applyTo returns a copy of config with the edit's connection and auth.
+func (e mcpConnectionEdit) applyTo(config *schemas.MCPClientConfig) *schemas.MCPClientConfig {
+	edited := *config
+	edited.ConnectionType = e.ConnectionType
+	edited.ConnectionString = e.ConnectionString
+	edited.StdioConfig = e.StdioConfig
+	edited.AuthType = e.AuthType
+	return &edited
+}
+
+// resolveMCPConnectionEdit applies PATCH semantics to the reconnecting fields of an update. A
+// connection_string sent back as the redacted placeholder GET returned keeps the stored value; any
+// other redacted value is refused, so a placeholder is never stored and dialed. A new connection
+// type keeps only the fields it uses: stdio drops the stored URL and http or sse the stored stdio
+// command, unless the request sends them. Values are compared, not pointers, so a request that
+// echoes the GET body changes nothing.
+func (h *MCPHandler) resolveMCPConnectionEdit(existing *schemas.MCPClientConfig, req *MCPClientUpdateRequest) (mcpConnectionEdit, error) {
+	edit := mcpConnectionEdit{
+		ConnectionType:   existing.ConnectionType,
+		ConnectionString: existing.ConnectionString,
+		StdioConfig:      existing.StdioConfig,
+		AuthType:         existing.AuthType,
+	}
+	if req.ConnectionType != nil && *req.ConnectionType != "" {
+		edit.ConnectionType = schemas.MCPConnectionType(*req.ConnectionType)
+	}
+	if req.ConnectionString != nil {
+		sent := *req.ConnectionString
+		var redactedStored *schemas.SecretVar
+		if existing.ConnectionString != nil {
+			redactedStored = h.store.RedactMCPClientConfig(existing).ConnectionString
+		}
+		switch {
+		case redactedStored != nil && sent.Equals(redactedStored):
+			// The value GET returned: keep the stored one.
+		case sent.IsRedacted() && !sent.IsFromSecret():
+			// A masked placeholder that is not the stored value's (an env or vault
+			// reference is a real value, not a placeholder).
+			return edit, fmt.Errorf("connection_string is a redacted value that does not match the stored one; send the full connection string")
+		default:
+			edit.ConnectionString = &sent
+		}
+	}
+	if req.StdioConfig != nil {
+		sent := *req.StdioConfig
+		edit.StdioConfig = &sent
+	}
+	if edit.ConnectionType != existing.ConnectionType {
+		switch edit.ConnectionType {
+		case schemas.MCPConnectionTypeSTDIO:
+			if req.ConnectionString == nil {
+				edit.ConnectionString = nil
+			}
+		case schemas.MCPConnectionTypeHTTP, schemas.MCPConnectionTypeSSE:
+			if req.StdioConfig == nil {
+				edit.StdioConfig = nil
+			}
+		}
+	}
+	if req.AuthType != nil {
+		edit.AuthType = schemas.MCPAuthType(*req.AuthType)
+	}
+	edited := edit.applyTo(existing)
+	edit.Changed = mcp.ConnectionOrAuthChanged(existing, edited)
+	sameAuth := *edited
+	sameAuth.AuthType = existing.AuthType
+	edit.TargetChanged = mcp.ConnectionOrAuthChanged(existing, &sameAuth)
+	normalized := func(t schemas.MCPAuthType) schemas.MCPAuthType {
+		if t == "" {
+			return schemas.MCPAuthTypeHeaders
+		}
+		return t
+	}
+	edit.AuthChanged = normalized(edit.AuthType) != normalized(existing.AuthType)
+	return edit, nil
+}
+
 // updateMCPClient handles PUT /api/mcp/client/{id} - Edit MCP client
 func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	id, err := getIDFromCtx(ctx)
@@ -3724,13 +3822,57 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	before := auditMCPClient(h.store, runtimeConfig)
+	connEdit, err := h.resolveMCPConnectionEdit(existingConfig, &req)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	// connType and authType are what the client connects with once the update applies.
+	connType, authType := connEdit.ConnectionType, connEdit.AuthType
+	if connEdit.Changed {
+		if err := mcp.ValidateReconfigure(id, existingConfig, connEdit.applyTo(existingConfig)); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+		// An unauthenticated caller gets the gates an unauthenticated create does, on
+		// the values the client would connect with: no stdio command, no private
+		// target and no aws_sigv4 signing.
+		if connEdit.TargetChanged && rejectStdioMCPClientIfAuthBypassed(ctx, string(connType)) {
+			return
+		}
+		if connEdit.TargetChanged && rejectPrivateMCPTargetIfAuthBypassed(ctx, string(connType), connEdit.ConnectionString) {
+			return
+		}
+		if connEdit.AuthChanged && rejectAWSSigV4IfAuthBypassed(ctx, string(authType), nil) {
+			return
+		}
+		// Pointing a client at another server would send it the stored headers; an
+		// unauthenticated caller has to send them again (or {} to clear them).
+		if isAuthBypassed(ctx) && connEdit.TargetChanged && len(existingConfig.Headers) > 0 && req.Headers == nil {
+			SendError(ctx, fasthttp.StatusForbidden, "Changing where an MCP client connects while it keeps stored headers requires an authenticated admin session; dashboard auth is currently disabled or unconfigured. Send replacement headers (or {} to clear them), or enable dashboard authentication.")
+			return
+		}
+	}
 	if rejectAWSSigV4IfAuthBypassed(ctx, "", req.AWSSigV4) {
 		return
 	}
-	if rejectSecretReferencesIfAuthBypassed(ctx, mcpClientSecretReferences(req.Headers, nil, req.OauthConfig, req.TokenExchange, req.ClientCredentials, req.TLSConfig, req.OpenAPIConfig)) {
+	var sentConnectionString *schemas.SecretVar
+	if connEdit.TargetChanged {
+		sentConnectionString = req.ConnectionString
+	}
+	if rejectSecretReferencesIfAuthBypassed(ctx, mcpClientSecretReferences(req.Headers, sentConnectionString, req.OauthConfig, req.TokenExchange, req.ClientCredentials, req.TLSConfig, req.OpenAPIConfig)) {
 		return
 	}
-	if err := validateNeedsSessionStickiness(req.NeedsSessionStickiness, existingConfig.ConnectionType); err != nil {
+	// needs_session_stickiness is checked as the client will hold it. A client moved
+	// off http drops a stored value the request does not send again: only http
+	// connects per call.
+	needsSessionStickiness := existingConfig.NeedsSessionStickiness
+	if req.NeedsSessionStickiness != nil {
+		needsSessionStickiness = req.NeedsSessionStickiness
+	} else if connType != existingConfig.ConnectionType && connType != schemas.MCPConnectionTypeHTTP {
+		needsSessionStickiness = nil
+	}
+	if err := validateNeedsSessionStickiness(needsSessionStickiness, connType); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
@@ -3770,10 +3912,6 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	if req.IsPingAvailable != nil {
 		isPingAvailable = req.IsPingAvailable
 	}
-	needsSessionStickiness := existingConfig.NeedsSessionStickiness
-	if req.NeedsSessionStickiness != nil {
-		needsSessionStickiness = req.NeedsSessionStickiness
-	}
 	toolPricing := existingConfig.ToolPricing
 	if req.ToolPricing != nil {
 		toolPricing = req.ToolPricing
@@ -3803,8 +3941,8 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// and refusing the edit because a deliberately-unreachable upstream can't
 	// be dialed would make a disabled client's credentials uneditable. It is
 	// verified on enable instead, which dials for real.
-	sharedHeaderAuth := existingConfig.AuthType == schemas.MCPAuthTypeHeaders || existingConfig.AuthType == schemas.MCPAuthTypeNone
-	remoteTransport := existingConfig.ConnectionType == schemas.MCPConnectionTypeHTTP || existingConfig.ConnectionType == schemas.MCPConnectionTypeSSE
+	sharedHeaderAuth := authType == schemas.MCPAuthTypeHeaders || authType == schemas.MCPAuthTypeNone
+	remoteTransport := connType == schemas.MCPConnectionTypeHTTP || connType == schemas.MCPConnectionTypeSSE
 	// Whether an edit changes the connection compares with the running client, not the stored
 	// row: a row another process wrote may be ahead of what this client dials with. That holds for
 	// settings the request leaves out too, since the update takes the stored ones.
@@ -3838,7 +3976,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	preflightConnectionEdit := staticHeadersChanged || (tlsChanged && sharedHeaderAuth)
 	// An aws_sigv4 client's headers are set on its live connection too. They aren't
 	// checked against the server first: VerifyHeadersConnection doesn't sign.
-	sigV4HeadersChanged := existingConfig.AuthType == schemas.MCPAuthTypeAWSSigV4 && remoteTransport && !disabled &&
+	sigV4HeadersChanged := authType == schemas.MCPAuthTypeAWSSigV4 && remoteTransport && !disabled &&
 		!mcpHeadersEqual(runtimeConfig.Headers, headers)
 	connectionEditChanged := (staticHeadersChanged || sigV4HeadersChanged || tlsChanged) && !runtimeConfig.Disabled
 	resolvedMaxProtocolVersion := existingConfig.MaxProtocolVersion
@@ -3919,7 +4057,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	if req.PerUserDiscovery != nil {
 		perUserDiscovery = req.PerUserDiscovery
 	}
-	if err := mcp.ValidatePerUserDiscovery(&schemas.MCPClientConfig{Name: name, AuthType: existingConfig.AuthType, ConnectionType: existingConfig.ConnectionType, PerUserDiscovery: perUserDiscovery}); err != nil {
+	if err := mcp.ValidatePerUserDiscovery(&schemas.MCPClientConfig{Name: name, AuthType: authType, ConnectionType: connType, PerUserDiscovery: perUserDiscovery}); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
@@ -3995,7 +4133,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// reach a public address, so a redirect or a DNS change cannot reach a
 	// private one after the one-time target check above. It is never cleared.
 	requirePublicTarget := existingConfig.RequirePublicTarget
-	if authBypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); authBypassed && resolvedOpenAPIConfig != nil {
+	if authBypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); authBypassed && (resolvedOpenAPIConfig != nil || connEdit.TargetChanged) {
 		requirePublicTarget = true
 	}
 	if err := validateAllowedExtraHeaders(allowedExtraHeaders); err != nil {
@@ -4010,13 +4148,12 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// form that ultimately gets persisted (see invariant doc on
 	// mcputils.CanonicalizeHeaderKey).
 	if req.PerUserHeaderKeys != nil {
-		// Reject an explicit empty list for per_user_headers clients.
-		// AuthType is immutable on update (enforced at clientmanager.go:911),
-		// so existingConfig.AuthType is the reliable gate — clients on other
-		// auth types may legitimately carry no per_user_header_keys, but for
+		// Reject an explicit empty list for per_user_headers clients, including
+		// one the request switches to per_user_headers: clients on other auth
+		// types may legitimately carry no per_user_header_keys, but for
 		// per_user_headers an empty schema means the auth mode has nothing
 		// to collect or validate, which violates the feature contract.
-		if existingConfig.AuthType == schemas.MCPAuthTypePerUserHeaders && len(*req.PerUserHeaderKeys) == 0 {
+		if authType == schemas.MCPAuthTypePerUserHeaders && len(*req.PerUserHeaderKeys) == 0 {
 			SendError(ctx, fasthttp.StatusBadRequest, "per_user_header_keys must be a non-empty list for per_user_headers clients")
 			return
 		}
@@ -4033,11 +4170,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	// Validate token_exchange updates. AuthType is immutable on update, so
-	// existingConfig.AuthType is the reliable gate here too; the block is
-	// meaningless on any other auth type.
+	// Validate token_exchange updates against the auth type the client will
+	// have; the block is meaningless on any other auth type.
 	if req.TokenExchange != nil {
-		if existingConfig.AuthType != schemas.MCPAuthTypeTokenExchange {
+		if authType != schemas.MCPAuthTypeTokenExchange {
 			SendError(ctx, fasthttp.StatusBadRequest, "token_exchange can only be set for token_exchange clients")
 			return
 		}
@@ -4100,8 +4236,16 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// request) only when something changed. A change is applied to the live
 	// client like a header edit.
 	clientCredentials := existingConfig.ClientCredentials
+	if authType != schemas.MCPAuthTypeClientCredentials {
+		clientCredentials = nil
+	} else if req.ClientCredentials == nil && (connEdit.AuthChanged || connEdit.TargetChanged) {
+		// The token endpoint is discovered from the server and the secret is sent
+		// to it: a new server or a switch into client_credentials needs the block.
+		SendError(ctx, fasthttp.StatusBadRequest, "client_credentials must be sent when switching to client_credentials or changing the connection of a client_credentials client")
+		return
+	}
 	if req.ClientCredentials != nil {
-		if existingConfig.AuthType != schemas.MCPAuthTypeClientCredentials {
+		if authType != schemas.MCPAuthTypeClientCredentials {
 			SendError(ctx, fasthttp.StatusBadRequest, "client_credentials can only be set for client_credentials clients")
 			return
 		}
@@ -4110,12 +4254,12 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		req.ClientCredentials.KeepMaskedFrom(existingConfig.ClientCredentials)
-		if !req.ClientCredentials.Equal(existingConfig.ClientCredentials) {
+		if connEdit.Changed || !req.ClientCredentials.Equal(existingConfig.ClientCredentials) {
 			// An unauthenticated caller gets the public-address rule, as on create.
 			if authBypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); authBypassed {
 				requirePublicTarget = true
 			}
-			resolved, err := h.store.OAuthProvider.ResolveClientCredentials(ctx, strings.TrimSpace(existingConfig.ConnectionString.GetValue()), requirePublicTarget, req.ClientCredentials)
+			resolved, err := h.store.OAuthProvider.ResolveClientCredentials(ctx, strings.TrimSpace(connEdit.ConnectionString.GetValue()), requirePublicTarget, req.ClientCredentials)
 			if err != nil {
 				SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 				return
@@ -4128,8 +4272,11 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// live client's connection like a header edit. The headers are checked
 	// against the signer's whatever changed, since either may be edited alone.
 	awsSigV4 := existingConfig.AWSSigV4
+	if authType != schemas.MCPAuthTypeAWSSigV4 {
+		awsSigV4 = nil
+	}
 	if req.AWSSigV4 != nil {
-		if existingConfig.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		if authType != schemas.MCPAuthTypeAWSSigV4 {
 			SendError(ctx, fasthttp.StatusBadRequest, "aws_sigv4 can only be set for aws_sigv4 clients")
 			return
 		}
@@ -4144,7 +4291,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	}
 	connectionEditChanged = connectionEditChanged || (!runtimeConfig.Disabled &&
 		(!clientCredentials.Equal(runtimeConfig.ClientCredentials) || !awsSigV4.Equal(runtimeConfig.AWSSigV4)))
-	if existingConfig.AuthType == schemas.MCPAuthTypeAWSSigV4 {
+	if authType == schemas.MCPAuthTypeAWSSigV4 {
 		headers, extras := existingConfig.Headers, existingConfig.AllowedExtraHeaders
 		if req.Headers != nil {
 			headers = req.Headers
@@ -4159,7 +4306,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	}
 
 	shouldMarkExchangeNeedsReauth := req.TokenExchange != nil &&
-		existingConfig.AuthType == schemas.MCPAuthTypeTokenExchange &&
+		existingConfig.AuthType == schemas.MCPAuthTypeTokenExchange && authType == schemas.MCPAuthTypeTokenExchange &&
 		existingConfig.TokenExchange.DiffersFrom(req.TokenExchange)
 
 	// OAuth config rotation: update every oauth_configs field in place (no new
@@ -4174,7 +4321,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// needs_reauth->reauth-URL path) surfaces the requirement to
 	// re-authenticate — no new plumbing needed.
 	shouldRotateOAuthConfig := req.OauthConfig != nil &&
-		(existingConfig.AuthType == schemas.MCPAuthTypeOauth || existingConfig.AuthType == schemas.MCPAuthTypePerUserOauth)
+		(authType == schemas.MCPAuthTypeOauth || authType == schemas.MCPAuthTypePerUserOauth)
 	if req.OauthConfig != nil && !shouldRotateOAuthConfig {
 		SendError(ctx, fasthttp.StatusBadRequest, "oauth_config can only be updated for MCP clients using auth_type 'oauth' or 'per_user_oauth'")
 		return
@@ -4301,14 +4448,39 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	perUserDiscoveryChanged := perUserDiscoveryOn(runtimeConfig) != wantPerUserDiscovery ||
 		(req.PerUserDiscovery != nil && oldDBConfig != nil && storedPerUserDiscovery != wantPerUserDiscovery)
 
+	// Reconnecting a client and turning per_user_discovery on or off each reset
+	// what the client keeps; applied together, neither could be rolled back.
+	if connEdit.Changed && perUserDiscoveryChanged {
+		SendError(ctx, fasthttp.StatusBadRequest, "per_user_discovery cannot be changed in the same request as connection_type, connection_string, stdio_config or auth_type; send them as two requests")
+		return
+	}
+
 	perUserHeaderKeys := resolvePerUserHeaderKeys(existingConfig, req)
+	if connEdit.AuthChanged && authType != schemas.MCPAuthTypePerUserHeaders {
+		perUserHeaderKeys = nil
+	}
 
 	// PATCH semantics for the token_exchange scoping block: omitted preserves
 	// the stored block (validated above to only apply to token_exchange
-	// clients).
+	// clients). A client leaving token_exchange drops it.
 	tokenExchange := existingConfig.TokenExchange
 	if req.TokenExchange != nil {
 		tokenExchange = req.TokenExchange
+	}
+	if authType != schemas.MCPAuthTypeTokenExchange {
+		tokenExchange = nil
+	}
+	// A client leaving oauth or per_user_oauth is unlinked from its oauth_configs row.
+	oauthConfigID := existingConfig.OauthConfigID
+	if authType != schemas.MCPAuthTypeOauth && authType != schemas.MCPAuthTypePerUserOauth {
+		oauthConfigID = nil
+	}
+	// A reconnected client starts again from its admin step when its new auth type
+	// has one: what it discovered came from the old target or with the old
+	// credential.
+	pendingVerification := existingConfig.PendingVerification
+	if connEdit.Changed {
+		pendingVerification = (&configstoreTables.TableMCPClient{AuthType: string(authType), ConnectionType: string(connType)}).HasAdminStep()
 	}
 
 	// Build the DB update record from all resolved values.
@@ -4318,10 +4490,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		Description:            description,
 		IsCodeModeClient:       isCodeMode,
 		ServerTypeOnSlug:       serverTypeOnSlug,
-		ConnectionType:         string(existingConfig.ConnectionType),
-		ConnectionString:       existingConfig.ConnectionString,
+		ConnectionType:         string(connType),
+		ConnectionString:       connEdit.ConnectionString,
 		RequirePublicTarget:    requirePublicTarget,
-		StdioConfig:            existingConfig.StdioConfig,
+		StdioConfig:            connEdit.StdioConfig,
 		ToolsToExecute:         resolvedToolsToExecute,
 		ToolsToAutoExecute:     resolvedToolsToAutoExecute,
 		PromptsToExpose:        resolvedPromptsToExpose,
@@ -4335,8 +4507,8 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		MaxProtocolVersion:     resolvedMaxProtocolVersion,
 		ToolExecutionTimeout:   int(resolvedToolExecutionTimeout / time.Second),
 		MaxInstructionsLength:  resolvedMaxInstructionsLength,
-		AuthType:               string(existingConfig.AuthType),
-		OauthConfigID:          existingConfig.OauthConfigID,
+		AuthType:               string(authType),
+		OauthConfigID:          oauthConfigID,
 		AllowByDefault:         allowByDefault,
 		Disabled:               disabled,
 		PerUserHeaderKeys:      perUserHeaderKeys,
@@ -4346,10 +4518,15 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		TLSConfig:              tlsConfig,
 		OpenAPIConfig:          resolvedOpenAPIConfig,
 		PerUserDiscovery:       req.PerUserDiscovery, // only what was asked: the store keeps its own value when nil, and runs a flip only on a change
+		// A reconnecting edit writes the connection, auth and discovery columns as
+		// given: no discovery, and the admin step the new auth type has.
+		ReplaceConnection:   connEdit.Changed,
+		PendingVerification: pendingVerification,
 	}
 	// Rebind persisted discovered tool keys (and inner Function.Name) to the current
-	// client name so a restart restores them under the right prefix.
-	if oldDBConfig != nil && len(oldDBConfig.DiscoveredTools) > 0 {
+	// client name so a restart restores them under the right prefix. A reconnecting
+	// edit has none to keep.
+	if !connEdit.Changed && oldDBConfig != nil && len(oldDBConfig.DiscoveredTools) > 0 {
 		newPrefix := name + "-"
 		migrated := make(map[string]schemas.ChatTool, len(oldDBConfig.DiscoveredTools))
 		for oldKey, tool := range oldDBConfig.DiscoveredTools {
@@ -4376,10 +4553,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		Description:            description,
 		IsCodeModeClient:       isCodeMode,
 		ServerTypeOnSlug:       serverTypeOnSlug,
-		ConnectionType:         existingConfig.ConnectionType,
-		ConnectionString:       existingConfig.ConnectionString,
+		ConnectionType:         connType,
+		ConnectionString:       connEdit.ConnectionString,
 		RequirePublicTarget:    requirePublicTarget,
-		StdioConfig:            existingConfig.StdioConfig,
+		StdioConfig:            connEdit.StdioConfig,
 		TLSConfig:              tlsConfig,
 		ToolsToExecute:         resolvedToolsToExecute,
 		ToolsToAutoExecute:     resolvedToolsToAutoExecute,
@@ -4387,8 +4564,8 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		ResourcesToExpose:      resolvedResourcesToExpose,
 		Headers:                headers,
 		AllowedExtraHeaders:    allowedExtraHeaders,
-		AuthType:               existingConfig.AuthType,
-		OauthConfigID:          existingConfig.OauthConfigID,
+		AuthType:               authType,
+		OauthConfigID:          oauthConfigID,
 		IsPingAvailable:        isPingAvailable,
 		NeedsSessionStickiness: needsSessionStickiness,
 		ToolSyncInterval:       resolvedToolSyncInterval,
@@ -4404,7 +4581,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		AWSSigV4:               awsSigV4,
 		OpenAPIConfig:          resolvedOpenAPIConfig,
 		PerUserDiscovery:       perUserDiscovery,
-		PendingVerification:    existingConfig.PendingVerification,
+		PendingVerification:    pendingVerification,
 	}
 	// Checked as the row will hold it: an update that leaves openapi_config out keeps the stored one.
 	storedRecord := *schemasConfig
@@ -4413,6 +4590,12 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	}
 	if !validMCPClientRecord(ctx, &storedRecord) {
 		return
+	}
+	// A reconnecting edit dials the client from the new record itself, so the
+	// header and TLS pre-flight and the credential redial below have nothing to add.
+	if connEdit.Changed {
+		preflightConnectionEdit = false
+		connectionEditChanged = false
 	}
 
 	// Pre-flight the new static headers or TLS settings against the upstream
@@ -4571,6 +4754,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			// per_user_discovery (see the read-back above).
 			rolledBack := false
 			if h.store.ConfigStore != nil && oldDBConfig != nil && !perUserDiscoveryChanged {
+				// A reconnecting edit replaced the connection, auth and discovery
+				// columns; the rollback puts the stored ones back the same way, and
+				// the reload below reconnects the client to them.
+				oldDBConfig.ReplaceConnection = connEdit.Changed
 				if rollbackErr := h.store.ConfigStore.UpdateMCPClientConfig(ctx, id, oldDBConfig); rollbackErr != nil {
 					logger.Error(fmt.Sprintf("Failed to rollback MCP client DB update: %v. please restart bifrost to keep core and database in sync", rollbackErr))
 				} else {
@@ -4699,6 +4886,19 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		h.manager.EvictOauthTokenCacheByMCPClient(ctx, existingConfig.ID)
 	}
 
+	// A client that reconnected drops what every node cached for it under the old
+	// connection or auth: credentials of its old auth type, and callers' discoveries,
+	// which the store deleted with the update.
+	if connEdit.Changed {
+		switch existingConfig.AuthType {
+		case schemas.MCPAuthTypeOauth, schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeClientCredentials:
+			h.manager.EvictOauthTokenCacheByMCPClient(ctx, id)
+		case schemas.MCPAuthTypePerUserHeaders:
+			h.manager.EvictMCPHeaderCredentialCacheByMCPClient(ctx, id)
+		}
+		h.manager.EvictMCPPerUserDiscoveryCacheByMCPClient(ctx, id)
+	}
+
 	// If the per-user-headers schema now requires additional keys, flip every
 	// existing active row to 'needs_update' so callers are forced to submit the
 	// new values on next tool use. Removed-only schema changes do not need a
@@ -4711,8 +4911,12 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// needs_update, even though the old schema is still the active one.
 	// Users would see a spurious "resubmit" prompt with no actual schema
 	// change to reconcile.
-	if existingConfig.AuthType == schemas.MCPAuthTypePerUserHeaders &&
-		perUserHeaderKeysAdded(existingConfig.PerUserHeaderKeys, schemasConfig.PerUserHeaderKeys) &&
+	//
+	// A per_user_headers client pointed at another server needs the same: the
+	// values callers stored were meant for the old one, and must not be sent to
+	// the new one until each caller sends them again.
+	if existingConfig.AuthType == schemas.MCPAuthTypePerUserHeaders && authType == schemas.MCPAuthTypePerUserHeaders &&
+		(connEdit.TargetChanged || perUserHeaderKeysAdded(existingConfig.PerUserHeaderKeys, schemasConfig.PerUserHeaderKeys)) &&
 		h.store.ConfigStore != nil {
 		if err := h.store.ConfigStore.MarkMCPPerUserHeaderCredentialsNeedsUpdate(ctx, existingConfig.ID); err != nil {
 			logger.Error(fmt.Sprintf("failed to flip per-user header credentials to needs_update for client %s: %v", existingConfig.ID, err))
@@ -4865,23 +5069,34 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// The partial-success sentences follow message as sentences of their own,
 	// whether or not message already ends with one.
 	partial := strings.TrimSuffix(message, ".") + "."
+	// requires_verification tells the caller a reconnected client is parked until an
+	// admin runs its verification again (verify-headers, verify-exchange, or an
+	// admin sign-in), whether its auth type or only its connection changed.
+	requiresVerification := connEdit.Changed && pendingVerification && !disabled
+	if requiresVerification {
+		message = strings.TrimSuffix(message, ".") + ". The client must be verified again before it can be used."
+		partial = strings.TrimSuffix(message, ".") + "."
+	}
 	if sharedConnectErr != nil {
 		SendJSON(ctx, map[string]any{
-			"status":  "partial_success",
-			"message": fmt.Sprintf("%s However, establishing the shared connection failed: %v. The connection checker will keep retrying automatically.", partial, sharedConnectErr),
+			"status":                "partial_success",
+			"message":               fmt.Sprintf("%s However, establishing the shared connection failed: %v. The connection checker will keep retrying automatically.", partial, sharedConnectErr),
+			"requires_verification": requiresVerification,
 		})
 		return
 	}
 	if toolRefreshErr != nil {
 		SendJSON(ctx, map[string]any{
-			"status":  "partial_success",
-			"message": fmt.Sprintf("%s However, refreshing the client's tools with the new headers failed: %v. The periodic tool sync will retry automatically.", partial, toolRefreshErr),
+			"status":                "partial_success",
+			"message":               fmt.Sprintf("%s However, refreshing the client's tools with the new headers failed: %v. The periodic tool sync will retry automatically.", partial, toolRefreshErr),
+			"requires_verification": requiresVerification,
 		})
 		return
 	}
 	SendJSON(ctx, map[string]any{
-		"status":  "success",
-		"message": message,
+		"status":                "success",
+		"message":               message,
+		"requires_verification": requiresVerification,
 	})
 }
 

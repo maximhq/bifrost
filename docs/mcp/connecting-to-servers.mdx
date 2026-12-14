@@ -994,6 +994,37 @@ response, err := client.ChatCompletionRequest(bifrostCtx, request)
 
 See [Connections, States & Lifecycles](./connections) for the full picture — connection mode, self-healing behavior, and per-auth-type lifecycles.
 
+### Editing the Connection or Auth Type
+
+`connection_type`, `connection_string`, `stdio_config` and `auth_type` can be changed on an existing client with `PUT /api/mcp/client/{id}`, or from the client's edit sheet in the Web UI (connection type, URL and stdio command). The client keeps its ID, its virtual key grants and its settings; it is disconnected and brought up again from the new values, the way a new client is:
+
+- If the new auth type has no one-time admin step (`none`, `headers`, `client_credentials`, `aws_sigv4`), the client reconnects at once and discovers its tools from the new server.
+- If it has one (`per_user_headers`, `token_exchange`, or a `per_user_oauth` client given a new target), the client is parked in `pending_verification` with no tools until an admin verifies it again (`verify-headers`, `verify-exchange`, or the admin sign-in). The response then carries `"requires_verification": true`.
+
+Either way the tools discovered from the old connection are dropped, and so are callers' cached per-user discoveries. When the auth type changes, credentials cached for the old one are dropped too. A `per_user_headers` client pointed at a new server marks every stored caller credential `needs_update`, so no caller's values reach the new server until that caller sends them again.
+
+A request that sends back the values the client already has (an editor saving an untouched form) changes nothing and does not reconnect.
+
+If the new connection cannot be reached, the edit is refused: the request answers with an error, the stored client is rolled back, and the client reconnects to its previous connection.
+
+These changes are refused with `400`:
+
+- switching to or from `openapi` (use `openapi_config` instead) or `inprocess`;
+- switching into `oauth` or `per_user_oauth`, which needs the browser sign-in only a create starts, and pointing an `oauth` or `per_user_oauth` client at a new server, since its tokens were issued for the current one. Create a new client instead;
+- an unknown `auth_type`, or a redacted `connection_string` that is not the stored one;
+- changing `per_user_discovery` in the same request (send it separately);
+- switching into `client_credentials`, or giving a `client_credentials` client a new connection, without sending `client_credentials`.
+
+When dashboard authentication is off, an unauthenticated caller gets the same limits as an unauthenticated create: no stdio command, no private-network target, no `aws_sigv4`, and a new target requires sending the headers again (or `{}`).
+
+Edits to these fields in `config.json` are still ignored on reconciliation, with a warning at boot; to change them for a client declared there, delete it, update the file and restart.
+
+```bash
+curl -X PUT http://localhost:8080/api/mcp/client/{id} \
+  -H "Content-Type: application/json" \
+  -d '{"connection_type": "sse", "connection_string": "https://mcp.example.com/sse"}'
+```
+
 ### Managing Clients at Runtime
 
 <Tabs>

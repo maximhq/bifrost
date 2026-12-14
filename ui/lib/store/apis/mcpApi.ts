@@ -12,12 +12,12 @@ import {
 	OAuthFlowResponse,
 	OAuthStatusResponse,
 	UpdateMCPClientRequest,
+	UpdateMCPClientResponse,
 } from "@/lib/types/mcp";
 import { baseApi } from "./baseApi";
 import { textOrJSONError } from "./responseHandlers";
 
 type CreateMCPClientResponse = { status: "success"; message: string } | OAuthFlowResponse;
-type UpdateMCPClientResponse = { status: "success"; message: string };
 
 // Response of POST /mcp/client/{id}/initiate-verification — same flow fields as
 // OAuthFlowResponse but without a required message, plus polling/completion hints.
@@ -195,6 +195,17 @@ export const mcpApi = baseApi.injectEndpoints({
 					// field-by-field patch below cannot reconstruct: refetch instead.
 					if (data.openapi_config !== undefined) {
 						dispatch(mcpApi.util.invalidateTags(["MCPClients", { type: "MCPClientOpenAPISpec", id }]));
+						return;
+					}
+					// A new connection or auth type reconnects the client, which drops its
+					// tools and can change its state: refetch every cached list instead.
+					if (
+						data.connection_type !== undefined ||
+						data.connection_string !== undefined ||
+						data.stdio_config !== undefined ||
+						data.auth_type !== undefined
+					) {
+						dispatch(mcpApi.util.invalidateTags(["MCPClients"]));
 						return;
 					}
 					const queries = (getState() as any).api.queries;

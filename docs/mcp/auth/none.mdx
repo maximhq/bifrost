@@ -20,7 +20,7 @@ This is also the only valid `auth_type` for STDIO connections; STDIO subprocesse
 - Internal services already gated at the network or VPN layer
 - Anything you'd hit with `curl` and no extra headers
 
-If the upstream eventually adds a key, switch to [Headers](./headers) and refill the `headers` map. Note: `connection_type` and `auth_type` are immutable after creation — to change either, delete the MCP client and re-create it.
+If the upstream eventually adds a key, switch to [Headers](./headers) and refill the `headers` map. You can also change `auth_type` (and the connection) in place with `PUT /api/mcp/client/{id}`; see [Editing the connection or auth type](/mcp/connecting-to-servers#editing-the-connection-or-auth-type).
 
 ---
 

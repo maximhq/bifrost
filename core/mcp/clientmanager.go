@@ -1162,6 +1162,36 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 	// This is to avoid deadlocks when the connection attempt is made
 	m.mu.Unlock()
 
+	dialed, err := m.registerClientConnection(requestCtx, configCopy)
+	if err != nil {
+		if keepOnDialFailure {
+			m.keepAfterFailedBootDial(configCopy, placeholder)
+			return true, err
+		}
+		// Clean up the failed entry — this is a user-initiated action (UI/API),
+		// so surface the error cleanly rather than retaining a ghost entry.
+		m.mu.Lock()
+		delete(m.clientMap, config.ID)
+		m.mu.Unlock()
+		// Returned as is: the caller says the connect failed, and repeating it
+		// here is how create errors came to read "failed to connect" three times.
+		return true, err
+	}
+	return dialed, nil
+}
+
+// registerClientConnection brings up a client whose entry is already in clientMap, the way its
+// record asks: it parks a client awaiting its one-time admin step in pending_verification, sets up
+// a per-call client (with its first tool discovery), or dials a persistent connection. AddClient
+// runs it for a new entry, and UpdateClient for an entry whose connection or auth was changed in
+// place. It never inserts or deletes the entry, so a failed dial leaves it for the caller to keep
+// or drop. dialed reports whether a dial was attempted; only a failed dial returns an error. Call
+// it without m.mu held, from inside the client's exclusive operation.
+func (m *MCPManager) registerClientConnection(requestCtx context.Context, config *schemas.MCPClientConfig) (dialed bool, retErr error) {
+	if requestCtx == nil {
+		requestCtx = m.ctx
+	}
+
 	// A client created before its one-time admin step (an OAuth sign-in, or
 	// verification of per-user headers or a token exchange) has nothing the
 	// normal connect or per-call paths could run with: they would fail, or land
@@ -1186,7 +1216,7 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 	// Per-user auth types: skip persistent connection. Auth is per-request at
 	// runtime. The admin verifies the configuration via a sample login before
 	// this is called, and tools are populated separately via SetClientDiscovery().
-	if m.credStore.RequiresPerCallConnection(configCopy) {
+	if m.credStore.RequiresPerCallConnection(config) {
 		m.mu.Lock()
 		if client, exists := m.clientMap[config.ID]; exists {
 			if config.ConnectionString != nil {
@@ -1241,23 +1271,7 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 		return false, nil
 	}
 
-	// Connect using the copied config
-	if err := m.connectToMCPClient(requestCtx, configCopy); err != nil {
-		if keepOnDialFailure {
-			m.keepAfterFailedBootDial(configCopy, placeholder)
-			return true, err
-		}
-		// Clean up the failed entry — this is a user-initiated action (UI/API),
-		// so surface the error cleanly rather than retaining a ghost entry.
-		m.mu.Lock()
-		delete(m.clientMap, config.ID)
-		m.mu.Unlock()
-		// Returned as is: the caller says the connect failed, and repeating it
-		// here is how create errors came to read "failed to connect" three times.
-		return true, err
-	}
-
-	return true, nil
+	return true, m.connectToMCPClient(requestCtx, config)
 }
 
 // keepAfterFailedBootDial keeps a boot client whose dial failed: the entry the
@@ -2231,6 +2245,12 @@ func rebindName(name, clientName string) string {
 // does not refresh the client's tool list; to refresh it, use the ReconnectClient
 // method.
 //
+// A record that changed the connection type, connection string, stdio command or
+// auth type reconfigures the client in place (see reconfigureClient): the client
+// is torn down and brought up again from the record, under the same ID, and its
+// discovered tools are dropped. When that dial fails a plain error is returned, so
+// the caller rolls the record back.
+//
 // A client being enabled whose dial fails stays enabled, with a checker retrying,
 // and ErrMCPEnableConnectFailed is returned (see it).
 //
@@ -2256,6 +2276,9 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 	var fireDiscovery func()
 	var clientName string
 	startPerCallChecker := false
+	// reconfigureFrom is the record the client was dialed with, set when the new
+	// record changed its connection or auth (see reconfigureClient).
+	var reconfigureFrom *schemas.MCPClientConfig
 
 	err := func() error {
 		m.mu.Lock()
@@ -2281,30 +2304,20 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 			return err
 		}
 
-		// A client is created with these and keeps them: a record that changed one is refused.
-		if newConfig.ConnectionType != "" && newConfig.ConnectionType != oldConfig.ConnectionType {
-			return fmt.Errorf("connection type cannot be updated for client %s", id)
-		}
-		if newConfig.ConnectionString != nil && !newConfig.ConnectionString.Equals(oldConfig.ConnectionString) {
-			return fmt.Errorf("connection string cannot be updated for client %s", id)
-		}
-		if newConfig.StdioConfig != nil && !stdioConfigEqual(newConfig.StdioConfig, oldConfig.StdioConfig) {
-			return fmt.Errorf("stdio config cannot be updated for client %s", id)
-		}
 		if newConfig.InProcessServer != nil && newConfig.InProcessServer != oldConfig.InProcessServer {
 			return fmt.Errorf("in-process server cannot be updated for client %s", id)
 		}
-		// Normalize empty AuthType to "headers" — both are semantically identical
-		oldAuthType := oldConfig.AuthType
-		if oldAuthType == "" {
-			oldAuthType = schemas.MCPAuthTypeHeaders
-		}
-		newAuthType := newConfig.AuthType
-		if newAuthType == "" {
-			newAuthType = schemas.MCPAuthTypeHeaders
-		}
-		if newAuthType != oldAuthType {
-			return fmt.Errorf("auth_type cannot be updated for client %s", id)
+		wasDisabled = client.State == schemas.MCPConnectionStateDisabled
+		// A record that changed what the client connects to or how it authenticates
+		// is applied by tearing the client down and bringing it up again from the
+		// record (reconfigureClient, once this lock is released), not by the edits
+		// below, which all keep the live connection.
+		if ConnectionOrAuthChanged(oldConfig, newConfig) {
+			if err := ValidateReconfigure(id, oldConfig, newConfig); err != nil {
+				return err
+			}
+			reconfigureFrom = oldConfig
+			return nil
 		}
 
 		// Snapshot the pre-update per-call-ness so it can be compared against
@@ -2331,7 +2344,6 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 				rebuildOpenAPI = true
 			}
 		}
-		wasDisabled = client.State == schemas.MCPConnectionStateDisabled
 
 		// A changed protocol cap renegotiates: per-call clients forget their cached version, a
 		// shared connection the change affects is redialed below.
@@ -2448,6 +2460,9 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 	if err != nil {
 		return err
 	}
+	if reconfigureFrom != nil {
+		return m.reconfigureClient(id, reconfigureFrom, newConfig, wasDisabled)
+	}
 	if fireDiscovery != nil {
 		fireDiscovery()
 	}
@@ -2542,6 +2557,113 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		m.logger.Info("%s MCP client '%s' switched to a shared connection (needs_session_stickiness=true): established it now", MCPLogPrefix, clientName)
 	}
 
+	return nil
+}
+
+// ConnectionOrAuthChanged reports whether newCfg changes what the client connects to or how it
+// authenticates: its connection type, connection string, stdio command, or auth type (an empty auth
+// type is headers). Values are compared, not pointers, so a record re-read unchanged is no change.
+func ConnectionOrAuthChanged(oldCfg, newCfg *schemas.MCPClientConfig) bool {
+	return newCfg.ConnectionType != oldCfg.ConnectionType ||
+		!newCfg.ConnectionString.Equals(oldCfg.ConnectionString) ||
+		!stdioConfigEqual(newCfg.StdioConfig, oldCfg.StdioConfig) ||
+		normalizedAuthType(newCfg.AuthType) != normalizedAuthType(oldCfg.AuthType)
+}
+
+// normalizedAuthType is authType with the empty value read as headers, which it means.
+func normalizedAuthType(authType schemas.MCPAuthType) schemas.MCPAuthType {
+	if authType == "" {
+		return schemas.MCPAuthTypeHeaders
+	}
+	return authType
+}
+
+// ValidateReconfigure refuses a connection or auth change the runtime cannot apply in place: core's
+// own client, an in-process client (its transport is a Go value, not something a record can point
+// at), an openapi client (its server is synthesized from openapi_config, which has its own edit
+// path), a switch into an OAuth auth type, which needs the browser sign-in only a create starts,
+// and a new target for an OAuth client, whose tokens were issued for the server it points at now.
+// An unknown auth type is refused when the auth type changes.
+func ValidateReconfigure(id string, oldCfg, newCfg *schemas.MCPClientConfig) error {
+	if id == BifrostMCPClientKey {
+		return fmt.Errorf("the connection and auth of the internal bifrost client cannot be updated")
+	}
+	if !newCfg.AuthType.IsKnown() {
+		return fmt.Errorf("invalid auth_type %q for client %s", newCfg.AuthType, id)
+	}
+	for _, t := range []schemas.MCPConnectionType{oldCfg.ConnectionType, newCfg.ConnectionType} {
+		if t == schemas.MCPConnectionTypeInProcess || t == schemas.MCPConnectionTypeOpenAPI {
+			return fmt.Errorf("the connection type of client %s cannot be changed to or from %s", id, t)
+		}
+	}
+	if newAuth := normalizedAuthType(newCfg.AuthType); newAuth != normalizedAuthType(oldCfg.AuthType) &&
+		(newAuth == schemas.MCPAuthTypeOauth || newAuth == schemas.MCPAuthTypePerUserOauth) {
+		return fmt.Errorf("auth_type of client %s cannot be changed to %s; create a new client instead", id, newAuth)
+	}
+	if oldAuth := normalizedAuthType(oldCfg.AuthType); oldAuth == normalizedAuthType(newCfg.AuthType) &&
+		(oldAuth == schemas.MCPAuthTypeOauth || oldAuth == schemas.MCPAuthTypePerUserOauth) &&
+		(newCfg.ConnectionType != oldCfg.ConnectionType || !newCfg.ConnectionString.Equals(oldCfg.ConnectionString)) {
+		return fmt.Errorf("the connection of %s client %s cannot be changed: its tokens were issued for the server it points at now; create a new client instead", oldAuth, id)
+	}
+	return nil
+}
+
+// reconfigureClient applies a record that changed the client's connection or auth (see
+// ConnectionOrAuthChanged): it closes the live connection, drops what was discovered from the old
+// target or with the old credential, and brings the client up again from newConfig the way
+// AddClient does (registerClientConnection), under the same ID. A disabled client only takes the
+// record. The caller holds the client's exclusive operation.
+//
+// A failed dial returns a plain error, not ErrMCPSharedConnectFailedAfterUpdate: a target that
+// cannot be reached is taken for a mistake, so the caller rolls the record back and reloads, which
+// reconfigures the client back to what it was. Until then the client stays Unstable on the new
+// record with a checker retrying it, so a caller that cannot roll back still has a runtime that
+// matches the record it kept.
+func (m *MCPManager) reconfigureClient(id string, oldConfig, newConfig *schemas.MCPClientConfig, wasDisabled bool) error {
+	// Stopped before m.mu is taken, as every other UpdateClient path does.
+	m.checkerManager.StopChecking(id)
+
+	m.mu.Lock()
+	client, ok := m.clientMap[id]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("client %s not found", id)
+	}
+	// A check or dial already in flight belongs to the old record: bumping the
+	// generation drops whatever it writes back.
+	client.ConnGeneration++
+	cancel, conn := client.CancelFunc, client.Conn
+	client.CancelFunc, client.Conn = nil, nil
+	m.discoveryStore.DeleteDiscovery(m.ctx, oldConfig)
+	m.dropPerCallConn(id)
+	m.pendingRenegotiation.Delete(id)
+	client.dialed = newConfig
+	client.Name = newConfig.Name
+	client.pendingVerification = newConfig.PendingVerification
+	client.ConnectionInfo = &schemas.MCPClientConnectionInfo{Type: newConfig.ConnectionType}
+	client.LastFailure = nil
+	if wasDisabled || newConfig.Disabled {
+		client.State = schemas.MCPConnectionStateDisabled
+	} else {
+		// Interim: registerClientConnection sets the state it ends in.
+		client.State = schemas.MCPConnectionStateUnstable
+	}
+	// The tools the client published came from the old record; withdraw them.
+	fireDiscovery := m.discoveryChanged(client, id)
+	m.mu.Unlock()
+
+	m.closeConnHandles(cancel, conn, oldConfig.Name)
+	if fireDiscovery != nil {
+		fireDiscovery()
+	}
+	m.logger.Info("%s MCP client '%s' changed its connection or auth: reconnecting from the new configuration", MCPLogPrefix, newConfig.Name)
+	if newConfig.Disabled {
+		return nil
+	}
+	if _, err := m.registerClientConnection(m.ctx, newConfig); err != nil {
+		m.markUnstableAfterFailedUpdateDial(id, newConfig, err)
+		return fmt.Errorf("failed to connect MCP client %s with its new connection settings: %w", newConfig.Name, err)
+	}
 	return nil
 }
 

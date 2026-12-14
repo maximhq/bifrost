@@ -318,8 +318,14 @@ client-by-id:
     description: |
       Updates an existing MCP client's configuration. All fields are optional
       (PATCH semantics): a field the request omits keeps its saved value.
-      connection_type, auth_type, connection_string,
-      stdio_config, and oauth_config_id are immutable after creation.
+      connection_type, connection_string, stdio_config and auth_type change the
+      client in place: it keeps its ID and is reconnected from the new values, or
+      parked in pending_verification when the new auth type has a one-time admin
+      step (requires_verification in the response), and its discovered tools are
+      dropped. A new connection that cannot be reached is refused and rolled back.
+      A switch to or from openapi or inprocess, into oauth or per_user_oauth, or a
+      new target for an oauth or per_user_oauth client is refused with 400.
+      oauth_config_id is set by the server only.
       Unlike client creation, tool_pricing can be included to set per-tool execution costs since tools are already fetched.
       For OAuth-based clients, providing oauth_config rotates the stored OAuth
       configuration in place and flips every bound token to needs_reauth when
@@ -350,7 +356,7 @@ client-by-id:
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/SuccessResponse'
+              $ref: '../../schemas/management/mcp.yaml#/MCPClientUpdateResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '403':
@@ -360,7 +366,10 @@ client-by-id:
           with Bifrost's own AWS identity: it carries aws_sigv4, or, for an
           existing aws_sigv4 client, changes the TLS settings or the spec,
           spec_url or base_url of an OpenAPI client, whether or not aws_sigv4 is
-          sent. That needs an admin session.
+          sent. Or it changes the client's connection to a stdio command, to a
+          private-network target, or to another server while the client keeps
+          stored headers the request does not send again, or switches it to
+          aws_sigv4. That needs an admin session.
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '409':

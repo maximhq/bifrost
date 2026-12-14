@@ -2455,6 +2455,19 @@ export const mcpClientUpdateSchema = z
 				ca_cert_pem: secretVarSchema.optional(),
 			})
 			.optional(),
+		// Connection fields: changing any of them reconnects the client from the new
+		// values (openapi clients keep their own openapi_config editor instead).
+		connection_type: z.enum(["http", "stdio", "sse"]).optional(),
+		connection_string: secretVarSchema.optional(),
+		stdio_config: z
+			.object({
+				command: z.string(),
+				// Optional: a client switched to stdio may have no stored arrays yet; the
+				// sheet sends [] for a missing one.
+				args: z.array(z.string()).optional(),
+				envs: z.array(z.string()).optional(),
+			})
+			.optional(),
 	})
 	.superRefine((data, ctx) => {
 		// per_user_header_keys is only ever set on the form for per_user_headers
@@ -2465,6 +2478,21 @@ export const mcpClientUpdateSchema = z
 				code: "custom",
 				path: ["per_user_header_keys"],
 				message: i18n.t("validation.declareAtLeastOneHeaderNameUsersMustSupply"),
+			});
+		}
+		// http/sse need a connection target; stdio needs a command.
+		if (
+			(data.connection_type === "http" || data.connection_type === "sse") &&
+			!data.connection_string?.value &&
+			!data.connection_string?.ref
+		) {
+			ctx.addIssue({ code: "custom", path: ["connection_string"], message: i18n.t("registry.form.connectionUrlRequired", { ns: "mcp" }) });
+		}
+		if (data.connection_type === "stdio" && !data.stdio_config?.command?.trim()) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["stdio_config", "command"],
+				message: i18n.t("registry.form.commandRequiredStdio", { ns: "mcp" }),
 			});
 		}
 	});

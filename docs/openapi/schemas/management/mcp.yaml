@@ -1054,15 +1054,63 @@ MCPOpenAPIPreviewResponse:
       type: string
       description: The URL the document was finally read from after redirects, present only when the request named a spec_url. Relative servers resolve against it, so send it with the fetched text on create.
 
+MCPClientUpdateResponse:
+  type: object
+  description: Answer to an MCP client update.
+  properties:
+    status:
+      type: string
+      enum: [success, partial_success]
+      description: partial_success when the edit was saved but connecting with it failed and is being retried.
+    message:
+      type: string
+    requires_verification:
+      type: boolean
+      description: |
+        True when a connection or auth change parked the client in
+        pending_verification: its new auth type has a one-time admin step
+        (verify-headers, verify-exchange or the admin sign-in) that must run
+        again before the client is used.
+
 MCPClientUpdateRequest:
   type: object
   description: |
     MCP client configuration for updating an existing client (includes tool_pricing).
     All fields are optional; omitting a field retains its existing value (PATCH
-    semantics). Immutable fields (connection_type, auth_type, connection_string,
-    stdio_config, oauth_config_id) are not accepted here; they cannot be changed
-    after creation.
+    semantics). connection_type, connection_string, stdio_config and auth_type
+    reconnect the client from the new values; values equal to the stored ones
+    change nothing. oauth_config_id is not accepted: the server sets it.
   properties:
+    connection_type:
+      type: string
+      enum: [http, sse, stdio]
+      description: |
+        New transport. A switch to or from openapi or inprocess is refused: an
+        openapi client is edited through openapi_config, and an inprocess client
+        is registered in code. Switching to stdio drops the stored
+        connection_string and needs stdio_config.command; switching to http or
+        sse drops the stored stdio_config and needs connection_string. An
+        explicit needs_session_stickiness false is refused for sse and stdio,
+        and a stored one is dropped when the client leaves http.
+    connection_string:
+      type: string
+      description: |
+        New URL for an http or sse client. The redacted value GET returns keeps
+        the stored one; any other redacted value is refused. Refused for an
+        oauth or per_user_oauth client, whose tokens were issued for the current
+        server.
+    stdio_config:
+      $ref: '#/MCPStdioConfig'
+      description: New launch command for a stdio client (command required).
+    auth_type:
+      $ref: '#/MCPAuthType'
+      description: |
+        New auth type. Switching into oauth or per_user_oauth is refused (create
+        a new client). Switching into per_user_headers needs
+        per_user_header_keys, into token_exchange needs token_exchange, into
+        client_credentials needs client_credentials, and into aws_sigv4 needs
+        aws_sigv4. The blocks of the old auth type are dropped. Cannot be sent
+        with a per_user_discovery change.
     openapi_config:
       $ref: '#/MCPOpenAPIConfig'
       description: |

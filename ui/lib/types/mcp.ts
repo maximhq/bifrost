@@ -573,6 +573,24 @@ export interface UpdateMCPClientRequest {
 	// rebuilds the server. Omitted = preserve.
 	openapi_config?: MCPOpenAPIConfig;
 	vk_configs?: MCPVKConfig[]; // When provided, replaces all VK assignments for this MCP client
+	// Connection and auth: changing any of these reconnects the client from the new
+	// values under the same id and drops its discovered tools. The backend refuses a
+	// switch to or from openapi, into oauth / per_user_oauth, and a new target for an
+	// oauth / per_user_oauth client (create a new client instead).
+	connection_type?: MCPConnectionType;
+	connection_string?: SecretVar;
+	stdio_config?: MCPStdioConfig;
+	auth_type?: MCPAuthType;
+}
+
+// Response envelope for a PUT /mcp/client/:id edit. `requires_verification` is
+// true when a connection or auth change parked the client in
+// pending_verification (its new auth type has a one-time admin step) and an admin
+// must run the verify flow again before the server is usable.
+export interface UpdateMCPClientResponse {
+	status: "success" | "partial_success";
+	message: string;
+	requires_verification?: boolean;
 }
 
 // Pagination + filter params for MCP clients list

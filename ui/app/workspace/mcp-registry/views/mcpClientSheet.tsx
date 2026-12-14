@@ -49,6 +49,7 @@ import {
 	toolExecutionTimeoutToSeconds,
 	toolSyncIntervalToMinutes,
 } from "./mcpClientDetailsSheet.utils";
+import { MCPClientConnectionFields, editableConnectionType } from "./mcpClientConnectionFields";
 import { MCPToolIconImage } from "./mcpToolIcon";
 import { MCPExposeList } from "./mcpExposeList";
 import { promptExposeItems, resourceExposeItems } from "./mcpExposeList.utils";
@@ -388,6 +389,9 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 		mode: "onBlur",
 		defaultValues: {
 			name: mcpClient.config.name,
+			connection_type: editableConnectionType(mcpClient),
+			connection_string: mcpClient.config.connection_string,
+			stdio_config: mcpClient.config.stdio_config,
 			description: mcpClient.config.description ?? "",
 			is_code_mode_client: mcpClient.config.is_code_mode_client || false,
 			server_type_on_slug: mcpClient.config.server_type_on_slug ?? "inherit",
@@ -466,6 +470,9 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 	};
 	const isDisabled = form.watch("disabled");
 	const needsSessionStickiness = form.watch("needs_session_stickiness");
+	// The transport the client will use once saved: the selected one, or the stored one for an
+	// openapi client, whose connection is not edited here.
+	const connectionType = form.watch("connection_type") ?? mcpClient.config.connection_type;
 	const codeModeServer = form.watch("is_code_mode_client");
 	const perUserDiscovery = form.watch("per_user_discovery") === true;
 	const canUsePerUserDiscovery = supportsPerUserDiscovery(mcpClient.config.auth_type, mcpClient.config.connection_type);
@@ -474,6 +481,9 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 	useEffect(() => {
 		form.reset({
 			name: mcpClient.config.name,
+			connection_type: editableConnectionType(mcpClient),
+			connection_string: mcpClient.config.connection_string,
+			stdio_config: mcpClient.config.stdio_config,
 			description: mcpClient.config.description ?? "",
 			is_code_mode_client: mcpClient.config.is_code_mode_client || false,
 			server_type_on_slug: mcpClient.config.server_type_on_slug ?? "inherit",
@@ -753,10 +763,23 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 						.map((s) => s.trim())
 						.filter(Boolean)
 				: [];
-			await updateMCPClient({
+			// Connection fields are sent only when changed: any change reconnects the
+			// client and drops its tools, which a plain settings edit must not do.
+			const connectionTypeChanged = data.connection_type !== undefined && data.connection_type !== mcpClient.config.connection_type;
+			const connectionStringChanged =
+				JSON.stringify(data.connection_string ?? null) !== JSON.stringify(mcpClient.config.connection_string ?? null);
+			const stdioConfigChanged = JSON.stringify(data.stdio_config ?? null) !== JSON.stringify(mcpClient.config.stdio_config ?? null);
+			const remoteTransport = data.connection_type === "http" || data.connection_type === "sse";
+			const res = await updateMCPClient({
 				id: mcpClient.config.client_id,
 				data: {
 					name: data.name,
+					connection_type: connectionTypeChanged ? data.connection_type : undefined,
+					connection_string: (connectionTypeChanged || connectionStringChanged) && remoteTransport ? data.connection_string : undefined,
+					stdio_config:
+						(connectionTypeChanged || stdioConfigChanged) && data.connection_type === "stdio" && data.stdio_config
+							? { command: data.stdio_config.command, args: data.stdio_config.args ?? [], envs: data.stdio_config.envs ?? [] }
+							: undefined,
 					// Sent only when edited: PUT has PATCH semantics, and "" clears it.
 					description: form.formState.dirtyFields.description ? (data.description ?? "") : undefined,
 					is_code_mode_client: data.is_code_mode_client,
@@ -765,7 +788,7 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 					// Only meaningful (and only accepted) for http clients — an
 					// explicit false is rejected for sse/stdio, which always keep
 					// a persistent connection regardless of this field.
-					needs_session_stickiness: mcpClient.config.connection_type === "http" ? data.needs_session_stickiness : undefined,
+					needs_session_stickiness: connectionType === "http" ? data.needs_session_stickiness : undefined,
 					// Sent only when changed: turning it on or off deletes what the
 					// server keeps, so it is never echoed back on an unrelated edit.
 					per_user_discovery: canUsePerUserDiscovery && perUserDiscoveryDirty ? data.per_user_discovery : undefined,
@@ -829,7 +852,7 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 
 			toast({
 				title: t("common.success"),
-				description: t("registry.sheet.updated"),
+				description: res.requires_verification ? t("registry.sheet.updatedRequiresVerification") : t("registry.sheet.updated"),
 			});
 			onSubmitSuccess();
 		} catch (error) {
@@ -1047,6 +1070,7 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 													</FormItem>
 												)}
 											/>
+											{!isOpenAPIClient && <MCPClientConnectionFields control={form.control} connectionType={connectionType} />}
 											{isOpenAPIClient && (
 												<div className="space-y-3" data-testid="mcp-client-sheet-openapi-section">
 													<div className="flex items-start justify-between gap-3">
@@ -1198,7 +1222,7 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 														</FormItem>
 													)}
 												/>
-												{mcpClient.config.connection_type === "http" &&
+												{connectionType === "http" &&
 													mcpClient.config.auth_type !== "per_user_oauth" &&
 													mcpClient.config.auth_type !== "per_user_headers" &&
 													mcpClient.config.auth_type !== "token_exchange" && (

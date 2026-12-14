@@ -57,6 +57,7 @@ type openAPIRecordingManager struct {
 	reconnected []*schemas.MCPClientConfig
 	updateErr   error // when set, UpdateMCPClient fails with it and records nothing
 	addErr      error // when set, AddMCPClient records the client and fails with it
+	evicted     []string
 }
 
 func (m *openAPIRecordingManager) UpdateMCPClientCredentials(_ context.Context, _ string, c *schemas.MCPClientConfig, _ ...livestore.RefreshOption) error {
