@@ -128,9 +128,10 @@ func (o InternsOption[T, P]) applyTable(opts *tableOptions) {
 	opts.interns = append(opts.interns, o.link)
 }
 
-// applyCache adds the declaration to a cache of *T, whose entries table counts the uses.
-func (o InternsOption[T, P]) applyCache(c *Cache[*T]) {
-	c.interns = append(c.interns, cacheIntern[T, P]{o.link})
+// applyCache adds the declaration to the settings of a cache of *T, whose entries table counts the
+// uses.
+func (o InternsOption[T, P]) applyCache(s *cacheSettings[*T]) {
+	s.interns = append(s.interns, cacheIntern[T, P]{o.link})
 }
 
 // internLink is one Interns declaration on a collection, seen without the interned value's type.
