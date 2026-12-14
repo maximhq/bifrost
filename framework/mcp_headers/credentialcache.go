@@ -31,7 +31,19 @@ type cachedHeaderCredential struct {
 // header credentials never expire, so explicit eviction is the only
 // invalidation.
 type headerCredentialCache struct {
-	cache *livestore.Cache[cachedHeaderCredential]
+	cache *livestore.Cache[headerCredentialRequest, cachedHeaderCredential]
+}
+
+// headerCredentialRequest names the (mode, identity, mcp client) binding a credential lookup reads.
+type headerCredentialRequest struct {
+	mode        schemas.MCPAuthMode
+	identity    string
+	mcpClientID string
+}
+
+// key is the cache key of the request's binding.
+func (r headerCredentialRequest) key() string {
+	return headerCredentialCacheKey(r.mode, r.identity, r.mcpClientID)
 }
 
 // headerCredentialCacheKey builds the cache key for a (mode, identity,
@@ -55,15 +67,19 @@ func splitHeaderCredentialCacheKey(key string) (mode, identity, clientID string,
 	return parts[0], parts[1], parts[2], true
 }
 
-// newHeaderCredentialCache creates the credential cache in live. Session-mode identities are
+// newHeaderCredentialCache creates the credential cache in live, whose misses load answers. Each
+// credential is registered under its row ID, for EvictByCredentialID. Session-mode identities are
 // caller-asserted strings, but only credentials that exist are cached: a lookup that finds none is an
 // error, and errors are not cached. So the cache holds at most one entry per stored credential,
 // whatever identities callers present.
-func newHeaderCredentialCache(live *livestore.Store) (*headerCredentialCache, error) {
-	// Concurrent lookups of one credential share one load and its result or error, as the
-	// singleflight this cache replaced did.
+func newHeaderCredentialCache(live *livestore.Store, load func(ctx context.Context, req headerCredentialRequest) (cachedHeaderCredential, error)) (*headerCredentialCache, error) {
 	// caller-keyed: header credentials
-	cache, err := live.NewCache[cachedHeaderCredential](context.Background(), credentialCache,
+	cache, err := live.NewCache[headerCredentialRequest, cachedHeaderCredential](context.Background(), credentialCache, headerCredentialRequest.key,
+		func(ctx context.Context, req headerCredentialRequest) (cachedHeaderCredential, string, error) {
+			value, err := load(ctx, req)
+			return value, value.credentialID, err
+		},
+		// Concurrent lookups of one credential share one load and its result or error.
 		livestore.WithSharedFills[cachedHeaderCredential](),
 		livestore.WithCacheLabels(headerCredentialLabels))
 	if err != nil {
@@ -87,23 +103,13 @@ func headerCredentialLabels(key string, _ cachedHeaderCredential) []string {
 	return labels
 }
 
-// Get returns the cached value for key. Header credentials have no expiry,
-// so a hit is served as-is until an eviction removes it.
-func (c *headerCredentialCache) Get(key string) (cachedHeaderCredential, bool) {
-	return c.cache.Get(key)
-}
-
-// Fill runs fill for key with single-flight deduplication: concurrent
-// callers for the same key wait for one leader and share its result and
-// error, so a tool-call burst for one identity performs a single database
-// read instead of a stampede. A successful result is cached under both the
-// binding key and its credential row ID; errors are propagated but never
-// cached.
-func (c *headerCredentialCache) Fill(ctx context.Context, key string, fill func() (cachedHeaderCredential, error)) (cachedHeaderCredential, error) {
-	return c.cache.Fill(ctx, key, func() (cachedHeaderCredential, string, error) {
-		value, err := fill()
-		return value, value.credentialID, err
-	})
+// Get returns the credential for req's binding: a held one, or else the one the cache's loader reads
+// for req. Header credentials have no expiry, so a held one is served as-is until an eviction removes
+// it. Concurrent misses for one binding share one load and its result and error, so a tool-call
+// burst for one identity performs a single database read instead of a stampede. A loaded credential
+// is held under the binding's key and its credential row ID; errors are returned but never cached.
+func (c *headerCredentialCache) Get(ctx context.Context, req headerCredentialRequest) (cachedHeaderCredential, error) {
+	return c.cache.Get(ctx, req)
 }
 
 // Evict removes the entry for an exact binding key, if present.
