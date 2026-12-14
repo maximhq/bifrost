@@ -262868,6 +262868,143 @@
       ]
     },
     {
+      "name": "Agent Logs calling agent filters on an OSS build (openai fork) (agent-calling-agent-logs)",
+      "description": "Pins the Agent Logs calling-agent surface on an OSS build, which has no identity-provider resolver and so records no calling agent: the calling_agents filter dimension answers 200 with no entries, and the history list filtered by calling_agent_client_id answers 200 with no rows, whether the IDs come as repeated parameters or as one value holding a comma, which is taken whole as a single client ID. The rows call no provider; the folder name carries \"openai fork\" so a full sweep runs them in the openai fork. Run them alone with PROVIDER=openai FEATURE=\"agent-calling-agent-logs\".",
+      "item": [
+        {
+          "name": "[EXPECT-200] agent-calling-agent-logs filter data lists no calling agents",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('agent-calling-agent-logs: filterdata answers 200 with no calling_agents', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var agents = pm.response.json().calling_agents;",
+                  "  pm.expect(agents === undefined || (Array.isArray(agents) && agents.length === 0), pm.response.text()).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/agents/history/filterdata?dimensions=calling_agents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "agents",
+                "history",
+                "filterdata"
+              ],
+              "query": [
+                {
+                  "key": "dimensions",
+                  "value": "calling_agents"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] agent-calling-agent-logs history filtered by repeated calling_agent_client_id is empty",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('agent-calling-agent-logs: history with two calling_agent_client_id values answers 200 with no rows', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.logs, pm.response.text()).to.be.an('array').that.is.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/agents/history?calling_agent_client_id=a&calling_agent_client_id=b",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "agents",
+                "history"
+              ],
+              "query": [
+                {
+                  "key": "calling_agent_client_id",
+                  "value": "a"
+                },
+                {
+                  "key": "calling_agent_client_id",
+                  "value": "b"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] agent-calling-agent-logs history filtered by a calling_agent_client_id holding a comma is empty",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('agent-calling-agent-logs: history with calling_agent_client_id a,b answers 200 with no rows', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.logs, pm.response.text()).to.be.an('array').that.is.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/agents/history?calling_agent_client_id=a%2Cb",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "agents",
+                "history"
+              ],
+              "query": [
+                {
+                  "key": "calling_agent_client_id",
+                  "value": "a%2Cb"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "234. Extra fields as response headers (extra-fields-in-headers) [SERIAL]",
       "description": "Pins client.extra_fields_placement = \"headers\": inference responses drop the extra_fields object from the body (and from every SSE chunk) and carry its scalar fields as x-bifrost-* response headers instead. [SERIAL]: this changes client config every other row depends on (most rows read extra_fields from the body), so the harness runs the folder alone after the parallel sweep. It reads the stored client config, sends it back with extra_fields_placement = \"headers\", runs native /v1/chat/completions (unary and stream), /v1/responses, the /openai integration and an error, then restores the original placement, checks that body mode carries extra_fields again, and verifies the stored value. Red before the change: the setting does not exist, so extra_fields stays in the body. Run with FEATURE=\"extra-fields-in-headers\".",
       "item": [
