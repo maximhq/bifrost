@@ -24,8 +24,6 @@ var heldTables = map[string]livestore.Kind{
 	"config_mcp_clients":                          livestore.KindMCPClient,
 	"config_agent_registrations":                  livestore.KindAgent,
 	"config_webhook_endpoints":                    livestore.KindWebhookEndpoint,
-	"routing_rules":                               livestore.KindRoutingRule,
-	"routing_targets":                             livestore.KindRoutingRule,
 	"model_routers":                               livestore.KindModelRouter,
 	"model_router_targets":                        livestore.KindModelRouter,
 	"governance_pricing_overrides":                livestore.KindPricingOverride,
@@ -53,7 +51,7 @@ var heldTables = map[string]livestore.Kind{
 
 // keyValueKinds are the kinds read from key-value rows of governance_config, which holds rows of
 // several kinds; none of those rows names another row.
-var keyValueKinds = []livestore.Kind{livestore.KindProxySettings, livestore.KindAuthSettings, livestore.KindComplexitySettings}
+var keyValueKinds = []livestore.Kind{livestore.KindProxySettings, livestore.KindAuthSettings}
 
 // unkeyedReferences are the reference columns the schema gives no foreign key: names and scope IDs.
 var unkeyedReferences = []reference{
@@ -65,11 +63,6 @@ var unkeyedReferences = []reference{
 	{"governance_pricing_overrides", "virtual_key_id", "governance_virtual_keys"},
 	{"governance_pricing_overrides", "provider_id", "config_providers"},
 	{"governance_pricing_overrides", "provider_key_id", "config_keys"},
-	{"routing_rules", "scope_id", "governance_virtual_keys"},
-	{"routing_rules", "scope_id", "governance_teams"},
-	{"routing_rules", "scope_id", "governance_customers"},
-	{"routing_targets", "provider", "config_providers"},
-	{"routing_targets", "key_id", "config_keys"},
 	{"model_routers", "scope_id", "governance_virtual_keys"},
 	{"model_routers", "scope_id", "governance_teams"},
 	{"model_routers", "scope_id", "governance_customers"},
@@ -90,9 +83,6 @@ var unlinkedReferences = map[string]string{
 	"governance_pricing_overrides.virtual_key_id":    keptByTheDatabase,
 	"governance_pricing_overrides.provider_id":       keptByTheDatabase,
 	"governance_pricing_overrides.provider_key_id":   keptByTheDatabase,
-	"routing_rules.scope_id":                         keptByTheDatabase,
-	"routing_targets.provider":                       keptByTheDatabase,
-	"routing_targets.key_id":                         keptByTheDatabase,
 	"model_routers.scope_id":                         keptByTheDatabase,
 	"model_router_targets.provider":                  keptByTheDatabase,
 	"model_router_targets.key_id":                    keptByTheDatabase,

@@ -3,7 +3,6 @@ module github.com/maximhq/bifrost/plugins/routing
 go 1.27.4
 
 require (
-	github.com/blevesearch/go-porterstemmer v1.0.3
 	github.com/bytedance/sonic v1.15.3-0.20260730064818-2a36d6da63e2
 	github.com/google/cel-go v0.30.0
 	github.com/google/uuid v1.6.0
