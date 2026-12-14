@@ -42,6 +42,10 @@ type LogRow struct {
 	CustomerIDs      []string `json:"customer_ids"`
 	EventSequenceRaw *int64   `json:"event_sequence"`
 	ResponseBody     string   `json:"response_body"`
+	ErrorDetails     *struct {
+		StatusCode int    `json:"status_code"`
+		Type       string `json:"type"`
+	} `json:"error_details"`
 }
 
 // Tags are the identity annotations every request row for the run must carry.
@@ -67,6 +71,28 @@ func (g *Gateway) FetchOperations(ctx context.Context, agent string) ([]LogOpera
 		return nil, fmt.Errorf("decode agent history: %w", err)
 	}
 	return out.Logs, nil
+}
+
+// WaitForRequest polls the agent's operations until at least one carries
+// requestID or timeout passes, and returns those that do.
+func (g *Gateway) WaitForRequest(ctx context.Context, agent, requestID string, timeout time.Duration) ([]LogOperation, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		ops, err := g.FetchOperations(ctx, agent)
+		if err != nil {
+			return nil, err
+		}
+		var matched []LogOperation
+		for _, op := range ops {
+			if op.RequestID == requestID {
+				matched = append(matched, op)
+			}
+		}
+		if len(matched) > 0 || time.Now().After(deadline) {
+			return matched, nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
 }
 
 // AssertLogs polls until the run's Agent logs are ingested, then checks the

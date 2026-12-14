@@ -28,6 +28,7 @@ import (
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/valyala/fasthttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -127,7 +128,7 @@ type agentGatewayGRPCDelegateKey struct{}
 // the target agent from the dialed authority, authenticate the caller, and
 // derive the context the delegated SDK handler will run under. The returned
 // cancel stops the Bifrost context's cancellation watcher when the RPC ends.
-func (s *AgentGatewayGRPCServer) intercept(ctx context.Context) (context.Context, func(), error) {
+func (s *AgentGatewayGRPCServer) intercept(ctx context.Context, fullMethod string) (context.Context, func(), error) {
 	if s.config.GetA2AExternalClientURL() == "" {
 		return nil, nil, status.Error(codes.Unavailable, "agent gateway disabled: configure a2a_external_client_url")
 	}
@@ -137,14 +138,54 @@ func (s *AgentGatewayGRPCServer) intercept(ctx context.Context) (context.Context
 	}
 	authedCtx, cancel, err := s.authenticate(ctx)
 	if err != nil {
+		s.recordAuthenticationRefusal(ctx, fullMethod, err)
 		return nil, nil, err
 	}
 	return context.WithValue(authedCtx, agentGatewayGRPCDelegateKey{}, delegate), cancel, nil
 }
 
+// recordAuthenticationRefusal records an RPC that authenticate refused, for a
+// registered agent and a known A2A method, as an Agent Logs row with its
+// operation span and metrics. It runs before the root span ends so the
+// operation span nests under it. gRPC has no HTTP status; the row carries 401,
+// the HTTP equivalent of Unauthenticated.
+func (s *AgentGatewayGRPCServer) recordAuthenticationRefusal(ctx context.Context, fullMethod string, err error) {
+	var refusal grpcAuthenticationRefusal
+	if !errors.As(err, &refusal) {
+		return
+	}
+	requestType, ok := a2aRequestTypeForOperation(fullMethod[strings.LastIndex(fullMethod, "/")+1:])
+	if !ok {
+		return
+	}
+	agentName, nameErr := s.agentNameFromAuthority(ctx)
+	if nameErr != nil {
+		return
+	}
+	refusalCtx := authenticationRefusalContext(ctx)
+	refusalCtx.SetValue(schemas.BifrostContextKeyA2ADownstreamTransport, string(a2a.TransportProtocolGRPC))
+	s.runtime.RecordAuthenticationRefusal(refusalCtx, agentName, requestType, schemas.AuthenticationRefusal{
+		Status: fasthttp.StatusUnauthorized,
+		Reason: refusal.reason,
+	})
+}
+
+// grpcAuthenticationRefusal is the Unauthenticated status authenticate returns,
+// carrying why the credentials were refused. The caller receives the same
+// status and message as any Unauthenticated error.
+type grpcAuthenticationRefusal struct {
+	reason schemas.AuthenticationRefusalReason
+}
+
+func (e grpcAuthenticationRefusal) GRPCStatus() *status.Status {
+	return status.New(codes.Unauthenticated, "authentication required")
+}
+
+func (e grpcAuthenticationRefusal) Error() string { return e.GRPCStatus().Err().Error() }
+
 func (s *AgentGatewayGRPCServer) unaryAuth(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	tracedCtx, finish := s.startTrace(ctx, info.FullMethod)
-	authedCtx, cancel, err := s.intercept(tracedCtx)
+	authedCtx, cancel, err := s.intercept(tracedCtx, info.FullMethod)
 	if err != nil {
 		finish(err)
 		return nil, err
@@ -163,7 +204,7 @@ func (s *AgentGatewayGRPCServer) unaryAuth(ctx context.Context, req any, info *g
 
 func (s *AgentGatewayGRPCServer) streamAuth(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 	tracedCtx, finish := s.startTrace(ss.Context(), info.FullMethod)
-	authedCtx, cancel, err := s.intercept(tracedCtx)
+	authedCtx, cancel, err := s.intercept(tracedCtx, info.FullMethod)
 	if err != nil {
 		finish(err)
 		return err
@@ -314,16 +355,15 @@ func (s *AgentGatewayGRPCServer) authenticate(ctx context.Context) (context.Cont
 
 	enforceAuth := s.config.ClientSettings().EnforceAuthOnInference
 
-	errUnauthenticated := status.Error(codes.Unauthenticated, "authentication required")
 	var userID string
 	var acceptedCredential *schemas.AcceptedBifrostCredential
 	if rawVirtualKey != "" {
 		if s.validator == nil {
-			return nil, nil, errUnauthenticated
+			return nil, nil, grpcAuthenticationRefusal{reason: schemas.AuthenticationRefusalAuthenticationUnavailable}
 		}
 		vk, ok := s.validator.GetVirtualKey(ctx, rawVirtualKey)
 		if !ok || vk == nil || !vk.Active {
-			return nil, nil, errUnauthenticated
+			return nil, nil, grpcAuthenticationRefusal{reason: schemas.AuthenticationRefusalCredentialInvalid}
 		}
 		rawVirtualKey = vk.Value
 		acceptedCredential = &schemas.AcceptedBifrostCredential{
@@ -339,7 +379,7 @@ func (s *AgentGatewayGRPCServer) authenticate(ctx context.Context) (context.Cont
 		}
 	}
 	if rawVirtualKey == "" && userID == "" && enforceAuth {
-		return nil, nil, errUnauthenticated
+		return nil, nil, grpcAuthenticationRefusal{reason: schemas.AuthenticationRefusalCredentialRequired}
 	}
 
 	bifrostCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
