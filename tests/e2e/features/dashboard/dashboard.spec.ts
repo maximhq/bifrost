@@ -684,38 +684,84 @@ test.describe('Config-file-only mode', () => {
 })
 
 test.describe('Dashboard user ranking sources', () => {
-  for (const governanceID of ['unassigned', 'governance-alice']) {
-    test(`selects the default for ${governanceID} and exports the selected source`, async ({ page }) => {
-      await page.route(
-        (url) => url.pathname.endsWith('/api/logs/rankings/by-dimension'),
-        async (route) => {
-          const params = new URL(route.request().url()).searchParams
-          const dimension = params.get('dimension')
-          const id = dimension === 'metadata_user' ? 'metadata-bob' : governanceID
-          const row = {
-            id, name: id, total_requests: 2, total_tokens: 25, total_cost: 0.03,
-            trend: { has_previous_period: false, requests_trend: 0, tokens_trend: null, cost_trend: null },
-          }
-          const rankings = params.get('all') === 'true' ? [row, { ...row, id: 'extra', name: 'extra' }] : [row]
-          await route.fulfill({ json: { dimension, rankings } })
-        },
-      )
-      await page.goto('/workspace/dashboard?tab=user-rankings')
-      const table = page.getByTestId('dashboard-user-rankings-table')
-      await expect(table).toContainText(governanceID === 'unassigned' ? 'metadata-bob' : governanceID)
-      await page.getByTestId('dashboard-user-rankings-user').click()
-      await expect(table).toContainText(governanceID)
-      await page.getByTestId('dashboard-user-rankings-metadata_user').click()
-      await expect(table).toContainText('metadata-bob')
+  // Stubs the user rankings so the default source does not depend on the governance data in the database.
+  async function stubUserRankings(page: Page, governanceID: string) {
+    await page.route(
+      (url) => url.pathname.endsWith('/api/logs/rankings/by-dimension'),
+      async (route) => {
+        const params = new URL(route.request().url()).searchParams
+        const dimension = params.get('dimension')
+        const id = dimension === 'metadata_user' ? 'metadata-bob' : governanceID
+        const row = {
+          id, name: id, total_requests: 2, total_tokens: 25, total_cost: 0.03,
+          trend: { has_previous_period: false, requests_trend: 0, tokens_trend: null, cost_trend: null },
+        }
+        const rankings = params.get('all') === 'true' ? [row, { ...row, id: 'extra', name: 'extra' }] : [row]
+        await route.fulfill({ json: { dimension, rankings } })
+      },
+    )
+  }
 
-      const download = page.waitForEvent('download')
-      await page.getByTestId('dashboard-export-trigger').click()
-      await page.getByTestId('export-csv-item').hover()
-      await page.getByTestId('export-csv-current-tab').click()
-      const csv = readFileSync(await (await download).path(), 'utf8')
-      expect(csv).toContain('metadata-bob')
-      expect(csv).toContain('extra')
-      expect(csv).not.toContain(governanceID)
+  async function exportCSV(page: Page, item: 'export-csv-current-tab' | 'export-csv-all-tabs'): Promise<string> {
+    const download = page.waitForEvent('download')
+    await page.getByTestId('dashboard-export-trigger').click()
+    await page.getByTestId('export-csv-item').hover()
+    await page.getByTestId(item).click()
+    return readFileSync(await (await download).path(), 'utf8')
+  }
+
+  const table = (page: Page) => page.getByTestId('dashboard-user-rankings-table')
+
+  for (const governanceID of ['unassigned', 'governance-alice']) {
+    test.describe(`with governance user ${governanceID}`, () => {
+      test.beforeEach(async ({ page }) => {
+        await stubUserRankings(page, governanceID)
+        await page.goto('/workspace/dashboard?tab=user-rankings')
+      })
+
+      test('selects the default and exports the selected source', async ({ page }) => {
+        await expect(table(page)).toContainText(governanceID === 'unassigned' ? 'metadata-bob' : governanceID)
+        await page.getByTestId('dashboard-user-rankings-user').click()
+        await expect(table(page)).toContainText(governanceID)
+        await page.getByTestId('dashboard-user-rankings-metadata_user').click()
+        await expect(table(page)).toContainText('metadata-bob')
+
+        const csv = await exportCSV(page, 'export-csv-current-tab')
+        expect(csv).toContain('metadata-bob')
+        expect(csv).toContain('extra')
+        expect(csv).not.toContain(governanceID)
+      })
     })
   }
+
+  test.describe('a chosen source', () => {
+    test.beforeEach(async ({ page }) => {
+      await stubUserRankings(page, 'governance-alice')
+      await page.goto('/workspace/dashboard?tab=user-rankings')
+    })
+
+    test('survives a tab switch and an all-tabs export', async ({ page }) => {
+      await expect(table(page)).toContainText('governance-alice')
+      await page.getByTestId('dashboard-user-rankings-metadata_user').click()
+      await expect(page).toHaveURL(/user_source=metadata_user/)
+
+      await page.getByTestId('dashboard-tab-overview').click()
+      // Tabs that don't fit collapse into an overflow menu without their testid.
+      const userTab = page.getByTestId('dashboard-tab-user-rankings')
+      if (await userTab.isVisible()) {
+        await userTab.click()
+      } else {
+        await page.getByTestId('tabs-overflow-trigger').click()
+        await page.getByRole('menuitem', { name: /user rankings/i }).click()
+      }
+      await expect(page.getByTestId('dashboard-user-rankings-metadata_user')).toHaveAttribute('aria-pressed', 'true')
+      await expect(table(page)).toContainText('metadata-bob')
+
+      const csv = await exportCSV(page, 'export-csv-all-tabs')
+      const section = csv.split('# user-rankings')[1]?.split('\n# ')[0] ?? ''
+      expect(section).toContain('metadata-bob')
+      expect(section).toContain('extra')
+      expect(section).not.toContain('governance-alice')
+    })
+  })
 })

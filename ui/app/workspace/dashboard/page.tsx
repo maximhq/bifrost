@@ -20,7 +20,11 @@ import { useTranslation } from "react-i18next";
 import { type ChartType } from "./components/charts/chartTypeToggle";
 import { ModelFilterSelect } from "./components/charts/modelFilterSelect";
 import { ExportPopover } from "./components/exportPopover";
-import { type DimensionRankingsTabViewHandle, DimensionRankingsTabView } from "./components/tabViews/dimensionRankingsTabView";
+import {
+	type DimensionRankingsTabViewHandle,
+	type UserRankingSource,
+	DimensionRankingsTabView,
+} from "./components/tabViews/dimensionRankingsTabView";
 import { type MCPTabViewHandle, MCPTabView } from "./components/tabViews/mcpTabView";
 import { type ModelRankingsTabViewHandle, ModelRankingsTabView } from "./components/tabViews/modelRankingsTabView";
 import { type OverviewTabViewHandle, OverviewTabView } from "./components/tabViews/overviewTabView";
@@ -75,6 +79,7 @@ export default function DashboardPage() {
 			cost_chart: parseAsString.withDefault("bar"),
 			model_chart: parseAsString.withDefault("bar"),
 			model_group_by: parseAsString.withDefault("model_provider"),
+			user_source: parseAsString.withDefault(""),
 			latency_chart: parseAsString.withDefault("bar"),
 			overhead_chart: parseAsString.withDefault("bar"),
 			throughput_chart: parseAsString.withDefault("bar"),
@@ -365,6 +370,10 @@ export default function DashboardPage() {
 	// Model / provider filter changes
 	const handleCostModelChange = useCallback((model: string) => setUrlState({ cost_model: model }), [setUrlState]);
 	const handleModelGroupByChange = useCallback((groupBy: ModelGroupBy) => setUrlState({ model_group_by: groupBy }), [setUrlState]);
+	// Kept in the URL so the choice survives tab switches, which unmount the User Rankings view, and all-tab exports.
+	const userSource: UserRankingSource | undefined =
+		urlState.user_source === "user" || urlState.user_source === "metadata_user" ? urlState.user_source : undefined;
+	const handleUserSourceChange = useCallback((source: UserRankingSource) => setUrlState({ user_source: source }), [setUrlState]);
 	const handleUsageModelChange = useCallback((model: string) => setUrlState({ usage_model: model }), [setUrlState]);
 	const handleProviderCostProviderChange = useCallback(
 		(provider: string) => setUrlState({ provider_cost_provider: provider }),
@@ -837,6 +846,8 @@ export default function DashboardPage() {
 									testIdPrefix="dashboard-user-rankings"
 									dataKey="userRankingsData"
 									pdfMode={isExportingTab("user-rankings")}
+									userSource={userSource}
+									onUserSourceChange={handleUserSourceChange}
 								/>
 							</div>
 						</TabsContent>
