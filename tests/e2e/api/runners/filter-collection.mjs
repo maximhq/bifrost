@@ -163,6 +163,7 @@ const PROVIDER_KEYWORDS = {
   runware: ["runware", "runware/"],
   machgen: ["machgen", "machgen/"],
   typesafe: ["typesafe", "/typesafe", "jev-"],
+  uncensoredlabs: ["uncensoredlabs", "uncensoredlabs/"],
   // Not a provider: MCP management rows (OAuth discovery, client registration) name no model, so no
   // provider fork selects them. PROVIDER=mcp runs them, together with FEATURE to narrow the set.
   mcp: ["mcp"],
@@ -310,14 +311,47 @@ const SDK_ROUTE_FAMILY = [
   [/\/genai\/v1(beta1?)?\/(projects\/[^/]+\/locations\/[^/]+\/)?interactions/, ["gemini", "vertex"], false],
   [/\/openai\/v1\/responses/, ["openai"], true],
 ];
+// Extracts an explicit "<provider>/..." prefix from the top-level "model" (and optionally "agent")
+// field of a JSON request body so nested fallback/prompt fields cannot override primary ownership.
+// Sanitizes unquoted Postman {{var}} values before JSON.parse and falls back to regex extraction
+// only when the body still cannot be parsed as JSON.
+const topLevelModelProvider = (bodyRaw, allowAgent = false) => {
+  if (!bodyRaw) return "";
+  for (const candidate of [bodyRaw, bodyRaw.replace(/:\s*\{\{[^{}]+\}\}/g, ": 0")]) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const target =
+          typeof parsed.model === "string"
+            ? parsed.model
+            : allowAgent && typeof parsed.agent === "string"
+              ? parsed.agent
+              : "";
+        const slash = target.indexOf("/");
+        if (slash > 0) return target.slice(0, slash).toLowerCase();
+      }
+      return "";
+    } catch {
+      // Try next candidate or regex fallback below.
+    }
+  }
+  const re = allowAgent ? /"(?:model|agent)"\s*:\s*"([^"]+)"/i : /"model"\s*:\s*"([^"]+)"/i;
+  const m = bodyRaw.match(re);
+  if (!m) return "";
+  const slash = m[1].indexOf("/");
+  return slash > 0 ? m[1].slice(0, slash).toLowerCase() : "";
+};
+
 const sdkRouteProviderOf = (item, ancestorNames) => {
   const req = item.request || {};
   const url = (typeof req.url === "string" ? req.url : req.url?.raw) || "";
   const route = SDK_ROUTE_FAMILY.find(([re]) => re.test(url));
   if (!route) return undefined;
   if (route[2] && !(ancestorNames || []).some((n) => /interactions/i.test(n))) return undefined;
-  const m = (req.body?.raw || "").match(/"(?:model|agent)"\s*:\s*"([a-z_-]+)\//);
-  if (m && Object.hasOwn(PROVIDER_KEYWORDS, m[1]) && !route[1].includes(m[1])) return m[1];
+  const targetProvider = topLevelModelProvider(req.body?.raw || "", true);
+  if (targetProvider && Object.hasOwn(PROVIDER_KEYWORDS, targetProvider) && !route[1].includes(targetProvider)) {
+    return targetProvider;
+  }
   // A typed Interactions row with no foreign prefix runs on the route's own family, whatever
   // provider a fallback or the case name mentions.
   return route[2] ? undefined : route[1];
@@ -342,6 +376,13 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   if (routed && !routed.includes(provider)) return false;
   const keywords = PROVIDER_KEYWORDS[provider] || [provider];
   const haystack = buildHaystack(item, ancestorNames);
+  const bodyRaw = item.request?.body?.raw || "";
+  // Explicit "model": "uncensoredlabs/..." ownership must beat keyword-only folder/haystack
+  // shortcuts (e.g. an UncensoredLabs request under an "OpenRouter compatibility" folder), while
+  // keeping actual openrouter/... rows in openrouter and preventing non-UncensoredLabs primary
+  // requests (e.g. an openai/... call with an uncensoredlabs fallback) from being claimed.
+  const explicitModelProvider = topLevelModelProvider(bodyRaw);
+  if (explicitModelProvider === "uncensoredlabs") return provider === "uncensoredlabs";
   // OpenRouter rows (model "openrouter/<vendor>/<model>") embed vendor substrings like
   // gpt-/claude-/gemini, so they'd otherwise be claimed by the openai/anthropic/gemini
   // partitions too. Route them exclusively to the openrouter partition.
@@ -397,13 +438,22 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
     buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("soniox");
   if (provider === "soniox") return isSoniox;
   if (isSoniox) return false;
+  // UncensoredLabs model ids carry upstream family names ("uncensoredlabs/deepseek-v4.1-flash-fast"),
+  // so the deepseek/minimax partitions would claim them too. Explicit model prefixes are already routed
+  // above; here, non-body metadata (name, URL, folder) routes model-less UncensoredLabs rows (such as
+  // GET /v1/models) exclusively to uncensoredlabs without letting body prose or fallback names claim
+  // another provider's explicitly prefixed request.
+  const isUncensoredLabs =
+    !explicitModelProvider &&
+    buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("uncensoredlabs");
+  if (provider === "uncensoredlabs") return isUncensoredLabs;
+  if (isUncensoredLabs) return false;
   // Hugging Face's router reaches Baseten-hosted models ("huggingface/baseten/..."), so those rows
   // contain "baseten" too. They call Hugging Face with a Hugging Face token, never the baseten
   // provider, so keep them out of the baseten partition. A Hugging Face row is known by what it
   // calls or is named: its model prefix, or its name, URL, description or folder. Prose in a
   // request body is not identity, so a Baseten prompt that mentions Hugging Face stays a Baseten
   // row, and the huggingface partition does not claim it either.
-  const bodyRaw = item.request?.body?.raw || "";
   const isHuggingFace =
     /"model"\s*:\s*"huggingface\//.test(bodyRaw) ||
     buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("huggingface");

@@ -1063,6 +1063,9 @@
         "soniox": {
           "$ref": "#/$defs/provider"
         },
+        "uncensoredlabs": {
+          "$ref": "#/$defs/provider"
+        },
         "vllm": {
           "$ref": "#/$defs/provider_with_vllm_config"
         },

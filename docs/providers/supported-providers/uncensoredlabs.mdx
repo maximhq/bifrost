@@ -1,0 +1,73 @@
+---
+title: "UncensoredLabs"
+description: "UncensoredLabs API integration guide - OpenAI-compatible gateway for abliterated and standard DeepSeek, GLM, Kimi, and MiniMax models"
+icon: "u"
+---
+
+## Overview
+
+[UncensoredLabs](https://uncensoredlabs.dev) provides a prepaid, zero-prompt-logging OpenAI-compatible API (`https://uncensoredlabs.dev`) serving abliterated and standard DeepSeek, GLM, Kimi, and MiniMax models with a 1,048,576-token context window.
+
+- **OpenAI Chat Completions & Responses API** — Native `/v1/chat/completions` and `/v1/responses` support with streaming (SSE) and usage reporting
+- **Dynamic model catalog** — Public live model discovery via `GET /v1/models` (`deepseek-v4.1-flash-fast`, `deepseek-v4.1-flash-1017-abliterated`, `deepseek-v4.1-flash-abliterated-fast`, `minimax-m3.1-flash`, `kimi-k3.1-pro`, `kimi-k3.1-pro-abliterated`, `glm-5.3-abliterated`, `glm-5.3-flash-abliterated`)
+- **Tool calling, vision & reasoning** — Function calling, image inputs on multimodal models, and reasoning effort controls
+
+### Supported Operations
+
+| Operation | Non-Streaming | Streaming | Endpoint |
+|-----------|---------------|-----------|----------|
+| Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
+| Responses API | ✅ | ✅ | `/v1/responses` |
+| List Models | ✅ | - | `/v1/models` |
+| Text Completions | ❌ | ❌ | - |
+| Embeddings | ❌ | - | - |
+| Image Generation | ❌ | ❌ | - |
+| Speech (TTS) | ❌ | ❌ | - |
+| Transcriptions (STT) | ❌ | ❌ | - |
+| Files / Batch | ❌ | ❌ | - |
+
+## Setup & Configuration
+
+<Tabs>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "uncensoredlabs": {
+      "keys": [
+        {
+          "name": "uncensoredlabs-key-1",
+          "value": "env.UNCENSOREDLABS_API_KEY",
+          "models": ["*"],
+          "weight": 1.0
+        }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+<Tab title="Go SDK">
+
+```go
+case schemas.UncensoredLabs:
+    return []schemas.Key{
+        {
+            Value:  *schemas.NewSecretVar("env.UNCENSOREDLABS_API_KEY"),
+            Models: []string{"*"},
+            Weight: 1.0,
+        },
+    }, nil
+```
+
+</Tab>
+</Tabs>
+
+## References
+
+- [UncensoredLabs Documentation](https://uncensoredlabs.dev/docs)
+- [UncensoredLabs Model Catalog](https://uncensoredlabs.dev/models)
+- [UncensoredLabs Pricing](https://uncensoredlabs.dev/pricing)
+- Live catalog: `https://uncensoredlabs.dev/v1/models`
