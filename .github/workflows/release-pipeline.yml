@@ -392,6 +392,7 @@ jobs:
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
             llm.kimchi.dev:443
+            api.assetfeed.com:443
             api.cloudflare.com:443
             api.cohere.ai:443
             api.deepseek.com:443

@@ -335,7 +335,8 @@
         {
           "name": "AssetFeed API Key",
           "value": "env.ASSETFEED_API_KEY",
-          "weight": 1
+          "weight": 1,
+          "models": ["*"]
         }
       ]
     },
