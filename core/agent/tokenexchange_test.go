@@ -322,6 +322,12 @@ func (s *saveFailingPushStore) SaveAgentPushConfig(ctx context.Context, config *
 	return s.memoryPushStore.SaveAgentPushConfig(ctx, config)
 }
 
+// PrepareAgentPushConfig returns a save that fails while fail is set, so an
+// explicit registration rolls its upstream create back.
+func (s *saveFailingPushStore) PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error) {
+	return func(ctx context.Context) error { return s.SaveAgentPushConfig(ctx, config) }, nil
+}
+
 // tokenExchangeGateway registers agent "tasks" with token_exchange runtime auth
 // in front of upstream, served over transport.
 func tokenExchangeGateway(t *testing.T, transport a2a.TransportProtocol, upstream a2asrv.RequestHandler, exchanger TokenExchanger, req CreateRequest, configs ...ManagerConfig) (*Manager, *saveFailingPushStore) {
