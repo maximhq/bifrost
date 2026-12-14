@@ -340,6 +340,9 @@ type Store struct {
 	sweepOnce sync.Once
 	closeOnce sync.Once
 	stop      chan struct{}
+
+	// entityGraphSource is a build's own part of Views.EntityGraph; see SetEntityGraphSource.
+	entityGraphSource atomic.Pointer[EntityGraphSource]
 }
 
 // newStore returns a store with nothing registered. New builds on it; tests of the engine use it
