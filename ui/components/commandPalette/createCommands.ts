@@ -29,9 +29,14 @@ export const CREATE_COMMANDS: readonly {
 	{ id: "create:alert-rule", href: "/workspace/alerting/rules", title: "alertRule", resource: RbacResource.Governance },
 	{ id: "create:virtual-key", href: "/workspace/governance/virtual-keys", title: "virtualKey", resource: RbacResource.VirtualKeys },
 	{ id: "create:user", href: "/workspace/governance/users", title: "user", resource: RbacResource.Users },
-	{ id: "create:team", href: "/workspace/governance/teams", title: "team", resource: RbacResource.Teams },
-	{ id: "create:business-unit", href: "/workspace/governance/business-units", title: "businessUnit", resource: RbacResource.BusinessUnits },
-	{ id: "create:customer", href: "/workspace/governance/customers", title: "customer", resource: RbacResource.Customers },
+	{ id: "create:team", href: "/workspace/governance/entities/team", title: "team", resource: RbacResource.Teams },
+	{
+		id: "create:business-unit",
+		href: "/workspace/governance/entities/business_unit",
+		title: "businessUnit",
+		resource: RbacResource.BusinessUnits,
+	},
+	{ id: "create:customer", href: "/workspace/governance/entities/customer", title: "customer", resource: RbacResource.Customers },
 	{ id: "create:role", href: "/workspace/governance/rbac", title: "role", resource: RbacResource.RBAC },
 	{
 		id: "create:access-profile",

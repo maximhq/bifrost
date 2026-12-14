@@ -1254,9 +1254,6 @@
 			"assignOwnedDescription": "<strong>{{name}}</strong> appartiene a {{kind}} <strong>{{owner}}</strong>. Assegnandola, la chiave di {{kind}} potrà raggiungere questo MCP virtuale.",
 			"assignOwnedConfirm": "Assegna",
 			"ownerKind": {
-				"team": "team",
-				"businessUnit": "unità aziendale",
-				"customer": "cliente",
 				"user": "utente"
 			}
 		},

@@ -1,53 +1,24 @@
 import type {
+	CreateEntityRequest,
 	EntityLinkRequest,
 	EntityLinksResponse,
 	EntityRecord,
 	EntityType,
 	GetEntitiesParams,
 	GetEntitiesResponse,
+	UpdateEntityRequest,
 } from "@/lib/types/entities";
 import { baseApi } from "./baseApi";
 
-// The entity API: every organization type and its records through one route family. Records of
-// the built-in types are served by their per-kind handlers on the server, so their responses keep
-// the per-kind shape; the generic list below is for types without one.
-type RawRecord = { id?: string; name?: string; source_id?: string; calendar_aligned?: boolean; created_at?: string; updated_at?: string };
+const seg = encodeURIComponent;
+const entityUrl = (entityType: string, entityId?: string) =>
+	`/governance/entities/${seg(entityType)}${entityId !== undefined ? `/${seg(entityId)}` : ""}`;
 
-// The list keys the per-kind handlers answer with, for the types that have them.
-const PER_KIND_LIST_KEYS = ["entities", "teams", "customers", "business_units"] as const;
+// Records feed counts on the type list, owner names on virtual keys and parent badges on other
+// records, so a write refreshes all of them.
+const RECORD_WRITE_TAGS = ["Entities", "EntityLinks", "EntityTypes", "VirtualKeys"] as const;
 
-// normalizeEntityList reads a list response in either the generic or a per-kind shape.
-function normalizeEntityList(raw: Record<string, unknown>, _meta: unknown, { entityType }: GetEntitiesParams): GetEntitiesResponse {
-	const key = PER_KIND_LIST_KEYS.find((k) => Array.isArray(raw?.[k]));
-	const rows = (key ? (raw[key] as RawRecord[]) : []) ?? [];
-	return {
-		entities: rows.map((row) => toRecord(row, entityType)),
-		total_count: Number(raw?.total_count ?? raw?.total ?? rows.length),
-		limit: Number(raw?.limit ?? 0),
-		offset: Number(raw?.offset ?? 0),
-	};
-}
-
-// normalizeEntityRecord reads one record in the generic ({entity}), wrapped per-kind ({team}) or bare shape.
-function normalizeEntityRecord(raw: unknown, entityType: string): EntityRecord {
-	const obj = (raw ?? {}) as Record<string, unknown>;
-	const inner = (obj.entity ?? obj[entityType] ?? obj) as RawRecord;
-	return toRecord(inner, entityType);
-}
-
-// toRecord keeps the fields every type shares.
-function toRecord(row: RawRecord, entityType: string): EntityRecord {
-	return {
-		entity_type: entityType,
-		id: row.id ?? "",
-		name: row.name ?? row.id ?? "",
-		source_id: row.source_id,
-		calendar_aligned: !!row.calendar_aligned,
-		created_at: row.created_at ?? "",
-		updated_at: row.updated_at ?? "",
-	};
-}
-
+// The entity API: every organization type and its records through one route family.
 export const entitiesApi = baseApi.injectEndpoints({
 	endpoints: (builder) => ({
 		getEntityTypes: builder.query<{ entity_types: EntityType[] }, void>({
@@ -57,7 +28,7 @@ export const entitiesApi = baseApi.injectEndpoints({
 
 		getEntities: builder.query<GetEntitiesResponse, GetEntitiesParams>({
 			query: ({ entityType, search, limit, offset, parentType, parentId }) => ({
-				url: `/governance/entities/${encodeURIComponent(entityType)}`,
+				url: entityUrl(entityType),
 				params: {
 					...(search && { search }),
 					...(limit && { limit }),
@@ -66,73 +37,45 @@ export const entitiesApi = baseApi.injectEndpoints({
 					...(parentId && { parent_id: parentId }),
 				},
 			}),
-			transformResponse: normalizeEntityList,
-			providesTags: (_r, _e, { entityType }) => [{ type: "Entities", id: entityType }],
+			providesTags: (_r, _e, { entityType }) => ["Entities", { type: "Entities", id: entityType }],
 		}),
 
 		getEntity: builder.query<{ entity: EntityRecord }, { entityType: string; entityId: string }>({
-			query: ({ entityType, entityId }) => `/governance/entities/${encodeURIComponent(entityType)}/${encodeURIComponent(entityId)}`,
-			transformResponse: (raw: unknown, _meta, { entityType }) => ({ entity: normalizeEntityRecord(raw, entityType) }),
-			providesTags: (_r, _e, { entityType, entityId }) => [{ type: "Entities", id: `${entityType}:${entityId}` }],
+			query: ({ entityType, entityId }) => entityUrl(entityType, entityId),
+			providesTags: (_r, _e, { entityType, entityId }) => ["Entities", { type: "Entities", id: `${entityType}:${entityId}` }],
 		}),
 
-		createEntity: builder.mutation<{ entity: EntityRecord }, { entityType: string; name: string; id?: string }>({
-			query: ({ entityType, ...body }) => ({ url: `/governance/entities/${encodeURIComponent(entityType)}`, method: "POST", body }),
-			invalidatesTags: (_r, _e, { entityType }) => [{ type: "Entities", id: entityType }, "EntityTypes", "Teams", "Customers"],
+		createEntity: builder.mutation<{ message: string; entity: EntityRecord }, CreateEntityRequest>({
+			query: ({ entityType, ...body }) => ({ url: entityUrl(entityType), method: "POST", body }),
+			invalidatesTags: [...RECORD_WRITE_TAGS],
 		}),
 
-		updateEntity: builder.mutation<
-			{ entity: EntityRecord },
-			{ entityType: string; entityId: string; name?: string; calendar_aligned?: boolean }
-		>({
-			query: ({ entityType, entityId, ...body }) => ({
-				url: `/governance/entities/${encodeURIComponent(entityType)}/${encodeURIComponent(entityId)}`,
-				method: "PUT",
-				body,
-			}),
-			invalidatesTags: (_r, _e, { entityType, entityId }) => [
-				{ type: "Entities", id: entityType },
-				{ type: "Entities", id: `${entityType}:${entityId}` },
-				"Teams",
-				"Customers",
-			],
+		updateEntity: builder.mutation<{ message: string; entity: EntityRecord }, UpdateEntityRequest>({
+			query: ({ entityType, entityId, ...body }) => ({ url: entityUrl(entityType, entityId), method: "PUT", body }),
+			invalidatesTags: [...RECORD_WRITE_TAGS],
 		}),
 
 		deleteEntity: builder.mutation<{ message: string }, { entityType: string; entityId: string }>({
-			query: ({ entityType, entityId }) => ({
-				url: `/governance/entities/${encodeURIComponent(entityType)}/${encodeURIComponent(entityId)}`,
-				method: "DELETE",
-			}),
-			invalidatesTags: (_r, _e, { entityType }) => [
-				{ type: "Entities", id: entityType },
-				"EntityTypes",
-				"EntityLinks",
-				"Teams",
-				"Customers",
-				"VirtualKeys",
-			],
+			query: ({ entityType, entityId }) => ({ url: entityUrl(entityType, entityId), method: "DELETE" }),
+			invalidatesTags: [...RECORD_WRITE_TAGS],
 		}),
 
 		getEntityLinks: builder.query<EntityLinksResponse, { entityType: string; entityId: string }>({
-			query: ({ entityType, entityId }) => `/governance/entities/${encodeURIComponent(entityType)}/${encodeURIComponent(entityId)}/links`,
+			query: ({ entityType, entityId }) => `${entityUrl(entityType, entityId)}/links`,
 			providesTags: (_r, _e, { entityType, entityId }) => [{ type: "EntityLinks", id: `${entityType}:${entityId}` }, "EntityLinks"],
 		}),
 
 		linkEntity: builder.mutation<{ message: string }, EntityLinkRequest>({
-			query: ({ entityType, entityId, ...body }) => ({
-				url: `/governance/entities/${encodeURIComponent(entityType)}/${encodeURIComponent(entityId)}/links`,
-				method: "PUT",
-				body,
-			}),
-			invalidatesTags: ["EntityLinks", "Entities", "Teams", "Customers"],
+			query: ({ entityType, entityId, ...body }) => ({ url: `${entityUrl(entityType, entityId)}/links`, method: "PUT", body }),
+			invalidatesTags: ["EntityLinks", "Entities"],
 		}),
 
 		unlinkEntity: builder.mutation<{ message: string }, { entityType: string; entityId: string; parentType: string; parentId: string }>({
 			query: ({ entityType, entityId, parentType, parentId }) => ({
-				url: `/governance/entities/${encodeURIComponent(entityType)}/${encodeURIComponent(entityId)}/links/${encodeURIComponent(parentType)}/${encodeURIComponent(parentId)}`,
+				url: `${entityUrl(entityType, entityId)}/links/${seg(parentType)}/${seg(parentId)}`,
 				method: "DELETE",
 			}),
-			invalidatesTags: ["EntityLinks", "Entities", "Teams", "Customers"],
+			invalidatesTags: ["EntityLinks", "Entities"],
 		}),
 	}),
 });
@@ -142,6 +85,7 @@ export const {
 	useGetEntitiesQuery,
 	useLazyGetEntitiesQuery,
 	useGetEntityQuery,
+	useLazyGetEntityQuery,
 	useCreateEntityMutation,
 	useUpdateEntityMutation,
 	useDeleteEntityMutation,

@@ -6,8 +6,6 @@ import {
 	Bot,
 	BoxIcon,
 	Boxes,
-	Building,
-	Building2,
 	ChartColumnBig,
 	ChartPie,
 	ChevronsLeftRightEllipsis,
@@ -57,13 +55,14 @@ import {
 	UserRoundCheck,
 	Users,
 	Wallet,
-	WalletCards,
 	Waypoints,
 	Webhook,
 } from "lucide-react";
 
 import { WarpIcon } from "@/components/ui/icons";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { entityTypeIcon } from "@/components/entities/entityTypeIcon";
+import { useEntityTypes } from "@/hooks/useEntityTypes";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { FEATURE_FLAGS } from "@/lib/constants/featureFlags";
 import { useGetCoreConfigQuery } from "@/lib/store";
@@ -170,9 +169,12 @@ export function useNavItems(): NavItem[] {
 	const hasAccessProfilesAccess = useRbac(RbacResource.AccessProfiles, RbacOperation.View);
 	const hasProjectsAccess = useRbac(RbacResource.Projects, RbacOperation.View);
 	const hasFinOpsAccess = useRbac(RbacResource.FinOps, RbacOperation.View);
+	const hasEntitiesAccess = useRbac(RbacResource.Entities, RbacOperation.View);
+	const hasEntityTypesAccess = useRbac(RbacResource.EntityTypes, RbacOperation.View);
 	const hasAnyGovernanceAccess =
 		hasVirtualKeysAccess ||
 		hasTeamsAccess ||
+		hasEntitiesAccess ||
 		hasUsersAccess ||
 		hasCustomersAccess ||
 		hasBusinessUnitsAccess ||
@@ -180,6 +182,32 @@ export function useNavItems(): NavItem[] {
 		hasAccessProfilesAccess ||
 		hasProjectsAccess ||
 		hasGovernanceLegacyAccess;
+	// One Governance entry per entity type, in the type list's order. Until the list loads (or when it
+	// cannot be read) the built-in Team and Customer entries stand in.
+	const { types: entityTypes } = useEntityTypes();
+	const entityNavItems = useMemo((): NavItem[] => {
+		const accessFor: Record<string, boolean> = {
+			team: hasTeamsAccess,
+			customer: hasCustomersAccess,
+			business_unit: hasBusinessUnitsAccess,
+		};
+		const builtInIds: Record<string, string> = { team: "teams", customer: "customers", business_unit: "business-units" };
+		const listed =
+			entityTypes.length > 0
+				? entityTypes.map((type) => ({ slug: type.slug, title: type.plural_name || type.name, icon: type.icon }))
+				: [
+						{ slug: "team", title: t("nav.teams"), icon: undefined },
+						{ slug: "customer", title: t("nav.customers"), icon: undefined },
+					];
+		return listed.map(({ slug, title, icon }) => ({
+			id: builtInIds[slug] ? `governance.${builtInIds[slug]}` : `governance.entities.${slug}`,
+			title,
+			url: `/workspace/governance/entities/${slug}`,
+			icon: entityTypeIcon(icon, slug),
+			testId: builtInIds[slug] ?? `entities-${slug}`,
+			hasAccess: accessFor[slug] ?? hasEntitiesAccess,
+		}));
+	}, [entityTypes, hasTeamsAccess, hasCustomersAccess, hasBusinessUnitsAccess, hasEntitiesAccess, t]);
 	const { data: coreConfig } = useGetCoreConfigQuery({});
 	const isDbConnected = coreConfig?.is_db_connected ?? false;
 
@@ -489,8 +517,8 @@ export function useNavItems(): NavItem[] {
 						enterpriseOnly: true,
 						icon: Network,
 						description: t("navDesc.orgChart"),
-						// The chart is read from business units down, so it follows the Business Units entry.
-						hasAccess: hasBusinessUnitsAccess,
+						// Open to those who could read the chart before, and to whoever defines the types.
+						hasAccess: hasBusinessUnitsAccess || hasEntityTypesAccess,
 						new: true,
 					},
 					{
@@ -501,28 +529,7 @@ export function useNavItems(): NavItem[] {
 						icon: Users,
 						hasAccess: hasUsersAccess,
 					},
-					{
-						id: "governance.teams",
-						title: t("nav.teams"),
-						url: "/workspace/governance/teams",
-						icon: Building,
-						hasAccess: hasTeamsAccess,
-					},
-					{
-						id: "governance.business-units",
-						title: t("nav.businessUnits"),
-						url: "/workspace/governance/business-units",
-						enterpriseOnly: true,
-						icon: Building2,
-						hasAccess: hasBusinessUnitsAccess,
-					},
-					{
-						id: "governance.customers",
-						title: t("nav.customers"),
-						url: "/workspace/governance/customers",
-						icon: WalletCards,
-						hasAccess: hasCustomersAccess,
-					},
+					...entityNavItems,
 					{
 						id: "governance.user-provisioning",
 						title: t("nav.userProvisioning"),
@@ -941,6 +948,8 @@ export function useNavItems(): NavItem[] {
 			hasCustomersAccess,
 			hasTeamsAccess,
 			hasBusinessUnitsAccess,
+			entityNavItems,
+			hasEntityTypesAccess,
 			hasRbacAccess,
 			hasVirtualKeysAccess,
 			hasGovernanceLegacyAccess,

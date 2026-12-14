@@ -1,6 +1,6 @@
 // Async selector for records of any entity type, read through the entity API. The type is a prop,
-// so one wrapper serves teams, customers and every type a deployment defines; teamSelector and
-// customerSelector stay as their own wrappers until their callers move.
+// so one wrapper serves teams, customers and every type a deployment defines; teamSelector,
+// customerSelector and businessUnitSelector are thin aliases over it.
 
 import {
 	EntitySelector,
@@ -26,27 +26,45 @@ function labelResolverFor(entityType: string): ComponentType<EntityLabelResolver
 	};
 }
 
-interface EntityRecordSelectorOwnProps extends EntitySelectorCommonProps {
+export interface EntityRecordSelectorOwnProps extends EntitySelectorCommonProps {
 	/** Entity type slug whose records are listed. */
 	entityType: string;
 	/** Page size for each search request. Offset-paged. */
 	limit?: number;
+	/** Lists only records linked into this parent record. */
+	parentType?: string;
+	parentId?: string;
 }
 
 export type EntityRecordSelectorProps = EntityRecordSelectorOwnProps & EntitySelectorModeProps;
 
-export function EntityRecordSelector({ entityType, limit = ENTITY_SELECTOR_PAGE_SIZE, ...props }: EntityRecordSelectorProps) {
+/** Props for a selector bound to one type; the mode union stays intact so onChange keeps its type. */
+export type BoundEntityRecordSelectorProps = Omit<EntityRecordSelectorOwnProps, "entityType"> & EntitySelectorModeProps;
+
+export function EntityRecordSelector({
+	entityType,
+	limit = ENTITY_SELECTOR_PAGE_SIZE,
+	parentType,
+	parentId,
+	...props
+}: EntityRecordSelectorProps) {
 	const search = useEntitySelectorSearch();
 	const { data: typesData } = useGetEntityTypesQuery();
 	const type = typesData?.entity_types.find((t) => t.slug === entityType);
 
 	const { currentData, isFetching, isError, refetch } = useGetEntitiesQuery(
-		{ entityType, limit, offset: search.offset, search: search.debouncedSearch || undefined },
+		{ entityType, limit, offset: search.offset, search: search.debouncedSearch || undefined, parentType, parentId },
 		{ skip: search.skip },
 	);
 
+	// The primary parent is what tells two records with the same name apart.
 	const entries = useMemo(
-		() => currentData?.entities.map((record) => ({ value: record.id, label: record.name || record.id })),
+		() =>
+			currentData?.entities.map((record) => ({
+				value: record.id,
+				label: record.name || record.id,
+				description: (record.parents?.find((p) => p.is_primary) ?? record.parents?.[0])?.name,
+			})),
 		[currentData],
 	);
 	const LabelResolver = useMemo(() => labelResolverFor(entityType), [entityType]);

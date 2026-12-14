@@ -1,8 +1,10 @@
 import PageTitle from "@/components/pageTitle";
 import { DisabledReasonMenuItem } from "@/components/ui/disabledReason";
 import { BudgetDisplay } from "@/components/budgetDisplay";
-import { CustomerSelector } from "@/components/entitySelectors/customerSelector";
-import { TeamSelector } from "@/components/entitySelectors/teamSelector";
+import { ComboboxSelect } from "@/components/ui/combobox";
+import { EntityRecordSelector } from "@/components/entitySelectors/entityRecordSelector";
+import { EntityTypeIcon } from "@/components/entities/entityTypeIcon";
+import { useEntityTypes } from "@/hooks/useEntityTypes";
 import { RateLimitDisplay } from "@/components/rateLimitDisplay";
 import { PIN_SHADOW_RIGHT } from "@/components/table/columnPinning";
 import { TruncatedBadge } from "@/components/truncatedBadge";
@@ -49,6 +51,9 @@ import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { Link } from "@tanstack/react-router";
 import {
 	Building2,
+	ArrowDown,
+	ArrowUp,
+	ArrowUpDown,
 	ChevronLeft,
 	ChevronRight,
 	Copy,
@@ -66,7 +71,6 @@ import {
 	Tag,
 	Trash2,
 	UserRound,
-	Users,
 	X,
 } from "lucide-react";
 import { useQueryState } from "nuqs";
@@ -93,7 +97,7 @@ const formatResetDuration = (duration: string) =>
 
 type ExportScope = "current_page" | "all";
 
-function virtualKeysToCSV(vks: VirtualKey[]): string {
+function virtualKeysToCSV(vks: VirtualKey[], typeName?: (slug: string) => string): string {
 	const t = i18n.t.bind(i18n);
 	const headers = [
 		t("virtualKeys.name", { ns: "models" }),
@@ -123,7 +127,7 @@ function virtualKeysToCSV(vks: VirtualKey[]): string {
 				: isExhausted
 					? t("virtualKeys.exhausted", { ns: "models" })
 					: t("virtualKeys.active", { ns: "models" });
-		const assignedTo = csvAssignedToCell(vk);
+		const assignedTo = csvAssignedToCell(vk, typeName);
 		const budgetLimit = vk.budgets?.length ? vk.budgets.map((b) => formatCurrency(getEffectiveBudgetLimit(b))).join("; ") : "";
 		const budgetSpent = vk.budgets?.length ? vk.budgets.map((b) => formatCurrency(b.current_usage)).join("; ") : "";
 		const budgetReset = vk.budgets?.length ? vk.budgets.map((b) => formatResetDuration(b.reset_duration)).join("; ") : "";
@@ -301,7 +305,8 @@ function VKAssignedToCell({ vk }: { vk: VirtualKey }) {
 	// this costs nothing per row. Only a row whose assignee could not be resolved upstream
 	// falls back to the per-key lookup, so "-" never stands in for "we do not know".
 	const { assignedUsers } = useVirtualKeyUsage(vk);
-	const label = assignedToLabel({ ...vk, assigned_user: assignedUsers[0] ?? null });
+	const { typeOf } = useEntityTypes();
+	const label = assignedToLabel({ ...vk, assigned_user: assignedUsers[0] ?? null }, (slug) => typeOf(slug)?.name ?? slug);
 
 	if (!label) {
 		return <span className="text-muted-foreground max-w-full truncate text-left text-sm">-</span>;
@@ -471,10 +476,10 @@ interface VirtualKeysTableProps {
 	search: string;
 	debouncedSearch: string;
 	onSearchChange: (value: string) => void;
-	customerFilter: string;
-	onCustomerFilterChange: (value: string) => void;
-	teamFilter: string;
-	onTeamFilterChange: (value: string) => void;
+	/** Owner filter: a type slug, and a record of that type once one is picked. */
+	ownerTypeFilter: string;
+	ownerIdFilter: string;
+	onOwnerFilterChange: (ownerType: string, ownerId: string) => void;
 	userFilter: string;
 	onUserFilterChange: (value: string) => void;
 	metadataFilterKey: string;
@@ -496,10 +501,9 @@ export default function VirtualKeysTable({
 	search,
 	debouncedSearch,
 	onSearchChange,
-	customerFilter,
-	onCustomerFilterChange,
-	teamFilter,
-	onTeamFilterChange,
+	ownerTypeFilter,
+	ownerIdFilter,
+	onOwnerFilterChange,
 	userFilter,
 	onUserFilterChange,
 	metadataFilterKey,
@@ -518,6 +522,10 @@ export default function VirtualKeysTable({
 	const { t: tc } = useTranslation("common");
 	// The metadata filter as the list endpoint takes it; one key/value pair in this UI.
 	const metadataFilterParam = metadataFilterKey ? { [metadataFilterKey]: metadataFilterValue } : undefined;
+	// The owner filter applies once a record is picked; a type alone only scopes the record picker.
+	const ownerParams = ownerTypeFilter && ownerIdFilter ? { owner_type: ownerTypeFilter, owner_id: ownerIdFilter } : {};
+	const { types: entityTypes, typeOf } = useEntityTypes();
+	const ownerType = typeOf(ownerTypeFilter);
 	const [showVirtualKeySheet, setShowVirtualKeySheet] = useState(false);
 	const [editingVirtualKeyId, setEditingVirtualKeyId] = useState<string | null>(null);
 	// Keys without their own delete_after_expire follow this client-wide setting.
@@ -704,8 +712,7 @@ export default function VirtualKeysTable({
 					limit,
 					offset: newOffset,
 					search: debouncedSearch || undefined,
-					customer_id: customerFilter || undefined,
-					team_id: teamFilter || undefined,
+					...ownerParams,
 					user_id: userFilter || undefined,
 					metadata: metadataFilterParam,
 					sort_by: (sortBy as VirtualKeySortBy) || undefined,
@@ -729,8 +736,7 @@ export default function VirtualKeysTable({
 					limit,
 					offset: newOffset,
 					search: debouncedSearch || undefined,
-					customer_id: customerFilter || undefined,
-					team_id: teamFilter || undefined,
+					...ownerParams,
 					user_id: userFilter || undefined,
 					metadata: metadataFilterParam,
 					sort_by: (sortBy as VirtualKeySortBy) || undefined,
@@ -795,7 +801,7 @@ export default function VirtualKeysTable({
 			.catch(() => void fallback());
 	};
 
-	const hasActiveFilters = debouncedSearch || customerFilter || teamFilter || userFilter || metadataFilterKey;
+	const hasActiveFilters = debouncedSearch || ownerIdFilter || userFilter || metadataFilterKey;
 
 	// Registered by the downstream build at module load; undefined in builds
 	// without a user directory, which hides the user filter entirely.
@@ -807,7 +813,7 @@ export default function VirtualKeysTable({
 
 	const handleExportCSV = async () => {
 		if (exportScope === "current_page") {
-			downloadCSV(virtualKeysToCSV(virtualKeys));
+			downloadCSV(virtualKeysToCSV(virtualKeys, (slug) => typeOf(slug)?.name ?? slug));
 			toast.success(t("virtualKeys.exportedCount", { count: virtualKeys.length }));
 			setShowExportDialog(false);
 			return;
@@ -822,8 +828,7 @@ export default function VirtualKeysTable({
 				limit: fetchLimit,
 				offset: 0,
 				search: debouncedSearch || undefined,
-				customer_id: customerFilter || undefined,
-				team_id: teamFilter || undefined,
+				...ownerParams,
 				user_id: userFilter || undefined,
 				metadata: metadataFilterParam,
 				sort_by: (sortBy as VirtualKeySortBy) || undefined,
@@ -831,7 +836,7 @@ export default function VirtualKeysTable({
 				export: true,
 			}).unwrap();
 
-			downloadCSV(virtualKeysToCSV(result.virtual_keys));
+			downloadCSV(virtualKeysToCSV(result.virtual_keys, (slug) => typeOf(slug)?.name ?? slug));
 			toast.success(t("virtualKeys.exportedCount", { count: result.virtual_keys.length }));
 			setShowExportDialog(false);
 		} catch (error) {
@@ -938,8 +943,7 @@ export default function VirtualKeysTable({
 								{t("virtualKeys.filtersApplied")}{" "}
 								{[
 									debouncedSearch && t("virtualKeys.filterSearch", { query: debouncedSearch }),
-									customerFilter && t("virtualKeys.filterCustomer"),
-									teamFilter && t("virtualKeys.filterTeam"),
+									ownerIdFilter && t("virtualKeys.filterOwner"),
 									userFilter && t("virtualKeys.filterUser"),
 									metadataFilterKey && t("virtualKeys.filterMetadata"),
 								]
@@ -1010,42 +1014,44 @@ export default function VirtualKeysTable({
 					</div>
 					{/* Both filters search server-side and resolve their own label for a
 					    value restored from the URL, so the page fetches no entity lists. */}
-					<div className={FILTER_WRAPPER_CLASS} data-testid="vk-customer-filter">
-						<CustomerSelector
-							value={customerFilter}
-							onChange={onCustomerFilterChange}
-							placeholder={t("virtualKeys.allCustomers")}
-							triggerIcon={<Building2 className={FILTER_ICON_CLASS} />}
-							triggerClassName={FILTER_TRIGGER_CLASS}
-							contentClassName={FILTER_CONTENT_CLASS}
-							className={FILTER_SELECTOR_CLASS}
+					<div className={FILTER_WRAPPER_CLASS} data-testid="vk-owner-filter">
+						<ComboboxSelect
+							data-testid="vk-owner-type-filter"
+							options={[
+								{ value: "", label: t("virtualKeys.allOwnerTypes") },
+								...entityTypes.map((type) => ({
+									value: type.slug,
+									label: type.name,
+									icon: <EntityTypeIcon icon={type.icon} slug={type.slug} className="h-3.5 w-3.5" />,
+								})),
+							]}
+							value={ownerTypeFilter}
+							onValueChange={(value) => onOwnerFilterChange(value ?? "", "")}
+							disableSearch
+							hideClear
+							className="h-9 w-36 shrink-0"
 						/>
+						{ownerTypeFilter && (
+							<EntityRecordSelector
+								key={ownerTypeFilter}
+								entityType={ownerTypeFilter}
+								value={ownerIdFilter}
+								onChange={(id) => onOwnerFilterChange(ownerTypeFilter, id)}
+								placeholder={t("virtualKeys.allOwnerRecords", { plural: ownerType?.plural_name ?? ownerTypeFilter })}
+								triggerIcon={<EntityTypeIcon icon={ownerType?.icon} slug={ownerTypeFilter} className={FILTER_ICON_CLASS} />}
+								triggerClassName={FILTER_TRIGGER_CLASS}
+								contentClassName={FILTER_CONTENT_CLASS}
+								className={FILTER_SELECTOR_CLASS}
+							/>
+						)}
 						<FilterClearButton
-							show={!!customerFilter}
-							label={t("virtualKeys.clearCustomerFilter")}
-							onClear={() => onCustomerFilterChange("")}
-							data-testid="vk-customer-filter-clear-btn"
+							show={!!ownerTypeFilter}
+							label={t("virtualKeys.clearOwnerFilter")}
+							onClear={() => onOwnerFilterChange("", "")}
+							data-testid="vk-owner-filter-clear-btn"
 						/>
 					</div>
-					{customerFilter && teamFilter && <span className="text-muted-foreground text-xs font-medium">{t("virtualKeys.or")}</span>}
-					<div className={FILTER_WRAPPER_CLASS} data-testid="vk-team-filter">
-						<TeamSelector
-							value={teamFilter}
-							onChange={onTeamFilterChange}
-							placeholder={t("virtualKeys.allTeams")}
-							triggerIcon={<Users className={FILTER_ICON_CLASS} />}
-							triggerClassName={FILTER_TRIGGER_CLASS}
-							contentClassName={FILTER_CONTENT_CLASS}
-							className={FILTER_SELECTOR_CLASS}
-						/>
-						<FilterClearButton
-							show={!!teamFilter}
-							label={t("virtualKeys.clearTeamFilter")}
-							onClear={() => onTeamFilterChange("")}
-							data-testid="vk-team-filter-clear-btn"
-						/>
-					</div>
-					{UserPicker && (customerFilter || teamFilter) && userFilter && (
+					{UserPicker && ownerIdFilter && userFilter && (
 						<span className="text-muted-foreground text-xs font-medium">{t("virtualKeys.or")}</span>
 					)}
 					{UserPicker && (

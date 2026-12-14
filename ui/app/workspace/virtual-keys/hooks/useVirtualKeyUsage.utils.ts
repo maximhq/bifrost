@@ -1,3 +1,4 @@
+import { OWNER_TYPE_USER } from "@/lib/types/entities";
 import { Budget, RateLimit, VirtualKey } from "@/lib/types/governance";
 import { getEffectiveBudgetLimit } from "@/lib/utils/governance";
 import type { TFunction } from "i18next";
@@ -56,19 +57,21 @@ export function resolveDisplayRateLimit({
  * How an access profile manages a virtual key, from the server-computed `is_access_profile_managed`
  * and the key's owner.
  *
- * The server never attaches a key a team, business unit or customer owns to a user, so a managed
+ * The server never attaches a key an entity record owns to a user, so a managed
  * key with an owner is governed through that owner's profile: it is the owner's key, edited,
  * unassigned and deleted like any of its keys, and only its providers, budgets, rate limit and MCP
  * access are the profile's. A managed key with no owner is a user's managed key, locked except for
  * its name and description.
  */
-export function virtualKeyManagement(
-	vk: Pick<VirtualKey, "is_access_profile_managed" | "team_id" | "customer_id" | "business_unit_id"> | null | undefined,
-): { isOwnerGoverned: boolean; isUserProfileManaged: boolean } {
+export function virtualKeyManagement(vk: Pick<VirtualKey, "is_access_profile_managed" | "owner_type"> | null | undefined): {
+	isOwnerGoverned: boolean;
+	isUserProfileManaged: boolean;
+} {
 	const managed = vk?.is_access_profile_managed ?? false;
-	const owned = !!(vk?.team_id || vk?.customer_id || vk?.business_unit_id);
+	const owned = hasEntityOwner(vk);
 	return { isOwnerGoverned: managed && owned, isUserProfileManaged: managed && !owned };
 }
+
 /**
  * Who shares a managed key's budget, for the "shared" note: each assignee holds their own copy of
  * the profile, and an owner-governed key shares its team, business unit or customer's profile.
@@ -203,4 +206,9 @@ export function profileBudgetBarClass(summary: Pick<ProfileBudgetSummary, "used"
 	if (summary.anySpent) return "bg-amber-500/30 [&>div]:bg-amber-500/70";
 	const fill = profileBudgetBarPercent(summary) > 80 ? "[&>div]:bg-amber-500/70" : "[&>div]:bg-emerald-500/70";
 	return `bg-muted/70 dark:bg-muted/30 ${fill}`;
+}
+
+/** Whether a key is owned by an entity record (any type), as opposed to a user or nothing. */
+export function hasEntityOwner(vk: Pick<VirtualKey, "owner_type"> | null | undefined): boolean {
+	return !!vk?.owner_type && vk.owner_type !== OWNER_TYPE_USER;
 }

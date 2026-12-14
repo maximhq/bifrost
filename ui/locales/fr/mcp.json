@@ -1254,9 +1254,6 @@
 			"assignOwnedDescription": "<strong>{{name}}</strong> appartient au/à la {{kind}} <strong>{{owner}}</strong>. L’attribution permet à la clé de ce/cette {{kind}} d’accéder à ce MCP virtuel.",
 			"assignOwnedConfirm": "Attribuer",
 			"ownerKind": {
-				"team": "équipe",
-				"businessUnit": "unité opérationnelle",
-				"customer": "client",
 				"user": "utilisateur"
 			}
 		},

@@ -5,8 +5,12 @@ import { BudgetOverrideDialog } from "@/components/budgetOverrideDialog";
 import { ContentLoggingSelect } from "@/components/contentLoggingSelect";
 import { contentLoggingChoice, contentLoggingValue } from "@/components/contentLoggingSelect.utils";
 import { MCPClientConfigsEditor } from "@/components/mcp/mcpClientConfigsEditor";
-import { CustomerSelector } from "@/components/entitySelectors/customerSelector";
-import { TeamSelector } from "@/components/entitySelectors/teamSelector";
+import { EntityRecordSelector } from "@/components/entitySelectors/entityRecordSelector";
+import { EntityTypeIcon } from "@/components/entities/entityTypeIcon";
+import { useEntityTypes } from "@/hooks/useEntityTypes";
+import { useGetEntityQuery } from "@/lib/store/apis/entitiesApi";
+import { OWNER_TYPE_USER } from "@/lib/types/entities";
+import { entityRbacResource } from "@/lib/utils/entityRbac";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
 	AlertDialog,
@@ -39,7 +43,6 @@ import Toggle from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { resetDurationOptions, supportsCalendarAlignment } from "@/lib/constants/governance";
 import { ProviderLabels, ProviderName } from "@/lib/constants/logs";
-import { getBusinessUnitPicker } from "@/lib/registries/businessUnitPicker";
 import { getUserPicker } from "@/lib/registries/userPicker";
 import { validateVirtualKeyMetadata, virtualKeyMetadataUpdate } from "@/lib/utils/virtualKeyMetadata";
 import {
@@ -50,7 +53,6 @@ import {
 	useGetAllKeysQuery,
 	useGetCoreConfigQuery,
 	useGetProvidersQuery,
-	useGetTeamQuery,
 	useGetVirtualKeyQuery,
 	useRemoveVirtualKeyBudgetOverrideMutation,
 	useRotateVirtualKeyMutation,
@@ -90,8 +92,6 @@ import { useEffect, useRef, useState } from "react";
 // Side-effect import: registers the enterprise user picker so "Assign to User"
 // becomes available. Resolves to an empty module on OSS builds.
 import "@enterprise/lib/registrations/userPicker";
-// Same pattern for the business unit owner option.
-import "@enterprise/lib/registrations/businessUnitPicker";
 import { useForm } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -101,10 +101,9 @@ import { dateFnsLocale } from "@/lib/i18n/dateLocale";
 
 interface VirtualKeySheetProps {
 	virtualKey?: VirtualKey | null;
-	// When set, the new VK is created under this owner - a team, business unit or customer. The
-	// entity assignment is pre-set and cannot be changed (but all other fields remain editable).
-	// name is only for the banner; the caller already has it, so the sheet does not look it up.
-	defaultOwner?: { kind: "team" | "business_unit" | "customer"; id: string; name?: string };
+	// When set, the new VK is created under this owner, a record of any entity type. The owner is
+	// pre-set and cannot be changed (but all other fields remain editable). name is for the banner.
+	defaultOwner?: { type: string; id: string; name?: string };
 	onSave: () => void;
 	onCancel: () => void;
 }
@@ -192,10 +191,9 @@ const formSchema = z
 		agentGrants: z.array(z.string()).optional(),
 		// Relay access: the relays named, each with every route or chosen route IDs.
 		relayGrants: z.array(z.object({ relay_name: z.string(), routes: z.array(z.string()).optional() })).optional(),
-		entityType: z.enum(["team", "customer", "business_unit", "user", "none"]),
-		teamId: z.string().optional(),
-		customerId: z.string().optional(),
-		businessUnitId: z.string().optional(),
+		// "none", "user", or an entity type slug; ownerId names the record for a slug.
+		entityType: z.string(),
+		ownerId: z.string().optional(),
 		// Enterprise-only: a VK can be attached to at most one user, via the
 		// separate /virtual-keys/{id}/users endpoint rather than the VK payload.
 		userId: z.string().optional(),
@@ -230,26 +228,13 @@ const formSchema = z
 	})
 	.refine(
 		(data) => {
-			// If entityType is "team", teamId must be provided and not empty
-			if (data.entityType === "team") {
-				return data.teamId && data.teamId.trim() !== "";
-			}
-			// If entityType is "customer", customerId must be provided and not empty
-			if (data.entityType === "customer") {
-				return data.customerId && data.customerId.trim() !== "";
-			}
-			// If entityType is "business_unit", businessUnitId must be provided and not empty
-			if (data.entityType === "business_unit") {
-				return data.businessUnitId && data.businessUnitId.trim() !== "";
-			}
-			// If entityType is "user", userId must be provided and not empty
-			if (data.entityType === "user") {
-				return data.userId && data.userId.trim() !== "";
-			}
-			return true;
+			if (data.entityType === "none") return true;
+			// A user owner needs the user; any entity type needs the record.
+			if (data.entityType === "user") return !!data.userId && data.userId.trim() !== "";
+			return !!data.ownerId && data.ownerId.trim() !== "";
 		},
 		{
-			message: i18n.t("virtualKeys.assignmentInvalid", { ns: "models" }),
+			message: i18n.t("virtualKeys.ownerInvalid", { ns: "models" }),
 			path: ["entityType"], // This will show the error on the entityType field
 		},
 	);
@@ -377,7 +362,7 @@ function ExpiryPickerField({ value, onChange, deleteAfterExpire, onDeleteAfterEx
 	);
 }
 
-// A key owned by a profile-holding team, customer or business unit is governed by that profile: the
+// A key owned by a profile-holding entity record is governed by that profile: the
 // server discards the key's own providers, budgets, rate limits and MCP access. The editors for
 // those are hidden, so drop whatever they still hold rather than send values that are thrown away.
 function withoutKeyGovernance<T extends CreateVirtualKeyRequest | UpdateVirtualKeyRequest>(request: T): T {
@@ -417,10 +402,6 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 	const hasCreateStandalone = useRbac(RbacResource.VirtualKeys, RbacOperation.CreateStandalone);
 	const hasProvidersAccess = useRbac(RbacResource.ModelProvider, RbacOperation.View);
 	const hasKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
-	// An owner's access profile is read through that owner's own route, so each kind needs its View.
-	const hasTeamsAccess = useRbac(RbacResource.Teams, RbacOperation.View);
-	const hasCustomersAccess = useRbac(RbacResource.Customers, RbacOperation.View);
-	const hasBusinessUnitsAccess = useRbac(RbacResource.BusinessUnits, RbacOperation.View);
 	const canSubmit = isEditing ? hasUpdateAccess : hasCreateAccess;
 
 	// Detect AP-managed status via the managing profile's virtual_key_ids, not just by the presence
@@ -452,9 +433,8 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 	const isManagedByProfile = (isEditing && isUserProfileManaged) || willBeGovernedOnCreate;
 	// User assignment is enterprise-only: OSS registers no picker, so the option stays hidden.
 	const UserPicker = getUserPicker();
-	// Business unit ownership is enterprise-only for the same reason: the option shows only when a
-	// picker is registered.
-	const BusinessUnitPicker = getBusinessUnitPicker();
+	// Owner types come from the deployment's type list.
+	const { types: entityTypes, typeOf } = useEntityTypes();
 	// A VK can have at most one user (enforced by a unique index server-side).
 	const assignedUserId = assignedUsers[0]?.id ?? "";
 	const assignedUserLabel = assignedUsers[0]?.name || assignedUsers[0]?.email || assignedUserId;
@@ -462,14 +442,29 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 	// assignment is pre-set and locked. When editing an existing VK the assignment can be changed.
 	const lockedOwner = !isEditing ? defaultOwner : undefined;
 	const isOwnerLocked = !!lockedOwner;
-	const lockedOwnerLabel = { team: "team", business_unit: "business unit", customer: "customer" }[lockedOwner?.kind ?? "team"];
-	const attachedTeamId = isEditing ? virtualKey?.team_id || "" : lockedOwner?.kind === "team" ? lockedOwner.id : "";
-	// The banner names the owner. A caller that did not pass a name falls back to the team lookup
-	// (the one owner kind with a plain by-id read here), and then to the id itself.
-	const { data: attachedTeamData } = useGetTeamQuery(attachedTeamId, {
-		skip: !isOwnerLocked || !attachedTeamId || !!lockedOwner?.name || !hasTeamsAccess,
-	});
-	const lockedOwnerName = lockedOwner?.name || attachedTeamData?.team?.name || lockedOwner?.id || "";
+	const lockedOwnerLabel = (typeOf(lockedOwner?.type)?.name ?? lockedOwner?.type ?? "").toLowerCase();
+	// The banner names the owner; a caller that did not pass a name falls back to a record lookup.
+	const { data: lockedOwnerRecord } = useGetEntityQuery(
+		{ entityType: lockedOwner?.type ?? "", entityId: lockedOwner?.id ?? "" },
+		{ skip: !lockedOwner || !!lockedOwner.name },
+	);
+	const lockedOwnerName = lockedOwner?.name || lockedOwnerRecord?.entity?.name || lockedOwner?.id || "";
+
+	// "None", every entity type, and "User" when a user picker is registered. A current owner whose
+	// type is not offered stays listed so the state is never mislabelled.
+	const ownerTypeOptions = (current: string) => {
+		const options = [
+			{ value: "none", label: t("virtualKeys.noAssignment") },
+			...entityTypes.map((type) => ({
+				value: type.slug,
+				label: type.name,
+				icon: <EntityTypeIcon icon={type.icon} slug={type.slug} className="h-3.5 w-3.5" />,
+			})),
+			...(UserPicker || current === OWNER_TYPE_USER ? [{ value: OWNER_TYPE_USER, label: t("virtualKeys.ownerUser") }] : []),
+		];
+		if (current && !options.some((o) => o.value === current)) options.push({ value: current, label: current });
+		return options;
+	};
 
 	const handleClose = () => {
 		setIsOpen(false);
@@ -618,18 +613,10 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					mcp_client_name: config.mcp_client?.name || "",
 					tools_to_execute: config.tools_to_execute || [],
 				})) || [],
-			entityType: virtualKey?.team_id
-				? "team"
-				: virtualKey?.customer_id
-					? "customer"
-					: virtualKey?.business_unit_id
-						? "business_unit"
-						: (lockedOwner?.kind ?? "none"),
-			teamId: virtualKey?.team_id || (lockedOwner?.kind === "team" ? lockedOwner.id : ""),
-			customerId: virtualKey?.customer_id || (lockedOwner?.kind === "customer" ? lockedOwner.id : ""),
-			businessUnitId: virtualKey?.business_unit_id || (lockedOwner?.kind === "business_unit" ? lockedOwner.id : ""),
-			// The attached user arrives from a separate request; synced in below once it loads.
-			userId: "",
+			entityType: virtualKey?.owner_type || lockedOwner?.type || "none",
+			ownerId: (virtualKey?.owner_type !== OWNER_TYPE_USER ? virtualKey?.owner_id : "") || lockedOwner?.id || "",
+			// A user owner may also arrive from the separate assignment request; synced in below.
+			userId: virtualKey?.owner_type === OWNER_TYPE_USER ? (virtualKey.owner_id ?? "") : "",
 			isActive: virtualKey?.is_active ?? true,
 			contentLogging: contentLoggingChoice(virtualKey?.disable_content_logging),
 			metadata: virtualKey?.metadata ?? {},
@@ -671,32 +658,15 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 		}
 	}, [providersError, t]);
 
-	// Clear the ids that don't belong to the selected entity type
+	// Switching the owner type drops the record or user picked for the previous one.
+	const watchedOwnerType = form.watch("entityType");
+	const previousOwnerType = useRef(watchedOwnerType);
 	useEffect(() => {
-		const entityType = form.watch("entityType");
-		if (entityType === "none") {
-			form.setValue("teamId", "", { shouldDirty: true });
-			form.setValue("customerId", "", { shouldDirty: true });
-			form.setValue("businessUnitId", "", { shouldDirty: true });
-			form.setValue("userId", "", { shouldDirty: true });
-		} else if (entityType === "team") {
-			form.setValue("customerId", "", { shouldDirty: true });
-			form.setValue("businessUnitId", "", { shouldDirty: true });
-			form.setValue("userId", "", { shouldDirty: true });
-		} else if (entityType === "customer") {
-			form.setValue("teamId", "", { shouldDirty: true });
-			form.setValue("businessUnitId", "", { shouldDirty: true });
-			form.setValue("userId", "", { shouldDirty: true });
-		} else if (entityType === "business_unit") {
-			form.setValue("teamId", "", { shouldDirty: true });
-			form.setValue("customerId", "", { shouldDirty: true });
-			form.setValue("userId", "", { shouldDirty: true });
-		} else if (entityType === "user") {
-			form.setValue("teamId", "", { shouldDirty: true });
-			form.setValue("customerId", "", { shouldDirty: true });
-			form.setValue("businessUnitId", "", { shouldDirty: true });
-		}
-	}, [form.watch("entityType"), form]);
+		if (previousOwnerType.current === watchedOwnerType) return;
+		previousOwnerType.current = watchedOwnerType;
+		form.setValue("ownerId", "", { shouldDirty: true });
+		if (watchedOwnerType !== OWNER_TYPE_USER) form.setValue("userId", "", { shouldDirty: true });
+	}, [watchedOwnerType, form]);
 
 	// The VK-user association is fetched separately from the VK itself, so it can't be part of
 	// defaultValues. Seed it once when it arrives, and only if the user hasn't already touched the
@@ -727,27 +697,26 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 	// Get current MCP configs from form
 	const mcpConfigs = form.watch("mcpConfigs") || [];
 
-	// A team, customer or business unit can hold an access profile, which then governs every key
-	// the entity owns: the server strips the key's own providers, budgets, rate limits and MCP
-	// access on create or move. Resolve the profile of whichever owner is selected (including the
-	// locked defaultTeamId) so the sheet can lock those fields before Save. A 404 (no profile) or
-	// any other error leaves data undefined, which reads as "not governed". The lookup needs View on
-	// the owner's kind and is skipped without it (see resolveOwnerProfileState).
+	// Any entity record can hold an access profile, which then governs every key it owns: the server
+	// strips the key's own providers, budgets, rate limits and MCP access on create or move. Resolve
+	// the profile of whichever owner is selected (including a locked default owner) so the sheet can
+	// lock those fields before Save. A 404 (no profile) or any other error leaves data undefined,
+	// which reads as "not governed". The lookup needs View on the owner's type and is skipped
+	// without it (see resolveOwnerProfileState).
 	const watchedEntityType = form.watch("entityType");
-	const watchedTeamId = form.watch("teamId");
-	const watchedCustomerId = form.watch("customerId");
-	const watchedBusinessUnitId = form.watch("businessUnitId");
+	const watchedOwnerId = form.watch("ownerId");
+	const isEntityOwnerType = watchedEntityType !== "none" && watchedEntityType !== OWNER_TYPE_USER;
+	const selectedOwnerTypeLabel = typeOf(watchedEntityType)?.name ?? watchedEntityType;
 	const owner =
-		watchedEntityType === "team" && watchedTeamId
-			? { entityType: "team" as const, entityId: watchedTeamId, label: tc("entities.team") }
-			: watchedEntityType === "customer" && watchedCustomerId
-				? { entityType: "customer" as const, entityId: watchedCustomerId, label: tc("entities.customer") }
-				: watchedEntityType === "business_unit" && watchedBusinessUnitId
-					? { entityType: "business_unit" as const, entityId: watchedBusinessUnitId, label: t("virtualKeys.ownerBusinessUnit") }
-					: undefined;
-	const canReadOwnerProfile = owner
-		? { team: hasTeamsAccess, customer: hasCustomersAccess, business_unit: hasBusinessUnitsAccess }[owner.entityType]
-		: false;
+		isEntityOwnerType && watchedOwnerId
+			? {
+					entityType: watchedEntityType,
+					entityId: watchedOwnerId,
+					label: (typeOf(watchedEntityType)?.name ?? watchedEntityType).toLowerCase(),
+				}
+			: undefined;
+	const hasOwnerTypeAccess = useRbac(entityRbacResource(watchedEntityType), RbacOperation.View);
+	const canReadOwnerProfile = owner ? hasOwnerTypeAccess : false;
 	const {
 		data: ownerProfileData,
 		isError: isOwnerProfileError,
@@ -755,7 +724,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 		error: ownerProfileError,
 		refetch: refetchOwnerProfile,
 	} = useGetEntityAccessProfileQuery(
-		{ entityType: owner?.entityType ?? "team", entityId: owner?.entityId ?? "" },
+		{ entityType: owner?.entityType ?? "", entityId: owner?.entityId ?? "" },
 		{ skip: !owner || !canReadOwnerProfile },
 	);
 	// While a newly selected owner's lookup is in flight, data still holds the previous owner's
@@ -769,11 +738,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 			? ownerProfileData.access_profile
 			: undefined;
 	// The key's current owner, as the server stored it, for when the owner's profile cannot be read.
-	const isCurrentOwner =
-		isEditing &&
-		!!owner &&
-		owner.entityId ===
-			{ team: virtualKey?.team_id, customer: virtualKey?.customer_id, business_unit: virtualKey?.business_unit_id }[owner.entityType];
+	const isCurrentOwner = isEditing && !!owner && owner.entityType === virtualKey?.owner_type && owner.entityId === virtualKey?.owner_id;
 	// Only a 404 means "this owner holds no profile". Any other failure leaves the answer unknown,
 	// and unknown must not read as ungoverned: the governance editors would unlock, and a save would
 	// send fields the server discards for a governed owner - reporting success while dropping the
@@ -800,7 +765,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 	// An owner-governed key gave its own configuration up to the profile, so taking it off that owner
 	// (unassigning it, or moving it under an owner without a profile) leaves it with nothing
 	// configured until it is set up again here.
-	const originalOwnerId = virtualKey?.team_id || virtualKey?.customer_id || virtualKey?.business_unit_id || "";
+	const originalOwnerId = (virtualKey?.owner_type !== OWNER_TYPE_USER ? virtualKey?.owner_id : "") || "";
 	const leavesGoverningOwner =
 		isEditing && isOwnerGoverned && (owner?.entityId ?? "") !== originalOwnerId && !isGovernedByOwnerProfile && !isOwnerProfileUnknown;
 	const ownerProfileNotice =
@@ -880,8 +845,8 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 	};
 
 	const [showCalendarAlignWarning, setShowCalendarAlignWarning] = useState(false);
-	const [showReassignTeamWarning, setShowReassignTeamWarning] = useState(false);
-	const [pendingTeamId, setPendingTeamId] = useState<string | null>(null);
+	const [showReassignOwnerWarning, setShowReassignOwnerWarning] = useState(false);
+	const [pendingOwnerId, setPendingOwnerId] = useState<string | null>(null);
 	const [showRotateWarning, setShowRotateWarning] = useState(false);
 	const [showBudgetResetPrompt, setShowBudgetResetPrompt] = useState(false);
 	const [pendingBudgetResetData, setPendingBudgetResetData] = useState<FormData | null>(null);
@@ -1201,15 +1166,11 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 
 			// User assignment lives on its own endpoint (POST/DELETE /virtual-keys/{id}/users) —
 			// the same one the user detail sheet uses — so it is applied alongside the VK payload,
-			// never inside it. Team/customer/business unit are mutually exclusive with it and get cleared.
-			const targetUserId = data.entityType === "user" ? (data.userId || "").trim() : "";
-			const clearsEntity = data.entityType === "none" || data.entityType === "user";
-			// Each owner id is sent only when it is the selected owner; naming one owner clears the other
-			// two server-side, and an update that names none clears all three with null.
-			const ownerIdFor = (type: FormData["entityType"], id: string | undefined) =>
-				data.entityType === type && id && id.trim() !== "" ? id : undefined;
-			const ownerUpdateFor = (type: FormData["entityType"], id: string | undefined) =>
-				ownerIdFor(type, id) ?? (clearsEntity ? null : undefined);
+			// never inside it. An entity owner is mutually exclusive with it and gets cleared.
+			const targetUserId = data.entityType === OWNER_TYPE_USER ? (data.userId || "").trim() : "";
+			const clearsEntity = data.entityType === "none" || data.entityType === OWNER_TYPE_USER;
+			const ownerId = (data.ownerId ?? "").trim();
+			const entityOwner = !clearsEntity && ownerId ? { type: data.entityType, id: ownerId } : undefined;
 
 			if (isEditing && virtualKey) {
 				// Update existing virtual key
@@ -1244,9 +1205,8 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					description: data.description,
 					provider_configs: normalizedProviderConfigs,
 					mcp_configs: data.mcpConfigs,
-					team_id: ownerUpdateFor("team", data.teamId),
-					customer_id: ownerUpdateFor("customer", data.customerId),
-					business_unit_id: ownerUpdateFor("business_unit", data.businessUnitId),
+					// An update that names no entity owner clears it with null.
+					owner: entityOwner ?? (clearsEntity ? null : undefined),
 					is_active: data.isActive,
 					calendar_aligned: data.budgetCalendarAligned,
 					allow_all_providers: data.allowAllProviders,
@@ -1296,8 +1256,8 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					data: isGovernedByOwnerProfile ? withoutKeyGovernance(updateData) : updateData,
 				}).unwrap();
 
-				// Apply the user assignment after the VK payload, so a key moving from a team to a
-				// user has its team cleared before the attach lands.
+				// Apply the user assignment after the VK payload, so a key moving from a record to a
+				// user has its record owner cleared before the attach lands.
 				if (targetUserId !== assignedUserId) {
 					try {
 						if (assignedUserId) {
@@ -1310,20 +1270,16 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 							}).unwrap();
 						}
 					} catch (attachError) {
-						// The owner change is already committed. Moving to a user clears team, customer and
-						// business unit, so a failed attachment would leave the key with no owner at all -
-						// put the previous owner back before the error is reported.
-						const hadOwner = !!(virtualKey.team_id || virtualKey.customer_id || virtualKey.business_unit_id);
-						if (clearsEntity && hadOwner) {
+						// The owner change is already committed. Moving to a user clears the record owner, so a
+						// failed attachment would leave the key with no owner at all - put the previous owner
+						// back before the error is reported.
+						const previousOwner =
+							virtualKey.owner_type && virtualKey.owner_id && virtualKey.owner_type !== OWNER_TYPE_USER
+								? { type: virtualKey.owner_type, id: virtualKey.owner_id }
+								: undefined;
+						if (clearsEntity && previousOwner) {
 							try {
-								await updateVirtualKey({
-									vkId: virtualKey.id,
-									data: {
-										team_id: virtualKey.team_id ?? null,
-										customer_id: virtualKey.customer_id ?? null,
-										business_unit_id: virtualKey.business_unit_id ?? null,
-									},
-								}).unwrap();
+								await updateVirtualKey({ vkId: virtualKey.id, data: { owner: previousOwner } }).unwrap();
 							} catch {
 								// The restore failed too; the attachment error below is the one to surface.
 							}
@@ -1345,9 +1301,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					mcp_configs: data.mcpConfigs,
 					agent_grants: (data.agentGrants ?? []).map((agent_name) => ({ agent_name })),
 					relay_configs: relayGrantsPayload(data.relayGrants),
-					team_id: ownerIdFor("team", data.teamId),
-					customer_id: ownerIdFor("customer", data.customerId),
-					business_unit_id: ownerIdFor("business_unit", data.businessUnitId),
+					owner: entityOwner,
 					is_active: data.isActive,
 					// VK-level setting that governs both budget and rate-limit calendar alignment.
 					calendar_aligned: data.budgetCalendarAligned,
@@ -1888,36 +1842,38 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 											</AlertDialog>
 										</>
 									)}
-									{/* Reassign team confirmation dialog */}
+									{/* Reassign owner confirmation dialog */}
 									<AlertDialog
-										open={showReassignTeamWarning}
+										open={showReassignOwnerWarning}
 										onOpenChange={(open) => {
-											setShowReassignTeamWarning(open);
+											setShowReassignOwnerWarning(open);
 											if (!open) {
-												setPendingTeamId(null);
+												setPendingOwnerId(null);
 											}
 										}}
 									>
 										<AlertDialogContent>
 											<AlertDialogHeader>
-												<AlertDialogTitle>{t("virtualKeys.reassignTeamTitle")}</AlertDialogTitle>
-												<AlertDialogDescription>{t("virtualKeys.reassignTeamDescription")}</AlertDialogDescription>
+												<AlertDialogTitle>{t("virtualKeys.reassignOwnerTitle", { type: selectedOwnerTypeLabel })}</AlertDialogTitle>
+												<AlertDialogDescription>
+													{t("virtualKeys.reassignOwnerDescription", { type: selectedOwnerTypeLabel })}
+												</AlertDialogDescription>
 											</AlertDialogHeader>
 											<AlertDialogFooter>
-												<AlertDialogCancel data-testid="virtual-key-reassign-cancel" onClick={() => setPendingTeamId(null)}>
+												<AlertDialogCancel data-testid="virtual-key-reassign-cancel" onClick={() => setPendingOwnerId(null)}>
 													{tc("cancel")}
 												</AlertDialogCancel>{" "}
 												<AlertDialogAction
 													data-testid="virtual-key-reassign-confirm"
 													onClick={() => {
-														if (pendingTeamId !== null) {
-															form.setValue("teamId", pendingTeamId, {
+														if (pendingOwnerId !== null) {
+															form.setValue("ownerId", pendingOwnerId, {
 																shouldDirty: true,
 															});
 															void form.trigger("entityType");
 														}
-														setPendingTeamId(null);
-														setShowReassignTeamWarning(false);
+														setPendingOwnerId(null);
+														setShowReassignOwnerWarning(false);
 													}}
 												>
 													{t("virtualKeys.reassign")}{" "}
@@ -1929,13 +1885,13 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 
 									{/* Entity Assignment */}
 									<div className="space-y-4">
-										<Label className="text-sm font-medium">{t("virtualKeys.entityAssignment")}</Label>
+										<Label className="text-sm font-medium">{t("virtualKeys.ownerHeading")}</Label>
 										{leavesGoverningOwner && (
 											<Alert variant="warning" data-testid="vk-leaves-governing-owner-warning">
 												<AlertTriangle className="h-4 w-4" />
 												<AlertDescription>
 													{t("virtualKeys.leavesGoverningOwner")}{" "}
-													{form.watch("entityType") === "user"
+													{form.watch("entityType") === OWNER_TYPE_USER
 														? t("virtualKeys.leavesGoverningOwnerUser")
 														: t("virtualKeys.leavesGoverningOwnerUnassigned")}
 												</AlertDescription>
@@ -1948,37 +1904,19 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 												name="entityType"
 												render={({ field }) => (
 													<FormItem>
-														<FormLabel className="font-normal">{t("virtualKeys.assignmentType")}</FormLabel>
+														<FormLabel className="font-normal">{t("virtualKeys.ownerType")}</FormLabel>
 														<ComboboxSelect
-															options={[
-																{ value: "none", label: t("virtualKeys.noAssignment") },
-																{ value: "team", label: t("virtualKeys.assignToTeam") },
-																{
-																	value: "customer",
-																	label: t("virtualKeys.assignToCustomer"),
-																},
-																// Enterprise-only, like the user option below; kept visible when the VK is
-																// already owned by a business unit so the current state is never mislabelled.
-																...(BusinessUnitPicker || field.value === "business_unit"
-																	? [{ value: "business_unit", label: t("virtualKeys.assignToBusinessUnit") }]
-																	: []),
-																// Enterprise-only; also kept visible when the VK is already
-																// user-assigned so the current state is never mislabelled.
-																...(UserPicker || field.value === "user" ? [{ value: "user", label: t("virtualKeys.assignToUser") }] : []),
-															]}
+															data-testid="vk-owner-type-select"
+															options={ownerTypeOptions(field.value)}
 															value={field.value}
 															onValueChange={(value) => {
 																const val = value ?? "none";
 																field.onChange(val);
-																// Switching type clears the other ids and lets the user pick;
-																// there is no entity list loaded to default from.
-																// Defer validation until submit or until an entity is chosen,
-																// eager trigger left a stuck refine error on entityType.
-																form.setValue("teamId", "", { shouldDirty: true });
-																form.setValue("customerId", "", { shouldDirty: true });
-																form.setValue("businessUnitId", "", { shouldDirty: true });
+																// Switching type clears the picked record or user. Validation waits for
+																// submit or a pick; an eager trigger left a stuck refine error.
+																form.setValue("ownerId", "", { shouldDirty: true });
 																form.setValue("userId", "", { shouldDirty: true });
-																form.clearErrors(["entityType", "teamId", "customerId", "businessUnitId", "userId"]);
+																form.clearErrors(["entityType", "ownerId", "userId"]);
 															}}
 															disabled={isOwnerLocked}
 															disableSearch
@@ -1989,95 +1927,46 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 													</FormItem>
 												)}
 											/>
-											{form.watch("entityType") === "team" && (
+											{isEntityOwnerType && (
 												<FormField
 													control={form.control}
-													name="teamId"
+													name="ownerId"
 													render={({ field }) => (
-														<FormItem>
-															<FormLabel className="font-normal">{t("virtualKeys.selectTeam")}</FormLabel>
-															<TeamSelector
+														<FormItem data-testid="vk-owner-record-select">
+															<FormLabel className="font-normal">
+																{t("virtualKeys.selectOwnerRecord", { type: selectedOwnerTypeLabel })}
+															</FormLabel>
+															<EntityRecordSelector
+																key={watchedEntityType}
+																entityType={watchedEntityType}
 																value={field.value || ""}
 																onChange={(newVal) => {
-																	if (isEditing && virtualKey?.team_id && newVal && newVal !== virtualKey.team_id) {
-																		setPendingTeamId(newVal);
-																		setShowReassignTeamWarning(true);
+																	const current = virtualKey?.owner_type === watchedEntityType ? virtualKey?.owner_id : undefined;
+																	if (isEditing && current && newVal && newVal !== current) {
+																		setPendingOwnerId(newVal);
+																		setShowReassignOwnerWarning(true);
 																	} else {
 																		field.onChange(newVal);
-																		// Refine error lives on entityType; re-run so a valid
-																		// team selection clears the assignment-type message.
+																		// The refine error lives on entityType; re-run so a pick clears it.
 																		void form.trigger("entityType");
 																	}
 																}}
-																// The already-assigned team may fall outside the
-																// selector's first page, so seed its label from the
-																// team embedded on the virtual key itself.
-																fallbackOption={
-																	field.value
-																		? {
-																				value: field.value,
-																				label: field.value === virtualKey?.team_id ? (virtualKey?.team?.name ?? field.value) : field.value,
-																			}
-																		: null
-																}
-																disabled={isOwnerLocked}
-																triggerClassName="h-9"
-															/>
-															<FormMessage />
-														</FormItem>
-													)}
-												/>
-											)}
-
-											{form.watch("entityType") === "customer" && (
-												<FormField
-													control={form.control}
-													name="customerId"
-													render={({ field }) => (
-														<FormItem>
-															<FormLabel className="font-normal">{t("virtualKeys.selectCustomer")}</FormLabel>
-															<CustomerSelector
-																value={field.value || ""}
-																disabled={isOwnerLocked}
-																onChange={(val) => {
-																	field.onChange(val);
-																	void form.trigger("entityType");
-																}}
+																// The current owner may fall outside the selector's first page, so seed
+																// its label from the owner the key carries.
 																fallbackOption={
 																	field.value
 																		? {
 																				value: field.value,
 																				label:
-																					field.value === virtualKey?.customer_id
-																						? (virtualKey?.customer?.name ?? field.value)
-																						: field.value,
+																					field.value === virtualKey?.owner_id
+																						? (virtualKey?.owner?.name ?? field.value)
+																						: field.value === lockedOwner?.id
+																							? lockedOwnerName
+																							: field.value,
 																			}
 																		: null
 																}
-																triggerClassName="h-9"
-															/>
-															<FormMessage />
-														</FormItem>
-													)}
-												/>
-											)}
-
-											{form.watch("entityType") === "business_unit" && BusinessUnitPicker && (
-												<FormField
-													control={form.control}
-													name="businessUnitId"
-													render={({ field }) => (
-														<FormItem>
-															<FormLabel className="font-normal">{t("virtualKeys.selectBusinessUnit")}</FormLabel>
-															<BusinessUnitPicker
-																value={field.value || ""}
 																disabled={isOwnerLocked}
-																onChange={(val) => {
-																	field.onChange(val);
-																	void form.trigger("entityType");
-																}}
-																// No fallbackOption: the key carries only the business unit id (no
-																// preloaded relation), so the picker resolves the selected label itself.
 																triggerClassName="h-9"
 															/>
 															<FormMessage />
@@ -2086,7 +1975,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 												/>
 											)}
 
-											{form.watch("entityType") === "user" && UserPicker && (
+											{form.watch("entityType") === OWNER_TYPE_USER && UserPicker && (
 												<FormField
 													control={form.control}
 													name="userId"
@@ -2117,7 +2006,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 												/>
 											)}
 										</div>
-										{form.watch("entityType") === "user" && (
+										{form.watch("entityType") === OWNER_TYPE_USER && (
 											<p className="text-muted-foreground text-xs">{t("virtualKeys.userAssignmentHelp")}</p>
 										)}
 									</div>

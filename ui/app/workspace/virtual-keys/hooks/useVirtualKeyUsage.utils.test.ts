@@ -68,8 +68,8 @@ describe("virtualKeyManagement", () => {
 	// An owned key is never also a user's, so a managed key with an owner is governed by that owner's
 	// profile and stays the owner's to edit, unassign and delete; one without an owner is a user's
 	// managed key, which stays locked.
-	it("a managed key a team, business unit or customer owns is owner-governed", () => {
-		for (const owner of [{ team_id: "t" }, { business_unit_id: "b" }, { customer_id: "c" }]) {
+	it("a managed key an entity record owns is owner-governed", () => {
+		for (const owner of [{ owner_type: "team" }, { owner_type: "business_unit" }, { owner_type: "department" }]) {
 			expect(virtualKeyManagement({ is_access_profile_managed: true, ...owner })).toEqual({
 				isOwnerGoverned: true,
 				isUserProfileManaged: false,
@@ -77,12 +77,16 @@ describe("virtualKeyManagement", () => {
 		}
 	});
 
-	it("a managed key with no owner is a user's managed key", () => {
+	it("a managed key with no owner, or a user owner, is a user's managed key", () => {
 		expect(virtualKeyManagement({ is_access_profile_managed: true })).toEqual({ isOwnerGoverned: false, isUserProfileManaged: true });
+		expect(virtualKeyManagement({ is_access_profile_managed: true, owner_type: "user" })).toEqual({
+			isOwnerGoverned: false,
+			isUserProfileManaged: true,
+		});
 	});
 
 	it("an unmanaged key is neither, owned or not", () => {
-		expect(virtualKeyManagement({ is_access_profile_managed: false, team_id: "t" })).toEqual({
+		expect(virtualKeyManagement({ is_access_profile_managed: false, owner_type: "team" })).toEqual({
 			isOwnerGoverned: false,
 			isUserProfileManaged: false,
 		});

@@ -27,8 +27,8 @@ export default function GovernanceVirtualKeysPage() {
 	const [urlState, setUrlState] = useQueryStates(
 		{
 			search: parseAsSafeString.withDefault(""),
-			customer_id: parseAsString.withDefault(""),
-			team_id: parseAsString.withDefault(""),
+			owner_type: parseAsString.withDefault(""),
+			owner_id: parseAsString.withDefault(""),
 			user_id: parseAsString.withDefault(""),
 			metadata_key: parseAsString.withDefault(""),
 			metadata_value: parseAsString.withDefault(""),
@@ -58,8 +58,8 @@ export default function GovernanceVirtualKeysPage() {
 			limit: PAGE_SIZE,
 			offset: urlState.offset,
 			search: debouncedSearch || undefined,
-			customer_id: urlState.customer_id || undefined,
-			team_id: urlState.team_id || undefined,
+			// The owner filter applies once a record of the chosen type is picked.
+			...(urlState.owner_type && urlState.owner_id ? { owner_type: urlState.owner_type, owner_id: urlState.owner_id } : {}),
 			user_id: urlState.user_id || undefined,
 			metadata: activeMetadataKey ? { [activeMetadataKey]: urlState.metadata_value } : undefined,
 			sort_by: (urlState.sort_by as VirtualKeySortBy) || undefined,
@@ -113,12 +113,8 @@ export default function GovernanceVirtualKeysPage() {
 		setUrlState({ search: value || null, offset: 0 });
 	};
 
-	const handleCustomerFilterChange = (value: string) => {
-		setUrlState({ customer_id: value || null, offset: 0 });
-	};
-
-	const handleTeamFilterChange = (value: string) => {
-		setUrlState({ team_id: value || null, offset: 0 });
+	const handleOwnerFilterChange = (ownerType: string, ownerId: string) => {
+		setUrlState({ owner_type: ownerType || null, owner_id: ownerId || null, offset: 0 });
 	};
 
 	const handleUserFilterChange = (value: string) => {
@@ -174,10 +170,9 @@ export default function GovernanceVirtualKeysPage() {
 				search={urlState.search}
 				debouncedSearch={debouncedSearch}
 				onSearchChange={handleSearchChange}
-				customerFilter={urlState.customer_id}
-				onCustomerFilterChange={handleCustomerFilterChange}
-				teamFilter={urlState.team_id}
-				onTeamFilterChange={handleTeamFilterChange}
+				ownerTypeFilter={urlState.owner_type}
+				ownerIdFilter={urlState.owner_id}
+				onOwnerFilterChange={handleOwnerFilterChange}
 				userFilter={urlState.user_id}
 				onUserFilterChange={handleUserFilterChange}
 				metadataFilterKey={activeMetadataKey}
