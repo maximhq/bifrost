@@ -89,6 +89,37 @@ func TestYAMLDocumentApply(t *testing.T) {
 	})
 }
 
+// TestYAMLDocumentRemovesTierBoundaries pins the removal of a declared router's tier_boundaries:
+// the key's lines go, with the rest of the file as written, whether it sits inside a router, opens
+// one (its "- " moves to the next key) or ends the list; a router written inline is refused.
+func TestYAMLDocumentRemovesTierBoundaries(t *testing.T) {
+	t.Run("inside a router, and on one line", func(t *testing.T) {
+		in := "bifrost:\n  modelRouters:\n    - id: a\n      tier_boundaries:\n        simple_medium: 0.2\n        medium_complex: 0.4\n      name: A\n" +
+			"    - id: b\n      name: B\n      tier_boundaries: {simple_medium: 0.2, medium_complex: 0.4}\n  client: {}\n"
+		want := "bifrost:\n  modelRouters:\n    - id: a\n      name: A\n    - id: b\n      name: B\n  client: {}\n"
+		assert.Equal(t, want, applyYAML(t, in, &plan{tierBoundaries: []int{0, 1}}))
+	})
+
+	t.Run("opening a router", func(t *testing.T) {
+		in := "bifrost:\n  modelRouters:\n    - tier_boundaries:\n        simple_medium: 0.2\n        medium_complex: 0.4\n      id: a\n      name: A\n"
+		want := "bifrost:\n  modelRouters:\n    - id: a\n      name: A\n"
+		assert.Equal(t, want, applyYAML(t, in, &plan{tierBoundaries: []int{0}}))
+	})
+
+	t.Run("ending the list, before a comment on the next key", func(t *testing.T) {
+		in := "bifrost:\n  modelRouters:\n    - id: a\n      tier_boundaries:\n        simple_medium: 0.2\n        medium_complex: 0.4\n\n  # Client.\n  client: {}\n"
+		want := "bifrost:\n  modelRouters:\n    - id: a\n\n  # Client.\n  client: {}\n"
+		assert.Equal(t, want, applyYAML(t, in, &plan{tierBoundaries: []int{0}}))
+	})
+
+	t.Run("a router written inline", func(t *testing.T) {
+		doc, err := parseYAMLDocument([]byte("bifrost:\n  modelRouters:\n    - {id: a, tier_boundaries: {simple_medium: 0.2, medium_complex: 0.4}}\n"))
+		require.NoError(t, err)
+		_, err = doc.apply(&plan{moved: map[int]int{}, tierBoundaries: []int{0}})
+		require.ErrorContains(t, err, "written inline")
+	})
+}
+
 // TestParseYAMLDocument pins what is read from a values file: the rules and settings as config.json
 // would get them from the chart, and the declared routers' routing.
 func TestParseYAMLDocument(t *testing.T) {

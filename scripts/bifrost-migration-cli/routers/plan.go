@@ -38,8 +38,9 @@ type declared struct {
 
 // declaredRouter is a model router the file already declares.
 type declaredRouter struct {
-	id      string
-	routing *configstore.ModelRouterRouting // nil when the entry declares no routing
+	id             string
+	routing        *configstore.ModelRouterRouting // nil when the entry declares no routing
+	tierBoundaries bool                            // the entry sets tier_boundaries, which v3.0.0 removed
 }
 
 // stored is what a config store holds for the migration.
@@ -64,9 +65,32 @@ type storedKey struct {
 
 // plan is what the migration does to a file.
 type plan struct {
-	routers []configstore.ModelRouter // to add under the model routers, in order
-	moved   map[int]int               // index of a declared router -> the priority its routing moves to
-	lines   []string                  // the report
+	routers        []configstore.ModelRouter // to add under the model routers, in order
+	moved          map[int]int               // index of a declared router -> the priority its routing moves to
+	tierBoundaries []int                     // indexes of the declared routers whose tier_boundaries is removed
+	lines          []string                  // the report
+}
+
+// removeTierBoundaries plans the removal of tier_boundaries from every declared router that sets
+// it: v3.0.0 removed the key, and a gateway refuses a file that still sets it.
+func (p *plan) removeTierBoundaries(decl *declared) {
+	for i, router := range decl.routers {
+		if !router.tierBoundaries {
+			continue
+		}
+		p.tierBoundaries = append(p.tierBoundaries, i)
+		p.add("REMOVE %s[%d].tier_boundaries (model router %q): v3.0.0 removed it, and no classifier read it", decl.routersKey, i, router.id)
+	}
+}
+
+// setsTierBoundaries reports whether a declared router sets tier_boundaries.
+func (d *declared) setsTierBoundaries() bool {
+	for _, router := range d.routers {
+		if router.tierBoundaries {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *plan) add(format string, args ...any) {

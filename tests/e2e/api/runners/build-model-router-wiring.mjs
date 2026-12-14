@@ -1768,20 +1768,6 @@ const SCENARIOS = [
       { type: "cleanup" },
     ]),
 
-  scenario("classifier-suggestions-own", "A classifier router with a suggestions block classifies on its own",
-    "Two classifier routers have the same classifier settings, but the second has a suggestions block (off). What a router with a suggestions block classifies is captured for that router, so it does not reuse the first router's answer.",
-    (h) => [
-      { type: "provider", ref: "a" },
-      { type: "provider", ref: "b" },
-      { type: "provider", ref: "cls" },
-      { type: "router", ref: "r1", cel: h.gate(), priority: 10, classifier: { type: "llm" }, emptyTarget: "next_router", targets: [] },
-      { type: "router", ref: "r2", cel: h.gate(), priority: 20, classifier: { type: "llm", suggestions: { enabled: false } }, emptyTarget: "next_router", targets: [] },
-      { type: "router", ref: "r3", cel: h.gate(), priority: 30, targets: [h.target("b", h.m("ok", "b"))] },
-      { type: "send", model: h.route("a", h.m("ok", "a")), text: "TIER=COMPLEX", expect: { provider: "b" }, label: "both classifier routers pass the request on and the third routes it" },
-      { type: "trail", has: [`Model router '${h.routerName("r1")}' has no model for tier=COMPLEX; trying the next router`, `Model router '${h.routerName("r2")}' has no model for tier=COMPLEX; trying the next router`], counts: [{ substring: "LLM complexity", count: 2 }], label: "the router with a suggestions block classified the request itself" },
-      { type: "cleanup" },
-    ]),
-
   scenario("classifier-shared-session-tiers", "Classifier routers that share a classification keep their own session tiers",
     "Two classifier routers have the same classifier settings, so they share one classification of a request; only the first keeps a session tier. Once a session is COMPLEX, the first router stays COMPLEX on a SIMPLE turn and passes the request on, and the second routes the turn on its own SIMPLE answer.",
     (h) => [

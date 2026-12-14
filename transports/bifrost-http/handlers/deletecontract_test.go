@@ -425,7 +425,6 @@ func deleteContractRoutes() []deleteContractRoute {
 			name: "model router", noun: "Model router deleted", event: "model_router.deleted",
 			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
 				require.NoError(t, store.CreateModelRouter(ctx, &configstore.ModelRouter{ID: "router-del", Name: "Deleted router", ComplexityAnalyzerConfig: configstore.ComplexityAnalyzerConfig{
-					TierBoundaries: configstore.ComplexityTierBoundaries{SimpleMedium: 0.10, MediumComplex: 0.30},
 					Keywords: configstore.ComplexityEditableKeywordConfig{
 						SimpleKeywords: []string{"hello"}, MediumKeywords: []string{"api"}, ComplexKeywords: []string{"tradeoffs"},
 					},
