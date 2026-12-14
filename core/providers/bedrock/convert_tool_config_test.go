@@ -1696,7 +1696,8 @@ func assertConverseParallelToolUse(t *testing.T, out *BedrockConverseRequest, wa
 }
 
 // BenchmarkConverseParallelToolCalls measures Claude Converse conversion with
-// parallel_tool_calls unset (the common case) and false, on Chat and Responses.
+// parallel_tool_calls unset (the common case), false, and an explicit
+// tool_choice "none" on Responses, where Converse has no typed equivalent.
 func BenchmarkConverseParallelToolCalls(b *testing.B) {
 	for _, bc := range []struct {
 		name     string
@@ -1733,6 +1734,38 @@ func BenchmarkConverseParallelToolCalls(b *testing.B) {
 					}},
 					Params: &schemas.ResponsesParameters{
 						Tools:             []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("get_weather"), ResponsesToolFunction: &schemas.ResponsesToolFunction{}}},
+						ParallelToolCalls: bc.parallel,
+					},
+				}
+				if _, err := ToBedrockResponsesRequest(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+	// The tool_choice "none" branch is a request-path change in this PR, so it
+	// gets its own numbers next to the no-choice control above.
+	for _, bc := range []struct {
+		name     string
+		parallel *bool
+	}{
+		{"unset", nil},
+		{"false", schemas.Ptr(false)},
+	} {
+		b.Run("responses_tool_choice_none_"+bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				req := &schemas.BifrostResponsesRequest{
+					Provider: schemas.Bedrock,
+					Model:    "global.anthropic.claude-sonnet-4-6",
+					Input: []schemas.ResponsesMessage{{
+						Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+						Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Weather in Tokyo?")},
+					}},
+					Params: &schemas.ResponsesParameters{
+						Tools:             []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("get_weather"), ResponsesToolFunction: &schemas.ResponsesToolFunction{}}},
+						ToolChoice:        &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))},
 						ParallelToolCalls: bc.parallel,
 					},
 				}
