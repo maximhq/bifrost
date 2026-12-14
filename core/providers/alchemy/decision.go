@@ -36,11 +36,12 @@ type AlchemyDecisionRequest struct {
 // ToAlchemyDecisionRequest converts a normalized decision request into Alchemy's
 // System One wire body. Questions and state go through Typesafe's converter; inline
 // image parts are moved in order into the top-level images array (max 120), followed
-// by any images passed natively in ExtraParams. Inputs Alchemy cannot represent
+// by any images passed natively in ExtraParams. ExtraParams are read only when
+// passthroughExtraParams is set, since they are not sent otherwise. Inputs Alchemy cannot represent
 // (empty/null state, images by reference, box questions, streaming, non-text parts,
 // or exceeding limits) are rejected with InvalidRequestErrorf before sending.
 // The caller's request is not modified.
-func ToAlchemyDecisionRequest(request *schemas.BifrostDecisionRequest) (*AlchemyDecisionRequest, error) {
+func ToAlchemyDecisionRequest(request *schemas.BifrostDecisionRequest, passthroughExtraParams bool) (*AlchemyDecisionRequest, error) {
 	if request == nil {
 		return nil, providerUtils.InvalidRequestErrorf("decision request is nil")
 	}
@@ -64,9 +65,14 @@ func ToAlchemyDecisionRequest(request *schemas.BifrostDecisionRequest) (*Alchemy
 		}
 	}
 
-	extraParams, nativeImages, err := liftAlchemyDecisionParams(request.ExtraParams)
-	if err != nil {
-		return nil, err
+	extraParams := request.ExtraParams
+	var nativeImages []any
+	if passthroughExtraParams {
+		var err error
+		extraParams, nativeImages, err = liftAlchemyDecisionParams(request.ExtraParams)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	input, splitImages, err := providerUtils.SplitDecisionImages(request.Input)
@@ -147,7 +153,7 @@ func (provider *AlchemyProvider) Decision(ctx *schemas.BifrostContext, key schem
 		ctx,
 		request,
 		func() (*AlchemyDecisionRequest, error) {
-			return ToAlchemyDecisionRequest(request)
+			return ToAlchemyDecisionRequest(request, ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams) == true)
 		})
 	if bifrostErr != nil {
 		return nil, bifrostErr

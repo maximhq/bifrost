@@ -321,6 +321,7 @@ func TestDecisionToResponsesEmulationOptIn(t *testing.T) {
 		{name: "baseten decision model on openai marked", enabled: true, req: decision(schemas.OpenAI, "decision-models/baseten-joey-2b-latest"), wantConverted: true},
 		{name: "datasheet decision model on alchemy is native", enabled: true, req: decision(schemas.Alchemy, "org/systemone-v1")},
 		{name: "unmarked model on alchemy marked", enabled: true, req: decision(schemas.Alchemy, "zai-org/GLM-5.3"), wantConverted: true},
+		{name: "typesafe name on alchemy marked", enabled: true, req: decision(schemas.Alchemy, "~typesafe/jev-latest"), wantConverted: true},
 		{name: "decision model on gemini is native", enabled: true, req: decision(schemas.Gemini, "gemini-decision-1")},
 		{name: "chat model on gemini marked", enabled: true, req: decision(schemas.Gemini, "gemini-3-flash"), wantConverted: true},
 		{name: "gemini decision model on vertex marked", enabled: true, req: decision(schemas.Vertex, "gemini-decision-1"), wantConverted: true},
