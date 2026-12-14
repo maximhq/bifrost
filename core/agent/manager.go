@@ -824,10 +824,19 @@ func preserveMaskedAuth(submitted, stored *schemas.UpstreamAuth) (*schemas.Upstr
 				return nil, errors.New("cannot preserve missing upstream per_user_oauth credentials")
 			}
 		} else {
+			if err := perUserOAuth.CredentialResendError(stored.PerUserOAuth); err != nil {
+				return nil, err
+			}
 			if perUserOAuth.ClientID.IsMaskedPlaceholder() {
+				if stored.PerUserOAuth.ClientID == nil {
+					return nil, errors.New("cannot preserve missing upstream per_user_oauth client_id")
+				}
 				perUserOAuth.ClientID = stored.PerUserOAuth.ClientID
 			}
 			if perUserOAuth.ClientSecret.IsMaskedPlaceholder() {
+				if stored.PerUserOAuth.ClientSecret == nil {
+					return nil, errors.New("cannot preserve missing upstream per_user_oauth client_secret")
+				}
 				perUserOAuth.ClientSecret = stored.PerUserOAuth.ClientSecret
 			}
 		}

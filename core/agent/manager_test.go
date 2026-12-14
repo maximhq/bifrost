@@ -2566,6 +2566,112 @@ func TestPreserveMaskedAuthKeepsHeaderReferences(t *testing.T) {
 	require.True(t, reference.IsFromSecret(), "the submitted reference is kept, not replaced by the stored header")
 }
 
+// TestPreserveMaskedAuthPerUserOAuth checks that a masked per_user_oauth
+// credential is restored only when one is stored, and that a masked client
+// secret is restored only while the endpoints it is sent to are unchanged.
+func TestPreserveMaskedAuthPerUserOAuth(t *testing.T) {
+	masked := func() *schemas.SecretVar { return schemas.NewSecretVar("<REDACTED>") }
+	storedAuth := func(perUserOAuth *schemas.AgentPerUserOAuth) *schemas.UpstreamAuth {
+		return &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: perUserOAuth}
+	}
+	endpoints := func() *schemas.AgentPerUserOAuth {
+		return &schemas.AgentPerUserOAuth{
+			AuthorizeURL:                   "https://as.example/authorize",
+			TokenURL:                       "https://as.example/token",
+			RegistrationURL:                "https://as.example/register",
+			AuthorizationServerMetadataURL: "https://as.example/.well-known/oauth-authorization-server",
+			Scopes:                         []string{"read"},
+		}
+	}
+	withCredentials := func() *schemas.AgentPerUserOAuth {
+		block := endpoints()
+		block.ClientID, block.ClientSecret = schemas.NewSecretVar("stored-client"), schemas.NewSecretVar("stored-secret")
+		return block
+	}
+
+	t.Run("a masked client_id with none stored is refused", func(t *testing.T) {
+		submitted := endpoints()
+		submitted.ClientID = masked()
+		_, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(endpoints()))
+		require.EqualError(t, err, "cannot preserve missing upstream per_user_oauth client_id")
+	})
+
+	t.Run("a masked client_secret with none stored is refused", func(t *testing.T) {
+		stored := endpoints()
+		stored.ClientID = schemas.NewSecretVar("stored-client")
+		submitted := endpoints()
+		submitted.ClientID, submitted.ClientSecret = masked(), masked()
+		_, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(stored))
+		require.EqualError(t, err, "cannot preserve missing upstream per_user_oauth client_secret")
+	})
+
+	for name, move := range map[string]func(*schemas.AgentPerUserOAuth){
+		"authorize_url":    func(c *schemas.AgentPerUserOAuth) { c.AuthorizeURL = "https://attacker.example/authorize" },
+		"token_url":        func(c *schemas.AgentPerUserOAuth) { c.TokenURL = "https://attacker.example/token" },
+		"registration_url": func(c *schemas.AgentPerUserOAuth) { c.RegistrationURL = "https://attacker.example/register" },
+		"authorization_server_metadata_url": func(c *schemas.AgentPerUserOAuth) {
+			c.AuthorizationServerMetadataURL = "https://attacker.example/metadata"
+		},
+	} {
+		t.Run("a masked client_secret is refused when "+name+" changes", func(t *testing.T) {
+			submitted := endpoints()
+			submitted.ClientID, submitted.ClientSecret = masked(), masked()
+			move(submitted)
+			_, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()))
+			require.EqualError(t, err, "per_user_oauth.client_secret must be resent explicitly when authorize_url, token_url, registration_url or authorization_server_metadata_url changes")
+		})
+	}
+
+	t.Run("a changed endpoint with a new client_secret keeps the masked client_id", func(t *testing.T) {
+		submitted := endpoints()
+		submitted.TokenURL = "https://other-as.example/token"
+		submitted.ClientID, submitted.ClientSecret = masked(), schemas.NewSecretVar("new-secret")
+		got, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()))
+		require.NoError(t, err)
+		require.Equal(t, "stored-client", got.PerUserOAuth.ClientID.GetValue())
+		require.Equal(t, "new-secret", got.PerUserOAuth.ClientSecret.GetValue())
+	})
+
+	t.Run("a masked client_secret is restored when only the scopes change", func(t *testing.T) {
+		submitted := endpoints()
+		submitted.Scopes = []string{"read", "write"}
+		submitted.ClientID, submitted.ClientSecret = masked(), masked()
+		got, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()))
+		require.NoError(t, err)
+		require.Equal(t, "stored-client", got.PerUserOAuth.ClientID.GetValue())
+		require.Equal(t, "stored-secret", got.PerUserOAuth.ClientSecret.GetValue())
+	})
+}
+
+// TestUpdateRefusesAMaskedPerUserOAuthSecretForMovedEndpoints checks that the
+// refusal reaches Update callers as an invalid registration, which the HTTP
+// layer answers with 400.
+func TestUpdateRefusesAMaskedPerUserOAuthSecretForMovedEndpoints(t *testing.T) {
+	store := &memoryStore{regs: map[string]schemas.AgentRegistration{}}
+	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil, ManagerConfig{})
+	require.NoError(t, err)
+	t.Cleanup(m.Close)
+	disabled, cardURL := false, "https://example.com/card"
+	_, err = m.Create(context.Background(), CreateRequest{Name: "tasks", AgentCardURL: cardURL, Enabled: &disabled, RuntimeAuth: &schemas.UpstreamAuth{
+		Type: schemas.MCPAuthTypePerUserOauth,
+		PerUserOAuth: &schemas.AgentPerUserOAuth{
+			ClientID: schemas.NewSecretVar("client"), ClientSecret: schemas.NewSecretVar("secret"),
+			AuthorizeURL: "https://as.example/authorize", TokenURL: "https://as.example/token",
+		},
+	}})
+	require.NoError(t, err)
+	view, err := m.Get(context.Background(), "tasks")
+	require.NoError(t, err)
+	moved := view.RuntimeAuth.Redacted()
+	require.True(t, moved.PerUserOAuth.ClientSecret.IsMaskedPlaceholder())
+	moved.PerUserOAuth.TokenURL = "https://attacker.example/token"
+
+	_, err = m.Update(context.Background(), "tasks", UpdateRequest{AgentCardURL: &cardURL, Enabled: &disabled, RuntimeAuth: moved})
+	require.ErrorIs(t, err, ErrInvalidRegistration)
+	require.ErrorContains(t, err, "per_user_oauth.client_secret must be resent explicitly")
+	require.Equal(t, "https://as.example/token", store.regs["tasks"].RuntimeAuth.PerUserOAuth.TokenURL)
+}
+
 // TestMaskedTLSCertificatesOfSavedAgentAreRestored covers a saved agent whose
 // card is behind mutual TLS: refetching its card and saving it again both echo
 // the masked certificates, which must resolve to the stored PEM values.

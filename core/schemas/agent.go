@@ -96,6 +96,26 @@ func (c *AgentPerUserOAuth) DiffersFrom(other *AgentPerUserOAuth) bool {
 		c.AuthorizationServerMetadataURL != other.AuthorizationServerMetadataURL
 }
 
+// CredentialResendError refuses an update to stored that changes where the
+// client secret is sent (authorize_url, token_url, registration_url or
+// authorization_server_metadata_url, compared as DiffersFrom compares them)
+// while keeping the stored client_secret through a masked placeholder: the
+// stored secret was never paired with the new endpoints. A masked client_id is
+// not refused, since a client ID is not a secret. It returns nil for a nil c.
+func (c *AgentPerUserOAuth) CredentialResendError(stored *AgentPerUserOAuth) error {
+	if c == nil || !c.ClientSecret.IsMaskedPlaceholder() {
+		return nil
+	}
+	if stored == nil {
+		stored = &AgentPerUserOAuth{}
+	}
+	if c.AuthorizeURL != stored.AuthorizeURL || c.TokenURL != stored.TokenURL || c.RegistrationURL != stored.RegistrationURL ||
+		c.AuthorizationServerMetadataURL != stored.AuthorizationServerMetadataURL {
+		return errors.New("per_user_oauth.client_secret must be resent explicitly when authorize_url, token_url, registration_url or authorization_server_metadata_url changes")
+	}
+	return nil
+}
+
 // sameScopes reports whether a and b request the same scopes in any order.
 func sameScopes(a, b []string) bool {
 	if len(a) != len(b) {
