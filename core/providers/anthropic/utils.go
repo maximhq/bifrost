@@ -2779,6 +2779,8 @@ func addMissingBetaHeadersToContext(ctx *schemas.BifrostContext, req *AnthropicM
 	headers := []string{}
 	if len(req.Safeguards) > 0 && (!hasProvider || (features.Safeguards && caps.SupportsSafeguards(DefaultSupportsSafeguards(provider, caps.Model())))) {
 		headers = appendUniqueHeader(headers, AnthropicDangerousToolUseBetaHeader)
+		// The body going upstream carries safeguards; the log row records it.
+		ctx.SetValue(schemas.BifrostContextKeySafeguardsSent, true)
 	}
 	hasCachingScope := false
 	besideToolset := false

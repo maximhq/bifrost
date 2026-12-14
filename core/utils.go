@@ -474,6 +474,8 @@ func clearCtxForFallback(ctx *schemas.BifrostContext) {
 	ctx.ClearValue(schemas.BifrostContextKeyProviderResponseHeaders)
 	// Tools a provider dropped belong to the attempt that dropped them.
 	ctx.ClearValue(schemas.BifrostContextKeyDroppedUnsupportedTools)
+	// Whether safeguards went upstream belongs to the attempt that sent them.
+	ctx.ClearValue(schemas.BifrostContextKeySafeguardsSent)
 	// The Bedrock InvokeModel stream path installs an AWS event-stream reader
 	// here; a fallback to a plain-SSE provider on the same context must not
 	// inherit it. Cleared here, not when the invoke method returns, because the

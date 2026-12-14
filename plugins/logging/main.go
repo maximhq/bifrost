@@ -2382,6 +2382,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			if hasComplexityScore {
 				entry.ComplexityScore = &complexityScore
 			}
+			entry.SafeguardsParsed = addSafeguardPresence(nil, ctx, false)
 			applyModelRoutingFields(ctx, entry)
 			entry.ErrorDetailsParsed = sanitizeErrorForLogging(bifrostErr, contentLoggingEnabled, shouldStoreRaw)
 			entry.GuardrailDebugParsed = guardrailMetadata
@@ -2430,6 +2431,9 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	// is fast (mutex + append). Only final chunks, errors, and non-streaming
 	// responses need a DB write.
 	if bifrost.IsStreamRequestType(requestType) && requestType != schemas.RealtimeRequest && !isFinalChunk && result != nil && bifrostErr == nil {
+		if len(safeguardResultsOf(result)) > 0 {
+			pending.SafeguardResultsReceived.Store(true)
+		}
 		if tracer != nil && traceID != "" {
 			tracer.ProcessStreamingChunk(ctx, traceID, false, result, bifrostErr)
 		}
@@ -2576,6 +2580,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			entry.SafeguardsParsed.Outcome = "unavailable"
 		}
 	}
+	entry.SafeguardsParsed = addSafeguardPresence(entry.SafeguardsParsed, ctx, pending.SafeguardResultsReceived.Load() || len(safeguardResultsOf(result)) > 0)
 	entry.MetadataParsed = mergeRealtimeMetadata(entry.MetadataParsed, ctx)
 	entry.MetadataParsed = mergeLoadBalancerMetadata(entry.MetadataParsed, ctx)
 	// Merged again here, not only in PreLLMHook: on the passthrough path governance stamps the key
@@ -4216,21 +4221,41 @@ func largePayloadRequestThreshold(ctx *schemas.BifrostContext) int64 {
 	return reqThreshold
 }
 
-// nativeSafeguardOutcome records only the verdict category, including when content logging is disabled.
-func nativeSafeguardOutcomes(result *schemas.BifrostResponse) (map[string]string, bool) {
-	if result == nil {
-		return nil, false
+// addSafeguardPresence records whether this attempt sent safeguards to the provider and
+// whether the provider's response carried safeguard_results. With neither, safeguards is returned unchanged.
+func addSafeguardPresence(safeguards *logstore.LogSafeguards, ctx *schemas.BifrostContext, resultsReceived bool) *logstore.LogSafeguards {
+	sent, _ := ctx.Value(schemas.BifrostContextKeySafeguardsSent).(bool)
+	if !sent && !resultsReceived {
+		return safeguards
 	}
-	var raw json.RawMessage
-	if r := result.ResponsesResponse; r != nil {
-		raw = r.SafeguardResults
+	if safeguards == nil {
+		safeguards = &logstore.LogSafeguards{}
+	}
+	safeguards.Sent = sent
+	safeguards.ResultsReceived = resultsReceived
+	return safeguards
+}
+
+// safeguardResultsOf returns the safeguard_results the provider's response or stream event carried.
+func safeguardResultsOf(result *schemas.BifrostResponse) json.RawMessage {
+	if result == nil {
+		return nil
 	}
 	if r := result.ResponsesStreamResponse; r != nil {
-		raw = r.SafeguardResults
-		if len(raw) == 0 && r.Response != nil {
-			raw = r.Response.SafeguardResults
+		if len(r.SafeguardResults) == 0 && r.Response != nil {
+			return r.Response.SafeguardResults
 		}
+		return r.SafeguardResults
 	}
+	if r := result.ResponsesResponse; r != nil {
+		return r.SafeguardResults
+	}
+	return nil
+}
+
+// nativeSafeguardOutcome records only the verdict category, including when content logging is disabled.
+func nativeSafeguardOutcomes(result *schemas.BifrostResponse) (map[string]string, bool) {
+	raw := safeguardResultsOf(result)
 	if len(raw) == 0 {
 		return nil, false
 	}

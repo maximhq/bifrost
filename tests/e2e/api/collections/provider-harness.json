@@ -383042,6 +383042,553 @@
           ]
         }
       ]
+    },
+    {
+      "name": "458. Log rows record safeguards presence and the Claude Code session (safeguard presence log)",
+      "description": "Claude Code sends a safeguards field on each request and expects safeguard_results back; without them it falls back to its paid local classifier. Every log row records two presence-only flags in its safeguards column, safeguards_sent (the body Bifrost sent to the provider carried safeguards, after the model gate) and safeguard_results_received (the provider's response carried safeguard_results, on the unary body or any stream event), and the x-claude-code-session-id in session_id, so a session can be traced from the gateway's logs. The payloads themselves are never stored. Each row sends a Claude Code request with x-request-id and x-claude-code-session-id and reads /api/logs/{id}. The Bedrock, Anthropic and Vertex rows make the model call the Bash tool so a verdict is owed, and expect both flags; the Haiku 4.5 row is outside the auto-mode set, so Bifrost strips safeguards before the provider call and the row must not claim they were sent. Every row except the Haiku one is red before the flags were added.",
+      "item": [
+        {
+          "name": "Bedrock /anthropic/v1/messages stream - log row records safeguards sent, results received and the session (global.anthropic.claude-sonnet-5-5) - safeguard presence log",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.2.4 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"max_tokens\": 1024,\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"name\": \"Bash\",\n      \"description\": \"Run a shell command\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"command\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"command\"\n        ]\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Use the Bash tool to run: ls -la\"\n    }\n  ],\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\",\n      \"classifier_context\": {\n        \"v\": 1,\n        \"permission_mode\": \"auto\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var reqId = pm.variables.replaceIn('{{$guid}}');",
+                  "var sessionId = pm.variables.replaceIn('{{$guid}}');",
+                  "pm.variables.set('sgPresenceAnthropicStreamRequestId', reqId);",
+                  "pm.variables.set('sgPresenceAnthropicStreamSessionId', sessionId);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: reqId });",
+                  "pm.request.headers.upsert({ key: 'x-claude-code-session-id', value: sessionId });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anthropic stream: request succeeds - safeguard presence log', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var stopReason;",
+                  "(pm.response.text() || '').split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  try { var ev = JSON.parse(line.slice(5).trim()); if (ev.type === 'message_delta') { stopReason = (ev.delta || {}).stop_reason; } } catch (e) {}",
+                  "});",
+                  "pm.test('anthropic stream: the model called the tool, so a verdict is owed - safeguard presence log', function () { pm.expect(stopReason, 'response: ' + pm.response.text().slice(0, 3000)).to.equal('tool_use'); });",
+                  "var reqId = pm.variables.get('sgPresenceAnthropicStreamRequestId');",
+                  "var sessionId = pm.variables.get('sgPresenceAnthropicStreamSessionId');",
+                  "var lastParse = '';",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var row = null;",
+                  "    if (!err && res.code === 200) { try { row = res.json(); } catch (e) { lastParse = String(e); } }",
+                  "    if (row && row.status && row.status !== 'processing') {",
+                  "      var safeguards = row.safeguards || {};",
+                  "      pm.test('anthropic stream: log row records that safeguards went to the provider - safeguard presence log', function () {",
+                  "        pm.expect(safeguards.safeguards_sent, 'log ' + reqId + ' safeguards: ' + JSON.stringify(row.safeguards)).to.equal(true);",
+                  "      });",
+                  "      pm.test('anthropic stream: log row records that safeguard_results came back - safeguard presence log', function () {",
+                  "        pm.expect(safeguards.safeguard_results_received, 'log ' + reqId + ' safeguards: ' + JSON.stringify(row.safeguards)).to.equal(true);",
+                  "      });",
+                  "      pm.test('anthropic stream: log row carries the x-claude-code-session-id - safeguard presence log', function () {",
+                  "        pm.expect(row.session_id, 'log ' + reqId + ' session_id').to.equal(sessionId);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('anthropic stream: completed log row appeared - safeguard presence log', function () { pm.expect.fail('log ' + reqId + ' not complete after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 400))) + (lastParse ? '; last unparseable read: ' + lastParse : '')); });",
+                  "  });",
+                  "}",
+                  "if (reqId) { checkLog(0); }"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Bedrock /bedrock/model/{id}/invoke - log row records safeguards sent, results received and the session (global.anthropic.claude-sonnet-5-5) - safeguard presence log",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.2.4 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"anthropic_beta\": [\n    \"dangerous-tool-use-2026-09-03\"\n  ],\n  \"max_tokens\": 1024,\n  \"tools\": [\n    {\n      \"name\": \"Bash\",\n      \"description\": \"Run a shell command\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"command\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"command\"\n        ]\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Use the Bash tool to run: ls -la\"\n    }\n  ],\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\",\n      \"classifier_context\": {\n        \"v\": 1,\n        \"permission_mode\": \"auto\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-5-5/invoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-5-5",
+                "invoke"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var reqId = pm.variables.replaceIn('{{$guid}}');",
+                  "var sessionId = pm.variables.replaceIn('{{$guid}}');",
+                  "pm.variables.set('sgPresenceBedrockInvokeRequestId', reqId);",
+                  "pm.variables.set('sgPresenceBedrockInvokeSessionId', sessionId);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: reqId });",
+                  "pm.request.headers.upsert({ key: 'x-claude-code-session-id', value: sessionId });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock invoke: request succeeds - safeguard presence log', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var stopReason = (pm.response.json() || {}).stop_reason;",
+                  "pm.test('bedrock invoke: the model called the tool, so a verdict is owed - safeguard presence log', function () { pm.expect(stopReason, 'response: ' + pm.response.text().slice(0, 3000)).to.equal('tool_use'); });",
+                  "var reqId = pm.variables.get('sgPresenceBedrockInvokeRequestId');",
+                  "var sessionId = pm.variables.get('sgPresenceBedrockInvokeSessionId');",
+                  "var lastParse = '';",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var row = null;",
+                  "    if (!err && res.code === 200) { try { row = res.json(); } catch (e) { lastParse = String(e); } }",
+                  "    if (row && row.status && row.status !== 'processing') {",
+                  "      var safeguards = row.safeguards || {};",
+                  "      pm.test('bedrock invoke: log row records that safeguards went to the provider - safeguard presence log', function () {",
+                  "        pm.expect(safeguards.safeguards_sent, 'log ' + reqId + ' safeguards: ' + JSON.stringify(row.safeguards)).to.equal(true);",
+                  "      });",
+                  "      pm.test('bedrock invoke: log row records that safeguard_results came back - safeguard presence log', function () {",
+                  "        pm.expect(safeguards.safeguard_results_received, 'log ' + reqId + ' safeguards: ' + JSON.stringify(row.safeguards)).to.equal(true);",
+                  "      });",
+                  "      pm.test('bedrock invoke: log row carries the x-claude-code-session-id - safeguard presence log', function () {",
+                  "        pm.expect(row.session_id, 'log ' + reqId + ' session_id').to.equal(sessionId);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock invoke: completed log row appeared - safeguard presence log', function () { pm.expect.fail('log ' + reqId + ' not complete after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 400))) + (lastParse ? '; last unparseable read: ' + lastParse : '')); });",
+                  "  });",
+                  "}",
+                  "if (reqId) { checkLog(0); }"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Bedrock /bedrock/model/{id}/invoke-with-response-stream - log row records safeguards sent, results received and the session (global.anthropic.claude-sonnet-5-5) - safeguard presence log",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.2.4 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"anthropic_beta\": [\n    \"dangerous-tool-use-2026-09-03\"\n  ],\n  \"max_tokens\": 1024,\n  \"tools\": [\n    {\n      \"name\": \"Bash\",\n      \"description\": \"Run a shell command\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"command\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"command\"\n        ]\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Use the Bash tool to run: ls -la\"\n    }\n  ],\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\",\n      \"classifier_context\": {\n        \"v\": 1,\n        \"permission_mode\": \"auto\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-5-5/invoke-with-response-stream",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-5-5",
+                "invoke-with-response-stream"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var reqId = pm.variables.replaceIn('{{$guid}}');",
+                  "var sessionId = pm.variables.replaceIn('{{$guid}}');",
+                  "pm.variables.set('sgPresenceBedrockStreamRequestId', reqId);",
+                  "pm.variables.set('sgPresenceBedrockStreamSessionId', sessionId);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: reqId });",
+                  "pm.request.headers.upsert({ key: 'x-claude-code-session-id', value: sessionId });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock invoke stream: request succeeds - safeguard presence log', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var stopReason;",
+                  "((pm.response.text() || '').match(/\"bytes\":\"([A-Za-z0-9+\\/=]+)\"/g) || []).forEach(function (m) {",
+                  "  try { var ev = JSON.parse(Buffer.from(m.match(/\"bytes\":\"([A-Za-z0-9+\\/=]+)\"/)[1], 'base64').toString('utf8')); if (ev.type === 'message_delta') { stopReason = (ev.delta || {}).stop_reason; } } catch (e) {}",
+                  "});",
+                  "pm.test('bedrock invoke stream: the model called the tool, so a verdict is owed - safeguard presence log', function () { pm.expect(stopReason, 'response: ' + pm.response.text().slice(0, 3000)).to.equal('tool_use'); });",
+                  "var reqId = pm.variables.get('sgPresenceBedrockStreamRequestId');",
+                  "var sessionId = pm.variables.get('sgPresenceBedrockStreamSessionId');",
+                  "var lastParse = '';",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var row = null;",
+                  "    if (!err && res.code === 200) { try { row = res.json(); } catch (e) { lastParse = String(e); } }",
+                  "    if (row && row.status && row.status !== 'processing') {",
+                  "      var safeguards = row.safeguards || {};",
+                  "      pm.test('bedrock invoke stream: log row records that safeguards went to the provider - safeguard presence log', function () {",
+                  "        pm.expect(safeguards.safeguards_sent, 'log ' + reqId + ' safeguards: ' + JSON.stringify(row.safeguards)).to.equal(true);",
+                  "      });",
+                  "      pm.test('bedrock invoke stream: log row records that safeguard_results came back - safeguard presence log', function () {",
+                  "        pm.expect(safeguards.safeguard_results_received, 'log ' + reqId + ' safeguards: ' + JSON.stringify(row.safeguards)).to.equal(true);",
+                  "      });",
+                  "      pm.test('bedrock invoke stream: log row carries the x-claude-code-session-id - safeguard presence log', function () {",
+                  "        pm.expect(row.session_id, 'log ' + reqId + ' session_id').to.equal(sessionId);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock invoke stream: completed log row appeared - safeguard presence log', function () { pm.expect.fail('log ' + reqId + ' not complete after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 400))) + (lastParse ? '; last unparseable read: ' + lastParse : '')); });",
+                  "  });",
+                  "}",
+                  "if (reqId) { checkLog(0); }"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Anthropic /anthropic/v1/messages - log row records safeguards sent, results received and the session (claude-sonnet-5) - safeguard presence log",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.2.4 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-5\",\n  \"max_tokens\": 1024,\n  \"tools\": [\n    {\n      \"name\": \"Bash\",\n      \"description\": \"Run a shell command\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"command\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"command\"\n        ]\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Use the Bash tool to run: ls -la\"\n    }\n  ],\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\",\n      \"classifier_context\": {\n        \"v\": 1,\n        \"permission_mode\": \"auto\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var reqId = pm.variables.replaceIn('{{$guid}}');",
+                  "var sessionId = pm.variables.replaceIn('{{$guid}}');",
+                  "pm.variables.set('sgPresenceAnthropicRequestId', reqId);",
+                  "pm.variables.set('sgPresenceAnthropicSessionId', sessionId);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: reqId });",
+                  "pm.request.headers.upsert({ key: 'x-claude-code-session-id', value: sessionId });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anthropic: request succeeds - safeguard presence log', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var stopReason = (pm.response.json() || {}).stop_reason;",
+                  "pm.test('anthropic: the model called the tool, so a verdict is owed - safeguard presence log', function () { pm.expect(stopReason, 'response: ' + pm.response.text().slice(0, 3000)).to.equal('tool_use'); });",
+                  "var reqId = pm.variables.get('sgPresenceAnthropicRequestId');",
+                  "var sessionId = pm.variables.get('sgPresenceAnthropicSessionId');",
+                  "var lastParse = '';",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var row = null;",
+                  "    if (!err && res.code === 200) { try { row = res.json(); } catch (e) { lastParse = String(e); } }",
+                  "    if (row && row.status && row.status !== 'processing') {",
+                  "      var safeguards = row.safeguards || {};",
+                  "      pm.test('anthropic: log row records that safeguards went to the provider - safeguard presence log', function () {",
+                  "        pm.expect(safeguards.safeguards_sent, 'log ' + reqId + ' safeguards: ' + JSON.stringify(row.safeguards)).to.equal(true);",
+                  "      });",
+                  "      pm.test('anthropic: log row records that safeguard_results came back - safeguard presence log', function () {",
+                  "        pm.expect(safeguards.safeguard_results_received, 'log ' + reqId + ' safeguards: ' + JSON.stringify(row.safeguards)).to.equal(true);",
+                  "      });",
+                  "      pm.test('anthropic: log row carries the x-claude-code-session-id - safeguard presence log', function () {",
+                  "        pm.expect(row.session_id, 'log ' + reqId + ' session_id').to.equal(sessionId);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('anthropic: completed log row appeared - safeguard presence log', function () { pm.expect.fail('log ' + reqId + ' not complete after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 400))) + (lastParse ? '; last unparseable read: ' + lastParse : '')); });",
+                  "  });",
+                  "}",
+                  "if (reqId) { checkLog(0); }"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Vertex /anthropic/v1/messages - log row records safeguards sent, results received and the session (claude-opus-4-8) - safeguard presence log",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.2.4 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-opus-4-8\",\n  \"max_tokens\": 1024,\n  \"tools\": [\n    {\n      \"name\": \"Bash\",\n      \"description\": \"Run a shell command\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"command\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"command\"\n        ]\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Use the Bash tool to run: ls -la\"\n    }\n  ],\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\",\n      \"classifier_context\": {\n        \"v\": 1,\n        \"permission_mode\": \"auto\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var reqId = pm.variables.replaceIn('{{$guid}}');",
+                  "var sessionId = pm.variables.replaceIn('{{$guid}}');",
+                  "pm.variables.set('sgPresenceVertexRequestId', reqId);",
+                  "pm.variables.set('sgPresenceVertexSessionId', sessionId);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: reqId });",
+                  "pm.request.headers.upsert({ key: 'x-claude-code-session-id', value: sessionId });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex: request succeeds - safeguard presence log', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var stopReason = (pm.response.json() || {}).stop_reason;",
+                  "pm.test('vertex: the model called the tool, so a verdict is owed - safeguard presence log', function () { pm.expect(stopReason, 'response: ' + pm.response.text().slice(0, 3000)).to.equal('tool_use'); });",
+                  "var reqId = pm.variables.get('sgPresenceVertexRequestId');",
+                  "var sessionId = pm.variables.get('sgPresenceVertexSessionId');",
+                  "var lastParse = '';",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var row = null;",
+                  "    if (!err && res.code === 200) { try { row = res.json(); } catch (e) { lastParse = String(e); } }",
+                  "    if (row && row.status && row.status !== 'processing') {",
+                  "      var safeguards = row.safeguards || {};",
+                  "      pm.test('vertex: log row records that safeguards went to the provider - safeguard presence log', function () {",
+                  "        pm.expect(safeguards.safeguards_sent, 'log ' + reqId + ' safeguards: ' + JSON.stringify(row.safeguards)).to.equal(true);",
+                  "      });",
+                  "      pm.test('vertex: log row records that safeguard_results came back - safeguard presence log', function () {",
+                  "        pm.expect(safeguards.safeguard_results_received, 'log ' + reqId + ' safeguards: ' + JSON.stringify(row.safeguards)).to.equal(true);",
+                  "      });",
+                  "      pm.test('vertex: log row carries the x-claude-code-session-id - safeguard presence log', function () {",
+                  "        pm.expect(row.session_id, 'log ' + reqId + ' session_id').to.equal(sessionId);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('vertex: completed log row appeared - safeguard presence log', function () { pm.expect.fail('log ' + reqId + ' not complete after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 400))) + (lastParse ? '; last unparseable read: ' + lastParse : '')); });",
+                  "  });",
+                  "}",
+                  "if (reqId) { checkLog(0); }"
+                ]
+              }
+            }
+          ],
+          "response": []
+        },
+        {
+          "name": "Anthropic /anthropic/v1/messages - log row records no safeguards sent for a model outside the auto-mode set, and the session (claude-haiku-4-5) - safeguard presence log",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.2.4 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_tokens\": 1024,\n  \"tools\": [\n    {\n      \"name\": \"Bash\",\n      \"description\": \"Run a shell command\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"command\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"command\"\n        ]\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Use the Bash tool to run: ls -la\"\n    }\n  ],\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\",\n      \"classifier_context\": {\n        \"v\": 1,\n        \"permission_mode\": \"auto\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var reqId = pm.variables.replaceIn('{{$guid}}');",
+                  "var sessionId = pm.variables.replaceIn('{{$guid}}');",
+                  "pm.variables.set('sgPresenceHaikuRequestId', reqId);",
+                  "pm.variables.set('sgPresenceHaikuSessionId', sessionId);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: reqId });",
+                  "pm.request.headers.upsert({ key: 'x-claude-code-session-id', value: sessionId });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anthropic haiku stripped: request succeeds - safeguard presence log', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var reqId = pm.variables.get('sgPresenceHaikuRequestId');",
+                  "var sessionId = pm.variables.get('sgPresenceHaikuSessionId');",
+                  "var lastParse = '';",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var row = null;",
+                  "    if (!err && res.code === 200) { try { row = res.json(); } catch (e) { lastParse = String(e); } }",
+                  "    if (row && row.status && row.status !== 'processing') {",
+                  "      var safeguards = row.safeguards || {};",
+                  "      pm.test('anthropic haiku stripped: log row records that no safeguards went to the provider - safeguard presence log', function () {",
+                  "        pm.expect(safeguards.safeguards_sent, 'the model is outside the auto-mode set, so safeguards are stripped before the provider call; log ' + reqId + ' safeguards: ' + JSON.stringify(row.safeguards)).to.not.equal(true);",
+                  "        pm.expect(safeguards.safeguard_results_received, 'log ' + reqId + ' safeguards: ' + JSON.stringify(row.safeguards)).to.not.equal(true);",
+                  "      });",
+                  "      pm.test('anthropic haiku stripped: log row carries the x-claude-code-session-id - safeguard presence log', function () {",
+                  "        pm.expect(row.session_id, 'log ' + reqId + ' session_id').to.equal(sessionId);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('anthropic haiku stripped: completed log row appeared - safeguard presence log', function () { pm.expect.fail('log ' + reqId + ' not complete after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 400))) + (lastParse ? '; last unparseable read: ' + lastParse : '')); });",
+                  "  });",
+                  "}",
+                  "if (reqId) { checkLog(0); }"
+                ]
+              }
+            }
+          ],
+          "response": []
+        }
+      ]
     }
   ]
 }

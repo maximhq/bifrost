@@ -773,6 +773,8 @@ export interface LogSafeguards {
 	stage?: number; // 1 classifier, 2 reviewer; set on classifier rows only
 	outcome?: SafeguardVerdict;
 	tool_uses?: Record<string, SafeguardVerdict>; // Tool use ID -> verdict
+	safeguards_sent?: boolean; // The request sent to the provider carried safeguards
+	safeguard_results_received?: boolean; // The provider's response carried safeguard_results
 }
 
 export interface LogEntry {
