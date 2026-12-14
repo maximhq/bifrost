@@ -1,4 +1,5 @@
 import http from "node:http";
+import { isDeepStrictEqual } from "node:util";
 
 const port = Number(process.env.PROVIDER_ERROR_FIXTURE_PORT || "8791");
 
@@ -296,11 +297,34 @@ const server = http.createServer((req, res) => {
 		}
 		// A live model cannot reliably be prompted to return refusal fragments.
 		if (parsed.stream === true && path === "/v1/chat/completions" && model === "upstream-refusal") {
-			const choices = [
-				{ delta: { role: "assistant", refusal: "Not" }, finish_reason: null },
-				{ delta: { refusal: " available." }, finish_reason: null },
-				{ delta: {}, finish_reason: "stop" },
-			];
+			const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+			const prompt = messages.at(-1)?.content;
+			let choices;
+			if (prompt === "continue replay fixture") {
+				const refusal = [{ type: "refusal", refusal: "Not available." }];
+				const mixed = [{ type: "text", text: "A" }, { type: "refusal", refusal: "不能" }, { type: "text", text: "B" }];
+				if (messages[0]?.role !== "assistant" || !isDeepStrictEqual(messages[0].content, refusal) ||
+					messages[2]?.role !== "assistant" || !isDeepStrictEqual(messages[2].content, mixed)) {
+					return send(422, {}, errorBody("assistant history changed", "invalid_request_error", "invalid_history"));
+				}
+				choices = [
+					{ delta: { role: "assistant", content: "replay-ok" }, finish_reason: null },
+					{ delta: {}, finish_reason: "stop" },
+				];
+			} else if (prompt === "refusal before truncated tool fixture") {
+				const call = { index: 0, id: "call_1", type: "function", function: { name: "run", arguments: "{" } };
+				choices = [
+					{ delta: { role: "assistant", refusal: "Not available." }, finish_reason: null },
+					{ delta: { tool_calls: [call] }, finish_reason: null },
+					{ delta: {}, finish_reason: "length" },
+				];
+			} else {
+				choices = [
+					{ delta: { role: "assistant", refusal: "Not" }, finish_reason: null },
+					{ delta: { refusal: " available." }, finish_reason: null },
+					{ delta: {}, finish_reason: "stop" },
+				];
+			}
 			res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
 			for (const choice of choices) {
 				const chunk = { id: "chatcmpl-refusal", object: "chat.completion.chunk", created: 1, model, choices: [{ index: 0, ...choice }] };

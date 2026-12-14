@@ -891,6 +891,30 @@ func TestToBifrostResponsesStreamResponse_RefusalWithText(t *testing.T) {
 	}
 }
 
+func TestToBifrostResponsesStreamResponse_RefusalBeforeTruncatedTool(t *testing.T) {
+	state := AcquireChatToResponsesStreamState()
+	defer ReleaseChatToResponsesStreamState(state)
+	convertChatChunk(t, state, `{"choices":[{"delta":{"refusal":"Not available."}}]}`)
+	events := convertChatChunk(t, state, `{"choices":[{"delta":{"tool_calls":[{"id":"call","index":0,"function":{"name":"run","arguments":"{"}}]}}]}`)
+	var closed *ResponsesMessage
+	for _, event := range events {
+		if event.Type == ResponsesStreamResponseTypeOutputItemDone {
+			closed = event.Item
+		}
+	}
+	require.NotNil(t, closed)
+	require.Equal(t, Ptr("completed"), closed.Status)
+
+	events = convertChatChunk(t, state, `{"choices":[{"delta":null,"finish_reason":"length"}]}`)
+	require.NotEmpty(t, events)
+	last := events[len(events)-1]
+	require.Equal(t, ResponsesStreamResponseTypeIncomplete, last.Type)
+	require.Equal(t, Ptr("incomplete"), last.Response.Status)
+	require.Len(t, last.Response.Output, 2)
+	require.Equal(t, Ptr("incomplete"), last.Response.Output[1].Status)
+	require.Equal(t, *closed, last.Response.Output[0])
+}
+
 // TestToBifrostResponsesStreamResponse_RefusalAfterTool checks the message slot and the next stream.
 func TestToBifrostResponsesStreamResponse_RefusalAfterTool(t *testing.T) {
 	for _, reasoning := range []bool{false, true} {
@@ -2923,6 +2947,18 @@ func TestChatToResponsesKeepsPromptCacheBreakpoint(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkToChatMessagesReplayedRefusal(b *testing.B) {
+	var input []ResponsesMessage
+	require.NoError(b, Unmarshal([]byte(`[
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"A"},{"type":"refusal","refusal":"Not available."}]},
+		{"role":"user","content":"continue"}
+	]`), &input))
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = ToChatMessages(input, nil)
 	}
 }
 

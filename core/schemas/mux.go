@@ -1146,6 +1146,9 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 					}
 
 					// Convert specific block types
+					if block.ResponsesOutputMessageContentRefusal != nil && block.Type == ResponsesOutputMessageContentTypeRefusal {
+						chatBlocks[i].Refusal = &block.Refusal
+					}
 					if block.ResponsesInputMessageContentBlockImage != nil {
 						chatBlocks[i].ImageURLStruct = &ChatInputImage{
 							Detail: block.ResponsesInputMessageContentBlockImage.Detail,
@@ -1990,6 +1993,7 @@ type ChatToResponsesStreamState struct {
 	TextItemHasContent    bool                // Whether text item has received any content deltas
 	TextBuffer            strings.Builder     // Accumulated text deltas for output_text.done/content_part.done
 	messageItemID         string              // Kept separate from user-provided tool call IDs
+	closedMessageStatus   string              // A later tool can be truncated after the message completed
 	refusalBuffer         strings.Builder     // Refusal fragments belong to their own message part
 	refusalFirst          bool                // Content indexes follow the order parts first appear
 	TextOutputIndex       int                 // Output index assigned to the text/message item
@@ -2069,6 +2073,7 @@ func AcquireChatToResponsesStreamState() *ChatToResponsesStreamState {
 	state.TextItemHasContent = false
 	state.TextBuffer = strings.Builder{}
 	state.messageItemID = ""
+	state.closedMessageStatus = ""
 	state.refusalBuffer.Reset()
 	state.refusalFirst = false
 	state.TextOutputIndex = 0
@@ -2114,6 +2119,7 @@ func ReleaseChatToResponsesStreamState(state *ChatToResponsesStreamState) {
 		state.TextItemHasContent = false
 		state.TextBuffer = strings.Builder{}
 		state.messageItemID = ""
+		state.closedMessageStatus = ""
 		state.refusalBuffer.Reset()
 		state.refusalFirst = false
 		state.TextOutputIndex = 0
@@ -2417,6 +2423,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		})
 		state.SequenceNumber++
 		state.TextItemClosed = true
+		state.closedMessageStatus = status
 	}
 
 	if len(delta.ToolCalls) > 0 {
@@ -2662,7 +2669,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		}
 		if state.TextItemAdded {
 			// A message can start after a tool; use its streaming index in the snapshot too.
-			allOutput = slices.Insert(allOutput, min(state.TextOutputIndex, len(allOutput)), state.messageOutput(terminalStatus))
+			allOutput = slices.Insert(allOutput, min(state.TextOutputIndex, len(allOutput)), state.messageOutput(state.closedMessageStatus))
 		}
 
 		if len(allOutput) > 0 {
