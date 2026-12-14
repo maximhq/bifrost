@@ -56,6 +56,13 @@ type SpeechSessionProvider interface {
 // SpeechSessionDialer opens one upstream WebSocket connection for a speech session.
 type SpeechSessionDialer func(ctx *BifrostContext, url string, headers map[string]string) (RealtimeUpstream, *BifrostError)
 
+// SpeechSessionInputMeter reports billable characters for sessions that buffer text before
+// submitting it to synthesis. The count remains available after Close and is safe to read
+// while the session is running. Other sessions use the text accepted by SendText.
+type SpeechSessionInputMeter interface {
+	SubmittedCharacters() int
+}
+
 // SpeechSession is an open incremental synthesis connection. Its text methods are called from one
 // goroutine at a time and Events is read by another.
 //

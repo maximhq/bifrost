@@ -67,7 +67,7 @@ boot_clean_bifrost_once() {
   "logs_store": { "enabled": true, "type": "sqlite", "config": { "path": "$CLEAN_BIFROST_DIR/logs.db" } }
 }
 EOF
-    "$binary" --app-dir "$CLEAN_BIFROST_DIR" --port "$port" --log-level info > "$CLEAN_BIFROST_DIR/server.log" 2>&1 &
+    "$binary" --host 127.0.0.1 --app-dir "$CLEAN_BIFROST_DIR" --port "$port" --log-level info > "$CLEAN_BIFROST_DIR/server.log" 2>&1 &
     CLEAN_BIFROST_PID=$!
     until grep -q "successfully started bifrost" "$CLEAN_BIFROST_DIR/server.log" 2>/dev/null; do
         if ! kill -0 "$CLEAN_BIFROST_PID" 2>/dev/null; then

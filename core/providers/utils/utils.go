@@ -1145,12 +1145,30 @@ func EnvProxyFunc() func(*http.Request) (*url.URL, error) {
 // client that's built once and reused silently), this returns an error directly: callers resolve proxy
 // configuration fresh on every dial, so a returned error surfaces immediately instead of on first use.
 func ConfigureWebSocketProxy(dialer *ws.Dialer, proxyConfig *schemas.ProxyConfig) (*ws.Dialer, error) {
+	return ConfigureWebSocketDialer(dialer, proxyConfig, nil, nil)
+}
+
+// ConfigureWebSocketDialer applies provider TLS and address checks to direct
+// connections, including when the proxy selector bypasses the proxy. The
+// proxy's own TLS configuration is independent of the target's trust roots.
+func ConfigureWebSocketDialer(dialer *ws.Dialer, proxyConfig *schemas.ProxyConfig, config *schemas.NetworkConfig, logger schemas.Logger) (*ws.Dialer, error) {
 	proxy, tlsConfig, hopTLS, err := NetHTTPProxyWithHopTLS(proxyConfig)
 	if err != nil {
 		return nil, err
 	}
 	if tlsConfig != nil {
 		dialer.TLSClientConfig = tlsConfig
+	}
+	direct := (&net.Dialer{}).DialContext
+	if config != nil {
+		dialer.TLSClientConfig, err = networkTLSConfig(dialer.TLSClientConfig, *config, logger)
+		if err != nil {
+			return nil, err
+		}
+		transport := &http.Transport{}
+		ConfigureNetHTTPDialer(transport, config.AllowPrivateNetwork)
+		direct = transport.DialContext
+		dialer.NetDialContext = direct
 	}
 	if proxy == nil {
 		return dialer, nil
@@ -1162,10 +1180,10 @@ func ConfigureWebSocketProxy(dialer *ws.Dialer, proxyConfig *schemas.ProxyConfig
 	// the proxy is chosen by is still the request's.
 	dialer.Proxy = nil
 	dialer.NetDialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
-		return dialWebSocketUpstream(ctx, proxy, "http", addr, hopTLS)
+		return dialWebSocketUpstream(ctx, proxy, "http", addr, hopTLS, direct)
 	}
 	dialer.NetDialTLSContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
-		conn, err := dialWebSocketUpstream(ctx, proxy, "https", addr, hopTLS)
+		conn, err := dialWebSocketUpstream(ctx, proxy, "https", addr, hopTLS, direct)
 		if err != nil {
 			return nil, err
 		}
@@ -1196,13 +1214,13 @@ func DialHTTPSProxyWithHopTLS(transport *http.Transport, hopTLS *tls.Config) {
 
 // dialWebSocketUpstream opens the TCP stream to a WebSocket upstream: through the proxy
 // that proxy picks for scheme://addr, or directly when it picks none.
-func dialWebSocketUpstream(ctx context.Context, proxy func(*http.Request) (*url.URL, error), scheme, addr string, proxyTLS *tls.Config) (net.Conn, error) {
+func dialWebSocketUpstream(ctx context.Context, proxy func(*http.Request) (*url.URL, error), scheme, addr string, proxyTLS *tls.Config, direct func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
 	proxyURL, err := proxy(&http.Request{URL: &url.URL{Scheme: scheme, Host: addr}})
 	if err != nil {
 		return nil, err
 	}
 	if proxyURL == nil {
-		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		return direct(ctx, "tcp", addr)
 	}
 	return network.DialViaProxyTLS(ctx, proxyURL, addr, proxyTLS)
 }

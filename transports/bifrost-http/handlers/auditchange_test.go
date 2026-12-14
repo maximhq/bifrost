@@ -1545,11 +1545,18 @@ func TestCommitPoint_ProviderCreateRollback(t *testing.T) {
 			if _, kept := stored["audit-openai"]; kept != tc.failDelete {
 				t.Fatalf("stored provider kept=%v, want %v", kept, tc.failDelete)
 			}
-			changes := liveAuditChanges(ctx)
-			requireRecordedOrNone(t, changes, tc.wantRecorded, "provider.created")
-			if tc.wantRecorded {
-				requireNoSecret(t, changes[0], commitPointProxySecret)
+			var response schemas.BifrostError
+			require.NoError(t, json.Unmarshal(ctx.Response.Body(), &response))
+			require.NotNil(t, response.Error)
+			if tc.failDelete {
+				require.Equal(t, new(SavedNotAppliedCode), response.Error.Code)
+			} else {
+				require.Nil(t, response.Error.Code)
 			}
+			change := requireSingleAuditChange(t, ctx, "provider.created")
+			require.Equal(t, !tc.wantRecorded, change.Discarded)
+			requireNoSecret(t, change, commitPointProxySecret)
+			requireRecordedOrNone(t, liveAuditChanges(ctx), tc.wantRecorded, "provider.created")
 		})
 	}
 }

@@ -1,3 +1,4 @@
+- [feat]: make Gnani AI available in gateway configuration and the dashboard [@ANAMASGARD](https://github.com/ANAMASGARD)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security
