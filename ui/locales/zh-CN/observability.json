@@ -1508,6 +1508,7 @@
 			"perUserOAuthClientIdPlaceholder": "留空以让 Bifrost 自行注册",
 			"perUserOAuthClientIdHelp": "仅适用于在授权服务器上手动注册的客户端。",
 			"perUserOAuthClientIdRequired": "请输入与此客户端密钥对应的客户端 ID",
+			"perUserOAuthClientSecretResend": "请重新输入客户端密钥：元数据、授权、令牌或注册 URL 已更改，因此已保存的密钥不会发送到新的端点",
 			"perUserOAuthReregister": "重新注册 OAuth 客户端",
 			"perUserOAuthReregisterHelp": "在网关的外部 URL 或授权服务器变更后使用。所有调用方都需要重新登录。如果是手动输入的客户端，还需在授权服务器上更新其重定向 URI。",
 			"perUserOAuthReregisterAction": "重新注册",

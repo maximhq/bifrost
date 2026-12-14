@@ -596,6 +596,29 @@ export function clientCredentialsResendRequired(
 	return undefined;
 }
 
+// The per_user_oauth fields perUserOAuthSecretResendRequired compares.
+interface PerUserOAuthTarget {
+	authorization_server_metadata_url?: string;
+	authorize_url?: string;
+	token_url?: string;
+	registration_url?: string;
+	client_secret?: { value?: string; ref?: string; type?: string };
+}
+
+// perUserOAuthSecretResendRequired mirrors the server's rule for a per_user_oauth block: an edit
+// that changes the metadata, authorize, token or registration URL must carry a saved literal client
+// secret again rather than its mask, since the saved secret was never sent to the new endpoints.
+export function perUserOAuthSecretResendRequired(saved: PerUserOAuthTarget | undefined, edited: PerUserOAuthTarget | undefined): boolean {
+	if (!saved || !edited || !isSavedLiteral(edited.client_secret)) return false;
+	const same = (a?: string, b?: string) => (a ?? "").trim() === (b ?? "").trim();
+	return (
+		!same(saved.authorization_server_metadata_url, edited.authorization_server_metadata_url) ||
+		!same(saved.authorize_url, edited.authorize_url) ||
+		!same(saved.token_url, edited.token_url) ||
+		!same(saved.registration_url, edited.registration_url)
+	);
+}
+
 // oauthKeyConfigComplete reports whether the block carries a usable credential for its grant.
 // It is the check the outer key schema uses to decide whether an empty key value is fine.
 export const oauthKeyConfigComplete = (data: Record<string, unknown> | undefined): boolean => {

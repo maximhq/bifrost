@@ -102,6 +102,27 @@ describe("authForRequirement", () => {
 		expect(second.scopesText).toBe("");
 	});
 
+	it("clears a saved client secret when the card moves the endpoints, so it is entered again", () => {
+		const saved = {
+			client_id: { value: "agent-app", ref: "" },
+			client_secret: { value: "<redacted>", ref: "" },
+			authorize_url: "https://as-a.example/authorize",
+			token_url: "https://as-a.example/token",
+		};
+		const moved = seededPerUserOAuth(agentPerUserOAuthFormValues(saved), {
+			authorize_url: "https://as-b.example/authorize",
+			token_url: "https://as-b.example/token",
+		});
+		expect(moved.values.per_user_oauth.client_id).toEqual({ value: "agent-app", ref: "" });
+		expect(moved.values.per_user_oauth.client_secret?.value ?? "").toBe("");
+
+		const same = seededPerUserOAuth(agentPerUserOAuthFormValues(saved), {
+			authorize_url: "https://as-a.example/authorize",
+			token_url: "https://as-a.example/token",
+		});
+		expect(same.values.per_user_oauth.client_secret).toEqual({ value: "<redacted>", ref: "" });
+	});
+
 	it("serves a client-credentials scheme with Bifrost's own client", () => {
 		const auth = authForRequirement(
 			inspected({ name: "service", type: "oauth2", flow: "client_credentials", token_url: "https://as.example/token", scopes: ["a"] }),

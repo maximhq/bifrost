@@ -203,7 +203,7 @@ export function ConnectionsTable({
 						</AlertDialogDescription>
 					</AlertDialogHeader>
 					<AlertDialogFooter>
-						<AlertDialogCancel>{t("labels.cancel")}</AlertDialogCancel>
+						<AlertDialogCancel data-testid="agent-connections-revoke-cancel">{t("labels.cancel")}</AlertDialogCancel>
 						<AlertDialogAction
 							disabled={isRevoking}
 							onClick={(event) => {

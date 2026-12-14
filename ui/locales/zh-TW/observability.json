@@ -1539,6 +1539,7 @@
 			"perUserOAuthClientIdPlaceholder": "留空以讓 Bifrost 自行註冊",
 			"perUserOAuthClientIdHelp": "僅適用於在授權伺服器上手動註冊的用戶端。",
 			"perUserOAuthClientIdRequired": "請輸入與此用戶端密鑰對應的用戶端 ID",
+			"perUserOAuthClientSecretResend": "請重新輸入用戶端密鑰：中繼資料、授權、權杖或註冊 URL 已變更，因此已儲存的密鑰不會傳送到新的端點",
 			"perUserOAuthReregister": "重新註冊 OAuth 用戶端",
 			"perUserOAuthReregisterHelp": "在網關的外部 URL 或授權伺服器變更後使用。所有呼叫端都需要重新登入。如果是手動輸入的用戶端，也需在授權伺服器上更新其重新導向 URI。",
 			"perUserOAuthReregisterAction": "重新註冊",

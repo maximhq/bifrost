@@ -1507,6 +1507,7 @@
 			"perUserOAuthClientIdPlaceholder": "空のままにすると Bifrost が自己登録します",
 			"perUserOAuthClientIdHelp": "認可サーバーで手動登録したクライアントの場合のみ。",
 			"perUserOAuthClientIdRequired": "このクライアントシークレットに対応するクライアントIDを入力してください",
+			"perUserOAuthClientSecretResend": "クライアントシークレットを再入力してください。メタデータ、認可、トークン、または登録の URL が変更されたため、保存済みのシークレットは新しいエンドポイントに送信されません",
 			"perUserOAuthReregister": "OAuth クライアントを再登録",
 			"perUserOAuthReregisterHelp": "ゲートウェイの外部 URL または認可サーバーが変わった後に使用します。すべての呼び出し元が再度サインインします。入力したクライアントの場合は、認可サーバーでリダイレクト URI も更新してください。",
 			"perUserOAuthReregisterAction": "再登録",

@@ -8,6 +8,7 @@ import {
 	hasSendMethodWithoutSecret,
 	idjagUpstreamAuth,
 	mcpClientUpdateSchema,
+	perUserOAuthSecretResendRequired,
 	resourceCredentialResendRequired,
 } from "./schemas";
 
@@ -159,6 +160,37 @@ describe("clientCredentialsResendRequired", () => {
 		expect(
 			clientCredentialsResendRequired(saved, { ...moved, client_secret: { value: "<redacted>", ref: "env.S", type: "env" } }),
 		).toBeUndefined();
+	});
+});
+
+describe("perUserOAuthSecretResendRequired", () => {
+	const saved = {
+		authorization_server_metadata_url: "https://as.example.com/.well-known/oauth-authorization-server",
+		authorize_url: "https://as.example.com/authorize",
+		token_url: "https://as.example.com/token",
+		registration_url: "https://as.example.com/register",
+		client_secret: masked,
+	};
+
+	it("asks for the saved secret again when any endpoint changes", () => {
+		for (const edit of [
+			{ authorization_server_metadata_url: "https://evil.example.com/metadata" },
+			{ authorize_url: "https://evil.example.com/authorize" },
+			{ token_url: "https://evil.example.com/token" },
+			{ registration_url: "" },
+		]) {
+			expect(perUserOAuthSecretResendRequired(saved, { ...saved, ...edit }), JSON.stringify(edit)).toBe(true);
+		}
+	});
+
+	it("accepts unchanged endpoints, a re-entered secret, a reference, or no secret", () => {
+		expect(perUserOAuthSecretResendRequired(saved, { ...saved, token_url: " https://as.example.com/token " })).toBe(false);
+		const moved = { ...saved, token_url: "https://new.example.com/token" };
+		expect(perUserOAuthSecretResendRequired(saved, { ...moved, client_secret: { value: "new" } })).toBe(false);
+		expect(perUserOAuthSecretResendRequired(saved, { ...moved, client_secret: { value: "<redacted>", ref: "env.S", type: "env" } })).toBe(
+			false,
+		);
+		expect(perUserOAuthSecretResendRequired(saved, { ...moved, client_secret: undefined })).toBe(false);
 	});
 });
 

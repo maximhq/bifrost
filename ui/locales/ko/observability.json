@@ -1508,6 +1508,7 @@
 			"perUserOAuthClientIdPlaceholder": "비워 두면 Bifrost가 스스로 등록해요",
 			"perUserOAuthClientIdHelp": "인증 서버에 수동으로 등록한 클라이언트에만 해당해요.",
 			"perUserOAuthClientIdRequired": "이 클라이언트 시크릿에 해당하는 클라이언트 ID를 입력하세요",
+			"perUserOAuthClientSecretResend": "클라이언트 시크릿을 다시 입력하세요. 메타데이터, 인가, 토큰 또는 등록 URL이 변경되어 저장된 시크릿은 새 엔드포인트로 전송되지 않습니다",
 			"perUserOAuthReregister": "OAuth 클라이언트 다시 등록",
 			"perUserOAuthReregisterHelp": "게이트웨이의 외부 URL이나 인증 서버가 변경된 후에 사용하세요. 모든 호출자가 다시 로그인해요. 직접 입력한 클라이언트라면 인증 서버에서 리디렉션 URI도 업데이트하세요.",
 			"perUserOAuthReregisterAction": "다시 등록",

@@ -1545,6 +1545,7 @@
 			"perUserOAuthClientIdPlaceholder": "Leave empty to let Bifrost register itself",
 			"perUserOAuthClientIdHelp": "Only for a client registered by hand at the authorization server.",
 			"perUserOAuthClientIdRequired": "Enter the client ID that goes with this client secret",
+			"perUserOAuthClientSecretResend": "Re-enter the client secret: the metadata, authorize, token or registration URL changed, so the saved secret is not sent to the new endpoints",
 			"perUserOAuthReregister": "Re-register OAuth client",
 			"perUserOAuthReregisterHelp": "Use after the gateway's external URL or the authorization server changes. Every caller signs in again. For a client you entered, also update its redirect URI at the authorization server.",
 			"perUserOAuthReregisterAction": "Re-register",

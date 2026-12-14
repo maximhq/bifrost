@@ -32,6 +32,7 @@ import {
 	type AgentTokenExchangeForm,
 	agentPerUserOAuthFormSchema,
 	agentTokenExchangeFormSchema,
+	perUserOAuthSecretResendRequired,
 	resourceCredentialResendMessage,
 	resourceCredentialResendRequired,
 } from "@/lib/types/schemas";
@@ -154,23 +155,24 @@ export function authForRequirement(result: InspectAgentCardResponse, index: numb
  * seededPerUserOAuth returns the per-user OAuth form filled from a card scheme: its
  * endpoints and scopes replace the current ones as a set (empty where the card names
  * none), the registration endpoint included, while the client fields entered so far
- * are kept.
+ * are kept. A saved client secret is cleared when the endpoints move, since the server
+ * sends a saved secret only to the endpoints it was saved with.
  */
 export function seededPerUserOAuth(
 	current: AgentPerUserOAuthForm,
 	fromCard: AgentPerUserOAuthConfig,
 ): { values: AgentPerUserOAuthForm; scopesText: string } {
 	const seeded = agentPerUserOAuthFormValues(fromCard).per_user_oauth;
+	const next = {
+		...current.per_user_oauth,
+		authorization_server_metadata_url: seeded.authorization_server_metadata_url,
+		authorize_url: seeded.authorize_url,
+		token_url: seeded.token_url,
+		registration_url: seeded.registration_url,
+	};
+	if (perUserOAuthSecretResendRequired(current.per_user_oauth, next)) next.client_secret = emptySecret();
 	return {
-		values: {
-			per_user_oauth: {
-				...current.per_user_oauth,
-				authorization_server_metadata_url: seeded.authorization_server_metadata_url,
-				authorize_url: seeded.authorize_url,
-				token_url: seeded.token_url,
-				registration_url: seeded.registration_url,
-			},
-		},
+		values: { per_user_oauth: next },
 		scopesText: (fromCard.scopes ?? []).join(", "),
 	};
 }
@@ -510,6 +512,15 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 				return;
 			}
 			perUserOAuth = agentPerUserOAuthPayload(perUserOAuthForm.getValues(), perUserOAuthScopesText);
+			// The server refuses an edit that moves the endpoints while keeping the saved
+			// secret's mask, so ask for it again beside the field.
+			if (perUserOAuthSecretResendRequired(storedPerUserOAuth, perUserOAuth)) {
+				perUserOAuthForm.setError("per_user_oauth.client_secret", {
+					message: t("agentGateway.authFields.perUserOAuthClientSecretResend"),
+				});
+				scrollTo(authRef);
+				return;
+			}
 		}
 		const payload = {
 			agent_card_url: agentCardUrl.trim(),
