@@ -7933,19 +7933,24 @@ func (s *RDBConfigStore) UpdateOauthUserSession(ctx context.Context, session *ta
 
 // RenewOAuthFlowAttempt writes attempt's OAuth fields (oauth config, state, redirect URI, PKCE
 // verifier, expiry, expected issuer and origin) onto flow id, only while it is still pending with
-// state. Every other column, the browser binding included, is left as stored. It reports whether
-// the flow was renewed: false when a callback claimed it or another start renewed it meanwhile.
+// state, and, for a renewal that keeps state, only while the attempt has not expired. Every other
+// column, the browser binding included, is left as stored. It reports whether the flow was
+// renewed: false when a callback claimed it, another start renewed it or a kept attempt expired
+// meanwhile.
 func (s *RDBConfigStore) RenewOAuthFlowAttempt(ctx context.Context, id, state string, attempt *tables.TableMCPOauthFlow) (bool, error) {
 	columns, err := oauthFlowAttemptColumns(attempt)
 	if err != nil {
 		return false, fmt.Errorf("failed to renew oauth flow %s: %w", id, err)
 	}
-	if attempt.State == state && attempt.Origin == "" {
-		delete(columns, "origin")
+	query := s.DB().WithContext(ctx).Model(&tables.TableMCPOauthFlow{}).
+		Where("id = ? AND state = ? AND status = ?", id, state, "pending")
+	if attempt.State == state {
+		query = query.Where("expires_at > ?", time.Now())
+		if attempt.Origin == "" {
+			delete(columns, "origin")
+		}
 	}
-	result := s.DB().WithContext(ctx).Model(&tables.TableMCPOauthFlow{}).
-		Where("id = ? AND state = ? AND status = ?", id, state, "pending").
-		Updates(columns)
+	result := query.Updates(columns)
 	if result.Error != nil {
 		return false, fmt.Errorf("failed to renew oauth flow %s: %w", id, result.Error)
 	}

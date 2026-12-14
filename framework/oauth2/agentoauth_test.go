@@ -495,6 +495,49 @@ func TestAgentSignIn_LaterCallsKeepThePendingAttempt(t *testing.T) {
 	assert.Equal(t, claimed.CodeVerifier, unchanged.CodeVerifier, "the claimed attempt keeps its verifier")
 }
 
+// expireBeforeRenewStore waits, before writing a renewal that keeps an
+// attempt, until that attempt has expired, as a renewal landing after the
+// expiry its caller checked does.
+type expireBeforeRenewStore struct{ configstore.ConfigStore }
+
+func (s expireBeforeRenewStore) RenewOAuthFlowAttempt(ctx context.Context, id, state string, attempt *tables.TableMCPOauthFlow) (bool, error) {
+	if attempt.State == state {
+		time.Sleep(time.Until(attempt.ExpiresAt) + 10*time.Millisecond)
+	}
+	return s.ConfigStore.RenewOAuthFlowAttempt(ctx, id, state, attempt)
+}
+
+// TestAgentSignIn_AttemptExpiringBeforeRenewalIsReplaced pins that a pending
+// attempt kept for a later call but expired by the time the renewal is
+// written is replaced by a fresh attempt on the same row, never handed back
+// already expired.
+func TestAgentSignIn_AttemptExpiringBeforeRenewalIsReplaced(t *testing.T) {
+	as := newAgentAuthServer(t)
+	store := newAgentOAuthStore(t)
+	p := newCachingProvider(t, expireBeforeRenewStore{store}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
+	spec := AgentOAuthClientSpec{MetadataURL: as.URL + "/custom/metadata", RedirectURI: agentTestRedirect}
+
+	first, flowID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", spec, schemas.MCPAuthModeUser, "")
+	require.NoError(t, err)
+	started, err := store.GetOauthUserSessionByID(ctx, flowID)
+	require.NoError(t, err)
+	started.ExpiresAt = time.Now().Add(200 * time.Millisecond)
+	require.NoError(t, store.UpdateOauthUserSession(ctx, started))
+
+	again, againID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", spec, schemas.MCPAuthModeUser, "")
+	require.NoError(t, err)
+	assert.Equal(t, flowID, againID, "the row is renewed in place")
+	assert.NotEqual(t, first.State, again.State, "the expired attempt is replaced")
+	assert.True(t, again.ExpiresAt.After(time.Now()), "the attempt handed back has not expired")
+	renewed, err := store.GetOauthUserSessionByID(ctx, flowID)
+	require.NoError(t, err)
+	assert.Equal(t, again.State, renewed.State)
+	assert.NotEqual(t, started.CodeVerifier, renewed.CodeVerifier, "the fresh attempt has its own verifier")
+	assert.True(t, renewed.ExpiresAt.After(time.Now()))
+}
+
 // claimBeforeRenewStore claims a pending attempt just before renewing it, as a
 // callback arriving between the lookup and the renewal does.
 type claimBeforeRenewStore struct{ configstore.ConfigStore }

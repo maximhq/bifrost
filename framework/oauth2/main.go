@@ -1903,22 +1903,32 @@ func (p *OAuth2Provider) initiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		// callback that claimed it meanwhile keeps it, and this attempt gets a
 		// row of its own below.
 		// The new row below takes the fresh values: the pending ones stay with the claimed row.
+		renew := func(attemptState, attemptVerifier string, attemptExpiresAt time.Time) (bool, error) {
+			return p.configStore.RenewOAuthFlowAttempt(ctx, existing.ID, existing.State, &tables.TableMCPOauthFlow{
+				OauthConfigID:         oauthConfigID,
+				State:                 attemptState,
+				RedirectURI:           redirectURI,
+				CodeVerifier:          attemptVerifier,
+				ExpiresAt:             attemptExpiresAt,
+				Issuer:                templateConfig.Issuer,
+				IssParameterSupported: templateConfig.IssParameterSupported,
+				// This attempt starts where its caller is, not where an earlier one did.
+				Origin: origin,
+			})
+		}
 		attemptState, attemptVerifier, attemptExpiresAt := state, codeVerifier, expiresAt
-		if keepPendingAttempt && existing.OauthConfigID == oauthConfigID && existing.RedirectURI == redirectURI && existing.ExpiresAt.After(time.Now()) {
+		keep := keepPendingAttempt && existing.OauthConfigID == oauthConfigID && existing.RedirectURI == redirectURI && existing.ExpiresAt.After(time.Now())
+		if keep {
 			// A kept attempt that names no origin leaves the stored one: the renewal keeps its state.
 			attemptState, attemptVerifier, attemptExpiresAt = existing.State, existing.CodeVerifier, existing.ExpiresAt
 		}
-		renewed, err := p.configStore.RenewOAuthFlowAttempt(ctx, existing.ID, existing.State, &tables.TableMCPOauthFlow{
-			OauthConfigID:         oauthConfigID,
-			State:                 attemptState,
-			RedirectURI:           redirectURI,
-			CodeVerifier:          attemptVerifier,
-			ExpiresAt:             attemptExpiresAt,
-			Issuer:                templateConfig.Issuer,
-			IssParameterSupported: templateConfig.IssParameterSupported,
-			// This attempt starts where its caller is, not where an earlier one did.
-			Origin: origin,
-		})
+		renewed, err := renew(attemptState, attemptVerifier, attemptExpiresAt)
+		if err == nil && !renewed && keep {
+			// The kept attempt expired before the write, or a callback claimed it: renew with a
+			// fresh attempt, which a claimed row refuses as well.
+			attemptState, attemptVerifier, attemptExpiresAt = state, codeVerifier, expiresAt
+			renewed, err = renew(attemptState, attemptVerifier, attemptExpiresAt)
+		}
 		if err != nil {
 			return nil, "", fmt.Errorf("failed to update flow row for reauth: %w", err)
 		}

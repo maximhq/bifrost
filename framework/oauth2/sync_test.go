@@ -306,12 +306,15 @@ func (s *testConfigStore) UpdateOauthUserSession(_ context.Context, session *tab
 }
 
 // RenewOAuthFlowAttempt mirrors the real store's: the attempt's OAuth fields,
-// only while the flow is still pending with state.
+// only while the flow is still pending with state and a kept attempt has not expired.
 func (s *testConfigStore) RenewOAuthFlowAttempt(_ context.Context, id, state string, attempt *tables.TableMCPOauthFlow) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	flow, ok := s.oauthFlows[id]
 	if !ok || flow.State != state || flow.Status != "pending" {
+		return false, nil
+	}
+	if attempt.State == state && !flow.ExpiresAt.After(time.Now()) {
 		return false, nil
 	}
 	renewed := *flow

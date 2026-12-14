@@ -805,3 +805,24 @@ func TestRenewOAuthFlowAttemptKeepingStateWithNoOriginKeepsTheStoredOrigin(t *te
 	require.True(t, renewed)
 	require.Empty(t, origin(), "a new attempt starts where its caller is")
 }
+
+// TestRenewOAuthFlowAttemptKeepingAnExpiredAttemptDoesNotApply pins that a
+// renewal keeping the attempt's state is refused once the stored attempt has
+// expired, while a renewal with a new state still applies.
+func TestRenewOAuthFlowAttemptKeepingAnExpiredAttemptDoesNotApply(t *testing.T) {
+	store := setupMCPSessionsTestStore(t)
+	seedMCPSessionsFixture(t, store)
+	ctx := context.Background()
+	require.NoError(t, store.DB().Model(&tables.TableMCPOauthFlow{}).Where("id = ?", "sess-pending").Update("expires_at", time.Now().Add(-time.Minute)).Error)
+	attempt := func(state string) *tables.TableMCPOauthFlow {
+		return &tables.TableMCPOauthFlow{OauthConfigID: "cfg-1", State: state, RedirectURI: "https://gw.example/api/oauth/callback", CodeVerifier: "verifier", ExpiresAt: time.Now().Add(time.Hour)}
+	}
+
+	kept, err := store.RenewOAuthFlowAttempt(ctx, "sess-pending", "state-sess-pending", attempt("state-sess-pending"))
+	require.NoError(t, err)
+	require.False(t, kept, "an expired attempt is not kept")
+
+	renewed, err := store.RenewOAuthFlowAttempt(ctx, "sess-pending", "state-sess-pending", attempt("state-fresh"))
+	require.NoError(t, err)
+	require.True(t, renewed, "a fresh attempt replaces the expired one")
+}
