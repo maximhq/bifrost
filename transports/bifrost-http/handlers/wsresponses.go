@@ -21,6 +21,8 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+const responsesHeartbeatInterval = 15 * time.Second
+
 // wsWriter abstracts a WebSocket write target. Both *ws.Conn (pre-session)
 // and *bfws.Session (post-session, mutex-protected) satisfy this interface.
 type wsWriter interface {
@@ -32,12 +34,13 @@ type wsWriter interface {
 // Each event is routed through the standard Bifrost inference pipeline (PreLLMHook, key selection,
 // provider call, PostLLMHook) via the HTTP bridge, with native WS upstream as an optimization.
 type WSResponsesHandler struct {
-	client       *bifrost.Bifrost
-	config       *lib.Config
-	handlerStore lib.HandlerStore
-	pool         *bfws.Pool
-	sessions     *bfws.SessionManager
-	upgrader     ws.FastHTTPUpgrader
+	client            *bifrost.Bifrost
+	config            *lib.Config
+	handlerStore      lib.HandlerStore
+	pool              *bfws.Pool
+	sessions          *bfws.SessionManager
+	upgrader          ws.FastHTTPUpgrader
+	heartbeatInterval time.Duration
 }
 
 // NewWSResponsesHandler creates a new WebSocket Responses handler. client, config and pool are
@@ -134,6 +137,8 @@ func (h *WSResponsesHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		defer h.endSession(conn)
+		stopHeartbeat := h.startClientHeartbeat(conn)
+		defer stopHeartbeat()
 
 		// Capture session headers from the upgrade request for per-event context creation
 		sessionHeaders := captureSessionHeaders(ctx)
@@ -142,6 +147,38 @@ func (h *WSResponsesHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	})
 	if err != nil {
 		logger.Warn("websocket upgrade failed for /v1/responses: %v", err)
+	}
+}
+
+// startClientHeartbeat keeps the upgraded connection active while the event loop
+// waits for client input or a response. Stopping it waits for any in-flight ping.
+func (h *WSResponsesHandler) startClientHeartbeat(conn *ws.Conn) func() {
+	interval := h.heartbeatInterval
+	if interval <= 0 {
+		interval = responsesHeartbeatInterval
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				// WriteControl is safe alongside the response writer.
+				if err := conn.WriteControl(ws.PingMessage, nil, time.Now().Add(websocketWriteTimeout)); err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		<-done
 	}
 }
 

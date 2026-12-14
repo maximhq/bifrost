@@ -561,6 +561,8 @@ When `source_of_truth` is `config.json` and `mcp.virtual_mcps` is present, it is
 
 Optional tuning for the WebSocket gateway (Responses API WebSocket mode, Realtime API). WebSocket is always enabled.
 
+The Responses WebSocket sends a ping every 15 seconds to keep the client connection active during quiet periods. This is independent of the upstream connection pool's idle timeout.
+
 ```json
 {
   "websocket": {

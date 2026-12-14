@@ -705,6 +705,48 @@ func TestResponsesWSHealsUnverifiableEncryptedReasoning(t *testing.T) {
 	assert.Contains(t, last, "earlier thought", "the retry keeps the reasoning summary")
 }
 
+func TestResponsesWebSocketKeepsIdleConnectionAlive(t *testing.T) {
+	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
+	const interval = 20 * time.Millisecond
+	handler := &WSResponsesHandler{
+		sessions:          bfws.NewSessionManager(10),
+		heartbeatInterval: interval,
+	}
+
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := &fasthttp.Server{Handler: handler.handleUpgrade, KeepHijackedConns: true}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() {
+		handler.Close()
+		require.NoError(t, server.Shutdown())
+	})
+
+	conn, _, err := websocket.DefaultDialer.Dial("ws://"+listener.Addr().String()+"/v1/responses", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+
+	pong := conn.PingHandler()
+	received := 0
+	conn.SetPingHandler(func(data string) error {
+		received++
+		if err := pong(data); err != nil {
+			return err
+		}
+		if received == 2 {
+			return conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.unknown"}`))
+		}
+		return nil
+	})
+
+	messageType, message, err := conn.ReadMessage()
+	require.NoError(t, err, "expected two keepalive pings followed by the response to a client event")
+	require.GreaterOrEqual(t, received, 2)
+	require.Equal(t, websocket.TextMessage, messageType)
+	require.Contains(t, string(message), "unsupported event type: response.unknown")
+}
+
 func TestEventLoopIgnoresResponseInterrupt(t *testing.T) {
 	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
 	h := &WSResponsesHandler{sessions: bfws.NewSessionManager(10)}

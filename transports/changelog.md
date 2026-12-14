@@ -1,3 +1,4 @@
+[fix]: send keepalive pings on Responses WebSocket connections
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security
