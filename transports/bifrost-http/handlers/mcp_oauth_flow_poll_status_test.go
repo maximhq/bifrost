@@ -135,3 +135,28 @@ func TestPerUserCallbackRedirect_ByUpstreamKind(t *testing.T) {
 		})
 	}
 }
+
+// TestPerUserCallbackRedirect_SignedInAgentSignInLandsOnConnections pins that a
+// visitor with a dashboard session who signed in to an agent lands back on the
+// Agent Gateway connections list, under server.base_path when one is set.
+func TestPerUserCallbackRedirect_SignedInAgentSignInLandsOnConnections(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := &cookieOriginSessionStore{}
+	signedIn := func() *fasthttp.RequestCtx {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetCookie("token", "admin-session")
+		return ctx
+	}
+	for _, basePath := range []string{"", "/bifrost"} {
+		t.Run("base path "+basePath, func(t *testing.T) {
+			lib.SetBasePath(basePath)
+			t.Cleanup(func() { lib.SetBasePath("") })
+			if got, want := perUserCallbackRedirect(signedIn(), store, "", true, "", schemas.AgentRef("gh")), basePath+"/workspace/agent-gateway/connections?completed=1"; got != want {
+				t.Fatalf("success redirect = %q, want %q", got, want)
+			}
+			if got, want := perUserCallbackRedirect(signedIn(), store, "access denied", false, "", schemas.AgentRef("gh")), basePath+"/workspace/agent-gateway/connections?error=access+denied"; got != want {
+				t.Fatalf("failure redirect = %q, want %q", got, want)
+			}
+		})
+	}
+}
