@@ -1764,6 +1764,7 @@ bifrost:
       # clientId: ""                                # required
       # clientSecret: "env.OIDC_CLIENT_SECRET"      # optional, for confidential clients; supports env. prefix
       # audience: ""                                # optional, JWT audience for token validation
+      # callingAgentClaims: ["azp"]                 # claims, in order, naming the client a user's token was issued to; recorded as the calling agent in Agent Logs only when an audience is enforced (default: none)
       # # Optional manual endpoint overrides (used in preference to discovery when the IdP has no compliant discovery document):
       # authorizationEndpoint: "https://idp.company.com/oauth2/authorize"
       # tokenEndpoint: "https://idp.company.com/oauth2/token"
