@@ -628,6 +628,9 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 	if bifrostReq == nil || bifrostReq.Input == nil {
 		return nil
 	}
+	// Anthropic's per-message effort has no OpenAI equivalent: the effort-only items are
+	// dropped and the effort in effect becomes reasoning.effort.
+	bifrostReq = bifrostReq.HoistPerMessageEffort()
 
 	// Canonical model for capability gating only; wire model is untouched.
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
@@ -662,16 +665,6 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 		if !keepConfigurationUpdate && message.Type != nil &&
 			*message.Type == schemas.ResponsesMessageTypeConfigurationUpdate {
 			continue
-		}
-		// Anthropic's per-message effort override (a system item with empty content and
-		// output_config.effort) has no OpenAI equivalent: the key is unknown to OpenAI and an
-		// empty content array is rejected, so the effort-only item is dropped and any other
-		// item sheds the key. `message` is the range copy, so the caller's input is untouched.
-		if message.OutputConfig != nil {
-			if message.IsEffortOnlySystemItem() {
-				continue
-			}
-			message.OutputConfig = nil
 		}
 		// Role is swapped for a new pointer, so the caller's message keeps "developer".
 		if developerAsSystem && (message.Type == nil || *message.Type == schemas.ResponsesMessageTypeMessage) &&

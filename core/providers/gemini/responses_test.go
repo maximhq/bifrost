@@ -3152,6 +3152,33 @@ func TestAnthropicThinkingBudgetReachesGemini4AsLevel(t *testing.T) {
 	assert.Equal(t, "medium", *got.ThinkingLevel)
 }
 
+// The /anthropic ingress routed to Gemini with Pi's per-message effort: the top level pinned to
+// "low", the active level in a trailing effort-only system message. Gemini has no per-message
+// form, so the level in effect sets thinkingLevel and the empty system message is not sent.
+func TestAnthropicPerMessageEffortReachesGeminiAsLevel(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	low := "low"
+	req := &anthropic.AnthropicMessageRequest{
+		Model:        "gemini/gemini-4-argon",
+		MaxTokens:    16000,
+		Thinking:     &anthropic.AnthropicThinking{Type: "adaptive"},
+		OutputConfig: &anthropic.AnthropicOutputConfig{Effort: &low},
+		Messages: []anthropic.AnthropicMessage{
+			{Role: anthropic.AnthropicMessageRoleUser, Content: anthropic.AnthropicContent{ContentStr: schemas.Ptr("hi")}},
+			{Role: anthropic.AnthropicMessageRoleSystem, Content: anthropic.AnthropicContent{ContentBlocks: []anthropic.AnthropicContentBlock{}}, OutputConfig: &anthropic.AnthropicMessageOutputConfig{Effort: schemas.Ptr("high")}},
+		},
+	}
+	normalized := req.ToBifrostResponsesRequest(ctx)
+	out, err := ToGeminiResponsesRequest(ctx, normalized)
+	require.NoError(t, err)
+	got := out.GenerationConfig.ThinkingConfig
+	require.NotNil(t, got)
+	require.NotNil(t, got.ThinkingLevel)
+	assert.Equal(t, "high", *got.ThinkingLevel)
+	assert.Nil(t, out.SystemInstruction, "the effort-only message must not become a system instruction")
+	assert.Len(t, out.Contents, 1)
+}
+
 // TestExtractFunctionResponseOutput_KeepsSiblingFields pins which functionResponse.response
 // shapes are unwrapped. Only the documented {"output": X} envelope is unwrapped; any sibling
 // field (stderr, ok, budget, error, ...) means the whole object is the tool result, so it must

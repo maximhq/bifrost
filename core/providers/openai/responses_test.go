@@ -4814,6 +4814,32 @@ func TestToOpenAIResponsesRequest_EffortOnlySystemItemSkipped(t *testing.T) {
 		"per-message output_config leaked onto the OpenAI wire: %s", raw)
 }
 
+// TestToOpenAIResponsesRequest_PerMessageEffortBecomesReasoningEffort: a Claude request routed
+// to OpenAI (fallback or routing rule) runs at the per-message level in effect, not the
+// top-level value the client pinned for Anthropic's prompt cache.
+func TestToOpenAIResponsesRequest_PerMessageEffortBecomesReasoningEffort(t *testing.T) {
+	var input []schemas.ResponsesMessage
+	require.NoError(t, sonic.Unmarshal([]byte(`[
+		{"type":"message","role":"user","content":"Review this diff."},
+		{"type":"message","role":"system","content":[],"output_config":{"effort":"high"}}
+	]`), &input))
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-5",
+		Input:    input,
+		Params:   &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("low")}},
+	}
+
+	result := ToOpenAIResponsesRequest(nil, req)
+	require.NotNil(t, result)
+	raw, err := sonic.Marshal(result)
+	require.NoError(t, err)
+	require.NotNil(t, result.Reasoning, "wire: %s", raw)
+	require.Equal(t, "high", *result.Reasoning.Effort, "wire: %s", raw)
+	require.Equal(t, "low", *req.Params.Reasoning.Effort, "caller's request was modified")
+	require.Len(t, req.Input, 2, "caller's input was modified")
+}
+
 // TestToOpenAIResponsesRequest_SanitizesGeminiShapedHarnessBodies decodes the exact
 // request bodies of provider-harness cases 124-127 ("OpenAI Responses strips ...")
 // and pins the wire shape that live OpenAI (gpt-4o) accepted with HTTP 200 for each.
