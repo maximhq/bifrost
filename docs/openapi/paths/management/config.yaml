@@ -87,7 +87,7 @@ config:
           or a valid setup_token; or client_config.mcp_oauth_private_allowlist was changed
           without an authenticated admin session
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -204,7 +204,7 @@ proxy-config:
           authentication is disabled or unconfigured (the request was not genuinely
           authenticated)
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 

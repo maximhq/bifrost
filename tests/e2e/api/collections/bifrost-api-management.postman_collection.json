@@ -78,8 +78,14 @@
           "}",
           "",
           "// Handle expected 404 for \"Before Create\" scenarios",
-          "var beforeCreateRequests = ['Get Customer (Before Create)', 'Get Team (Before Create)', 'Get Virtual Key (Before Create)', 'Get Routing Rule (Before Create)', 'Get Model Config (Before Create)', 'Get Plugin (Before Create)'];",
+          "var beforeCreateRequests = ['Get Customer (Before Create)', 'Get Team (Before Create)', 'Get Virtual Key (Before Create)', 'Get Model Router (Before Create)', 'Get Model Config (Before Create)', 'Get Plugin (Before Create)'];",
           "if (beforeCreateRequests.indexOf(requestName) !== -1 && code === 404) {",
+          "  pass = true;",
+          "}",
+          "",
+          "// Handle expected 404 for a read of a resource the folder deleted",
+          "var afterDeleteRequests = ['Get Model Router (After Delete)'];",
+          "if (afterDeleteRequests.indexOf(requestName) !== -1 && code === 404) {",
           "  pass = true;",
           "}",
           "",
@@ -630,57 +636,6 @@
           "    \"nullable\": {}",
           "  },",
           "  \"Delete Virtual Key\": {",
-          "    \"type\": \"object\",",
-          "    \"keys\": [",
-          "      \"message\"",
-          "    ],",
-          "    \"required\": [],",
-          "    \"nullable\": {}",
-          "  },",
-          "  \"List Routing Rules\": {",
-          "    \"type\": \"object\",",
-          "    \"keys\": [",
-          "      \"rules\",",
-          "      \"count\"",
-          "    ],",
-          "    \"required\": [],",
-          "    \"nullable\": {}",
-          "  },",
-          "  \"Get Routing Rule (Before Create)\": {",
-          "    \"type\": \"object\",",
-          "    \"keys\": [",
-          "      \"rule\"",
-          "    ],",
-          "    \"required\": [],",
-          "    \"nullable\": {}",
-          "  },",
-          "  \"Create Routing Rule\": {",
-          "    \"type\": \"object\",",
-          "    \"keys\": [",
-          "      \"message\",",
-          "      \"rule\"",
-          "    ],",
-          "    \"required\": [],",
-          "    \"nullable\": {}",
-          "  },",
-          "  \"Get Routing Rule (After Create)\": {",
-          "    \"type\": \"object\",",
-          "    \"keys\": [",
-          "      \"rule\"",
-          "    ],",
-          "    \"required\": [],",
-          "    \"nullable\": {}",
-          "  },",
-          "  \"Update Routing Rule\": {",
-          "    \"type\": \"object\",",
-          "    \"keys\": [",
-          "      \"message\",",
-          "      \"rule\"",
-          "    ],",
-          "    \"required\": [],",
-          "    \"nullable\": {}",
-          "  },",
-          "  \"Delete Routing Rule\": {",
           "    \"type\": \"object\",",
           "    \"keys\": [",
           "      \"message\"",
@@ -1555,7 +1510,7 @@
           "  'Get Logs Histogram Cost By Provider': ['buckets', 'bucket_size_seconds', 'providers'],",
           "  'Get Logs Histogram Tokens By Provider': ['buckets', 'bucket_size_seconds', 'providers'],",
           "  'Get Logs Histogram Latency By Provider': ['buckets', 'bucket_size_seconds', 'providers'],",
-          "  'Get Logs Filter Data': ['models', 'aliases', 'selected_keys', 'virtual_keys', 'routing_rules'],",
+          "  'Get Logs Filter Data': ['models', 'aliases', 'selected_keys', 'virtual_keys', 'model_routers'],",
           "  'Get Dropped Requests': ['dropped_requests'],",
           "  'Recalculate Log Costs': ['id', 'status', 'total', 'processed', 'updated', 'skipped', 'updated_at'],",
           "  'Delete Logs': ['message'],",
@@ -1574,11 +1529,12 @@
           "  'Get Virtual Key (After Create)': ['virtual_key'],",
           "  'Update Virtual Key': ['virtual_key', 'message'],",
           "  'Delete Virtual Key': ['message'],",
-          "  'List Routing Rules': ['rules', 'count', 'limit', 'offset', 'total_count'],",
-          "  'Create Routing Rule': ['rule', 'message'],",
-          "  'Get Routing Rule (After Create)': ['rule'],",
-          "  'Update Routing Rule': ['rule', 'message'],",
-          "  'Delete Routing Rule': ['message'],",
+          "  'List Model Routers': ['routers', 'count'],",
+          "  'Create Model Router': ['id', 'name', 'mode', 'targets', 'fallbacks', 'routing'],",
+          "  'Get Model Router (After Create)': ['id', 'name', 'mode', 'targets', 'fallbacks', 'routing'],",
+          "  'Update Model Router Routing': ['id', 'name', 'mode', 'targets', 'fallbacks', 'routing'],",
+          "  'Update Model Router Targets': ['id', 'name', 'mode', 'targets', 'fallbacks', 'routing'],",
+          "  'Delete Model Router': ['message'],",
           "  'List Model Configs': ['model_configs', 'count', 'limit', 'offset', 'total_count'],",
           "  'Create Model Config': ['model_config', 'message'],",
           "  'Get Model Config (After Create)': ['model_config'],",
@@ -1728,13 +1684,20 @@
           "  assertNonEmptyString(body.team.id, 'team.id');",
           "  pm.expect(body.team.name).to.equal(expectedName);",
           "}",
-          "function assertRoutingRule(body, expectedName) {",
-          "  pm.expect(body.rule).to.be.an('object');",
-          "  assertNonEmptyString(String(body.rule.id), 'rule.id');",
-          "  pm.expect(body.rule.name).to.equal(expectedName);",
-          "  pm.expect(body.rule.enabled).to.equal(true);",
-          "  pm.expect(body.rule.cel_expression).to.equal('true');",
-          "  assertNonEmptyArray(body.rule.targets, 'rule.targets');",
+          "// A conditional model router as the folder creates it: its routing is narrowed to a",
+          "// header no other request sends, so it never takes a request while it exists.",
+          "function assertModelRouter(body, expected) {",
+          "  assertNonEmptyString(String(body.id), 'id');",
+          "  pm.expect(body.id).to.equal(pm.collectionVariables.get('router_id'));",
+          "  pm.expect(body.name).to.equal(pm.collectionVariables.get('router_expected_name'));",
+          "  pm.expect(body.mode).to.equal('conditional');",
+          "  pm.expect(body.routing).to.be.an('object');",
+          "  pm.expect(body.routing.enabled, 'routing.enabled').to.equal(expected.enabled);",
+          "  pm.expect(body.routing.scope, 'routing.scope').to.equal('global');",
+          "  pm.expect(body.routing.priority, 'routing.priority').to.equal(Number(pm.collectionVariables.get('router_priority')) + expected.priorityOffset);",
+          "  pm.expect(body.routing.cel_expression, 'routing.cel_expression').to.equal('\"x-e2e-api-management\" in headers && headers[\"x-e2e-api-management\"] == \"model-router\"');",
+          "  pm.expect((body.targets || []).map(function (t) { return [t.provider || '', t.model || '', t.weight]; }), 'targets').to.deep.equal(expected.targets);",
+          "  pm.expect(body.fallbacks, 'fallbacks').to.deep.equal(['openai/gpt-4o-mini']);",
           "}",
           "function assertModelConfig(body, expectedModel) {",
           "  pm.expect(body.model_config).to.be.an('object');",
@@ -1813,14 +1776,19 @@
           "    case 'Delete Virtual Key':",
           "      assertMessageContains(body, 'deleted');",
           "      break;",
-          "    case 'Create Routing Rule':",
-          "    case 'Get Routing Rule (After Create)':",
-          "      assertRoutingRule(body, 'TestRoutingRule');",
+          "    case 'Create Model Router':",
+          "    case 'Get Model Router (After Create)':",
+          "      assertModelRouter(body, { enabled: true, priorityOffset: 0, targets: [['openai', '', 1]] });",
           "      break;",
-          "    case 'Update Routing Rule':",
-          "      assertRoutingRule(body, 'UpdatedRoutingRule');",
+          "    case 'Update Model Router Routing':",
+          "      assertModelRouter(body, { enabled: false, priorityOffset: 1, targets: [['openai', '', 1]] });",
           "      break;",
-          "    case 'Delete Routing Rule':",
+          "    case 'Update Model Router Targets':",
+          "    case 'Get Model Router (After Update)':",
+          "      // Leaving fallbacks out of a targets update keeps them; assertModelRouter checks they are still there.",
+          "      assertModelRouter(body, { enabled: false, priorityOffset: 1, targets: [['openai', 'gpt-4o-mini', 0.7], ['openai', 'gpt-4o', 0.3]] });",
+          "      break;",
+          "    case 'Delete Model Router':",
           "      assertMessageContains(body, 'deleted');",
           "      break;",
           "    case 'Create Model Config':",
@@ -1929,8 +1897,23 @@
       "type": "string"
     },
     {
-      "key": "rule_id",
-      "value": "test_rule_123",
+      "key": "router_id",
+      "value": "test_router_123",
+      "type": "string"
+    },
+    {
+      "key": "router_expected_name",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "router_priority",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "router_priority_next",
+      "value": "",
       "type": "string"
     },
     {
@@ -1975,11 +1958,6 @@
     },
     {
       "key": "skill_upload_blob_id",
-      "value": "",
-      "type": "string"
-    },
-    {
-      "key": "complexity_config_json",
       "value": "",
       "type": "string"
     },
@@ -5790,61 +5768,90 @@
       ]
     },
     {
-      "name": "Governance - Routing Rules",
+      "name": "Routing - Model Routers",
       "item": [
         {
-          "name": "List Routing Rules",
+          "name": "List Model Routers",
           "request": {
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/routing/rules",
+              "raw": "{{base_url}}/api/routing/model-routers",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "routing",
-                "rules"
+                "model-routers"
               ]
             }
           }
         },
         {
-          "name": "Get Routing Rule (Before Create)",
+          "name": "Get Model Router (Before Create)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A router's name and priority are unique within its scope. Stamp the id, name and",
+                  "// priorities once per run, before any request uses them: a router left behind by an",
+                  "// aborted earlier run cannot answer the create with a 409, this read looks up the id the",
+                  "// create sends, and the checks know the id before the create answers.",
+                  "var stamp = Date.now();",
+                  "var priority = 800000 + (stamp % 90000);",
+                  "pm.collectionVariables.set('router_id', 'e2e-model-router-' + stamp);",
+                  "pm.collectionVariables.set('router_expected_name', 'TestModelRouter-' + stamp);",
+                  "pm.collectionVariables.set('router_priority', String(priority));",
+                  "pm.collectionVariables.set('router_priority_next', String(priority + 1));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('No model router has the id the create sends', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.equal(404);",
+                  "});"
+                ]
+              }
+            }
+          ],
           "request": {
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/routing/rules/{{rule_id}}",
+              "raw": "{{base_url}}/api/routing/model-routers/{{router_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "routing",
-                "rules",
-                "{{rule_id}}"
+                "model-routers",
+                "{{router_id}}"
               ]
             }
           }
         },
         {
-          "name": "Create Routing Rule",
+          "name": "Create Model Router",
           "event": [
             {
               "listen": "test",
               "script": {
+                "type": "text/javascript",
                 "exec": [
-                  "var code = pm.response.code;",
-                  "if (code === 200 || code === 201) {",
-                  "  var jsonData = pm.response.json();",
-                  "  if (jsonData && jsonData.rule && jsonData.rule.id) {",
-                  "    pm.collectionVariables.set('rule_id', jsonData.rule.id);",
-                  "  }",
+                  "if (pm.response.code === 200 || pm.response.code === 201) {",
+                  "  pm.test('The created model router has the id the create sent', function () {",
+                  "    pm.expect(pm.response.json().id).to.equal(pm.collectionVariables.get('router_id'));",
+                  "  });",
                   "}"
-                ],
-                "type": "text/javascript"
+                ]
               }
             }
           ],
@@ -5858,42 +5865,42 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"TestRoutingRule\",\"description\":\"E2E test rule\",\"enabled\":true,\"cel_expression\":\"true\",\"targets\":[{\"provider\":\"openai\",\"weight\":1}],\"scope\":\"global\",\"priority\":0}"
+              "raw": "{\"id\":\"{{router_id}}\",\"name\":\"{{router_expected_name}}\",\"description\":\"E2E test router\",\"mode\":\"conditional\",\"targets\":[{\"provider\":\"openai\",\"weight\":1}],\"fallbacks\":[\"openai/gpt-4o-mini\"],\"routing\":{\"enabled\":true,\"scope\":\"global\",\"cel_expression\":\"\\\"x-e2e-api-management\\\" in headers && headers[\\\"x-e2e-api-management\\\"] == \\\"model-router\\\"\",\"priority\":{{router_priority}}}}"
             },
             "url": {
-              "raw": "{{base_url}}/api/routing/rules",
+              "raw": "{{base_url}}/api/routing/model-routers",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "routing",
-                "rules"
+                "model-routers"
               ]
             }
           }
         },
         {
-          "name": "Get Routing Rule (After Create)",
+          "name": "Get Model Router (After Create)",
           "request": {
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/routing/rules/{{rule_id}}",
+              "raw": "{{base_url}}/api/routing/model-routers/{{router_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "routing",
-                "rules",
-                "{{rule_id}}"
+                "model-routers",
+                "{{router_id}}"
               ]
             }
           }
         },
         {
-          "name": "Update Routing Rule",
+          "name": "Update Model Router Routing",
           "request": {
             "method": "PUT",
             "header": [
@@ -5904,37 +5911,118 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"UpdatedRoutingRule\",\"description\":\"Updated E2E test rule\",\"enabled\":true,\"cel_expression\":\"true\",\"targets\":[{\"provider\":\"openai\",\"weight\":1}],\"scope\":\"global\",\"priority\":0}"
+              "raw": "{\"enabled\":false,\"priority\":{{router_priority_next}}}"
             },
             "url": {
-              "raw": "{{base_url}}/api/routing/rules/{{rule_id}}",
+              "raw": "{{base_url}}/api/routing/model-routers/{{router_id}}/routing",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "routing",
-                "rules",
-                "{{rule_id}}"
+                "model-routers",
+                "{{router_id}}",
+                "routing"
               ]
             }
           }
         },
         {
-          "name": "Delete Routing Rule",
+          "name": "Update Model Router Targets",
           "request": {
-            "method": "DELETE",
-            "header": [],
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"targets\":[{\"provider\":\"openai\",\"model\":\"gpt-4o-mini\",\"weight\":0.7},{\"provider\":\"openai\",\"model\":\"gpt-4o\",\"weight\":0.3}]}"
+            },
             "url": {
-              "raw": "{{base_url}}/api/routing/rules/{{rule_id}}",
+              "raw": "{{base_url}}/api/routing/model-routers/{{router_id}}/targets",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "routing",
-                "rules",
-                "{{rule_id}}"
+                "model-routers",
+                "{{router_id}}",
+                "targets"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Model Router (After Update)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/routing/model-routers/{{router_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "routing",
+                "model-routers",
+                "{{router_id}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Delete Model Router",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/routing/model-routers/{{router_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "routing",
+                "model-routers",
+                "{{router_id}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Model Router (After Delete)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('A deleted model router is gone', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.equal(404);",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/routing/model-routers/{{router_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "routing",
+                "model-routers",
+                "{{router_id}}"
               ]
             }
           }
@@ -6195,153 +6283,6 @@
                 "openai"
               ]
             }
-          }
-        }
-      ]
-    },
-    {
-      "name": "Governance - Complexity Analyzer",
-      "item": [
-        {
-          "name": "Get Complexity Analyzer Config",
-          "request": {
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{base_url}}/api/routing/complexity-analyzer-config",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "routing",
-                "complexity-analyzer-config"
-              ]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "exec": [
-                  "pm.test('Config exposes boundaries and keywords', function () {",
-                  "  var body = pm.response.json();",
-                  "  pm.expect(body).to.have.property('tier_boundaries');",
-                  "  pm.expect(body).to.have.property('keywords');",
-                  "});",
-                  "pm.collectionVariables.set('complexity_config_json', pm.response.text());"
-                ],
-                "type": "text/javascript"
-              }
-            }
-          ]
-        },
-        {
-          "name": "Update Complexity Analyzer Config",
-          "request": {
-            "method": "PUT",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "url": {
-              "raw": "{{base_url}}/api/routing/complexity-analyzer-config",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "routing",
-                "complexity-analyzer-config"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{}"
-            }
-          },
-          "event": [
-            {
-              "listen": "prerequest",
-              "script": {
-                "exec": [
-                  "// Get above only stores the body on a 2xx JSON response. An SPA fallback,",
-                  "// a 401/403 in the unauthenticated pass, or any error leaves this empty, so",
-                  "// parse defensively and skip rather than throwing a Newman script error.",
-                  "var stored = pm.collectionVariables.get('complexity_config_json');",
-                  "var current = null;",
-                  "try { current = stored ? JSON.parse(stored) : null; } catch (e) { current = null; }",
-                  "if (!current || !current.keywords) {",
-                  "  if (typeof pm.execution !== 'undefined' && pm.execution.skipRequest) { pm.execution.skipRequest(); }",
-                  "  return;",
-                  "}",
-                  "current.keywords.simple_keywords = (current.keywords.simple_keywords || []).concat(['e2eprobe']);",
-                  "pm.request.body.raw = JSON.stringify(current);"
-                ],
-                "type": "text/javascript"
-              }
-            },
-            {
-              "listen": "test",
-              "script": {
-                "exec": [
-                  "pm.test('Update echoes the normalized config', function () {",
-                  "  pm.expect(pm.response.json().keywords.simple_keywords).to.include('e2eprobe');",
-                  "});"
-                ],
-                "type": "text/javascript"
-              }
-            }
-          ]
-        },
-        {
-          "name": "Reset Complexity Analyzer Config",
-          "request": {
-            "method": "POST",
-            "header": [],
-            "url": {
-              "raw": "{{base_url}}/api/routing/complexity-analyzer-config/reset",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "routing",
-                "complexity-analyzer-config",
-                "reset"
-              ]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "exec": [
-                  "pm.test('Reset drops the e2e keyword', function () {",
-                  "  pm.expect(pm.response.json().keywords.simple_keywords).to.not.include('e2eprobe');",
-                  "});"
-                ],
-                "type": "text/javascript"
-              }
-            }
-          ]
-        }
-      ],
-      "event": [
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "// Unknown /api/* paths fall through to the SPA and answer 200 text/html, which",
-              "// would satisfy the collection-level 2xx gate while asserting nothing. Fail",
-              "// loudly instead, so a route that is not registered cannot pass as covered.",
-              "pm.test(\"Route is registered (not the SPA fallback)\", function () {",
-              "  pm.expect(pm.response.headers.get(\"Content-Type\") || \"\").to.not.include(\"text/html\");",
-              "});"
-            ]
           }
         }
       ]
