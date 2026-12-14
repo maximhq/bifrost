@@ -383,9 +383,10 @@ func (a openAISearchTestAccount) GetConfigForAgent(string) (*schemas.AgentRegist
 	return nil, nil
 }
 
-// openAISearchTestStore reports the custom providers of openAISearchTestAccount.
-func openAISearchTestStore() *mockHandlerStore {
-	return &mockHandlerStore{customProviders: map[schemas.ModelProvider]mockCustomProvider{
+// openAISearchTestStore reports the custom providers of openAISearchTestAccount, with matcher as the
+// global header filter (nil for none).
+func openAISearchTestStore(matcher *lib.HeaderMatcher) *mockHandlerStore {
+	return &mockHandlerStore{headerMatcher: matcher, customProviders: map[schemas.ModelProvider]mockCustomProvider{
 		searchProvider:          {base: schemas.OpenAI, passthrough: true},
 		searchProviderOtherOnly: {base: schemas.OpenAI, passthrough: true},
 		searchProviderOff:       {base: schemas.OpenAI},
@@ -395,7 +396,7 @@ func openAISearchTestStore() *mockHandlerStore {
 
 // openAISearchHit is one request the search test upstream received.
 type openAISearchHit struct {
-	path, auth, actor, body string
+	path, auth, actor, trace, body string
 }
 
 // openAISearchUpstream is a local upstream for the search route. It records every request and
@@ -417,6 +418,7 @@ func newOpenAISearchUpstream(t *testing.T) *openAISearchUpstream {
 			path:  r.URL.RequestURI(),
 			auth:  r.Header.Get("Authorization"),
 			actor: r.Header.Get(openAIActorAuthorizationHeader),
+			trace: r.Header.Get("x-request-trace"),
 			body:  string(body),
 		})
 		status := u.status
@@ -505,7 +507,7 @@ func TestOpenAISearchRouterRegistersOnlySearchPost(t *testing.T) {
 // an upstream that lacks the route answers with its own 404.
 func TestOpenAISearchForwardsToOptedInCustomProvider(t *testing.T) {
 	upstream := newOpenAISearchUpstream(t)
-	r := newOpenAISearchTestRouter(t, upstream.url, openAISearchTestStore())
+	r := newOpenAISearchTestRouter(t, upstream.url, openAISearchTestStore(nil))
 
 	cases := []struct {
 		name         string
@@ -560,6 +562,58 @@ func TestOpenAISearchForwardsToOptedInCustomProvider(t *testing.T) {
 				return
 			}
 			require.JSONEq(t, `{"output":[{"type":"search_results"}]}`, string(ctx.Response.Body()))
+		})
+	}
+}
+
+// TestOpenAISearchWithholdsActorCredentialFromExtraHeaders pins that the search route withholds the
+// ChatGPT actor credential when the caller asks for it as an extra header, through the direct-header
+// allowlist or an x-bf-eh- header, while other extra headers still reach the provider.
+func TestOpenAISearchWithholdsActorCredentialFromExtraHeaders(t *testing.T) {
+	cases := []struct {
+		name    string
+		matcher *lib.HeaderMatcher
+		headers map[string]string
+	}{
+		{
+			name: "direct-header allowlist names the credential",
+			matcher: lib.NewHeaderMatcher(&configtables.GlobalHeaderFilterConfig{
+				Allowlist: []string{openAIActorAuthorizationHeader, "x-request-trace"},
+			}),
+			headers: map[string]string{
+				openAIActorAuthorizationHeader: "Bearer chatgpt-actor-token",
+				"x-request-trace":              "trace-1",
+			},
+		},
+		{
+			name: "x-bf-eh- header carries the credential",
+			headers: map[string]string{
+				"x-bf-eh-" + openAIActorAuthorizationHeader: "Bearer chatgpt-actor-token",
+				"x-bf-eh-x-request-trace":                   "trace-1",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newOpenAISearchUpstream(t)
+			r := newOpenAISearchTestRouter(t, upstream.url, openAISearchTestStore(tc.matcher))
+
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI(OpenAISearchPath)
+			ctx.Request.Header.SetContentType("application/json")
+			ctx.Request.Header.Set("x-model-provider", string(searchProvider))
+			for name, value := range tc.headers {
+				ctx.Request.Header.Set(name, value)
+			}
+			ctx.Request.SetBodyString(openAISearchBody)
+			r.Handler(&ctx)
+
+			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			got := upstream.takeHits()
+			require.Len(t, got, 1)
+			require.Empty(t, got[0].actor, "the ChatGPT actor credential stays at the gateway")
+			require.Equal(t, "trace-1", got[0].trace, "other extra headers still reach the provider")
 		})
 	}
 }
