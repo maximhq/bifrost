@@ -1,4 +1,3 @@
-[feat]: add metadata user rankings to the dashboard and dimension rankings API
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security
@@ -77,6 +76,7 @@
 - **Databricks Scoped OAuth Secrets** - Databricks service principals whose OAuth secret is limited to specific scopes work without configuration: Bifrost retries the token request with the scopes its routes need, and a scope 403 is reported as the provider's own message
 - **Virtual MCPs on Virtual Keys** - The virtual key details sheet lists the Virtual MCPs assigned to the key
 - **FIPS-Approved Key Derivation** - In FIPS 140-3 mode, the encryption data key is derived with PBKDF2-HMAC-SHA-256 and passwords are hashed with PBKDF2-HMAC-SHA-256. Standard builds keep writing the earlier formats, and both formats stay readable, so a rolling deploy is safe
+- **Metadata User Rankings** - `GET /api/logs/rankings/by-dimension` accepts `dimension=metadata_user`, and `GET /api/logs/dashboard` returns `dimension_rankings.metadata_user`. Both rank requests by the user label sent in `x-bf-dim-user` (the string in `metadata.user`); requests without a label, or with a value that is not a string, are left out. The governance `user` dimension is unchanged (thanks [@kasyap1234](https://github.com/kasyap1234)!)
 
 ## 🐞 Fixed
 

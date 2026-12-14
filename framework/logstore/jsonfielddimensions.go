@@ -156,7 +156,9 @@ func jsonTopLevelStringExpr(dialect, column, field string) (string, bool) {
 	case "sqlite":
 		return fmt.Sprintf(`(CASE WHEN json_valid(%[1]s) THEN CASE WHEN json_type(%[1]s, '$.%[2]s') = 'text' THEN json_extract(%[1]s, '$.%[2]s') END END)`, column, field), true
 	case "clickhouse":
-		return fmt.Sprintf(`JSONExtractString(ifNull(%s, ''), '%s')`, column, field), true
+		// JSONType gates the extraction because some ClickHouse versions return
+		// a number's text from JSONExtractString instead of ''.
+		return fmt.Sprintf(`if(isValidJSON(ifNull(%[1]s, '')) AND JSONType(ifNull(%[1]s, ''), '%[2]s') = 'String', JSONExtractString(ifNull(%[1]s, ''), '%[2]s'), '')`, column, field), true
 	}
 	return "", false
 }
