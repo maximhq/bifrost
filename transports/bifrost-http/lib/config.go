@@ -4414,9 +4414,19 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 	// row their delete removes, so what config.json still declares of them is created fresh. The
 	// sync deletes the rows before it writes.
 	virtualKeysToDelete, pruneGuardAnswers := virtualKeysToDeleteBeforeSync(ctx, config, configData, governanceConfig.VirtualKeys)
+	// Provider configs that go with the keys deleted below, for the budgets that name one.
+	removedProviderConfigIDs := make(map[uint]bool)
+	for _, vk := range governanceConfig.VirtualKeys {
+		if slices.Contains(virtualKeysToDelete, vk.ID) {
+			for _, pc := range vk.ProviderConfigs {
+				removedProviderConfigIDs[pc.ID] = true
+			}
+		}
+	}
 	dropVirtualKeysFromSnapshot(governanceConfig, virtualKeysToDelete)
 	// The rows as stored, for the entries below that turn out to name a key with no row.
 	storedBudgets := slices.Clone(governanceConfig.Budgets)
+	storedRateLimits := slices.Clone(governanceConfig.RateLimits)
 	// Merge Budgets by ID with hash comparison
 	budgetsToAdd := make([]configstoreTables.TableBudget, 0)
 	budgetsToUpdate := make([]configstoreTables.TableBudget, 0)
@@ -4584,6 +4594,16 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 	// update was skipped for the same reason aren't tracked here — their prior DB
 	// row is untouched and still valid, so their ID stays a legitimate reference.
 	skippedNewVirtualKeyIDs := make(map[string]bool)
+	// Rate limits a link can name: those the file declares and, outside source of truth or when the
+	// file has no rate_limits section, the stored ones. A key or provider config linking any other is
+	// written without that link, with a warning, instead of failing the sync.
+	rateLimitIDsAtWrite := entityIDSet(configData.Governance.RateLimits, func(rl configstoreTables.TableRateLimit) string { return rl.ID }, nil)
+	if !forceFileSync || !configData.governanceSectionPresent("rate_limits") {
+		for _, rl := range governanceConfig.RateLimits {
+			rateLimitIDsAtWrite[rl.ID] = true
+		}
+	}
+	dropBrokenRateLimitLinksOfVirtualKeys(configData.Governance.VirtualKeys, rateLimitIDsAtWrite)
 	// The keys as stored: the loop below replaces updated ones with the file's version.
 	storedVirtualKeys := make(map[string]configstoreTables.TableVirtualKey, len(governanceConfig.VirtualKeys))
 	for _, vk := range governanceConfig.VirtualKeys {
@@ -4710,10 +4730,191 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 	// A name or value another key holds, or an entry naming a key with no row, fails the whole
 	// sync and stops startup, so each is left out here with a warning instead.
 	keyOwnerAnswers, keysLeftAsStored := virtualKeyUpdatesLeftAsStored(ctx, virtualKeysToUpdate, forceFileSync)
+	// A new key whose secret does not resolve has no row: left in the file's list, the prune would
+	// reconcile its provider configs against a key that does not exist.
+	if len(skippedNewVirtualKeyIDs) > 0 {
+		configData.Governance.VirtualKeys = slices.DeleteFunc(configData.Governance.VirtualKeys, func(vk configstoreTables.TableVirtualKey) bool {
+			return skippedNewVirtualKeyIDs[vk.ID]
+		})
+	}
 	virtualKeysToAdd = resolveVirtualKeyCollisions(storedVirtualKeys, governanceConfig.VirtualKeys, configData.Governance, virtualKeysToAdd, virtualKeysToUpdate, keysLeftAsStored)
 	virtualKeyIDsAfterSync := entityIDSet(governanceConfig.VirtualKeys, func(vk configstoreTables.TableVirtualKey) string { return vk.ID }, virtualKeysToAdd)
-	budgetsToAdd, budgetsToUpdate = dropBudgetsOfMissingVirtualKeys(configData.Governance, governanceConfig.Budgets, storedBudgets, budgetsToAdd, budgetsToUpdate, virtualKeyIDsAfterSync)
-	configData.Governance.ModelConfigs = dropModelConfigsOfMissingVirtualKeys(configData.Governance.ModelConfigs, governanceConfig.ModelConfigs, virtualKeyIDsAfterSync, virtualKeysToDelete)
+	var droppedModelConfigIDs map[string]bool
+	declaredModelConfigs := slices.Clone(configData.Governance.ModelConfigs)
+	configData.Governance.ModelConfigs, droppedModelConfigIDs = dropModelConfigsOfMissingVirtualKeys(configData.Governance.ModelConfigs, governanceConfig.ModelConfigs, virtualKeyIDsAfterSync, virtualKeysToDelete)
+	// Provider configs with a row after the sync: those of the stored keys it keeps, less the ones an
+	// update drops (it keeps a key's provider configs by provider), and those of the keys it writes.
+	providersAfterUpdate := make(map[string]map[string]bool, len(virtualKeysToUpdate))
+	for _, vk := range virtualKeysToUpdate {
+		if keysLeftAsStored[vk.ID] {
+			continue
+		}
+		providers := make(map[string]bool, len(vk.ProviderConfigs))
+		for _, pc := range vk.ProviderConfigs {
+			providers[pc.Provider] = true
+		}
+		providersAfterUpdate[vk.ID] = providers
+	}
+	// Under source of truth the prune then reconciles every key config.json lists to the file's
+	// providers, including a key whose update was skipped, so the file's list decides for those.
+	if forceFileSync && configData.governanceSectionPresent("virtual_keys") {
+		for _, vk := range configData.Governance.VirtualKeys {
+			if _, stored := storedVirtualKeys[vk.ID]; !stored {
+				continue
+			}
+			providers := make(map[string]bool, len(vk.ProviderConfigs))
+			for _, pc := range vk.ProviderConfigs {
+				providers[pc.Provider] = true
+			}
+			providersAfterUpdate[vk.ID] = providers
+		}
+	}
+	providerConfigIDsAfterSync := make(map[uint]bool)
+	for _, vk := range storedVirtualKeys {
+		providers, updated := providersAfterUpdate[vk.ID]
+		for _, pc := range vk.ProviderConfigs {
+			if !updated || providers[pc.Provider] {
+				providerConfigIDsAfterSync[pc.ID] = true
+			} else {
+				removedProviderConfigIDs[pc.ID] = true
+			}
+		}
+	}
+	providerIDsAssignedOnInsert := false
+	// Only keys this sync creates or updates bring their provider configs; a skipped key brings none.
+	// An update keeps the stored row of a provider it already has, under the stored id, so only the
+	// ids of providers it inserts count.
+	for _, vk := range slices.Concat(virtualKeysToAdd, virtualKeysToUpdate) {
+		if keysLeftAsStored[vk.ID] {
+			continue
+		}
+		storedProviders := make(map[string]bool)
+		for _, pc := range storedVirtualKeys[vk.ID].ProviderConfigs {
+			storedProviders[pc.Provider] = true
+		}
+		for _, pc := range vk.ProviderConfigs {
+			switch {
+			case storedProviders[pc.Provider]:
+			case pc.ID == 0:
+				// The store assigns its id on insert, so a budget naming an id not known yet may be
+				// naming this one.
+				providerIDsAssignedOnInsert = true
+			default:
+				providerConfigIDsAfterSync[pc.ID] = true
+			}
+		}
+	}
+	// Model configs with a row when budgets are written: the stored ones, and those the file declares.
+	modelConfigIDsAtWrite := entityIDSet(governanceConfig.ModelConfigs, func(mc configstoreTables.TableModelConfig) string { return mc.ID }, configData.Governance.ModelConfigs)
+	// Under source of truth a kept key's tier for a provider the sync removes from it goes with that
+	// provider config, unless the file declares the tier itself. Default mode keeps a budget on it, as on
+	// main, detached.
+	declaredModelConfigIDs := entityIDSet(configData.Governance.ModelConfigs, func(mc configstoreTables.TableModelConfig) string { return mc.ID }, nil)
+	// The update deletes those tiers in both modes, with every budget on them it does not write.
+	removedTierIDs := make(map[string]bool)
+	for _, mc := range governanceConfig.ModelConfigs {
+		if mc.Scope != configstoreTables.ModelConfigScopeVirtualKey || mc.ModelName != configstoreTables.ModelConfigAllModels ||
+			mc.ScopeID == nil || mc.Provider == nil || declaredModelConfigIDs[mc.ID] {
+			continue
+		}
+		if providers, updated := providersAfterUpdate[*mc.ScopeID]; updated && !providers[*mc.Provider] {
+			removedTierIDs[mc.ID] = true
+			if forceFileSync {
+				delete(modelConfigIDsAtWrite, mc.ID)
+			}
+		}
+	}
+	// Under source of truth the prune then deletes a stored model config the file no longer declares,
+	// and the budgets on it with it, so a budget naming one is skipped now and memory matches the store.
+	// A key's limit tier (all models, on a key) follows the prune's own rules for tiers and stays.
+	if forceFileSync && configData.governanceSectionPresent("model_configs") {
+		declaredIDs := entityIDSet(configData.Governance.ModelConfigs, func(mc configstoreTables.TableModelConfig) string { return mc.ID }, nil)
+		for _, mc := range governanceConfig.ModelConfigs {
+			tier := mc.Scope == configstoreTables.ModelConfigScopeVirtualKey && mc.ModelName == configstoreTables.ModelConfigAllModels
+			if !declaredIDs[mc.ID] && fileManagedModelConfigScope(mc.Scope) && !tier {
+				delete(modelConfigIDsAtWrite, mc.ID)
+			}
+		}
+	}
+	// A model config linking a skipped budget with no row keeps everything else and loses only that
+	// link. A model config skipped for its own reasons (its key has no row) takes the budgets and rate
+	// limit it links with it. Repeat until a round skips nothing new; each round only removes.
+	// Under source of truth the prune deletes a skipped entry's stored row right after the sync, so a
+	// stored row only keeps links valid outside it.
+	storedBudgetIDs := map[string]bool{}
+	if !forceFileSync || !configData.governanceSectionPresent("budgets") {
+		storedBudgetIDs = entityIDSet(storedBudgets, func(b configstoreTables.TableBudget) string { return b.ID }, nil)
+	}
+	storedModelConfigIDs := map[string]bool{}
+	if !forceFileSync || !configData.governanceSectionPresent("model_configs") {
+		storedModelConfigIDs = entityIDSet(governanceConfig.ModelConfigs, func(mc configstoreTables.TableModelConfig) string { return mc.ID }, nil)
+	}
+	// A skipped model config with no row takes the budgets and rate limit it links with it: they exist
+	// for it, and under source of truth they are deleted with it.
+	linkedBudgetIDs := make(map[string]bool)
+	skippedRateLimitIDs := make(map[string]bool)
+	// A budget that names an owner other than the skipped model config (a key, a provider config, another
+	// model config, a team or a customer) is judged by that owner: the skipped model config's link to it is all that goes.
+	ownerOfBudget := make(map[string]string, len(configData.Governance.Budgets))
+	for _, b := range configData.Governance.Budgets {
+		switch {
+		case b.VirtualKeyID != nil && *b.VirtualKeyID != "":
+			ownerOfBudget[b.ID] = "key"
+		case b.ProviderConfigID != nil:
+			ownerOfBudget[b.ID] = "provider config"
+		case b.ModelConfigID != nil && *b.ModelConfigID != "":
+			ownerOfBudget[b.ID] = "model config " + *b.ModelConfigID
+		case b.TeamID != nil && *b.TeamID != "":
+			ownerOfBudget[b.ID] = "team " + *b.TeamID
+		case b.CustomerID != nil && *b.CustomerID != "":
+			ownerOfBudget[b.ID] = "customer " + *b.CustomerID
+		}
+	}
+	collectLinks := func() bool {
+		grew := false
+		inFile := entityIDSet(configData.Governance.ModelConfigs, func(mc configstoreTables.TableModelConfig) string { return mc.ID }, nil)
+		for _, mc := range declaredModelConfigs {
+			if inFile[mc.ID] || storedModelConfigIDs[mc.ID] {
+				continue
+			}
+			links := slices.Clone(mc.BudgetIDs)
+			if mc.BudgetID != nil {
+				links = append(links, *mc.BudgetID)
+			}
+			for _, id := range links {
+				id = strings.TrimSpace(id)
+				if owner := ownerOfBudget[id]; owner != "" && owner != "model config "+mc.ID {
+					continue
+				}
+				if id != "" && !linkedBudgetIDs[id] {
+					linkedBudgetIDs[id] = true
+					grew = true
+				}
+			}
+			if mc.RateLimitID != nil && *mc.RateLimitID != "" {
+				skippedRateLimitIDs[*mc.RateLimitID] = true
+			}
+		}
+		return grew
+	}
+	collectLinks()
+	for {
+		budgetsToAdd, budgetsToUpdate = dropBudgetsOfMissingVirtualKeys(configData.Governance, governanceConfig.Budgets, storedBudgets, budgetsToAdd, budgetsToUpdate, virtualKeyIDsAfterSync, modelConfigIDsAtWrite, droppedModelConfigIDs, providerConfigIDsAfterSync, removedProviderConfigIDs, providerIDsAssignedOnInsert, linkedBudgetIDs)
+		// Budgets with a row when model configs are written: kept file entries, and stored rows.
+		budgetIDsAtWrite := entityIDSet(configData.Governance.Budgets, func(b configstoreTables.TableBudget) string { return b.ID }, nil)
+		for id := range storedBudgetIDs {
+			budgetIDsAtWrite[id] = true
+		}
+		dropBrokenBudgetLinks(configData.Governance.ModelConfigs, budgetIDsAtWrite)
+		if !collectLinks() {
+			break
+		}
+	}
+	rateLimitsToAdd, rateLimitsToUpdate = dropRateLimitsOfSkippedModelConfigs(configData.Governance, governanceConfig.RateLimits, storedRateLimits, rateLimitsToAdd, rateLimitsToUpdate, skippedRateLimitIDs)
+	for id := range skippedRateLimitIDs {
+		delete(rateLimitIDsAtWrite, id)
+	}
+	dropBrokenRateLimitLinksOfModelConfigs(configData.Governance.ModelConfigs, rateLimitIDsAtWrite)
 	// Build the set of entity IDs each non-global scope may reference, so a routing
 	// rule whose scope_id doesn't resolve (e.g. a name typed in place of an ID) is
 	// rejected here instead of silently matching zero requests at eval time.
@@ -4978,8 +5179,16 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			providersToAdd = append(providersToAdd, configData.Governance.Providers[i])
 		}
 	}
-	// Add merged items to config
-	config.GovernanceConfig.Budgets = append(governanceConfig.Budgets, budgetsToAdd...)
+	// Add merged items to config. A budget the sync does not write, left on a provider config or tier
+	// the key update removes, is deleted with it, so memory drops it too.
+	writtenBudgetIDs := entityIDSet(budgetsToUpdate, func(b configstoreTables.TableBudget) string { return b.ID }, budgetsToAdd)
+	config.GovernanceConfig.Budgets = slices.DeleteFunc(append(governanceConfig.Budgets, budgetsToAdd...), func(budget configstoreTables.TableBudget) bool {
+		if writtenBudgetIDs[budget.ID] {
+			return false
+		}
+		return (budget.ProviderConfigID != nil && removedProviderConfigIDs[*budget.ProviderConfigID]) ||
+			(budget.ModelConfigID != nil && removedTierIDs[*budget.ModelConfigID])
+	})
 	config.GovernanceConfig.RateLimits = append(governanceConfig.RateLimits, rateLimitsToAdd...)
 	config.GovernanceConfig.Customers = append(governanceConfig.Customers, customersToAdd...)
 	config.GovernanceConfig.Teams = append(governanceConfig.Teams, teamsToAdd...)
@@ -5530,24 +5739,40 @@ func resolveVirtualKeyCollisions(
 	return slices.DeleteFunc(toAdd, isSkipped)
 }
 
-// dropBudgetsOfMissingVirtualKeys removes config.json budgets whose virtual_key_id names a key
-// with no row after the sync, which would fail it. A skipped update gets its stored row back in
-// the snapshot, which stored mirrors index for index.
+// dropBudgetsOfMissingVirtualKeys removes config.json budgets whose virtual_key_id,
+// provider_config_id or model_config_id names a row that will not exist when the budget is written,
+// which would fail the sync. A skipped update gets its stored row back in the snapshot, which stored
+// mirrors index for index.
 func dropBudgetsOfMissingVirtualKeys(
 	file *configstore.GovernanceConfig,
 	snapshot, stored []configstoreTables.TableBudget,
 	toAdd, toUpdate []configstoreTables.TableBudget,
-	virtualKeyIDs map[string]bool,
+	virtualKeyIDs, modelConfigIDs, droppedModelConfigIDs map[string]bool,
+	providerConfigIDs, removedProviderConfigIDs map[uint]bool,
+	providerIDsAssignedOnInsert bool,
+	linkedBudgetIDs map[string]bool,
 ) ([]configstoreTables.TableBudget, []configstoreTables.TableBudget) {
-	missing := func(budget configstoreTables.TableBudget) bool {
-		return budget.VirtualKeyID != nil && *budget.VirtualKeyID != "" && !virtualKeyIDs[*budget.VirtualKeyID]
-	}
 	dropped := make(map[string]bool)
 	file.Budgets = slices.DeleteFunc(file.Budgets, func(budget configstoreTables.TableBudget) bool {
-		if !missing(budget) {
+		// A budget with a key is written on that key, whatever else it names, as on main.
+		hasKey := budget.VirtualKeyID != nil && *budget.VirtualKeyID != ""
+		switch {
+		case hasKey && !virtualKeyIDs[*budget.VirtualKeyID]:
+			logger.Warn("budget %q from config.json: virtual key %q has no stored row and config.json does not add one; skipping this budget", budget.ID, *budget.VirtualKeyID)
+		case linkedBudgetIDs[budget.ID]:
+			logger.Warn("budget %q from config.json: a model config that links it is skipped and has no row; skipping this budget", budget.ID)
+		case !hasKey && budget.ModelConfigID != nil && droppedModelConfigIDs[*budget.ModelConfigID]:
+			logger.Warn("budget %q from config.json: model config %q is skipped and has no row; skipping this budget", budget.ID, *budget.ModelConfigID)
+		case !hasKey && budget.ModelConfigID != nil && *budget.ModelConfigID != "" && !modelConfigIDs[*budget.ModelConfigID]:
+			logger.Warn("budget %q from config.json: model config %q has no stored row and config.json does not declare it; skipping this budget", budget.ID, *budget.ModelConfigID)
+		// A boot that inserts provider configs without an id cannot tell an unknown id from one of
+		// theirs, so it skips only ids it removes; on others an unknown id is skipped too.
+		case !hasKey && budget.ProviderConfigID != nil && !providerConfigIDs[*budget.ProviderConfigID] &&
+			(!providerIDsAssignedOnInsert || removedProviderConfigIDs[*budget.ProviderConfigID]):
+			logger.Warn("budget %q from config.json: provider config %d will have no row after this sync, and config.json does not declare it; skipping this budget", budget.ID, *budget.ProviderConfigID)
+		default:
 			return false
 		}
-		logger.Warn("budget %q from config.json: virtual key %q has no stored row and config.json does not add one; skipping this budget", budget.ID, *budget.VirtualKeyID)
 		dropped[budget.ID] = true
 		return true
 	})
@@ -5567,26 +5792,120 @@ func dropBudgetsOfMissingVirtualKeys(
 // virtual key with no row after the sync, which would fail it. The usual cause is a key removed from
 // the file while its model configs stayed. One that has a row is updated as before, even to a key
 // with no row, which the store allows, unless it moves onto a key this sync deletes: it then goes with
-// that key, as the prune used to take it.
-func dropModelConfigsOfMissingVirtualKeys(modelConfigs, stored []configstoreTables.TableModelConfig, virtualKeyIDs map[string]bool, deleted []string) []configstoreTables.TableModelConfig {
+// that key, as the prune used to take it. It also returns the ids it removed, for the budgets naming
+// them.
+func dropModelConfigsOfMissingVirtualKeys(modelConfigs, stored []configstoreTables.TableModelConfig, virtualKeyIDs map[string]bool, deleted []string) ([]configstoreTables.TableModelConfig, map[string]bool) {
 	hasRow := make(map[string]bool, len(stored))
 	for _, mc := range stored {
 		hasRow[mc.ID] = true
 	}
-	return slices.DeleteFunc(modelConfigs, func(modelConfig configstoreTables.TableModelConfig) bool {
+	dropped := make(map[string]bool)
+	kept := slices.DeleteFunc(modelConfigs, func(modelConfig configstoreTables.TableModelConfig) bool {
 		if modelConfig.Scope != configstoreTables.ModelConfigScopeVirtualKey || modelConfig.ScopeID == nil || *modelConfig.ScopeID == "" || virtualKeyIDs[*modelConfig.ScopeID] {
 			return false
 		}
 		if slices.Contains(deleted, *modelConfig.ScopeID) {
 			logger.Warn("model config %q from config.json: virtual key %q is removed from config.json and deleted; skipping this model config", modelConfig.ID, *modelConfig.ScopeID)
+			dropped[modelConfig.ID] = true
 			return true
 		}
 		if hasRow[modelConfig.ID] {
 			return false
 		}
 		logger.Warn("model config %q from config.json: virtual key %q has no stored row and config.json does not add one; skipping this model config", modelConfig.ID, *modelConfig.ScopeID)
+		dropped[modelConfig.ID] = true
 		return true
 	})
+	return kept, dropped
+}
+
+// dropRateLimitsOfSkippedModelConfigs removes config.json rate limits that a skipped model config
+// links: they exist for it, and under source of truth are deleted with it. A skipped update gets its
+// stored row back in the snapshot, which stored mirrors index for index.
+func dropRateLimitsOfSkippedModelConfigs(
+	file *configstore.GovernanceConfig,
+	snapshot, stored []configstoreTables.TableRateLimit,
+	toAdd, toUpdate []configstoreTables.TableRateLimit,
+	skippedRateLimitIDs map[string]bool,
+) ([]configstoreTables.TableRateLimit, []configstoreTables.TableRateLimit) {
+	if len(skippedRateLimitIDs) == 0 {
+		return toAdd, toUpdate
+	}
+	file.RateLimits = slices.DeleteFunc(file.RateLimits, func(rateLimit configstoreTables.TableRateLimit) bool {
+		if !skippedRateLimitIDs[rateLimit.ID] {
+			return false
+		}
+		logger.Warn("rate limit %q from config.json: a model config that links it is skipped and has no row; skipping this rate limit", rateLimit.ID)
+		return true
+	})
+	for j := range snapshot {
+		if skippedRateLimitIDs[snapshot[j].ID] && j < len(stored) {
+			snapshot[j] = stored[j]
+		}
+	}
+	isSkipped := func(rateLimit configstoreTables.TableRateLimit) bool { return skippedRateLimitIDs[rateLimit.ID] }
+	return slices.DeleteFunc(toAdd, isSkipped), slices.DeleteFunc(toUpdate, isSkipped)
+}
+
+// dropBrokenBudgetLinks removes from config.json model configs each budget_ids or budget_id link to a
+// budget with no row when they are written, which would fail the sync. The model config is kept, with
+// its other links; only the broken link goes, with a warning.
+func dropBrokenBudgetLinks(modelConfigs []configstoreTables.TableModelConfig, budgetIDs map[string]bool) {
+	for i := range modelConfigs {
+		modelConfig := &modelConfigs[i]
+		// Trimmed, as the link validation reads it. A blank entry links nothing and is left for the write.
+		broken := func(budgetID string) bool {
+			id := strings.TrimSpace(budgetID)
+			if id == "" || budgetIDs[id] {
+				return false
+			}
+			logger.Warn("model config %q from config.json: budget %q it links has no row after this sync; dropping that link", modelConfig.ID, id)
+			return true
+		}
+		if len(modelConfig.BudgetIDs) > 0 {
+			modelConfig.BudgetIDs = slices.DeleteFunc(slices.Clone(modelConfig.BudgetIDs), broken)
+			// The file listed budgets, so the write must still unlink those it no longer lists; an
+			// empty list would leave them linked. A blank entry links nothing and keeps the list non-empty.
+			if len(modelConfig.BudgetIDs) == 0 {
+				modelConfig.BudgetIDs = []string{""}
+			}
+		}
+		if modelConfig.BudgetID != nil && broken(*modelConfig.BudgetID) {
+			modelConfig.BudgetID = nil
+		}
+	}
+}
+
+// dropBrokenRateLimitLinksOfVirtualKeys removes from config.json virtual keys and their provider
+// configs a rate_limit_id naming a rate limit with no row when they are written. The key is kept;
+// only the broken link goes, with a warning.
+func dropBrokenRateLimitLinksOfVirtualKeys(virtualKeys []configstoreTables.TableVirtualKey, rateLimitIDs map[string]bool) {
+	for i := range virtualKeys {
+		vk := &virtualKeys[i]
+		if vk.RateLimitID != nil && *vk.RateLimitID != "" && !rateLimitIDs[*vk.RateLimitID] {
+			logger.Warn("virtual key %q from config.json: rate limit %q it links has no row after this sync; dropping that link", vk.ID, *vk.RateLimitID)
+			vk.RateLimitID = nil
+		}
+		for j := range vk.ProviderConfigs {
+			pc := &vk.ProviderConfigs[j]
+			if pc.RateLimitID != nil && *pc.RateLimitID != "" && !rateLimitIDs[*pc.RateLimitID] {
+				logger.Warn("virtual key %q from config.json: rate limit %q its %s provider config links has no row after this sync; dropping that link", vk.ID, *pc.RateLimitID, pc.Provider)
+				pc.RateLimitID = nil
+			}
+		}
+	}
+}
+
+// dropBrokenRateLimitLinksOfModelConfigs removes from config.json model configs a rate_limit_id naming a
+// rate limit with no row when they are written. The model config is kept; only the link goes.
+func dropBrokenRateLimitLinksOfModelConfigs(modelConfigs []configstoreTables.TableModelConfig, rateLimitIDs map[string]bool) {
+	for i := range modelConfigs {
+		mc := &modelConfigs[i]
+		if mc.RateLimitID != nil && *mc.RateLimitID != "" && !rateLimitIDs[*mc.RateLimitID] {
+			logger.Warn("model config %q from config.json: rate limit %q it links has no row after this sync; dropping that link", mc.ID, *mc.RateLimitID)
+			mc.RateLimitID = nil
+		}
+	}
 }
 
 // fileManagedModelConfigScope reports whether config.json can declare a model config of this scope -

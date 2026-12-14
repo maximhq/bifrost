@@ -367,6 +367,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -29125,6 +29126,59 @@ func memoryLimitAttachments(governance *configstore.GovernanceConfig) (budgets, 
 	return budgets, rateLimits
 }
 
+// linkedBudgets returns the budgets linked to a model config in memory, through its budget_ids or
+// budget_id (a boot from the file) or a budget's model_config_id (a boot from the store), failing when
+// the model config is not in memory.
+func linkedBudgets(t *testing.T, config *Config, modelConfigID string) []string {
+	t.Helper()
+	i := slices.IndexFunc(config.GovernanceConfig.ModelConfigs, func(m tables.TableModelConfig) bool { return m.ID == modelConfigID })
+	require.GreaterOrEqual(t, i, 0, "model config %s is missing from memory", modelConfigID)
+	mc := config.GovernanceConfig.ModelConfigs[i]
+	ids := []string{}
+	for _, id := range append(slices.Clone(mc.BudgetIDs), func() []string {
+		if mc.BudgetID != nil {
+			return []string{*mc.BudgetID}
+		}
+		return nil
+	}()...) {
+		if id = strings.TrimSpace(id); id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	for _, b := range config.GovernanceConfig.Budgets {
+		if b.ModelConfigID != nil && *b.ModelConfigID == modelConfigID && !slices.Contains(ids, b.ID) {
+			ids = append(ids, b.ID)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// memoryBudget finds a budget in memory, top level or inline on a key or provider config.
+func memoryBudget(governance *configstore.GovernanceConfig, id string) *tables.TableBudget {
+	for i := range governance.Budgets {
+		if governance.Budgets[i].ID == id {
+			return &governance.Budgets[i]
+		}
+	}
+	for i := range governance.VirtualKeys {
+		vk := &governance.VirtualKeys[i]
+		for j := range vk.Budgets {
+			if vk.Budgets[j].ID == id {
+				return &vk.Budgets[j]
+			}
+		}
+		for j := range vk.ProviderConfigs {
+			for k := range vk.ProviderConfigs[j].Budgets {
+				if vk.ProviderConfigs[j].Budgets[k].ID == id {
+					return &vk.ProviderConfigs[j].Budgets[k]
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // governanceRowIDs lists the ids of the virtual keys, model configs, budgets (top level and inline) and
 // rate limits in a governance config, each sorted, for comparing one snapshot with another.
 func governanceRowIDs(governance *configstore.GovernanceConfig) map[string][]string {
@@ -29188,6 +29242,16 @@ func bootGovernance(t *testing.T, dir, sourceOfTruth string, governance configst
 	}
 	config, err := LoadConfig(context.Background(), dir)
 	require.NoError(t, err)
+	// A boot a failed assertion aborts never reaches the test's own Close, so close it at the end. Close is
+	// not safe to repeat, and it always closes the store, so a store that still answers was never closed.
+	t.Cleanup(func() {
+		if config.ConfigStore == nil {
+			return
+		}
+		if sqlDB, err := config.ConfigStore.DB().DB(); err == nil && sqlDB.Ping() == nil {
+			config.Close(context.Background())
+		}
+	})
 	return config, recorder.fatals
 }
 
@@ -30287,6 +30351,52 @@ func TestSQLite_VirtualKeyCollisionsAreLeftOut(t *testing.T) {
 
 // TestSQLite_ConfigEntriesOfMissingVirtualKeysAreSkipped: a budget or model config in config.json
 // naming a virtual key with no row is skipped with a warning instead of stopping startup.
+// budgetPlaceInMemory names the key and provider a budget hangs on in the boot snapshot, whichever way
+// the snapshot attaches it: inline on a provider config, top level by a provider_config_id the snapshot
+// also lists, or on the provider's all-models tier.
+func budgetPlaceInMemory(governance *configstore.GovernanceConfig, budgetID string) string {
+	providerConfigs := map[uint]string{}
+	for _, vk := range governance.VirtualKeys {
+		for _, pc := range vk.ProviderConfigs {
+			providerConfigs[pc.ID] = vk.ID + " " + pc.Provider
+			for _, b := range pc.Budgets {
+				if b.ID == budgetID {
+					return vk.ID + " " + pc.Provider
+				}
+			}
+		}
+	}
+	for _, b := range governance.Budgets {
+		if b.ID != budgetID {
+			continue
+		}
+		if b.ProviderConfigID != nil {
+			return providerConfigs[*b.ProviderConfigID]
+		}
+		if b.ModelConfigID == nil {
+			continue
+		}
+		for _, mc := range governance.ModelConfigs {
+			if mc.ID == *b.ModelConfigID && mc.Scope == tables.ModelConfigScopeVirtualKey && mc.ScopeID != nil && mc.Provider != nil &&
+				mc.ModelName == tables.ModelConfigAllModels {
+				return *mc.ScopeID + " " + *mc.Provider
+			}
+		}
+	}
+	for _, mc := range governance.ModelConfigs {
+		// Only the provider's tier counts: a per-model config on that provider is narrower.
+		if mc.Scope != tables.ModelConfigScopeVirtualKey || mc.ScopeID == nil || mc.Provider == nil || mc.ModelName != tables.ModelConfigAllModels {
+			continue
+		}
+		for _, b := range mc.Budgets {
+			if b.ID == budgetID {
+				return *mc.ScopeID + " " + *mc.Provider
+			}
+		}
+	}
+	return ""
+}
+
 func TestSQLite_ConfigEntriesOfMissingVirtualKeysAreSkipped(t *testing.T) {
 	// onlyKeys requires exactly these keys, in the store and in memory.
 	onlyKeys := func(t *testing.T, config *Config, label string, want ...string) {
@@ -30319,10 +30429,21 @@ func TestSQLite_ConfigEntriesOfMissingVirtualKeysAreSkipped(t *testing.T) {
 	modelConfig := func(id, vkID string) tables.TableModelConfig {
 		return tables.TableModelConfig{ID: id, ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr(vkID)}
 	}
+	modelConfigBudget := func(id, modelConfigID string) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 10, ResetDuration: "1M", ModelConfigID: schemas.Ptr(modelConfigID)}
+	}
+	withProviderConfig := func(vk tables.TableVirtualKey, id uint) tables.TableVirtualKey {
+		vk.ProviderConfigs = []tables.TableVirtualKeyProviderConfig{{ID: id, Provider: "openai", AllowedModels: []string{"*"}}}
+		return vk
+	}
+	providerConfigBudget := func(id string, providerConfigID uint) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 10, ResetDuration: "1M", ProviderConfigID: schemas.Ptr(providerConfigID)}
+	}
 	for _, tc := range []struct {
 		name          string
 		sourceOfTruth string
-		before, after configstore.GovernanceConfig
+		// stored is booted between before and after, for rows that need their parent stored first.
+		before, stored, after configstore.GovernanceConfig
 	}{
 		{
 			// The case the delete-first sync would otherwise fail on its first start.
@@ -30337,6 +30458,64 @@ func TestSQLite_ConfigEntriesOfMissingVirtualKeysAreSkipped(t *testing.T) {
 				VirtualKeys:  []tables.TableVirtualKey{key("vk-keep")},
 				Budgets:      []tables.TableBudget{budget("b-gone", "vk-old", 10), budget("b-keep", "vk-keep", 10)},
 				ModelConfigs: []tables.TableModelConfig{modelConfig("mc-gone", "vk-old"), modelConfig("mc-keep", "vk-keep")},
+			},
+		},
+		{
+			// The budget names the key's model config, not the key.
+			name:          "a key leaves the file and a budget on its model config stays",
+			sourceOfTruth: SourceOfTruthConfigJSON,
+			before: configstore.GovernanceConfig{
+				VirtualKeys:  []tables.TableVirtualKey{key("vk-old"), key("vk-keep")},
+				ModelConfigs: []tables.TableModelConfig{modelConfig("mc-gone", "vk-old"), modelConfig("mc-keep", "vk-keep")},
+			},
+			stored: configstore.GovernanceConfig{
+				VirtualKeys:  []tables.TableVirtualKey{key("vk-old"), key("vk-keep")},
+				Budgets:      []tables.TableBudget{modelConfigBudget("b-gone", "mc-gone"), budget("b-keep", "vk-keep", 10)},
+				ModelConfigs: []tables.TableModelConfig{modelConfig("mc-gone", "vk-old"), modelConfig("mc-keep", "vk-keep")},
+			},
+			after: configstore.GovernanceConfig{
+				VirtualKeys:  []tables.TableVirtualKey{key("vk-keep")},
+				Budgets:      []tables.TableBudget{modelConfigBudget("b-gone", "mc-gone"), budget("b-keep", "vk-keep", 10)},
+				ModelConfigs: []tables.TableModelConfig{modelConfig("mc-gone", "vk-old"), modelConfig("mc-keep", "vk-keep")},
+			},
+		},
+		{
+			name:          "a key leaves the file and a budget on its provider config stays",
+			sourceOfTruth: SourceOfTruthConfigJSON,
+			before: configstore.GovernanceConfig{
+				VirtualKeys:  []tables.TableVirtualKey{withProviderConfig(key("vk-old"), 42), key("vk-keep")},
+				Budgets:      []tables.TableBudget{budget("b-keep", "vk-keep", 10)},
+				ModelConfigs: []tables.TableModelConfig{modelConfig("mc-keep", "vk-keep")},
+			},
+			stored: configstore.GovernanceConfig{
+				VirtualKeys:  []tables.TableVirtualKey{withProviderConfig(key("vk-old"), 42), key("vk-keep")},
+				Budgets:      []tables.TableBudget{providerConfigBudget("b-gone", 42), budget("b-keep", "vk-keep", 10)},
+				ModelConfigs: []tables.TableModelConfig{modelConfig("mc-keep", "vk-keep")},
+			},
+			after: configstore.GovernanceConfig{
+				VirtualKeys:  []tables.TableVirtualKey{key("vk-keep")},
+				Budgets:      []tables.TableBudget{providerConfigBudget("b-gone", 42), budget("b-keep", "vk-keep", 10)},
+				ModelConfigs: []tables.TableModelConfig{modelConfig("mc-keep", "vk-keep")},
+			},
+		},
+		{
+			// The key stays, but its provider config, and so the budget's owner, does not.
+			name:          "a kept key loses a provider config and a budget on it stays",
+			sourceOfTruth: SourceOfTruthConfigJSON,
+			before: configstore.GovernanceConfig{
+				VirtualKeys:  []tables.TableVirtualKey{key("vk-old"), withProviderConfig(key("vk-keep"), 42)},
+				Budgets:      []tables.TableBudget{budget("b-keep", "vk-keep", 10)},
+				ModelConfigs: []tables.TableModelConfig{modelConfig("mc-keep", "vk-keep")},
+			},
+			stored: configstore.GovernanceConfig{
+				VirtualKeys:  []tables.TableVirtualKey{key("vk-old"), withProviderConfig(key("vk-keep"), 42)},
+				Budgets:      []tables.TableBudget{providerConfigBudget("b-gone", 42), budget("b-keep", "vk-keep", 10)},
+				ModelConfigs: []tables.TableModelConfig{modelConfig("mc-keep", "vk-keep")},
+			},
+			after: configstore.GovernanceConfig{
+				VirtualKeys:  []tables.TableVirtualKey{key("vk-keep")},
+				Budgets:      []tables.TableBudget{providerConfigBudget("b-gone", 42), budget("b-keep", "vk-keep", 10)},
+				ModelConfigs: []tables.TableModelConfig{modelConfig("mc-keep", "vk-keep")},
 			},
 		},
 		{
@@ -30362,6 +30541,38 @@ func TestSQLite_ConfigEntriesOfMissingVirtualKeysAreSkipped(t *testing.T) {
 				require.Empty(t, fatals, "boot %d", boot)
 				config.Close(ctx)
 			}
+			if tc.stored.VirtualKeys != nil {
+				config, fatals := bootGovernance(t, tempDir, tc.sourceOfTruth, tc.stored, nil)
+				require.Empty(t, fatals, "stored boot")
+				// Each budget is stored on the owner it names, so the edit has a real attachment to remove.
+				owners, _ := virtualKeyLimitOwners(t, config)
+				levels, _ := virtualKeyLimitLevels(t, config)
+				for _, declared := range tc.stored.Budgets {
+					var wantOwner, wantLevel string
+					switch {
+					case declared.VirtualKeyID != nil:
+						wantOwner, wantLevel = *declared.VirtualKeyID, "key"
+					case declared.ModelConfigID != nil:
+						for _, mc := range tc.stored.ModelConfigs {
+							if mc.ID == *declared.ModelConfigID {
+								wantOwner, wantLevel = *mc.ScopeID, "model "+mc.ModelName
+							}
+						}
+					case declared.ProviderConfigID != nil:
+						for _, vk := range tc.stored.VirtualKeys {
+							for _, pc := range vk.ProviderConfigs {
+								if pc.ID == *declared.ProviderConfigID {
+									wantOwner, wantLevel = vk.ID, "provider "+pc.Provider
+								}
+							}
+						}
+					}
+					require.NotEmpty(t, wantOwner, "stored boot: the fixture's budget %s names no declared owner", declared.ID)
+					assert.Equal(t, wantOwner, owners[declared.ID], "stored boot: owner of budget %s", declared.ID)
+					assert.Equal(t, wantLevel, levels[declared.ID], "stored boot: level of budget %s", declared.ID)
+				}
+				config.Close(ctx)
+			}
 			// New valid entries in the same edit: skipping the bad ones must not drop these.
 			after := tc.after
 			after.Budgets = append(slices.Clone(tc.after.Budgets), budget("b-new", "vk-keep", 10))
@@ -30375,6 +30586,15 @@ func TestSQLite_ConfigEntriesOfMissingVirtualKeysAreSkipped(t *testing.T) {
 				require.Len(t, stored, 1, "boot %d", boot)
 				assert.Equal(t, "vk-keep", stored[0].ID)
 				onlyKeys(t, config, fmt.Sprintf("boot %d", boot), "vk-keep")
+				// No case keeps provider config 42, in the store or on the key in memory.
+				var providerConfig42 int64
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKeyProviderConfig{}).Where("id = ?", 42).Count(&providerConfig42).Error)
+				assert.Zero(t, providerConfig42, "boot %d: provider config 42 remains", boot)
+				for _, vk := range config.GovernanceConfig.VirtualKeys {
+					for _, pc := range vk.ProviderConfigs {
+						assert.NotEqual(t, uint(42), pc.ID, "boot %d: provider config 42 is on %s in memory", boot, vk.ID)
+					}
+				}
 				budgetOwners, _ := virtualKeyLimitOwners(t, config)
 				assert.Equal(t, map[string]string{"b-keep": "vk-keep", "b-new": "vk-keep"}, budgetOwners, "boot %d", boot)
 				for _, row := range []struct {
@@ -30455,6 +30675,938 @@ func TestSQLite_ConfigEntriesOfMissingVirtualKeysAreSkipped(t *testing.T) {
 			}
 		})
 	}
+
+	// The same, with a budget on the model config: it stays, and its edit applies, in both modes.
+	for _, mode := range []struct{ name, sourceOfTruth string }{{"default mode", ""}, {"source of truth", SourceOfTruthConfigJSON}} {
+		t.Run(mode.name+": a model config with a budget is pointed at a key that does not exist", func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			declare := func(scopeID string, budgets ...tables.TableBudget) configstore.GovernanceConfig {
+				return configstore.GovernanceConfig{
+					VirtualKeys:  []tables.TableVirtualKey{key("vk-keep")},
+					ModelConfigs: []tables.TableModelConfig{modelConfig("mc-1", scopeID)},
+					Budgets:      budgets,
+				}
+			}
+			for _, gov := range []configstore.GovernanceConfig{
+				declare("vk-keep"), declare("vk-keep"), declare("vk-keep", modelConfigBudget("b-1", "mc-1")),
+			} {
+				config, fatals := bootGovernance(t, tempDir, mode.sourceOfTruth, gov, nil)
+				require.Empty(t, fatals)
+				config.Close(ctx)
+			}
+			edited := modelConfigBudget("b-1", "mc-1")
+			edited.MaxLimit = 20
+			for boot := 1; boot <= 2; boot++ {
+				config, fatals := bootGovernance(t, tempDir, mode.sourceOfTruth, declare("vk-typo", edited), nil)
+				require.Empty(t, fatals, "boot %d", boot)
+				var modelConfigs []tables.TableModelConfig
+				require.NoError(t, config.ConfigStore.DB().Where("id = ?", "mc-1").Find(&modelConfigs).Error)
+				require.Len(t, modelConfigs, 1, "boot %d: the stored model config is kept", boot)
+				assert.Equal(t, tables.ModelConfigScopeVirtualKey, modelConfigs[0].Scope, "boot %d: mc-1's scope", boot)
+				assert.Equal(t, schemas.Ptr("vk-typo"), modelConfigs[0].ScopeID, "boot %d: mc-1's key", boot)
+				if i := slices.IndexFunc(config.GovernanceConfig.ModelConfigs, func(m tables.TableModelConfig) bool { return m.ID == "mc-1" }); assert.GreaterOrEqual(t, i, 0, "boot %d: mc-1 is missing from memory", boot) {
+					assert.Equal(t, tables.ModelConfigScopeVirtualKey, config.GovernanceConfig.ModelConfigs[i].Scope, "boot %d: mc-1's scope in memory", boot)
+					assert.Equal(t, schemas.Ptr("vk-typo"), config.GovernanceConfig.ModelConfigs[i].ScopeID, "boot %d: mc-1's key in memory", boot)
+				}
+				var stored []tables.TableBudget
+				require.NoError(t, config.ConfigStore.DB().Where("id = ?", "b-1").Find(&stored).Error)
+				require.Len(t, stored, 1, "boot %d: the budget on a kept model config is kept", boot)
+				assert.Equal(t, float64(20), stored[0].MaxLimit, "boot %d: the budget's edit is applied", boot)
+				assert.Equal(t, schemas.Ptr("mc-1"), stored[0].ModelConfigID, "boot %d: the budget left its model config", boot)
+				inMemory := slices.IndexFunc(config.GovernanceConfig.Budgets, func(b tables.TableBudget) bool { return b.ID == "b-1" })
+				require.GreaterOrEqual(t, inMemory, 0, "boot %d: the budget is missing from memory", boot)
+				assert.Equal(t, float64(20), config.GovernanceConfig.Budgets[inMemory].MaxLimit, "boot %d", boot)
+				assert.Equal(t, schemas.Ptr("mc-1"), config.GovernanceConfig.Budgets[inMemory].ModelConfigID, "boot %d: the budget in memory left its model config", boot)
+				config.Close(ctx)
+			}
+		})
+	}
+
+	// A new key whose env value does not resolve is skipped, so its provider config 42 is never
+	// created, and a budget naming 42 is skipped with it instead of failing the sync.
+	for _, mode := range []struct{ name, sourceOfTruth string }{{"default mode", ""}, {"source of truth", SourceOfTruthConfigJSON}} {
+		t.Run(mode.name+": a budget names a provider config of a key whose secret does not resolve", func(t *testing.T) {
+			initTestLogger()
+			// Unset whatever the environment has, so the reference cannot resolve; t.Setenv restores it.
+			t.Setenv("TEST_UNSET_VK_SECRET", "")
+			require.NoError(t, os.Unsetenv("TEST_UNSET_VK_SECRET"))
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			gov := func(withNewKey bool) configstore.GovernanceConfig {
+				g := configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-keep")}}
+				if withNewKey {
+					vk := withProviderConfig(key("vk-new"), 42)
+					vk.Value = *schemas.NewSecretVar("sk-bf-unresolved-placeholder")
+					g.VirtualKeys = append(g.VirtualKeys, vk)
+					g.Budgets = []tables.TableBudget{providerConfigBudget("b-42", 42)}
+				}
+				return g
+			}
+			// The marshal writes resolved values, so the env reference goes into the file itself.
+			unresolved := func(raw []byte) []byte {
+				return bytes.ReplaceAll(raw, []byte(`"sk-bf-unresolved-placeholder"`), []byte(`"env.TEST_UNSET_VK_SECRET"`))
+			}
+			for boot := 1; boot <= 4; boot++ {
+				config, fatals := bootGovernance(t, tempDir, mode.sourceOfTruth, gov(boot > 2), nil, unresolved)
+				require.Empty(t, fatals, "boot %d", boot)
+				if boot > 2 {
+					var keys, budgets int64
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Where("id = ?", "vk-new").Count(&keys).Error)
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "b-42").Count(&budgets).Error)
+					assert.Zero(t, keys, "boot %d: the key with an unresolved secret was created", boot)
+					assert.Zero(t, budgets, "boot %d: the budget on its provider config was written", boot)
+					assert.NotContains(t, governanceRowIDs(config.GovernanceConfig)["budgets"], "b-42", "boot %d: the skipped budget is in memory", boot)
+					assert.NotContains(t, governanceRowIDs(config.GovernanceConfig)["virtual keys"], "vk-new", "boot %d: the key with no row is in memory", boot)
+				}
+				config.Close(ctx)
+			}
+			// Once the secret resolves, the same file creates the key, its provider config 42 and the budget on it.
+			t.Setenv("TEST_UNSET_VK_SECRET", "sk-bf-recovered")
+			config, fatals := bootGovernance(t, tempDir, mode.sourceOfTruth, gov(true), nil, unresolved)
+			defer config.Close(ctx)
+			require.Empty(t, fatals, "recovery boot")
+			var providerConfig tables.TableVirtualKeyProviderConfig
+			require.NoError(t, config.ConfigStore.DB().First(&providerConfig, "id = ?", 42).Error, "recovery boot: provider config 42 was not created")
+			assert.Equal(t, "vk-new", providerConfig.VirtualKeyID, "recovery boot: provider config 42's key")
+			owners, _ := virtualKeyLimitOwners(t, config)
+			levels, _ := virtualKeyLimitLevels(t, config)
+			assert.Equal(t, "vk-new", owners["b-42"], "recovery boot: owner of b-42")
+			assert.Equal(t, "provider openai", levels["b-42"], "recovery boot: level of b-42")
+			assert.Contains(t, governanceRowIDs(config.GovernanceConfig)["virtual keys"], "vk-new", "recovery boot: vk-new is missing from memory")
+			assert.Contains(t, governanceRowIDs(config.GovernanceConfig)["budgets"], "b-42", "recovery boot: b-42 is missing from memory")
+			assert.Equal(t, "vk-new openai", budgetPlaceInMemory(config.GovernanceConfig, "b-42"), "recovery boot: where memory attaches b-42")
+		})
+	}
+
+	// A stored key whose secret stops resolving keeps its stored row, but the prune still reconciles its
+	// provider configs to the file. A budget on one the file drops goes on the same boot, not the next.
+	t.Run("source of truth: a key whose secret stops resolving drops a provider config a budget names", func(t *testing.T) {
+		initTestLogger()
+		t.Setenv("TEST_UNSET_VK_SECRET", "")
+		require.NoError(t, os.Unsetenv("TEST_UNSET_VK_SECRET"))
+		tempDir := createTempDir(t)
+		ctx := context.Background()
+		// A second provider config the file keeps, so dropping every one would be caught.
+		anthropic := tables.TableVirtualKeyProviderConfig{ID: 43, Provider: "anthropic", AllowedModels: []string{"*"}}
+		withBoth := withProviderConfig(key("vk-keep"), 42)
+		withBoth.ProviderConfigs = append(withBoth.ProviderConfigs, anthropic)
+		before := configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{withBoth}}
+		stored := before
+		stored.Budgets = []tables.TableBudget{providerConfigBudget("b-42", 42)}
+		edited := key("vk-keep")
+		edited.ProviderConfigs = []tables.TableVirtualKeyProviderConfig{anthropic}
+		edited.Value = *schemas.NewSecretVar("sk-bf-unresolved-placeholder")
+		after := configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{edited}, Budgets: stored.Budgets}
+		unresolved := func(raw []byte) []byte {
+			return bytes.ReplaceAll(raw, []byte(`"sk-bf-unresolved-placeholder"`), []byte(`"env.TEST_UNSET_VK_SECRET"`))
+		}
+		for boot, gov := range []configstore.GovernanceConfig{before, stored, after, after} {
+			config, fatals := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, gov, nil, unresolved)
+			require.Empty(t, fatals, "boot %d", boot+1)
+			if boot == 1 {
+				owners, _ := virtualKeyLimitOwners(t, config)
+				require.Equal(t, "vk-keep", owners["b-42"], "the budget was not stored on provider config 42")
+			}
+			if boot >= 2 {
+				var storedProviderConfigs []tables.TableVirtualKeyProviderConfig
+				var budgets int64
+				require.NoError(t, config.ConfigStore.DB().Where("virtual_key_id = ?", "vk-keep").Find(&storedProviderConfigs).Error)
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "b-42").Count(&budgets).Error)
+				var providers []string
+				for _, pc := range storedProviderConfigs {
+					providers = append(providers, fmt.Sprintf("%d %s", pc.ID, pc.Provider))
+				}
+				// By id too: deleting both and recreating anthropic under a new id must fail.
+				assert.Equal(t, []string{"43 anthropic"}, providers, "boot %d: vk-keep's provider configs", boot+1)
+				i := slices.IndexFunc(config.GovernanceConfig.VirtualKeys, func(vk tables.TableVirtualKey) bool { return vk.ID == "vk-keep" })
+				if assert.GreaterOrEqual(t, i, 0, "boot %d: vk-keep is missing from memory", boot+1) {
+					var inMemory []string
+					for _, pc := range config.GovernanceConfig.VirtualKeys[i].ProviderConfigs {
+						inMemory = append(inMemory, fmt.Sprintf("%d %s", pc.ID, pc.Provider))
+					}
+					assert.Equal(t, []string{"43 anthropic"}, inMemory, "boot %d: vk-keep's provider configs in memory", boot+1)
+				}
+				assert.Zero(t, budgets, "boot %d: the budget on the dropped provider config remains", boot+1)
+				assert.NotContains(t, governanceRowIDs(config.GovernanceConfig)["budgets"], "b-42", "boot %d: the budget is in memory", boot+1)
+				onlyKeys(t, config, fmt.Sprintf("boot %d", boot+1), "vk-keep")
+			}
+			config.Close(ctx)
+		}
+	})
+
+	// A model config's budget_ids edited to entries that all drop still unlinks the budgets it no longer
+	// lists, as a list of other budgets would; an empty or omitted list leaves them linked, as on main.
+	for _, mode := range []struct{ name, sourceOfTruth string }{{"default mode", ""}, {"source of truth", SourceOfTruthConfigJSON}} {
+		for _, tc := range []struct {
+			name     string
+			next     []string
+			unlinked bool
+		}{
+			{"a missing budget", []string{"b-typo"}, true},
+			{"a blank entry", []string{" "}, true},
+			{"a missing budget and a blank", []string{"b-typo", " "}, true},
+			{"another budget", []string{"b-new"}, true},
+			{"an empty list", []string{}, false}, // written as "budget_ids": [] below
+			{"no list", nil, false},
+		} {
+			t.Run(mode.name+": budget_ids edited to "+tc.name, func(t *testing.T) {
+				initTestLogger()
+				tempDir := createTempDir(t)
+				ctx := context.Background()
+				gov := func(ids []string) configstore.GovernanceConfig {
+					mc := modelConfig("mc-1", "vk-keep")
+					mc.BudgetIDs = ids
+					return configstore.GovernanceConfig{
+						VirtualKeys:  []tables.TableVirtualKey{key("vk-keep")},
+						Budgets:      []tables.TableBudget{{ID: "b-old", MaxLimit: 10, ResetDuration: "1M"}, {ID: "b-new", MaxLimit: 10, ResetDuration: "1M"}},
+						ModelConfigs: []tables.TableModelConfig{mc},
+					}
+				}
+				// The marshal omits an empty budget_ids, so the explicit [] goes into the file itself.
+				explicitEmpty := func(raw []byte) []byte {
+					out := regexp.MustCompile(`"id":\s*"mc-1"`).ReplaceAll(raw, []byte(`"budget_ids": [], "id": "mc-1"`))
+					require.NotEqual(t, raw, out, "mc-1 not found in the written file")
+					return out
+				}
+				for boot, ids := range [][]string{{"b-old"}, {"b-old"}, tc.next, tc.next} {
+					var rewrite []func([]byte) []byte
+					if boot >= 2 && ids != nil && len(ids) == 0 {
+						rewrite = append(rewrite, explicitEmpty)
+					}
+					config, fatals := bootGovernance(t, tempDir, mode.sourceOfTruth, gov(ids), nil, rewrite...)
+					require.Empty(t, fatals, "boot %d", boot+1)
+					var budget tables.TableBudget
+					require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", "b-old").Error)
+					switch {
+					case boot < 2 || !tc.unlinked:
+						assert.Equal(t, schemas.Ptr("mc-1"), budget.ModelConfigID, "boot %d: b-old left the model config", boot+1)
+					default:
+						assert.Nil(t, budget.ModelConfigID, "boot %d: b-old is still linked to the model config", boot+1)
+					}
+					if boot >= 2 && slices.Contains(tc.next, "b-new") {
+						var replacement tables.TableBudget
+						require.NoError(t, config.ConfigStore.DB().First(&replacement, "id = ?", "b-new").Error)
+						assert.Equal(t, schemas.Ptr("mc-1"), replacement.ModelConfigID, "boot %d: b-new is not linked to the model config", boot+1)
+					}
+					var modelConfigs int64
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableModelConfig{}).Where("id = ?", "mc-1").Count(&modelConfigs).Error)
+					assert.EqualValues(t, 1, modelConfigs, "boot %d: the model config was not kept", boot+1)
+					config.Close(ctx)
+				}
+			})
+		}
+	}
+
+	// The update keeps vk-keep's openai provider config under its stored id 42, whatever id the file
+	// gives it, so a budget naming the file's 99 is skipped and one naming 42 is written.
+	t.Run("a budget names a provider config id the update does not keep", func(t *testing.T) {
+		initTestLogger()
+		tempDir := createTempDir(t)
+		ctx := context.Background()
+		before := configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{withProviderConfig(key("vk-keep"), 42)}}
+		after := configstore.GovernanceConfig{
+			VirtualKeys: []tables.TableVirtualKey{withProviderConfig(key("vk-keep"), 99)},
+			Budgets:     []tables.TableBudget{providerConfigBudget("b-99", 99), providerConfigBudget("b-42", 42)},
+		}
+		for boot, gov := range []configstore.GovernanceConfig{before, before, after, after} {
+			config, fatals := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, gov, nil)
+			require.Empty(t, fatals, "boot %d", boot+1)
+			if boot >= 2 {
+				var providerConfigs []uint
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKeyProviderConfig{}).Pluck("id", &providerConfigs).Error)
+				assert.Equal(t, []uint{42}, providerConfigs, "boot %d", boot+1)
+				var budgets []string
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Order("id").Pluck("id", &budgets).Error)
+				assert.Equal(t, []string{"b-42"}, budgets, "boot %d", boot+1)
+				assert.Equal(t, []string{"b-42"}, governanceRowIDs(config.GovernanceConfig)["budgets"], "boot %d: budgets in memory", boot+1)
+				owners, _ := virtualKeyLimitOwners(t, config)
+				levels, _ := virtualKeyLimitLevels(t, config)
+				assert.Equal(t, "vk-keep", owners["b-42"], "boot %d: owner of b-42", boot+1)
+				assert.Equal(t, "provider openai", levels["b-42"], "boot %d: level of b-42", boot+1)
+			}
+			config.Close(ctx)
+		}
+	})
+
+	// A provider config declared without an id gets its id from the store when it is created. A
+	// budget naming that id in the same file is written on that boot, as on main, not skipped.
+	t.Run("a budget names the id a new provider config is given", func(t *testing.T) {
+		initTestLogger()
+		tempDir := createTempDir(t)
+		ctx := context.Background()
+		before := configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-keep")}}
+		after := configstore.GovernanceConfig{
+			VirtualKeys: []tables.TableVirtualKey{key("vk-keep"), withProviderConfig(key("vk-new"), 0)},
+			Budgets:     []tables.TableBudget{providerConfigBudget("b-1", 1)},
+		}
+		for boot, gov := range []configstore.GovernanceConfig{before, before, after} {
+			config, fatals := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, gov, nil)
+			require.Empty(t, fatals, "boot %d", boot+1)
+			if boot == 2 {
+				var providerConfigs []uint
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKeyProviderConfig{}).Pluck("id", &providerConfigs).Error)
+				require.Equal(t, []uint{1}, providerConfigs, "the store gave the new provider config another id")
+				var count int64
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "b-1").Count(&count).Error)
+				assert.EqualValues(t, 1, count, "the budget on the new provider config was skipped")
+				assert.Contains(t, governanceRowIDs(config.GovernanceConfig)["budgets"], "b-1", "the budget on the new provider config is missing from memory")
+				owners, _ := virtualKeyLimitOwners(t, config)
+				levels, _ := virtualKeyLimitLevels(t, config)
+				assert.Equal(t, "vk-new", owners["b-1"], "owner of b-1")
+				assert.Equal(t, "provider openai", levels["b-1"], "level of b-1")
+				assert.Equal(t, "vk-new openai", budgetPlaceInMemory(config.GovernanceConfig, "b-1"), "where memory attaches b-1")
+			}
+			config.Close(ctx)
+		}
+	})
+
+	// A kept key drops a provider config while a budget naming it stays: the budget goes with the
+	// provider config, and memory does not list it, in both modes.
+	for _, mode := range []struct{ name, sourceOfTruth string }{{"default mode", ""}, {"source of truth", SourceOfTruthConfigJSON}} {
+		t.Run(mode.name+": a budget on a dropped provider config goes with it", func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			before := configstore.GovernanceConfig{
+				VirtualKeys: []tables.TableVirtualKey{withProviderConfig(key("vk-keep"), 42)},
+				Budgets:     []tables.TableBudget{providerConfigBudget("b-pc", 42), budget("b-keep", "vk-keep", 10)},
+			}
+			after := configstore.GovernanceConfig{
+				VirtualKeys: []tables.TableVirtualKey{key("vk-keep")},
+				Budgets:     before.Budgets,
+			}
+			for boot, gov := range []configstore.GovernanceConfig{before, after, after} {
+				config, fatals := bootGovernance(t, tempDir, mode.sourceOfTruth, gov, nil)
+				require.Empty(t, fatals, "boot %d", boot+1)
+				var budgets []string
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Order("id").Pluck("id", &budgets).Error)
+				inMemory := governanceRowIDs(config.GovernanceConfig)["budgets"]
+				if boot == 0 {
+					require.Equal(t, []string{"b-keep", "b-pc"}, budgets, "boot 1: stored budgets")
+				} else {
+					assert.Equal(t, []string{"b-keep"}, budgets, "boot %d: stored budgets", boot+1)
+					assert.NotContains(t, inMemory, "b-pc", "boot %d: b-pc is in memory but has no row", boot+1)
+				}
+				assert.Contains(t, inMemory, "b-keep", "boot %d: b-keep is missing from memory", boot+1)
+				config.Close(ctx)
+			}
+		})
+	}
+
+	// Both on one boot: a removed provider config's budget is still skipped while a new provider config
+	// gets its id from the store, and a budget naming that new id is still written.
+	t.Run("a provider config is removed while a new one gets its id on the same boot", func(t *testing.T) {
+		initTestLogger()
+		tempDir := createTempDir(t)
+		ctx := context.Background()
+		// A kept provider config above 42 fixes the id the new one is given, whichever way the store assigns it.
+		keep := key("vk-keep")
+		keep.ProviderConfigs = []tables.TableVirtualKeyProviderConfig{{ID: 50, Provider: "anthropic", AllowedModels: []string{"*"}}}
+		before := configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{withProviderConfig(key("vk-old"), 42), keep}}
+		stored := before
+		stored.Budgets = []tables.TableBudget{providerConfigBudget("b-gone", 42)}
+		after := configstore.GovernanceConfig{
+			VirtualKeys: []tables.TableVirtualKey{keep, withProviderConfig(key("vk-new"), 0)},
+			Budgets:     []tables.TableBudget{providerConfigBudget("b-gone", 42), providerConfigBudget("b-new", 51)},
+		}
+		for boot, gov := range []configstore.GovernanceConfig{before, stored, after, after} {
+			config, fatals := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, gov, nil)
+			require.Empty(t, fatals, "boot %d", boot+1)
+			if boot == 1 {
+				// The edit must remove an attachment that really exists.
+				owners, _ := virtualKeyLimitOwners(t, config)
+				levels, _ := virtualKeyLimitLevels(t, config)
+				require.Equal(t, "vk-old", owners["b-gone"], "b-gone was not stored on vk-old")
+				require.Equal(t, "provider openai", levels["b-gone"], "b-gone was not stored on vk-old's openai provider config")
+			}
+			if boot >= 2 {
+				var providerConfigs []uint
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKeyProviderConfig{}).Order("id").Pluck("id", &providerConfigs).Error)
+				require.Equal(t, []uint{50, 51}, providerConfigs, "boot %d: provider config ids", boot+1)
+				var gone int64
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "b-gone").Count(&gone).Error)
+				assert.Zero(t, gone, "boot %d: b-gone was written against the removed provider config", boot+1)
+				assert.NotContains(t, governanceRowIDs(config.GovernanceConfig)["budgets"], "b-gone", "boot %d: b-gone is in memory", boot+1)
+				owners, _ := virtualKeyLimitOwners(t, config)
+				levels, _ := virtualKeyLimitLevels(t, config)
+				assert.Equal(t, "vk-new", owners["b-new"], "boot %d: owner of b-new", boot+1)
+				assert.Equal(t, "provider openai", levels["b-new"], "boot %d: level of b-new", boot+1)
+				assert.Contains(t, governanceRowIDs(config.GovernanceConfig)["budgets"], "b-new", "boot %d: b-new is missing from memory", boot+1)
+			}
+			config.Close(ctx)
+		}
+	})
+
+	// A model config that links a skipped budget keeps everything else and only loses that link, so its
+	// other budgets stay on it. Padding in the link is trimmed, as the write path trims it.
+	for _, mode := range []struct{ name, sourceOfTruth string }{{"default mode", ""}, {"source of truth", SourceOfTruthConfigJSON}} {
+		t.Run(mode.name+": a model config links a budget that is skipped", func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			linking := func(id, model string, budgetIDs ...string) tables.TableModelConfig {
+				mc := modelConfig(id, "vk-keep")
+				mc.ModelName = model
+				mc.BudgetIDs = budgetIDs
+				return mc
+			}
+			before := configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-keep")}}
+			after := configstore.GovernanceConfig{
+				VirtualKeys: []tables.TableVirtualKey{key("vk-keep")},
+				Budgets: []tables.TableBudget{providerConfigBudget("b-bad", 999), {ID: "b-good", MaxLimit: 10, ResetDuration: "1M"},
+					budget("b-keep", "vk-keep", 10)},
+				ModelConfigs: []tables.TableModelConfig{linking("mc-bad", "gpt-4o", "b-bad", "b-good"), linking("mc-padded", "gpt-4o-mini", " b-bad ")},
+			}
+			for boot, gov := range []configstore.GovernanceConfig{before, before, after, after} {
+				config, fatals := bootGovernance(t, tempDir, mode.sourceOfTruth, gov, nil)
+				require.Empty(t, fatals, "boot %d", boot+1)
+				if boot >= 2 {
+					var budgets, modelConfigs []string
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Order("id").Pluck("id", &budgets).Error)
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableModelConfig{}).Where("id IN ?", []string{"mc-bad", "mc-padded"}).Order("id").Pluck("id", &modelConfigs).Error)
+					assert.Equal(t, []string{"b-good", "b-keep"}, budgets, "boot %d: stored budgets", boot+1)
+					assert.Equal(t, []string{"mc-bad", "mc-padded"}, modelConfigs, "boot %d: the model configs are kept", boot+1)
+					var good tables.TableBudget
+					require.NoError(t, config.ConfigStore.DB().First(&good, "id = ?", "b-good").Error)
+					if assert.NotNil(t, good.ModelConfigID, "boot %d: b-good lost its model config", boot+1) {
+						assert.Equal(t, "mc-bad", *good.ModelConfigID, "boot %d", boot+1)
+					}
+					inMemory := governanceRowIDs(config.GovernanceConfig)
+					assert.Equal(t, budgets, inMemory["budgets"], "boot %d: budgets in memory", boot+1)
+					assert.Contains(t, inMemory["model configs"], "mc-bad", "boot %d", boot+1)
+					assert.Contains(t, inMemory["model configs"], "mc-padded", "boot %d", boot+1)
+					assert.Equal(t, []string{"b-good"}, linkedBudgets(t, config, "mc-bad"), "boot %d: mc-bad's links in memory", boot+1)
+					assert.Empty(t, linkedBudgets(t, config, "mc-padded"), "boot %d: mc-padded's links in memory", boot+1)
+				}
+				config.Close(ctx)
+			}
+		})
+	}
+
+	// The same when the linked budget was stored before its entry went bad: every boot still starts.
+	for _, mode := range []struct{ name, sourceOfTruth string }{{"default mode", ""}, {"source of truth", SourceOfTruthConfigJSON}} {
+		t.Run(mode.name+": a stored model config links a budget whose entry goes bad", func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			// The bad boots also make a valid edit to mc-1: in default mode the stored budget stays, so
+			// the link is valid and that edit must apply.
+			declare := func(providerConfigID *uint, model string) configstore.GovernanceConfig {
+				linked := tables.TableBudget{ID: "b-linked", MaxLimit: 10, ResetDuration: "1M", ProviderConfigID: providerConfigID}
+				mc := modelConfig("mc-1", "vk-keep")
+				mc.ModelName = model
+				mc.BudgetIDs = []string{"b-linked"}
+				return configstore.GovernanceConfig{
+					VirtualKeys:  []tables.TableVirtualKey{key("vk-keep")},
+					Budgets:      []tables.TableBudget{linked},
+					ModelConfigs: []tables.TableModelConfig{mc},
+				}
+			}
+			bad := declare(schemas.Ptr(uint(999)), "gpt-4o-mini")
+			for boot, gov := range []configstore.GovernanceConfig{declare(nil, "gpt-4o"), declare(nil, "gpt-4o"), bad, bad, bad} {
+				config, fatals := bootGovernance(t, tempDir, mode.sourceOfTruth, gov, nil)
+				require.Empty(t, fatals, "boot %d", boot+1)
+				if boot >= 2 && mode.sourceOfTruth != "" {
+					// The only link goes; mc-1 stays, with its edit, and the bad budget is deleted.
+					var mc tables.TableModelConfig
+					require.NoError(t, config.ConfigStore.DB().First(&mc, "id = ?", "mc-1").Error, "boot %d: mc-1 was dropped", boot+1)
+					assert.Equal(t, "gpt-4o-mini", mc.ModelName, "boot %d: mc-1's edit was not applied", boot+1)
+					assert.Empty(t, linkedBudgets(t, config, "mc-1"), "boot %d: mc-1 in memory still links b-linked", boot+1)
+					var linked int64
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "b-linked").Count(&linked).Error)
+					assert.Zero(t, linked, "boot %d: b-linked remains", boot+1)
+					assert.NotContains(t, governanceRowIDs(config.GovernanceConfig)["budgets"], "b-linked", "boot %d: b-linked is in memory", boot+1)
+				}
+				if boot >= 2 && mode.sourceOfTruth == "" {
+					var mc tables.TableModelConfig
+					require.NoError(t, config.ConfigStore.DB().First(&mc, "id = ?", "mc-1").Error)
+					assert.Equal(t, "gpt-4o-mini", mc.ModelName, "boot %d: mc-1's edit was not applied", boot+1)
+					i := slices.IndexFunc(config.GovernanceConfig.ModelConfigs, func(m tables.TableModelConfig) bool { return m.ID == "mc-1" })
+					if assert.GreaterOrEqual(t, i, 0, "boot %d: mc-1 is missing from memory", boot+1) {
+						assert.Equal(t, "gpt-4o-mini", config.GovernanceConfig.ModelConfigs[i].ModelName, "boot %d: mc-1 in memory", boot+1)
+					}
+					var linked tables.TableBudget
+					require.NoError(t, config.ConfigStore.DB().First(&linked, "id = ?", "b-linked").Error)
+					if assert.NotNil(t, linked.ModelConfigID, "boot %d: b-linked lost its model config", boot+1) {
+						assert.Equal(t, "mc-1", *linked.ModelConfigID, "boot %d: b-linked's model config", boot+1)
+					}
+					assert.Contains(t, governanceRowIDs(config.GovernanceConfig)["budgets"], "b-linked", "boot %d: b-linked is missing from memory", boot+1)
+					assert.Equal(t, []string{"b-linked"}, linkedBudgets(t, config, "mc-1"), "boot %d: mc-1's links in memory", boot+1)
+				}
+				config.Close(ctx)
+			}
+		})
+	}
+
+	// Under source of truth a skipped budget's stored row is pruned. The stored model config linking it
+	// stays, with its other budget, and loses only that link; memory agrees with the store.
+	t.Run("source of truth: a stored model config keeps its other budgets when one goes bad", func(t *testing.T) {
+		initTestLogger()
+		tempDir := createTempDir(t)
+		ctx := context.Background()
+		declare := func(providerConfigID *uint) configstore.GovernanceConfig {
+			mc := modelConfig("mc-s", "vk-keep")
+			mc.BudgetIDs = []string{"b-s"}
+			return configstore.GovernanceConfig{
+				VirtualKeys: []tables.TableVirtualKey{key("vk-keep")},
+				Budgets: []tables.TableBudget{{ID: "b-s", MaxLimit: 10, ResetDuration: "1M", ProviderConfigID: providerConfigID},
+					budget("b-keep", "vk-keep", 10)},
+				ModelConfigs: []tables.TableModelConfig{mc},
+			}
+		}
+		withOwned := func(gov configstore.GovernanceConfig) configstore.GovernanceConfig {
+			// budget_ids is mc-s's full list of budgets, so b-owned is listed there as well.
+			gov.Budgets = append(gov.Budgets, modelConfigBudget("b-owned", "mc-s"))
+			gov.ModelConfigs = slices.Clone(gov.ModelConfigs)
+			gov.ModelConfigs[0].BudgetIDs = append(slices.Clone(gov.ModelConfigs[0].BudgetIDs), "b-owned")
+			return gov
+		}
+		good, bad := declare(nil), withOwned(declare(schemas.Ptr(uint(999))))
+		for boot, gov := range []configstore.GovernanceConfig{good, good, withOwned(good), bad, bad} {
+			config, fatals := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, gov, nil)
+			require.Empty(t, fatals, "boot %d", boot+1)
+			if boot == 2 {
+				// Stored on mc-s before the edit, so its absence after it is a delete.
+				var owned tables.TableBudget
+				require.NoError(t, config.ConfigStore.DB().First(&owned, "id = ?", "b-owned").Error)
+				require.NotNil(t, owned.ModelConfigID)
+				require.Equal(t, "mc-s", *owned.ModelConfigID)
+				// b-s too, so its absence after the edit is a delete as well.
+				var bad tables.TableBudget
+				require.NoError(t, config.ConfigStore.DB().First(&bad, "id = ?", "b-s").Error)
+				require.Equal(t, schemas.Ptr("mc-s"), bad.ModelConfigID, "b-s was not stored on mc-s")
+			}
+			if boot >= 3 {
+				var budgets, modelConfigs []string
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Order("id").Pluck("id", &budgets).Error)
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableModelConfig{}).Where("id = ?", "mc-s").Pluck("id", &modelConfigs).Error)
+				assert.Equal(t, []string{"b-keep", "b-owned"}, budgets, "boot %d: stored budgets", boot+1)
+				assert.Equal(t, []string{"mc-s"}, modelConfigs, "boot %d: the model config was not kept", boot+1)
+				var owned tables.TableBudget
+				require.NoError(t, config.ConfigStore.DB().First(&owned, "id = ?", "b-owned").Error)
+				if assert.NotNil(t, owned.ModelConfigID, "boot %d: b-owned lost its model config", boot+1) {
+					assert.Equal(t, "mc-s", *owned.ModelConfigID, "boot %d", boot+1)
+				}
+				inMemory := governanceRowIDs(config.GovernanceConfig)
+				assert.Equal(t, budgets, inMemory["budgets"], "boot %d: memory and store disagree on budgets", boot+1)
+				assert.Contains(t, inMemory["model configs"], "mc-s", "boot %d", boot+1)
+				assert.Equal(t, []string{"b-owned"}, linkedBudgets(t, config, "mc-s"), "boot %d: mc-s's links in memory", boot+1)
+			}
+			config.Close(ctx)
+		}
+	})
+
+	// A bad budget loses only its own link: its model config stays, with its other budget and its rate
+	// limit. Under source of truth the bad budget is deleted; in default mode its stored row stays.
+	for _, mode := range []struct{ name, sourceOfTruth string }{{"default mode", ""}, {"source of truth", SourceOfTruthConfigJSON}} {
+		t.Run(mode.name+": a model config keeps its other limits when one budget goes bad", func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			declare := func(badKey string) configstore.GovernanceConfig {
+				mc := modelConfig("mc", "vk-keep")
+				mc.BudgetIDs = []string{"b-bad", "b-good"}
+				mc.RateLimitID = schemas.Ptr("r-good")
+				requestMax, requestDur := int64(5), "1m"
+				return configstore.GovernanceConfig{
+					VirtualKeys: []tables.TableVirtualKey{key("vk-keep")},
+					RateLimits:  []tables.TableRateLimit{{ID: "r-good", RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}},
+					Budgets: []tables.TableBudget{
+						func() tables.TableBudget {
+							b := tables.TableBudget{ID: "b-bad", MaxLimit: 10, ResetDuration: "1M"}
+							if badKey != "" {
+								b.VirtualKeyID = schemas.Ptr(badKey)
+							}
+							return b
+						}(),
+						{ID: "b-good", MaxLimit: 10, ResetDuration: "1M"},
+						budget("b-keep", "vk-keep", 10),
+					},
+					ModelConfigs: []tables.TableModelConfig{mc},
+				}
+			}
+			ids := func(config *Config, model any) []string {
+				var out []string
+				require.NoError(t, config.ConfigStore.DB().Model(model).Order("id").Pluck("id", &out).Error)
+				return out
+			}
+			for boot, gov := range []configstore.GovernanceConfig{declare(""), declare(""), declare("vk-typo"), declare("vk-typo")} {
+				config, fatals := bootGovernance(t, tempDir, mode.sourceOfTruth, gov, nil)
+				require.Empty(t, fatals, "boot %d", boot+1)
+				budgets, rateLimits, modelConfigs := ids(config, &tables.TableBudget{}), ids(config, &tables.TableRateLimit{}), ids(config, &tables.TableModelConfig{})
+				if boot == 1 {
+					// All of it stored before the edit, so what goes after it is a delete.
+					require.Equal(t, []string{"b-bad", "b-good", "b-keep"}, budgets)
+					require.Equal(t, []string{"r-good"}, rateLimits)
+					require.Contains(t, modelConfigs, "mc")
+				}
+				if boot >= 2 {
+					inMemory := governanceRowIDs(config.GovernanceConfig)
+					if mode.sourceOfTruth != "" {
+						assert.Equal(t, []string{"b-good", "b-keep"}, budgets, "boot %d: stored budgets", boot+1)
+						assert.Equal(t, []string{"r-good"}, rateLimits, "boot %d: stored rate limits", boot+1)
+						assert.Contains(t, modelConfigs, "mc", "boot %d", boot+1)
+						// mc keeps r-good and b-good; only the link to b-bad goes.
+						var storedMC tables.TableModelConfig
+						require.NoError(t, config.ConfigStore.DB().First(&storedMC, "id = ?", "mc").Error)
+						if assert.NotNil(t, storedMC.RateLimitID, "boot %d: mc lost its rate limit", boot+1) {
+							assert.Equal(t, "r-good", *storedMC.RateLimitID, "boot %d", boot+1)
+						}
+						var good tables.TableBudget
+						require.NoError(t, config.ConfigStore.DB().First(&good, "id = ?", "b-good").Error)
+						if assert.NotNil(t, good.ModelConfigID, "boot %d: b-good lost its model config", boot+1) {
+							assert.Equal(t, "mc", *good.ModelConfigID, "boot %d", boot+1)
+						}
+						assert.Equal(t, []string{"b-good"}, linkedBudgets(t, config, "mc"), "boot %d: mc's links in memory", boot+1)
+						if i := slices.IndexFunc(config.GovernanceConfig.ModelConfigs, func(m tables.TableModelConfig) bool { return m.ID == "mc" }); assert.GreaterOrEqual(t, i, 0) {
+							assert.Equal(t, schemas.Ptr("r-good"), config.GovernanceConfig.ModelConfigs[i].RateLimitID, "boot %d: mc in memory lost its rate limit", boot+1)
+						}
+					} else {
+						assert.Equal(t, []string{"b-bad", "b-good", "b-keep"}, budgets, "boot %d: stored budgets", boot+1)
+						assert.Equal(t, []string{"r-good"}, rateLimits, "boot %d: stored rate limits", boot+1)
+						assert.Contains(t, modelConfigs, "mc", "boot %d", boot+1)
+						// mc keeps its links: r-good, and both budgets on it.
+						var storedMC tables.TableModelConfig
+						require.NoError(t, config.ConfigStore.DB().First(&storedMC, "id = ?", "mc").Error)
+						if assert.NotNil(t, storedMC.RateLimitID, "boot %d: mc lost its rate limit", boot+1) {
+							assert.Equal(t, "r-good", *storedMC.RateLimitID, "boot %d", boot+1)
+						}
+						if i := slices.IndexFunc(config.GovernanceConfig.ModelConfigs, func(m tables.TableModelConfig) bool { return m.ID == "mc" }); assert.GreaterOrEqual(t, i, 0) {
+							if assert.NotNil(t, config.GovernanceConfig.ModelConfigs[i].RateLimitID, "boot %d: mc in memory lost its rate limit", boot+1) {
+								assert.Equal(t, "r-good", *config.GovernanceConfig.ModelConfigs[i].RateLimitID, "boot %d", boot+1)
+							}
+						}
+						for _, id := range []string{"b-bad", "b-good"} {
+							var linked tables.TableBudget
+							require.NoError(t, config.ConfigStore.DB().First(&linked, "id = ?", id).Error)
+							if assert.NotNil(t, linked.ModelConfigID, "boot %d: %s lost its model config", boot+1, id) {
+								assert.Equal(t, "mc", *linked.ModelConfigID, "boot %d: %s", boot+1, id)
+							}
+							if j := slices.IndexFunc(config.GovernanceConfig.Budgets, func(b tables.TableBudget) bool { return b.ID == id }); assert.GreaterOrEqual(t, j, 0, "boot %d: %s missing from memory", boot+1, id) {
+								if assert.NotNil(t, config.GovernanceConfig.Budgets[j].ModelConfigID, "boot %d: %s in memory lost its model config", boot+1, id) {
+									assert.Equal(t, "mc", *config.GovernanceConfig.Budgets[j].ModelConfigID, "boot %d: %s in memory", boot+1, id)
+								}
+							}
+						}
+					}
+					assert.Equal(t, budgets, inMemory["budgets"], "boot %d: memory and store disagree on budgets", boot+1)
+					assert.Equal(t, rateLimits, inMemory["rate limits"], "boot %d: memory and store disagree on rate limits", boot+1)
+					assert.Contains(t, inMemory["model configs"], "mc", "boot %d: mc in memory", boot+1)
+					var keys []string
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &keys).Error)
+					assert.Equal(t, []string{"vk-keep"}, keys, "boot %d", boot+1)
+				}
+				config.Close(ctx)
+			}
+		})
+	}
+
+	// A budget with a key is written on that key even when it also names a model config or provider
+	// config that does not exist, as on main: the write goes by the key.
+	for _, mode := range []struct{ name, sourceOfTruth string }{{"default mode", ""}, {"source of truth", SourceOfTruthConfigJSON}} {
+		t.Run(mode.name+": a budget on a key also names a stale model config or provider config", func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			declare := func(maxLimit float64) configstore.GovernanceConfig {
+				staleModel := budget("b-stale-model", "vk-keep", maxLimit)
+				staleModel.ModelConfigID = schemas.Ptr("stale-tier-id")
+				staleProvider := budget("b-stale-provider", "vk-keep", maxLimit)
+				staleProvider.ProviderConfigID = schemas.Ptr(uint(999))
+				teamBudget := tables.TableBudget{ID: "b-team", MaxLimit: maxLimit, ResetDuration: "1M", TeamID: schemas.Ptr("t-keep")}
+				customerBudget := tables.TableBudget{ID: "b-customer", MaxLimit: maxLimit, ResetDuration: "1M", CustomerID: schemas.Ptr("c-keep")}
+				gov := configstore.GovernanceConfig{
+					VirtualKeys: []tables.TableVirtualKey{key("vk-keep")},
+					Teams:       []tables.TableTeam{{ID: "t-keep", Name: "t-keep"}},
+					Customers:   []tables.TableCustomer{{ID: "c-keep", Name: "c-keep"}},
+					Budgets:     []tables.TableBudget{staleModel, staleProvider, teamBudget, customerBudget},
+				}
+				// The edit also lists both in a model config skipped for its key: they still belong to
+				// vk-keep, so only that model config's links go, not the budgets.
+				if maxLimit == 20 {
+					skipped := modelConfig("mc-typo", "vk-typo")
+					skipped.BudgetIDs = []string{"b-stale-model", "b-stale-provider", "b-team", "b-customer", "b-only-typo"}
+					skipped.RateLimitID = schemas.Ptr("r-only-typo")
+					gov.ModelConfigs = []tables.TableModelConfig{skipped}
+					// Its own limits, owned by nothing else, go with it.
+					requestMax, requestDur := int64(5), "1m"
+					gov.Budgets = append(gov.Budgets, tables.TableBudget{ID: "b-only-typo", MaxLimit: 5, ResetDuration: "1M"})
+					gov.RateLimits = []tables.TableRateLimit{{ID: "r-only-typo", RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}}
+				}
+				return gov
+			}
+			for boot, gov := range []configstore.GovernanceConfig{declare(10), declare(10), declare(20), declare(20)} {
+				config, fatals := bootGovernance(t, tempDir, mode.sourceOfTruth, gov, nil)
+				require.Empty(t, fatals, "boot %d", boot+1)
+				want := float64(10)
+				if boot >= 2 {
+					want = 20
+				}
+				budgetOwners, _ := virtualKeyLimitOwners(t, config)
+				memOwners, _ := memoryLimitAttachments(config.GovernanceConfig)
+				for _, id := range []string{"b-stale-model", "b-stale-provider"} {
+					assert.Equal(t, "vk-keep", budgetOwners[id], "boot %d: %s is not on vk-keep", boot+1, id)
+					var stored tables.TableBudget
+					if assert.NoError(t, config.ConfigStore.DB().First(&stored, "id = ?", id).Error, "boot %d: %s is not stored", boot+1, id) {
+						assert.Equal(t, want, stored.MaxLimit, "boot %d: %s's limit", boot+1, id)
+					}
+					assert.Equal(t, "vk-keep key", memOwners[id], "boot %d: %s in memory", boot+1, id)
+					if inMemory := memoryBudget(config.GovernanceConfig, id); assert.NotNil(t, inMemory, "boot %d: %s is missing from memory", boot+1, id) {
+						assert.Equal(t, want, inMemory.MaxLimit, "boot %d: %s's limit in memory", boot+1, id)
+					}
+				}
+				// Team and customer budgets keep their owner and their edit too.
+				for id, owner := range map[string]string{"b-team": "team t-keep", "b-customer": "customer c-keep"} {
+					var stored tables.TableBudget
+					if assert.NoError(t, config.ConfigStore.DB().First(&stored, "id = ?", id).Error, "boot %d: %s is not stored", boot+1, id) {
+						got := ""
+						switch {
+						case stored.TeamID != nil:
+							got = "team " + *stored.TeamID
+						case stored.CustomerID != nil:
+							got = "customer " + *stored.CustomerID
+						}
+						assert.Equal(t, owner, got, "boot %d: %s's owner", boot+1, id)
+						assert.Equal(t, want, stored.MaxLimit, "boot %d: %s's limit", boot+1, id)
+					}
+					if inMemory := memoryBudget(config.GovernanceConfig, id); assert.NotNil(t, inMemory, "boot %d: %s is missing from memory", boot+1, id) {
+						assert.Equal(t, want, inMemory.MaxLimit, "boot %d: %s's limit in memory", boot+1, id)
+						if id == "b-team" {
+							assert.Equal(t, schemas.Ptr("t-keep"), inMemory.TeamID, "boot %d: b-team's team in memory", boot+1)
+						} else {
+							assert.Equal(t, schemas.Ptr("c-keep"), inMemory.CustomerID, "boot %d: b-customer's customer in memory", boot+1)
+						}
+					}
+				}
+				if boot >= 2 {
+					var budgets, rateLimits int64
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "b-only-typo").Count(&budgets).Error)
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableRateLimit{}).Where("id = ?", "r-only-typo").Count(&rateLimits).Error)
+					assert.Zero(t, budgets, "boot %d: the skipped model config's own budget was written", boot+1)
+					assert.Zero(t, rateLimits, "boot %d: the skipped model config's own rate limit was written", boot+1)
+					inMemory := governanceRowIDs(config.GovernanceConfig)
+					assert.NotContains(t, inMemory["budgets"], "b-only-typo", "boot %d", boot+1)
+					assert.NotContains(t, inMemory["rate limits"], "r-only-typo", "boot %d", boot+1)
+				}
+				config.Close(ctx)
+			}
+		})
+	}
+
+	// Under source of truth the prune deletes a stored model config the file no longer declares, and the
+	// budgets on it. A budget still naming it is skipped on that same boot, so memory matches the store.
+	for _, tc := range []struct{ name, scope, scopeID, model string }{
+		{"global", tables.ModelConfigScopeGlobal, "", "gpt-4o"},
+		{"per-model, on a key", tables.ModelConfigScopeVirtualKey, "vk-keep", "gpt-4o"},
+	} {
+		t.Run("source of truth: a "+tc.name+" model config leaves the file and a budget on it stays", func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			mc := tables.TableModelConfig{ID: "mc-old", ModelName: tc.model, Scope: tc.scope}
+			if tc.scopeID != "" {
+				mc.ScopeID = schemas.Ptr(tc.scopeID)
+			}
+			keys := []tables.TableVirtualKey{key("vk-keep")}
+			withMC := configstore.GovernanceConfig{VirtualKeys: keys, ModelConfigs: []tables.TableModelConfig{mc}}
+			stored := withMC
+			stored.Budgets = []tables.TableBudget{modelConfigBudget("b-old", "mc-old"), budget("b-keep", "vk-keep", 10)}
+			after := configstore.GovernanceConfig{VirtualKeys: keys, ModelConfigs: []tables.TableModelConfig{}, Budgets: stored.Budgets}
+			for boot, gov := range []configstore.GovernanceConfig{withMC, stored, after, after} {
+				config, fatals := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, gov, nil)
+				require.Empty(t, fatals, "boot %d", boot+1)
+				var budgets []string
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Order("id").Pluck("id", &budgets).Error)
+				if boot == 1 {
+					var row tables.TableBudget
+					require.NoError(t, config.ConfigStore.DB().First(&row, "id = ?", "b-old").Error)
+					require.Equal(t, schemas.Ptr("mc-old"), row.ModelConfigID, "b-old was not stored on mc-old")
+				}
+				if boot >= 2 {
+					var modelConfigs int64
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableModelConfig{}).Where("id = ?", "mc-old").Count(&modelConfigs).Error)
+					assert.Zero(t, modelConfigs, "boot %d: mc-old remains", boot+1)
+					assert.Equal(t, []string{"b-keep"}, budgets, "boot %d: stored budgets", boot+1)
+					assert.Equal(t, budgets, governanceRowIDs(config.GovernanceConfig)["budgets"], "boot %d: memory and store disagree on budgets", boot+1)
+				}
+				config.Close(ctx)
+			}
+		})
+	}
+
+	// A kept key drops a provider whose tier a budget names by id. The tier goes with the provider config,
+	// so the budget has no owner: under source of truth it goes on that boot, and memory matches the store.
+	for _, mode := range []struct{ name, sourceOfTruth string }{{"default mode", ""}, {"source of truth", SourceOfTruthConfigJSON}} {
+		t.Run(mode.name+": a kept key drops a provider whose tier a budget names", func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			withProviders := func(openai bool) tables.TableVirtualKey {
+				vk := key("vk-keep")
+				vk.ProviderConfigs = []tables.TableVirtualKeyProviderConfig{{Provider: "anthropic", AllowedModels: []string{"*"}}}
+				if openai {
+					vk.ProviderConfigs = append(vk.ProviderConfigs, tables.TableVirtualKeyProviderConfig{Provider: "openai", AllowedModels: []string{"*"},
+						Budgets: []tables.TableBudget{{ID: "b-inline", MaxLimit: 10, ResetDuration: "1M"}}})
+				}
+				return vk
+			}
+			config, fatals := bootGovernance(t, tempDir, mode.sourceOfTruth, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{withProviders(true)}}, nil)
+			require.Empty(t, fatals)
+			var tier tables.TableModelConfig
+			require.NoError(t, config.ConfigStore.DB().Where("scope = ? AND scope_id = ? AND provider = ?", tables.ModelConfigScopeVirtualKey, "vk-keep", "openai").First(&tier).Error)
+			config.Close(ctx)
+			onTier := tables.TableBudget{ID: "b-t", MaxLimit: 7, ResetDuration: "1M", ModelConfigID: schemas.Ptr(tier.ID)}
+			before := configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{withProviders(true)}, Budgets: []tables.TableBudget{onTier}}
+			after := configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{withProviders(false)}, Budgets: []tables.TableBudget{onTier}}
+			for boot, gov := range []configstore.GovernanceConfig{before, after, after} {
+				config, fatals := bootGovernance(t, tempDir, mode.sourceOfTruth, gov, nil)
+				require.Empty(t, fatals, "boot %d", boot+2)
+				var budgets []string
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Order("id").Pluck("id", &budgets).Error)
+				if boot == 0 {
+					var row tables.TableBudget
+					require.NoError(t, config.ConfigStore.DB().First(&row, "id = ?", "b-t").Error, "b-t was not stored")
+					require.Equal(t, schemas.Ptr(tier.ID), row.ModelConfigID, "b-t was not stored on the tier")
+				} else {
+					var tiers int64
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableModelConfig{}).Where("id = ?", tier.ID).Count(&tiers).Error)
+					assert.Zero(t, tiers, "boot %d: the dropped provider's tier remains", boot+2)
+					if mode.sourceOfTruth != "" {
+						assert.NotContains(t, budgets, "b-t", "boot %d: b-t remains", boot+2)
+						assert.Equal(t, budgets, governanceRowIDs(config.GovernanceConfig)["budgets"], "boot %d: memory and store disagree on budgets", boot+2)
+					} else {
+						// Default mode keeps it, as on main, detached from the deleted tier.
+						var row tables.TableBudget
+						require.NoError(t, config.ConfigStore.DB().First(&row, "id = ?", "b-t").Error, "boot %d: b-t was deleted in default mode", boot+2)
+						assert.Nil(t, row.ModelConfigID, "boot %d: b-t still names the deleted tier", boot+2)
+					}
+				}
+				config.Close(ctx)
+			}
+		})
+	}
+
+	// A link to a rate limit or budget that has no row is dropped with a warning; its owner (a key, its
+	// provider config, a model config) is still written, with its other links.
+	for _, mode := range []struct{ name, sourceOfTruth string }{{"default mode", ""}, {"source of truth", SourceOfTruthConfigJSON}} {
+		t.Run(mode.name+": owners with broken links are written without those links", func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			missing := schemas.Ptr("r-missing")
+			before := configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-keep")}}
+			broken := func() configstore.GovernanceConfig {
+				vk := key("vk-keep")
+				vk.RateLimitID = missing
+				vk.ProviderConfigs = []tables.TableVirtualKeyProviderConfig{{Provider: "openai", AllowedModels: []string{"*"}, RateLimitID: missing}}
+				mc := modelConfig("mc-1", "vk-keep")
+				mc.RateLimitID = missing
+				mc.BudgetIDs = []string{"b-missing", "b-good"}
+				// The legacy single link, broken too, is dropped on its own.
+				mc.BudgetID = schemas.Ptr("b-missing-single")
+				// A second key whose links are valid keeps them: only broken links go.
+				valid := key("vk-ok")
+				valid.RateLimitID = schemas.Ptr("r-key")
+				valid.ProviderConfigs = []tables.TableVirtualKeyProviderConfig{{Provider: "openai", AllowedModels: []string{"*"}, RateLimitID: schemas.Ptr("r-pc")}}
+				requestMax, requestDur := int64(5), "1m"
+				return configstore.GovernanceConfig{
+					VirtualKeys: []tables.TableVirtualKey{vk, valid},
+					RateLimits: []tables.TableRateLimit{{ID: "r-key", RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur},
+						{ID: "r-pc", RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}},
+					Budgets:      []tables.TableBudget{{ID: "b-good", MaxLimit: 10, ResetDuration: "1M"}},
+					ModelConfigs: []tables.TableModelConfig{mc},
+				}
+			}
+			for boot, gov := range []configstore.GovernanceConfig{before, before, broken(), broken()} {
+				config, fatals := bootGovernance(t, tempDir, mode.sourceOfTruth, gov, nil)
+				require.Empty(t, fatals, "boot %d", boot+1)
+				if boot >= 2 {
+					db := config.ConfigStore.DB()
+					_, storedRateLimits := virtualKeyLimitOwners(t, config)
+					_, storedLevels := virtualKeyLimitLevels(t, config)
+					_, memRateLimits := memoryLimitAttachments(config.GovernanceConfig)
+					for id, level := range map[string]string{"r-key": "key", "r-pc": "provider openai"} {
+						assert.Equal(t, "vk-ok", storedRateLimits[id], "boot %d: %s left vk-ok", boot+1, id)
+						assert.Equal(t, level, storedLevels[id], "boot %d: %s's level", boot+1, id)
+						assert.Equal(t, "vk-ok "+level, memRateLimits[id], "boot %d: %s in memory", boot+1, id)
+					}
+					var vk tables.TableVirtualKey
+					require.NoError(t, db.Preload("ProviderConfigs").First(&vk, "id = ?", "vk-keep").Error)
+					assert.Nil(t, vk.RateLimitID, "boot %d: the key kept a broken rate limit link", boot+1)
+					if assert.Len(t, vk.ProviderConfigs, 1, "boot %d: the provider config was not written", boot+1) {
+						assert.Nil(t, vk.ProviderConfigs[0].RateLimitID, "boot %d: the provider config kept a broken rate limit link", boot+1)
+					}
+					var mc tables.TableModelConfig
+					require.NoError(t, db.First(&mc, "id = ?", "mc-1").Error, "boot %d: the model config was not written", boot+1)
+					assert.Nil(t, mc.RateLimitID, "boot %d: the model config kept a broken rate limit link", boot+1)
+					assert.Nil(t, mc.BudgetID, "boot %d: the model config kept a broken budget_id link", boot+1)
+					var good tables.TableBudget
+					require.NoError(t, db.First(&good, "id = ?", "b-good").Error)
+					if assert.NotNil(t, good.ModelConfigID, "boot %d: the valid budget link was dropped", boot+1) {
+						assert.Equal(t, "mc-1", *good.ModelConfigID, "boot %d", boot+1)
+					}
+					i := slices.IndexFunc(config.GovernanceConfig.VirtualKeys, func(v tables.TableVirtualKey) bool { return v.ID == "vk-keep" })
+					if assert.GreaterOrEqual(t, i, 0) {
+						inMemory := config.GovernanceConfig.VirtualKeys[i]
+						assert.Nil(t, inMemory.RateLimitID, "boot %d: the key in memory kept a broken link", boot+1)
+						if assert.Len(t, inMemory.ProviderConfigs, 1, "boot %d: the provider config is missing from memory", boot+1) {
+							assert.Nil(t, inMemory.ProviderConfigs[0].RateLimitID, "boot %d: the provider config in memory kept a broken link", boot+1)
+						}
+					}
+					j := slices.IndexFunc(config.GovernanceConfig.ModelConfigs, func(m tables.TableModelConfig) bool { return m.ID == "mc-1" })
+					if assert.GreaterOrEqual(t, j, 0, "boot %d: the model config is missing from memory", boot+1) {
+						assert.Nil(t, config.GovernanceConfig.ModelConfigs[j].RateLimitID, "boot %d: the model config in memory kept a broken link", boot+1)
+						assert.Equal(t, []string{"b-good"}, linkedBudgets(t, config, "mc-1"), "boot %d: the model config's budget links in memory", boot+1)
+					}
+				}
+				config.Close(ctx)
+			}
+		})
+	}
+
+	// A model config leaves the file and a budget naming it stays. The prune removes both on that boot,
+	// and later boots skip the leftover budget entry instead of stopping startup, as v2.9.2 did.
+	t.Run("a model config leaves the file and a budget on it stays", func(t *testing.T) {
+		initTestLogger()
+		tempDir := createTempDir(t)
+		ctx := context.Background()
+		declare := func(withModelConfig, withBudget bool) configstore.GovernanceConfig {
+			gov := configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{key("vk-keep")}}
+			if withModelConfig {
+				gov.ModelConfigs = []tables.TableModelConfig{modelConfig("mc-1", "vk-keep")}
+			}
+			if withBudget {
+				gov.Budgets = []tables.TableBudget{modelConfigBudget("b-1", "mc-1")}
+			}
+			return gov
+		}
+		for boot, gov := range []configstore.GovernanceConfig{
+			declare(true, false), declare(true, false), declare(true, true), declare(false, true), declare(false, true),
+		} {
+			config, fatals := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, gov, nil)
+			require.Empty(t, fatals, "boot %d", boot+1)
+			if boot == 2 {
+				// Stored on mc-1 before the edit, so its absence after it is a delete.
+				var owned tables.TableBudget
+				require.NoError(t, config.ConfigStore.DB().First(&owned, "id = ?", "b-1").Error)
+				require.NotNil(t, owned.ModelConfigID)
+				require.Equal(t, "mc-1", *owned.ModelConfigID)
+			}
+			if boot >= 3 {
+				var count int64
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "b-1").Count(&count).Error)
+				assert.Zero(t, count, "boot %d: the budget outlived its model config", boot+1)
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableModelConfig{}).Where("id = ?", "mc-1").Count(&count).Error)
+				assert.Zero(t, count, "boot %d: the model config is still stored", boot+1)
+			}
+			if boot == 4 {
+				assert.NotContains(t, governanceRowIDs(config.GovernanceConfig)["budgets"], "b-1", "the skipped budget is in memory")
+			}
+			config.Close(ctx)
+		}
+	})
 
 	// Moved onto a key the same file removes, a model config goes with that key, and the entry left
 	// behind is skipped on later boots instead of stopping startup.
@@ -30585,17 +31737,16 @@ func TestSQLite_SourceOfTruthConfigJSON_VirtualKeyDeleteRollsBackWithTheSync(t *
 		config.Close(ctx)
 	}
 
-	// The replacement is fine; a model config written after it lists a budget that does not exist.
-	// vk-new takes vk-old's value, so the sync only gets that far if vk-old was deleted first: the
-	// model config's error, not a duplicate value, shows the delete ran and was rolled back.
+	// The replacement is fine; a governance provider written after it names a rate limit that does
+	// not exist. vk-new takes vk-old's value, so the sync only gets that far if vk-old was deleted
+	// first: the provider's error, not a duplicate value, shows the delete ran and was rolled back.
 	config, fatals := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
 		VirtualKeys: []tables.TableVirtualKey{key("vk-new", "sk-bf-same")},
-		ModelConfigs: []tables.TableModelConfig{{ID: "mc-bad", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey,
-			ScopeID: schemas.Ptr("vk-new"), BudgetIDs: []string{"b-missing"}}},
+		Providers:   []tables.TableProvider{{Name: "openai", RateLimitID: schemas.Ptr("rl-missing")}},
 	}, nil)
 	defer config.Close(ctx)
 	require.NotEmpty(t, fatals)
-	assert.Contains(t, fatals[0], `budget_id "b-missing" referenced by model config "mc-bad" does not exist`)
+	assert.Contains(t, fatals[0], `rate_limit_id "rl-missing" referenced by provider "openai" does not exist`)
 
 	var stored []tables.TableVirtualKey
 	require.NoError(t, config.ConfigStore.DB().Find(&stored).Error)
