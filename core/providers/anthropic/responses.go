@@ -3806,6 +3806,33 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 			if blocks := convertBifrostWebFetchCallToAnthropicBlocks(bifrostResp.Item); len(blocks) > 0 {
 				streamResp.ContentBlock = &blocks[0]
 			}
+		} else if bifrostResp.Item != nil &&
+			bifrostResp.Item.Type != nil &&
+			*bifrostResp.Item.Type == schemas.ResponsesMessageTypeToolSearchCall &&
+			!bifrostResp.Item.IsClientToolSearchItem() {
+
+			// Native server-side tool search: emit content_block_start with
+			// server_tool_use. Input is empty here; the query and the paired
+			// tool_search_tool_result are emitted at output_item.done. Client-executed
+			// searches stay on the generic tool_use path.
+			streamResp.Type = AnthropicStreamEventTypeContentBlockStart
+			streamResp.Index = blockIdx
+			toolUseID := bifrostResp.Item.ID
+			name := string(AnthropicToolNameToolSearchRegex)
+			if tm := bifrostResp.Item.ResponsesToolMessage; tm != nil {
+				if tm.CallID != nil {
+					toolUseID = tm.CallID
+				}
+				if tm.Name != nil && *tm.Name != "" {
+					name = *tm.Name
+				}
+			}
+			streamResp.ContentBlock = &AnthropicContentBlock{
+				Type:  AnthropicContentBlockTypeServerToolUse,
+				ID:    providerUtils.SanitizeAnthropicToolUseIDPtr(toolUseID),
+				Name:  schemas.Ptr(name),
+				Input: json.RawMessage("{}"),
+			}
 		} else {
 			// Text or other content blocks - emit content_block_start
 			streamResp.Type = AnthropicStreamEventTypeContentBlockStart
@@ -4392,6 +4419,42 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 				Index: resultIdx,
 			})
 
+			return events
+		} else if bifrostResp.Item != nil &&
+			bifrostResp.Item.Type != nil &&
+			*bifrostResp.Item.Type == schemas.ResponsesMessageTypeToolSearchCall &&
+			!bifrostResp.Item.IsClientToolSearchItem() {
+
+			// Native server-side tool search complete: deliver the query, close the
+			// server_tool_use opened on output_item.added, then emit the paired
+			// tool_search_tool_result at a fresh index. Same split as advisor/web_search.
+			state := getOrCreateAnthropicToResponsesStreamState(ctx)
+			serverIdx := state.blockIndexFor(reverseStreamItemKey(bifrostResp))
+			var events []*AnthropicStreamEvent
+			blocks := convertBifrostToolSearchCallToAnthropicBlocks(bifrostResp.Item)
+			if len(blocks) > 0 && len(blocks[0].Input) > 0 && string(blocks[0].Input) != "{}" {
+				partial := string(blocks[0].Input)
+				events = append(events, &AnthropicStreamEvent{
+					Type:  AnthropicStreamEventTypeContentBlockDelta,
+					Index: serverIdx,
+					Delta: &AnthropicStreamDelta{
+						Type:        AnthropicStreamDeltaTypeInputJSON,
+						PartialJSON: &partial,
+					},
+				})
+			}
+			events = append(events, &AnthropicStreamEvent{
+				Type:  AnthropicStreamEventTypeContentBlockStop,
+				Index: serverIdx,
+			})
+			if len(blocks) > 1 {
+				resultIdx := state.allocBlockIndex("")
+				resultBlock := blocks[1]
+				events = append(events,
+					&AnthropicStreamEvent{Type: AnthropicStreamEventTypeContentBlockStart, Index: resultIdx, ContentBlock: &resultBlock},
+					&AnthropicStreamEvent{Type: AnthropicStreamEventTypeContentBlockStop, Index: resultIdx},
+				)
+			}
 			return events
 		} else if isReasoningItem(bifrostResp.Item) {
 
