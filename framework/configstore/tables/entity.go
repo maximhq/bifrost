@@ -58,7 +58,6 @@ func ValidateEntityTypeSlug(slug string) error {
 type TableEntityType struct {
 	Slug       string `gorm:"primaryKey;type:varchar(32)" json:"slug"`
 	Name       string `gorm:"type:varchar(255);not null" json:"name"`
-	PluralName string `gorm:"type:varchar(255);not null" json:"plural_name"`
 	Icon       string `gorm:"type:varchar(64)" json:"icon,omitempty"`
 	Attachment string `gorm:"type:varchar(16);not null" json:"attachment"`
 
@@ -224,3 +223,46 @@ type TableEntityLink struct {
 
 // TableName sets the table name.
 func (TableEntityLink) TableName() string { return "governance_entity_links" }
+
+// builtInEntityTypes are the types every build ships with: teams, which take people, and customers,
+// which contain teams.
+func builtInEntityTypes() []TableEntityType {
+	return []TableEntityType{
+		{Slug: EntityTypeTeam, Name: "Team", Icon: "building", Attachment: EntityAttachmentUsers, BuiltIn: true, DisplayOrder: 0},
+		{Slug: EntityTypeCustomer, Name: "Customer", Icon: "wallet-cards", Attachment: EntityAttachmentEntities, ParsedMemberTypes: []string{EntityTypeTeam}, BuiltIn: true, DisplayOrder: 100},
+	}
+}
+
+// EnsureBuiltInEntityTypes registers the named built-in types that are missing. Built-ins can be
+// deleted; a config that declares their records brings them back. When both exist, customers contain
+// teams again.
+func EnsureBuiltInEntityTypes(tx *gorm.DB, slugs ...string) error {
+	for _, seed := range builtInEntityTypes() {
+		if !slices.Contains(slugs, seed.Slug) {
+			continue
+		}
+		var count int64
+		if err := tx.Model(&TableEntityType{}).Where("slug = ?", seed.Slug).Count(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 {
+			continue
+		}
+		row := seed
+		row.CreatedAt, row.UpdatedAt = time.Now(), time.Now()
+		if err := tx.Create(&row).Error; err != nil {
+			return fmt.Errorf("register entity type %s: %w", seed.Slug, err)
+		}
+	}
+	var customer TableEntityType
+	err := tx.Where("slug = ?", EntityTypeCustomer).Limit(1).Find(&customer).Error
+	if err != nil || customer.Slug == "" || slices.Contains(customer.ParsedMemberTypes, EntityTypeTeam) {
+		return err
+	}
+	var teams int64
+	if err := tx.Model(&TableEntityType{}).Where("slug = ?", EntityTypeTeam).Count(&teams).Error; err != nil || teams == 0 {
+		return err
+	}
+	customer.ParsedMemberTypes = append(customer.ParsedMemberTypes, EntityTypeTeam)
+	return tx.Save(&customer).Error
+}
