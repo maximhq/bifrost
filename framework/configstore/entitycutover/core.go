@@ -11,7 +11,11 @@ import (
 // Core is the contributor every build runs: teams and customers become records, a team's customer
 // column becomes its primary link, and keys, budgets and rate limits get owners from the columns that
 // name them today.
-type Core struct{}
+type Core struct {
+	// OwnersOnly collects owner claims without copying records or links, for a later cutover that
+	// settles owners again together with the claims its own contributors add.
+	OwnersOnly bool
+}
 
 // Name names the contributor in reports.
 func (Core) Name() string { return "core" }
@@ -64,7 +68,7 @@ type coreProviderConfig struct {
 }
 
 // Plan copies teams and customers and collects the owners of keys, budgets and rate limits.
-func (Core) Plan(ctx context.Context, tx *gorm.DB, plan *Plan) error {
+func (c Core) Plan(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 	var teams []coreTeam
 	if err := tx.Table("governance_teams").Order("created_at, id").Find(&teams).Error; err != nil {
 		return err
@@ -74,15 +78,24 @@ func (Core) Plan(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 		return err
 	}
 	customerIDs := map[string]bool{}
-	for _, c := range customers {
-		customerIDs[c.ID] = true
+	for _, cu := range customers {
+		customerIDs[cu.ID] = true
+		if c.OwnersOnly {
+			continue
+		}
 		plan.Entities = append(plan.Entities, tables.TableEntity{
-			EntityType: tables.EntityTypeCustomer, ID: c.ID, Name: c.Name,
-			CalendarAligned: c.CalendarAligned, ConfigHash: c.ConfigHash, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt,
+			EntityType: tables.EntityTypeCustomer, ID: cu.ID, Name: cu.Name,
+			CalendarAligned: cu.CalendarAligned, ConfigHash: cu.ConfigHash, CreatedAt: cu.CreatedAt, UpdatedAt: cu.UpdatedAt,
 		})
 	}
 	rateLimits := ClaimsFor(plan, "governance_rate_limits")
 	for _, t := range teams {
+		if t.RateLimitID != nil {
+			rateLimits.Add(*t.RateLimitID, tables.EntityTypeTeam, t.ID, t.CreatedAt)
+		}
+		if c.OwnersOnly {
+			continue
+		}
 		plan.Entities = append(plan.Entities, tables.TableEntity{
 			EntityType: tables.EntityTypeTeam, ID: t.ID, Name: t.Name, SourceID: t.SourceID,
 			Profile: t.Profile, Config: t.Config, Claims: t.Claims, DisableContentLogging: t.DisableContentLogging,
@@ -95,13 +108,10 @@ func (Core) Plan(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 				AddLink(plan, tables.EntityTypeTeam, t.ID, tables.EntityTypeCustomer, *t.CustomerID, true)
 			}
 		}
-		if t.RateLimitID != nil {
-			rateLimits.Add(*t.RateLimitID, tables.EntityTypeTeam, t.ID, t.CreatedAt)
-		}
 	}
-	for _, c := range customers {
-		if c.RateLimitID != nil {
-			rateLimits.Add(*c.RateLimitID, tables.EntityTypeCustomer, c.ID, c.CreatedAt)
+	for _, cu := range customers {
+		if cu.RateLimitID != nil {
+			rateLimits.Add(*cu.RateLimitID, tables.EntityTypeCustomer, cu.ID, cu.CreatedAt)
 		}
 	}
 
@@ -181,7 +191,10 @@ func (Core) Plan(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 
 // Verify checks every team and customer became one record with the same name, and every team's
 // customer column became its primary link.
-func (Core) Verify(ctx context.Context, tx *gorm.DB, plan *Plan) error {
+func (c Core) Verify(ctx context.Context, tx *gorm.DB, plan *Plan) error {
+	if c.OwnersOnly {
+		return nil
+	}
 	var teams []coreTeam
 	if err := tx.Table("governance_teams").Find(&teams).Error; err != nil {
 		return err

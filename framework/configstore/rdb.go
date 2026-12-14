@@ -5560,6 +5560,9 @@ func (s *RDBConfigStore) DeleteTeam(ctx context.Context, id string, tx ...*gorm.
 		}
 		return err
 	}
+	if err := tables.DeleteEntityRecord(txDB.WithContext(ctx), tables.EntityTypeTeam, id); err != nil {
+		return err
+	}
 	// Delete the team's rate limit if it exists
 	if rateLimitID != nil {
 		if err := txDB.WithContext(ctx).Delete(&tables.TableRateLimit{}, "id = ?", *rateLimitID).Error; err != nil {
@@ -5726,6 +5729,9 @@ func (s *RDBConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*g
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrNotFound
 		}
+		return err
+	}
+	if err := tables.DeleteEntityRecord(txDB.WithContext(ctx), tables.EntityTypeCustomer, id); err != nil {
 		return err
 	}
 	if rateLimitID != nil {
