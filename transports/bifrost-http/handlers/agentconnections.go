@@ -461,7 +461,9 @@ func (h *AgentConnectionsHandler) loadConnection(ctx *fasthttp.RequestCtx) (*tab
 // sign-in prepares a client for the gateway's current URL.
 func (h *AgentConnectionsHandler) reregister(ctx *fasthttp.RequestCtx) {
 	name, _ := ctx.UserValue("name").(string)
-	err := h.manager.ResetAgentOAuthClient(ctx, name)
+	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
+	defer cancel()
+	err := h.manager.ResetAgentOAuthClient(workCtx, name)
 	if err != nil && !lib.IsSavedNotApplied(err) {
 		if errors.Is(err, agent.ErrNotFound) || errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "Agent not found, or it does not use per-user OAuth")
