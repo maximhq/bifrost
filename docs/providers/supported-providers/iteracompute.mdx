@@ -29,7 +29,9 @@ icon: "i"
 ## Setup & Configuration
 
 <Note>
-**Upgrading from a custom provider named `iteracompute`:** Because `iteracompute` is now a built-in standard provider, existing `config.json` entries that define `"iteracompute"` with `custom_provider_config` will be rejected by custom-provider validation in non-authoritative config mode. Before upgrading, either remove `custom_provider_config` to use the built-in `iteracompute` provider directly or rename your custom provider key (for example, `iteracompute-custom`).
+**Upgrading from a custom provider named `iteracompute`:** Because `iteracompute` is now a built-in standard provider, existing `config.json` entries that define `"iteracompute"` with `custom_provider_config` will be rejected by custom-provider validation in non-authoritative config mode. Before upgrading, either remove `custom_provider_config` to use the built-in `iteracompute` provider directly, or rename your custom provider key (for example, `iteracompute-custom`).
+
+If you rename the custom provider in non-authoritative mode with a config database, you must also ensure its keys are created under the new provider name rather than matching the existing database row by `name` or `id` (otherwise the key stays attached to `iteracompute` and requests to the renamed provider fail with `no keys found for provider`): give each key a new `name` (and a new `id` if one is set), or recreate the key under the renamed provider.
 </Note>
 
 <Tabs>
