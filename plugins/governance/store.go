@@ -16,6 +16,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/entitygraph"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
@@ -64,7 +65,10 @@ type LocalGovernanceStore struct {
 	// changes to what a view reads besides its set (providers, MCP clients and virtual MCPs): a
 	// view from an older generation, or older than permitViewTTL, reads as missing and is rebuilt.
 	permitViews *livestore.Table[livestore.Hash, *permitView]
-	permitGen   atomic.Uint64
+
+	// entityLimitReader reads the limits of records of types a deployment defines (SetEntityLimitReader).
+	entityLimitReader atomic.Pointer[EntityLimitReader]
+	permitGen         atomic.Uint64
 
 	// Config store for refresh operations
 	configStore configstore.ConfigStore
@@ -2021,36 +2025,49 @@ func (gs *LocalGovernanceStore) loadRateLimits(ctx context.Context, id string) [
 }
 
 // organizationLimitsForVirtualKey collects the limits a key answers to because of where it sits in
-// the organization: its team's, and its customer's.
+// the organization: those of the record that owns it and of every record that one sits under in the
+// entity graph, whatever their types. Organization limits are provider-agnostic, so they carry no
+// provider of their own.
 //
-// The chain matches how enforcement derives it. A key attached straight to a customer answers to
-// that customer; otherwise a customer is reached through the key's team, so a team's requests count
-// against the customer containing it. Team and customer limits are provider-agnostic (they govern
-// everything under them, whichever provider serves it), so they carry no provider of their own.
-//
-// The key names its team and customer by ID; their limits come from the team and customer records.
+// A customer the key names directly is the more specific statement of who pays: it replaces the
+// customers above the key's team, and funds the key with everything above it. A request can be scoped
+// to one customer, and then only that customer pays among the customers reached through the owner:
+// charging the rest would bill customers the request was explicitly directed away from. A customer
+// the key names or is owned by is not reached through anything, so scoping cannot redirect it.
 func (gs *LocalGovernanceStore) organizationLimitsForVirtualKey(ctx context.Context, vk *registry.VirtualKey) (budgets []schemas.Limit, rateLimits []schemas.Limit) {
-	org := keyOrganizationOf(gs.live, vk)
-	if org.team != nil {
-		budgets = append(budgets, grant.LimitsHeldBy(grant.LimitHolderTeam, org.team.ID, org.team.Name, "", "", org.team.BudgetIDs...)...)
-		rateLimits = append(rateLimits, grant.LimitsHeldBy(grant.LimitHolderTeam, org.team.ID, org.team.Name, "", "", idList(org.team.RateLimitID)...)...)
+	owner, ok := VirtualKeyOwner(vk)
+	if !ok {
+		return nil, nil
 	}
-
-	customer := org.customer
-	if customer == nil && org.teamCustomer != nil {
-		customer = org.teamCustomer
-		// A request can be scoped to one customer of the key's team, and then only that customer pays.
-		// The customer a key reaches through its team is dropped when the request is scoped to a
-		// different one: the scoped customer is enforced by whoever scoped it, and charging the team's
-		// as well would bill a customer the request was explicitly directed away from. A customer the
-		// key names directly is not reached through a team, so scoping cannot redirect it.
-		if scopedCustomerID, _ := ctx.Value(schemas.BifrostContextKeyGovernanceScopedCustomerID).(string); scopedCustomerID != "" && scopedCustomerID != customer.ID {
-			customer = nil
+	scopedCustomerID, _ := ctx.Value(schemas.BifrostContextKeyGovernanceScopedCustomerID).(string)
+	directCustomer := ""
+	if owner.Type != schemas.EntityTypeCustomer {
+		directCustomer = vk.CustomerID
+	}
+	graph := gs.EntityGraph()
+	records := []entitygraph.Ref{owner}
+	add := func(ref entitygraph.Ref) {
+		if !slices.Contains(records, ref) {
+			records = append(records, ref)
 		}
 	}
-	if customer != nil {
-		budgets = append(budgets, grant.LimitsHeldBy(grant.LimitHolderCustomer, customer.ID, customer.Name, "", "", customer.BudgetIDs...)...)
-		rateLimits = append(rateLimits, grant.LimitsHeldBy(grant.LimitHolderCustomer, customer.ID, customer.Name, "", "", idList(customer.RateLimitID)...)...)
+	for _, ancestor := range graph.Ancestors(owner) {
+		if ancestor.Type == schemas.EntityTypeCustomer && (directCustomer != "" || (scopedCustomerID != "" && ancestor.ID != scopedCustomerID)) {
+			continue
+		}
+		add(ancestor)
+	}
+	if directCustomer != "" {
+		direct := entitygraph.Ref{Type: schemas.EntityTypeCustomer, ID: directCustomer}
+		add(direct)
+		for _, ancestor := range graph.Ancestors(direct) {
+			add(ancestor)
+		}
+	}
+	for _, record := range records {
+		recordBudgets, recordRateLimits := gs.EntityLimits(ctx, record)
+		budgets = append(budgets, recordBudgets...)
+		rateLimits = append(rateLimits, recordRateLimits...)
 	}
 	return budgets, rateLimits
 }
