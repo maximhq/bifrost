@@ -544,6 +544,9 @@ export default function ModelLimitsTable({
 																			{t("modelLimits.resets", {
 																				period: formatResetDuration(config.rate_limit.token_reset_duration || "1h"),
 																			})}
+																			{config.calendar_aligned &&
+																				supportsCalendarAlignment(config.rate_limit.token_reset_duration || "1h") &&
+																				t("virtualKeys.calendarSuffix")}
 																		</p>
 																	</TooltipContent>
 																</Tooltip>
@@ -592,6 +595,9 @@ export default function ModelLimitsTable({
 																			{t("modelLimits.resets", {
 																				period: formatResetDuration(config.rate_limit.request_reset_duration || "1h"),
 																			})}
+																			{config.calendar_aligned &&
+																				supportsCalendarAlignment(config.rate_limit.request_reset_duration || "1h") &&
+																				t("virtualKeys.calendarSuffix")}
 																		</p>
 																	</TooltipContent>
 																</Tooltip>
