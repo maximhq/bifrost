@@ -245,6 +245,35 @@ func TestBuildComplexityInput_SupportsStreamingRequestTypes(t *testing.T) {
 // text block. Complexity extraction must still treat these as text, otherwise
 // Claude Code traffic using a bedrock/ alias never classifies and always falls
 // through to the default routing rule.
+func TestBuildComplexityInput_EveryResponsesRequestType(t *testing.T) {
+	userRole := schemas.ResponsesInputMessageRoleUser
+	for _, requestType := range []schemas.RequestType{
+		schemas.ResponsesRequest,
+		schemas.ResponsesStreamRequest,
+		schemas.WebSocketResponsesRequest,
+	} {
+		t.Run(string(requestType), func(t *testing.T) {
+			req := &schemas.BifrostRequest{
+				RequestType: requestType,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Input: []schemas.ResponsesMessage{
+						{
+							Role: &userRole,
+							Content: complexityResponsesBlocks(
+								complexityResponsesTextBlock("Design a sharded rate limiter"),
+							),
+						},
+					},
+				},
+			}
+
+			input, disposition := BuildInputWithDisposition(nil, req)
+			require.Equal(t, InputClassifiable, disposition)
+			assert.Equal(t, "Design a sharded rate limiter", input.LastUserText)
+		})
+	}
+}
+
 func TestBuildComplexityInput_ResponsesOutputTextTypedUserBlocks(t *testing.T) {
 	systemRole := schemas.ResponsesInputMessageRoleSystem
 	userRole := schemas.ResponsesInputMessageRoleUser

@@ -140,7 +140,7 @@ func BuildInputWithDisposition(ctx *schemas.BifrostContext, req *schemas.Bifrost
 			return ComplexityInput{}, InputBypass
 		}
 		return input, InputClassifiable
-	case schemas.ResponsesRequest, schemas.ResponsesStreamRequest:
+	case schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.WebSocketResponsesRequest:
 		if req.ResponsesRequest == nil {
 			return ComplexityInput{}, InputBypass
 		}
