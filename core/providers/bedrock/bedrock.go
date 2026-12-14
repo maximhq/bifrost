@@ -834,8 +834,9 @@ const bedrockInferenceProfilesMaxPages = 10
 // from the key's region via ListInferenceProfiles. Profiles are per source region, so a us-east-1
 // key yields us./global. IDs and an eu-west-1 key yields eu./global. IDs; the multi-key fan-out
 // unions them. Best-effort: returns nil on any failure so the foundation-model list is still
-// returned. partial is false when the call answers 403 or 404 (e.g. IAM lacking
-// bedrock:ListInferenceProfiles) and true for any other failure.
+// returned. partial is false when the first page answers 403 or 404 (e.g. IAM lacking
+// bedrock:ListInferenceProfiles) and true for any other failure, for a failure after the first
+// page, and when pages remain past the page limit.
 func (provider *BedrockProvider) listInferenceProfiles(ctx *schemas.BifrostContext, key schemas.Key, region string) (response *BedrockListInferenceProfilesResponse, partial bool) {
 	host := resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceControlPlane, region)
 	merged := &BedrockListInferenceProfilesResponse{}
@@ -873,7 +874,7 @@ func (provider *BedrockProvider) listInferenceProfiles(ctx *schemas.BifrostConte
 		}
 		if resp.StatusCode != http.StatusOK {
 			provider.logger.Warn("list-inference-profiles returned status %d", resp.StatusCode)
-			return nil, !isExpectedListAbsence(resp.StatusCode)
+			return nil, nextToken != "" || !isExpectedListAbsence(resp.StatusCode)
 		}
 
 		page := &BedrockListInferenceProfilesResponse{}
@@ -887,7 +888,8 @@ func (provider *BedrockProvider) listInferenceProfiles(ctx *schemas.BifrostConte
 		}
 		nextToken = *page.NextToken
 	}
-	return merged, false
+	provider.logger.Warn("list-inference-profiles still had pages after %d; listing is incomplete", bedrockInferenceProfilesMaxPages)
+	return merged, true
 }
 
 // isExpectedListAbsence reports whether a best-effort list call's status means the source is not

@@ -360,7 +360,7 @@ func newTestProviderWithServer(t *testing.T, ts *httptest.Server) *BedrockProvid
 
 // TestBedrockListModelsPartialMantle preserves best-effort results without treating them as a complete discovery.
 func TestBedrockListModelsPartialMantle(t *testing.T) {
-	for _, failure := range []string{"", "unavailable", "malformed", "connection closed", "forbidden", "not found", "profiles unavailable"} {
+	for _, failure := range []string{"", "unavailable", "malformed", "connection closed", "forbidden", "not found", "profiles unavailable", "profiles later page forbidden", "profiles page limit"} {
 		for _, unfiltered := range []bool{false, true} {
 			t.Run(fmt.Sprintf("failure=%s/unfiltered=%t", failure, unfiltered), func(t *testing.T) {
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -382,6 +382,17 @@ func TestBedrockListModelsPartialMantle(t *testing.T) {
 							return
 						}
 						_, _ = io.WriteString(w, `{"data":[{"id":"openai.gpt-5.4"}]}`)
+					case "profiles later page forbidden", "profiles page limit":
+						if r.URL.Path != "/inference-profiles" {
+							_, _ = io.WriteString(w, `{"data":[{"id":"openai.gpt-5.4"}]}`)
+							return
+						}
+						// A 403 after the first page is a failed listing, not a source the key cannot use.
+						if failure == "profiles later page forbidden" && r.URL.Query().Get("nextToken") != "" {
+							w.WriteHeader(http.StatusForbidden)
+							return
+						}
+						_, _ = io.WriteString(w, `{"inferenceProfileSummaries":[],"nextToken":"more"}`)
 					case "malformed":
 						_, _ = io.WriteString(w, `{`)
 					case "connection closed":
@@ -409,7 +420,7 @@ func TestBedrockListModelsPartialMantle(t *testing.T) {
 					ids = append(ids, model.ID)
 				}
 				want := []string{"bedrock/amazon.nova-lite-v1:0"}
-				if failure == "" || failure == "profiles unavailable" {
+				if failure == "" || strings.HasPrefix(failure, "profiles") {
 					want = append(want, "bedrock/openai.gpt-5.4")
 				}
 				require.ElementsMatch(t, want, ids)
