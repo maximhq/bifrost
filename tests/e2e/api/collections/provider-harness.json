@@ -144,6 +144,9 @@
           "    } else if (typeof j.totalTokens === 'number') {",
           "        shape = 'gemini-count-tokens';",
           "        hasContent = j.totalTokens >= 0;",
+          "    } else if (typeof j.inputTokens === 'number') {",
+          "        shape = 'bedrock-count-tokens';",
+          "        hasContent = j.inputTokens >= 0;",
           "    } else if (j.embedding && Array.isArray(j.embedding.values)) {",
           "        shape = 'genai-embedding';",
           "        hasContent = j.embedding.values.length > 0;",
@@ -383595,7 +383598,7 @@
     },
     {
       "name": "450. Per-message effort runs the reply at the requested level on every host (per-message effort level)",
-      "description": "Pi (supportsMidConvoEffort, ai >= 1.5.0) pins the top-level output_config.effort to \"low\" for prompt caching and puts the active level in a trailing effort-only system message ({\"role\":\"system\",\"content\":[],\"output_config\":{\"effort\":\"xhigh\"}}) under beta mid-conversation-output-config-2026-07-01. Where per-message effort was unsupported, Bifrost dropped the message without moving its level up, so Bedrock, Azure and Vertex ran every request at \"low\" with a 200 and no warning. Per-message effort was also gated to Anthropic direct only and missed Haiku 5.5 (#9729), Fable 5.2 and Mythos 5.2.\n\nThe fix (1) forwards the marker natively wherever the docs' availability table lists the pair and a live probe accepted it (Claude API, Vertex, Foundry, Bedrock InvokeModel, Bedrock Mantle) and (2) everywhere else drops it and runs the reply at the level in effect, chosen by Anthropic's position rule: a change directly after a user turn with new input sets that reply's level, anywhere else it waits for the next such turn. That covers Bedrock Converse, unsupported Claude pairs on the Anthropic wire, and the OpenAI, Gemini and chat-fallback converters.\n\nCases: native forwarding with the top level kept on Anthropic Haiku 5.5, Vertex Opus 5.5 and Foundry Sonnet 5.5; the level moved to the top level on Bedrock Converse Opus 5.5 and on Mantle Opus 5 (Bedrock rejects the per-message form on Opus 5); /v1/responses routed to OpenAI carries the level as reasoning.effort; two streaming variants complete; a Claude Code passthrough to Vertex with a bad level gets Vertex's own 400 on messages.N.output_config.effort, which proves the field and its beta reach Vertex (the passthrough echoes the upstream body, so raw_request is not visible there).",
+      "description": "Pi (supportsMidConvoEffort, ai >= 1.5.0) pins the top-level output_config.effort to \"low\" for prompt caching and puts the active level in a trailing effort-only system message ({\"role\":\"system\",\"content\":[],\"output_config\":{\"effort\":\"xhigh\"}}) under beta mid-conversation-output-config-2026-07-01. Where per-message effort was unsupported, Bifrost dropped the message without moving its level up, so Bedrock, Azure and Vertex ran every request at \"low\" with a 200 and no warning. Per-message effort was also gated to Anthropic direct only and missed Haiku 5.5 (#9729), Fable 5.2 and Mythos 5.2.\n\nThe fix (1) forwards the marker natively wherever the docs' availability table lists the pair and a live probe accepted it (Claude API, Vertex, Foundry, Bedrock InvokeModel, Bedrock Mantle) and (2) everywhere else drops it and runs the reply at the level in effect, chosen by Anthropic's position rule: a change directly after a user turn with new input sets that reply's level, anywhere else it waits for the next such turn. That covers Bedrock Converse, unsupported Claude pairs on the Anthropic wire, and the OpenAI, Gemini and chat-fallback converters.\n\nCases: native forwarding with the top level kept on Anthropic Haiku 5.5, Vertex Opus 5.5 and Foundry Sonnet 5.5; the level moved to the top level on Bedrock Converse Opus 5.5 and on Mantle Opus 5 (Bedrock rejects the per-message form on Opus 5); /v1/responses routed to OpenAI carries the level as reasoning.effort; two streaming variants complete; a Claude Code passthrough to Vertex with a bad level gets Vertex's own 400 on messages.N.output_config.effort, which proves the field and its beta reach Vertex (the passthrough echoes the upstream body, so raw_request is not visible there). Added for the remaining routes: Pi's real Bedrock route, InvokeModel (a defer_loading tool), forwarding the marker on Opus 5.5 and moving it on Sonnet 5.5; a Claude Code passthrough to Opus 4.8 moving the level in the raw body; the position rule (a change after a tool-result-only turn waits) on OpenAI; the Gemini, Groq (chat-completions fallback) and Cohere converters; the native /bedrock/model/{id}/invoke route on Opus 5.5; thinking disabled and between_tools, where the level is not moved; and xhigh snapping to max on Opus 4.6. The passthrough and /bedrock cases read the outbound body from the log row because their responses are the provider body as is. Perplexity and Replicate also move the level but have unit tests only: the harness runs no Perplexity or Replicate fork, and Perplexity takes reasoning_effort only on sonar-deep-research.",
       "item": [
         {
           "name": "anthropic/claude-haiku-5-5 /anthropic/v1/messages Pi shape (top-level low, trailing xhigh) forwards the marker natively and keeps the pinned top level (#9729) - per-message effort level",
@@ -383972,7 +383975,7 @@
           }
         },
         {
-          "name": "openai/gpt-5-mini /v1/responses effort-only system item becomes reasoning.effort - per-message effort level",
+          "name": "openai/gpt-5.4-mini /v1/responses effort-only system item becomes reasoning.effort - per-message effort level",
           "event": [
             {
               "listen": "test",
@@ -383988,12 +383991,12 @@
                   "",
                   "// OpenAI has no per-message effort: the effort-only item is dropped (an empty-content system",
                   "// item is rejected) and the reply runs at its level instead of the request-level reasoning.effort.",
-                  "pm.test('openai gpt-5-mini per-message effort: 200 completed', function () {",
+                  "pm.test('openai gpt-5.4-mini per-message effort: 200 completed', function () {",
                   "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
                   "  pm.expect(body.status, 'response not completed: ' + txt.slice(0, 400)).to.eql('completed');",
                   "});",
                   "",
-                  "pm.test('openai gpt-5-mini per-message effort: reasoning.effort is high and no effort-only item is sent', function () {",
+                  "pm.test('openai gpt-5.4-mini per-message effort: reasoning.effort is high and no effort-only item is sent', function () {",
                   "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
                   "  pm.expect(rr.reasoning && rr.reasoning.effort, 'reasoning.effort must carry the per-message level: ' + wire.slice(0, 400)).to.eql('high');",
                   "  var input = Array.isArray(rr.input) ? rr.input : [];",
@@ -384017,7 +384020,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"openai/gpt-5-mini\",\n  \"max_output_tokens\": 2048,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"high\"\n      }\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"openai/gpt-5.4-mini\",\n  \"max_output_tokens\": 2048,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"high\"\n      }\n    }\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -384202,12 +384205,791 @@
               ]
             }
           }
+        },
+        {
+          "name": "bedrock/us.anthropic.claude-opus-5-5 /anthropic/v1/messages Pi shape with a defer_loading tool goes through InvokeModel and forwards the marker natively - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// Pi's defer_loading placeholder tool routes Bedrock to InvokeModel, which takes per-message effort on",
+                  "// Opus 5.5 when the beta is in the body's anthropic_beta (the HTTP header alone gets 'Extra inputs are",
+                  "// not permitted'). The marker goes as sent and the pinned top level stays low.",
+                  "pm.test('bedrock us.anthropic.claude-opus-5-5 InvokeModel per-message effort: 200 with content', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  var hasContent = Array.isArray(body.content) && body.content.some(function (b) { return (b.type === 'text' && b.text) || b.type === 'tool_use'; });",
+                  "  pm.expect(hasContent, 'expected a text or tool_use content block: ' + txt.slice(0, 300)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('bedrock us.anthropic.claude-opus-5-5 InvokeModel per-message effort: the marker and its beta reach InvokeModel and the top level stays low', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.additionalModelRequestFields, 'went through Converse, not InvokeModel (defer_loading must route to InvokeModel): ' + wire.slice(0, 400)).to.be.undefined;",
+                  "  pm.expect(rr.output_config && rr.output_config.effort, 'top-level effort must stay low (pinned for caching): ' + wire.slice(0, 400)).to.eql('low');",
+                  "  var msgs = Array.isArray(rr.messages) ? rr.messages : [];",
+                  "  var markers = msgs.filter(function (m) { return m && m.role === 'system' && m.output_config && m.output_config.effort === 'xhigh'; });",
+                  "  pm.expect(markers.length, 'expected exactly one effort-only system message with xhigh: ' + wire.slice(0, 600)).to.eql(1);",
+                  "  pm.expect(rr.anthropic_beta || [], 'InvokeModel needs the beta in the body: ' + wire.slice(0, 600)).to.include('mid-conversation-output-config-2026-07-01');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "mid-conversation-output-config-2026-07-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/us.anthropic.claude-opus-5-5\",\n  \"max_tokens\": 1024,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": \"low\"\n  },\n  \"tools\": [\n    {\n      \"name\": \"harness_probe\",\n      \"description\": \"Harness probe tool\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"q\": {\n            \"type\": \"string\"\n          }\n        }\n      },\n      \"defer_loading\": true\n    },\n    {\n      \"name\": \"plain_tool\",\n      \"description\": \"Plain tool\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"q\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"xhigh\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages Pi shape with a defer_loading tool on InvokeModel runs the reply at high (no per-message form for Sonnet 5.5 on Bedrock) - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// The docs list no per-message effort for Sonnet 5.5 on Bedrock, so on InvokeModel the marker is dropped and",
+                  "// its level moves to the top-level output_config.effort. Before the fix the reply ran at the pinned low.",
+                  "pm.test('bedrock global.anthropic.claude-sonnet-5-5 InvokeModel per-message effort: 200 with content', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  var hasContent = Array.isArray(body.content) && body.content.some(function (b) { return (b.type === 'text' && b.text) || b.type === 'tool_use'; });",
+                  "  pm.expect(hasContent, 'expected a text or tool_use content block: ' + txt.slice(0, 300)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('bedrock global.anthropic.claude-sonnet-5-5 InvokeModel per-message effort: the top level carries high and no marker is sent', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.additionalModelRequestFields, 'went through Converse, not InvokeModel (defer_loading must route to InvokeModel): ' + wire.slice(0, 400)).to.be.undefined;",
+                  "  pm.expect(rr.output_config && rr.output_config.effort, 'top-level effort must carry the per-message level: ' + wire.slice(0, 400)).to.eql('high');",
+                  "  var msgs = Array.isArray(rr.messages) ? rr.messages : [];",
+                  "  pm.expect(msgs.filter(function (m) { return m && m.output_config; }).length, 'per-message output_config reached a pair without the feature: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "mid-conversation-output-config-2026-07-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"max_tokens\": 1024,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": \"low\"\n  },\n  \"tools\": [\n    {\n      \"name\": \"harness_probe\",\n      \"description\": \"Harness probe tool\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"q\": {\n            \"type\": \"string\"\n          }\n        }\n      },\n      \"defer_loading\": true\n    },\n    {\n      \"name\": \"plain_tool\",\n      \"description\": \"Plain tool\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"q\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"high\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-opus-4-8 Claude Code passthrough effort-only system item moves its level to the top-level output_config.effort - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test('anthropic claude-opus-4-8 Claude Code passthrough per-message effort: 200 with text', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  var hasContent = Array.isArray(body.content) && body.content.some(function (b) { return b.type === 'text' && b.text; });",
+                  "  pm.expect(hasContent, 'expected a text content block: ' + txt.slice(0, 300)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('anthropic claude-opus-4-8 Claude Code passthrough per-message effort: x-bifrost-request-id echoed', function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "// Claude Code (claude-cli UA) takes the raw-body passthrough, whose response is the provider's body as is,",
+                  "// so the outbound body is read from the log row. Opus 4.8 has no per-message effort: the raw strip drops",
+                  "// the effort-only message and moves its level to the top-level output_config.effort. A strip without the",
+                  "// move would leave the reply at the request-level low.",
+                  "// The log row is written by the batching writer, so poll until raw_request parses (30 reads a second apart).",
+                  "// It may be stored as a JSON string of the JSON body, so unwrap up to twice.",
+                  "function rawOf(j) { var rr = j.raw_request; for (var i = 0; i < 2 && typeof rr === 'string'; i++) { try { rr = JSON.parse(rr); } catch (e) { rr = null; } } return rr; }",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var up = (!err && res.code === 200) ? rawOf(res.json()) : null;",
+                  "    if (up && typeof up === 'object') {",
+                  "      var upWire = JSON.stringify(up);",
+                  "      pm.test('anthropic claude-opus-4-8 Claude Code passthrough per-message effort: the top level carries high and the effort-only message is gone', function () {",
+                  "        pm.expect(up.output_config && up.output_config.effort, 'top-level effort must carry the per-message level: ' + upWire.slice(0, 400)).to.eql('high');",
+                  "        var msgs = Array.isArray(up.messages) ? up.messages : [];",
+                  "        pm.expect(msgs.filter(function (m) { return m && m.output_config; }).length, 'messages[].output_config reached a model without the feature: ' + upWire.slice(0, 600)).to.eql(0);",
+                  "        pm.expect(msgs.length, 'the effort-only system message must be dropped whole, not sent empty: ' + upWire.slice(0, 600)).to.eql(1);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('anthropic claude-opus-4-8 Claude Code passthrough per-message effort: raw_request logged', function () { pm.expect.fail('log ' + reqId + ' never carried a parseable raw_request: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 500)))); });",
+                  "  });",
+                  "}",
+                  "if (reqId) { checkLog(0); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.285 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-opus-4-8\",\n  \"max_tokens\": 512,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": \"low\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"Reply with the single word: ok\"\n        }\n      ]\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"high\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai/gpt-5.4-mini /v1/responses a per-message change after a tool-result-only turn waits for the next user turn (position rule) - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// Anthropic's rule: a change directly after a user turn with new input sets that reply's level; anywhere else",
+                  "// it waits for the next such turn, and a turn of only tool results is not new input. So 'high' (after the",
+                  "// user turn) governs this reply and 'medium' (after the tool result) waits. 'medium' means the last marker",
+                  "// won; 'low' means the markers were ignored.",
+                  "pm.test('openai gpt-5.4-mini per-message effort position rule: 200 with output', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  pm.expect(Array.isArray(body.output) && body.output.length > 0, 'expected output items: ' + txt.slice(0, 400)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('openai gpt-5.4-mini per-message effort position rule: reasoning.effort is high, not the waiting medium', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning && rr.reasoning.effort, 'reasoning.effort must be the level in effect: ' + wire.slice(0, 400)).to.eql('high');",
+                  "  var input = Array.isArray(rr.input) ? rr.input : [];",
+                  "  pm.expect(input.filter(function (m) { return m && (m.output_config || m.role === 'system'); }).length, 'effort-only item reached OpenAI: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-5.4-mini\",\n  \"max_output_tokens\": 2048,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Get the weather for a city\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ],\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris? Use the tool, then answer in one short sentence.\"\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"high\"\n      }\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_harness_1\",\n      \"name\": \"get_weather\",\n      \"arguments\": \"{\\\"city\\\":\\\"Paris\\\"}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_harness_1\",\n      \"output\": \"18C and sunny\"\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"medium\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "gemini/gemini-3-flash-preview /v1/responses effort-only system item becomes thinkingConfig.thinkingLevel - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// Gemini has no per-message effort: the effort-only item is dropped and its level becomes thinkingLevel.",
+                  "pm.test('gemini gemini-3-flash-preview per-message effort: 200 with output', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  pm.expect(Array.isArray(body.output) && body.output.length > 0, 'expected output items: ' + txt.slice(0, 400)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('gemini gemini-3-flash-preview per-message effort: thinkingLevel is high and no empty system instruction is sent', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var tc = (rr.generationConfig || {}).thinkingConfig || {};",
+                  "  pm.expect(tc.thinkingLevel, 'generationConfig.thinkingConfig.thinkingLevel must carry the per-message level: ' + wire.slice(0, 600)).to.eql('high');",
+                  "  pm.expect(rr.systemInstruction, 'the effort-only item reached Gemini as a system instruction: ' + wire.slice(0, 600)).to.be.undefined;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3-flash-preview\",\n  \"max_output_tokens\": 1024,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"high\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "groq/openai/gpt-oss-120b /v1/responses (chat-completions fallback) effort-only system item becomes reasoning_effort - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// Groq serves /v1/responses through chat completions (ToChatRequest). Before the fix the marker became an",
+                  "// empty {\"role\":\"system\",\"content\":[]} message and the reply ran at the request-level low.",
+                  "pm.test('groq openai/gpt-oss-120b per-message effort: 200 with output', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  pm.expect(Array.isArray(body.output) && body.output.length > 0, 'expected output items: ' + txt.slice(0, 400)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('groq openai/gpt-oss-120b per-message effort: reasoning_effort is high and no system message is sent', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning_effort, 'reasoning_effort must carry the per-message level: ' + wire.slice(0, 400)).to.eql('high');",
+                  "  var msgs = Array.isArray(rr.messages) ? rr.messages : [];",
+                  "  pm.expect(msgs.filter(function (m) { return m && m.role === 'system'; }).length, 'the effort-only item reached Groq as a system message: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"groq/openai/gpt-oss-120b\",\n  \"max_output_tokens\": 1024,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"high\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "cohere/command-a-reasoning-08-2025 /v1/responses effort-only system item becomes the thinking budget for its level - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// Cohere takes a token budget, not a level: with max_output_tokens 2048 'high' is 1 + 0.80 * 2047 = 1638",
+                  "// tokens and the request-level 'low' would be 1 + 0.15 * 2047 = 308 (GetBudgetTokensFromReasoningEffort).",
+                  "pm.test('cohere command-a-reasoning-08-2025 per-message effort: 200 with output', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  pm.expect(Array.isArray(body.output) && body.output.length > 0, 'expected output items: ' + txt.slice(0, 400)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('cohere command-a-reasoning-08-2025 per-message effort: thinking.token_budget is the high budget and no system message is sent', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var th = rr.thinking || {};",
+                  "  pm.expect(th.type, 'thinking must be enabled: ' + wire.slice(0, 400)).to.eql('enabled');",
+                  "  pm.expect(th.token_budget, 'thinking.token_budget must be the high budget (308 is the pinned low): ' + wire.slice(0, 400)).to.eql(1638);",
+                  "  var msgs = Array.isArray(rr.messages) ? rr.messages : [];",
+                  "  pm.expect(msgs.filter(function (m) { return m && m.role === 'system'; }).length, 'the effort-only item reached Cohere as a system message: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"cohere/command-a-reasoning-08-2025\",\n  \"max_output_tokens\": 2048,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"high\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "us.anthropic.claude-opus-5-5 /bedrock/model/{id}/invoke Pi shape forwards the marker natively - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test('bedrock us.anthropic.claude-opus-5-5 /bedrock invoke per-message effort: 200 with text', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  var hasContent = Array.isArray(body.content) && body.content.some(function (b) { return b.type === 'text' && b.text; });",
+                  "  pm.expect(hasContent, 'expected a text content block: ' + txt.slice(0, 300)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('bedrock us.anthropic.claude-opus-5-5 /bedrock invoke per-message effort: x-bifrost-request-id echoed', function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "// The /bedrock route answers with the Bedrock body, so the outbound InvokeModel body is read from the log",
+                  "// row. Opus 5.5 takes per-message effort on InvokeModel: the marker and its beta go as sent, top level low.",
+                  "// The log row is written by the batching writer, so poll until raw_request parses (30 reads a second apart).",
+                  "// It may be stored as a JSON string of the JSON body, so unwrap up to twice.",
+                  "function rawOf(j) { var rr = j.raw_request; for (var i = 0; i < 2 && typeof rr === 'string'; i++) { try { rr = JSON.parse(rr); } catch (e) { rr = null; } } return rr; }",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var up = (!err && res.code === 200) ? rawOf(res.json()) : null;",
+                  "    if (up && typeof up === 'object') {",
+                  "      var upWire = JSON.stringify(up);",
+                  "      pm.test('bedrock us.anthropic.claude-opus-5-5 /bedrock invoke per-message effort: the marker and its beta reach InvokeModel and the top level stays low', function () {",
+                  "        pm.expect(up.output_config && up.output_config.effort, 'top-level effort must stay low: ' + upWire.slice(0, 400)).to.eql('low');",
+                  "        var msgs = Array.isArray(up.messages) ? up.messages : [];",
+                  "        var markers = msgs.filter(function (m) { return m && m.role === 'system' && m.output_config && m.output_config.effort === 'xhigh'; });",
+                  "        pm.expect(markers.length, 'expected exactly one effort-only system message with xhigh: ' + upWire.slice(0, 600)).to.eql(1);",
+                  "        pm.expect(up.anthropic_beta || [], 'InvokeModel needs the beta in the body: ' + upWire.slice(0, 600)).to.include('mid-conversation-output-config-2026-07-01');",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock us.anthropic.claude-opus-5-5 /bedrock invoke per-message effort: raw_request logged', function () { pm.expect.fail('log ' + reqId + ' never carried a parseable raw_request: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 500)))); });",
+                  "  });",
+                  "}",
+                  "if (reqId) { checkLog(0); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"anthropic_beta\": [\n    \"mid-conversation-output-config-2026-07-01\"\n  ],\n  \"max_tokens\": 1024,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": \"low\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"xhigh\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/us.anthropic.claude-opus-5-5/invoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "us.anthropic.claude-opus-5-5",
+                "invoke"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/us.anthropic.claude-opus-5-5 /anthropic/v1/messages with thinking disabled the per-message change is not applied - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// Anthropic rejects a per-message change while thinking is off, so where the level is moved Bifrost drops",
+                  "// the marker and leaves the request as the caller set it: no xhigh and no thinking switched on.",
+                  "pm.test('bedrock us.anthropic.claude-opus-5-5 thinking disabled per-message effort: 200 with text', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  var hasContent = Array.isArray(body.content) && body.content.some(function (b) { return b.type === 'text' && b.text; });",
+                  "  pm.expect(hasContent, 'expected a text content block: ' + txt.slice(0, 300)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('bedrock us.anthropic.claude-opus-5-5 thinking disabled per-message effort: no xhigh, no thinking switched on, no system message', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var fields = rr.additionalModelRequestFields || {};",
+                  "  pm.expect(fields.output_config && fields.output_config.effort, 'the per-message level was applied with thinking disabled: ' + wire.slice(0, 600)).to.not.eql('xhigh');",
+                  "  var thinkingType = fields.thinking && fields.thinking.type;",
+                  "  pm.expect(['adaptive', 'enabled'], 'thinking was switched on: ' + wire.slice(0, 600)).to.not.include(thinkingType);",
+                  "  pm.expect((Array.isArray(rr.messages) ? rr.messages : []).filter(function (m) { return m && m.role !== 'user' && m.role !== 'assistant'; }).length, 'Converse received a non user/assistant message: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "mid-conversation-output-config-2026-07-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/us.anthropic.claude-opus-5-5\",\n  \"max_tokens\": 1024,\n  \"thinking\": {\n    \"type\": \"disabled\"\n  },\n  \"output_config\": {\n    \"effort\": \"low\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"xhigh\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages between_tools keeps the request-level effort (the per-message change is not applied) - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// Anthropic rejects a per-message change with between_tools thinking, so on Converse the marker is dropped",
+                  "// and the request-level effort stays.",
+                  "pm.test('bedrock global.anthropic.claude-sonnet-5-5 between_tools per-message effort: 200 with text', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  var hasContent = Array.isArray(body.content) && body.content.some(function (b) { return b.type === 'text' && b.text; });",
+                  "  pm.expect(hasContent, 'expected a text content block: ' + txt.slice(0, 300)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('bedrock global.anthropic.claude-sonnet-5-5 between_tools per-message effort: between_tools with the request-level low and no system message', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var fields = rr.additionalModelRequestFields || {};",
+                  "  pm.expect(fields.thinking && fields.thinking.type, 'thinking.type must stay between_tools: ' + wire.slice(0, 600)).to.eql('between_tools');",
+                  "  pm.expect(fields.output_config && fields.output_config.effort, 'effort must stay the request-level low: ' + wire.slice(0, 600)).to.eql('low');",
+                  "  pm.expect((Array.isArray(rr.messages) ? rr.messages : []).filter(function (m) { return m && m.role !== 'user' && m.role !== 'assistant'; }).length, 'Converse received a non user/assistant message: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "mid-conversation-output-config-2026-07-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"max_tokens\": 1024,\n  \"thinking\": {\n    \"type\": \"between_tools\"\n  },\n  \"output_config\": {\n    \"effort\": \"low\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"xhigh\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-opus-4-6-v1 /anthropic/v1/messages Pi shape xhigh snaps to max on Opus 4.6 (no xhigh on its ladder) - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// Opus 4.6 has no xhigh. The moved level snaps onto its ladder (ties round up), as the Anthropic wire does,",
+                  "// instead of sending xhigh and getting a 400.",
+                  "pm.test('bedrock global.anthropic.claude-opus-4-6-v1 per-message effort: 200 with text', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  var hasContent = Array.isArray(body.content) && body.content.some(function (b) { return b.type === 'text' && b.text; });",
+                  "  pm.expect(hasContent, 'expected a text content block: ' + txt.slice(0, 300)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('bedrock global.anthropic.claude-opus-4-6-v1 per-message effort: Converse runs at max', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var fields = rr.additionalModelRequestFields || {};",
+                  "  pm.expect(fields.output_config && fields.output_config.effort, 'xhigh must snap to max on Opus 4.6: ' + wire.slice(0, 600)).to.eql('max');",
+                  "  pm.expect((Array.isArray(rr.messages) ? rr.messages : []).filter(function (m) { return m && m.role !== 'user' && m.role !== 'assistant'; }).length, 'Converse received a non user/assistant message: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "mid-conversation-output-config-2026-07-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-opus-4-6-v1\",\n  \"max_tokens\": 1024,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": \"low\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"xhigh\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
         }
       ]
     },
     {
       "name": "451. Bedrock count-tokens counts Claude Code's invokeModel body (bedrock count tokens)",
-      "description": "AWS CountTokens takes a converse or an invokeModel input. Claude Code counts with CountTokensCommand and an invokeModel body, which /bedrock/model/{id}/count-tokens refused (400 'input.converse is required'). The route now decodes it the way the invoke route does. Three more faults kept AWS from counting what it can: Bifrost sent the cross-region profile id, which AWS never counts, so every count fell back to a byte estimate (122 for a body AWS counts as 587); and AWS's count refuses output_config.effort and a tool's eager_input_streaming, which Bifrost adds for adaptive thinking and tools. Counts now go to the foundation-model id without those two fields, on every route that reaches Bedrock. Ranges bracket the exact counts AWS gave on 2026-12-09; a byte estimate lands below them. Models AWS cannot count (Claude 4.8 and 5.x, Nova) still get an estimate. AWS's count also validates thinking signatures, so a foreign one is refused and Bifrost's strip-and-retry heals it, which the signature row pins through its log row.",
+      "description": "AWS CountTokens takes a converse or an invokeModel input. Claude Code counts with CountTokensCommand and an invokeModel body, which /bedrock/model/{id}/count-tokens refused (400 'input.converse is required'). The route now decodes it the way the invoke route does. Three more faults kept AWS from counting what it can: Bifrost sent the cross-region profile id, which AWS never counts, so every count fell back to a byte estimate (122 for a body AWS counts as 587); and AWS's count refuses output_config.effort and a tool's eager_input_streaming, which Bifrost adds for adaptive thinking and tools. Counts now go to the foundation-model id without those two fields, on every route that reaches Bedrock. Ranges bracket the exact counts AWS gave on 2026-12-09; a byte estimate lands below them. Models AWS cannot count (Claude 4.8 and 5.x, Nova) still get an estimate. AWS's count also validates thinking signatures, so a foreign one is refused and Bifrost's strip-and-retry heals it, which the signature row pins through its log row. Two more rows: Opus 4.6, where Bifrost adds no eager_input_streaming, so the count body has nothing to drop and is sent as built; and a regional profile id (us.), which must count on the foundation model like global. does. Application inference profile ARNs keep their own path and have unit tests only, since a live row needs an account-specific profile.",
       "item": [
         {
           "name": "global.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a Claude Code invokeModel body exactly - bedrock count tokens",
@@ -384761,6 +385543,108 @@
                 "v1",
                 "responses",
                 "input_tokens"
+              ]
+            }
+          }
+        },
+        {
+          "name": "global.anthropic.claude-opus-4-6-v1 /bedrock/model/{id}/count-tokens counts a Claude Code invokeModel body with nothing to drop - bedrock count tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var count = null;",
+                  "try { count = pm.response.json().inputTokens; } catch (e) { count = null; }",
+                  "// Bifrost adds eager_input_streaming to every tool on Sonnet 4.6, Sonnet 5+, Opus 4.7+ and Fable, so the other",
+                  "// invokeModel rows all rewrite their tools. On Opus 4.6 it adds none, so this row takes the path that leaves the",
+                  "// body as built. A body AWS refused would fall back to the byte estimate. The exact Opus 4.6 count was not",
+                  "// captured; the range brackets the 605 AWS gives on Sonnet 4.6 for the same body and excludes the estimate.",
+                  "pm.test('global.anthropic.claude-opus-4-6-v1 /bedrock/model/{id}/count-tokens counts a Claude Code invokeModel body with nothing to drop - bedrock count tokens: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('global.anthropic.claude-opus-4-6-v1 /bedrock/model/{id}/count-tokens counts a Claude Code invokeModel body with nothing to drop - bedrock count tokens: AWS counted it, not a byte estimate (about 140)', function () {",
+                  "  pm.expect(count, 'inputTokens missing: ' + txt.slice(0, 400)).to.be.a('number');",
+                  "  pm.expect(count, 'got ' + count + ', want 500-760: ' + txt.slice(0, 400)).to.be.within(500, 760);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": {\n    \"invokeModel\": {\n      \"body\": \"eyJhbnRocm9waWNfdmVyc2lvbiI6ImJlZHJvY2stMjAyMy0wNS0zMSIsIm1heF90b2tlbnMiOjEsInN5c3RlbSI6W3sidHlwZSI6InRleHQiLCJ0ZXh0IjoiWW91IGFyZSBDbGF1ZGUgQ29kZS4ifV0sInRvb2xzIjpbeyJuYW1lIjoiQmFzaCIsImRlc2NyaXB0aW9uIjoiUnVuIGEgc2hlbGwgY29tbWFuZCIsImlucHV0X3NjaGVtYSI6eyJ0eXBlIjoib2JqZWN0IiwicHJvcGVydGllcyI6eyJjb21tYW5kIjp7InR5cGUiOiJzdHJpbmcifX0sInJlcXVpcmVkIjpbImNvbW1hbmQiXX19XSwidGhpbmtpbmciOnsidHlwZSI6ImFkYXB0aXZlIn0sIm1lc3NhZ2VzIjpbeyJyb2xlIjoidXNlciIsImNvbnRlbnQiOiJIZWxsbyB0aGVyZSwgaG93IGFyZSB5b3UgZG9pbmcgdG9kYXk/In1dfQ==\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-opus-4-6-v1/count-tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-opus-4-6-v1",
+                "count-tokens"
+              ]
+            }
+          }
+        },
+        {
+          "name": "us.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a Claude Code invokeModel body on a regional profile id - bedrock count tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var count = null;",
+                  "try { count = pm.response.json().inputTokens; } catch (e) { count = null; }",
+                  "// AWS counts only foundation-model ids. The other profile rows use global.; a regional prefix (us., eu., apac.)",
+                  "// must be stripped the same way, so this body counts as it does on global.anthropic.claude-sonnet-4-6 (605).",
+                  "pm.test('us.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a Claude Code invokeModel body on a regional profile id - bedrock count tokens: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('us.anthropic.claude-sonnet-4-6 /bedrock/model/{id}/count-tokens counts a Claude Code invokeModel body on a regional profile id - bedrock count tokens: AWS counted it (605), not a byte estimate (about 140)', function () {",
+                  "  pm.expect(count, 'inputTokens missing: ' + txt.slice(0, 400)).to.be.a('number');",
+                  "  pm.expect(count, 'got ' + count + ', want 550-660: ' + txt.slice(0, 400)).to.be.within(550, 660);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": {\n    \"invokeModel\": {\n      \"body\": \"eyJhbnRocm9waWNfdmVyc2lvbiI6ImJlZHJvY2stMjAyMy0wNS0zMSIsIm1heF90b2tlbnMiOjEsInN5c3RlbSI6W3sidHlwZSI6InRleHQiLCJ0ZXh0IjoiWW91IGFyZSBDbGF1ZGUgQ29kZS4ifV0sInRvb2xzIjpbeyJuYW1lIjoiQmFzaCIsImRlc2NyaXB0aW9uIjoiUnVuIGEgc2hlbGwgY29tbWFuZCIsImlucHV0X3NjaGVtYSI6eyJ0eXBlIjoib2JqZWN0IiwicHJvcGVydGllcyI6eyJjb21tYW5kIjp7InR5cGUiOiJzdHJpbmcifX0sInJlcXVpcmVkIjpbImNvbW1hbmQiXX19XSwidGhpbmtpbmciOnsidHlwZSI6ImFkYXB0aXZlIn0sIm1lc3NhZ2VzIjpbeyJyb2xlIjoidXNlciIsImNvbnRlbnQiOiJIZWxsbyB0aGVyZSwgaG93IGFyZSB5b3UgZG9pbmcgdG9kYXk/In1dfQ==\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/us.anthropic.claude-sonnet-4-6/count-tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "us.anthropic.claude-sonnet-4-6",
+                "count-tokens"
               ]
             }
           }
