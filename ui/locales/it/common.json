@@ -177,6 +177,12 @@
 		"fiscalYearStarts": "L'anno fiscale inizia a",
 		"nextReset": "Prossima reimpostazione il <date>{{reset}}</date>. Il trimestre corrente termina il {{end}}."
 	},
+	"authScheme": {
+		"label": "Schema di autenticazione",
+		"raw": "Grezzo",
+		"token": "Token",
+		"refSentAsIs": "I riferimenti vengono inviati così come sono, quindi il valore referenziato deve includere lo schema (ad es. \"Bearer <token>\")."
+	},
 	"headersTable": {
 		"headerName": "Nome dell'header",
 		"headerValue": "Valore dell'header",

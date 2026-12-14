@@ -628,6 +628,12 @@
 		"fiscalYearStarts": "Fiscal year starts",
 		"nextReset": "Next reset on <date>{{reset}}</date>. The current quarter ends {{end}}."
 	},
+	"authScheme": {
+		"label": "Authentication scheme",
+		"raw": "Raw",
+		"token": "Token",
+		"refSentAsIs": "References are sent as-is, so the referenced value must include the scheme (e.g. \"Bearer <token>\")."
+	},
 	"headersTable": {
 		"headerName": "Header name",
 		"headerValue": "Header value",

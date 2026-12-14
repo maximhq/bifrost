@@ -628,6 +628,12 @@
 		"fiscalYearStarts": "財年開始於",
 		"nextReset": "下次重置於 <date>{{reset}}</date>。目前季度結束於 {{end}}。"
 	},
+	"authScheme": {
+		"label": "驗證方案",
+		"raw": "原始",
+		"token": "權杖",
+		"refSentAsIs": "參照會原樣傳送，因此參照的值必須包含驗證方案（例如 \"Bearer <token>\"）。"
+	},
 	"headersTable": {
 		"headerName": "標頭名稱",
 		"headerValue": "標頭值",

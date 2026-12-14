@@ -1,11 +1,18 @@
+import { AuthSchemeSelect } from "@/components/authSchemeSelect";
 import { Button } from "@/components/ui/button";
 import { SecretVarInput } from "@/components/ui/secretVarInput";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { SecretVar } from "@/lib/types/mcp";
 import { cn } from "@/lib/utils";
-import { AUTH_SCHEMES, detectAuthScheme, stripAuthScheme } from "@/lib/utils/authScheme";
+import {
+	applyAuthScheme,
+	authValueFromToken,
+	type AuthSchemeChoice,
+	isAuthorizationHeader,
+	resolveAuthScheme,
+	stripAuthScheme,
+} from "@/lib/utils/authScheme";
 import { Trash } from "lucide-react";
 import React, { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -60,6 +67,8 @@ interface HeadersTableProps<T extends HeaderValue> {
 	 * `order` is the row order the indices count in.
 	 */
 	onConflictsChange?: (conflicts: ReadonlyMap<number, string>, headers: Record<string, T>, order: readonly string[]) => void;
+	/** Offer the Bearer/Basic selector on Authorization rows. Off for tables whose keys are not HTTP headers. */
+	authSchemes?: boolean;
 }
 
 /**
@@ -132,6 +141,28 @@ const isValueEmpty = (val: HeaderValue): boolean => {
 	return !val;
 };
 
+// A typed value replaces any reference, in the row's own storage shape.
+const withRawValue = <T extends HeaderValue>(current: T, raw: string): T => (isSecretVar(current) ? { value: raw, ref: "" } : raw) as T;
+
+/** An Authorization row's value after switching it to `scheme`; the token is kept, and no token stores nothing. */
+export function switchAuthScheme<T extends HeaderValue>(current: T, scheme: AuthSchemeChoice): T {
+	return withRawValue(current, applyAuthScheme(scheme, stripAuthScheme(getDisplayValue(current))));
+}
+
+/**
+ * An Authorization row after `entered` is typed while `scheme` is shown. A reference passes through
+ * unprefixed and resets the row to Raw, since it resolves to the whole header value at request time.
+ */
+export function enterAuthToken<T extends HeaderValue>(
+	current: T,
+	scheme: AuthSchemeChoice,
+	entered: HeaderValue,
+): { scheme: AuthSchemeChoice; value: T } {
+	if (isSecretVar(entered) && entered.ref) return { scheme: "none", value: entered as T };
+	const next = authValueFromToken(scheme, getDisplayValue(entered));
+	return { scheme: next.scheme, value: withRawValue(current, next.value) };
+}
+
 /** A row's value input in the same table: a form can show several tables with the same row numbers. */
 export function valueInputInTable(from: HTMLElement, rowIndex: number): HTMLInputElement | null {
 	return from.closest("table")?.querySelector<HTMLInputElement>(`input[data-row="${rowIndex}"][data-column="value"]`) ?? null;
@@ -166,6 +197,7 @@ export function HeadersTable<T extends HeaderValue>({
 	testIdPrefix,
 	keepClearedNames = false,
 	onConflictsChange,
+	authSchemes = true,
 }: HeadersTableProps<T>) {
 	const { t } = useTranslation("common");
 	const keyPlaceholder = keyPlaceholderProp ?? t("headersTable.headerName");
@@ -188,6 +220,15 @@ export function HeadersTable<T extends HeaderValue>({
 		setDuplicateConflicts(next);
 		onConflictsChange(next, headers, rowOrder(headers, keyOrder.current));
 	};
+	// Scheme picked per Authorization header name; see resolveAuthScheme for why it is not re-derived from the value.
+	const [pickedSchemes, setPickedSchemes] = useState<Record<string, AuthSchemeChoice>>({});
+	// The pick follows its row: a rename moves it to the new name, a delete (to === undefined) drops it.
+	const movePickedScheme = (from: string, to?: string) =>
+		setPickedSchemes((prev) => {
+			if (from === to || !Object.hasOwn(prev, from)) return prev;
+			const { [from]: picked, ...rest } = prev;
+			return to === undefined ? rest : { ...rest, [to]: picked };
+		});
 	// Track which row to highlight (for scroll-to-existing behavior)
 	const [highlightedRow, setHighlightedRow] = useState<number | null>(null);
 	// Refs for each table row to enable scrolling
@@ -243,6 +284,7 @@ export function HeadersTable<T extends HeaderValue>({
 			const next = renameHeaderKeepingCleared(value, rowIndex, newKey, currentValue, keyOrder.current);
 			if (next) {
 				keyOrder.current = renameAt(keyOrder.current, rowIndex, newKey);
+				movePickedScheme(oldKey, newKey);
 				onChange(next, keyOrder.current);
 			} else updateConflicts((prev) => new Map(prev).set(rowIndex, ""));
 			return;
@@ -267,6 +309,8 @@ export function HeadersTable<T extends HeaderValue>({
 		}
 
 		if (newKey !== "") keyOrder.current = renameAt(keyOrder.current, rowIndex, newKey);
+		// Clearing the name removes the row here, so its pick goes with it.
+		movePickedScheme(oldKey, newKey === "" ? undefined : newKey);
 		onChange(newHeaders, rowOrder(newHeaders, keyOrder.current));
 	};
 
@@ -292,6 +336,7 @@ export function HeadersTable<T extends HeaderValue>({
 		if (keepClearedNames) {
 			const next = deleteHeaderRow(value, duplicateConflicts, rowIndex, keyOrder.current);
 			keyOrder.current = keyOrder.current.filter((_, i) => i !== rowIndex);
+			movePickedScheme(key);
 			updateConflicts(() => next.conflicts, next.value);
 			onChange(next.value, keyOrder.current);
 			return;
@@ -310,6 +355,7 @@ export function HeadersTable<T extends HeaderValue>({
 		// Delete the actual header
 		const newHeaders = { ...value };
 		delete newHeaders[key];
+		movePickedScheme(key);
 
 		// Shift down conflict indices for rows after the deleted one
 		updateConflicts((prev) => {
@@ -365,24 +411,51 @@ export function HeadersTable<T extends HeaderValue>({
 							const isHighlighted = highlightedRow === index;
 							const isEmptyTrailingRow = index === rows.length - 1 && key === "" && isValueEmpty(headerValue);
 
-							// Offer the Bearer/Basic prefix helper for the Authorization
-							// row regardless of whether this table stores SecretVars or
-							// plain strings, and only when we're rendering the default
-							// value input (a caller-supplied renderValueInput owns its
-							// own UI instead).
-							const showAuthSchemeSelector = !renderValueInput && key.trim().toLowerCase() === "authorization";
+							// A caller-supplied renderValueInput owns its own UI, so the helper only joins the built-in inputs.
+							const isAuthRow = authSchemes && !renderValueInput && isAuthorizationHeader(key);
 							const isRefValue = isHeaderSecretVar && !!(headerValue as SecretVar).ref;
-							const authScheme = showAuthSchemeSelector ? detectAuthScheme(getDisplayValue(headerValue)) : "none";
-
-							const handleAuthSchemeChange = (newScheme: string) => {
-								const stripped = stripAuthScheme(getDisplayValue(headerValue));
-								const nextValue = newScheme === "none" ? stripped : `${newScheme} ${stripped}`;
-								if (isHeaderSecretVar) {
-									handleValueChange(key, { ...(headerValue as SecretVar), value: nextValue, ref: "" }, index);
-								} else {
-									handleValueChange(key, nextValue, index);
-								}
+							const rawValue = getDisplayValue(headerValue);
+							const authScheme = isAuthRow && !isRefValue ? resolveAuthScheme(rawValue, pickedSchemes[key]) : "none";
+							const tokenValue = authScheme === "none" ? rawValue : stripAuthScheme(rawValue);
+							const valueInputPlaceholder = authScheme === "none" ? valuePlaceholder : t("authScheme.token");
+							const pickScheme = (scheme: AuthSchemeChoice) => setPickedSchemes((p) => ({ ...p, [key]: scheme }));
+							const handleEnteredValue = (entered: string | SecretVar) => {
+								if (!isAuthRow) return handleValueChange(key, entered, index);
+								const next = enterAuthToken(headerValue, authScheme, entered);
+								pickScheme(next.scheme);
+								handleValueChange(key, next.value, index);
 							};
+							const handleAuthSchemeChange = (scheme: AuthSchemeChoice) => {
+								pickScheme(scheme);
+								handleValueChange(key, switchAuthScheme(headerValue, scheme), index);
+							};
+
+							const valueInput = isHeaderSecretVar ? (
+								<SecretVarInput
+									placeholder={valueInputPlaceholder}
+									// A fresh object resets SecretVarInput's edit tracking, so only build one when the prefix is hidden.
+									value={authScheme === "none" ? (headerValue as SecretVar) : { ...(headerValue as SecretVar), value: tokenValue }}
+									data-row={index}
+									data-column="value"
+									data-testid={testIdPrefix ? `${testIdPrefix}-value-${index}` : undefined}
+									onChange={handleEnteredValue}
+									onKeyDown={(e) => handleKeyDown(e, index, "value")}
+									className="border-0 focus-visible:ring-0 focus-visible:ring-offset-0"
+									disabled={disabled}
+								/>
+							) : (
+								<Input
+									placeholder={valueInputPlaceholder}
+									value={tokenValue}
+									data-row={index}
+									data-column="value"
+									data-testid={testIdPrefix ? `${testIdPrefix}-value-${index}` : undefined}
+									onChange={(e) => handleEnteredValue(e.target.value)}
+									onKeyDown={(e) => handleKeyDown(e, index, "value")}
+									className="border-0 focus-visible:ring-0 focus-visible:ring-offset-0"
+									disabled={disabled}
+								/>
+							);
 
 							return (
 								<TableRow
@@ -446,96 +519,26 @@ export function HeadersTable<T extends HeaderValue>({
 												disabled,
 												rowKey: key,
 											})
-										) : isHeaderSecretVar ? (
-											<div className="flex items-center gap-1">
-												{showAuthSchemeSelector && (
-													<Select value={authScheme} onValueChange={handleAuthSchemeChange} disabled={disabled || isRefValue}>
-														<SelectTrigger
-															size="sm"
-															className="w-[92px] shrink-0 border-0 text-xs focus-visible:ring-0 focus-visible:ring-offset-0"
-															data-testid={`header-auth-scheme-${index}`}
-														>
-															<SelectValue />
-														</SelectTrigger>
-														<SelectContent>
-															<SelectItem value="none">Raw</SelectItem>
-															{AUTH_SCHEMES.map((scheme) => (
-																<SelectItem key={scheme} value={scheme}>
-																	{scheme}
-																</SelectItem>
-															))}
-														</SelectContent>
-													</Select>
-												)}
-												<SecretVarInput
-													placeholder={showAuthSchemeSelector && authScheme !== "none" ? "Token" : valuePlaceholder}
-													value={
-														showAuthSchemeSelector && authScheme !== "none"
-															? { ...(headerValue as SecretVar), value: stripAuthScheme(getDisplayValue(headerValue)) }
-															: (headerValue as SecretVar)
-													}
-													data-row={index}
-													data-column="value"
-													data-testid={testIdPrefix ? `${testIdPrefix}-value-${index}` : undefined}
-													onChange={(secretVar) =>
-														handleValueChange(
-															key,
-															showAuthSchemeSelector && authScheme !== "none" && !secretVar.ref
-																? { ...secretVar, value: `${authScheme} ${secretVar.value}` }
-																: secretVar,
-															index,
-														)
-													}
-													onKeyDown={(e) => handleKeyDown(e, index, "value")}
-													className="border-0 focus-visible:ring-0 focus-visible:ring-offset-0"
-													disabled={disabled}
-												/>
-											</div>
-										) : showAuthSchemeSelector ? (
-											<div className="flex items-center gap-1">
-												<Select value={authScheme} onValueChange={handleAuthSchemeChange} disabled={disabled}>
-													<SelectTrigger
-														size="sm"
-														className="w-[92px] shrink-0 border-0 text-xs focus-visible:ring-0 focus-visible:ring-offset-0"
+										) : isAuthRow ? (
+											<div>
+												<div className="flex items-center gap-1">
+													<AuthSchemeSelect
+														value={authScheme}
+														onValueChange={handleAuthSchemeChange}
+														disabled={disabled || isRefValue}
+														className="border-0"
 														data-testid={`header-auth-scheme-${index}`}
-													>
-														<SelectValue />
-													</SelectTrigger>
-													<SelectContent>
-														<SelectItem value="none">Raw</SelectItem>
-														{AUTH_SCHEMES.map((scheme) => (
-															<SelectItem key={scheme} value={scheme}>
-																{scheme}
-															</SelectItem>
-														))}
-													</SelectContent>
-												</Select>
-												<Input
-													placeholder={authScheme !== "none" ? "Token" : valuePlaceholder}
-													value={authScheme !== "none" ? stripAuthScheme(getDisplayValue(headerValue)) : getDisplayValue(headerValue)}
-													data-row={index}
-													data-column="value"
-													data-testid={testIdPrefix ? `${testIdPrefix}-value-${index}` : undefined}
-													onChange={(e) =>
-														handleValueChange(key, authScheme !== "none" ? `${authScheme} ${e.target.value}` : e.target.value, index)
-													}
-													onKeyDown={(e) => handleKeyDown(e, index, "value")}
-													className="border-0 focus-visible:ring-0 focus-visible:ring-offset-0"
-													disabled={disabled}
-												/>
+													/>
+													{valueInput}
+												</div>
+												{isRefValue && (
+													<p className="text-muted-foreground px-3 pt-1 text-xs" data-testid={`header-auth-scheme-ref-hint-${index}`}>
+														{t("authScheme.refSentAsIs")}
+													</p>
+												)}
 											</div>
 										) : (
-											<Input
-												placeholder={valuePlaceholder}
-												value={getDisplayValue(headerValue)}
-												data-row={index}
-												data-column="value"
-												data-testid={testIdPrefix ? `${testIdPrefix}-value-${index}` : undefined}
-												onChange={(e) => handleValueChange(key, e.target.value, index)}
-												onKeyDown={(e) => handleKeyDown(e, index, "value")}
-												className="border-0 focus-visible:ring-0 focus-visible:ring-offset-0"
-												disabled={disabled}
-											/>
+											valueInput
 										)}
 									</TableCell>
 									{!isFixedKeys && (

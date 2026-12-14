@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { renameHeaderKeepingCleared, rowOrder, showsAddRow, valueInputInTable } from "./headersTable";
+import { enterAuthToken, renameHeaderKeepingCleared, rowOrder, showsAddRow, switchAuthScheme, valueInputInTable } from "./headersTable";
 
 describe("renameHeaderKeepingCleared", () => {
 	const headers = { "X-Amz-Target": "Textract.Analyze*", "X-Kind": "poll" };
@@ -74,5 +74,39 @@ describe("rowOrder", () => {
 
 	it("drops removed names and appends new ones", () => {
 		expect(rowOrder({ b: 1, c: 2 }, ["a", "b"])).toEqual(["b", "c"]);
+	});
+});
+describe("switchAuthScheme", () => {
+	it("re-prefixes the token for plain string rows", () => {
+		expect(switchAuthScheme("Bearer abc", "Basic")).toBe("Basic abc");
+		expect(switchAuthScheme("Bearer abc", "none")).toBe("abc");
+		expect(switchAuthScheme("abc", "Bearer")).toBe("Bearer abc");
+	});
+
+	it("re-prefixes the token for SecretVar rows", () => {
+		expect(switchAuthScheme({ value: "abc", ref: "" }, "Bearer")).toEqual({ value: "Bearer abc", ref: "" });
+	});
+
+	it("stores an empty value when no token has been typed, so a bare scheme cannot be saved", () => {
+		expect(switchAuthScheme("", "Bearer")).toBe("");
+		expect(switchAuthScheme({ value: "", ref: "" }, "Basic")).toEqual({ value: "", ref: "" });
+	});
+});
+describe("enterAuthToken", () => {
+	it("prefixes a typed token with the shown scheme", () => {
+		expect(enterAuthToken("", "Bearer", "abc")).toEqual({ scheme: "Bearer", value: "Bearer abc" });
+		expect(enterAuthToken({ value: "", ref: "" }, "Bearer", { value: "abc", ref: "" })).toEqual({
+			scheme: "Bearer",
+			value: { value: "Bearer abc", ref: "" },
+		});
+	});
+
+	it("stores an empty value when the token is erased", () => {
+		expect(enterAuthToken("Bearer a", "Bearer", "")).toEqual({ scheme: "Bearer", value: "" });
+	});
+
+	it("passes an env reference through unprefixed and resets the row to Raw", () => {
+		const ref = { value: "", ref: "env.MY_TOKEN", type: "env" } as const;
+		expect(enterAuthToken({ value: "Bearer e", ref: "" }, "Bearer", ref)).toEqual({ scheme: "none", value: ref });
 	});
 });

@@ -15,13 +15,20 @@
 // optional prefill of previously-submitted key NAMES (never values), and
 // Test/Submit handlers.
 
+import { AuthSchemeSelect } from "@/components/authSchemeSelect";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { AUTH_SCHEMES, detectAuthScheme, stripAuthScheme } from "@/lib/utils/authScheme";
+import {
+	applyAuthScheme,
+	authValueFromToken,
+	type AuthSchemeChoice,
+	isAuthorizationHeader,
+	resolveAuthScheme,
+	stripAuthScheme,
+} from "@/lib/utils/authScheme";
 import { Eye, EyeOff, Info, Loader2 } from "lucide-react";
 import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -89,6 +96,8 @@ export default function HeadersForm({
 	const { t: tCommon } = useTranslation("common");
 	const [values, setValues] = useState<Record<string, string>>(() => buildInitialValues(requiredKeys, initialValues));
 	const [reveal, setReveal] = useState<Record<string, boolean>>({});
+	// Scheme the user picked per key; see resolveAuthScheme for why it is not re-derived from the value.
+	const [pickedSchemes, setPickedSchemes] = useState<Record<string, AuthSchemeChoice>>({});
 
 	// If the schema changes mid-form (e.g. admin adds a key), reset state
 	// so we don't leak stale entries for removed keys.
@@ -159,17 +168,20 @@ export default function HeadersForm({
 					requiredKeys.map((key) => {
 						const isRevealed = reveal[key] === true;
 						const wasSubmitted = previouslySubmittedSet.has(key);
-						// "Authorization" gets a Bearer/Basic prefix helper so callers
-						// can paste a bare token instead of typing the scheme by hand.
-						const showAuthScheme = key.trim().toLowerCase() === "authorization";
-						const authScheme = showAuthScheme ? detectAuthScheme(values[key] ?? "") : "none";
-						const displayValue = showAuthScheme && authScheme !== "none" ? stripAuthScheme(values[key] ?? "") : (values[key] ?? "");
+						const showAuthScheme = isAuthorizationHeader(key);
+						const rawValue = values[key] ?? "";
+						const authScheme = showAuthScheme ? resolveAuthScheme(rawValue, pickedSchemes[key]) : "none";
+						const displayValue = authScheme === "none" ? rawValue : stripAuthScheme(rawValue);
+						const pickScheme = (scheme: AuthSchemeChoice) => setPickedSchemes((p) => ({ ...p, [key]: scheme }));
 						const handleTokenChange = (newToken: string) => {
-							handleChange(key, showAuthScheme && authScheme !== "none" ? `${authScheme} ${newToken}` : newToken);
+							if (!showAuthScheme) return handleChange(key, newToken);
+							const next = authValueFromToken(authScheme, newToken);
+							pickScheme(next.scheme);
+							handleChange(key, next.value);
 						};
-						const handleSchemeChange = (newScheme: string) => {
-							const stripped = stripAuthScheme(values[key] ?? "");
-							handleChange(key, newScheme === "none" ? stripped : `${newScheme} ${stripped}`);
+						const handleSchemeChange = (newScheme: AuthSchemeChoice) => {
+							pickScheme(newScheme);
+							handleChange(key, applyAuthScheme(newScheme, stripAuthScheme(rawValue)));
 						};
 						return (
 							<div key={key} className="space-y-1.5">
@@ -188,19 +200,12 @@ export default function HeadersForm({
 								</div>
 								<div className="flex items-center gap-1.5">
 									{showAuthScheme && (
-										<Select value={authScheme} onValueChange={handleSchemeChange} disabled={busy}>
-											<SelectTrigger size="sm" className="w-[92px] shrink-0 text-xs" data-testid={`${testIdPrefix}-scheme-${key}`}>
-												<SelectValue />
-											</SelectTrigger>
-											<SelectContent>
-												<SelectItem value="none">Raw</SelectItem>
-												{AUTH_SCHEMES.map((scheme) => (
-													<SelectItem key={scheme} value={scheme}>
-														{scheme}
-													</SelectItem>
-												))}
-											</SelectContent>
-										</Select>
+										<AuthSchemeSelect
+											value={authScheme}
+											onValueChange={handleSchemeChange}
+											disabled={busy}
+											data-testid={`${testIdPrefix}-scheme-${key}`}
+										/>
 									)}
 									<div className="relative flex-1">
 										<Input
@@ -259,11 +264,10 @@ export default function HeadersForm({
 	);
 }
 
-// Treats a scheme-only Authorization value (e.g. "Bearer " with no token) as
-// blank, so the scheme can be picked before typing a token without letting it
-// count as "filled" and overwrite a stored credential.
+// Treats a scheme-only Authorization value (e.g. "Bearer " typed in Raw mode)
+// as blank, so it can't count as "filled" and overwrite a stored credential.
 function isEffectivelyBlank(key: string, value: string): boolean {
-	const relevant = key.trim().toLowerCase() === "authorization" ? stripAuthScheme(value) : value;
+	const relevant = isAuthorizationHeader(key) ? stripAuthScheme(value) : value;
 	return relevant.trim() === "";
 }
 
