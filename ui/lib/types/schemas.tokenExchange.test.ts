@@ -183,14 +183,34 @@ describe("perUserOAuthSecretResendRequired", () => {
 		}
 	});
 
-	it("accepts unchanged endpoints, a re-entered secret, a reference, or no secret", () => {
+	it("accepts unchanged endpoints, a re-entered secret or a reference", () => {
 		expect(perUserOAuthSecretResendRequired(saved, { ...saved, token_url: " https://as.example.com/token " })).toBe(false);
 		const moved = { ...saved, token_url: "https://new.example.com/token" };
 		expect(perUserOAuthSecretResendRequired(saved, { ...moved, client_secret: { value: "new" } })).toBe(false);
 		expect(perUserOAuthSecretResendRequired(saved, { ...moved, client_secret: { value: "<redacted>", ref: "env.S", type: "env" } })).toBe(
 			false,
 		);
-		expect(perUserOAuthSecretResendRequired(saved, { ...moved, client_secret: undefined })).toBe(false);
+	});
+
+	it("asks for a secret when the endpoints move and the saved one was cleared or left out", () => {
+		const moved = { ...saved, token_url: "https://new.example.com/token" };
+		expect(perUserOAuthSecretResendRequired(saved, { ...moved, client_secret: undefined })).toBe(true);
+		expect(perUserOAuthSecretResendRequired(saved, { ...moved, client_secret: { value: "" } })).toBe(true);
+		expect(perUserOAuthSecretResendRequired(saved, { ...saved, client_secret: undefined })).toBe(false);
+	});
+
+	it("asks for the saved secret again when the agent card URL changes", () => {
+		expect(perUserOAuthSecretResendRequired(saved, saved, true)).toBe(true);
+		expect(perUserOAuthSecretResendRequired(saved, { ...saved, client_secret: undefined }, true)).toBe(true);
+		expect(perUserOAuthSecretResendRequired(saved, { ...saved, client_secret: { value: "new" } }, true)).toBe(false);
+	});
+
+	it("needs no secret for a block saved without one or with a reference", () => {
+		const noSecret = { ...saved, client_secret: undefined };
+		const moved = { ...noSecret, token_url: "https://new.example.com/token" };
+		expect(perUserOAuthSecretResendRequired(noSecret, moved, true)).toBe(false);
+		const referenced = { ...saved, client_secret: { value: "<redacted>", ref: "env.S", type: "env" } };
+		expect(perUserOAuthSecretResendRequired(referenced, { ...referenced, token_url: "https://new.example.com/token" }, true)).toBe(false);
 	});
 });
 

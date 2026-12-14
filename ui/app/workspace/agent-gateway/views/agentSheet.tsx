@@ -512,9 +512,10 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 				return;
 			}
 			perUserOAuth = agentPerUserOAuthPayload(perUserOAuthForm.getValues(), perUserOAuthScopesText);
-			// The server refuses an edit that moves the endpoints while keeping the saved
-			// secret's mask, so ask for it again beside the field.
-			if (perUserOAuthSecretResendRequired(storedPerUserOAuth, perUserOAuth)) {
+			// The server refuses an edit that moves the endpoints or the agent card while
+			// keeping the saved secret's mask, and a save without it would drop the secret,
+			// so ask for it again beside the field.
+			if (perUserOAuthSecretResendRequired(storedPerUserOAuth, perUserOAuth, !!agent && agentCardUrl.trim() !== agent.agent_card_url)) {
 				perUserOAuthForm.setError("per_user_oauth.client_secret", {
 					message: t("agentGateway.authFields.perUserOAuthClientSecretResend"),
 				});

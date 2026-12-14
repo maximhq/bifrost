@@ -1514,7 +1514,7 @@
 			"perUserOAuthClientIdPlaceholder": "Leer lassen, damit sich Bifrost selbst registriert",
 			"perUserOAuthClientIdHelp": "Nur für einen Client, der manuell beim Autorisierungsserver registriert wurde.",
 			"perUserOAuthClientIdRequired": "Gib die Client-ID ein, die zu diesem Client-Secret gehört",
-			"perUserOAuthClientSecretResend": "Gib das Client-Secret erneut ein: Die Metadaten-, Autorisierungs-, Token- oder Registrierungs-URL hat sich geändert, daher wird das gespeicherte Secret nicht an die neuen Endpunkte gesendet",
+			"perUserOAuthClientSecretResend": "Gib das Client-Secret erneut ein: Die Agent-Card-, Metadaten-, Autorisierungs-, Token- oder Registrierungs-URL hat sich geändert, daher wird das gespeicherte Secret nicht an das neue Ziel gesendet",
 			"perUserOAuthReregister": "OAuth-Client neu registrieren",
 			"perUserOAuthReregisterHelp": "Verwende dies, nachdem sich die externe URL des Gateways oder der Autorisierungsserver geändert hat. Jeder Aufrufer meldet sich erneut an. Bei einem eingegebenen Client aktualisiere auch dessen Redirect-URI beim Autorisierungsserver.",
 			"perUserOAuthReregisterAction": "Neu registrieren",

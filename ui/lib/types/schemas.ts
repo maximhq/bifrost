@@ -605,13 +605,22 @@ interface PerUserOAuthTarget {
 	client_secret?: { value?: string; ref?: string; type?: string };
 }
 
-// perUserOAuthSecretResendRequired mirrors the server's rule for a per_user_oauth block: an edit
-// that changes the metadata, authorize, token or registration URL must carry a saved literal client
-// secret again rather than its mask, since the saved secret was never sent to the new endpoints.
-export function perUserOAuthSecretResendRequired(saved: PerUserOAuthTarget | undefined, edited: PerUserOAuthTarget | undefined): boolean {
-	if (!saved || !edited || !isSavedLiteral(edited.client_secret)) return false;
+// perUserOAuthSecretResendRequired mirrors the server's rule for a per_user_oauth block: when the
+// saved block has a literal client secret (its mask) and an edit changes the metadata, authorize,
+// token or registration URL, or the agent card URL (agentCardMoved), from which endpoints left
+// empty are discovered, the edit must carry a newly entered secret or a reference, since the saved
+// secret was never sent to the new destination. The mask or no secret at all is refused then; a
+// block saved without a secret, or with a reference, needs none.
+export function perUserOAuthSecretResendRequired(
+	saved: PerUserOAuthTarget | undefined,
+	edited: PerUserOAuthTarget | undefined,
+	agentCardMoved = false,
+): boolean {
+	if (!saved || !edited || !isSavedLiteral(saved.client_secret)) return false;
+	if (isSecretVarSet(edited.client_secret) && !isSavedLiteral(edited.client_secret)) return false;
 	const same = (a?: string, b?: string) => (a ?? "").trim() === (b ?? "").trim();
 	return (
+		agentCardMoved ||
 		!same(saved.authorization_server_metadata_url, edited.authorization_server_metadata_url) ||
 		!same(saved.authorize_url, edited.authorize_url) ||
 		!same(saved.token_url, edited.token_url) ||
