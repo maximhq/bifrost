@@ -1,10 +1,10 @@
 // Package managersplit is the lint rule that keeps handlers and managers on their own sides: a
 // handler does the database work and a manager makes memory follow. It reports a handler that
-// refreshes the live store itself, and a manager method that writes the config store, directly,
-// through a function or method of its own package, or through a method of the configuration type
-// that does. What it finds is checked against an allowlist that gives each exception its reason.
-// It is a module of its own under tests/, with no dependencies, so any module can run the same
-// rule over its own tree.
+// refreshes the live store itself, directly or through a method of the configuration type that
+// does, and a manager method that writes the config store, directly, through a function or method
+// of its own package, or through a method of the configuration type that does. What it finds is
+// checked against an allowlist that gives each exception its reason. It is a module of its own
+// under tests/, with no dependencies, so any module can run the same rule over its own tree.
 //
 // It also reports a handler constructor (an exported New...Handler function) whose last result is
 // not an error: a constructor refuses a missing required dependency, so a server wired without it
@@ -15,10 +15,16 @@
 // constructor fills from one of its parameters that no method reads: the parameter only widens the
 // constructor. These checks have no allowlist.
 //
+// It also reports each interface a core package declares with a store name (Store, or a name
+// ending in Store): a core runtime reads configuration only through the account, so a store
+// interface in core is either state the runtime owns, listed with its reason, or a configuration
+// store still to be removed.
+//
 // It is a syntax check. It sees the config store through a selector or variable named
 // ConfigStore or configStore, or a local variable assigned from one; the configuration type
-// through a selector or variable named Config; and the live store through one named LiveStore or a
-// call to RefreshLiveStore. A call through any other alias is not seen.
+// through a selector or variable named Config in a manager, and config, store or Config in a
+// handler; and the live store through one named LiveStore or a call to RefreshLiveStore. A call
+// through any other alias is not seen.
 package managersplit
 
 import (
@@ -37,6 +43,7 @@ import (
 const (
 	HandlerRefresh = "handlerrefresh" // a handler refreshes the live store
 	ManagerWrite   = "managerwrite"   // a manager method writes the config store
+	CoreStore      = "corestore"      // a core package declares a store interface
 )
 
 // Finding is one crossing: its kind, the package it is in, the function (Type.Method or Func)
@@ -538,6 +545,60 @@ func StoreWriters(files []*ast.File, recv string) map[string]bool {
 	return out
 }
 
+// StoreInterfaces returns the names of the interface types in files named Store or ending in Store,
+// sorted.
+func StoreInterfaces(files []*ast.File) []string {
+	var out []string
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				ts := spec.(*ast.TypeSpec)
+				if _, ok := ts.Type.(*ast.InterfaceType); ok && strings.HasSuffix(ts.Name.Name, "Store") {
+					out = append(out, ts.Name.Name)
+				}
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// CoreStores reports each store interface (see StoreInterfaces) declared in the non-test files of
+// root and the packages under it, each under its package directory relative to base, with forward
+// slashes.
+func CoreStores(base, root string) ([]Finding, error) {
+	var out []Finding
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return err
+		}
+		if d.Name() == "testdata" {
+			return filepath.SkipDir
+		}
+		files, err := ParseDir(path)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(base, path)
+		if err != nil {
+			return err
+		}
+		for _, name := range StoreInterfaces(files) {
+			out = append(out, Finding{Kind: CoreStore, Package: filepath.ToSlash(rel), Name: name})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sortFindings(out)
+	return out, nil
+}
+
 // HandlerRefreshes reports each function in files that calls Refresh or RefreshKind on the live
 // store, or RefreshLiveStore, the helper that refreshes it after a write.
 func HandlerRefreshes(pkg string, files []*ast.File) []Finding {
@@ -562,6 +623,106 @@ func HandlerRefreshes(pkg string, files []*ast.File) []Finding {
 	}
 	sortFindings(out)
 	return out
+}
+
+// HandlerConfigRefreshes reports, once per function and method, each call a function in files makes
+// to a method named in refreshers (see LiveStoreRefreshers) on a selector or variable named config,
+// store or Config, the fields a handler holds the configuration type in.
+func HandlerConfigRefreshes(pkg string, files []*ast.File, refreshers map[string]bool) []Finding {
+	var out []Finding
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			via := map[string]bool{}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if method := configCall(n); refreshers[method] {
+					via["Config."+method] = true
+				}
+				return true
+			})
+			for method := range via {
+				out = append(out, Finding{Kind: HandlerRefresh, Package: pkg, Name: funcName(fn), Via: method})
+			}
+		}
+	}
+	sortFindings(out)
+	return out
+}
+
+// configCall returns the method n calls on a selector or variable named config, store or Config,
+// and "" when n is no such call.
+func configCall(n ast.Node) string {
+	call, ok := n.(*ast.CallExpr)
+	if !ok {
+		return ""
+	}
+	fun, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return ""
+	}
+	switch lastName(fun.X) {
+	case "config", "store", "Config":
+		return fun.Sel.Name
+	}
+	return ""
+}
+
+// LiveStoreRefreshers returns the methods of type recv in files that refresh the live store (see
+// refreshesLiveStore), directly or through another method of recv or a function of the same
+// package.
+func LiveStoreRefreshers(files []*ast.File, recv string) map[string]bool {
+	p := index(files)
+	out := map[string]bool{}
+	for name, fn := range p.methods[recv] {
+		if p.refreshes(fn, map[*ast.FuncDecl]bool{}) {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+// refreshes reports whether fn refreshes the live store, following calls to functions of the
+// package and to methods of fn's receiver; seen stops a cycle.
+func (p pkgIndex) refreshes(fn *ast.FuncDecl, seen map[*ast.FuncDecl]bool) bool {
+	if seen[fn] {
+		return false
+	}
+	seen[fn] = true
+	recvVar, recv := "", ""
+	if fn.Recv != nil && len(fn.Recv.List) > 0 && len(fn.Recv.List[0].Names) > 0 {
+		recvVar, recv = fn.Recv.List[0].Names[0].Name, recvType(fn)
+	}
+	found := false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if refreshesLiveStore(n) {
+			found = true
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch fun := call.Fun.(type) {
+		case *ast.Ident:
+			if callee := p.funcs[fun.Name]; callee != nil && p.refreshes(callee, seen) {
+				found = true
+			}
+		case *ast.SelectorExpr:
+			if recvVar != "" && isIdent(fun.X, recvVar) {
+				if callee := p.methods[recv][fun.Sel.Name]; callee != nil && p.refreshes(callee, seen) {
+					found = true
+				}
+			}
+		}
+		return !found
+	})
+	return found
 }
 
 // refreshesLiveStore reports whether n calls Refresh or RefreshKind on a selector or variable named

@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	bifrost "github.com/maximhq/bifrost/core"
-	bifrostmcp "github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -73,6 +71,14 @@ func (m *openAPIRecordingManager) loadRow(ctx context.Context, id string) error 
 		return nil
 	}
 	return m.live.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}})
+}
+
+// ReloadMCPClient re-reads the client's row into the live store when one is set, as the server does.
+func (m *openAPIRecordingManager) ReloadMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	if m.live == nil {
+		return nil
+	}
+	return lib.RefreshLiveStore(ctx, m.live, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}}, opts...)
 }
 
 // RefreshMCPClientTools records the client whose tools were refreshed.
@@ -974,7 +980,7 @@ func strPtr(s string) *string { return &s }
 // raw secrets.
 func TestGetMCPClients_OpenAPIConfigIsReturnedRedacted(t *testing.T) {
 	h, _ := newOpenAPITestHandler(t)
-	h.client = &bifrost.Bifrost{MCPManager: bifrostmcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, &mockLogger{}, nil)}
+	h.client = newVerificationRuntime(t)
 	createBody, _ := json.Marshal(map[string]any{
 		"name": "petstore", "connection_type": "openapi", "auth_type": "none",
 		"tools_to_execute": []string{"listPets"},

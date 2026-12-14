@@ -425,7 +425,7 @@ import (
 )
 
 type MyAccount struct {
-    // ... provider fields and methods as in the Go SDK setup guide ...
+    // ... provider fields and methods, and the relay and agent methods, as in the Go SDK setup guide ...
     mu         sync.RWMutex                        // guards mcpClients, which can change while Bifrost runs
     mcpClients map[string]*schemas.MCPClientConfig // by client ID
 }

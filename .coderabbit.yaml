@@ -143,6 +143,10 @@ reviews:
           the records, as GovernanceSnapshot does, or the one value the reader needs, as VirtualKeyID does), a
           hand-copied row converter beside the loader's (use configstore.MCPClientConfigFromTable and its peers), and
           a new record type whose godoc does not say what its loader fills.
+        - A row this version cannot read fails the read: flag a collection loader that leaves out or skips a row
+          whose secret does not decrypt or whose value does not decode. It fails every read that reaches the row
+          with configstore.ErrConfigUnreadable naming it, so the boot load fails and a refresh keeps the record.
+          Settings singletons follow their own rule.
         - Discovered MCP data travels as schemas.MCPDiscovery: flag a field added to schemas.MCPClientConfig or to a
           live-store record for what discovering a client found (tools, instructions, resources, resource templates,
           prompts), and code that copies a discovery onto a config to carry it. A create passes it to
@@ -195,7 +199,10 @@ reviews:
           only saved-but-not-loaded marker), and the handler answers handlers.SendReloadFailure (code saved_not_applied). Flag a re-read without
           retries, a new marker error, a failure answered 200 or with error text, or memory updated from the request body
           instead of the re-read. A manager method, callback or hook a write triggers returns its error; flag one that
-          returns nothing or only logs, unless its caller is a background job, which logs.
+          returns nothing or only logs, unless its caller is a background job, which logs. Flag an MCP client, relay or
+          agent create whose taken name answers anything but 409, a create that loses a race with another included:
+          the store maps the insert's unique violation through parseGormError (CreateMCPClientConfig, CreateRelay,
+          CreateAgentRegistration), never a lock in one process.
         - Never write configuration from memory: a partial update merges onto a database read, never onto the live record,
           and a settings save never rewrites child rows. A merge a store method does itself reads the row
           inside its own transaction; a handler that merges reads the row first. Flag a merge onto a live record: a field the request omits, a masked or redacted value restored, a stored
@@ -212,12 +219,13 @@ reviews:
           the owner's limits before the refresh (adoptCalendarBeforeRefresh, a key's tiers included), and the governance
           store adopts the rest for any holder registry.SameBudgetHolder / SameRateLimitHolder calls unchanged. A switch
           writes the flag on every tier the owner holds, both directions, as one column in the write's transaction, never
-          through the budget reconcile, so the write itself resets no usage. Reload* return the row as stored;
-          a write's response that shows a limit overlays it with the governance store's OverlayLiveUsage (the store's usage,
-          last resets, reset epochs) after the reload and its usage reset and calendar adoption. Flag an owner or tier a
-          switch does not reach, a flag written through a path that can reset usage, a response computing a limit's usage
-          another way, showing the stored figure or overlaid before a usage reset the same write makes, and a new
-          owner or write route with no row or stated skip in limitownercontract_test.go.
+          through the budget reconcile, so the write itself resets no usage. Reload* return only an error: a
+          handler that answers with the owner reads its row itself after the reload, and a write's response that shows a limit
+          overlays it with the governance store's OverlayLiveUsage (the store's usage, last resets, reset epochs)
+          after the reload and its usage reset and calendar adoption. Flag a Reload* that returns more than an error, an
+          owner or tier a switch does not reach, a flag written through a path that can reset usage, a response
+          computing a limit's usage another way, showing the stored figure or overlaid before a usage reset the same
+          write makes, and a new owner or write route with no row or stated skip in limitownercontract_test.go.
         - Only an explicit delete removes a record without reading it. A reload or reconcile that lists rows itself and
           finds a held record missing from that list must re-read that record (a plain ref), not remove it. RefreshKind
           lists and publishes under every record lock, so its listing is never older than a held record and its
@@ -248,8 +256,10 @@ reviews:
         managers make memory follow", skill .claude/skills/live-store/SKILL.md section "Who does what").
 
         Review only code the PR adds or changes. Flag:
-        - a handler that refreshes or removes live-store records itself (LiveStore.Refresh, RefreshKind) instead of
-          calling its manager with the IDs it wrote;
+        - a handler that refreshes or removes live-store records itself (LiveStore.Refresh, RefreshKind), or through a
+          lib.Config method that does, instead of calling its manager with the IDs it wrote (a provider or key write
+          is the handler's row write, then ReloadProvider or OnKeyAdded/OnKeyUpdated/OnKeyDeleted, which re-read once
+          and rebuild the instance; pricing attributes then ReloadPricing; an MCP client row then ReloadMCPClient);
         - a manager method (a server method named in a handlers <Domain>Manager interface) that writes the config store,
           directly or through a lib.Config method that does, instead of the handler writing and passing the IDs;
         - a new interface a handler receives from the server not named <Domain>Manager, a handler field holding its own
@@ -261,7 +271,7 @@ reviews:
           handlers.ErrMissingDependency and names the handler and the parameter), and a server site that does not build the
           handler through server.CreateHandler with its wiring and route registration in the same if-block (it logs
           the error, leaves the routes unregistered and lets boot go on). A handler other code reaches before its
-          routes exist (the WebSocket hub, the relays and Agent Gateway handlers built with their managers) registers
+          routes exist (the WebSocket hub) registers
           its routes later with a comment saying why; do not flag it;
         - a constructor parameter the handler only stores: a field no handler method reads goes with its parameter;
         - a nil check, in a handler method or a helper it calls, on a dependency the handler's constructor requires
@@ -439,12 +449,18 @@ reviews:
           wrong.
     - path: "core/**"
       instructions: |
+        The Go SDK guide (docs/quickstart/go-sdk/setting-up.mdx) implements every schemas.Account method
+        (core/schemas/account.go) and states how many there are; flag a change to the interface without the same
+        change there.
         Review Go core changes for concurrency safety, provider isolation, pooled object reset discipline, and plugin hook ordering.
         Apply standard Go review practices: small interfaces, clear error wrapping, context propagation, race-safe shared state, goroutine/channel cleanup, and table-driven tests for behavior changes.
         Apply Go security practices: avoid logging secrets or request bodies by default, validate untrusted input before provider calls, use constant-time comparison for secrets/tokens, and prefer well-reviewed standard-library crypto primitives over custom crypto.
         Preserve Bifrost patterns: provider queues use atomic closing plus sync.Once, hot provider/plugin config swaps use atomic pointer replacement instead of in-place slice mutation, and pooled schema/plugin objects must be fully reset before release.
         Flag channel lifecycle changes that do not follow the ProviderQueue atomic closing/sync.Once pattern.
+        Core runtimes read configuration only through schemas.Account, which the transport serves from the live store (AGENTS.md, "Core runtimes read configuration through the account"). Flag a core runtime that reads or writes a config store, keeps a copy of a value the account returned or edits one in place (a default is read through a method such as RelayConfig.AuthType), rebuilds a handle from anything but the account, or a new interface in core/** named Store or ending in Store that tests/managersplit/allowlist.txt does not list as state the runtime owns. bifrost.Init builds the relay runtime (BifrostConfig.RelayConfig, with the global proxy and the job lookup) and the transport reaches it only through the Bifrost relay methods (ValidateRelay, ReloadRelay, RemoveRelay, ReloadRelays, RelayNames, ServeRelay, PollRelayJob); the relay handlers reach it through their RelayManager (ValidateRelay, ServeRelay), which the server implements over the client; flag transport code that builds a relay runtime itself, holds one handed out of the client or declares an interface over it, and a relay handler that holds the client or the runtime.
         For provider changes, verify converters remain pure, OpenAI helper changes account for delegated providers, streaming paths use the streaming client, fasthttp requests/responses are acquired and released correctly, and response/error metadata is preserved.
+        MCP runtime (core/mcp): bifrost.Init builds it from BifrostConfig.MCPConfig (or on first use), the client holds it privately, and the transport reaches it only through the Bifrost MCP methods; ReloadMCPClient makes a client follow its record (connected, edited, or removed when the account no longer serves it) and RemoveMCPClient drops one. mcp.ValidateClientConfig is the one MCP client record validator: a create or update runs it on the record it is about to store (400 on a refusal) and the runtime runs it again before it adds or edits a client, keeping the held client on a refusal. Flag an exported manager field or setter on the client, an interface over the MCP manager, a second validator for MCP client records or a check only the write or the runtime runs, and code outside core/ that builds an MCP manager for a client (core's own tests attach one through core/internal/mcpattach). Providers follow the same verbs: ReloadProvider builds, rebuilds or stops a provider by what the account lists (GetConfiguredProviders), and RemoveProvider stops one, answering nil for a provider with no runtime state left (a retry finishes a removal that stopped halfway and returns the error of a cleanup that still fails); flag a caller that matches a provider error's text to tell a missing provider apart.
+        Agent Gateway runtime (core/agent): bifrost.Init builds it (BifrostConfig.AgentConfig) with the client's tracer, which the server builds before Init, and the client's plugin pipeline; the transport reaches it only through the Bifrost agent methods, and the agent gateway handler and the gRPC binding reach it through their AgentManager, which the server implements over the client. It reads registrations only through schemas.Account (GetConfiguredAgents, GetConfigForAgent) and writes none. Flag a config-store read or write in core/agent, a copy or in-place edit of a registration the account returned, a runtime rebuilt before its manager says the record changed, transport code that builds an agent runtime itself or holds one, an agent handler or gRPC binding that holds the client or the runtime, a new store interface for it other than the runtime-owned schemas.AgentPushStore, a second registration validator for creates or updates or a check of the stored record that only the write or the build runs (agent.ValidateRegistration is the one validator: the handler runs it through AgentManager.ValidateAgent and the runtime runs it again before it builds an agent, keeping the previous runtime on failure; the resolved credential check and an enabled agent's upstream probe are the node taking the write's own, as AGENTS.md says), and masked credentials merged anywhere but AgentRegistration.MergeRedacted.
     - path: "framework/**"
       instructions: |
         Review persistence, streaming, and shared framework changes for backward-compatible data formats and careful memory ownership.
@@ -455,7 +471,7 @@ reviews:
         For logstore/configstore changes, check migration behavior, duration serialization, and map-copy race prevention.
         When migrations are added or changed, verify they avoid deadlocks on large tables and create indexes concurrently.
         If a migration cannot be rolled back, explicitly flag it as non-rollbackable.
-        Live-store links: a record type that names another kind's record links to it where the kind registers (`ChildOf`/`ChildIDsOf` for owned children a parent's refresh re-reads, `References`/`ReferencesByIndex` for records a parent's removal must follow). Flag a new record field naming another kind's record with no link, a new held table or reference column missing from `heldTables` or `unkeyedReferences` in TestEveryReferenceIsALink (framework/livestore/registry/linkcontract_test.go), an `unlinkedReferences` entry whose reason the code does not bear out, and engine code in framework/livestore (outside registry.go and the registry package) that names a specific kind.
+        Live-store links: a record type that names another kind's record links to it where the kind registers (`ChildOf`/`ChildIDsOf` for owned children a parent's refresh re-reads, `References`/`ReferencesByIndex` for records a parent's removal must follow). Flag a new record field naming another kind's record with no link, a new held table or reference column missing from `heldTables` or `unkeyedReferences` in TestEveryReferenceIsALink (framework/livestore/registry/linkcontract_test.go), an `unlinkedReferences` entry whose reason the code does not bear out, a write that reads which records name a part of a record it drops (the keys granted a relay route) to reload them, where the part should be a child kind the records link to (`KindRelayRoute`), and engine code in framework/livestore (outside registry.go and the registry package) that names a specific kind.
     - path: "transports/**"
       instructions: |
         Treat transports/config.schema.json as the source of truth for config fields.
