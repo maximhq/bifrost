@@ -685,8 +685,9 @@ test.describe('Config-file-only mode', () => {
 
 test.describe('Dashboard user ranking sources', () => {
   // Stubs the user rankings so the default source does not depend on the governance data in the database.
-  // An uncapped (export) request waits for `hold` when one is given, so a test can act while the export runs.
-  async function stubUserRankings(page: Page, governanceID: string, hold?: Promise<void>) {
+  // An uncapped (export) request calls `hold.onStart` and waits for `hold.released` when a hold is given,
+  // so a test can act while the export request is in flight.
+  async function stubUserRankings(page: Page, governanceID: string, hold?: { onStart: () => void; released: Promise<void> }) {
     await page.route(
       (url) => url.pathname.endsWith('/api/logs/rankings/by-dimension'),
       async (route) => {
@@ -698,7 +699,10 @@ test.describe('Dashboard user ranking sources', () => {
           trend: { has_previous_period: false, requests_trend: 0, tokens_trend: null, cost_trend: null },
         }
         const all = params.get('all') === 'true'
-        if (all && hold) await hold
+        if (all && hold) {
+          hold.onStart()
+          await hold.released
+        }
         const rankings = all ? [row, { ...row, id: 'extra', name: 'extra' }] : [row]
         await route.fulfill({ json: { dimension, rankings } })
       },
@@ -770,9 +774,12 @@ test.describe('Dashboard user ranking sources', () => {
 
   test.describe('during an export', () => {
     let release = () => {}
+    let started: Promise<void>
     test.beforeEach(async ({ page }) => {
-      const held = new Promise<void>((resolve) => { release = resolve })
-      await stubUserRankings(page, 'governance-alice', held)
+      let markStarted = () => {}
+      started = new Promise<void>((resolve) => { markStarted = resolve })
+      const released = new Promise<void>((resolve) => { release = resolve })
+      await stubUserRankings(page, 'governance-alice', { onStart: () => markStarted(), released })
       await page.goto('/workspace/dashboard?tab=user-rankings')
     })
 
@@ -782,6 +789,8 @@ test.describe('Dashboard user ranking sources', () => {
       await expect(metadataButton).toBeEnabled()
 
       const csv = exportCSV(page, 'export-csv-current-tab')
+      // Check the lock while the uncapped request is in flight, not just when the export starts.
+      await started
       await expect(metadataButton).toBeDisabled()
       await expect(page.getByTestId('dashboard-user-rankings-user')).toBeDisabled()
       release()
