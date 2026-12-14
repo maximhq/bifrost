@@ -3430,6 +3430,26 @@ func (a mcpClientsAccount) GetConfigForMCPClientByName(name string) (*schemas.MC
 	return nil, fmt.Errorf("MCP client %s is not configured", name)
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a mcpClientsAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a mcpClientsAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a mcpClientsAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a mcpClientsAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // newVerificationRuntime returns an engine holding clients.
 func newVerificationRuntime(t *testing.T, clients ...*schemas.MCPClientConfig) *bifrost.Bifrost {
 	t.Helper()

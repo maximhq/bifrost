@@ -739,6 +739,26 @@ func (a *injectedToolsAccount) GetConfigForMCPClientByName(string) (*schemas.MCP
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a *injectedToolsAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a *injectedToolsAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a *injectedToolsAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a *injectedToolsAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 func setupInjectedToolsBifrost(t *testing.T, fake *fakeOpenAI, searches *[]string) *bifrost.Bifrost {
 	return setupInjectedToolsBifrostFor(t, schemas.OpenAI, fake, searches)
 }
@@ -1602,6 +1622,26 @@ func (a *retryingInjectedAccount) GetConfigForMCPClient(string) (*schemas.MCPCli
 
 // GetConfigForMCPClientByName finds no MCP client: this account configures none.
 func (a *retryingInjectedAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a *retryingInjectedAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a *retryingInjectedAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a *retryingInjectedAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a *retryingInjectedAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
 	return nil, nil
 }
 

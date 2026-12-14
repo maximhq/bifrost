@@ -441,18 +441,17 @@ type ConfigStore interface {
 	UpdateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error
 	DeleteRelay(ctx context.Context, name string) error
 	GetRelayConfigHashes(ctx context.Context) (map[string]string, error)
-	GetRelayGrantedVirtualKeyIDs(ctx context.Context, name string) ([]string, error)
 
 	// Agent Gateway registration CRUD. Declared on the interface (not just the
-	// RDB implementation) so wrappers that embed ConfigStore — like the
-	// enterprise config store — forward them and still satisfy agent.Store.
+	// RDB implementation) so wrappers that embed ConfigStore forward them; the
+	// agent handler writes and reads registrations through any ConfigStore.
 	CreateAgentRegistration(ctx context.Context, registration *schemas.AgentRegistration) error
 	UpdateAgentRegistration(ctx context.Context, registration *schemas.AgentRegistration) error
 	ListAgentRegistrations(ctx context.Context) ([]schemas.AgentRegistration, error)
 	GetAgentRegistration(ctx context.Context, name string) (*schemas.AgentRegistration, error)
 	DeleteAgentRegistration(ctx context.Context, name string) error
 
-	// Agent Gateway push relay persistence, mirroring agent.PushStore for the
+	// Agent Gateway push relay persistence, mirroring schemas.AgentPushStore for the
 	// same wrapper-forwarding reason as the registration CRUD above.
 	SaveAgentPushConfig(ctx context.Context, config *schemas.AgentPushConfig) error
 	PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error)

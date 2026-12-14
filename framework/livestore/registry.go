@@ -49,6 +49,12 @@ const (
 // KindAgent names the agent-gateway registration collection.
 const KindAgent Kind = "agent"
 
+// KindRelay names the relay collection, keyed by relay name.
+const KindRelay Kind = "relay"
+
+// KindRelayRoute names the relay route collection, whose records are children of relays.
+const KindRelayRoute Kind = "relay_route"
+
 // KindModelRouter names the model router collection.
 const KindModelRouter Kind = "model_router"
 
@@ -97,6 +103,7 @@ type Collections struct {
 	ModelConfigs       *Collection[registry.ModelConfig]
 	VirtualMCPs        *Collection[registry.VirtualMCP]
 	Agents             *Collection[registry.Agent]
+	Relays             *Collection[registry.Relay] // every relay by name, its secrets decrypted
 	ModelRouters       *Collection[registry.ModelRouter]
 	// Folders holds every prompt folder; removing one removes the prompts in it.
 	Folders *Collection[registry.Folder]
@@ -115,6 +122,9 @@ type Collections struct {
 	// mcpDiscoveries holds every per-user MCP discovery once per content; a binding's Discovery
 	// holds its shared copy.
 	mcpDiscoveries *Interned[registry.MCPUserDiscoveryContent]
+	// relayRoutes holds every relay route by relay and ID, for the grants that name a route: an edit
+	// that drops a route removes its record, which re-reads them.
+	relayRoutes *Collection[registry.RelayRoute]
 }
 
 // FileRecords returns every record in fc, for LoadRecords: what a gateway without a config store
@@ -211,8 +221,9 @@ func New(opts ...StoreOption) (*Store, error) {
 type StoreOption func(*storeOptions)
 
 // GrantReferences links a kind whose records hold a grant set to the kinds the set names:
-// providers, provider keys, MCP clients, agents and virtual MCPs. Deleting one of those deletes the
-// grant rows naming it, so removing it re-reads the records whose set names it (SetNull).
+// providers, provider keys, MCP clients, agents, virtual MCPs, relays and relay routes. Deleting one
+// of those deletes the grant rows naming it (a relay edit that drops a route prunes it from them), so
+// removing it re-reads the records whose set names it (SetNull).
 // Records share interned grant sets, so a removal checks each set once (referencesVia).
 func GrantReferences[T any](grants func(*T) *registry.GrantSet) []Option[T] {
 	return []Option[T]{
@@ -221,6 +232,8 @@ func GrantReferences[T any](grants func(*T) *registry.GrantSet) []Option[T] {
 		referencesVia(KindMCPClient, grants, registry.GrantedMCPClients, SetNull),
 		referencesVia(KindAgent, grants, registry.GrantedAgents, SetNull),
 		referencesVia(KindVirtualMCP, grants, registry.GrantedVirtualMCPs, SetNull),
+		referencesVia(KindRelay, grants, registry.GrantedRelays, SetNull),
+		referencesVia(KindRelayRoute, grants, registry.GrantedRelayRoutes, SetNull),
 	}
 }
 
@@ -335,6 +348,20 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		Page: registry.AgentsPage,
 		ByID: registry.AgentsByName,
 	}, MultiIndex(registry.AgentsAllowedByDefault, registry.AgentAllowedByDefault)); err != nil {
+		return nil, err
+	}
+	if c.Relays, err = s.Register(KindRelay, nil, Loader[registry.Relay]{
+		ID:   registry.RelayName,
+		Page: registry.RelaysPage,
+		ByID: registry.RelaysByName,
+	}); err != nil {
+		return nil, err
+	}
+	if c.relayRoutes, err = s.Register(KindRelayRoute, []Kind{KindRelay}, Loader[registry.RelayRoute]{
+		ID:   registry.RelayRouteID,
+		Page: registry.RelayRoutesPage,
+		ByID: registry.RelayRoutesByID,
+	}, ChildOf(KindRelay, registry.RelayRouteRelay, registry.RelayRoutesByRelays, Cascade)); err != nil {
 		return nil, err
 	}
 	if c.ModelRouters, err = s.Register(KindModelRouter, nil, Loader[registry.ModelRouter]{
