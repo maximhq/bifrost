@@ -51295,7 +51295,7 @@
                   },
                   "token_exchange": {
                     "$ref": "#/components/schemas/TokenExchangeConfig",
-                    "description": "For `token_exchange` clients only. Omitted preserves the stored\nconfiguration. A redacted `client_id` / `client_secret` round-tripped\nfrom a prior GET is resolved back to the stored value rather than\noverwriting it; any other change re-scopes future exchanges and\ninvalidates cached exchanged tokens for this client.\n"
+                    "description": "For `token_exchange` clients only. Omitted preserves the stored\nconfiguration. A redacted `client_id` / `client_secret` round-tripped\nfrom a prior GET is resolved back to the stored value rather than\noverwriting it; any other change re-scopes future exchanges and\ninvalidates cached exchanged tokens for this client.\nA masked `resource_client_secret` or `resource_private_key` (id_jag)\nkeeps the stored value too, except when `audience`,\n`resource_token_endpoint` or `resource_assertion_audience` changes:\nthe update then returns 400 and must resend the secret or key itself.\nAn `env.` or `vault.` reference is never masked, so it is written as sent.\n"
                   },
                   "client_credentials": {
                     "type": "object",

@@ -1203,6 +1203,11 @@ MCPClientUpdateRequest:
         from a prior GET is resolved back to the stored value rather than
         overwriting it; any other change re-scopes future exchanges and
         invalidates cached exchanged tokens for this client.
+        A masked `resource_client_secret` or `resource_private_key` (id_jag)
+        keeps the stored value too, except when `audience`,
+        `resource_token_endpoint` or `resource_assertion_audience` changes:
+        the update then returns 400 and must resend the secret or key itself.
+        An `env.` or `vault.` reference is never masked, so it is written as sent.
     client_credentials:
       $ref: '#/MCPClientCredentialsConfig'
       description: |
