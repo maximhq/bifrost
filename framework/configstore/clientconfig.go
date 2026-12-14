@@ -1746,8 +1746,8 @@ type VirtualKeyHashInput struct {
 	Name        string
 	Description string
 	IsActive    bool
-	TeamID      *string
-	CustomerID  *string
+	OwnerType   *string
+	OwnerID     *string
 	RateLimitID *string
 	// ProviderConfigs and MCPConfigs are hashed separately as they contain nested data
 	ProviderConfigs []VirtualKeyProviderConfigHashInput
@@ -1840,18 +1840,19 @@ func GenerateVirtualKeyHash(vk tables.TableVirtualKey) (string, error) {
 	if vk.DeleteAfterExpire != nil {
 		hash.Write([]byte(fmt.Sprintf("deleteAfterExpire:%t", *vk.DeleteAfterExpire)))
 	}
-	// Hash TeamID
-	if vk.TeamID != nil {
-		hash.Write([]byte("teamID:" + *vk.TeamID))
-	}
-	// Hash CustomerID
-	if vk.CustomerID != nil {
-		hash.Write([]byte("customerID:" + *vk.CustomerID))
-	}
-	// Hash BusinessUnitID. Written only when set, like the owners above, so every key that
-	// predates business-unit ownership keeps the hash it already has and config sync sees no drift.
-	if vk.BusinessUnitID != nil {
-		hash.Write([]byte("businessUnitID:" + *vk.BusinessUnitID))
+	// Hash the owner. Team, customer and business unit owners write what their old owner columns
+	// wrote, so a key's hash does not change with the move to the owner pair.
+	if vk.OwnerType != nil && vk.OwnerID != nil {
+		switch *vk.OwnerType {
+		case tables.EntityTypeTeam:
+			hash.Write([]byte("teamID:" + *vk.OwnerID))
+		case tables.EntityTypeCustomer:
+			hash.Write([]byte("customerID:" + *vk.OwnerID))
+		case "business_unit":
+			hash.Write([]byte("businessUnitID:" + *vk.OwnerID))
+		default:
+			hash.Write([]byte("owner:" + *vk.OwnerType + ":" + *vk.OwnerID))
+		}
 	}
 	// Hash RateLimitID
 	if vk.RateLimitID != nil {
@@ -2034,7 +2035,7 @@ func GenerateRateLimitHash(rl tables.TableRateLimit) (string, error) {
 // GenerateCustomerHash generates a SHA256 hash for a customer.
 // This is used to detect changes to customers between config.json and database.
 // Skips: CreatedAt, UpdatedAt, and relationship objects (dynamic fields)
-func GenerateCustomerHash(c tables.TableCustomer) (string, error) {
+func GenerateCustomerHash(c CustomerConfig) (string, error) {
 	hash := sha256.New()
 
 	// Hash ID
@@ -2072,7 +2073,7 @@ func GenerateCustomerHash(c tables.TableCustomer) (string, error) {
 // GenerateTeamHash generates a SHA256 hash for a team.
 // This is used to detect changes to teams between config.json and database.
 // Skips: CreatedAt, UpdatedAt, and relationship objects (dynamic fields)
-func GenerateTeamHash(t tables.TableTeam) (string, error) {
+func GenerateTeamHash(t TeamConfig) (string, error) {
 	hash := sha256.New()
 
 	// Hash ID
@@ -3254,9 +3255,15 @@ type ConfigMap map[schemas.ModelProvider]ProviderConfig
 // GovernanceConfig contains governance entities loaded from the config store or
 // reconciled from config.json.
 type GovernanceConfig struct {
-	VirtualKeys              []tables.TableVirtualKey      `json:"virtual_keys"`
-	Teams                    []tables.TableTeam            `json:"teams"`
-	Customers                []tables.TableCustomer        `json:"customers"`
+	VirtualKeys []tables.TableVirtualKey `json:"virtual_keys"`
+	// Teams and Customers are the config.json blocks declaring records of the built-in types; they
+	// are translated into entity records, links and owner-pair limits when the file is applied.
+	Teams     []TeamConfig     `json:"teams"`
+	Customers []CustomerConfig `json:"customers"`
+	// Entities and EntityLinks are the stored organization: every record with the budgets and rate
+	// limit it holds, and every link. Loaded from the store, never read from the file.
+	Entities                 []tables.TableEntity          `json:"-"`
+	EntityLinks              []tables.TableEntityLink      `json:"-"`
 	Budgets                  []tables.TableBudget          `json:"budgets"`
 	RateLimits               []tables.TableRateLimit       `json:"rate_limits"`
 	ModelConfigs             []tables.TableModelConfig     `json:"model_configs"`
@@ -3416,4 +3423,84 @@ func secretVarHashForm(v *schemas.SecretVar) string {
 		return "ref:" + v.GetRawRef()
 	}
 	return "val:" + v.GetValue()
+}
+
+// TeamConfig is a team declared in config.json's governance.teams. It becomes a team record, a link
+// into its customer, and budgets and a rate limit owned by the record.
+type TeamConfig struct {
+	ID              string                 `json:"id"`
+	Name            string                 `json:"name"`
+	CustomerID      *string                `json:"customer_id,omitempty"`
+	RateLimitID     *string                `json:"rate_limit_id,omitempty"`
+	SourceID        *string                `json:"source_id,omitempty"`
+	Budgets         []tables.TableBudget   `json:"budgets,omitempty"`
+	RateLimit       *tables.TableRateLimit `json:"rate_limit,omitempty"`
+	Profile         *string                `json:"-"`
+	ParsedProfile   map[string]any         `json:"profile,omitempty"`
+	Config          *string                `json:"-"`
+	ParsedConfig    map[string]any         `json:"config,omitempty"`
+	Claims          *string                `json:"-"`
+	ParsedClaims    map[string]any         `json:"claims,omitempty"`
+	CalendarAligned bool                   `json:"calendar_aligned"`
+	// AccessProfile names the enterprise access profile the team holds; applied by the enterprise build.
+	AccessProfile string `json:"access_profile,omitempty"`
+	// DisableContentLogging is the team's own say on content logging: nil inherits, true turns content
+	// off, false keeps it on.
+	DisableContentLogging *bool  `json:"disable_content_logging,omitempty"`
+	ConfigHash            string `json:"config_hash,omitempty"`
+}
+
+// CustomerConfig is a customer declared in config.json's governance.customers.
+type CustomerConfig struct {
+	ID          string  `json:"id"`
+	Name        string  `json:"name"`
+	RateLimitID *string `json:"rate_limit_id,omitempty"`
+	// BudgetID references a pre-declared governance.budgets row the customer holds.
+	BudgetID        *string                `json:"budget_id,omitempty"`
+	Budgets         []tables.TableBudget   `json:"budgets,omitempty"`
+	RateLimit       *tables.TableRateLimit `json:"rate_limit,omitempty"`
+	CalendarAligned bool                   `json:"calendar_aligned"`
+	AccessProfile   string                 `json:"access_profile,omitempty"`
+	ConfigHash      string                 `json:"config_hash,omitempty"`
+}
+
+// legacyTeamConfig reads a retired team row in the config shape, for migrations that rehash it.
+func legacyTeamConfig(t tables.LegacyTeam) TeamConfig {
+	cfg := TeamConfig{ID: t.ID, Name: t.Name, CustomerID: t.CustomerID, RateLimitID: t.RateLimitID, SourceID: t.SourceID,
+		Profile: t.Profile, Config: t.Config, Claims: t.Claims, CalendarAligned: t.CalendarAligned, ConfigHash: t.ConfigHash}
+	for _, b := range t.Budgets {
+		cfg.Budgets = append(cfg.Budgets, tables.TableBudget{ID: b.ID})
+	}
+	return cfg
+}
+
+// legacyCustomerConfig reads a retired customer row in the config shape, for migrations that rehash it.
+func legacyCustomerConfig(c tables.LegacyCustomer) CustomerConfig {
+	cfg := CustomerConfig{ID: c.ID, Name: c.Name, RateLimitID: c.RateLimitID, CalendarAligned: c.CalendarAligned, ConfigHash: c.ConfigHash}
+	for _, b := range c.Budgets {
+		cfg.Budgets = append(cfg.Budgets, tables.TableBudget{ID: b.ID})
+	}
+	return cfg
+}
+
+// TeamConfigFromRecord reads a stored team record, and its primary customer, in the config shape the
+// config.json merge compares against.
+func TeamConfigFromRecord(record tables.TableEntity, links []tables.TableEntityLink) TeamConfig {
+	cfg := TeamConfig{ID: record.ID, Name: record.Name, SourceID: record.SourceID, Budgets: record.Budgets, RateLimit: record.RateLimit,
+		RateLimitID: record.RateLimitID(), Profile: record.Profile, ParsedProfile: record.ParsedProfile, Config: record.Config,
+		ParsedConfig: record.ParsedConfig, Claims: record.Claims, ParsedClaims: record.ParsedClaims,
+		CalendarAligned: record.CalendarAligned, ConfigHash: record.ConfigHash}
+	for _, l := range links {
+		if l.ChildType == tables.EntityTypeTeam && l.ChildID == record.ID && l.ParentType == tables.EntityTypeCustomer && l.IsPrimary {
+			customerID := l.ParentID
+			cfg.CustomerID = &customerID
+		}
+	}
+	return cfg
+}
+
+// CustomerConfigFromRecord reads a stored customer record in the config shape.
+func CustomerConfigFromRecord(record tables.TableEntity) CustomerConfig {
+	return CustomerConfig{ID: record.ID, Name: record.Name, Budgets: record.Budgets, RateLimit: record.RateLimit,
+		RateLimitID: record.RateLimitID(), CalendarAligned: record.CalendarAligned, ConfigHash: record.ConfigHash}
 }

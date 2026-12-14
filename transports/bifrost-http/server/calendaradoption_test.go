@@ -17,6 +17,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// calendarOwner is one kind of limit owner the calendar adoption test writes and reloads.
+type calendarOwner struct {
+	table  any
+	create func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error
+	reload func(ctx context.Context, server *BifrostHTTPServer, id string) error
+	holds  func(budget *configstoreTables.TableBudget, id string)
+}
+
+// entityOwner is a calendarOwner for records of one entity type, whose limits name it by owner pair.
+func entityOwner(entityType string) calendarOwner {
+	return calendarOwner{
+		table: &configstoreTables.TableEntity{},
+		create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {
+			if err := store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: entityType, ID: id, Name: id}); err != nil {
+				return err
+			}
+			// The rate limit row exists already; the record claims it through the owner pair.
+			return store.DB().Model(&configstoreTables.TableRateLimit{}).Where("id = ?", *rateLimitID).
+				UpdateColumns(map[string]any{"owner_type": entityType, "owner_id": id}).Error
+		},
+		reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
+			_, err := server.ReloadEntity(ctx, entityType, id)
+			return err
+		},
+		holds: func(budget *configstoreTables.TableBudget, id string) {
+			budget.OwnerType, budget.OwnerID = &entityType, &id
+		},
+	}
+}
+
 // TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive checks that a write switching an owner's
 // calendar alignment on, a virtual key's tier included, has its limits' open windows moved before
 // the refresh brings the limits in aligned: a subscriber that sees the aligned budget and rate limit
@@ -32,35 +62,9 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 	opened := monthStart.Add(-10 * 24 * time.Hour)
 	month, limit := "1M", int64(100)
 
-	type owner struct {
-		table  any
-		create func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error
-		reload func(ctx context.Context, server *BifrostHTTPServer, id string) error
-		holds  func(budget *configstoreTables.TableBudget, id string)
-	}
-	owners := map[string]owner{
-		"team": {
-			table: &configstoreTables.TableTeam{},
-			create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {
-				return store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: id, Name: id, RateLimitID: rateLimitID})
-			},
-			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
-				_, err := server.ReloadTeam(ctx, id)
-				return err
-			},
-			holds: func(budget *configstoreTables.TableBudget, id string) { budget.TeamID = &id },
-		},
-		"customer": {
-			table: &configstoreTables.TableCustomer{},
-			create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {
-				return store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: id, Name: id, RateLimitID: rateLimitID})
-			},
-			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
-				_, err := server.ReloadCustomer(ctx, id)
-				return err
-			},
-			holds: func(budget *configstoreTables.TableBudget, id string) { budget.CustomerID = &id },
-		},
+	owners := map[string]calendarOwner{
+		"team":     entityOwner(configstoreTables.EntityTypeTeam),
+		"customer": entityOwner(configstoreTables.EntityTypeCustomer),
 		"virtual key": {
 			table: &configstoreTables.TableVirtualKey{},
 			create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {

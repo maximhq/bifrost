@@ -22,12 +22,12 @@ func customerRef(id string) entitygraph.Ref {
 	return entitygraph.Ref{Type: schemas.EntityTypeCustomer, ID: id}
 }
 
-// newGraphHarness loads two customers and two teams, one of them under a customer by its column.
+// newGraphHarness loads two customers and two teams, one of them linked under a customer.
 func newGraphHarness(t *testing.T) (*liveHarness, *LocalGovernanceStore) {
 	t.Helper()
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Customers: []configstoreTables.TableCustomer{{ID: "acme", Name: "Acme"}, {ID: "globex", Name: "Globex"}},
-		Teams: []configstoreTables.TableTeam{
+		Customers: []configstore.CustomerConfig{{ID: "acme", Name: "Acme"}, {ID: "globex", Name: "Globex"}},
+		Teams: []configstore.TeamConfig{
 			{ID: "payments", Name: "Payments", CustomerID: new("acme")},
 			{ID: "search", Name: "Search"},
 		},
@@ -35,7 +35,7 @@ func newGraphHarness(t *testing.T) (*liveHarness, *LocalGovernanceStore) {
 	return h, h.mustGovernanceStore(NewMockLogger(), nil)
 }
 
-// A team's customer column is its primary link in the graph from the moment the store loads.
+// A team's customer is its primary link in the graph from the moment the store loads.
 func TestEntityGraphIsBuiltFromTheTeamCustomerColumn(t *testing.T) {
 	_, store := newGraphHarness(t)
 	g := store.EntityGraph()
@@ -52,10 +52,10 @@ func TestEntityGraphIsBuiltFromTheTeamCustomerColumn(t *testing.T) {
 func TestEntityGraphFollowsTeamWrites(t *testing.T) {
 	h, store := newGraphHarness(t)
 
-	h.putTeam(&configstoreTables.TableTeam{ID: "billing", Name: "Billing", CustomerID: new("globex")})
+	h.putTeam(&configstore.TeamConfig{ID: "billing", Name: "Billing", CustomerID: new("globex")})
 	assert.Equal(t, []entitygraph.Ref{customerRef("globex")}, store.EntityGraph().Ancestors(teamRef("billing")))
 
-	h.putTeam(&configstoreTables.TableTeam{ID: "payments", Name: "Payments", CustomerID: new("globex")})
+	h.putTeam(&configstore.TeamConfig{ID: "payments", Name: "Payments", CustomerID: new("globex")})
 	assert.Equal(t, []entitygraph.Ref{customerRef("globex")}, store.EntityGraph().Ancestors(teamRef("payments")))
 
 	h.deleteTeam("billing")
@@ -63,7 +63,7 @@ func TestEntityGraphFollowsTeamWrites(t *testing.T) {
 	assert.Equal(t, []entitygraph.Ref{teamRef("payments")}, store.EntityGraph().Children(customerRef("globex")))
 }
 
-// A deployment can add a type and links of its own; a link repeating the team's column is kept once
+// A deployment can add a type and links of its own; a link repeating the team's stored one is kept once
 // and stays primary, and a link the types do not allow is dropped without stalling the graph.
 func TestEntityGraphTakesADeploymentsTypesAndLinks(t *testing.T) {
 	h, store := newGraphHarness(t)
@@ -115,11 +115,11 @@ func chainHarness(t *testing.T) *LocalGovernanceStore {
 	t.Helper()
 	teamRL := "rl-team"
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Customers: []configstoreTables.TableCustomer{
+		Customers: []configstore.CustomerConfig{
 			{ID: "acme", Name: "Acme", Budgets: []configstoreTables.TableBudget{{ID: "b-acme", MaxLimit: 10, ResetDuration: "1d"}}},
 			{ID: "globex", Name: "Globex", Budgets: []configstoreTables.TableBudget{{ID: "b-globex", MaxLimit: 10, ResetDuration: "1d"}}},
 		},
-		Teams: []configstoreTables.TableTeam{{ID: "payments", Name: "Payments", RateLimitID: &teamRL,
+		Teams: []configstore.TeamConfig{{ID: "payments", Name: "Payments", RateLimitID: &teamRL,
 			Budgets: []configstoreTables.TableBudget{{ID: "b-team", MaxLimit: 10, ResetDuration: "1d"}}}},
 		RateLimits: []configstoreTables.TableRateLimit{{ID: teamRL}},
 	}, nil)
@@ -157,12 +157,12 @@ func chainHarness(t *testing.T) *LocalGovernanceStore {
 }
 
 // A key's organization is its owner and everything above it, whatever their types; a scope drops
-// only the other customers, and a customer the key names directly replaces its team's.
+// only the other customers, and a customer that owns the key ignores the scope.
 func TestKeyChainFollowsTheGraphForAnyType(t *testing.T) {
 	store := chainHarness(t)
 	ctx := func() *schemas.BifrostContext { return schemas.NewBifrostContext(t.Context(), schemas.NoDeadline) }
-	teamKey := &registry.VirtualKey{ID: "vk-team", TeamID: "payments"}
-	unitKey := &registry.VirtualKey{ID: "vk-unit", BusinessUnitID: "eng"}
+	teamKey := &registry.VirtualKey{ID: "vk-team", OwnerType: schemas.EntityTypeTeam, OwnerID: "payments"}
+	unitKey := &registry.VirtualKey{ID: "vk-unit", OwnerType: schemas.EntityTypeBusinessUnit, OwnerID: "eng"}
 
 	budgets, rateLimits := store.organizationLimitsForVirtualKey(ctx(), teamKey)
 	assert.Equal(t, []string{"b-team", "b-emea", "b-acme", "b-globex"}, limitIDsOf(budgets))
@@ -175,9 +175,9 @@ func TestKeyChainFollowsTheGraphForAnyType(t *testing.T) {
 	budgets, _ = store.organizationLimitsForVirtualKey(scoped, teamKey)
 	assert.Equal(t, []string{"b-team", "b-emea", "b-globex"}, limitIDsOf(budgets), "the region still funds a scoped request")
 
-	direct := &registry.VirtualKey{ID: "vk-direct", TeamID: "payments", CustomerID: "acme"}
+	direct := &registry.VirtualKey{ID: "vk-direct", OwnerType: schemas.EntityTypeCustomer, OwnerID: "acme"}
 	budgets, _ = store.organizationLimitsForVirtualKey(scoped, direct)
-	assert.Equal(t, []string{"b-team", "b-emea", "b-acme"}, limitIDsOf(budgets), "a named customer replaces the team's and ignores the scope")
+	assert.Equal(t, []string{"b-acme"}, limitIDsOf(budgets), "a customer that owns the key ignores the scope")
 
 	budgets, _ = store.organizationLimitsForVirtualKey(ctx(), unitKey)
 	assert.Equal(t, []string{"b-eng", "b-globex"}, limitIDsOf(budgets), "a business unit key is funded like any other owner")
@@ -195,7 +195,7 @@ func TestEntityGraphReadsStoredLinks(t *testing.T) {
 	h, store := newGraphHarness(t)
 	link := configstoreTables.TableEntityLink{ChildType: schemas.EntityTypeTeam, ChildID: "search", ParentType: schemas.EntityTypeCustomer, ParentID: "globex", Source: configstoreTables.EntityLinkSourceManual}
 	require.NoError(t, h.db.Create(&link).Error)
-	h.refresh(livestore.Ref{Kind: livestore.KindTeam, ID: "search"})
+	h.refresh(entityRef(schemas.EntityTypeTeam, "search", false))
 	assert.Equal(t, []entitygraph.Ref{customerRef("globex")}, store.EntityGraph().Ancestors(teamRef("search")))
 
 	h.deleteTeam("search")
@@ -209,7 +209,7 @@ func TestEntityGraphReadsStoredLinks(t *testing.T) {
 // budget with it and leaves the key unowned.
 func TestCustomRecordOwnsAKeyThroughTheOwnerPair(t *testing.T) {
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Customers: []configstoreTables.TableCustomer{{ID: "acme", Name: "Acme", Budgets: []configstoreTables.TableBudget{{ID: "b-acme", MaxLimit: 10, ResetDuration: "1d"}}}},
+		Customers: []configstore.CustomerConfig{{ID: "acme", Name: "Acme", Budgets: []configstoreTables.TableBudget{{ID: "b-acme", MaxLimit: 10, ResetDuration: "1d"}}}},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 	ctx := context.Background()
@@ -218,7 +218,6 @@ func TestCustomRecordOwnsAKeyThroughTheOwnerPair(t *testing.T) {
 	require.NoError(t, err)
 	customer.ParsedMemberTypes = append(customer.ParsedMemberTypes, "region")
 	require.NoError(t, h.configStore.UpsertEntityType(ctx, customer))
-	require.NoError(t, h.configStore.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: schemas.EntityTypeCustomer, ID: "acme", Name: "Acme"}))
 	require.NoError(t, h.configStore.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: "region", ID: "emea", Name: "EMEA"}))
 	require.NoError(t, h.configStore.UpsertEntityLink(ctx, &configstoreTables.TableEntityLink{ChildType: "region", ChildID: "emea", ParentType: schemas.EntityTypeCustomer, ParentID: "acme", Source: configstoreTables.EntityLinkSourceManual}))
 	require.NoError(t, h.db.Create(&configstoreTables.TableBudget{ID: "b-emea", MaxLimit: 5, ResetDuration: "1d", OwnerType: new("region"), OwnerID: new("emea")}).Error)

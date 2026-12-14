@@ -18,8 +18,6 @@ func auditVirtualKey(vk *configstoreTables.TableVirtualKey) json.RawMessage {
 		return nil
 	}
 	c := *vk
-	c.Team = nil
-	c.Customer = nil
 	if vk.ProviderConfigs != nil {
 		c.ProviderConfigs = make([]configstoreTables.TableVirtualKeyProviderConfig, len(vk.ProviderConfigs))
 		for i, pc := range vk.ProviderConfigs {
@@ -41,35 +39,6 @@ func auditVirtualKey(vk *configstoreTables.TableVirtualKey) json.RawMessage {
 		}
 	}
 	return lib.AuditSnapshot(c, "value")
-}
-
-// auditTeam snapshots a team for the audit log without its nested customer or virtual keys.
-func auditTeam(team *configstoreTables.TableTeam) json.RawMessage {
-	if team == nil {
-		return nil
-	}
-	c := *team
-	c.Customer = nil
-	c.VirtualKeys = nil
-	return lib.AuditSnapshot(c)
-}
-
-// auditCustomer snapshots a customer for the audit log without its virtual keys.
-func auditCustomer(customer *configstoreTables.TableCustomer) json.RawMessage {
-	if customer == nil {
-		return nil
-	}
-	c := *customer
-	c.VirtualKeys = nil
-	if customer.Teams != nil {
-		c.Teams = make([]configstoreTables.TableTeam, len(customer.Teams))
-		for i, t := range customer.Teams {
-			t.Customer = nil
-			t.VirtualKeys = nil
-			c.Teams[i] = t
-		}
-	}
-	return lib.AuditSnapshot(c, "virtual_keys")
 }
 
 // auditProviderConfig snapshots an already-redacted provider config for the audit log; keys have

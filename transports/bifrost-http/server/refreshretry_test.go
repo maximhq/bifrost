@@ -240,26 +240,26 @@ func TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails(t *testing.T) 
 			name: "team",
 			seed: func(t *testing.T, server *BifrostHTTPServer) {
 				ctx := context.Background()
-				require.NoError(t, server.Config.ConfigStore.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}))
-				_, err := server.ReloadTeam(ctx, "team-1")
+				require.NoError(t, server.Config.ConfigStore.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeTeam, ID: "team-1", Name: "Platform", CreatedAt: time.Now(), UpdatedAt: time.Now()}))
+				_, err := server.ReloadEntity(ctx, configstoreTables.EntityTypeTeam, "team-1")
 				require.NoError(t, err)
-				require.NoError(t, server.Config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "app", Value: *schemas.NewSecretVar("sk-bf-app"), IsActive: schemas.Ptr(true), TeamID: schemas.Ptr("team-1")}))
+				require.NoError(t, server.Config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "app", Value: *schemas.NewSecretVar("sk-bf-app"), IsActive: schemas.Ptr(true), OwnerType: schemas.Ptr(configstoreTables.EntityTypeTeam), OwnerID: schemas.Ptr("team-1")}))
 				_, err = server.ReloadVirtualKey(ctx, "vk-1")
 				require.NoError(t, err)
 			},
 			remove: func(t *testing.T, server *BifrostHTTPServer, reads *readFailures) error {
-				require.NoError(t, server.Config.ConfigStore.DeleteTeam(context.Background(), "team-1"))
+				require.NoError(t, server.Config.ConfigStore.DeleteEntity(context.Background(), configstoreTables.EntityTypeTeam, "team-1"))
 				reads.left.Store(-1)
-				return server.RemoveTeam(shortDeadline(t), "team-1")
+				return server.RemoveEntity(shortDeadline(t), configstoreTables.EntityTypeTeam, "team-1")
 			},
 			held: func(server *BifrostHTTPServer) bool {
-				_, ok := server.Config.LiveStore.Collections.Teams.Get("team-1")
+				_, ok := server.Config.LiveStore.Collections.Entities.Get(registry.EntityKey(configstoreTables.EntityTypeTeam, "team-1"))
 				return ok
 			},
 			stale: func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore) bool {
 				vk, ok := gs.GetVirtualKeyByID(context.Background(), "vk-1")
 				require.True(t, ok)
-				return vk.TeamID == "team-1"
+				return vk.OwnerID == "team-1"
 			},
 		},
 		{
@@ -435,8 +435,8 @@ func TestServerRefreshesWithoutALiveStoreAreSavedButNotLoaded(t *testing.T) {
 	server := &BifrostHTTPServer{Config: &lib.Config{}}
 	ctx := context.Background()
 	for name, err := range map[string]error{
-		"a reload":  server.refreshRow(ctx, livestore.KindTeam, "team-1"),
-		"a removal": server.removeRecord(ctx, livestore.KindTeam, "team-1"),
+		"a reload":  server.refreshRow(ctx, livestore.KindEntity, registry.EntityKey(configstoreTables.EntityTypeTeam, "team-1")),
+		"a removal": server.removeRecord(ctx, livestore.KindEntity, registry.EntityKey(configstoreTables.EntityTypeTeam, "team-1")),
 	} {
 		require.Truef(t, lib.IsSavedNotApplied(err), "%s: %v", name, err)
 		require.ErrorIs(t, err, livestore.ErrNoLiveStore, name)
@@ -488,20 +488,12 @@ func (s *preReadStore) GetModelConfigsByScopeAndScopeIDs(ctx context.Context, sc
 	return s.ConfigStore.GetModelConfigsByScopeAndScopeIDs(ctx, scope, ids, tx...)
 }
 
-// GetTeam finds no row or fails while the team reads are set to.
-func (s *preReadStore) GetTeam(ctx context.Context, id string, tx ...*gorm.DB) (*configstoreTables.TableTeam, error) {
-	if err := s.fault("GetTeam"); err != nil {
+// GetEntity finds no row or fails while the record reads are set to.
+func (s *preReadStore) GetEntity(ctx context.Context, entityType, id string, tx ...*gorm.DB) (*configstoreTables.TableEntity, error) {
+	if err := s.fault("GetEntity"); err != nil {
 		return nil, err
 	}
-	return s.ConfigStore.GetTeam(ctx, id, tx...)
-}
-
-// GetCustomer finds no row or fails while the customer reads are set to.
-func (s *preReadStore) GetCustomer(ctx context.Context, id string, tx ...*gorm.DB) (*configstoreTables.TableCustomer, error) {
-	if err := s.fault("GetCustomer"); err != nil {
-		return nil, err
-	}
-	return s.ConfigStore.GetCustomer(ctx, id, tx...)
+	return s.ConfigStore.GetEntity(ctx, entityType, id, tx...)
 }
 
 // GetModelConfigByID finds no row or fails while the model config reads are set to.
@@ -551,39 +543,39 @@ func TestReloadPreReadsFollowTheirOptions(t *testing.T) {
 		{name: "virtual key", method: "GetVirtualKey", seed: keySeed, reload: keyReload, record: keyRecord},
 		{name: "virtual key model configs", method: "GetModelConfigsByScopeAndScopeIDs", seed: keySeed, reload: keyReload, record: keyRecord},
 		{
-			name: "team", method: "GetTeam",
+			name: "team", method: "GetEntity",
 			seed: func(t *testing.T, server *BifrostHTTPServer) {
 				ctx := context.Background()
-				require.NoError(t, server.Config.ConfigStore.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}))
-				_, err := server.ReloadTeam(ctx, "team-1")
+				require.NoError(t, server.Config.ConfigStore.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: "team", ID: "team-1", Name: "Platform", CreatedAt: time.Now(), UpdatedAt: time.Now()}))
+				_, err := server.ReloadEntity(ctx, "team", "team-1")
 				require.NoError(t, err)
 			},
 			reload: func(server *BifrostHTTPServer, opts []livestore.RefreshOption) error {
-				_, err := server.ReloadTeam(context.Background(), "team-1", opts...)
+				_, err := server.ReloadEntity(context.Background(), "team", "team-1", opts...)
 				return err
 			},
 			record: func(server *BifrostHTTPServer) any {
-				team, ok := server.Config.LiveStore.Collections.Teams.Get("team-1")
+				record, ok := server.Config.LiveStore.Collections.Entities.Get(registry.EntityKey("team", "team-1"))
 				require.True(t, ok)
-				return team
+				return record
 			},
 		},
 		{
-			name: "customer", method: "GetCustomer",
+			name: "customer", method: "GetEntity",
 			seed: func(t *testing.T, server *BifrostHTTPServer) {
 				ctx := context.Background()
-				require.NoError(t, server.Config.ConfigStore.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: "cust-1", Name: "Acme"}))
-				_, err := server.ReloadCustomer(ctx, "cust-1")
+				require.NoError(t, server.Config.ConfigStore.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: "customer", ID: "cust-1", Name: "Acme", CreatedAt: time.Now(), UpdatedAt: time.Now()}))
+				_, err := server.ReloadEntity(ctx, "customer", "cust-1")
 				require.NoError(t, err)
 			},
 			reload: func(server *BifrostHTTPServer, opts []livestore.RefreshOption) error {
-				_, err := server.ReloadCustomer(context.Background(), "cust-1", opts...)
+				_, err := server.ReloadEntity(context.Background(), "customer", "cust-1", opts...)
 				return err
 			},
 			record: func(server *BifrostHTTPServer) any {
-				customer, ok := server.Config.LiveStore.Collections.Customers.Get("cust-1")
+				record, ok := server.Config.LiveStore.Collections.Entities.Get(registry.EntityKey("customer", "cust-1"))
 				require.True(t, ok)
-				return customer
+				return record
 			},
 		},
 		{

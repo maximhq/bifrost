@@ -31,8 +31,9 @@ var heldTables = map[string]livestore.Kind{
 	"prompts":                                     livestore.KindPrompt,
 	"prompt_versions":                             livestore.KindPromptVersion,
 	"prompt_version_messages":                     livestore.KindPromptVersion,
-	"governance_customers":                        livestore.KindCustomer,
-	"governance_teams":                            livestore.KindTeam,
+	"governance_entity_types":                     livestore.KindEntityType,
+	"governance_entities":                         livestore.KindEntity,
+	"governance_entity_links":                     livestore.KindEntityLink,
 	"governance_virtual_keys":                     livestore.KindVirtualKey,
 	"governance_virtual_key_provider_configs":     livestore.KindVirtualKey,
 	"governance_virtual_key_provider_config_keys": livestore.KindVirtualKey,
@@ -64,11 +65,18 @@ var unkeyedReferences = []reference{
 	{"governance_pricing_overrides", "provider_id", "config_providers"},
 	{"governance_pricing_overrides", "provider_key_id", "config_keys"},
 	{"model_routers", "scope_id", "governance_virtual_keys"},
-	{"model_routers", "scope_id", "governance_teams"},
-	{"model_routers", "scope_id", "governance_customers"},
+	{"model_routers", "scope_id", "governance_entities"},
 	{"model_router_targets", "provider", "config_providers"},
 	{"model_router_targets", "key_id", "config_keys"},
 	{"prompt_versions", "provider", "config_providers"},
+	{"governance_virtual_keys", "owner_id", "governance_entities"},
+	{"governance_budgets", "owner_id", "governance_entities"},
+	{"governance_rate_limits", "owner_id", "governance_entities"},
+	{"governance_entity_links", "child_id", "governance_entities"},
+	{"governance_entity_links", "parent_id", "governance_entities"},
+	{"governance_entities", "entity_type", "governance_entity_types"},
+	{"governance_entity_links", "child_type", "governance_entity_types"},
+	{"governance_entity_links", "parent_type", "governance_entity_types"},
 }
 
 // keptByTheDatabase is why a reference whose target's delete leaves the row naming it needs no
@@ -87,7 +95,14 @@ var unlinkedReferences = map[string]string{
 	"model_router_targets.provider":                  keptByTheDatabase,
 	"model_router_targets.key_id":                    keptByTheDatabase,
 	"prompt_versions.provider":                       keptByTheDatabase,
+	"governance_entities.entity_type":                typeDeleteRefused,
+	"governance_entity_links.child_type":             typeDeleteRefused,
+	"governance_entity_links.parent_type":            typeDeleteRefused,
 }
+
+// typeDeleteRefused is why a reference to an entity type needs no link: a type that still has
+// records cannot be deleted, and a link joins two records.
+const typeDeleteRefused = "an entity type that still has records cannot be deleted, so nothing naming it outlives it"
 
 // foreignKeys lists the foreign keys of every table in a migrated SQLite database.
 func foreignKeys(t *testing.T, db *gorm.DB) []reference {
