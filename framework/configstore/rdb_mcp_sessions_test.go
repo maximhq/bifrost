@@ -446,6 +446,37 @@ func TestGetOauthUserSessionByID_ExcludesAdminMode(t *testing.T) {
 	require.Nil(t, got, "admin-mode flow must not be returned by a per-user-facing ID lookup")
 }
 
+// A binding holds a second flow row once a start finds its row claimed by a
+// callback in flight; the lookup then returns the pending row, and among
+// pending rows the newest.
+func TestGetOauthUserSessionByModeIdentityAndUpstream_PrefersThePendingRow(t *testing.T) {
+	store := setupMCPSessionsTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.DB().WithContext(ctx).Create(&tables.TableMCPClient{ClientID: "mcp-1", Name: "MCP One", EndpointSlug: "mcp-1", ConnectionType: "stdio"}).Error)
+	uid := "user-1"
+	now := time.Now()
+	flow := func(id, status string, createdAt time.Time) *tables.TableMCPOauthFlow {
+		return &tables.TableMCPOauthFlow{
+			ID: id, State: "state-" + id, MCPClientID: "mcp-1", OauthConfigID: "cfg-1", FlowMode: "user", Status: status,
+			UserID: &uid, ExpiresAt: now.Add(time.Hour), CreatedAt: createdAt,
+		}
+	}
+	lookup := func() string {
+		t.Helper()
+		got, err := store.GetOauthUserSessionByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeUser, uid, schemas.MCPClientRef("mcp-1"))
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		return got.ID
+	}
+
+	require.NoError(t, store.DB().WithContext(ctx).Create(flow("flow-a-claiming", "claiming", now)).Error)
+	require.NoError(t, store.DB().WithContext(ctx).Create(flow("flow-b-pending", "pending", now.Add(-time.Minute))).Error)
+	require.Equal(t, "flow-b-pending", lookup(), "the pending row, not the newer claimed one")
+
+	require.NoError(t, store.DB().WithContext(ctx).Create(flow("flow-c-pending", "pending", now.Add(time.Minute))).Error)
+	require.Equal(t, "flow-c-pending", lookup(), "the newest pending row")
+}
+
 // TestGetOauthUserSessionByModeIdentityAndUpstream_AdminMode covers the
 // admin branch added alongside MCPAuthModeAdmin: unlike the per-identity
 // modes, an admin-mode flow has no identity column at all, so the lookup is

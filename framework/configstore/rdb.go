@@ -7872,13 +7872,14 @@ func (s *RDBConfigStore) CompleteOauthUserSession(ctx context.Context, sessionID
 	})
 }
 
-// GetOauthUserSessionByModeIdentityAndUpstream returns the single flow row
-// bound to (mode, identity, upstream). This is the canonical lookup at
-// flow-init time: there's exactly one flow row per binding, and reauth always
-// updates it in place rather than inserting a new one. mode is always one of
-// the per-identity modes here (including MCPAuthModeAdmin as of the MCP client
-// reauthorize endpoint: scoped by flow_mode='admin' + the MCP client alone,
-// no identity column).
+// GetOauthUserSessionByModeIdentityAndUpstream returns the flow row bound to
+// (mode, identity, upstream). This is the canonical lookup at flow-init time:
+// reauth updates the binding's pending row in place, but a start that finds the
+// row claimed by a callback in flight inserts a row of its own, so a binding can
+// hold more than one. The pending row is preferred, then the newest. mode is
+// always one of the per-identity modes here (including MCPAuthModeAdmin as of
+// the MCP client reauthorize endpoint: scoped by flow_mode='admin' + the MCP
+// client alone, no identity column).
 //
 // identity per mode: AuthModeUser=user_id, AuthModeVK=virtual_key_id,
 // AuthModeSession=raw session token (hashed for the lookup column).
@@ -7903,7 +7904,7 @@ func (s *RDBConfigStore) GetOauthUserSessionByModeIdentityAndUpstream(ctx contex
 		return nil, fmt.Errorf("unknown auth mode: %s", mode)
 	}
 	var flow tables.TableMCPOauthFlow
-	if err := q.First(&flow).Error; err != nil {
+	if err := q.Order("CASE WHEN status = 'pending' THEN 0 ELSE 1 END").Order("created_at DESC").First(&flow).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
