@@ -15,11 +15,12 @@ func TestListModelsByKeyResponseShapes(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name        string
-		body        string
-		wantID      string
-		wantOwnedBy string
-		wantContext int
+		name          string
+		body          string
+		wantID        string
+		wantOwnedBy   string
+		wantContext   int
+		wantMaxOutput *int
 	}{
 		{
 			name:        "OpenAI envelope",
@@ -36,11 +37,20 @@ func TestListModelsByKeyResponseShapes(t *testing.T) {
 			wantContext: 131072,
 		},
 		{
-			name:        "Alchemy max_context and max_output",
-			body:        `{"object":"list","data":[{"id":"zai-org/GLM-5.3","object":"model","created":0,"owned_by":"alchemy","max_context":262144,"max_output":32768}]}`,
-			wantID:      "test/zai-org/GLM-5.3",
-			wantOwnedBy: "alchemy",
-			wantContext: 262144,
+			name:          "Alchemy max_context and max_output",
+			body:          `{"object":"list","data":[{"id":"zai-org/GLM-5.3","object":"model","created":0,"owned_by":"alchemy","max_context":262144,"max_output":32768}]}`,
+			wantID:        "test/zai-org/GLM-5.3",
+			wantOwnedBy:   "alchemy",
+			wantContext:   262144,
+			wantMaxOutput: schemas.Ptr(32768),
+		},
+		{
+			name:          "context_window wins over max_context",
+			body:          `{"object":"list","data":[{"id":"zai-org/GLM-5.3","owned_by":"alchemy","context_window":131072,"max_context":262144,"max_output":32768}]}`,
+			wantID:        "test/zai-org/GLM-5.3",
+			wantOwnedBy:   "alchemy",
+			wantContext:   131072,
+			wantMaxOutput: schemas.Ptr(32768),
 		},
 	}
 
@@ -70,6 +80,7 @@ func TestListModelsByKeyResponseShapes(t *testing.T) {
 			require.Equal(t, test.wantID, response.Data[0].ID)
 			require.Equal(t, schemas.Ptr(test.wantOwnedBy), response.Data[0].OwnedBy)
 			require.Equal(t, schemas.Ptr(test.wantContext), response.Data[0].ContextLength)
+			require.Equal(t, test.wantMaxOutput, response.Data[0].MaxOutputTokens)
 		})
 	}
 }
@@ -98,6 +109,53 @@ func TestModelRetrieveResponseShape(t *testing.T) {
 	require.Equal(t, schemas.Ptr("openai"), response.OwnedBy)
 	require.Equal(t, schemas.Ptr(int64(1686935002)), response.Created)
 	require.Equal(t, schemas.Ptr("2026-10-23"), response.ShutdownDate)
+}
+
+func TestModelRetrieveMaxContextAndMaxOutput(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		body        string
+		wantContext int
+	}{
+		{
+			name:        "max_context fills a missing context_window",
+			body:        `{"id":"zai-org/GLM-5.3","object":"model","owned_by":"alchemy","max_context":262144,"max_output":32768}`,
+			wantContext: 262144,
+		},
+		{
+			name:        "context_window wins over max_context",
+			body:        `{"id":"zai-org/GLM-5.3","object":"model","owned_by":"alchemy","context_window":131072,"max_context":262144,"max_output":32768}`,
+			wantContext: 131072,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+
+			response, bifrostErr := HandleOpenAIModelRetrieveRequest(
+				schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
+				&fasthttp.Client{},
+				server.URL+"/v1/models/zai-org/GLM-5.3",
+				schemas.Key{},
+				nil,
+				schemas.ModelProvider("test"),
+				false,
+				false,
+			)
+
+			require.Nil(t, bifrostErr)
+			require.Equal(t, schemas.Ptr(test.wantContext), response.ContextLength)
+			require.Equal(t, schemas.Ptr(32768), response.MaxOutputTokens)
+		})
+	}
 }
 
 func TestModelRetrieveUpstreamErrorIsPropagated(t *testing.T) {
