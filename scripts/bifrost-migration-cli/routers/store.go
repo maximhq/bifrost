@@ -69,7 +69,7 @@ func findStore(opts Options, decl *declared, input string) (storeSource, bool, e
 				return storeSource{label: "sqlite " + path, sqlite: path}, true, nil
 			}
 		}
-		return storeSource{}, false, fmt.Errorf("config_store names the SQLite file %s, which cannot be found from here or next to %s: pass --config-db with its path", cfg.Path, input)
+		return storeSource{}, false, fmt.Errorf("config_store names the SQLite file %s, which cannot be found from here or next to %s: pass --config-db with its path, or --file-only when the store keeps nothing between restarts", cfg.Path, input)
 	case *configstore.PostgresConfig:
 		label := fmt.Sprintf("postgres %s:%s/%s", cfg.Host.GetValue(), cfg.Port.GetValue(), cfg.DBName.GetValue())
 		return storeSource{label: label, postgres: postgresconn.BuildDSN(cfg), pgConfig: cfg}, true, nil

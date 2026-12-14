@@ -3,6 +3,7 @@
 package lib
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -1211,37 +1212,82 @@ func (c *Config) ConfigDir() string {
 	return filepath.Dir(c.configPath)
 }
 
-// ignoreRemovedRoutingConfig clears governance.routing_rules and governance.complexity_analyzer_config,
-// with one warning naming the keys it found. Both became model routers, and the file's entries
-// configure none: with a config store, the rules an earlier release saved there are turned into
-// model routers when the store migrates, and without one no request is routed by them, since model
-// routers need a store. The warning says the file's rules are not applied, which of the two
-// applies, and the command that writes the file (configPath), or a Helm values file, with its rules
-// as model routers. An empty routing_rules list
-// declares no rule and is cleared without a warning.
-func ignoreRemovedRoutingConfig(configData *ConfigData, configPath string, warn func(string, ...any)) {
-	if configData == nil || configData.Governance == nil {
-		return
+// refuseRemovedRoutingConfig refuses a config.json (data, read from configPath) that still
+// declares what v3.0.0 removed: governance.routing_rules and governance.complexity_analyzer_config,
+// which became model routers, and tier_boundaries on a model_routers entry, which no classifier
+// read. The error names what the file declares and the migration command that updates it; it adds
+// that model routers need a config store when the file turns its store off. An empty routing_rules
+// list and a null complexity_analyzer_config or tier_boundaries declare nothing and are cleared.
+func refuseRemovedRoutingConfig(data []byte, configData *ConfigData, configPath string) error {
+	if configData == nil {
+		return nil
 	}
 	var removed []string
-	if len(configData.Governance.RoutingRules) > 0 {
-		removed = append(removed, "governance.routing_rules")
+	routingKeys := false
+	if configData.Governance != nil {
+		if len(configData.Governance.RoutingRules) > 0 {
+			removed = append(removed, "governance.routing_rules")
+		}
+		if configData.Governance.ComplexityAnalyzerConfig != nil {
+			removed = append(removed, "governance.complexity_analyzer_config")
+		}
+		routingKeys = len(removed) > 0
+		configData.Governance.RoutingRules = nil
+		configData.Governance.ComplexityAnalyzerConfig = nil
 	}
-	if configData.Governance.ComplexityAnalyzerConfig != nil {
-		removed = append(removed, "governance.complexity_analyzer_config")
+	tierRouters, err := modelRoutersSettingTierBoundaries(data)
+	if err != nil {
+		return err
 	}
-	configData.Governance.RoutingRules = nil
-	configData.Governance.ComplexityAnalyzerConfig = nil
+	switch len(tierRouters) {
+	case 0:
+	case 1:
+		removed = append(removed, "tier_boundaries on model router "+tierRouters[0])
+	default:
+		removed = append(removed, "tier_boundaries on model routers "+strings.Join(tierRouters, ", "))
+	}
 	if len(removed) == 0 {
-		return
+		return nil
 	}
-	effect := "Rules an earlier release saved in the config store are turned into model routers when the gateway starts; rules only in this file are not"
-	if configData.ConfigStoreConfig != nil && !configData.ConfigStoreConfig.Enabled {
-		effect = "This gateway has no config store, so no request is routed by them: model routers need a config store"
+	declared := removed[0]
+	if n := len(removed); n > 1 {
+		declared = strings.Join(removed[:n-1], ", ") + " and " + removed[n-1]
 	}
-	warn("config.json declares %s, which is not read: the file's routing rules are not applied, as routing rules and the Complexity Router became model routers. %s. "+
-		"To move them into model_routers, run: npx @maximhq/bifrost-migration-cli routers --config %s (for Helm values: routers --values <values.yaml> --config-db <config store>)",
-		strings.Join(removed, " and "), effect, shellArg(configPath))
+	moved := ""
+	if routingKeys {
+		moved = ": routing rules are now model routers"
+		if configData.ConfigStoreConfig != nil && !configData.ConfigStoreConfig.Enabled {
+			moved += " (model routers also need config_store enabled)"
+		}
+	}
+	return fmt.Errorf("config.json declares %s, which v3.0.0 removed%s. To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config %s",
+		declared, moved, shellArg(configPath))
+}
+
+// modelRoutersSettingTierBoundaries lists the model_routers entries in config.json (data) that set
+// tier_boundaries to anything but null, each named by its quoted id, or by its position when it has
+// none.
+func modelRoutersSettingTierBoundaries(data []byte) ([]string, error) {
+	var file struct {
+		ModelRouters []map[string]json.RawMessage `json:"model_routers"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		return nil, fmt.Errorf("failed to read model_routers: %w", err)
+	}
+	var named []string
+	for i, entry := range file.ModelRouters {
+		value, ok := entry["tier_boundaries"]
+		if !ok || string(bytes.TrimSpace(value)) == "null" {
+			continue
+		}
+		var id string
+		if raw, ok := entry["id"]; ok && json.Unmarshal(raw, &id) == nil && id != "" {
+			named = append(named, strconv.Quote(id))
+		} else {
+			named = append(named, fmt.Sprintf("model_routers[%d]", i))
+		}
+	}
+	return named, nil
 }
 
 // shellArg is s as one POSIX shell argument: as it is when the shell would read it unchanged, and
@@ -1339,7 +1385,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 			logger.Info("config version 1 detected, applying v1.4.x compatibility semantics (empty arrays = allow all)")
 			applyV1Compat(&configData)
 		}
-		ignoreRemovedRoutingConfig(&configData, absConfigFilePath, logger.Warn)
+		if err := refuseRemovedRoutingConfig(data, &configData, absConfigFilePath); err != nil {
+			return nil, err
+		}
 	}
 
 	// 1. Encryption (before stores so BeforeSave hooks work correctly)

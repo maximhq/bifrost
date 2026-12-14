@@ -9,8 +9,9 @@
 # credentials.
 #
 # With --binary it also checks how the gateway boots from config.json: a file that still declares
-# routing rules is refused, and model routers declared in the file are loaded and route: a
-# conditional router whose routing leaves enabled out is on.
+# routing rules, the Complexity Router settings or a model router's tier_boundaries is refused with
+# the migration command, and model routers declared in the file are loaded and route: a conditional
+# router whose routing leaves enabled out is on.
 #
 # The collection starts by deleting every provider, as the other wiring collections do, so it needs
 # an instance nothing else has configured: with --binary the runner boots a clean one for the run;
@@ -170,27 +171,29 @@ if [ -n "$BIFROST_BINARY" ]; then
     echo ""
     echo -e "${GREEN}Boot checks${NC}"
 
-    # A config.json that still declares routing rules and the Complexity Router settings boots, with
-    # a warning that gives the migration command.
-    ignored_dir="$(mktemp -d)"
+    # A config.json that still declares routing rules, the Complexity Router settings or a model
+    # router's tier_boundaries is refused at boot: v3.0.0 removed them, and the error names each and
+    # gives the migration command.
+    refused_dir="$(mktemp -d)"
     boot_from_config "{
   \"client\": { \"enable_logging\": true, \"enforce_auth_on_inference\": false },
-  $(stores_json "$ignored_dir"),
+  $(stores_json "$refused_dir"),
   $(datasheets_json),
   \"governance\": {
     \"routing_rules\": [ { \"id\": \"old-rule\", \"name\": \"Old rule\", \"cel_expression\": \"true\", \"targets\": [ { \"provider\": \"openai\", \"model\": \"gpt-4o-mini\", \"weight\": 1 } ] } ],
     \"complexity_analyzer_config\": { \"keywords\": { \"simple_keywords\": [\"hi\"], \"medium_keywords\": [\"build\"], \"complex_keywords\": [\"design a system\"] } }
-  }
+  },
+  \"model_routers\": [ { \"id\": \"old-router\", \"name\": \"Old router\", \"keywords\": { \"simple_keywords\": [\"hi\"], \"medium_keywords\": [\"build\"], \"complex_keywords\": [\"design a system\"] }, \"tier_boundaries\": { \"simple_medium\": 0.2, \"medium_complex\": 0.4 } } ]
 }" "$PORT"
-    if [ "$BOOT_EXITED" = "1" ] || ! grep -q "governance.routing_rules and governance.complexity_analyzer_config, which is not read" "$BOOT_DIR/server.log" \
-        || ! grep -q "bifrost-migration-cli routers --config" "$BOOT_DIR/server.log"; then
+    if [ "$BOOT_EXITED" != "1" ] \
+        || ! grep -q 'declares governance.routing_rules, governance.complexity_analyzer_config and tier_boundaries on model router .*old-router.*, which v3.0.0 removed' "$BOOT_DIR/server.log" \
+        || ! grep -q "To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config" "$BOOT_DIR/server.log"; then
         stop_boot
-        echo -e "${RED}FAIL: a config.json with governance.routing_rules did not boot with the migration warning${NC}" >&2
+        echo -e "${RED}FAIL: a config.json with governance.routing_rules and tier_boundaries was not refused at boot with the migration command${NC}" >&2
         cat "$BOOT_DIR/server.log" >&2
         exit 1
     fi
-    stop_boot
-    echo -e "${GREEN}PASS${NC}: a config.json with governance.routing_rules boots and warns with the migration command"
+    echo -e "${GREEN}PASS${NC}: a config.json with governance.routing_rules and tier_boundaries is refused at boot with the migration command"
 
     # Model routers declared in config.json are loaded and route, as a router created through the API
     # does. The router's routing leaves enabled out, so the request it routes shows a conditional

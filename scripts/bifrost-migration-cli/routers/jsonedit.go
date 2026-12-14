@@ -75,16 +75,19 @@ func parseJSONDocument(data []byte) (*jsonDocument, error) {
 	return &jsonDocument{data: data, unit: indentUnit(data), decl: decl}, nil
 }
 
-// decodeDeclaredRouter reads the id and routing of a declared model router.
+// decodeDeclaredRouter reads the id and routing of a declared model router, and whether it sets
+// tier_boundaries to anything but null.
 func decodeDeclaredRouter(data []byte) (declaredRouter, error) {
 	var entry struct {
-		ID      string                          `json:"id"`
-		Routing *configstore.ModelRouterRouting `json:"routing"`
+		ID             string                          `json:"id"`
+		Routing        *configstore.ModelRouterRouting `json:"routing"`
+		TierBoundaries json.RawMessage                 `json:"tier_boundaries"`
 	}
 	if err := json.Unmarshal(data, &entry); err != nil {
 		return declaredRouter{}, err
 	}
-	return declaredRouter{id: entry.ID, routing: entry.Routing}, nil
+	tiers := strings.TrimSpace(string(entry.TierBoundaries))
+	return declaredRouter{id: entry.ID, routing: entry.Routing, tierBoundaries: tiers != "" && tiers != "null"}, nil
 }
 
 func (d *jsonDocument) declared() *declared { return d.decl }
@@ -92,6 +95,9 @@ func (d *jsonDocument) declared() *declared { return d.decl }
 func (d *jsonDocument) apply(p *plan) ([]byte, error) {
 	out := append([]byte(nil), d.data...)
 	var err error
+	for _, index := range p.tierBoundaries {
+		out = deleteJSONKey(out, fmt.Sprintf("%s.%d.tier_boundaries", jsonRoutersPath, index))
+	}
 	for index, priority := range p.moved {
 		if out, err = d.setPriority(out, index, priority); err != nil {
 			return nil, err

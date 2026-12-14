@@ -60,11 +60,21 @@ func verifyEdit(input, output []byte, p *plan, l layout) error {
 		}
 	}
 	parent, key, ok := walk(root, l.routers)
-	if !ok && (len(p.routers) > 0 || len(p.moved) > 0) {
+	if !ok && (len(p.routers) > 0 || len(p.moved) > 0 || len(p.tierBoundaries) > 0) {
 		return errEditMismatch
 	}
 	if ok {
 		list, _ := parent[key].([]any)
+		for _, index := range p.tierBoundaries {
+			if index >= len(list) {
+				return errEditMismatch
+			}
+			item, _ := list[index].(map[string]any)
+			if item == nil {
+				return errEditMismatch
+			}
+			delete(item, "tier_boundaries")
+		}
 		for index, priority := range p.moved {
 			if index >= len(list) {
 				return errEditMismatch

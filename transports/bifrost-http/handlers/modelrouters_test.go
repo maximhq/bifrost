@@ -809,6 +809,7 @@ func TestModelRouterCreateRefusals(t *testing.T) {
 		{"no name", `{"id":"fresh",` + modelRouterPhrases + `}`, fasthttp.StatusBadRequest, "requires a name"},
 		{"no phrases", `{"id":"fresh","name":"Fresh"}`, fasthttp.StatusBadRequest, "keyword lists must be non-empty"},
 		{"an unknown field", modelRouterBody("fresh", "Fresh", `"priority":1`), fasthttp.StatusBadRequest, "unknown field"},
+		{"tier boundaries, which v3.0.0 removed", modelRouterBody("fresh", "Fresh", `"tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4}`), fasthttp.StatusBadRequest, `unknown field "tier_boundaries"`},
 		{"an unknown routing field", withRouting(`{"scope":"global","prioritiy":9}`), fasthttp.StatusBadRequest, "unknown field"},
 		{"a second JSON value after the router", modelRouterBody("fresh", "Fresh") + ` {"id":"second"}`, fasthttp.StatusBadRequest, "multiple JSON values"},
 		{"a body that is not JSON", `fresh`, fasthttp.StatusBadRequest, "Invalid request payload"},
@@ -1107,7 +1108,7 @@ func TestModelRouterUpdate(t *testing.T) {
 		message string
 	}{
 		{"the name of another router in its scope", `{"name":"Team billing"}`, fasthttp.StatusConflict, `a model router named "Team billing" already exists in this scope`},
-		{"tier boundaries out of order", `{` + modelRouterPhrases + `,"tier_boundaries":{"simple_medium":0.9,"medium_complex":0.1}}`, fasthttp.StatusBadRequest, "tier boundaries must satisfy"},
+		{"tier boundaries, which v3.0.0 removed", `{` + modelRouterPhrases + `,"tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4}}`, fasthttp.StatusBadRequest, `unknown field "tier_boundaries"`},
 		{"an unknown classifier", `{` + modelRouterPhrases + `,"classifier":"bogus"}`, fasthttp.StatusBadRequest, "complexity classifier must be"},
 		{"a classifier setting without the phrases, which the config it replaces had", `{"classifier":"semantic"}`, fasthttp.StatusBadRequest, "keyword lists must be non-empty"},
 		{"an unknown field", `{"name":"Renamed","priority":1}`, fasthttp.StatusBadRequest, "unknown field"},
