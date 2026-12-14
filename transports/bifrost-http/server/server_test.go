@@ -4429,8 +4429,11 @@ func TestEnsureConfigDirCreatesOwnerOnlyDirectory(t *testing.T) {
 // discovery lease as a refresh in progress, for one key and among a provider's joined key errors.
 func TestRefreshAnswerReportsLeaseContentionAsInProgress(t *testing.T) {
 	require.ErrorIs(t, refreshAnswer(configstore.ErrLockNotAcquired), handlers.ErrRefreshInProgress)
-	require.ErrorIs(t, refreshAnswer(errors.Join(errors.New("other key"), fmt.Errorf("key two: %w", configstore.ErrLockNotAcquired))), handlers.ErrRefreshInProgress)
+	require.ErrorIs(t, refreshAnswer(errors.Join(fmt.Errorf("key one: %w", configstore.ErrLockNotAcquired), configstore.ErrLockNotAcquired)), handlers.ErrRefreshInProgress)
 	other := errors.New("database unavailable")
+	mixed := refreshAnswer(errors.Join(other, fmt.Errorf("key two: %w", configstore.ErrLockNotAcquired)))
+	require.ErrorIs(t, mixed, other, "a storage error joined with lease contention stays visible")
+	require.NotErrorIs(t, mixed, handlers.ErrRefreshInProgress)
 	require.Equal(t, other, refreshAnswer(other))
 	require.NoError(t, refreshAnswer(nil))
 }

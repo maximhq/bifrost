@@ -2043,10 +2043,27 @@ func (s *BifrostHTTPServer) RefreshLiveModelsForAllKeys(ctx context.Context, pro
 // refreshAnswer reports an on-demand refresh that waited out another node's or the scheduled
 // refresher's lease on the same key as a refresh already in progress.
 func refreshAnswer(err error) error {
-	if errors.Is(err, configstore.ErrLockNotAcquired) {
+	if onlyLeaseContention(err) {
 		return handlers.ErrRefreshInProgress
 	}
 	return err
+}
+
+// onlyLeaseContention reports whether err, or every error it joins, is a lease that could not be taken,
+// so a storage error joined with one stays visible.
+func onlyLeaseContention(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range joined.Unwrap() {
+			if !onlyLeaseContention(e) {
+				return false
+			}
+		}
+		return true
+	}
+	return errors.Is(err, configstore.ErrLockNotAcquired)
 }
 
 // ReloadLiveModelsFromDB applies provider or key listings and statuses without rebuilding providers or discovering models.
@@ -2080,11 +2097,12 @@ func (s *BifrostHTTPServer) ReloadLiveModelsFromDB(ctx context.Context, provider
 // RefreshLiveModelsForProvider reloads durable data before independently refreshing enabled keys.
 // A closed synchronization gate makes this a DB-only reload; keyless providers use the empty sentinel.
 func (s *BifrostHTTPServer) RefreshLiveModelsForProvider(ctx context.Context, provider schemas.ModelProvider, keys []schemas.Key) error {
-	if err := s.ReloadLiveModelsFromDB(ctx, provider); err != nil {
-		logger.Warn("failed to load persisted live models for provider %s; keeping the current catalog: %v", provider, err)
-	}
+	reloadErr := s.ReloadLiveModelsFromDB(ctx, provider)
 	if !s.Config.ModelCatalog.ShouldSync(ctx) {
-		return nil
+		return reloadErr // Nothing follows a closed gate, so a failed reload is the pass's result.
+	}
+	if reloadErr != nil {
+		logger.Warn("failed to load persisted live models for provider %s; keeping the current catalog: %v", provider, reloadErr)
 	}
 	// Keyless providers fetch once under the "" sentinel whatever keys are
 	// still stored: core skips key selection for them entirely, and a provider
