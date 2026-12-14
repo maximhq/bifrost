@@ -797,8 +797,8 @@ test.describe("Providers", () => {
       page,
     }) => {
       if (!(await providersPage.providerExists("iteracompute"))) {
-        await providersPage.addKnownProviderFromDropdown("iteracompute");
         createdProviders.push("iteracompute");
+        await providersPage.addKnownProviderFromDropdown("iteracompute");
       }
       await expect(providersPage.getProviderItem("iteracompute")).toBeVisible({
         timeout: 15000,

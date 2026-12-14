@@ -28,6 +28,10 @@ icon: "i"
 
 ## Setup & Configuration
 
+<Note>
+**Upgrading from a custom provider named `iteracompute`:** Because `iteracompute` is now a built-in standard provider, existing `config.json` entries that define `"iteracompute"` with `custom_provider_config` will be rejected by custom-provider validation in non-authoritative config mode. Before upgrading, either remove `custom_provider_config` to use the built-in `iteracompute` provider directly or rename your custom provider key (for example, `iteracompute-custom`).
+</Note>
+
 <Tabs>
 <Tab title="config.json">
 

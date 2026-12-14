@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/internal/llmtests"
@@ -19,11 +20,19 @@ import (
 func TestIteraComputeUnit(t *testing.T) {
 	t.Parallel()
 
+	var mu sync.Mutex
 	var seenAuth string
 	var seenPath string
+	getSeen := func() (string, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		return seenAuth, seenPath
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		seenAuth = r.Header.Get("Authorization")
 		seenPath = r.URL.Path
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/models":
@@ -89,11 +98,12 @@ func TestIteraComputeUnit(t *testing.T) {
 	if berr != nil {
 		t.Fatalf("ListModels failed: %+v", berr)
 	}
-	if seenPath != "/v1/models" {
-		t.Fatalf("expected /v1/models, got %q", seenPath)
+	gotAuth, gotPath := getSeen()
+	if gotPath != "/v1/models" {
+		t.Fatalf("expected /v1/models, got %q", gotPath)
 	}
-	if seenAuth != "Bearer ic-test-key" {
-		t.Fatalf("expected Bearer auth header, got %q", seenAuth)
+	if gotAuth != "Bearer ic-test-key" {
+		t.Fatalf("expected Bearer auth header, got %q", gotAuth)
 	}
 	if len(modelsResp.Data) != 2 {
 		t.Fatalf("expected 2 models, got %d", len(modelsResp.Data))
@@ -113,8 +123,9 @@ func TestIteraComputeUnit(t *testing.T) {
 	if berr != nil {
 		t.Fatalf("ChatCompletion failed: %+v", berr)
 	}
-	if seenPath != "/v1/chat/completions" {
-		t.Fatalf("expected /v1/chat/completions, got %q", seenPath)
+	_, gotPath = getSeen()
+	if gotPath != "/v1/chat/completions" {
+		t.Fatalf("expected /v1/chat/completions, got %q", gotPath)
 	}
 	if len(chatResp.Choices) != 1 || chatResp.Choices[0].ChatNonStreamResponseChoice == nil {
 		t.Fatalf("unexpected chat response choices: %+v", chatResp.Choices)
