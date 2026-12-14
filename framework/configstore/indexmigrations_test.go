@@ -560,3 +560,141 @@ func TestMigrationAddOAuth2AuthorizeRequestsDeviceCodeIndexes(t *testing.T) {
 		})
 	}
 }
+
+// oauthUpstreamTestToken inserts a per-identity token row with raw SQL, so the
+// test controls every column the uniques cover.
+func oauthUpstreamTestToken(db *gorm.DB, id, mode, ownerColumn, owner, mcpClientID, kind, agent string) error {
+	return db.Exec(`INSERT INTO mcp_oauth_tokens (id, auth_mode, `+ownerColumn+`, mcp_client_id, upstream_kind, agent_name, status, access_token, token_type, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, 'active', 'tok', 'Bearer', ?, ?)`, id, mode, owner, mcpClientID, kind, agent, time.Now(), time.Now()).Error
+}
+
+// TestMigrationAddOauthUpstreamKindColumns pins that an existing token or flow
+// row reads as an MCP row naming no agent once the columns exist, and that the
+// migration is safe to re-run.
+func TestMigrationAddOauthUpstreamKindColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE mcp_oauth_tokens (id VARCHAR(255) PRIMARY KEY, mcp_client_id VARCHAR(255))").Error)
+	require.NoError(t, db.Exec("CREATE TABLE mcp_oauth_flows (id VARCHAR(255) PRIMARY KEY, mcp_client_id VARCHAR(255))").Error)
+	require.NoError(t, db.Exec("INSERT INTO mcp_oauth_tokens (id, mcp_client_id) VALUES ('t1', 'mcp-1')").Error)
+	require.NoError(t, db.Exec("INSERT INTO mcp_oauth_flows (id, mcp_client_id) VALUES ('f1', 'mcp-1')").Error)
+	for range 2 {
+		require.NoError(t, migrationAddOauthUpstreamKindColumns(context.Background(), db, testMigrationLogger))
+		require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_oauth_upstream_kind_columns").Error)
+	}
+	for _, table := range []string{"mcp_oauth_tokens", "mcp_oauth_flows"} {
+		var row struct {
+			UpstreamKind string
+			AgentName    string
+		}
+		require.NoError(t, db.Raw("SELECT upstream_kind, agent_name FROM "+table).Scan(&row).Error)
+		assert.Equal(t, "mcp_client", row.UpstreamKind, table)
+		assert.Equal(t, "", row.AgentName, table)
+	}
+}
+
+// TestMigrationAddOauthUpstreamKindIndexes pins the index swap: after it an
+// owner keeps one credential per MCP client, as before, and holds one
+// credential per agent, which the replaced indexes refused (every agent row
+// has an empty mcp_client_id). Its rollback refuses while agent rows exist and
+// restores the replaced indexes once they are gone.
+func TestMigrationAddOauthUpstreamKindIndexes(t *testing.T) {
+	const id = "add_oauth_upstream_kind_indexes"
+	for _, ndb := range indexMigrationDBs(t) {
+		t.Run(ndb.name, func(t *testing.T) {
+			db := ndb.db
+			require.NoError(t, db.Migrator().CreateTable(&tables.TableMCPOauthToken{}, &tables.TableMCPOauthFlow{}))
+			for _, ix := range oauthUpstreamKindReplacedIndexes {
+				require.NoError(t, ensurePartialIndexConcurrently(db, ix.table, ix.name, ix.definition, ix.where, ix.unique))
+			}
+			require.NoError(t, oauthUpstreamTestToken(db, "mcp-user", "user", "user_id", "alice", "mcp-1", "mcp_client", ""))
+
+			run := func(ctx context.Context, db *gorm.DB) error {
+				return migrationAddOauthUpstreamKindIndexes(ctx, db, testMigrationLogger)
+			}
+			require.NoError(t, run(context.Background(), db))
+			require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", id).Error)
+			require.NoError(t, run(context.Background(), db))
+			for _, ix := range oauthUpstreamKindIndexes {
+				assert.True(t, indexExists(t, db, ix.table, ix.name), "index %s must exist", ix.name)
+			}
+			for _, ix := range oauthUpstreamKindReplacedIndexes {
+				assert.False(t, indexExists(t, db, ix.table, ix.name), "index %s must be dropped", ix.name)
+			}
+
+			assert.Error(t, oauthUpstreamTestToken(db, "mcp-user-dup", "user", "user_id", "alice", "mcp-1", "mcp_client", ""), "one MCP credential per (user, MCP client)")
+			require.NoError(t, oauthUpstreamTestToken(db, "mcp-vk", "vk", "virtual_key_id", "vk-1", "mcp-1", "mcp_client", ""))
+			assert.Error(t, oauthUpstreamTestToken(db, "mcp-vk-dup", "vk", "virtual_key_id", "vk-1", "mcp-1", "mcp_client", ""), "one MCP credential per (VK, MCP client)")
+			for _, owner := range []struct{ mode, column, id string }{{"user", "user_id", "alice"}, {"vk", "virtual_key_id", "vk-1"}} {
+				require.NoError(t, oauthUpstreamTestToken(db, owner.mode+"-agent-a", owner.mode, owner.column, owner.id, "", "agent", "agent-a"))
+				require.NoError(t, oauthUpstreamTestToken(db, owner.mode+"-agent-b", owner.mode, owner.column, owner.id, "", "agent", "agent-b"))
+				assert.Error(t, oauthUpstreamTestToken(db, owner.mode+"-agent-a-dup", owner.mode, owner.column, owner.id, "", "agent", "agent-a"), "one agent credential per (%s, agent)", owner.mode)
+			}
+
+			rollback := oauthUpstreamKindIndexesMigration(context.Background(), id).Rollback
+			require.ErrorContains(t, rollback(db), "agent oauth rows exist")
+			require.NoError(t, db.Exec("DELETE FROM mcp_oauth_tokens WHERE upstream_kind = 'agent'").Error)
+			require.NoError(t, rollback(db))
+			for _, ix := range oauthUpstreamKindReplacedIndexes {
+				assert.True(t, indexExists(t, db, ix.table, ix.name), "index %s must be restored", ix.name)
+			}
+			for _, ix := range oauthUpstreamKindIndexes {
+				assert.False(t, indexExists(t, db, ix.table, ix.name), "index %s must be dropped by the rollback", ix.name)
+			}
+		})
+	}
+}
+
+// TestOauthUpstreamKindRollbackKeepsEveryIndex rolls back both upstream kind
+// migrations and checks the tables keep every index they had before them, the
+// restored MCP uniques and the flows state index included: SQLite's DropColumn
+// rebuilds a table without its indexes.
+func TestOauthUpstreamKindRollbackKeepsEveryIndex(t *testing.T) {
+	for _, ndb := range indexMigrationDBs(t) {
+		t.Run(ndb.name, func(t *testing.T) {
+			db, ctx := ndb.db, context.Background()
+			require.NoError(t, db.Migrator().CreateTable(&tables.TableMCPOauthToken{}, &tables.TableMCPOauthFlow{}))
+			for _, ix := range oauthUpstreamKindReplacedIndexes {
+				require.NoError(t, ensurePartialIndexConcurrently(db, ix.table, ix.name, ix.definition, ix.where, ix.unique))
+			}
+			// The tables are built from today's structs, so agent_name's own index
+			// is the one index a database from before the migrations lacks.
+			want := map[string][]string{}
+			for _, table := range []string{"mcp_oauth_tokens", "mcp_oauth_flows"} {
+				for _, name := range tableIndexNames(t, db, table) {
+					if name != "idx_"+table+"_agent_name" {
+						want[table] = append(want[table], name)
+					}
+				}
+			}
+			require.Contains(t, want["mcp_oauth_flows"], "idx_mcp_oauth_flows_state")
+			for _, ix := range oauthUpstreamKindReplacedIndexes {
+				require.Contains(t, want[ix.table], ix.name)
+			}
+
+			require.NoError(t, migrationAddOauthUpstreamKindColumns(ctx, db, testMigrationLogger))
+			require.NoError(t, migrationAddOauthUpstreamKindIndexes(ctx, db, testMigrationLogger))
+			require.NoError(t, oauthUpstreamKindIndexesMigration(ctx, "add_oauth_upstream_kind_indexes").Rollback(db))
+			require.NoError(t, oauthUpstreamKindColumnsMigration(ctx, testMigrationLogger, "add_oauth_upstream_kind_columns").Rollback(db))
+			for table, names := range want {
+				assert.ElementsMatch(t, names, tableIndexNames(t, db, table), table)
+				for _, column := range []string{"agent_name", "upstream_kind"} {
+					assert.False(t, db.Migrator().HasColumn(table, column), "%s.%s must be dropped", table, column)
+				}
+			}
+		})
+	}
+}
+
+// tableIndexNames lists the indexes on table, leaving out SQLite's automatic
+// primary key indexes.
+func tableIndexNames(t *testing.T, db *gorm.DB, table string) []string {
+	t.Helper()
+	var names []string
+	query := "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND name NOT LIKE 'sqlite_autoindex_%'"
+	if db.Dialector.Name() == "postgres" {
+		query = "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = ? AND indexname NOT LIKE '%_pkey'"
+	}
+	require.NoError(t, db.Raw(query, table).Scan(&names).Error)
+	return names
+}

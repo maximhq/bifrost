@@ -273,8 +273,9 @@ func (s *dcrConfigStore) GetOauthFlowByID(ctx context.Context, id string) (*tabl
 	return &flow, nil
 }
 
-func (s *dcrConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthFlow, error) {
-	if mcpClientID == "" || mode != schemas.MCPAuthModeAdmin {
+func (s *dcrConfigStore) GetOauthUserSessionByModeIdentityAndUpstream(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) (*tables.TableMCPOauthFlow, error) {
+	mcpClientID := upstream.ID
+	if mcpClientID == "" || mode != schemas.MCPAuthModeAdmin || upstream.Kind != schemas.UpstreamKindMCPClient {
 		return nil, nil
 	}
 	var flow tables.TableMCPOauthFlow

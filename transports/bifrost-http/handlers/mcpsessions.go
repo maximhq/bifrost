@@ -1226,7 +1226,7 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 	// touching the token, so the caller retries cleanly.
 	rowMode, rowIdentity := identityFromTokenRow(tok)
 	if rowIdentity != "" {
-		if delErr := h.store.ConfigStore.DeleteOauthUserSessionsByModeIdentityAndMCPClient(ctx, rowMode, rowIdentity, tok.MCPClientID); delErr != nil {
+		if delErr := h.store.ConfigStore.DeleteOauthUserSessionsByModeIdentityAndUpstream(ctx, rowMode, rowIdentity, tok.Upstream()); delErr != nil {
 			logger.Error("[mcp/sessions] clearing flow rows failed: token=%s err=%v", rowID, delErr)
 			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
 			return
@@ -1331,7 +1331,7 @@ func (h *MCPSessionsHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 			identity = flow.SessionID
 		}
 		if identity != "" {
-			if tok, lookupErr := h.store.ConfigStore.GetOauthUserTokenByMode(ctx, flowMode, identity, flow.MCPClientID); lookupErr == nil && tok != nil {
+			if tok, lookupErr := h.store.ConfigStore.GetOauthUserTokenByMode(ctx, flowMode, identity, flow.Upstream()); lookupErr == nil && tok != nil {
 				resp.HasActiveToken = true
 			}
 		}
