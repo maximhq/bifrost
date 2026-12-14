@@ -306,7 +306,7 @@ RelayConfig:
     name:
       type: string
       pattern: '^[A-Za-z0-9._-]{1,64}$'
-      description: Served at `/relay/{name}`. Immutable once created.
+      description: Served at `/relay/{name}`. Unique among relays; an update may change it, and the relay keeps its ID, routes and grants.
     description:
       type: string
     base_url:
@@ -376,6 +376,14 @@ Relay:
     - $ref: '#/RelayConfig'
     - type: object
       properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+          description: >
+            The relay's ID, assigned when it is created and kept by every update and rename. The management
+            API addresses the relay by it, and grants name the relay by it, so a relay created again under a
+            deleted relay's name is a new relay with a new ID that no grant of the deleted relay reaches.
         url:
           type: string
           description: The path callers send requests to, `/relay/{name}`.
@@ -385,6 +393,7 @@ Relay:
             type: integer
           description: Indices into `routes` in the order the gateway tries them, most specific first. Read-only; the stored order only breaks ties.
       required:
+        - id
         - url
 
 RelayListResponse:
@@ -441,11 +450,12 @@ RelayUsagePreviewSample:
 
 RelayUsagePreviewRequest:
   type: object
-  description: Exactly one of `config` (an unsaved relay) or `name` (a saved one) selects the configuration to preview.
+  description: Exactly one of `config` (an unsaved relay) or `id` (a saved one) selects the configuration to preview.
   properties:
-    name:
+    id:
       type: string
-      description: Name of a saved relay to preview.
+      format: uuid
+      description: ID of a saved relay to preview.
     config:
       $ref: '#/RelayConfig'
     sample:

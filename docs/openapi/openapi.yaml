@@ -1533,13 +1533,13 @@ paths:
   # Relays
   /api/relays:
     $ref: "./paths/management/relays.yaml#/relays"
-  /api/relays/{name}:
-    $ref: "./paths/management/relays.yaml#/relay-by-name"
+  /api/relays/{id}:
+    $ref: "./paths/management/relays.yaml#/relay-by-id"
   /api/relays/usage-preview:
     $ref: "./paths/management/relays.yaml#/relays-usage-preview"
   /api/relays/openapi-spec:
     $ref: "./paths/management/relays.yaml#/relays-openapi-spec"
-  /api/relays/{name}/access-profiles:
+  /api/relays/{id}/access-profiles:
     $ref: "./paths/management/relays.yaml#/relay-access-profiles"
   /api/relay-logs:
     $ref: "./paths/management/relays.yaml#/relay-logs"

@@ -55,9 +55,10 @@ To create and manage relays over the API, see the [API reference](/api-reference
 Bifrost loads relays from `config.json` at startup, before virtual keys, so a virtual key in the same file can be given access to them. Each relay is matched by name:
 
 - A new name creates the relay.
-- A changed entry updates the stored relay. An unchanged one is left alone.
+- A changed entry updates the stored relay as a whole, so its `routes` replace the stored ones: list every route the relay should keep, including any added in the dashboard (a route listed without an `id` takes the ID of the stored route with the same method, path and headers, and one listed with an `id` keeps that ID, so give each route its stored ID or none: a stored route ID the file drops is removed from route-scoped grants). An unchanged entry is left alone, except when `config.json` is the [source of truth](/deployment-guides/config-json/source-of-truth): then every listed relay is written at each startup, changed or not, so a route missing from its entry is removed then.
 - An entry that fails validation is skipped with a warning in the server log. Any stored relay with that name stays as it was.
 - When `config.json` is the [source of truth](/deployment-guides/config-json/source-of-truth), stored relays whose name is not in the list are deleted. An explicit empty list (`"relays": []`) deletes them all; leaving `relays` out keeps them.
+- Since entries are matched by name, changing a relay's name in `config.json` declares a new relay rather than renaming the stored one. To rename a relay and keep its routes and grants, rename it in the dashboard or with [Update relay](/api-reference/relays/update-relay) (its body is the whole relay, so send the current settings with the new name), then change the name in the file to match, together with every `relay_name` in the file that grants it (virtual keys and other grant lists), since the next sync resolves those names. Grants made over the API name the relay by ID and need no change. Change the file before the next restart, in either mode: a sync that still reads the old name creates a new relay under it. With `config.json` as the source of truth it also deletes the renamed relay with its grants; otherwise both stay, and the new relay remains after the file is fixed until you delete it.
 
 </Tab>
 <Tab title="Helm">
@@ -90,7 +91,7 @@ The chart checks each relay against the same schema and refuses to render if two
 
 | Setting | Rules |
 | --- | --- |
-| **Name** | Letters, digits, `.`, `_` and `-`, up to 64 characters. It becomes part of the address (`/relay/<name>/...`) and cannot be changed later. |
+| **Name** | Letters, digits, `.`, `_` and `-`, up to 64 characters, unique among relays. It becomes part of the address (`/relay/<name>/...`). Renaming a relay moves its address to the new name: callers must use the new address, and the relay keeps its routes and the virtual keys granted to it. |
 | **Base URL** | A full `http://` or `https://` URL. It may include a path, such as `https://speech.example.com/v1`, but no query string, `#fragment` or `user:password@`. Every call is sent under this URL: a caller's `/search` becomes `https://api.example.com/search`. |
 | **Description** | Optional. Shown in the relay list. |
 
@@ -384,7 +385,7 @@ When the global proxy changes, every relay that inherits it picks up the change.
 
 | Field | Required | Description |
 | --- | --- | --- |
-| `name` | Yes | Address of the relay: `/relay/{name}`. Pattern `^[A-Za-z0-9._-]{1,64}$`. Cannot be changed. |
+| `name` | Yes | Address of the relay: `/relay/{name}`. Pattern `^[A-Za-z0-9._-]{1,64}$`, unique among relays. The API and the dashboard can rename a relay; see [Name and base URL](#name-and-base-url). |
 | `base_url` | Yes | Full `http(s)` URL every call is sent under. |
 | `description` | No | Shown in the relay list. |
 | `auth` | No | How Bifrost signs in: `type`, plus `header_name` and `value_prefix` (custom header), `query_param` (query parameter) or `aws.service` (AWS SigV4). Defaults to `bearer`. |
