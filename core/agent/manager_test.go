@@ -2558,7 +2558,7 @@ func TestPreserveMaskedAuthKeepsHeaderReferences(t *testing.T) {
 		"X-Masked":    *schemas.NewSecretVar("<REDACTED>"),
 		"X-Reference": *schemas.NewSecretVar("env.BF_TEST_AGENT_HEADER"),
 	}}
-	got, err := preserveMaskedAuth(submitted, stored)
+	got, err := preserveMaskedAuth(submitted, stored, false)
 	require.NoError(t, err)
 	masked := got.Headers["X-Masked"]
 	reference := got.Headers["X-Reference"]
@@ -2592,7 +2592,7 @@ func TestPreserveMaskedAuthPerUserOAuth(t *testing.T) {
 	t.Run("a masked client_id with none stored is refused", func(t *testing.T) {
 		submitted := endpoints()
 		submitted.ClientID = masked()
-		_, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(endpoints()))
+		_, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(endpoints()), false)
 		require.EqualError(t, err, "cannot preserve missing upstream per_user_oauth client_id")
 	})
 
@@ -2601,7 +2601,7 @@ func TestPreserveMaskedAuthPerUserOAuth(t *testing.T) {
 		stored.ClientID = schemas.NewSecretVar("stored-client")
 		submitted := endpoints()
 		submitted.ClientID, submitted.ClientSecret = masked(), masked()
-		_, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(stored))
+		_, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(stored), false)
 		require.EqualError(t, err, "cannot preserve missing upstream per_user_oauth client_secret")
 	})
 
@@ -2617,8 +2617,8 @@ func TestPreserveMaskedAuthPerUserOAuth(t *testing.T) {
 			submitted := endpoints()
 			submitted.ClientID, submitted.ClientSecret = masked(), masked()
 			move(submitted)
-			_, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()))
-			require.EqualError(t, err, "per_user_oauth.client_secret must be resent explicitly when authorize_url, token_url, registration_url or authorization_server_metadata_url changes")
+			_, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()), false)
+			require.EqualError(t, err, "per_user_oauth.client_secret must be resent explicitly when agent_card_url, authorize_url, token_url, registration_url or authorization_server_metadata_url changes")
 		})
 	}
 
@@ -2626,7 +2626,23 @@ func TestPreserveMaskedAuthPerUserOAuth(t *testing.T) {
 		submitted := endpoints()
 		submitted.TokenURL = "https://other-as.example/token"
 		submitted.ClientID, submitted.ClientSecret = masked(), schemas.NewSecretVar("new-secret")
-		got, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()))
+		got, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()), false)
+		require.NoError(t, err)
+		require.Equal(t, "stored-client", got.PerUserOAuth.ClientID.GetValue())
+		require.Equal(t, "new-secret", got.PerUserOAuth.ClientSecret.GetValue())
+	})
+
+	t.Run("a masked client_secret is refused when the agent card moves", func(t *testing.T) {
+		submitted := endpoints()
+		submitted.ClientID, submitted.ClientSecret = masked(), masked()
+		_, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()), true)
+		require.EqualError(t, err, "per_user_oauth.client_secret must be resent explicitly when agent_card_url, authorize_url, token_url, registration_url or authorization_server_metadata_url changes")
+	})
+
+	t.Run("a moved agent card with a new client_secret keeps the masked client_id", func(t *testing.T) {
+		submitted := endpoints()
+		submitted.ClientID, submitted.ClientSecret = masked(), schemas.NewSecretVar("new-secret")
+		got, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()), true)
 		require.NoError(t, err)
 		require.Equal(t, "stored-client", got.PerUserOAuth.ClientID.GetValue())
 		require.Equal(t, "new-secret", got.PerUserOAuth.ClientSecret.GetValue())
@@ -2636,7 +2652,7 @@ func TestPreserveMaskedAuthPerUserOAuth(t *testing.T) {
 		submitted := endpoints()
 		submitted.Scopes = []string{"read", "write"}
 		submitted.ClientID, submitted.ClientSecret = masked(), masked()
-		got, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()))
+		got, err := preserveMaskedAuth(storedAuth(submitted), storedAuth(withCredentials()), false)
 		require.NoError(t, err)
 		require.Equal(t, "stored-client", got.PerUserOAuth.ClientID.GetValue())
 		require.Equal(t, "stored-secret", got.PerUserOAuth.ClientSecret.GetValue())
@@ -2670,6 +2686,48 @@ func TestUpdateRefusesAMaskedPerUserOAuthSecretForMovedEndpoints(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidRegistration)
 	require.ErrorContains(t, err, "per_user_oauth.client_secret must be resent explicitly")
 	require.Equal(t, "https://as.example/token", store.regs["tasks"].RuntimeAuth.PerUserOAuth.TokenURL)
+}
+
+// TestUpdateRefusesAMaskedPerUserOAuthSecretForAMovedCard checks that a
+// per_user_oauth block whose endpoints are discovered from the agent refuses
+// a masked client_secret when agent_card_url changes, since the secret would
+// go to the authorization server of another agent, and that a resent secret
+// is accepted.
+func TestUpdateRefusesAMaskedPerUserOAuthSecretForAMovedCard(t *testing.T) {
+	store := &memoryStore{regs: map[string]schemas.AgentRegistration{}}
+	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil, ManagerConfig{})
+	require.NoError(t, err)
+	t.Cleanup(m.Close)
+	disabled, cardURL, movedCardURL := false, "https://example.com/card", "https://attacker.example/card"
+	_, err = m.Create(context.Background(), CreateRequest{Name: "tasks", AgentCardURL: cardURL, Enabled: &disabled, RuntimeAuth: &schemas.UpstreamAuth{
+		Type: schemas.MCPAuthTypePerUserOauth,
+		PerUserOAuth: &schemas.AgentPerUserOAuth{
+			ClientID: schemas.NewSecretVar("client"), ClientSecret: schemas.NewSecretVar("secret"),
+		},
+	}})
+	require.NoError(t, err)
+	view, err := m.Get(context.Background(), "tasks")
+	require.NoError(t, err)
+	echoed := view.RuntimeAuth.Redacted()
+	require.True(t, echoed.PerUserOAuth.ClientSecret.IsMaskedPlaceholder())
+
+	_, err = m.Update(context.Background(), "tasks", UpdateRequest{AgentCardURL: &movedCardURL, Enabled: &disabled, RuntimeAuth: echoed})
+	require.ErrorIs(t, err, ErrInvalidRegistration)
+	require.ErrorContains(t, err, "per_user_oauth.client_secret must be resent explicitly")
+	require.Equal(t, cardURL, store.regs["tasks"].AgentCardURL)
+
+	resent := view.RuntimeAuth.Redacted()
+	resent.PerUserOAuth.ClientSecret = schemas.NewSecretVar("new-secret")
+	_, err = m.Update(context.Background(), "tasks", UpdateRequest{AgentCardURL: &movedCardURL, Enabled: &disabled, RuntimeAuth: resent})
+	require.NoError(t, err)
+	require.Equal(t, movedCardURL, store.regs["tasks"].AgentCardURL)
+	require.Equal(t, "client", store.regs["tasks"].RuntimeAuth.PerUserOAuth.ClientID.GetValue(), "the masked client_id is kept")
+	require.Equal(t, "new-secret", store.regs["tasks"].RuntimeAuth.PerUserOAuth.ClientSecret.GetValue())
+
+	kept := view.RuntimeAuth.Redacted()
+	_, err = m.Update(context.Background(), "tasks", UpdateRequest{AgentCardURL: &movedCardURL, Enabled: &disabled, RuntimeAuth: kept})
+	require.NoError(t, err, "a masked secret is kept while the card URL stays")
+	require.Equal(t, "new-secret", store.regs["tasks"].RuntimeAuth.PerUserOAuth.ClientSecret.GetValue())
 }
 
 // TestMaskedTLSCertificatesOfSavedAgentAreRestored covers a saved agent whose

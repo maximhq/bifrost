@@ -728,7 +728,7 @@ func (m *Manager) closeInBackground(runtime *runtimeAgent) {
 func (m *Manager) Create(ctx context.Context, req CreateRequest) (schemas.AgentRegistrationView, error) {
 	// A new agent has no stored credential, so a masked placeholder is refused.
 	for _, auth := range []*schemas.UpstreamAuth{req.DiscoveryAuth, req.RuntimeAuth} {
-		if _, err := preserveMaskedAuth(auth, nil); err != nil {
+		if _, err := preserveMaskedAuth(auth, nil, false); err != nil {
 			return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 		}
 	}
@@ -773,7 +773,9 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (schemas.AgentR
 // preserveMaskedAuth replaces masked credential placeholders in submitted with
 // the stored values they stand for. The management API returns credentials
 // masked, so a form that echoes a saved agent back carries placeholders.
-func preserveMaskedAuth(submitted, stored *schemas.UpstreamAuth) (*schemas.UpstreamAuth, error) {
+// agentCardMoved reports that the update changes the agent's card URL, which
+// moves where a per_user_oauth secret goes.
+func preserveMaskedAuth(submitted, stored *schemas.UpstreamAuth, agentCardMoved bool) (*schemas.UpstreamAuth, error) {
 	if submitted == nil {
 		return nil, nil
 	}
@@ -824,7 +826,7 @@ func preserveMaskedAuth(submitted, stored *schemas.UpstreamAuth) (*schemas.Upstr
 				return nil, errors.New("cannot preserve missing upstream per_user_oauth credentials")
 			}
 		} else {
-			if err := perUserOAuth.CredentialResendError(stored.PerUserOAuth); err != nil {
+			if err := perUserOAuth.CredentialResendError(stored.PerUserOAuth, agentCardMoved); err != nil {
 				return nil, err
 			}
 			if perUserOAuth.ClientID.IsMaskedPlaceholder() {
@@ -886,11 +888,12 @@ func (m *Manager) Update(ctx context.Context, name string, req UpdateRequest) (s
 	if req.AgentCardURL == nil || req.Enabled == nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(errors.New("agent_card_url and enabled are required"))
 	}
-	discoveryAuth, err := preserveMaskedAuth(req.DiscoveryAuth, existing.DiscoveryAuth)
+	agentCardMoved := *req.AgentCardURL != existing.AgentCardURL
+	discoveryAuth, err := preserveMaskedAuth(req.DiscoveryAuth, existing.DiscoveryAuth, agentCardMoved)
 	if err != nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 	}
-	runtimeAuth, err := preserveMaskedAuth(req.RuntimeAuth, existing.RuntimeAuth)
+	runtimeAuth, err := preserveMaskedAuth(req.RuntimeAuth, existing.RuntimeAuth, agentCardMoved)
 	if err != nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 	}
@@ -956,7 +959,7 @@ func (m *Manager) Inspect(ctx context.Context, name string, req InspectRequest) 
 			// still recognizable as not found.
 			return InspectResponse{}, fmt.Errorf("%w: %w", ErrRegistrationLookup, err)
 		}
-		if auth, err = preserveMaskedAuth(auth, existing.DiscoveryAuth); err != nil {
+		if auth, err = preserveMaskedAuth(auth, existing.DiscoveryAuth, false); err != nil {
 			return InspectResponse{}, invalidRegistrationError(err)
 		}
 	}
