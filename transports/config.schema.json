@@ -16942,7 +16942,7 @@
               },
               "primary_key_ids": {
                 "type": "array",
-                "description": "Optional list of key UUIDs to monitor individually. Each key gets its own sub-circuit; the main circuit opens only when all listed keys are exhausted. Leave empty to use a single shared circuit for all keys serving this provider+model.",
+                "description": "Keys the policy covers. [\"*\"] covers every key serving this provider+model with a single shared circuit. A list of key UUIDs monitors each key individually: each gets its own sub-circuit, and the main circuit opens only when all listed keys are exhausted. Empty or missing covers no key, so the policy never opens.",
                 "items": {
                   "type": "string"
                 }

@@ -581,6 +581,8 @@ Tool access follows: Global filter → Client-level filter → Tool-level filter
 
 The Helm chart (`helm-charts/bifrost`) renders only the fields the gateway reads. A field the gateway stops reading stays accepted in `values.schema.json`, marked `deprecated` with a description naming the setting that replaced it, and `templates/_helpers.tpl` stops rendering it; `.github/workflows/scripts/validate-helm-config-fields.sh` asserts it is absent from the rendered config.
 
+A list of key IDs reads the same wherever the schemas carry one: `["*"]` covers every key and an empty or missing list covers none, as a virtual key provider config's `key_ids` does under the default config version and a circuit breaker policy's `primary_key_ids` does. The one exception is config.json's `"version": 1`, under which an empty or omitted virtual key `key_ids` list allows every key; a description that gives each version's meaning is right. Its description in `config.schema.json` and `values.schema.json` says so, and an example sets `["*"]` where it means every key.
+
 ### 17. UI `data-testid` Attributes Are Load-Bearing
 
 E2E tests depend on `data-testid` attributes. Convention: `data-testid="<entity>-<element>-<qualifier>"`. If you rename or remove one, search `tests/e2e/` for references. If you add new interactive elements, add `data-testid`.

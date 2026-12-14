@@ -5758,7 +5758,7 @@
                   },
                   "primary_key_ids": {
                     "type": "array",
-                    "description": "Optional key UUIDs to monitor individually; empty uses a single shared circuit",
+                    "description": "Keys the policy covers: [\"*\"] for every key with a single shared circuit, or key UUIDs to monitor individually; empty covers no key",
                     "items": {
                       "type": "string"
                     }

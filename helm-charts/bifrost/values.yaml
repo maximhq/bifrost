@@ -2241,7 +2241,7 @@ bifrost:
   #       enabled: true
   #       primary_provider: "azure"
   #       primary_model: "gpt-4-ptu"
-  #       primary_key_ids: []          # leave empty for a single shared circuit
+  #       primary_key_ids: ["*"]       # every key, one shared circuit; list key UUIDs to track each, empty covers no key
   #       fallback_provider: "openai"
   #       fallback_model: "gpt-4o"
   #       condition:
