@@ -363,6 +363,19 @@ const roundTripLogs = [
       error: { message: EMPTY_UPSTREAM_ERROR, error: EMPTY_UPSTREAM_ERROR },
     },
   },
+  {
+    ...listLog,
+    id: 'mcp-error-credential-required',
+    request_id: 'req-mcp-error-credential-required',
+    tool_name: 'search',
+    server_label: 'docs',
+    status: 'error',
+    error_details: {
+      status_code: 401,
+      type: 'credential_required',
+      error: { message: 'A credential is required to call this MCP server.' },
+    },
+  },
 ]
 
 // One option per scope dimension, as /api/mcp-logs/filterdata lists them.
@@ -518,6 +531,18 @@ test.describe('MCP Log Round Trips and MCP Apps', () => {
 
     await mcpLogsPage.viewLogDetails(7)
     await expect(mcpLogsPage.logDetailSheet.getByTestId('mcplogdetails-error')).toContainText('The tool call failed without an error message.')
+  })
+
+  test('a refused call shows its status code and error type as badges on the error card', async ({ mcpLogsPage, page }) => {
+    await stubRoundTripLogs(page, [])
+    await mcpLogsPage.goto()
+    await expect(mcpLogsPage.logsTable).toBeVisible()
+
+    await mcpLogsPage.viewLogDetails(8)
+    const sheet = mcpLogsPage.logDetailSheet
+    await expect(sheet.getByTestId('mcplogdetails-error')).toContainText('A credential is required to call this MCP server.')
+    await expect(sheet.getByTestId('mcplogdetails-error-badge-0')).toHaveText('401')
+    await expect(sheet.getByTestId('mcplogdetails-error-badge-1')).toHaveText('credential_required')
   })
 
   test('the sidebar lists users, teams, customers, business units and projects and filters by the one picked', async ({ mcpLogsPage, page }) => {

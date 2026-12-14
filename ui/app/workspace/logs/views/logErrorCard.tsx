@@ -1,6 +1,8 @@
 import { AlertCircle, ChevronDown } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { Badge } from "@/components/ui/badge";
+
 import { CopyInlineButton } from "./logHeroStat";
 
 interface LogErrorCardProps {
@@ -14,19 +16,33 @@ interface LogErrorCardProps {
 	copyText?: string | null;
 	/** Extra detail behind a collapsed Details toggle, shown only when it adds to the message. */
 	details?: string | null;
+	/** Raw values shown as badges after the heading, such as a status code and an error type. */
+	badges?: (string | null | undefined)[];
 	testId?: string;
 }
 
 const messageClass = "mt-2 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-red-700 dark:text-red-400";
 
 /** The red error card shared by the LLM and MCP log sheets. */
-export function LogErrorCard({ message, json, messageAfter, copyText, details, testId }: LogErrorCardProps) {
+export function LogErrorCard({ message, json, messageAfter, copyText, details, badges, testId }: LogErrorCardProps) {
 	const { t } = useTranslation("observability");
 	return (
 		<div className="rounded-sm border border-red-200 bg-red-50/70 p-5 dark:border-red-900 dark:bg-red-950/30" data-testid={testId}>
 			<div className="flex items-center gap-2 text-red-700 dark:text-red-400">
 				<AlertCircle className="h-4 w-4 shrink-0" />
 				<span className="text-[12.5px] font-semibold">{t("labels.error")}</span>
+				{badges?.map((badge, index) =>
+					badge ? (
+						<Badge
+							key={index}
+							variant="outline"
+							className="rounded-sm border-red-300 px-1.5 py-0 font-mono text-[11px] text-red-700 dark:border-red-800 dark:text-red-400"
+							data-testid={testId ? `${testId}-badge-${index}` : undefined}
+						>
+							{badge}
+						</Badge>
+					) : null,
+				)}
 				{copyText ? <CopyInlineButton text={copyText} /> : null}
 			</div>
 			{message ? <div className={messageClass}>{message}</div> : null}

@@ -720,3 +720,291 @@ func TestVerifyBifrostToken(t *testing.T) {
 	_, err = h.VerifyBifrostToken(spoofed, both, gateway)
 	require.Error(t, err, "no token verifies without a pinned issuer")
 }
+
+// refusalReason is the reason authenticate or admit left for the refusal observer, "" for none.
+func refusalReason(ctx *fasthttp.RequestCtx) schemas.AuthenticationRefusalReason {
+	reason, _ := ctx.UserValue(authenticationRefusalReasonKey).(schemas.AuthenticationRefusalReason)
+	return reason
+}
+
+// TestAuthenticate_TagsEachRefusalWithItsReason checks every way authenticate refuses a request
+// leaves the reason the refusal observer records, with the message the caller receives unchanged.
+func TestAuthenticate_TagsEachRefusalWithItsReason(t *testing.T) {
+	SetLogger(&mockLogger{})
+	key, priv := newTestSigningKey(t)
+	token := func(mutate func(jwt.MapClaims)) string { return mintTestToken(t, priv, key.KID, mutate) }
+	withMode := func(mode schemas.MCPAuthMode, sub string) func(jwt.MapClaims) {
+		return func(c jwt.MapClaims) {
+			c["bf_mode"] = string(mode)
+			c["sub"] = sub
+		}
+	}
+	activeVK := &configtables.TableVirtualKey{ID: "vk-row-1", Value: *schemas.NewSecretVar("sk-bf-active"), IsActive: new(true)}
+
+	for _, tc := range []struct {
+		name        string
+		mode        configtables.MCPServerAuthMode
+		enforce     bool
+		store       *mockOAuth2Store
+		settings    func(*configstore.ClientConfig) // applied to the client settings before the handler is built
+		setup       func(h *MCPServerHandler, ctx *fasthttp.RequestCtx)
+		wantReason  schemas.AuthenticationRefusalReason
+		wantMessage string // exact message; "" when only wantContains is checked
+		wantContain string
+		wantErrorIs error
+	}{
+		{
+			name: "an OAuth token with a header virtual key conflicts",
+			mode: configtables.MCPServerAuthModeBoth,
+			setup: func(_ *MCPServerHandler, ctx *fasthttp.RequestCtx) {
+				ctx.Request.Header.Set("Authorization", "Bearer "+token(withMode(schemas.MCPAuthModeUser, "user-1")))
+				ctx.Request.Header.Set("x-bf-vk", "sk-bf-header")
+			},
+			wantReason:  schemas.AuthenticationRefusalConflictingCredentials,
+			wantMessage: "conflicting credentials: an OAuth token and a virtual key header were both provided; send only the OAuth token",
+		},
+		{
+			name:  "a signing key that cannot be loaded makes authentication unavailable",
+			mode:  configtables.MCPServerAuthModeBoth,
+			store: &mockOAuth2Store{signingErr: assert.AnError},
+			setup: func(_ *MCPServerHandler, ctx *fasthttp.RequestCtx) {
+				ctx.Request.Header.Set("Authorization", "Bearer "+token(withMode(schemas.MCPAuthModeUser, "user-1")))
+			},
+			wantReason:  schemas.AuthenticationRefusalAuthenticationUnavailable,
+			wantMessage: "signing key unavailable",
+		},
+		{
+			name:  "a signing key that cannot verify makes authentication unavailable",
+			mode:  configtables.MCPServerAuthModeBoth,
+			store: &mockOAuth2Store{signingKey: &configtables.OAuth2SigningKey{KID: key.KID, PublicKeyPEM: "not a pem: authentication refusal test"}},
+			setup: func(_ *MCPServerHandler, ctx *fasthttp.RequestCtx) {
+				ctx.Request.Header.Set("Authorization", "Bearer "+token(withMode(schemas.MCPAuthModeUser, "user-1")))
+			},
+			wantReason:  schemas.AuthenticationRefusalAuthenticationUnavailable,
+			wantContain: "invalid signing key",
+		},
+		{
+			name: "a token that fails verification is invalid",
+			mode: configtables.MCPServerAuthModeBoth,
+			setup: func(_ *MCPServerHandler, ctx *fasthttp.RequestCtx) {
+				ctx.Request.Header.Set("Authorization", "Bearer "+mintTestToken(t, priv, "other-kid", withMode(schemas.MCPAuthModeUser, "user-1")))
+			},
+			wantReason:  schemas.AuthenticationRefusalTokenInvalid,
+			wantContain: "unknown key id",
+			wantErrorIs: errOAuth2TokenRejected,
+		},
+		{
+			name: "a token the validator refuses is invalid",
+			mode: configtables.MCPServerAuthModeOAuth,
+			setup: func(h *MCPServerHandler, ctx *fasthttp.RequestCtx) {
+				h.SetTokenValidator(func(context.Context, MCPTokenClaims) error { return assert.AnError })
+				ctx.Request.Header.Set("Authorization", "Bearer "+token(withMode(schemas.MCPAuthModeUser, "user-1")))
+			},
+			wantReason:  schemas.AuthenticationRefusalTokenInvalid,
+			wantErrorIs: assert.AnError,
+		},
+		{
+			name: "a session user other than the token's user conflicts",
+			mode: configtables.MCPServerAuthModeBoth,
+			setup: func(_ *MCPServerHandler, ctx *fasthttp.RequestCtx) {
+				ctx.Request.Header.Set("Authorization", "Bearer "+token(withMode(schemas.MCPAuthModeUser, "user-1")))
+				ctx.SetUserValue(schemas.BifrostContextKeyUserID, "someone-else")
+			},
+			wantReason:  schemas.AuthenticationRefusalConflictingCredentials,
+			wantMessage: "session user does not match the authenticated token",
+		},
+		{
+			name: "a user that cannot be checked makes authentication unavailable",
+			mode: configtables.MCPServerAuthModeBoth,
+			setup: func(h *MCPServerHandler, ctx *fasthttp.RequestCtx) {
+				h.identityResolver = &fakeResolver{userActiveErr: assert.AnError}
+				ctx.Request.Header.Set("Authorization", "Bearer "+token(withMode(schemas.MCPAuthModeUser, "user-1")))
+			},
+			wantReason:  schemas.AuthenticationRefusalAuthenticationUnavailable,
+			wantMessage: "failed to verify user: " + assert.AnError.Error(),
+			wantErrorIs: assert.AnError,
+		},
+		{
+			name: "a deactivated user is inactive",
+			mode: configtables.MCPServerAuthModeBoth,
+			setup: func(h *MCPServerHandler, ctx *fasthttp.RequestCtx) {
+				h.identityResolver = &fakeResolver{userInactive: true}
+				ctx.Request.Header.Set("Authorization", "Bearer "+token(withMode(schemas.MCPAuthModeUser, "user-1")))
+			},
+			wantReason:  schemas.AuthenticationRefusalUserInactive,
+			wantMessage: "user is no longer active",
+		},
+		{
+			name:    "a session token under enforcement is not accepted",
+			mode:    configtables.MCPServerAuthModeBoth,
+			enforce: true,
+			setup: func(_ *MCPServerHandler, ctx *fasthttp.RequestCtx) {
+				ctx.Request.Header.Set("Authorization", "Bearer "+token(withMode(schemas.MCPAuthModeSession, "session-1")))
+			},
+			wantReason:  schemas.AuthenticationRefusalCredentialNotAccepted,
+			wantMessage: "authentication required; session-mode tokens are not accepted when authentication is enforced - re-authenticate with a virtual key or user identity",
+		},
+		{
+			name:     "a virtual-key token once virtual-key identity is disabled is not accepted",
+			mode:     configtables.MCPServerAuthModeBoth,
+			settings: func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.DisableVKIdentity = true },
+			setup: func(h *MCPServerHandler, ctx *fasthttp.RequestCtx) {
+				h.identityResolver = &fakeResolver{userModeAvailable: true}
+				ctx.Request.Header.Set("Authorization", "Bearer "+token(withMode(schemas.MCPAuthModeVK, "vk-row-1")))
+			},
+			wantReason:  schemas.AuthenticationRefusalCredentialNotAccepted,
+			wantMessage: "virtual-key identity is no longer accepted; re-authenticate",
+		},
+		{
+			name: "a virtual-key token whose key is gone is invalid",
+			mode: configtables.MCPServerAuthModeBoth,
+			setup: func(_ *MCPServerHandler, ctx *fasthttp.RequestCtx) {
+				ctx.Request.Header.Set("Authorization", "Bearer "+token(withMode(schemas.MCPAuthModeVK, "missing-vk")))
+			},
+			wantReason: schemas.AuthenticationRefusalCredentialInvalid,
+		},
+		{
+			name: "a token naming an unknown mode is invalid",
+			mode: configtables.MCPServerAuthModeBoth,
+			setup: func(_ *MCPServerHandler, ctx *fasthttp.RequestCtx) {
+				ctx.Request.Header.Set("Authorization", "Bearer "+token(withMode("unknown-mode", "user-1")))
+			},
+			wantReason:  schemas.AuthenticationRefusalTokenInvalid,
+			wantMessage: `unknown bf_mode "unknown-mode" in JWT`,
+		},
+		{
+			name: "a user token without a subject is invalid",
+			mode: configtables.MCPServerAuthModeBoth,
+			setup: func(_ *MCPServerHandler, ctx *fasthttp.RequestCtx) {
+				ctx.Request.Header.Set("Authorization", "Bearer "+token(withMode(schemas.MCPAuthModeUser, "")))
+			},
+			wantReason:  schemas.AuthenticationRefusalTokenInvalid,
+			wantMessage: "JWT missing sub claim",
+		},
+		{
+			name: "header credentials in oauth mode are not accepted",
+			mode: configtables.MCPServerAuthModeOAuth,
+			setup: func(_ *MCPServerHandler, ctx *fasthttp.RequestCtx) {
+				ctx.Request.Header.Set("x-bf-vk", "sk-bf-active")
+			},
+			wantReason:  schemas.AuthenticationRefusalCredentialNotAccepted,
+			wantMessage: "this server requires OAuth JWT authentication; header credentials are not accepted in oauth mode",
+		},
+		{
+			name:        "nothing presented in oauth mode requires a credential",
+			mode:        configtables.MCPServerAuthModeOAuth,
+			enforce:     true,
+			wantReason:  schemas.AuthenticationRefusalCredentialRequired,
+			wantMessage: "this server requires OAuth JWT authentication; header credentials are not accepted in oauth mode",
+		},
+		{
+			name:        "nothing presented under enforcement requires a credential",
+			mode:        configtables.MCPServerAuthModeHeaders,
+			enforce:     true,
+			wantReason:  schemas.AuthenticationRefusalCredentialRequired,
+			wantMessage: "virtual key required to access mcp server; set one of x-bf-vk, Authorization: Bearer <vk>, x-api-key, or x-goog-api-key in your MCP client config",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := tc.store
+			if store == nil {
+				store = &mockOAuth2Store{signingKey: key}
+			}
+			cfg := newTestOAuth2Config(t, store, tc.mode, tc.enforce)
+			if tc.settings != nil {
+				libtest.SaveClientSettings(t, cfg, tc.settings)
+			}
+			cfg.LiveStore = liveKeys(t, cfg, activeVK)
+			h := newTestMCPHandler(cfg)
+			ctx, bifrostCtx := newRequestCtx()
+			if tc.setup != nil {
+				tc.setup(h, ctx)
+			}
+
+			err := h.authenticate(ctx, bifrostCtx)
+			require.Error(t, err)
+			assert.Equal(t, tc.wantReason, refusalReason(ctx))
+			if tc.wantMessage != "" {
+				assert.Equal(t, tc.wantMessage, err.Error())
+			}
+			if tc.wantContain != "" {
+				assert.Contains(t, err.Error(), tc.wantContain)
+			}
+			if tc.wantErrorIs != nil {
+				assert.ErrorIs(t, err, tc.wantErrorIs)
+			}
+		})
+	}
+
+	t.Run("accepted credentials leave no reason", func(t *testing.T) {
+		for name, setup := range map[string]func(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext){
+			"user token": func(ctx *fasthttp.RequestCtx, _ *schemas.BifrostContext) {
+				ctx.Request.Header.Set("Authorization", "Bearer "+token(withMode(schemas.MCPAuthModeUser, "user-1")))
+			},
+			"virtual-key token": func(ctx *fasthttp.RequestCtx, _ *schemas.BifrostContext) {
+				ctx.Request.Header.Set("Authorization", "Bearer "+token(withMode(schemas.MCPAuthModeVK, "vk-row-1")))
+			},
+			"header virtual key": func(ctx *fasthttp.RequestCtx, _ *schemas.BifrostContext) {
+				ctx.Request.Header.Set("x-bf-vk", "sk-bf-anything")
+			},
+			"upstream-stamped user": func(_ *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext) {
+				bifrostCtx.SetValue(schemas.BifrostContextKeyUserID, "user-1")
+			},
+		} {
+			cfg := newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeBoth, true)
+			cfg.LiveStore = liveKeys(t, cfg, activeVK)
+			h := newTestMCPHandler(cfg)
+			ctx, bifrostCtx := newRequestCtx()
+			setup(ctx, bifrostCtx)
+			require.NoError(t, h.authenticate(ctx, bifrostCtx), name)
+			assert.Empty(t, refusalReason(ctx), name)
+		}
+	})
+}
+
+// TestAdmit_TagsGovernanceCredentialRefusals checks the governance refusals that are about the
+// request's credential are tagged for the refusal observer, and every other refusal is not.
+func TestAdmit_TagsGovernanceCredentialRefusals(t *testing.T) {
+	SetLogger(&mockLogger{})
+	key, _ := newTestSigningKey(t)
+	for _, tc := range []struct {
+		name       string
+		status     int
+		errorType  *string
+		wantReason schemas.AuthenticationRefusalReason
+	}{
+		{"401 virtual_key_required requires a credential", fasthttp.StatusUnauthorized, new("virtual_key_required"), schemas.AuthenticationRefusalCredentialRequired},
+		{"401 access_not_found is an invalid credential", fasthttp.StatusUnauthorized, new("access_not_found"), schemas.AuthenticationRefusalCredentialInvalid},
+		{"401 of another type is not tagged", fasthttp.StatusUnauthorized, new("access_blocked"), ""},
+		{"401 without a type is not tagged", fasthttp.StatusUnauthorized, nil, ""},
+		{"403 access_not_found is not tagged", fasthttp.StatusForbidden, new("access_not_found"), ""},
+		{"403 virtual_key_required is not tagged", fasthttp.StatusForbidden, new("virtual_key_required"), ""},
+		{"429 is not tagged", fasthttp.StatusTooManyRequests, new("rate_limited"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestMCPHandler(newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeHeaders, false))
+			h.admitter = &fakeAdmitter{refusal: &schemas.BifrostError{
+				Type:       tc.errorType,
+				StatusCode: new(tc.status),
+				Error:      &schemas.ErrorField{Message: "refused by governance"},
+			}}
+			ctx, bifrostCtx := newRequestCtx()
+			refusal := h.admit(ctx, bifrostCtx)
+			require.NotNil(t, refusal)
+			assert.Equal(t, tc.status, refusal.status)
+			assert.Equal(t, "refused by governance", refusal.message)
+			assert.Equal(t, tc.wantReason, refusalReason(ctx))
+		})
+	}
+
+	t.Run("a slug the caller is not granted is not tagged", func(t *testing.T) {
+		h := newTestMCPHandler(newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeHeaders, false))
+		h.admitter = &fakeAdmitter{}
+		ctx, bifrostCtx := newRequestCtx()
+		ctx.SetUserValue("slug", "not-granted")
+		refusal := h.admit(ctx, bifrostCtx)
+		require.NotNil(t, refusal)
+		assert.Equal(t, fasthttp.StatusForbidden, refusal.status)
+		assert.Empty(t, refusalReason(ctx))
+	})
+}

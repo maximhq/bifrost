@@ -58,15 +58,19 @@ export function getMCPLogPresentation(log: MCPToolLogEntry, t?: TFunction<"obser
 	return { policy, approved, label, description, inspectionDuration, observedDuration, durationLabel };
 }
 
-// The error card's message and Details text for a failed entry. The inner error goes under Details
-// only when it says something the message does not; extra_fields is never shown.
-export function getMCPLogError(errorDetails: BifrostError): { message?: string; details?: string } {
+// The error card's message, Details text, status code and error type for a failed entry. The inner
+// error goes under Details only when it says something the message does not; extra_fields is never shown.
+export function getMCPLogError(errorDetails: BifrostError): { message?: string; details?: string; code?: string; type?: string } {
+	const tags = {
+		...(errorDetails.status_code != null ? { code: String(errorDetails.status_code) } : {}),
+		...(errorDetails.type ? { type: errorDetails.type } : {}),
+	};
 	const message = errorDetails.error?.message || undefined;
 	const inner = errorDetails.error?.error;
-	if (inner == null || inner === "") return message ? { message } : {};
-	if (typeof inner !== "string") return { ...(message ? { message } : {}), details: JSON.stringify(inner, null, 2) };
-	if (!message) return { message: inner };
-	return inner.trim() === message.trim() ? { message } : { message, details: inner };
+	if (inner == null || inner === "") return message ? { message, ...tags } : tags;
+	if (typeof inner !== "string") return { ...(message ? { message } : {}), details: JSON.stringify(inner, null, 2), ...tags };
+	if (!message) return { message: inner, ...tags };
+	return inner.trim() === message.trim() ? { message, ...tags } : { message, details: inner, ...tags };
 }
 
 // Bifrost's own wrapping around a tool failure (core/mcp/toolmanager.go): the sheet already names

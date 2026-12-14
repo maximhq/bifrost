@@ -922,6 +922,7 @@ export function MCPLogDetailView({
 								messageAfter={errorText?.textAfter}
 								copyText={errorCard.message}
 								details={errorCard.details}
+								badges={[errorCard.code, errorCard.type]}
 								testId="mcplogdetails-error"
 							/>
 						)}
