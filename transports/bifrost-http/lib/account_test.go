@@ -1,6 +1,7 @@
 package lib
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
 
@@ -31,7 +33,7 @@ func enabledGlobalProxy() *configstoreTables.GlobalProxyConfig {
 func TestGetConfigForProvider_InheritsGlobalProxy(t *testing.T) {
 	ownProxy := &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://own-proxy:8080")}
 	store := withProviders(t, &Config{
-		ProxyConfig: enabledGlobalProxy(),
+		boot: &bootConfig{proxy: enabledGlobalProxy()},
 	}, map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.Vertex: {},
 		schemas.Azure:  {ProxyConfig: &schemas.ProxyConfig{Type: schemas.NoProxy}},
@@ -190,7 +192,7 @@ func TestGetConfigForProvider_InheritedSkipTLSVerifyDoesNotLeak(t *testing.T) {
 	global.SkipTLSVerify = true
 	stored := schemas.DefaultNetworkConfig
 	store := withProviders(t, &Config{
-		ProxyConfig: global,
+		boot: &bootConfig{proxy: global},
 	}, map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.Vertex: {NetworkConfig: &stored},
 	}, nil)
@@ -210,14 +212,21 @@ func TestGetConfigForProvider_InheritedSkipTLSVerifyDoesNotLeak(t *testing.T) {
 	}
 }
 
-func TestSetGlobalProxyConfig_StoresWithoutClient(t *testing.T) {
-	store := withProviders(t, &Config{}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Vertex: {}}, nil)
+// TestReloadGlobalProxyWithoutClientReadsTheRecord checks that re-reading the global proxy record
+// and rebuilding the providers that inherit it works before the core client exists, and that the
+// accessor then returns the stored proxy.
+func TestReloadGlobalProxyWithoutClientReadsTheRecord(t *testing.T) {
+	store := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Vertex: {}}, nil)
 	global := enabledGlobalProxy()
-	if err := store.SetGlobalProxyConfig(global); err != nil {
-		t.Fatalf("SetGlobalProxyConfig: %v", err)
+	require.NoError(t, store.ConfigStore.UpdateProxyConfig(context.Background(), global))
+	if err := store.RefreshGlobalProxySettings(context.Background()); err != nil {
+		t.Fatalf("RefreshGlobalProxySettings: %v", err)
 	}
-	if store.GetGlobalProxyConfig() != global {
-		t.Error("the global proxy must be stored")
+	if err := store.RebuildProxyInheritingProviders(); err != nil {
+		t.Fatalf("RebuildProxyInheritingProviders: %v", err)
+	}
+	if got := store.GlobalProxyConfig(); got == nil || got.URL != global.URL || got.NoProxy != global.NoProxy {
+		t.Errorf("the stored global proxy must be read, got %+v", got)
 	}
 }
 
@@ -291,7 +300,7 @@ func TestGetConfigForProvider_ProxySourceMatrix(t *testing.T) {
 						t.Setenv(name, value)
 					}
 					store := withProviders(t, &Config{
-						ProxyConfig: global.config(),
+						boot: &bootConfig{proxy: global.config()},
 					}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Vertex: {ProxyConfig: own.config}}, nil)
 					config, err := NewBaseAccount(store).GetConfigForProvider(schemas.Vertex)
 					if err != nil {
@@ -305,11 +314,11 @@ func TestGetConfigForProvider_ProxySourceMatrix(t *testing.T) {
 							t.Errorf("proxy = %+v, want the provider's own proxy", got)
 						}
 					case global.inherits:
-						if got == nil || got.Type != global.wantType || got.URL.GetValue() != store.ProxyConfig.URL {
+						if got == nil || got.Type != global.wantType || got.URL.GetValue() != store.GlobalProxyConfig().URL {
 							t.Fatalf("proxy = %+v, want the inherited global %s proxy", got, global.wantType)
 						}
-						if got.NoProxy != store.ProxyConfig.NoProxy {
-							t.Errorf("no_proxy = %q, want the global list %q", got.NoProxy, store.ProxyConfig.NoProxy)
+						if got.NoProxy != store.GlobalProxyConfig().NoProxy {
+							t.Errorf("no_proxy = %q, want the global list %q", got.NoProxy, store.GlobalProxyConfig().NoProxy)
 						}
 					default:
 						if got != own.config {
@@ -381,7 +390,7 @@ func TestGetConfigForProvider_UnreadableGlobalProxyFailsClosed(t *testing.T) {
 				global.Type = network.GlobalProxyTypeSOCKS5
 			}
 			store := withProviders(t, &Config{
-				ProxyConfig: global,
+				boot: &bootConfig{proxy: global},
 			}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Vertex: {}}, nil)
 			config, err := NewBaseAccount(store).GetConfigForProvider(schemas.Vertex)
 			if err == nil {

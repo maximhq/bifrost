@@ -53,6 +53,7 @@ type TableClientConfig struct {
 	AllowedOriginsJSON                      string                         `gorm:"type:text" json:"-"` // JSON serialized []string
 	AllowedHeadersJSON                      string                         `gorm:"type:text" json:"-"` // JSON serialized []string
 	HeaderFilterConfigJSON                  string                         `gorm:"type:text" json:"-"` // JSON serialized GlobalHeaderFilterConfig
+	ObjectStorageTagsJSON                   string                         `gorm:"type:text" json:"-"` // JSON serialized ObjectStorageTags; empty means default tags
 	MetadataJSON                            string                         `gorm:"type:text" json:"-"` // JSON serialized map[string]any for UI/admin preferences (e.g. onboarding_dismissed). Bypasses config.json sync.
 	InitialPoolSize                         int                            `gorm:"default:300" json:"initial_pool_size"`
 	EnableLogging                           *bool                          `gorm:"default:true" json:"enable_logging"`
@@ -65,6 +66,7 @@ type TableClientConfig struct {
 	EnforceGovernanceHeader                 bool                           `gorm:"" json:"enforce_governance_header"`
 	EnforceSCIMAuth                         bool                           `gorm:"default:false" json:"enforce_scim_auth"`
 	DualCredentialConflictBehavior          DualCredentialConflictBehavior `gorm:"column:dual_credential_conflict_behavior;type:varchar(20);not null;default:'prefer_idp'" json:"dual_credential_conflict_behavior"`
+	SafeguardsClassifier                    *schemas.SafeguardsClassifier  `gorm:"column:safeguards_classifier;type:text;serializer:json" json:"safeguards_classifier"`
 	ExtraFieldsPlacement                    ExtraFieldsPlacement           `gorm:"column:extra_fields_placement;type:varchar(20);not null;default:'body'" json:"extra_fields_placement"`
 	EntityAccessProfileMode                 EntityAccessProfileMode        `gorm:"column:entity_access_profile_mode;type:varchar(20);not null;default:'union'" json:"entity_access_profile_mode"`
 	MaxRequestBodySizeMB                    int                            `gorm:"default:100" json:"max_request_body_size_mb"`
@@ -156,6 +158,7 @@ type TableClientConfig struct {
 	HiddenRequestTypes []string                  `gorm:"-" json:"hidden_request_types,omitempty"`
 	WhitelistedRoutes  []string                  `gorm:"-" json:"whitelisted_routes,omitempty"`
 	HeaderFilterConfig *GlobalHeaderFilterConfig `gorm:"-" json:"header_filter_config,omitempty"`
+	ObjectStorageTags  ObjectStorageTags         `gorm:"-" json:"object_storage_tags,omitempty"`
 	Metadata           map[string]any            `gorm:"-" json:"metadata,omitempty"`
 	OAuth2ServerConfig *OAuth2ServerConfig       `gorm:"-" json:"oauth2_server_config,omitempty"`
 	WebhookConfig      *WebhookConfig            `gorm:"-" json:"webhook_config,omitempty"`
@@ -281,6 +284,16 @@ func (cc *TableClientConfig) BeforeSave(tx *gorm.DB) error {
 		cc.HeaderFilterConfigJSON = ""
 	}
 
+	if cc.ObjectStorageTags != nil {
+		data, err := cc.ObjectStorageTags.StorageJSON()
+		if err != nil {
+			return err
+		}
+		cc.ObjectStorageTagsJSON = data
+	} else {
+		cc.ObjectStorageTagsJSON = ""
+	}
+
 	// Metadata is preserved when nil — callers that DELETE+CREATE through
 	// UpdateClientConfig must carry MetadataJSON forward explicitly, since the
 	// API ClientConfig does not expose Metadata. A nil Metadata here means
@@ -401,6 +414,14 @@ func (cc *TableClientConfig) AfterFind(tx *gorm.DB) error {
 			return err
 		}
 		cc.HeaderFilterConfig = &headerFilterConfig
+	}
+
+	if cc.ObjectStorageTagsJSON != "" {
+		var objectStorageTags ObjectStorageTags
+		if err := json.Unmarshal([]byte(cc.ObjectStorageTagsJSON), &objectStorageTags); err != nil {
+			return err
+		}
+		cc.ObjectStorageTags = objectStorageTags
 	}
 
 	if cc.MetadataJSON != "" {

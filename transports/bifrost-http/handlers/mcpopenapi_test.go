@@ -58,6 +58,7 @@ type openAPIRecordingManager struct {
 	refreshed   []string
 	reconnected []*schemas.MCPClientConfig
 	updateErr   error // when set, UpdateMCPClient fails with it and records nothing
+	addErr      error // when set, AddMCPClient records the client and fails with it
 }
 
 func (m *openAPIRecordingManager) UpdateMCPClientCredentials(_ context.Context, _ string, c *schemas.MCPClientConfig, _ ...livestore.RefreshOption) error {
@@ -80,9 +81,13 @@ func (m *openAPIRecordingManager) RefreshMCPClientTools(_ context.Context, id st
 	return 0, nil
 }
 
-// AddMCPClient records the client and loads its row, as the server does once the runtime has it.
+// AddMCPClient records the client and loads its row, as the server does once the runtime has
+// it, or fails with addErr when set.
 func (m *openAPIRecordingManager) AddMCPClient(ctx context.Context, c *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	m.added = append(m.added, c)
+	if m.addErr != nil {
+		return m.addErr
+	}
 	return m.loadRow(ctx, c.ID)
 }
 
@@ -112,11 +117,7 @@ func (m *openAPIRecordingManager) VerifyHeadersConnection(_ context.Context, c *
 func newOpenAPITestHandler(t *testing.T) (*MCPHandler, *openAPIRecordingManager) {
 	t.Helper()
 	SetLogger(&mockLogger{})
-	store := libtest.FromStore(t, &lib.Config{
-		ConfigStore:  newRealOAuth2Store(t),
-		ClientConfig: &configstore.ClientConfig{},
-		MCPConfig:    &schemas.MCPConfig{},
-	})
+	store := libtest.FromStore(t, libtest.WithSettings(t, &lib.Config{ConfigStore: newRealOAuth2Store(t), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}))
 	store.OAuthProvider = newTestOAuthProvider(t, store.ConfigStore, &mockLogger{})
 	store.MCPHeadersProvider = newTestHeadersProvider(t, store.ConfigStore, &mockLogger{})
 	store.MCPPerUserDiscoveryStore = newTestPerUserDiscovery(t, store.ConfigStore, &mockLogger{})
@@ -134,7 +135,7 @@ func loadMCPClient(t *testing.T, h *MCPHandler, id string) {
 // storeMCPClient writes client as a new row and loads it into the handler's live store.
 func storeMCPClient(t *testing.T, h *MCPHandler, client *schemas.MCPClientConfig) {
 	t.Helper()
-	require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(context.Background(), client))
+	require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(context.Background(), client, nil))
 	loadMCPClient(t, h, client.ID)
 }
 
@@ -334,7 +335,7 @@ func TestOpenAPISpec_ConfiguredMaxSpecSize(t *testing.T) {
 		"openapi_config":   map[string]any{"spec": padded},
 	})
 
-	h.store.ClientConfig.MCPOpenAPIMaxSpecMB = 1
+	libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.MCPOpenAPIMaxSpecMB = 1 })
 	status, body := doMCPRequest(t, h.previewOpenAPISpec, fasthttp.MethodPost, string(preview), "", false)
 	assert.Equal(t, fasthttp.StatusRequestEntityTooLarge, status, body)
 	assert.Contains(t, body, fmt.Sprintf("exceeds %d bytes", 1<<20))
@@ -342,7 +343,7 @@ func TestOpenAPISpec_ConfiguredMaxSpecSize(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusRequestEntityTooLarge, status, body)
 	assert.Empty(t, mgr.added)
 
-	h.store.ClientConfig.MCPOpenAPIMaxSpecMB = 0
+	libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.MCPOpenAPIMaxSpecMB = 0 })
 	status, body = doMCPRequest(t, h.previewOpenAPISpec, fasthttp.MethodPost, string(preview), "", false)
 	assert.Equal(t, fasthttp.StatusOK, status, body)
 	status, body = doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(create), "", false)

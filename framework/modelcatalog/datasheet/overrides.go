@@ -509,6 +509,8 @@ func patchPricing(pricing configstoreTables.TableModelPricing, override Options)
 		{dst: &patched.OutputCostPerStandardSpeechAudioTokenVoiceLive, src: override.OutputCostPerStandardSpeechAudioTokenVoiceLive},
 		{dst: &patched.InputCostPerCustomSpeechAudioTokenVoiceLive, src: override.InputCostPerCustomSpeechAudioTokenVoiceLive},
 		{dst: &patched.OutputCostPerCustomSpeechAudioTokenVoiceLive, src: override.OutputCostPerCustomSpeechAudioTokenVoiceLive},
+		{dst: &patched.OutputCostPerAvatarSecond, src: override.OutputCostPerAvatarSecond},
+		{dst: &patched.OutputCostPerCustomAvatarSecond, src: override.OutputCostPerCustomAvatarSecond},
 		{dst: &patched.InputCostPerCharacter, src: override.InputCostPerCharacter},
 		{dst: &patched.InputCostPerTokenAbove128kTokens, src: override.InputCostPerTokenAbove128kTokens},
 		{dst: &patched.InputCostPerImageAbove128kTokens, src: override.InputCostPerImageAbove128kTokens},

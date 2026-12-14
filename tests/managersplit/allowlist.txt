@@ -18,7 +18,5 @@ managerwrite	server	BifrostHTTPServer.OnKeyUpdated via ConfigStore.UpdateStatus	
 managerwrite	server	BifrostHTTPServer.RefreshLiveModelsForAllKeys via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.RefreshLiveModelsForKey via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.ReloadProvider via ConfigStore.UpdateStatus	state: the key status a model listing records
-managerwrite	server	BifrostHTTPServer.RemoveProvider via Config.RemoveProvider	queued: the provider delete moves into the provider handler; the manager keeps the runtime and memory removal
-managerwrite	server	BifrostHTTPServer.UpdateAuthConfig via ConfigStore.UpdateAuthConfig	queued: the config handler writes and reads back; the manager applies
 managerwrite	server	BifrostHTTPServer.UpdateSyncConfig via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.UpsertModelPricingAttributes via ConfigStore.UpsertModelPricingAttributes	queued: the handler runs the transaction; the manager reloads pricing

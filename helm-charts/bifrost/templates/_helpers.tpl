@@ -388,6 +388,8 @@ false
 {{- if .provider }}{{- $_ := set $warp "provider" .provider }}{{- end }}
 {{- if .model }}{{- $_ := set $warp "model" .model }}{{- end }}
 {{- if .apiKeyId }}{{- $_ := set $warp "api_key_id" .apiKeyId }}{{- end }}
+{{- /* An empty string clears the stored key, so render it whenever set. */ -}}
+{{- if hasKey . "virtualKeyId" }}{{- $_ := set $warp "virtual_key_id" .virtualKeyId }}{{- end }}
 {{- if hasKey . "additionalModels" }}
 {{- $models := list }}
 {{- range .additionalModels }}
@@ -477,6 +479,9 @@ false
 {{- end }}
 {{- if hasKey .Values.bifrost.client "retainContentInObjectStorage" }}
 {{- $_ := set $client "retain_content_in_object_storage" .Values.bifrost.client.retainContentInObjectStorage }}
+{{- end }}
+{{- if hasKey .Values.bifrost.client "objectStorageTags" }}
+{{- $_ := set $client "object_storage_tags" .Values.bifrost.client.objectStorageTags }}
 {{- end }}
 {{- if hasKey .Values.bifrost.client "allowPerRequestContentStorageOverride" }}
 {{- $_ := set $client "allow_per_request_content_storage_override" .Values.bifrost.client.allowPerRequestContentStorageOverride }}
@@ -865,6 +870,7 @@ false
 {{- if .provider_configs }}{{- $_ := set $vk "provider_configs" .provider_configs }}{{- end }}
 {{- if .mcp_configs }}{{- $_ := set $vk "mcp_configs" .mcp_configs }}{{- end }}
 {{- /* Rendered as declared; [] must survive so the key hash records an explicit empty list. */ -}}
+{{- if hasKey . "relay_configs" }}{{- $_ := set $vk "relay_configs" (default (list) .relay_configs) }}{{- end }}
 {{- if hasKey . "relay_grants" }}{{- $_ := set $vk "relay_grants" (default (list) .relay_grants) }}{{- end }}
 {{- $vks = append $vks $vk }}
 {{- end }}
@@ -873,8 +879,12 @@ false
 {{- if hasKey .Values.bifrost.governance "projects" }}
 {{- $_ := set $governance "projects" (default (list) .Values.bifrost.governance.projects) }}
 {{- end }}
+{{- /* Deprecated and ignored: rendered so the gateway warns that it drops them and names the migration command. */}}
 {{- if .Values.bifrost.governance.routingRules }}
 {{- $_ := set $governance "routing_rules" .Values.bifrost.governance.routingRules }}
+{{- end }}
+{{- if .Values.bifrost.governance.complexityAnalyzerConfig }}
+{{- $_ := set $governance "complexity_analyzer_config" .Values.bifrost.governance.complexityAnalyzerConfig }}
 {{- end }}
 {{- if .Values.bifrost.governance.modelConfigs }}
 {{- $_ := set $governance "model_configs" .Values.bifrost.governance.modelConfigs }}
@@ -884,9 +894,6 @@ false
 {{- end }}
 {{- if .Values.bifrost.governance.pricingOverrides }}
 {{- $_ := set $governance "pricing_overrides" .Values.bifrost.governance.pricingOverrides }}
-{{- end }}
-{{- if .Values.bifrost.governance.complexityAnalyzerConfig }}
-{{- $_ := set $governance "complexity_analyzer_config" .Values.bifrost.governance.complexityAnalyzerConfig }}
 {{- end }}
 {{- if .Values.bifrost.governance.authConfig }}
 {{- $authConfig := dict }}
@@ -1402,6 +1409,9 @@ false
 {{- if and .Values.storage.logsStore.objectStorage .Values.storage.logsStore.objectStorage.enabled }}
 {{- $os := .Values.storage.logsStore.objectStorage }}
 {{- $osConfig := dict "type" $os.type "bucket" $os.bucket }}
+{{- if $os.id }}
+{{- $_ := set $osConfig "id" $os.id }}
+{{- end }}
 {{- if $os.prefix }}
 {{- $_ := set $osConfig "prefix" $os.prefix }}
 {{- end }}
@@ -1471,6 +1481,14 @@ false
 {{- end }}
 {{- end }}
 {{- $_ := set (index $config "logs_store") "object_storage" $osConfig }}
+{{- if .Values.storage.logsStore.objectStoragePeers }}
+{{- if not $os.id }}
+{{- fail "ERROR: storage.logsStore.objectStorage.id is required when storage.logsStore.objectStoragePeers is set, so log rows can name the store that holds their payload." }}
+{{- end }}
+{{- $_ := set (index $config "logs_store") "object_storage_peers" .Values.storage.logsStore.objectStoragePeers }}
+{{- end }}
+{{- else if .Values.storage.logsStore.objectStoragePeers }}
+{{- fail "ERROR: storage.logsStore.objectStoragePeers requires storage.logsStore.objectStorage.enabled: true with an id." }}
 {{- end }}
 {{- if .Values.storage.logsStore.objectStorageExcludeFields }}
 {{- $_ := set (index $config "logs_store") "object_storage_exclude_fields" .Values.storage.logsStore.objectStorageExcludeFields }}
@@ -1819,6 +1837,9 @@ false
 {{- end }}
 {{- if $client.endpointSlug }}
 {{- $_ := set $cc "endpoint_slug" $client.endpointSlug }}
+{{- end }}
+{{- with $client.description }}
+{{- $_ := set $cc "description" . }}
 {{- end }}
 {{- /* Map tlsConfig -> tls_config (only for http/sse/websocket connection types) */ -}}
 {{- if and $client.tlsConfig (or (eq $client.connectionType "http") (eq $client.connectionType "sse") (eq $client.connectionType "websocket")) }}

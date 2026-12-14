@@ -123,7 +123,7 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 				pluginCustomLabels = extraConfig.CustomLabels
 			}
 		}
-		telConfig.CustomLabels = mergeCustomLabels(bifrostConfig.ClientConfig.PrometheusLabels, pluginCustomLabels)
+		telConfig.CustomLabels = mergeCustomLabels(bifrostConfig.ClientSettings().PrometheusLabels, pluginCustomLabels)
 		return telemetry.Init(telConfig, bifrostConfig.ModelCatalog, logger)
 
 	case prompts.PluginName:
@@ -135,7 +135,7 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 			return nil, fmt.Errorf("failed to marshal logging plugin config: %w", err)
 		}
 		return logging.Init(ctx, loggingConfig, logger, bifrostConfig.LogsStore,
-			bifrostConfig.ConfigStore, bifrostConfig.ModelCatalog, bifrostConfig.MCPCatalog)
+			bifrostConfig.ConfigStore, bifrostConfig.LiveStore, bifrostConfig.ModelCatalog, bifrostConfig.MCPCatalog)
 
 	case governance.PluginName:
 		governanceConfig, err := MarshalPluginConfig[governance.Config](pluginConfig)
@@ -168,7 +168,7 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 		// configuration.
 		routingConfig.Sessions = bifrostConfig.SharedTables.Sessions
 		routingConfig.Warm = bifrostConfig.SharedTables.Warm
-		// Routing rules read the virtual key and its live budget/rate-limit usage, so the
+		// Model router conditions read the virtual key and its live budget/rate-limit usage, so the
 		// governance plugin must already be registered when this runs.
 		governancePlugin, err := lib.FindPluginAs[governance.BaseGovernancePlugin](bifrostConfig, governancePluginNameFromContext(ctx))
 		if err != nil {
@@ -282,12 +282,8 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	s.Config.SetPluginOrderInfo(prompts.PluginName, builtinPlacement, schemas.Ptr(2))
 
 	// 3. Logging (if enabled)
-	if (s.Config.ClientConfig.EnableLogging == nil || *s.Config.ClientConfig.EnableLogging) && s.Config.LogsStore != nil {
-		config := &logging.Config{
-			DisableContentLogging:        &s.Config.ClientConfig.DisableContentLogging,
-			RetainContentInObjectStorage: &s.Config.ClientConfig.RetainContentInObjectStorage,
-			LoggingHeaders:               &s.Config.ClientConfig.LoggingHeaders,
-		}
+	if enableLogging := s.Config.ClientSettings().EnableLogging; (enableLogging == nil || *enableLogging) && s.Config.LogsStore != nil {
+		config := &logging.Config{}
 		if s.Config.LogsStoreConfig != nil {
 			config.Writer = s.Config.LogsStoreConfig.Writer
 			config.CaptureClientIP = s.Config.LogsStoreConfig.CaptureClientIP
@@ -300,27 +296,17 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 
 	// 4. Governance (if enabled and not enterprise)
 	if ctx.Value(schemas.BifrostContextKeyIsEnterprise) == nil {
-		config := &governance.Config{
-			IsVkMandatory:         &s.Config.ClientConfig.EnforceAuthOnInference,
-			RequiredHeaders:       &s.Config.ClientConfig.RequiredHeaders,
-			DisableAutoToolInject: &s.Config.ClientConfig.MCPDisableAutoToolInject,
-
-			ObjectOwnershipEnforced: s.Config.ShouldEnforceVKObjectOwnership,
-		}
-		s.registerPluginWithStatus(ctx, governance.PluginName, nil, config, false)
+		s.registerPluginWithStatus(ctx, governance.PluginName, nil, &governance.Config{}, false)
 	} else {
 		s.markPluginDisabled(governance.PluginName)
 	}
 	s.Config.SetPluginOrderInfo(governance.PluginName, builtinPlacement, schemas.Ptr(4))
 
-	// 5. Routing rules. Runs after governance so rules evaluate against a fully stamped
-	// context, and drives the rest of the routing pipeline itself: it publishes the virtual
-	// key's provider allowlist and load balances its providers once a rule has decided.
+	// 5. Model routers. Runs after governance so router conditions evaluate against a fully
+	// stamped context, and drives the rest of the routing pipeline itself: it publishes the
+	// virtual key's provider allowlist and load balances its providers once a router has decided.
 	if s.Config.IsPluginLoaded(s.getGovernancePluginName()) {
-		config := &routing.Config{
-			ChainMaxDepth: &s.Config.ClientConfig.RoutingChainMaxDepth,
-		}
-		s.registerPluginWithStatus(ctx, routing.PluginName, nil, config, false)
+		s.registerPluginWithStatus(ctx, routing.PluginName, nil, &routing.Config{}, false)
 	} else {
 		s.markPluginDisabled(routing.PluginName)
 	}
@@ -345,17 +331,7 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	s.Config.SetPluginOrderInfo(semanticcache.PluginName, builtinPlacement, schemas.Ptr(7))
 
 	// 8. Compat (if any compat feature is enabled in ClientConfig)
-	cc := s.Config.ClientConfig.Compat
-	compatCfg := &compat.Config{
-		ConvertTextToChat:                   cc.ConvertTextToChat,
-		ConvertChatToResponses:              cc.ConvertChatToResponses,
-		ShouldDropParams:                    cc.ShouldDropParams,
-		ShouldConvertParams:                 cc.ShouldConvertParams,
-		AzureDeepseek:                       cc.AzureDeepseek,
-		ForceReasoningOnlyModelsToResponses: cc.ForceReasoningOnlyModelsToResponses,
-		ConvertDecisionToResponses:          cc.ConvertDecisionToResponses,
-	}
-	s.registerPluginWithStatus(ctx, compat.PluginName, nil, compatCfg, false)
+	s.registerPluginWithStatus(ctx, compat.PluginName, nil, new(compat.Config(s.Config.ClientSettings().Compat)), false)
 	s.Config.SetPluginOrderInfo(compat.PluginName, builtinPlacement, schemas.Ptr(8))
 
 	// 9. Maxim (if configured in PluginConfigs)
@@ -368,8 +344,8 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	s.Config.SetPluginOrderInfo(maxim.PluginName, builtinPlacement, schemas.Ptr(9))
 
 	// 10. ModelCatalogResolver (last routing layer — fills req.Provider from catalog only when
-	// no earlier routing plugin (governance routing rules, governance VK LB, enterprise LB)
-	// already set one. CEL rules can still match on provider == "" because this runs last.
+	// no earlier routing plugin (model routers, governance VK LB, enterprise LB)
+	// already set one. Router conditions can still match on provider == "" because this runs last.
 	// Requires a model catalog; only register when one is configured.
 	if s.Config.ModelCatalog != nil {
 		s.registerPluginWithStatus(ctx, modelcatalogresolver.PluginName, nil, nil, false)

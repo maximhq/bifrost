@@ -38,7 +38,8 @@ info:
     - `/api/config` - Configuration management
     - `/api/providers` - Provider and API key management
     - `/api/plugins` - Plugin management
-    - `/api/governance/*` - Virtual keys, teams, customers, budgets, rate limits, routing rules, and pricing overrides
+    - `/api/governance/*` - Virtual keys, teams, customers, budgets, rate limits, and pricing overrides
+    - `/api/routing/*` - Model routers and their phrase suggestions
     - `/api/logs` - Log search and analytics
     - `/api/mcp/*` - MCP (Model Context Protocol) client management
     - `/api/session/*` - Authentication and session management
@@ -147,7 +148,7 @@ tags:
   - name: Governance
     description: Virtual keys, teams, and customers management
   - name: Routing
-    description: Routing rules and complexity analyzer configuration
+    description: Model routers, their phrase suggestions, and the exemplar generations their classifiers keep
   - name: Logging
     description: Log search and management endpoints
   - name: Cache
@@ -1218,18 +1219,6 @@ paths:
     $ref: "./paths/management/adaptiverouting.yaml#/adaptive-routing-config-legacy"
 
   # Routing
-  /api/routing/rules:
-    $ref: "./paths/management/routing.yaml#/rules"
-  /api/routing/rules/{rule_id}:
-    $ref: "./paths/management/routing.yaml#/rules-by-id"
-  /api/routing/complexity-analyzer-config:
-    $ref: "./paths/management/routing.yaml#/complexity"
-  /api/routing/complexity-analyzer-config/reset:
-    $ref: "./paths/management/routing.yaml#/complexity-reset"
-  /api/routing/complexity-analyzer-status:
-    $ref: "./paths/management/routing.yaml#/complexity-status"
-  /api/routing/complexity-analyzer-status/retry:
-    $ref: "./paths/management/routing.yaml#/complexity-status-retry"
   /api/routing/complexity-analyzer-generations:
     $ref: "./paths/management/routing.yaml#/complexity-generations"
   /api/routing/complexity-analyzer-generations/{namespace}:
@@ -1270,16 +1259,6 @@ paths:
     $ref: "./paths/management/routing.yaml#/model-router-status-retry"
   /api/routing/model-routers/{router_id}/classify:
     $ref: "./paths/management/routing.yaml#/model-router-classify"
-
-  # Routing - deprecated paths, kept so existing clients keep working
-  /api/governance/routing-rules:
-    $ref: "./paths/management/routing.yaml#/rules-legacy"
-  /api/governance/routing-rules/{rule_id}:
-    $ref: "./paths/management/routing.yaml#/rules-by-id-legacy"
-  /api/governance/complexity-analyzer-config:
-    $ref: "./paths/management/routing.yaml#/complexity-legacy"
-  /api/governance/complexity-analyzer-config/reset:
-    $ref: "./paths/management/routing.yaml#/complexity-reset-legacy"
 
   # Logging
   /api/logs:
@@ -2412,23 +2391,13 @@ components:
     UpdateRateLimitRequest:
       $ref: "./schemas/management/governance.yaml#/UpdateRateLimitRequest"
 
-    # Governance - Routing Rules
-    RoutingRule:
-      $ref: "./schemas/management/governance.yaml#/RoutingRule"
-    RoutingRuleResponse:
-      $ref: "./schemas/management/governance.yaml#/RoutingRuleResponse"
-    ListRoutingRulesResponse:
-      $ref: "./schemas/management/governance.yaml#/ListRoutingRulesResponse"
-    CreateRoutingRuleRequest:
-      $ref: "./schemas/management/governance.yaml#/CreateRoutingRuleRequest"
-    UpdateRoutingRuleRequest:
-      $ref: "./schemas/management/governance.yaml#/UpdateRoutingRuleRequest"
-
     # Routing - Model Routers
     ModelRouter:
       $ref: "./schemas/management/governance.yaml#/ModelRouter"
     ModelRouterUpdate:
       $ref: "./schemas/management/governance.yaml#/ModelRouterUpdate"
+    ModelRouterRead:
+      $ref: "./schemas/management/governance.yaml#/ModelRouterRead"
     ModelRouterList:
       $ref: "./schemas/management/governance.yaml#/ModelRouterList"
     ModelRouterTarget:

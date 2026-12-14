@@ -89,6 +89,11 @@
 		"wildcardRules": "<span0>Caratteri jolly:</span0> Usa <code1>*</code1> alla fine di un pattern per trovare corrispondenze con i prefissi (ad es. <code2>anthropic-*</code2> corrisponde a tutti gli header che iniziano con <code3>anthropic-</code3>). Usa <code4>*</code4> da solo per trovare corrispondenze con tutti gli header.",
 		"headerNames": "Le voci di allowlist/denylist devono essere il nome dell'header <span0>senza</span0> il prefisso <code1>x-bf-eh-</code1>",
 		"allowlistExample": "Esempio: per consentire <code0>x-bf-eh-custom-id</code0> o <code1>custom-id</code1> diretto, aggiungi <code2>custom-id</code2> all'allowlist",
+		"safeguardsClassifier": "Classificatore della modalità automatica",
+		"incompleteClassifier": "Seleziona un provider e un modello sia per il classificatore sia per il revisore, oppure cancella entrambe le impostazioni.",
+		"clearClassifier": "Cancella impostazioni del classificatore",
+		"classifierModel": "Modello di classificazione",
+		"reviewerModel": "Modello di revisione",
 		"extraFieldsPlacement": "Posizione dei campi extra",
 		"extraFieldsPlacementHelp": "Dove le risposte di inference includono i metadati <b>extra_fields</b> di Bifrost. <b>Body</b> mantiene l'oggetto extra_fields nella risposta JSON. <b>Headers</b> lo rimuove dal body e da ogni chunk dello streaming, inviandone i campi scalari come header di risposta <b>x-bifrost-*</b>.",
 		"extraFieldsPlacementDroppedNote": "In modalità Headers, questi campi vengono eliminati e non inviati altrove: richiesta grezza, risposta grezza, metadati di routing, debug guardrail, errori di parsing e, in caso di errore, stato delle chiavi, utilizzo addebitato e dettagli di autenticazione MCP. Le risposte in streaming includono solo i dati noti prima del primo chunk (routing, fallback, ricerca cache); vengono quindi eliminati anche latenza per chunk, indice del chunk e totali finali.",
@@ -259,7 +264,7 @@
 		"deleteExpiredVirtualKeys": "Elimina chiavi virtuali scadute",
 		"deleteExpiredVirtualKeysHelp": "Se abilitato, un job di pulizia giornaliero elimina ogni chiave virtuale la cui scadenza è trascorsa e invia una notifica con l'elenco delle chiavi rimosse. Ogni chiave può ignorare questa impostazione con l'interruttore <b0>Elimina dopo la scadenza</b0>: una chiave impostata su off viene conservata, una impostata su on viene eliminata anche se questa opzione è disabilitata.",
 		"enforceVkObjectOwnership": "Limita gli oggetti del provider alla chiave virtuale che li ha creati",
-		"enforceVkObjectOwnershipHelp": "Se abilitato, file, batch, video, container, contenuti in cache e sessioni live creati con una chiave virtuale possono essere letti, elencati o eliminati solo con quella stessa chiave. Le altre chiavi virtuali ricevono un errore not-found e non li vedono negli elenchi. Le richieste senza chiave virtuale non sono interessate. La chiave creatrice viene registrata anche quando l'opzione è disabilitata, quindi riabilitarla copre anche gli oggetti creati nel frattempo, tranne quelli la cui chiave creatrice non è stato possibile registrare.",
+		"enforceVkObjectOwnershipHelp": "Se abilitato, file, batch, video, container, contenuti in cache, risposte memorizzate e sessioni live creati con una chiave virtuale possono essere letti, elencati o eliminati solo con quella stessa chiave. Le altre chiavi virtuali ricevono un errore not-found e non li vedono negli elenchi. Le richieste senza chiave virtuale non sono interessate. La chiave creatrice viene registrata anche quando l'opzione è disabilitata, quindi riabilitarla copre anche gli oggetti creati nel frattempo, tranne quelli la cui chiave creatrice non è stato possibile registrare.",
 		"bifrostMcpAllowWrites": "Consenti modifiche alla configurazione tramite l'MCP di Bifrost",
 		"bifrostMcpAllowWritesHelp": "Espone come strumenti su <code0>/v1/mcp</code0> le operazioni /api del gateway diverse da GET. Le route di inferenza, batch e file vengono esposte in ogni caso. Gli strumenti distruttivi chiedono conferma ai client MCP.",
 		"proofRequired": "Inserisci la password admin attuale per confermare questa modifica. La protezione della dashboard è disattivata, quindi questa sessione non è autenticata. Se non conosci la password, usa invece il token di configurazione.",
@@ -302,7 +307,46 @@
 		"hiddenRequestTypesLoadError": "Impossibile caricare i tipi di richiesta nascosti.",
 		"loadingConfiguration": "Caricamento della configurazione…",
 		"allRequestTypesVisible": "Tutti i tipi di richiesta sono visibili",
-		"noRequestTypes": "Nessun tipo di richiesta trovato."
+		"noRequestTypes": "Nessun tipo di richiesta trovato.",
+		"objectTags": {
+			"title": "Tag dell'object storage",
+			"help": "Tag scritti su ogni oggetto di log nell'object storage. S3 li salva come tag dell'oggetto, Azure e GCS come metadati. Una tabella modificata sostituisce i suoi tag predefiniti.",
+			"tables": {
+				"logs": "Log LLM",
+				"mcp_logs": "Log MCP",
+				"agent_logs": "Log degli agenti",
+				"relay_logs": "Log del relay"
+			},
+			"custom": "Personalizzato",
+			"tableHasErrors": "Questa tabella contiene errori",
+			"usingDefaults": "Uso dei tag predefiniti",
+			"count": "{{count}} / {{max}} tag",
+			"reset": "Ripristina predefiniti",
+			"key": "Chiave",
+			"source": "Origine",
+			"value": "Valore",
+			"remove": "Rimuovi tag",
+			"empty": "Nessun tag. Gli oggetti di questa tabella vengono scritti senza tag.",
+			"keyPlaceholder": "team",
+			"staticValue": "Valore statico",
+			"fromLog": "Preso da ogni log",
+			"valuePlaceholder": "piattaforma o env.MY_VAR",
+			"add": "Aggiungi tag",
+			"limitReached": "Limite di {{max}} tag raggiunto",
+			"fixErrors": "Correggi gli errori dei tag dell'object storage prima di salvare.",
+			"errors": {
+				"keyRequired": "Inserisci una chiave.",
+				"keyTooLong": "Le chiavi possono contenere al massimo 128 caratteri.",
+				"keyInvalid": "Usa solo lettere, cifre, spazi e + - = . _ : / @",
+				"keyReserved": "Le chiavi che iniziano con aws: sono riservate da AWS.",
+				"keyDuplicate": "Questa chiave è già usata in questa tabella.",
+				"keyCollides": "Un'altra chiave in questa tabella produce lo stesso nome di metadati Azure, che ignora maiuscole e minuscole e sostituisce i caratteri diversi da lettere, cifre e _.",
+				"valueRequired": "Inserisci un valore o un riferimento env.VAR.",
+				"valueTooLong": "I valori possono contenere al massimo 256 caratteri.",
+				"valueInvalid": "Usa solo lettere, cifre, spazi e + - = . _ : / @",
+				"valueVault": "I riferimenti a Vault non sono supportati qui. Usa un valore o env.VAR."
+			}
+		}
 	},
 	"observability": {
 		"prometheusLabels": "Etichette Prometheus",
@@ -487,7 +531,7 @@
 		"modelDiscoveryIntervalHelp": "Frequenza con cui l'elenco dei modelli di ciascun provider viene recuperato in background, in modo che i modelli che un provider inizia a servire diventino disponibili senza riavvio. Imposta su 0 per disattivarlo e aggiornare solo dalla pagina Providers.",
 		"modelDiscoveryOffHelp": "Il rilevamento in background è disattivato. Gli elenchi dei modelli si aggiornano solo all'avvio, alla modifica delle chiavi e quando aggiornati manualmente.",
 		"routingChainMaxDepth": "Profondità massima della catena di routing",
-		"routingChainMaxDepthHelp": "Numero massimo di valutazioni di regole di routing concatenate per richiesta. Previene loop infiniti causati da definizioni circolari delle regole.",
+		"routingChainMaxDepthHelp": "Numero massimo di volte in cui la scelta di un router di modelli concatenato viene instradata di nuovo per richiesta. Previene i loop tra router che si concatenano tra loro.",
 		"urlScheme": "L'URL deve iniziare con http://, https:// o file://",
 		"pricingSyncRequired": "L'intervallo di sincronizzazione dei prezzi è obbligatorio",
 		"pricingSyncMin": "L'intervallo di sincronizzazione deve essere di almeno 1 ora",
@@ -1068,12 +1112,41 @@
 		"quickStartGuide": "Guida introduttiva",
 		"readMore": "Leggi di più",
 		"items": {
-			"quickStart": ["Configurazione HTTP Transport", "Utilizzo del pacchetto Go", "Guida Docker"],
-			"architecture": ["Panoramica del sistema", "Flusso delle richieste", "Modello di concorrenza", "Scelte progettuali"],
-			"usageGuides": ["Configurazione provider", "Gestione delle chiavi", "Gestione degli errori", "Memoria e rete"],
-			"contributing": ["Guida ai contributi", "Aggiungere provider", "Sviluppo plugin", "Convenzioni del codice"],
-			"integrationExamples": ["Integrazione OpenAI", "Integrazione Anthropic", "Integrazione GenAI", "Guide alla migrazione"],
-			"benchmarks": ["Risultati test 5K RPS", "Metriche di prestazione", "Ottimizzazione della configurazione", "Confronti hardware"]
+			"quickStart": [
+				"Configurazione HTTP Transport",
+				"Utilizzo del pacchetto Go",
+				"Guida Docker"
+			],
+			"architecture": [
+				"Panoramica del sistema",
+				"Flusso delle richieste",
+				"Modello di concorrenza",
+				"Scelte progettuali"
+			],
+			"usageGuides": [
+				"Configurazione provider",
+				"Gestione delle chiavi",
+				"Gestione degli errori",
+				"Memoria e rete"
+			],
+			"contributing": [
+				"Guida ai contributi",
+				"Aggiungere provider",
+				"Sviluppo plugin",
+				"Convenzioni del codice"
+			],
+			"integrationExamples": [
+				"Integrazione OpenAI",
+				"Integrazione Anthropic",
+				"Integrazione GenAI",
+				"Guide alla migrazione"
+			],
+			"benchmarks": [
+				"Risultati test 5K RPS",
+				"Metriche di prestazione",
+				"Ottimizzazione della configurazione",
+				"Confronti hardware"
+			]
 		}
 	},
 	"warp": {
@@ -1081,14 +1154,14 @@
 			"title": "Strumenti di configurazione",
 			"description": "Warp può leggere come è configurato Bifrost. Scegli quali tipi di modifica può anche effettuare; ciascuno attende comunque la conferma dell'utente.",
 			"reads": "Leggere la configurazione",
-			"readsHelp": "Provider, chiavi virtuali, team, budget, regole di routing e il resto.",
+			"readsHelp": "Provider, chiavi virtuali, team, budget, router di modelli e il resto.",
 			"alwaysOn": "Sempre attivo",
 			"size_one": "{{count}} strumento · ~{{tokens}} token",
 			"size_other": "{{count}} strumenti · ~{{tokens}} token",
 			"kinds": {
 				"create": {
 					"label": "Creare",
-					"help": "Aggiungere chiavi virtuali, team, regole di routing e altro."
+					"help": "Aggiungere chiavi virtuali, team, router di modelli e altro."
 				},
 				"update": {
 					"label": "Aggiornare",
@@ -1111,7 +1184,7 @@
 		"mcpNotice": {
 			"title": "Warp ora funziona tramite il Bifrost MCP",
 			"intro": "Ecco cosa cambia e le impostazioni che lo regolano.",
-			"changeReads": "Legge la tua configurazione: provider, chiavi virtuali, team, budget, regole di routing e altro.",
+			"changeReads": "Legge la tua configurazione: provider, chiavi virtuali, team, budget, router di modelli e altro.",
 			"changeWrites": "Effettua solo le modifiche che un amministratore consente nelle impostazioni di Warp, ciascuna dopo la conferma dell'utente. Per impostazione predefinita legge soltanto.",
 			"changeAccess": "Usa i permessi di ciascun utente e invia ciò che legge al provider di modelli di Warp, senza i valori delle chiavi virtuali.",
 			"settingsHeading": "Le tue impostazioni",

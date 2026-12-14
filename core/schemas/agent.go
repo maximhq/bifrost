@@ -1,6 +1,7 @@
 package schemas
 
 import (
+	"errors"
 	"slices"
 	"time"
 )
@@ -178,10 +179,22 @@ type AgentPushConfig struct {
 	AuthCredentials *SecretVar `json:"auth_credentials,omitempty"`
 	// IngressTokenHash is the SHA-256 hex digest of the gateway-minted token the
 	// upstream agent presents when pushing to Bifrost.
-	IngressTokenHash string    `json:"-"`
+	IngressTokenHash string `json:"-"`
+	// SecretsSuspended, when set, says why this registration's stored callback
+	// secrets cannot be delivered (a gateway reference an earlier release
+	// stored, or ciphertext the current key cannot open). Token and
+	// AuthCredentials are then nil and the push relay dead-letters instead of
+	// sending. It never carries a secret.
+	SecretsSuspended string    `json:"-"`
 	CreatedAt        time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
 }
+
+// ErrAgentPushSecretsNeedEncryptionKey is returned when a push registration
+// carries a callback token or credentials that this deployment stores only
+// encrypted (vault writes are configured) and no encryption key is set. A
+// registration without callback secrets is still accepted.
+var ErrAgentPushSecretsNeedEncryptionKey = errors.New("push callback token and credentials must be stored encrypted on this deployment, but no encryption key is configured: configure the encryption key, or register the push callback without a token and credentials")
 
 type AgentPushConfigView struct {
 	AgentName string    `json:"agent_name"`

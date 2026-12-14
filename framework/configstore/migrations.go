@@ -5,6 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -18,12 +25,6 @@ import (
 	"github.com/tidwall/sjson"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
-	"log"
-	"slices"
-	"strconv"
-	"strings"
-	"time"
-	"unicode"
 )
 
 // addColumnIfNotExists is a package-local alias for migrator.AddColumnIfNotExists,
@@ -620,6 +621,23 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_notification_subject_index"}, run: migrationAddNotificationSubjectIndex},
 	{IDs: []string{"add_client_config_mcp_oauth_client_identity_columns"}, run: migrationAddClientConfigMCPOAuthClientIdentityColumns},
 	{IDs: []string{"add_governance_usage_reset_epochs"}, run: migrationAddGovernanceUsageResetEpochs},
+	{IDs: []string{"normalize_virtual_key_is_active"}, run: migrationNormalizeVirtualKeyIsActive},
+	{IDs: []string{"add_vertex_batch_gcs_config_column"}, run: migrationAddVertexBatchGCSConfigColumn},
+	{IDs: []string{"add_mcp_oauth_flow_browser_binding_column"}, run: migrationAddMCPOauthFlowBrowserBindingColumn},
+	{IDs: []string{"add_framework_config_url_public_only_columns"}, run: migrationAddFrameworkConfigURLPublicOnlyColumns},
+	{IDs: []string{"add_object_storage_tags_json_column"}, run: migrationAddObjectStorageTagsJSONColumn},
+	{IDs: []string{"add_relay_routes_table"}, run: migrationAddRelayRoutesTable},
+	{IDs: []string{"add_relay_grant_routes_column"}, run: migrationAddRelayGrantRoutesColumn},
+	{IDs: []string{"widen_batch_jobs_id_and_batch_id"}, run: migrationWidenProviderJobIDColumns},
+	{IDs: []string{"add_avatar_pricing_columns"}, run: migrationAddAvatarPricingColumns},
+	{IDs: []string{"add_raw_request_response_mode_column"}, run: migrationAddRawRequestResponseModeColumn},
+	{IDs: []string{"add_rate_limit_exclude_cached_read_tokens"}, run: migrationAddRateLimitExcludeCachedReadTokens},
+	{IDs: []string{"add_agent_push_config_secret_storage_column"}, run: migrationAddAgentPushConfigSecretStorageColumn},
+	{IDs: []string{safeguardsClassifierMigrationID}, run: migrateSafeguardsClassifierColumns},
+	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
+	{IDs: []string{"add_model_router_modes"}, run: migrationAddModelRouterModes},
+	{IDs: []string{"add_model_router_meta_column"}, run: migrationAddModelRouterMetaColumn},
+	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -1376,6 +1394,127 @@ func migrationAddRelaysTables(ctx context.Context, db *gorm.DB, logger schemas.L
 	})
 }
 
+// legacyRelayRow is the part of a config_relays row the route move reads and rewrites.
+type legacyRelayRow struct {
+	Name       string
+	ConfigJSON string
+	CreatedAt  time.Time
+}
+
+// migrationAddRelayRoutesTable moves each relay's routes out of config_json into
+// config_relay_routes, one row per route with a new UUID, so grants can name a route. A route's
+// created_at is its relay's plus its array index in microseconds, which keeps the saved order that
+// breaks ties between equal-rank routes. config_json keeps its routes so older nodes sharing the
+// database still serve them during a rolling upgrade; the next save drops them. A relay that
+// already has route rows is skipped, so the step is safe to re-run.
+func migrationAddRelayRoutesTable(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_relay_routes_table"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := tx.AutoMigrate(&tables.TableRelayRoute{}); err != nil {
+				return fmt.Errorf("create config_relay_routes: %w", err)
+			}
+			var relays []legacyRelayRow
+			if err := tx.Table("config_relays").Select("name, config_json, created_at").Scan(&relays).Error; err != nil {
+				return fmt.Errorf("read relays: %w", err)
+			}
+			for _, relay := range relays {
+				legacy := gjson.Get(relay.ConfigJSON, "routes")
+				if !legacy.Exists() {
+					continue
+				}
+				var count int64
+				if err := tx.Model(&tables.TableRelayRoute{}).Where("relay_name = ?", relay.Name).Count(&count).Error; err != nil {
+					return fmt.Errorf("count routes of relay %s: %w", relay.Name, err)
+				}
+				if count > 0 {
+					continue
+				}
+				var routes []schemas.RelayRouteConfig
+				if err := json.Unmarshal([]byte(legacy.Raw), &routes); err != nil {
+					return fmt.Errorf("decode routes of relay %s: %w", relay.Name, err)
+				}
+				schemas.FillRelayRouteIDs(routes)
+				now := time.Now().UTC()
+				for i, route := range routes {
+					row := tables.NewTableRelayRoute(relay.Name, route)
+					row.CreatedAt = relay.CreatedAt.UTC().Add(time.Duration(i) * time.Microsecond)
+					row.UpdatedAt = now
+					if err := tx.Omit(clause.Associations).Create(&row).Error; err != nil {
+						return fmt.Errorf("insert route %d of relay %s: %w", i, relay.Name, err)
+					}
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if !tx.Migrator().HasTable(&tables.TableRelayRoute{}) {
+				return nil
+			}
+			var relays []legacyRelayRow
+			if err := tx.Table("config_relays").Select("name, config_json, created_at").Scan(&relays).Error; err != nil {
+				return fmt.Errorf("read relays: %w", err)
+			}
+			for _, relay := range relays {
+				var rows []tables.TableRelayRoute
+				if err := tx.Where("relay_name = ?", relay.Name).Order("created_at ASC, id ASC").Find(&rows).Error; err != nil {
+					return fmt.Errorf("read routes of relay %s: %w", relay.Name, err)
+				}
+				if len(rows) == 0 {
+					continue
+				}
+				routes := make([]schemas.RelayRouteConfig, len(rows))
+				for i := range rows {
+					routes[i] = rows[i].ToConfig()
+					routes[i].ID = ""
+				}
+				folded, err := sjson.Set(relay.ConfigJSON, "routes", routes)
+				if err != nil {
+					return fmt.Errorf("fold routes of relay %s: %w", relay.Name, err)
+				}
+				if err := tx.Table("config_relays").Where("name = ?", relay.Name).Update("config_json", folded).Error; err != nil {
+					return fmt.Errorf("rewrite relay %s: %w", relay.Name, err)
+				}
+			}
+			return tx.Migrator().DropTable(&tables.TableRelayRoute{})
+		},
+	})
+}
+
+// migrationAddRelayGrantRoutesColumn adds the routes column to virtual-key relay grants and sets
+// every existing grant to ["*"], so a key granted a relay keeps every route of it.
+func migrationAddRelayGrantRoutesColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_relay_grant_routes_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := addColumnIfNotExists(tx, logger, &tables.TableVirtualKeyRelayGrant{}, "routes"); err != nil {
+				return fmt.Errorf("add routes column: %w", err)
+			}
+			return backfillAllRoutes(tx, tables.TableVirtualKeyRelayGrant{}.TableName())
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableVirtualKeyRelayGrant{}, "routes")
+		},
+	})
+}
+
+// backfillAllRoutes sets every relay grant in table with no route list to every route.
+func backfillAllRoutes(tx *gorm.DB, table string) error {
+	if err := tx.Exec(fmt.Sprintf(`UPDATE %s SET routes = ? WHERE routes IS NULL OR routes = '' OR routes = 'null'`, table), `["*"]`).Error; err != nil {
+		return fmt.Errorf("backfill %s routes: %w", table, err)
+	}
+	return nil
+}
+
 // migrationAddAnthropicWorkloadIdentityColumn adds the anthropic_workload_identity_json column to
 // config_keys, holding an Anthropic key's encrypted anthropic_key_config.workload_identity block.
 func migrationAddAnthropicWorkloadIdentityColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
@@ -1441,6 +1580,35 @@ func migrationAddAgentPushConfigTenantColumn(ctx context.Context, db *gorm.DB, l
 		},
 		Rollback: func(*gorm.DB) error {
 			return fmt.Errorf("%s is non-rollbackable: dropping the tenant column would permanently delete the only stored copy of each push configuration's tenant", migrationName)
+		},
+	})
+}
+
+// migrationAddAgentPushConfigSecretStorageColumn adds the nullable
+// secret_storage column to config_agent_push_configs. It is DDL only: no row is
+// read or rewritten, so the table is never rewritten and the lock is held only
+// for the catalog change, with acquisition bounded by setMigrationLockTimeout.
+// Rows keep NULL until they are written again; readers classify a NULL row from
+// its stored values. Older binaries ignore the column.
+func migrationAddAgentPushConfigSecretStorageColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_agent_push_config_secret_storage_column"
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if tx.Migrator().HasColumn(&tables.TableAgentPushConfig{}, "secret_storage") {
+				return nil
+			}
+			if err := tx.Exec("ALTER TABLE config_agent_push_configs ADD COLUMN secret_storage VARCHAR(16)").Error; err != nil {
+				return fmt.Errorf("add config_agent_push_configs.secret_storage: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("%s is non-rollbackable: dropping secret_storage would lose how each push registration's callback secrets are stored", migrationName)
 		},
 	})
 }
@@ -12417,6 +12585,22 @@ func migrationAddVirtualKeyExpiresAtColumn(ctx context.Context, db *gorm.DB, log
 	return nil
 }
 
+func migrationNormalizeVirtualKeyIsActive(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	const migrationName = "normalize_virtual_key_is_active"
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return tx.Exec("UPDATE governance_virtual_keys SET is_active = TRUE WHERE is_active IS NULL").Error
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("%s is non-rollbackable: repaired NULLs cannot be distinguished from keys that were already active", migrationName)
+		},
+	})
+}
+
 // migrationAddClientConfigEnforceVKObjectOwnershipColumn adds enforce_vk_object_ownership
 // to config_client. It defaults to true, so an upgrade keeps provider objects bound to the
 // virtual key that created them, as they were before the setting existed.
@@ -14022,6 +14206,125 @@ func migrationAddModelRouterSuggestionTierColumns(ctx context.Context, db *gorm.
 	return nil
 }
 
+// rollbackModelRouterModes refuses to undo migrationAddModelRouterModes. Its columns hold what
+// an operator set on each router: whether it is conditional, whether it chains, what it does
+// with a tier it has no model for, and each target's first-token deadline. Dropping them would
+// lose those, and running the migration again would make every conditional router a
+// classifier. The columns are additive and older binaries ignore them. The index stays dropped
+// and the ids wide either way: names two routers now share could not be made unique again, and
+// narrowing would fail on an id written since.
+func rollbackModelRouterModes(*gorm.DB) error {
+	return fmt.Errorf("add_model_router_modes is non-rollbackable: dropping its columns would delete each router's mode, chaining, empty target and first-token deadlines, and running it again would turn every conditional router into a classifier; the columns are additive and older binaries safely ignore them")
+}
+
+// modelRouterModeColumns give a router its mode, chaining, and its choice for a
+// request no tier places.
+var modelRouterModeColumns = []string{"Mode", "ChainRouter", "EmptyTarget"}
+
+// modelRouterNameIndex is the unique index router names had before a router
+// could share its name with one in another scope.
+const modelRouterNameIndex = "idx_model_router_name"
+
+// modelRouterIDColumns hold a router's id. They are widened to the width of a
+// routing rule's id.
+var modelRouterIDColumns = []struct {
+	model  any
+	table  string
+	column string
+}{
+	{&tables.TableModelRouter{}, "model_routers", "id"},
+	{&tables.TableModelRouterTarget{}, "model_router_targets", "router_id"},
+	{&tables.TableComplexitySuggestionSchedule{}, "model_routing_suggestion_schedules", "router_id"},
+}
+
+// migrationAddModelRouterModes adds a router's mode, chaining and no-model
+// setting and a target's first-token deadline, drops the unique index
+// on router names, and widens the router id columns to 255 characters.
+//
+// The new columns default to what a router did before they existed: a
+// classifier that is not chained and keeps the request's model when a tier
+// has none. So no router that routes today changes. SQLite does not enforce
+// varchar(n), so the widening runs on Postgres only, where it rewrites
+// nothing. It is non-rollbackable (rollbackModelRouterModes).
+func migrationAddModelRouterModes(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_model_router_modes"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, column := range modelRouterModeColumns {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableModelRouter{}, column); err != nil {
+					return fmt.Errorf("add %s column to model_routers: %w", column, err)
+				}
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableModelRouterTarget{}, "TTFTTimeoutMs"); err != nil {
+				return fmt.Errorf("add ttft_timeout_ms column to model_router_targets: %w", err)
+			}
+			mg := tx.Migrator()
+			if mg.HasIndex(&tables.TableModelRouter{}, modelRouterNameIndex) {
+				if err := mg.DropIndex(&tables.TableModelRouter{}, modelRouterNameIndex); err != nil {
+					return fmt.Errorf("drop %s on model_routers: %w", modelRouterNameIndex, err)
+				}
+			}
+			if tx.Dialector.Name() != "postgres" {
+				return nil
+			}
+			for _, c := range modelRouterIDColumns {
+				if !mg.HasTable(c.model) {
+					continue
+				}
+				if err := tx.Exec("ALTER TABLE " + c.table + " ALTER COLUMN " + c.column + " TYPE varchar(255)").Error; err != nil {
+					return fmt.Errorf("widen %s.%s: %w", c.table, c.column, err)
+				}
+			}
+			return nil
+		},
+		Rollback: rollbackModelRouterModes,
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddModelRouterMetaColumn adds the meta column, where the upgrade from
+// routing rules records the rules each router was made from. Routers that were
+// not made from rules leave it NULL.
+func migrationAddModelRouterMetaColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_model_router_meta_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableModelRouter{}, "Meta"); err != nil {
+				return fmt.Errorf("add meta column to model_routers: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := dropColumnIfExists(tx, logger, &tables.TableModelRouter{}, "Meta"); err != nil {
+				return fmt.Errorf("drop meta column from model_routers: %w", err)
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
 // migrationAddMCPClientMetadataURLColumns adds the hosted Client ID Metadata Document URL setting and
 // the marker for oauth configs whose client_id is Bifrost's own document. Existing configs stay unmarked
 // and are recognised by the document's path under their callback base.
@@ -14391,6 +14694,41 @@ func migrationDropLegacyOauthUserFKConstraints(ctx context.Context, db *gorm.DB,
 // batch_id). The replacement is strictly weaker than the index it replaces, so it
 // can never fail to build on existing data, and it is created before the old one
 // is dropped so uniqueness is never briefly unenforced.
+// migrationWidenProviderJobIDColumns makes batch_jobs.id and batch_id TEXT, so a provider job id of any
+// length is tracked; both hold that id, and varchar(512) and varchar(255) refused long ones on
+// postgres. varchar to text is metadata-only on postgres (no rewrite, indexes kept); sqlite never
+// enforced the lengths, so it is left alone. An id too long for a postgres index entry still fails
+// the insert, which the job's log row reports.
+func migrationWidenProviderJobIDColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "widen_batch_jobs_id_and_batch_id"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if tx.Dialector.Name() != "postgres" {
+				return nil
+			}
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, column := range []string{"id", "batch_id"} {
+				if !tx.Migrator().HasColumn(&tables.TableProviderJob{}, column) {
+					continue
+				}
+				if err := tx.Exec(`ALTER TABLE batch_jobs ALTER COLUMN ` + column + ` TYPE TEXT`).Error; err != nil {
+					return fmt.Errorf("failed to widen batch_jobs.%s: %w", column, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("%s is non-rollbackable: narrowing the columns would cut stored job ids", migrationName)
+		},
+	})
+}
+
 func migrationAddProviderJobKindColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "add_provider_job_kind_columns"
 	logger.Info("[configstore] starting migration %s", migrationName)
@@ -16625,6 +16963,34 @@ func rollbackIgnoreProviderCostColumn(*gorm.DB, schemas.Logger) error {
 	return fmt.Errorf("add_ignore_provider_cost_column is non-rollbackable: dropping ignore_provider_cost would discard every operator's per-provider setting and silently send those providers back to trusting their reported usage.cost; the column is additive and older binaries safely ignore it")
 }
 
+// migrationAddRawRequestResponseModeColumn adds the raw_request_response_mode column to config_providers.
+func migrationAddRawRequestResponseModeColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_raw_request_response_mode_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableProvider{}, "raw_request_response_mode"); err != nil {
+				return fmt.Errorf("failed to add raw_request_response_mode column: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			// Reversible: without the column every provider is back on the "all" default.
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableProvider{}, "raw_request_response_mode")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("failed to run migration %s: %w", migrationName, err)
+	}
+	return nil
+}
+
 // migrationAdd100kTokenPricingColumns adds the rates for prompts above 100k
 // tokens (Claude Haiku 5.5). Nullable so models without them keep base rates.
 func migrationAdd100kTokenPricingColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
@@ -17395,6 +17761,41 @@ func rollbackVoiceLivePricingColumns(context.Context, *gorm.DB, schemas.Logger) 
 	return fmt.Errorf("add_voice_live_pricing_columns is non-rollbackable: dropping the _voice_live columns would permanently delete every Voice Live rate an operator has set, and Voice Live turns would silently bill at the normal rates; the columns are additive and older binaries safely ignore them")
 }
 
+// avatarPricingColumns are the realtime avatar rate columns on governance_model_pricing.
+var avatarPricingColumns = []string{
+	"output_cost_per_avatar_second",
+	"output_cost_per_custom_avatar_second",
+}
+
+// migrationAddAvatarPricingColumns adds the realtime avatar rate columns.
+func migrationAddAvatarPricingColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_avatar_pricing_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db.WithContext(ctx), migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, field := range avatarPricingColumns {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableModelPricing{}, field); err != nil {
+					return fmt.Errorf("failed to add column %s: %w", field, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return fmt.Errorf("add_avatar_pricing_columns is non-rollbackable: dropping the avatar columns would permanently delete every avatar rate an operator has set, and avatar time would silently bill at $0; the columns are additive and older binaries safely ignore them")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
 // migrationAddMCPPerUserDiscoveries adds config_mcp_clients.per_user_discovery
 // and creates the mcp_per_user_discoveries table, keyed by (auth_mode,
 // identity, mcp_client_id) for user and virtual-key callers with the same
@@ -17983,6 +18384,57 @@ func migrationAddGovernanceUsageResetEpochs(ctx context.Context, db *gorm.DB, lo
 	}})
 	return migration.Migrate()
 }
+
+// migrationAddRateLimitExcludeCachedReadTokens adds the rate limit flag that leaves
+// prompt cache reads out of its token count. Existing rows read false, so every
+// limit keeps counting cached reads until it is changed. The add is idempotent.
+// Rolling back drops the column, which only loses the flag.
+func migrationAddRateLimitExcludeCachedReadTokens(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return RunSingleMigration(ctx, nil, db, logger, rateLimitExcludeCachedReadTokensMigration(ctx, logger))
+}
+
+// rateLimitExcludeCachedReadTokensMigration is the add_rate_limit_exclude_cached_read_tokens
+// migration: Migrate adds governance_rate_limits.exclude_cached_read_tokens and Rollback drops it
+// (see dropRateLimitExcludeCachedReadTokens).
+func rateLimitExcludeCachedReadTokensMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	return &migrator.Migration{
+		ID: "add_rate_limit_exclude_cached_read_tokens",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableRateLimit{}, "ExcludeCachedReadTokens")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return dropRateLimitExcludeCachedReadTokens(tx.WithContext(ctx), logger)
+		},
+	}
+}
+
+// dropRateLimitExcludeCachedReadTokens drops governance_rate_limits.exclude_cached_read_tokens if it
+// exists. On SQLite it uses a native DROP COLUMN, which removes the column in place: GORM's SQLite
+// DropColumn rebuilds the table with DROP TABLE, whose implicit delete fails, with foreign keys on,
+// while virtual key provider configs reference a rate limit, and the pragma that would turn foreign
+// keys off has no effect inside the migrator's transaction. The column carries no index or
+// constraint, so SQLite (3.35 and later) can drop it in place. Other dialects use dropColumnIfExists.
+func dropRateLimitExcludeCachedReadTokens(tx *gorm.DB, logger schemas.Logger) error {
+	const column = "exclude_cached_read_tokens"
+	if tx.Dialector.Name() != "sqlite" {
+		return dropColumnIfExists(tx, logger, &tables.TableRateLimit{}, column)
+	}
+	if !tx.Migrator().HasColumn(&tables.TableRateLimit{}, column) {
+		return nil
+	}
+	if logger != nil {
+		logger.Info("[migrator] dropping column %s from table governance_rate_limits", column)
+	}
+	if err := tx.Exec("ALTER TABLE governance_rate_limits DROP COLUMN " + column).Error; err != nil {
+		return fmt.Errorf("failed to drop governance_rate_limits.%s: %w", column, err)
+	}
+	return nil
+}
+
 func migrationWidenProviderJobColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "widen_batch_jobs_provider_status_and_endpoint"
 	logger.Info("[configstore] starting migration %s", migrationName)
@@ -18133,6 +18585,505 @@ func migrationAddMCPOauthFlowOriginColumn(ctx context.Context, db *gorm.DB, logg
 		},
 		Rollback: func(tx *gorm.DB) error {
 			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableMCPOauthFlow{}, "origin")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddVertexBatchGCSConfigColumn adds the vertex_batch_gcs_config_json column to the
+// config_keys table. It holds the JSON-serialized batch_gcs_config block of a Vertex key (the
+// Cloud Storage buckets the key serves for file and batch operations), encrypted like the other
+// JSON key columns.
+func migrationAddVertexBatchGCSConfigColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_vertex_batch_gcs_config_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableKey{}, "vertex_batch_gcs_config_json"); err != nil {
+				return fmt.Errorf("failed to add vertex_batch_gcs_config_json column: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return rollbackVertexBatchGCSConfigColumn(ctx, tx, logger)
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("failed to run migration %s: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddMCPOauthFlowBrowserBindingColumn adds the column that ties a per-user sign-in to
+// the browser that started it. Flows are short-lived (15 minutes); one that was pending across
+// the upgrade has no binding and is started again from the authentication page.
+func migrationAddMCPOauthFlowBrowserBindingColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_mcp_oauth_flow_browser_binding_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableMCPOauthFlow{}, "browser_binding_hash"); err != nil {
+				return fmt.Errorf("failed to add browser_binding_hash column: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableMCPOauthFlow{}, "browser_binding_hash")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("failed to run migration %s: %w", migrationName, err)
+	}
+	return nil
+}
+
+// rollbackVertexBatchGCSConfigColumn is the down path of add_vertex_batch_gcs_config_column.
+// It refuses: the column holds operator-entered bucket lists, so dropping it would permanently
+// delete them and leave those keys serving every bucket again. The column is additive and older
+// binaries safely ignore it, which is the same contract the other non-rollbackable
+// operator-settings columns use.
+func rollbackVertexBatchGCSConfigColumn(context.Context, *gorm.DB, schemas.Logger) error {
+	return fmt.Errorf("add_vertex_batch_gcs_config_column is non-rollbackable: dropping vertex_batch_gcs_config_json would permanently delete the bucket list of every Vertex key that has one; the column is additive and older binaries safely ignore it")
+}
+
+// frameworkConfigURLPublicOnlyColumns are the framework_configs columns that
+// record, per catalog URL, whether it was saved through the API.
+var frameworkConfigURLPublicOnlyColumns = []string{"PricingURLPublicOnly", "ModelParametersURLPublicOnly", "MCPLibraryURLPublicOnly"}
+
+// migrationAddFrameworkConfigURLPublicOnlyColumns adds pricing_url_public_only,
+// model_parameters_url_public_only and mcp_library_url_public_only to
+// framework_configs. Each is NOT NULL DEFAULT false, so an existing row keeps
+// the config.json rule for its URLs (private-network hosts and file:// allowed)
+// and an upgrade changes no fetch. A rolled-back binary ignores the columns and
+// its inserts take the default.
+func migrationAddFrameworkConfigURLPublicOnlyColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_framework_config_url_public_only_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, field := range frameworkConfigURLPublicOnlyColumns {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableFrameworkConfig{}, field); err != nil {
+					return fmt.Errorf("add %s column: %w", field, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return rollbackFrameworkConfigURLPublicOnlyColumns(ctx, tx, logger)
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// rollbackFrameworkConfigURLPublicOnlyColumns is the down path of
+// add_framework_config_url_public_only_columns. It refuses: the marks are the only record of
+// which catalog URLs were saved through the API. Dropping the columns and adding them back
+// would bring every mark back as false while the URLs stayed, so an API-saved URL would then be
+// fetched as if config.json had set it, private addresses included. The columns are additive
+// and older binaries safely ignore them, the same contract the other non-rollbackable settings
+// columns use.
+func rollbackFrameworkConfigURLPublicOnlyColumns(context.Context, *gorm.DB, schemas.Logger) error {
+	return fmt.Errorf("add_framework_config_url_public_only_columns is non-rollbackable: dropping the public-only marks would let every catalog URL saved through the API be fetched without the public-address rule; the columns are additive and older binaries safely ignore them")
+}
+
+// migrationAddObjectStorageTagsJSONColumn adds config_client.object_storage_tags_json; an empty value keeps the default tags.
+func migrationAddObjectStorageTagsJSONColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_object_storage_tags_json_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "ObjectStorageTagsJSON"); err != nil {
+				return fmt.Errorf("failed to add object_storage_tags_json column: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, "object_storage_tags_json"); err != nil {
+				return fmt.Errorf("failed to drop object_storage_tags_json column: %w", err)
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+const safeguardsClassifierMigrationID = "add_safeguards_classifier_columns"
+
+func migrateSafeguardsClassifierColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return RunSingleMigration(ctx, nil, db, logger, safeguardsClassifierColumnsMigration(logger))
+}
+
+func safeguardsClassifierColumnsMigration(logger schemas.Logger) *migrator.Migration {
+	return &migrator.Migration{
+		ID: safeguardsClassifierMigrationID,
+		Migrate: func(tx *gorm.DB) error {
+			// Bound the ACCESS EXCLUSIVE wait so a long transaction cannot stall config reads at boot.
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "safeguards_classifier"); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableProvider{}, "safeguards_classifier")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			if err := dropColumnIfExists(tx, logger, &tables.TableProvider{}, "safeguards_classifier"); err != nil {
+				return err
+			}
+			return dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, "safeguards_classifier")
+		},
+	}
+}
+
+// migrationAddMCPClientDescriptionColumn adds the description column to config_mcp_clients.
+// Existing rows take the empty default, which means no description: today's behavior.
+func migrationAddMCPClientDescriptionColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_mcp_client_description_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableMCPClient{}, "Description"); err != nil {
+				return fmt.Errorf("add description column to config_mcp_clients: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := dropColumnIfExists(tx, logger, &tables.TableMCPClient{}, "Description"); err != nil {
+				return fmt.Errorf("drop description column from config_mcp_clients: %w", err)
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// storedComplexityRouterSettings reads the Complexity Router settings as the gateway served them
+// to routing rules: nil when none are saved, and nil with a warning when the saved ones cannot be
+// read, since the gateway then classified with defaults that know no tier.
+func storedComplexityRouterSettings(tx *gorm.DB, logger schemas.Logger, migrationName string) (*ComplexityAnalyzerConfig, error) {
+	analyzerRaw, err := readComplexityConfigRow(tx, tables.ConfigComplexityAnalyzerConfigKey)
+	if err != nil || analyzerRaw == "" {
+		return nil, err
+	}
+	semanticRaw, err := readComplexityConfigRow(tx, tables.ConfigComplexitySemanticConfigKey)
+	if err != nil {
+		return nil, err
+	}
+	analyzer, err := DecodeComplexityAnalyzerConfig([]byte(analyzerRaw))
+	var semantic *complexitySemanticConfigRecord
+	if err == nil {
+		semantic, err = decodeComplexitySemanticConfigRow([]byte(semanticRaw))
+	}
+	if err != nil {
+		logger.Warn("[configstore] %s: the saved Complexity Router settings cannot be read, so routers made from tier rules get the default phrases and no classifier: %v", migrationName, err)
+		return nil, nil
+	}
+	combined := applyComplexitySemanticConfigRow(analyzer, semantic)
+	if combined == nil {
+		return nil, nil
+	}
+	normalized := combined.Normalized()
+	if err := normalized.Validate(); err != nil {
+		logger.Warn("[configstore] %s: the saved Complexity Router settings are not valid, so routers made from tier rules get the default phrases and no classifier: %v", migrationName, err)
+		return nil, nil
+	}
+	return &normalized, nil
+}
+
+// deleteModelRoutersMadeFromRoutingRules removes the routers migrationRoutingRulesToModelRouters
+// made, the ones whose meta names a routing rule, with their targets. That migration changed no
+// routing rule, so a release that reads rules finds them as they were. Any edit made to those
+// routers after the upgrade, their targets included, goes with them: the rules keep what they had
+// before it. The routers it moved after the rules keep their new priorities, which keep their order.
+func deleteModelRoutersMadeFromRoutingRules(tx *gorm.DB) error {
+	mg := tx.Migrator()
+	if !mg.HasTable(&tables.TableModelRouter{}) || !mg.HasColumn(&tables.TableModelRouter{}, "Meta") {
+		return nil
+	}
+	var rows []tables.TableModelRouter
+	if err := tx.Select("id", "meta").Where("meta IS NOT NULL").Find(&rows).Error; err != nil {
+		return fmt.Errorf("read model router meta: %w", err)
+	}
+	var ids []string
+	for _, row := range rows {
+		if row.Meta != nil && len(row.Meta.RoutingRuleIDs) > 0 {
+			ids = append(ids, row.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	targets, targetArg := queryscope.InStrings(tx, "router_id", ids)
+	if err := tx.Where(targets, targetArg).Delete(&tables.TableModelRouterTarget{}).Error; err != nil {
+		return fmt.Errorf("delete the targets of model routers made from routing rules: %w", err)
+	}
+	routers, routerArg := queryscope.InStrings(tx, "id", ids)
+	if err := tx.Where(routers, routerArg).Delete(&tables.TableModelRouter{}).Error; err != nil {
+		return fmt.Errorf("delete model routers made from routing rules: %w", err)
+	}
+	return nil
+}
+
+// routingRulesMigrationRouterColumns and routingRulesMigrationTargetColumns are the model_routers
+// and model_router_targets columns routing_rules_to_model_routers writes, all of which exist when
+// that step runs. Columns added by later steps are left out on purpose: an upgrade that skips this
+// release runs this step before them, and an insert that named one would fail. Never extend them.
+var (
+	routingRulesMigrationRouterColumns = []string{
+		"id", "name", "description", "mode", "meta", "classifier", "enabled", "scope", "scope_id", "cel_expression", "query",
+		"priority", "chain_router", "empty_target", "simple_medium_boundary", "medium_complex_boundary",
+		"simple_phrases_json", "medium_phrases_json", "complex_phrases_json",
+		"semantic_provider", "semantic_embedding_model", "semantic_timeout_ns", "semantic_min_similarity",
+		"semantic_message_history_count", "semantic_count_toward_budgets", "semantic_vector_store", "semantic_fallback",
+		"decision_provider", "decision_model", "decision_previous_message_count", "decision_timeout_ns",
+		"decision_min_confidence", "decision_criteria_json",
+		"llm_provider", "llm_model", "llm_timeout_ns", "llm_prompt", "llm_message_history_count", "llm_count_toward_budgets",
+		"session_enabled", "suggestions_enabled", "suggestions_sample_rate", "suggestions_lookback_days",
+		"suggestions_max_clustered_requests", "suggestions_min_cluster_requests", "suggestions_provider", "suggestions_model",
+		"suggestions_instructions", "suggestions_schedule_every", "suggestions_schedule_start_at",
+		"suggestions_tier_classifier", "suggestions_tier_provider", "suggestions_tier_model", "suggestions_tier_instructions",
+		"suggestions_tier_prompt", "suggestions_tier_criteria_json", "config_hashes_json", "config_hash", "created_at", "updated_at",
+	}
+	routingRulesMigrationTargetColumns = []string{"router_id", "tier", "provider", "model", "key_id", "weight", "ttft_timeout_ms", "fallbacks"}
+)
+
+// routersBeforeRulesMigration reads, of the routers stored before routing_rules_to_model_routers
+// runs, only what the mapping needs: each router's id, which no router made from a rule may take,
+// and whether, where and how early it is tried. It reads those columns of model_routers and no
+// other table, and decodes nothing, unlike the store's reader, which later releases may extend:
+// so nothing a later release adds can fail it, and a router whose settings cannot be decoded is
+// read too.
+func routersBeforeRulesMigration(tx *gorm.DB) ([]ModelRouter, error) {
+	var rows []struct {
+		ID       string
+		Enabled  bool
+		Scope    string
+		ScopeID  *string
+		Priority int
+	}
+	if err := tx.Table(tables.TableModelRouter{}.TableName()).Select("id", "enabled", "scope", "scope_id", "priority").Order("id").Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	routers := make([]ModelRouter, 0, len(rows))
+	for _, row := range rows {
+		routers = append(routers, ModelRouter{ID: row.ID, Routing: &ModelRouterRouting{Enabled: row.Enabled, Scope: row.Scope, ScopeID: row.ScopeID, Priority: row.Priority}})
+	}
+	return routers, nil
+}
+
+// readRoutingRulesForMigration reads every routing rule by id, each with its targets in the order the
+// routing rules read them, heaviest first: targets a router takes as one are merged into the first of
+// them (routerTargetsFromRule), which then keeps the deadline of the one that carried most of the
+// traffic.
+func readRoutingRulesForMigration(tx *gorm.DB) ([]tables.TableRoutingRule, error) {
+	var rules []tables.TableRoutingRule
+	err := tx.Preload("Targets", func(db *gorm.DB) *gorm.DB {
+		return db.Order("weight DESC").Order("COALESCE(provider, '') ASC").Order("COALESCE(model, '') ASC").Order("COALESCE(key_id, '') ASC")
+	}).Order("id").Find(&rules).Error
+	return rules, err
+}
+
+// RoutingRulesMigrationName is the id routing_rules_to_model_routers is recorded under in the
+// migrations table.
+const RoutingRulesMigrationName = "routing_rules_to_model_routers"
+
+// LeftOutModelRouter is a router the routing rules map to that cannot be saved, with why.
+type LeftOutModelRouter struct {
+	ID  string
+	Err error
+}
+
+// RoutingRulesMigrationPlan is what migrationRoutingRulesToModelRouters writes for the routing
+// rules stored in a config database.
+type RoutingRulesMigrationPlan struct {
+	Rules   []tables.TableRoutingRule  // every stored rule, with its targets, as the mapping read them
+	Routers []ModelRouter              // the routers to create, each prepared as it is saved
+	LeftOut []LeftOutModelRouter       // routers the mapping made that cannot be saved; none is created
+	Moved   []ModelRouterRoutingChange // existing routers whose priority moves after the rules of their scope
+	Notes   []RoutingRuleMigrationNote // one per rule, in the order the rules are evaluated
+}
+
+// PlanRoutingRulesMigration reads, from db, everything migrationRoutingRulesToModelRouters reads
+// (the routing rules with their targets, the Complexity Router settings and the routers stored
+// before it) and returns the routers it makes from them, without writing anything. It returns nil
+// when the database has no routing_rules table, or no rule. A database with no model_routers table,
+// written by a release from before model routers, has no router yet: the upgrade creates the table
+// empty before it converts the rules, so the plan is made with none. label prefixes the warning
+// logged when the stored Complexity Router settings are not valid.
+//
+// The migration writes exactly this plan, so a tool that reads a config database before the
+// migration has run sees the router ids, priorities and settings the migration will give it.
+func PlanRoutingRulesMigration(ctx context.Context, db *gorm.DB, logger schemas.Logger, label string) (*RoutingRulesMigrationPlan, error) {
+	tx := db.WithContext(ctx)
+	mg := tx.Migrator()
+	if !mg.HasTable(&tables.TableRoutingRule{}) {
+		return nil, nil
+	}
+	rules, err := readRoutingRulesForMigration(tx)
+	if err != nil {
+		return nil, fmt.Errorf("read routing rules: %w", err)
+	}
+	if len(rules) == 0 {
+		return nil, nil
+	}
+	settings, err := storedComplexityRouterSettings(tx, logger, label)
+	if err != nil {
+		return nil, fmt.Errorf("read the Complexity Router settings: %w", err)
+	}
+	var existing []ModelRouter
+	if mg.HasTable(&tables.TableModelRouter{}) {
+		if existing, err = routersBeforeRulesMigration(tx); err != nil {
+			return nil, fmt.Errorf("read model routers: %w", err)
+		}
+	}
+	return PlanModelRoutersFromRoutingRules(rules, settings, existing)
+}
+
+// PlanModelRoutersFromRoutingRules maps rules to model routers (ModelRoutersFromRoutingRules) and
+// prepares each router as the migration saves it, leaving out, with why, every router that cannot
+// be saved. It reads and writes no database: PlanRoutingRulesMigration calls it with what it reads,
+// and a tool with rules from elsewhere calls it directly.
+func PlanModelRoutersFromRoutingRules(rules []tables.TableRoutingRule, settings *ComplexityAnalyzerConfig, existing []ModelRouter) (*RoutingRulesMigrationPlan, error) {
+	migration, err := ModelRoutersFromRoutingRules(rules, settings, existing)
+	if err != nil {
+		return nil, err
+	}
+	plan := &RoutingRulesMigrationPlan{Rules: rules, Moved: migration.Moved, Notes: migration.Notes}
+	for i := range migration.Routers {
+		router, err := prepareModelRouter(&migration.Routers[i])
+		if err == nil {
+			err = ValidateModelRouterRouting(router.Routing)
+		}
+		if err != nil {
+			plan.LeftOut = append(plan.LeftOut, LeftOutModelRouter{ID: migration.Routers[i].ID, Err: err})
+			continue
+		}
+		plan.Routers = append(plan.Routers, router)
+	}
+	return plan, nil
+}
+
+// migrationRoutingRulesToModelRouters copies every routing rule into the model routers that route
+// as it does (see ModelRoutersFromRoutingRules), in one transaction. The rules and their targets
+// are left as they are, so an installation that goes back to a release with routing rules finds
+// them. It writes nothing when there are no rules.
+//
+// Routing rules no longer route a request: from the release that runs this, only model routers
+// do, so a rule and the router made from it never both act on one.
+//
+// Its rollback removes the routers it made (deleteModelRoutersMadeFromRoutingRules) and keeps
+// every other router.
+func migrationRoutingRulesToModelRouters(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	const migrationName = RoutingRulesMigrationName
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if !tx.Migrator().HasTable(&tables.TableModelRouter{}) {
+				return nil
+			}
+			migration, err := PlanRoutingRulesMigration(ctx, tx, logger, migrationName)
+			if err != nil || migration == nil {
+				return err
+			}
+			// A router that cannot be saved is left out with a warning: failing here would stop
+			// this migration and every migration queued behind it.
+			for _, left := range migration.LeftOut {
+				logger.Warn("[configstore] %s: model router %q cannot be saved and is left out: %v", migrationName, left.ID, left.Err)
+			}
+			made := 0
+			for i := range migration.Routers {
+				router := migration.Routers[i]
+				row, err := modelRouterToTable(&router)
+				if err != nil {
+					return fmt.Errorf("model router %q: %w", router.ID, err)
+				}
+				if err := tx.Select(routingRulesMigrationRouterColumns).Create(row).Error; err != nil {
+					return fmt.Errorf("create model router %q: %w", router.ID, err)
+				}
+				// Targets carry no foreign key, so rows stored under this id without a router are
+				// cleared first and the router holds only its own, as writeModelRouterTargets does.
+				if err := tx.Where("router_id = ?", router.ID).Delete(&tables.TableModelRouterTarget{}).Error; err != nil {
+					return fmt.Errorf("clear the targets stored under model router %q: %w", router.ID, err)
+				}
+				for j := range router.Targets {
+					target := router.Targets[j]
+					target.RouterID = router.ID
+					if err := tx.Select(routingRulesMigrationTargetColumns).Create(&target).Error; err != nil {
+						return fmt.Errorf("write the targets of model router %q: %w", router.ID, err)
+					}
+				}
+				made++
+			}
+			for _, moved := range migration.Moved {
+				if err := tx.Model(&tables.TableModelRouter{}).Where("id = ?", moved.RouterID).Update("priority", moved.Routing.Priority).Error; err != nil {
+					return fmt.Errorf("move model router %q: %w", moved.RouterID, err)
+				}
+			}
+			for _, note := range migration.Notes {
+				for _, adjusted := range note.Adjusted {
+					logger.Info("[configstore] %s: routing rule %q (%s): %s", migrationName, note.RuleName, note.RuleID, adjusted)
+				}
+				for _, flagged := range note.Flagged {
+					logger.Warn("[configstore] %s: routing rule %q (%s): %s", migrationName, note.RuleName, note.RuleID, flagged)
+				}
+			}
+			logger.Info("[configstore] %s: %d routing rule(s) became %d model router(s); %d existing router(s) moved after them", migrationName, len(migration.Rules), made, len(migration.Moved))
+			return nil
+		},
+		// The rollback is partial: it deletes the routers made from the rules, but the existing
+		// routers the migration moved after them keep their new priorities, which keep their order.
+		Rollback: func(tx *gorm.DB) error {
+			return deleteModelRoutersMadeFromRoutingRules(tx.WithContext(ctx))
 		},
 	}})
 	if err := m.Migrate(); err != nil {

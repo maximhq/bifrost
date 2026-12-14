@@ -11,6 +11,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/valyala/fasthttp"
 )
 
@@ -171,7 +172,7 @@ func postMCPClient(t *testing.T, body string) (int, string) {
 	t.Helper()
 	SetLogger(&mockLogger{})
 	h := &MCPHandler{
-		store:             &lib.Config{ConfigStore: newRealOAuth2Store(t), ClientConfig: &configstore.ClientConfig{}},
+		store:             libtest.WithSettings(t, &lib.Config{ConfigStore: newRealOAuth2Store(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}),
 		manager:           failingMCPManager{},
 		governanceManager: pricingOverrideTestGovernanceManager{},
 	}

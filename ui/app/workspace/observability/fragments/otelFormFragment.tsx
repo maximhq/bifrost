@@ -41,6 +41,7 @@ interface StoredOtelProfile {
 	overhead_breakdown_enabled?: boolean;
 	metrics_endpoint?: string | SecretVar;
 	metrics_push_interval?: number;
+	custom_labels?: string[];
 	export_timeout?: number;
 	request_headers?: string[];
 	disable_content_logging?: boolean;
@@ -114,6 +115,7 @@ const emptyProfile = (): ProfileForm => ({
 	overhead_breakdown_enabled: false,
 	metrics_endpoint: emptySecretVar(),
 	metrics_push_interval: 15,
+	custom_labels: [],
 	export_timeout: 5,
 	request_headers: [],
 	disable_content_logging: false,
@@ -140,6 +142,7 @@ const toProfileForm = (p?: StoredOtelProfile): ProfileForm => ({
 	overhead_breakdown_enabled: p?.overhead_breakdown_enabled ?? false,
 	metrics_endpoint: toSecretVarFormValue(p?.metrics_endpoint),
 	metrics_push_interval: p?.metrics_push_interval ?? 15,
+	custom_labels: p?.custom_labels ?? [],
 	export_timeout: p?.export_timeout ?? 5,
 	request_headers: p?.request_headers ?? [],
 	disable_content_logging: p?.disable_content_logging ?? false,
@@ -917,6 +920,31 @@ function OtelProfileSection({ form, control, index, hasOtelAccess, canRemove, op
 													/>
 												</FormControl>
 												<FormDescription>{t("connectors.otel.pushIntervalHelp")}</FormDescription>
+												<FormMessage />
+											</FormItem>
+										)}
+									/>
+
+									<FormField
+										control={control}
+										name={`${base}.custom_labels`}
+										render={({ field }) => (
+											<FormItem className="w-full">
+												<FormLabel>
+													{t("connectors.otel.customLabels")}{" "}
+													<span className="text-muted-foreground font-normal">{t("connectors.otel.optional")}</span>
+												</FormLabel>
+												<FormDescription>{t("connectors.otel.customLabelsHelp")}</FormDescription>
+												<FormControl>
+													<RequestHeadersTextarea
+														className="h-20"
+														placeholder="app_id, environment" // i18n-ignore: example label names
+														disabled={!hasOtelAccess}
+														value={field.value ?? []}
+														onChange={field.onChange}
+														data-testid={`otel-custom-labels-textarea-${index}`}
+													/>
+												</FormControl>
 												<FormMessage />
 											</FormItem>
 										)}

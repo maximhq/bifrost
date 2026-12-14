@@ -13,7 +13,7 @@ import (
 // newTestPlugin builds a drop-params-enabled plugin backed by an in-memory
 // catalog seeded with supported, so tests can exercise the full
 // PreLLMHook/PostLLMHook pair without a datasheet sync.
-func newTestPlugin(t *testing.T, supported map[string][]string) *CompatPlugin {
+func newTestPlugin(t testing.TB, supported map[string][]string) *CompatPlugin {
 	t.Helper()
 	ds := testDatasheet(t, nil)
 	ds.SetSupportedParamsForTest(supported)
@@ -319,6 +319,10 @@ func TestDecisionToResponsesEmulationOptIn(t *testing.T) {
 		{name: "decision model on gemini is native", enabled: true, req: decision(schemas.Gemini, "gemini-decision-1")},
 		{name: "chat model on gemini marked", enabled: true, req: decision(schemas.Gemini, "gemini-3-flash"), wantConverted: true},
 		{name: "gemini decision model on vertex marked", enabled: true, req: decision(schemas.Vertex, "gemini-decision-1"), wantConverted: true},
+		{name: "rune on fireworks is native", enabled: true, req: decision(schemas.Fireworks, "accounts/fireworks/models/rune")},
+		{name: "short rune on fireworks is native", enabled: true, req: decision(schemas.Fireworks, "rune")},
+		{name: "chat model on fireworks marked", enabled: true, req: decision(schemas.Fireworks, "accounts/fireworks/models/glm-5p3-flash"), wantConverted: true},
+		{name: "rune on openai marked", enabled: true, req: decision(schemas.OpenAI, "accounts/fireworks/models/rune"), wantConverted: true},
 		{name: "chat model on perplexity marked", enabled: true, req: decision(schemas.Perplexity, "sonar-pro"), wantConverted: true},
 		{name: "decider on openai marked", enabled: true, req: decision(schemas.OpenAI, "pplx-decider-v1.1-27b"), wantConverted: true},
 		{name: "system one model on ollama is native", enabled: true, req: decision(schemas.Ollama, "nimble")},
@@ -379,6 +383,134 @@ func TestConfigConvertDecisionToResponsesDefaultsOff(t *testing.T) {
 	}
 	if !c.ConvertDecisionToResponses {
 		t.Error("convert_decision_to_responses should be true when set")
+	}
+}
+
+// TestDropParamsPrefersProviderQualifiedRow guards against a bare catalog row
+// (here a Decisions-only OpenAI row with no function-calling surface) governing
+// the allowlist of the same model served through another provider.
+func TestDropParamsPrefersProviderQualifiedRow(t *testing.T) {
+	p := newTestPlugin(t, map[string][]string{
+		"openai/gpt-6-luna":            {"temperature", "top_p"},
+		"openrouter/openai/gpt-6-luna": {"temperature", "tools", "tool_choice"},
+	})
+	ctx := newTestContext()
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenRouter,
+			Model:    "openai/gpt-6-luna",
+			Params: &schemas.ChatParameters{
+				Tools:      []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "echo"}}},
+				ToolChoice: &schemas.ChatToolChoice{ChatToolChoiceStr: schemas.Ptr("required")},
+			},
+		},
+	}
+	out, _, err := p.PreLLMHook(ctx, req)
+	if err != nil {
+		t.Fatalf("PreLLMHook: %v", err)
+	}
+	got := out.ChatRequest.Params
+	if len(got.Tools) != 1 || got.ToolChoice == nil {
+		t.Fatalf("tools/tool_choice were dropped using the bare openai row: tools=%d tool_choice=%v", len(got.Tools), got.ToolChoice)
+	}
+
+	// Without a qualified row the bare row still applies (unchanged behavior).
+	p2 := newTestPlugin(t, map[string][]string{"openai/gpt-6-luna": {"temperature"}})
+	req2 := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenRouter,
+			Model:    "openai/gpt-6-luna",
+			Params:   &schemas.ChatParameters{Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "echo"}}}},
+		},
+	}
+	out2, _, err := p2.PreLLMHook(newTestContext(), req2)
+	if err != nil {
+		t.Fatalf("PreLLMHook: %v", err)
+	}
+	if len(out2.ChatRequest.Params.Tools) != 0 {
+		t.Fatalf("bare row fallback should still drop unsupported tools")
+	}
+}
+
+func TestDropParamsPlainModelIgnoresNarrowQualifiedRow(t *testing.T) {
+	// The bare gpt-4.1 row is chat. The live openai/gpt-4.1 row
+	// describes LiteLLM image generation, with a narrower allowlist.
+	p := newTestPlugin(t, map[string][]string{
+		"gpt-4.1":        {"seed", "top_p", "temperature", "tools"},
+		"openai/gpt-4.1": {"temperature", "top_p", "tools"},
+	})
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4.1",
+			Params:   &schemas.ChatParameters{Seed: schemas.Ptr(42)},
+		},
+	}
+	out, _, err := p.PreLLMHook(newTestContext(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.ChatRequest.Params.Seed; got == nil || *got != 42 {
+		t.Fatalf("expected seed 42 after compat, got %v", got)
+	}
+}
+
+func TestDropParamsResponsesResolvesAliasBeforeQualifiedLookup(t *testing.T) {
+	p := newTestPlugin(t, map[string][]string{
+		"openai/gpt-6-luna":            {"temperature"},
+		"openrouter/openai/gpt-6-luna": {"max_tool_calls"},
+	})
+	p.modelCatalog.SetKeyConfigForProvider(schemas.OpenRouter, []schemas.Key{{
+		ID:      "router-key",
+		Aliases: schemas.KeyAliases{"luna": {ModelID: "openai/gpt-6-luna"}},
+	}})
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenRouter,
+			Model:    "luna",
+			Params:   &schemas.ResponsesParameters{MaxToolCalls: schemas.Ptr(3)},
+		},
+	}
+	out, _, err := p.PreLLMHook(newTestContext(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.ResponsesRequest.Params.MaxToolCalls; got == nil || *got != 3 {
+		t.Fatalf("expected max_tool_calls 3 after compat, got %v", got)
+	}
+}
+
+func BenchmarkCompatSupportedParameters(b *testing.B) {
+	p := newTestPlugin(b, map[string][]string{
+		"gpt-4.1":                      {"seed", "temperature", "top_p", "tools"},
+		"openai/gpt-4.1":               {"temperature"},
+		"openrouter/openai/gpt-6-luna": {"temperature", "tools", "tool_choice"},
+	})
+	p.modelCatalog.SetKeyConfigForProvider(schemas.OpenRouter, []schemas.Key{{
+		ID:      "router-key",
+		Aliases: schemas.KeyAliases{"luna": {ModelID: "openai/gpt-6-luna"}},
+	}})
+	cases := []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+	}{
+		{"plain", schemas.OpenAI, "gpt-4.1"},
+		{"qualified", schemas.OpenRouter, "openai/gpt-6-luna"},
+		{"alias", schemas.OpenRouter, "luna"},
+		{"miss", schemas.OpenAI, "unknown"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				p.supportedParametersFor(tc.provider, tc.model)
+			}
+		})
 	}
 }
 

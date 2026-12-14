@@ -58,7 +58,6 @@ func TestEnableClient_StillPendingVerification_KeepsThatState(t *testing.T) {
 			authType: schemas.MCPAuthTypePerUserHeaders,
 			mutate: func(c *schemas.MCPClientConfig) {
 				c.PendingOAuthConfig = nil
-				c.DiscoveredTools = nil
 			},
 		},
 		{
@@ -66,7 +65,6 @@ func TestEnableClient_StillPendingVerification_KeepsThatState(t *testing.T) {
 			authType: schemas.MCPAuthTypeTokenExchange,
 			mutate: func(c *schemas.MCPClientConfig) {
 				c.PendingOAuthConfig = nil
-				c.DiscoveredTools = nil
 			},
 		},
 	}
@@ -171,8 +169,8 @@ func TestAddClient_TokenExchange_VerifiedWithZeroTools_IsNotReParked(t *testing.
 		Audience: "https://example.invalid/api",
 		ClientID: schemas.NewSecretVar("exchange-app"),
 	}
-	// Exactly what AfterFind produces for a verified server with no tools.
-	config.DiscoveredTools = map[string]schemas.ChatTool{}
+	// What the discovery store holds for a verified server with no tools.
+	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{}}))
 
 	require.NoError(t, addClient(context.Background(), m, config))
 
@@ -194,8 +192,8 @@ func TestAwaitsAdminVerification_ReadsTheClientsRecord(t *testing.T) {
 		schemas.MCPAuthTypeHeaders,
 	} {
 		t.Run(string(authType), func(t *testing.T) {
-			pending := &schemas.MCPClientConfig{AuthType: authType, PendingVerification: true, DiscoveredTools: map[string]schemas.ChatTool{"a": {}}}
-			assert.True(t, awaitsAdminVerification(pending), "recorded as pending, whatever it holds")
+			pending := &schemas.MCPClientConfig{AuthType: authType, PendingVerification: true}
+			assert.True(t, awaitsAdminVerification(pending), "recorded as pending")
 
 			verified := &schemas.MCPClientConfig{AuthType: authType, PendingOAuthConfig: &schemas.OAuth2Config{}}
 			assert.False(t, awaitsAdminVerification(verified), "no tools and a stash do not make a verified client pending")
@@ -205,16 +203,15 @@ func TestAwaitsAdminVerification_ReadsTheClientsRecord(t *testing.T) {
 }
 
 // newVerifiedClientConfig builds a client whose one-time admin verification has
-// already run: DiscoveredTools is non-nil, which is the whole of what
+// already run: PendingVerification is false, which is the whole of what
 // awaitsAdminVerification reads for these auth types.
-func newVerifiedClientConfig(id string, authType schemas.MCPAuthType, discovered map[string]schemas.ChatTool) *schemas.MCPClientConfig {
+func newVerifiedClientConfig(id string, authType schemas.MCPAuthType) *schemas.MCPClientConfig {
 	config := &schemas.MCPClientConfig{
 		ID:               id,
 		Name:             "verified" + id,
 		AuthType:         authType,
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
-		DiscoveredTools:  discovered,
 	}
 	if authType == schemas.MCPAuthTypeTokenExchange {
 		config.TokenExchange = &schemas.MCPTokenExchangeConfig{
@@ -251,9 +248,8 @@ func TestUpdateClient_VerifiedClientStaysVerified(t *testing.T) {
 			discovered: map[string]schemas.ChatTool{"verifiedclient-lookup": {}},
 		},
 		{
-			// Verified, and the server exposes nothing. Still verified: nil-ness
-			// is the discriminator, so the empty map has to survive as an empty
-			// map rather than collapse to nil.
+			// Verified, and the server exposes nothing. Still verified: the
+			// record of the admin step decides, not the tools.
 			name:       "verified with zero tools",
 			authType:   schemas.MCPAuthTypePerUserHeaders,
 			discovered: map[string]schemas.ChatTool{},
@@ -265,13 +261,14 @@ func TestUpdateClient_VerifiedClientStaysVerified(t *testing.T) {
 			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 			defer m.checkerManager.StopAll()
 
-			config := newVerifiedClientConfig("client", tc.authType, tc.discovered)
+			config := newVerifiedClientConfig("client", tc.authType)
 			putClient(m, &schemas.MCPClientState{
 				Name:            config.Name,
 				ExecutionConfig: config,
 				State:           schemas.MCPConnectionStateHealthy,
 				ConnectionInfo:  &schemas.MCPClientConnectionInfo{Type: config.ConnectionType},
 			})
+			require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{Tools: tc.discovered}))
 			require.False(t, awaitsAdminVerification(config), "fixture check: the client starts out verified")
 
 			// An ordinary edit: the editable fields change, nothing else.
@@ -302,47 +299,47 @@ func TestUpdateClient_VerifiedClientStaysVerified(t *testing.T) {
 }
 
 // TestUpdateClient_ReverifiedToolsReplaceTheOldOnes is the other half of the
-// same rule. An update whose request re-ran verification arrives with the tools
-// that run discovered, and those are the current truth: the entry is built from
-// that record, not from the one it replaces, so no stale tool list is pinned to
-// the client.
+// same rule. An update whose request re-ran verification is followed by the
+// discovery that run produced, and that is the current truth: the entry is
+// built from the updated record, not from the one it replaces, and the new
+// discovery replaces the stored one, so no stale tool list is pinned to the
+// client.
 func TestUpdateClient_ReverifiedToolsReplaceTheOldOnes(t *testing.T) {
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	defer m.checkerManager.StopAll()
 
-	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders,
-		map[string]schemas.ChatTool{"verifiedclient-old": {}})
+	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders)
 	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateHealthy,
 		ConnectionInfo:  &schemas.MCPClientConnectionInfo{Type: config.ConnectionType},
 	})
-
-	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) {
-		c.DiscoveredTools = map[string]schemas.ChatTool{"verifiedclient-new": {}}
+	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{
+		Tools: map[string]schemas.ChatTool{"verifiedclient-old": {}},
 	}))
+
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.ToolsToExecute = []string{"*"} }))
+	m.SetClientDiscovery(config.ID, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"verifiedclient-new": {}}})
 
 	m.mu.RLock()
 	updated := m.clientMap[config.ID].dialed
 	m.mu.RUnlock()
 	assert.Same(t, m.config(config.ID), updated, "the entry is built from the record the update carried")
-	assert.Equal(t, map[string]schemas.ChatTool{"verifiedclient-new": {}}, updated.DiscoveredTools)
+	assert.Equal(t, []string{"verifiedclient-new"}, slices.Sorted(maps.Keys(storedTools(m, config.ID))))
 }
 
 // TestUpdateClient_RenameRebindsTheVerifiedTools pins that a per-call client's
 // stored discovery follows a rename, keys and all. UpdateClient rebinds that
 // discovery to the new name, so the tools are served under the name the client
 // has now, and a disable and enable (which keeps a per-call client's discovery)
-// does not bring them back under a name the client no longer has. The record's
-// own DiscoveredTools are the caller's to write.
+// does not bring them back under a name the client no longer has.
 func TestUpdateClient_RenameRebindsTheVerifiedTools(t *testing.T) {
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	defer m.checkerManager.StopAll()
 
 	lookup := schemas.ChatTool{Function: &schemas.ChatToolFunction{Name: "verifiedclient-lookup"}}
-	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders,
-		map[string]schemas.ChatTool{"verifiedclient-lookup": lookup})
+	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders)
 	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
@@ -421,7 +418,7 @@ func TestSetClientDiscovery_RecordsTheVerificationOnTheConfig(t *testing.T) {
 			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 			defer m.checkerManager.StopAll()
 
-			config := newVerifiedClientConfig("client", tc.authType, nil)
+			config := newVerifiedClientConfig("client", tc.authType)
 			config.PendingVerification = true
 			require.True(t, awaitsAdminVerification(config), "fixture check: the client starts out awaiting its admin")
 			putClient(m, &schemas.MCPClientState{
@@ -449,8 +446,7 @@ func TestSetClientDiscovery_RecordsTheVerificationOnTheConfig(t *testing.T) {
 
 			// Recorded on the entry, never by writing into the record: the record
 			// is the caller's, and readers may still hold it.
-			assert.Nil(t, config.DiscoveredTools, "the record a concurrent reader may still hold is left as it was")
-			assert.True(t, config.PendingVerification)
+			assert.True(t, config.PendingVerification, "the record a concurrent reader may still hold is left as it was")
 
 			// The symptom on this path: disable it, enable it, and it must come
 			// back as the working client it was.
@@ -475,7 +471,7 @@ func TestUpdateClient_KeepsTheClientsVerificationRecord(t *testing.T) {
 			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 			defer m.checkerManager.StopAll()
 
-			config := newVerifiedClientConfig("client-edit", schemas.MCPAuthTypePerUserHeaders, map[string]schemas.ChatTool{})
+			config := newVerifiedClientConfig("client-edit", schemas.MCPAuthTypePerUserHeaders)
 			config.Name = "clientedit"
 			config.PerUserHeaderKeys = []string{"x-api-key"}
 			config.PendingVerification = pending
@@ -577,7 +573,7 @@ func TestPerUserDiscoveryClient_GetsNoAdminDiscoveryOrChecker(t *testing.T) {
 		cred := &fakeAdminCredStore{err: errors.New("no admin credential is kept")}
 		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), cred, &MockLogger{}, nil)
 		t.Cleanup(m.checkerManager.StopAll)
-		config := newVerifiedClientConfig("client-per-user", schemas.MCPAuthTypePerUserOauth, nil)
+		config := newVerifiedClientConfig("client-per-user", schemas.MCPAuthTypePerUserOauth)
 		config.Name = "verifiedclientperuser" // UpdateClient refuses a hyphenated name
 		config.PerUserDiscovery = schemas.Ptr(true)
 		return m, cred, config
@@ -653,13 +649,12 @@ func TestUpdateClient_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), &fakeAdminCredStore{err: errors.New("no admin credential")}, &MockLogger{}, nil)
 			defer m.checkerManager.StopAll()
-			config := newVerifiedClientConfig("flip", tc.authType, nil)
+			config := newVerifiedClientConfig("flip", tc.authType)
 			config.PerUserDiscovery = schemas.Ptr(tc.from)
 			config.Disabled = tc.state == schemas.MCPConnectionStateDisabled
 			var tools map[string]schemas.ChatTool
 			if !tc.from {
 				tools = map[string]schemas.ChatTool{config.Name + "-search": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: config.Name + "-search"}}}
-				config.DiscoveredTools = tools
 			}
 			putClient(m, &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config, State: tc.state, ConnectionInfo: &schemas.MCPClientConnectionInfo{Type: config.ConnectionType}})
 			var published []*schemas.MCPDiscovery
@@ -679,23 +674,20 @@ func TestUpdateClient_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 			m.clientMap[config.ID].LastDiscoveryHash = computeDiscoveryHash(m.installedDiscovery(config))
 			m.mu.Unlock()
 
-			// As read back from the store, which the change left with no tools.
+			// As read back from the store.
 			require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) {
 				c.PerUserDiscovery = schemas.Ptr(tc.to)
 				c.PendingVerification = tc.pending
-				c.DiscoveredTools = nil
 			}))
 
 			m.mu.RLock()
 			state := m.clientMap[config.ID].State
-			updated := m.clientMap[config.ID].dialed
 			recorded := m.clientMap[config.ID].pendingVerification
 			m.mu.RUnlock()
 			assert.Equal(t, tc.wantState, state)
 			assert.Equal(t, tc.pending, recorded, "the record the update carried")
 			assert.Equal(t, tc.wantChecker, hasChecker(m, config.ID))
 			assert.Nil(t, m.discoveryStore.GetDiscovery(m.ctx, &shared), "no shared tools are left behind")
-			assert.Nil(t, updated.DiscoveredTools, "nor stored ones carried forward")
 			if tc.to {
 				require.Len(t, published, 1, "turning the flag on withdraws the published tools")
 				assert.Empty(t, published[0].GetTools())
@@ -758,7 +750,7 @@ func TestSetClientDiscovery_VerifyingAPendingClientStartsItsChecker(t *testing.T
 			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 			defer m.checkerManager.StopAll()
 
-			config := newVerifiedClientConfig("client", tc.authType, nil)
+			config := newVerifiedClientConfig("client", tc.authType)
 			config.ToolSyncInterval = 42 * time.Minute
 			config.PendingVerification = true
 			if tc.pending != nil {
@@ -774,12 +766,10 @@ func TestSetClientDiscovery_VerifyingAPendingClientStartsItsChecker(t *testing.T
 			require.Nil(t, registeredChecker(m, config.ID), "fixture check: a pending client has no checker")
 
 			// What the verify handlers do once the admin's credential checks out:
-			// hand UpdateClient the reloaded config carrying the discovered tools,
-			// then install them.
+			// hand UpdateClient the reloaded config, then install the discovery.
 			tools := map[string]schemas.ChatTool{"verifiedclient-lookup": {}}
 			require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) {
 				c.PendingOAuthConfig = nil
-				c.DiscoveredTools = tools
 			}))
 			m.SetClientDiscovery(config.ID, &schemas.MCPDiscovery{Tools: tools})
 
@@ -801,7 +791,7 @@ func TestSetClientDiscovery_VerifiedClientKeepsItsChecker(t *testing.T) {
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	defer m.checkerManager.StopAll()
 
-	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders, map[string]schemas.ChatTool{})
+	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders)
 	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
@@ -826,11 +816,11 @@ func TestSetClientDiscovery_StartsTheCheckerFromTheClientAsItIsThen(t *testing.T
 	tools := map[string]schemas.ChatTool{"verifiedclient-lookup": {}}
 	discovery := &schemas.MCPDiscovery{Tools: tools}
 	// setup registers a pending per_user_headers client with a 42 minute sync interval
-	// and hands UpdateClient its verified config, as the verify handlers do.
+	// and hands UpdateClient its reloaded config, as the verify handlers do.
 	setup := func(t *testing.T) (*MCPManager, *schemas.MCPClientConfig) {
 		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 		t.Cleanup(m.checkerManager.StopAll)
-		config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders, nil)
+		config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders)
 		config.ToolSyncInterval = 42 * time.Minute
 		config.PendingVerification = true
 		putClient(m, &schemas.MCPClientState{
@@ -839,7 +829,7 @@ func TestSetClientDiscovery_StartsTheCheckerFromTheClientAsItIsThen(t *testing.T
 			State:           schemas.MCPConnectionStatePendingVerification,
 			ConnectionInfo:  &schemas.MCPClientConnectionInfo{Type: config.ConnectionType},
 		})
-		require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.DiscoveredTools = tools }))
+		require.NoError(t, editClient(m, config.ID, func(*schemas.MCPClientConfig) {}))
 		return m, config
 	}
 

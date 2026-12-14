@@ -9,6 +9,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -18,7 +19,7 @@ func TestLiveContentRefusesBeforeFetching(t *testing.T) {
 	t.Parallel()
 
 	content := func(enforceAuth bool, id string) *fasthttp.RequestCtx {
-		config := &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth}}
+		config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth}})
 		h := &LiveControlHandler{gateway: &liveGateway{config: config}}
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.SetRequestURI("/v1/live/sessions/" + id + "/content")

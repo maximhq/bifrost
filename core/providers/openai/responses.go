@@ -647,6 +647,8 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 	joinsReasoningBlocks := baseProvider == schemas.VLLM
 	keepConfigurationUpdate := supportsConfigurationUpdateItem(ctx, bifrostReq.Provider)
 	replayAssistantTextAsInput := isMantleGPTOSSResponses(ctx, bifrostReq.Provider, capModel)
+	// Like Codex, send encrypted_function_args to OpenAI only; custom providers are not assumed to be OpenAI.
+	keepEncryptedFunctionArgs := bifrostReq.Provider == schemas.OpenAI
 	replayComputerActions := bifrostReq.Params != nil && slices.ContainsFunc(bifrostReq.Params.Tools, func(t schemas.ResponsesTool) bool {
 		return t.Type == schemas.ResponsesToolTypeComputer
 	})
@@ -907,6 +909,13 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			toolMsgCopy := *message.ResponsesToolMessage
 			toolMsgCopy.CallID = nil
 			toolMsgCopy.Name = nil
+			message.ResponsesToolMessage = &toolMsgCopy
+		}
+
+		// Clone before clearing: the ResponsesToolMessage pointer is shared with the caller's input.
+		if !keepEncryptedFunctionArgs && message.ResponsesToolMessage != nil && message.ResponsesToolMessage.EncryptedFunctionArgs != nil {
+			toolMsgCopy := *message.ResponsesToolMessage
+			toolMsgCopy.EncryptedFunctionArgs = nil
 			message.ResponsesToolMessage = &toolMsgCopy
 		}
 

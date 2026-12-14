@@ -7,10 +7,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -393,7 +395,7 @@ func TestClientConnectionCheckerStart_DoesNotDeadlockAgainstAStop(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 			defer m.checkerManager.StopAll()
-			config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders, map[string]schemas.ChatTool{})
+			config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders)
 			putClient(m, &schemas.MCPClientState{
 				Name:            config.Name,
 				ExecutionConfig: config,
@@ -548,4 +550,144 @@ func TestHandleSSEConnectionLost_MovesTheCheckerOntoTheUnstableCadence(t *testin
 	state, _ = snapshotAddClientState(m, config.ID)
 	require.Equal(t, schemas.MCPConnectionStateUnstable, state.State)
 	assert.False(t, onSteady(), "the checker is on the unstable cadence")
+}
+
+// buildGatedToolServer starts an MCP upstream over streamable HTTP that lists
+// one tool named toolName. With a non-nil gate, until gate is closed a
+// tools/list request signals entered once and waits; once released it is
+// served, or answered with afterGateStatus when that is not zero. It returns
+// the server whose tool set the test can change.
+func buildGatedToolServer(t *testing.T, toolName string, gate <-chan struct{}, entered chan<- struct{}, afterGateStatus int) (*httptest.Server, *server.MCPServer) {
+	t.Helper()
+	s := server.NewMCPServer("test-gated-"+toolName, "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool(toolName, mcpgo.WithDescription(toolName)), func(_ context.Context, _ mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText(toolName), nil
+	})
+	streamable := server.NewStreamableHTTPServer(s)
+	var signalled atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if gate != nil && bytes.Contains(body, []byte(`"method":"tools/list"`)) {
+			if signalled.CompareAndSwap(false, true) {
+				close(entered)
+			}
+			<-gate
+			if afterGateStatus != 0 {
+				http.Error(w, "rejected", afterGateStatus)
+				return
+			}
+		}
+		streamable.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	return ts, s
+}
+
+// TestPerformCheck_PerCall_CredentialChangeDuringCheck_DropsTheOldResult: a
+// per-call check that started from a client's previous credentials and
+// finishes after a discovery made with the new ones was installed must not
+// write its own result, neither its tools when it succeeds nor its failure
+// when it fails. The shared auth types install the new discovery through a
+// credential update; the per-user ones, checked with the admin credential,
+// through the discovery their re-verification hands over. The check that
+// follows, from the new record, installs its result as before.
+func TestPerformCheck_PerCall_CredentialChangeDuringCheck_DropsTheOldResult(t *testing.T) {
+	dir := t.TempDir()
+	for k, v := range map[string]string{
+		"AWS_ACCESS_KEY_ID": "AKIATEST", "AWS_SECRET_ACCESS_KEY": "secret", "AWS_SESSION_TOKEN": "", "AWS_PROFILE": "",
+		"AWS_CONFIG_FILE": dir + "/config", "AWS_SHARED_CREDENTIALS_FILE": dir + "/credentials", "AWS_EC2_METADATA_DISABLED": "true",
+	} {
+		t.Setenv(k, v)
+	}
+	shared := []schemas.MCPAuthType{schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone, schemas.MCPAuthTypeAWSSigV4}
+	perUser := []schemas.MCPAuthType{schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeTokenExchange}
+	for _, authType := range append(shared, perUser...) {
+		for _, oldCheckFails := range []bool{false, true} {
+			name := string(authType) + "/old check succeeds"
+			if oldCheckFails {
+				name = string(authType) + "/old check fails"
+			}
+			t.Run(name, func(t *testing.T) {
+				gate, entered := make(chan struct{}), make(chan struct{})
+				released := false
+				release := func() {
+					if !released {
+						released = true
+						close(gate)
+					}
+				}
+				// A status the probe does not retry, so the failed check ends at once.
+				afterGateStatus := 0
+				if oldCheckFails {
+					afterGateStatus = http.StatusUnprocessableEntity
+				}
+				oldTS, _ := buildGatedToolServer(t, "old_tool", gate, entered, afterGateStatus)
+				newTS, newServer := buildGatedToolServer(t, "new_tool", nil, nil, 0)
+				// Deferred after both servers exist: it runs before their Close, which
+				// waits for the request the gate holds.
+				defer release()
+
+				cred := &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer shared-token"}}}
+				manager := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), cred, &MockLogger{}, nil)
+				config := &schemas.MCPClientConfig{
+					ID:               "client-percall-update-" + string(authType),
+					Name:             "stale",
+					AuthType:         authType,
+					ConnectionType:   schemas.MCPConnectionTypeHTTP,
+					ConnectionString: schemas.NewSecretVar(oldTS.URL),
+				}
+				if authType == schemas.MCPAuthTypeAWSSigV4 {
+					config.AWSSigV4 = &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-1")}
+				}
+				putClient(manager, &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config, State: schemas.MCPConnectionStateHealthy})
+
+				checker := NewClientConnectionChecker(manager, config.ID, time.Minute, false, &MockLogger{})
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					checker.performCheck()
+				}()
+				select {
+				case <-entered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the check never reached tools/list on the previous upstream")
+				}
+
+				updated := *config
+				updated.ConnectionString = schemas.NewSecretVar(newTS.URL)
+				accountOf(manager).set(&updated)
+				if slices.Contains(shared, authType) {
+					require.NoError(t, manager.UpdateClientCredentials(config.ID))
+				} else {
+					discovery, err := manager.performAdminToolDiscovery(context.Background(), &updated, 0)
+					require.NoError(t, err)
+					manager.SetClientDiscovery(config.ID, discovery)
+				}
+				require.Contains(t, storedTools(manager, config.ID), "stale-new_tool", "the discovery made with the new record is installed")
+
+				release()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the check never finished")
+				}
+				tools := storedTools(manager, config.ID)
+				assert.Contains(t, tools, "stale-new_tool", "the discovery made with the new record stays installed")
+				assert.NotContains(t, tools, "stale-old_tool", "a check from the previous record must not install its result over the newer one")
+				manager.mu.RLock()
+				state, failure := manager.clientMap[config.ID].State, manager.clientMap[config.ID].LastFailure
+				manager.mu.RUnlock()
+				assert.Equal(t, schemas.MCPConnectionStateHealthy, state, "a check from the previous record must not write its outcome as the client's state")
+				assert.Nil(t, failure, "a check from the previous record must not record its failure")
+
+				// The next check reads the new record and installs what it finds.
+				newServer.AddTool(mcpgo.NewTool("newer_tool", mcpgo.WithDescription("newer_tool")), func(_ context.Context, _ mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+					return mcpgo.NewToolResultText("newer_tool"), nil
+				})
+				checker.performCheck()
+				assert.Contains(t, storedTools(manager, config.ID), "stale-newer_tool", "a check from the current record installs its result")
+			})
+		}
+	}
 }

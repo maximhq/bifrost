@@ -62,15 +62,15 @@ func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bf
 				if origin == "" {
 					return true
 				}
-				return IsOriginAllowed(origin, config.ClientConfig.AllowedOrigins)
+				return IsOriginAllowed(origin, config.ClientSettings().AllowedOrigins)
 			},
 		},
 	}, nil
 }
 
 // requireWSDependencies returns the missing-dependency error for the first of a WebSocket
-// handler's required dependencies that is nil (client, config with its WebSocket and client
-// configs and its live store, pool), naming handler, or nil when all are set.
+// handler's required dependencies that is nil (client, config with its WebSocket config and
+// its live store, pool), naming handler, or nil when all are set.
 func requireWSDependencies(handler string, client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) error {
 	switch {
 	case client == nil:
@@ -81,8 +81,6 @@ func requireWSDependencies(handler string, client *bifrost.Bifrost, config *lib.
 		return MissingDependency(handler, "pool")
 	case config.WebSocketConfig == nil:
 		return MissingDependency(handler, "config.WebSocketConfig")
-	case config.ClientConfig == nil:
-		return MissingDependency(handler, "config.ClientConfig")
 	case config.LiveStore == nil:
 		return MissingDependency(handler, "config.LiveStore")
 	}

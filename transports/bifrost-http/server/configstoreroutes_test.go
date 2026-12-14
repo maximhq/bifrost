@@ -17,6 +17,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/valyala/fasthttp"
 )
 
@@ -81,11 +82,8 @@ func TestFileOnlyModeRefusesConfigurationRoutes(t *testing.T) {
 	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	live := liveStoreForTest(t)
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{}}
-	if err := config.AttachLiveStore(live); err != nil {
-		t.Fatal(err)
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})
+	live := config.LiveStore
 	// The feature flags, the OAuth provider, the per-user headers provider and the per-user
 	// discovery store are built by config loading in every mode, and the client by boot; the
 	// handlers that need them are not built without them.

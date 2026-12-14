@@ -56,17 +56,14 @@ type RelayManager interface {
 	DeleteRelay(ctx context.Context, name string) ([]string, error)
 }
 
-// NewRelaysHandler builds the handler. runtime, manager, config (with its client config) and
-// governanceManager are required.
+// NewRelaysHandler builds the handler. runtime, manager, config and governanceManager are
+// required.
 func NewRelaysHandler(runtime *relay.Manager, manager RelayManager, config *lib.Config, governanceManager GovernanceManager) (*RelaysHandler, error) {
 	if runtime == nil {
 		return nil, MissingDependency("relays", "runtime")
 	}
 	if config == nil {
 		return nil, MissingDependency("relays", "config")
-	}
-	if config.ClientConfig == nil {
-		return nil, MissingDependency("relays", "config.ClientConfig")
 	}
 	if governanceManager == nil {
 		return nil, MissingDependency("relays", "governanceManager")
@@ -249,12 +246,28 @@ func (h *RelaysHandler) update(ctx *fasthttp.RequestCtx) {
 	if requireGenuineAuthForRelayChange(ctx, previous, &cfg) {
 		return
 	}
+	// Removing a route prunes its ID from stored grants, so the keys granted the relay are read
+	// first and reloaded after, as a delete does. A route sent back with its ID is kept.
+	var granted []string
+	if removesRoutes(previous, &cfg) {
+		if granted, err = h.runtime.GrantedVirtualKeyIDs(workCtx, name); err != nil {
+			h.storeError(ctx, err)
+			return
+		}
+	}
 	updated, err := h.manager.UpdateRelay(workCtx, name, &cfg)
 	if err != nil {
 		h.storeError(ctx, err)
 		return
 	}
 	lib.RecordAuditChange(ctx, "relay.updated", "relay", name, name, endpointView(previous), endpointView(updated))
+	if removesRoutes(previous, updated) {
+		if err := reloadGrantingVirtualKeys(workCtx, h.governanceManager, granted); err != nil {
+			logger.Error("failed to reload in-memory state after updating relay %s: %v", name, err)
+			SendReloadFailure(ctx, "Relay updated")
+			return
+		}
+	}
 	SendJSON(ctx, h.view(updated))
 }
 
@@ -284,6 +297,16 @@ func (h *RelaysHandler) delete(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
+}
+
+// removesRoutes reports whether next leaves out a route ID previous has.
+func removesRoutes(previous, next *schemas.RelayConfig) bool {
+	for _, route := range previous.Routes {
+		if !slices.ContainsFunc(next.Routes, func(r schemas.RelayRouteConfig) bool { return r.ID == route.ID }) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *RelaysHandler) storeError(ctx *fasthttp.RequestCtx, err error) {
@@ -817,7 +840,7 @@ func (h *RelaysHandler) resolveRelayVirtualKeyOptions(ctx *fasthttp.RequestCtx, 
 	for _, key := range h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, ids) {
 		existing[key.ID] = struct{}{}
 	}
-	hideDeleted := h.config.ClientConfig.HideDeletedVirtualKeysInFilters
+	hideDeleted := h.config.ClientSettings().HideDeletedVirtualKeysInFilters
 	resolved := make([]logstore.RelayFilterOption, 0, len(options))
 	for _, option := range options {
 		if _, ok := existing[option.ID]; ok {

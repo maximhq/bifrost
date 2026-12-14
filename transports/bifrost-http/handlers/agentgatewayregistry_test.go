@@ -115,10 +115,12 @@ func (fixedAgentRegistrationManager) DeleteAgentRegistration(context.Context, st
 	return nil
 }
 
-// TestAgentRefreshFailureStillReloadsGrantedKeys checks that an agent create, update or delete whose
-// own refresh fails still reloads the virtual keys that gained or lost the agent's grant before
-// answering 500. Otherwise a key the write revoked keeps the grant, and a retry cannot repair it:
-// the retry reads the registration already written, which no longer names that key.
+// TestAgentRefreshFailureStillReloadsGrantedKeys checks that an agent create or update whose own
+// refresh fails still reloads the virtual keys that gained or lost the agent's grant before
+// answering 500; a delete makes no key reload of its own, since its manager's removal re-reads the
+// keys granted the agent through the live store's links. Otherwise a key the write revoked keeps
+// the grant, and a retry cannot repair it: the retry reads the registration already written, which
+// no longer names that key.
 func TestAgentRefreshFailureStillReloadsGrantedKeys(t *testing.T) {
 	ctx := context.Background()
 	store := &agentAuthStore{registrations: map[string]schemas.AgentRegistration{
@@ -161,10 +163,9 @@ func TestAgentRefreshFailureStillReloadsGrantedKeys(t *testing.T) {
 	deleteCtx := &fasthttp.RequestCtx{}
 	deleteCtx.SetUserValue("name", "alpha")
 	h.delete(deleteCtx)
-	require.Equal(t, fasthttp.StatusInternalServerError, deleteCtx.Response.StatusCode(), string(deleteCtx.Response.Body()))
-	require.Contains(t, string(deleteCtx.Response.Body()), "Agent deleted in database but failed to reload in-memory state")
+	require.Equal(t, fasthttp.StatusNoContent, deleteCtx.Response.StatusCode(), string(deleteCtx.Response.Body()))
 	requireSingleAuditChange(t, deleteCtx, "agent.deleted")
-	require.Equal(t, [][]string{{"vk-v"}}, reloader.reloadedBatches, "the key the deleted agent granted is reloaded")
+	require.Empty(t, reloader.reloadedBatches, "a delete makes no key reload of its own")
 }
 
 // deleteResultRegistrations answers every delete with err, as a deployment's registration manager
@@ -189,9 +190,9 @@ func (m deleteResultRegistrations) DeleteAgentRegistration(context.Context, stri
 }
 
 // TestAgentDeleteAnswersASavedButStaleDelete checks the delete route against a registration manager
-// whose delete is saved but whose own in-memory follow-up failed: the route still drops the agent's
-// record and answers the 500 that says the delete is saved, while a delete that failed outright
-// keeps the record and is answered as a failed delete.
+// whose delete is saved but whose in-memory follow-up failed: the route records the delete and
+// answers the 500 that says the delete is saved, while a delete that failed outright records nothing
+// and is answered as a failed delete. Dropping the record is the manager's, never the route's.
 func TestAgentDeleteAnswersASavedButStaleDelete(t *testing.T) {
 	ctx := context.Background()
 	config := libtest.Config(t, nil, nil)
@@ -224,5 +225,5 @@ func TestAgentDeleteAnswersASavedButStaleDelete(t *testing.T) {
 	require.Contains(t, string(reqCtx.Response.Body()), "Agent deleted in database but failed to reload in-memory state")
 	requireSingleAuditChange(t, reqCtx, "agent.deleted")
 	_, ok = agents.Get("alpha")
-	require.False(t, ok, "a saved delete still drops the record")
+	require.True(t, ok, "the route changes no memory of its own")
 }
