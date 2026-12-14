@@ -7,6 +7,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
@@ -118,11 +119,10 @@ func TestAuthenticationRefusalObserverRecoversFromARecordPanic(t *testing.T) {
 			name = "with a logger"
 		}
 		t.Run(name, func(t *testing.T) {
-			previous := logger
-			t.Cleanup(func() { logger = previous })
-			logger = nil
+			t.Cleanup(func() { SetLogger(&mockLogger{}) })
+			SetLogger(nil)
 			if withLogger {
-				logger = &mockLogger{}
+				SetLogger(&mockLogger{})
 			}
 			ctx := &fasthttp.RequestCtx{}
 			observer := authenticationRefusalObserver(func(*fasthttp.RequestCtx, schemas.AuthenticationRefusal) {
@@ -222,6 +222,7 @@ func TestAuthenticationRefusalContextCarriesOnlyTraceLinkageAndRequestID(t *test
 	source.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"x-bf-vk": "sk-bf-secret"})
 	source.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"authorization": {"Bearer upstream"}})
 	source.SetValue(schemas.BifrostContextKeyMCPExtraHeaders, map[string][]string{"authorization": {"Bearer upstream"}})
+	require.True(t, source.SetGrant(grant.New()))
 
 	refusalCtx := authenticationRefusalContext(source)
 	assert.Same(t, tracer, refusalCtx.Value(schemas.BifrostContextKeyTracer))
@@ -233,6 +234,7 @@ func TestAuthenticationRefusalContextCarriesOnlyTraceLinkageAndRequestID(t *test
 	for _, key := range identityKeys {
 		assert.Nil(t, refusalCtx.Value(key), key)
 	}
+	assert.Nil(t, refusalCtx.Grant())
 
 	t.Run("an empty source yields an empty context", func(t *testing.T) {
 		empty := authenticationRefusalContext(context.Background())

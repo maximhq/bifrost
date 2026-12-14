@@ -83,7 +83,7 @@ func authenticationRefusalObserver(record func(ctx *fasthttp.RequestCtx, refusal
 				reason = schemas.AuthenticationRefusalAuthenticationRefused
 			}
 			defer func() {
-				if r := recover(); r != nil && logger != nil {
+				if r := recover(); r != nil {
 					logger.Warn("failed to record authentication refusal for %s: %v", ctx.Path(), r)
 				}
 			}()
