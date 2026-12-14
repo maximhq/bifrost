@@ -381,13 +381,15 @@ write_config() {
     { "client_id": "gov41", "name": "gov41", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/gov41/mcp", "auth_type": "none", "tools_to_execute": [] }
   ],
   "virtual_mcps": [
-    { "name": "GOV-41 boot", "endpoint_slug": "gov41-vm", "tools": [{ "mcp_client_id": "gov41", "tool_names": ["*"] }], "virtual_key_ids": ["gov41-vk"] }
+    { "name": "GOV-41 boot", "endpoint_slug": "gov41-vm", "tools": [{ "mcp_client_id": "gov41", "tool_names": ["*"] }], "virtual_key_ids": ["gov41-vk", "gov41-vm-vk"] }
   ] },
   "governance": {
     "virtual_keys": [
       { "id": "gov41-vk", "name": "GOV-41 boot key", "value": "sk-bf-gov41-boot-value", "is_active": true,
         "provider_configs": [{ "provider": "openai", "allowed_models": ["*"], "key_ids": ["*"], "weight": 1.0 }],
-        "mcp_configs": [{ "mcp_client_name": "gov41", "tools_to_execute": ["*"] }] }
+        "mcp_configs": [{ "mcp_client_name": "gov41", "tools_to_execute": ["*"] }] },
+      { "id": "gov41-vm-vk", "name": "GOV-41 attachment-only key", "value": "sk-bf-gov41-vm-only-value", "is_active": true,
+        "provider_configs": [{ "provider": "openai", "allowed_models": ["*"], "key_ids": ["*"], "weight": 1.0 }] }
     ]
   },
   "providers": {

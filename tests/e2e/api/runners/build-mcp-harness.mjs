@@ -8106,15 +8106,20 @@ const GOV39 = folder("GOV-39 A VK's reads stay on its granted servers", "Setup: 
 // declared there, so the link has to exist before any admin call runs. A key that was never
 // attached is refused on /mcp/<slug>, which is what this case pins. The client boots with
 // tools_to_execute [] so no other test sees its tools, and this case widens it and deletes it.
-const GOV41 = folder("GOV-41 Boot config links a Virtual MCP to its virtual key", "Setup: config.json declares the client gov41 (tools_to_execute [] so no other test sees its tools), the virtual key gov41 (value sk-bf-gov41-boot-value) with a grant on that client, and the Virtual MCP gov41-vm over it; none of them is created through the API. The test widens the client to every tool, calls the Virtual MCP with the config.json virtual key and deletes the client.", [
+// The second boot key, gov41-vm-vk, carries no mcp_configs of its own and is attached to the
+// Virtual MCP through virtual_key_ids only, so its tools can come from nowhere but that
+// attachment; gov41-vk keeps a direct grant on the client and would still list tools without it.
+const GOV41 = folder("GOV-41 Boot config links a Virtual MCP to its virtual key", "Setup: config.json declares the client gov41 (tools_to_execute [] so no other test sees its tools), the virtual key gov41 (value sk-bf-gov41-boot-value) with a grant on that client, the virtual key gov41-vm-vk with no mcp_configs at all, and the Virtual MCP gov41-vm over that client attached to both keys; none of them is created through the API. The test widens the client to every tool, calls the Virtual MCP with each config.json virtual key, checks that the attachment alone is refused on the client slug, and deletes the client.", [
   getClient("GOV-41", "gov41", "gov41 is healthy from boot before its tools are widened", [clientState("healthy")], { pre: waitForClient("gov41", "c.state === 'healthy'", 160) }),
   request("GOV-41", "the management API stored the config.json attachment", "GET", "/api/mcp/virtual-mcps?search=GOV-41", { asserts: [A.status(200),
     A.custom("one Virtual MCP is returned", ["pm.expect(pm.response.json().total_count, 'body: ' + pm.response.text()).to.equal(1);"]),
     A.custom("virtual_mcps[0].endpoint_slug is gov41-vm", ["pm.expect(pm.response.json().virtual_mcps[0].endpoint_slug, 'body: ' + pm.response.text()).to.eql('gov41-vm');"]),
-    A.custom("virtual_mcps[0].virtual_key_ids is [gov41-vk]", ["pm.expect(pm.response.json().virtual_mcps[0].virtual_key_ids, 'body: ' + pm.response.text()).to.eql(['gov41-vk']);"]),
+    A.custom("virtual_mcps[0].virtual_key_ids is [gov41-vk, gov41-vm-vk]", ["pm.expect(pm.response.json().virtual_mcps[0].virtual_key_ids, 'body: ' + pm.response.text()).to.eql(['gov41-vk', 'gov41-vm-vk']);"]),
   ] }),
   clientPut("GOV-41", "setup: gov41 exposes every tool", "gov41", { tools_to_execute: ["*"] }, [A.status(200)]),
   list("GOV-41", "/mcp/gov41-vm with the config.json virtual key", "/mcp/gov41-vm", [{ key: "x-bf-vk", value: "sk-bf-gov41-boot-value" }], [A.status(200), toolNamesInList(["gov41-echo_tool"])]),
+  list("GOV-41", "/mcp/gov41-vm with the attachment-only key", "/mcp/gov41-vm", [{ key: "x-bf-vk", value: "sk-bf-gov41-vm-only-value" }], [A.status(200), toolNamesInList(["gov41-echo_tool"])]),
+  list("GOV-41", "control: /mcp exposes the attachment-only key nothing beyond the Virtual MCP's tools", "/mcp", [{ key: "x-bf-vk", value: "sk-bf-gov41-vm-only-value" }], [A.status(200), toolNamesInList(["gov41-echo_tool"])]),
   deleteClient("GOV-41", "gov41"),
 ]);
 
