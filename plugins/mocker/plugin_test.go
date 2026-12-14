@@ -54,6 +54,16 @@ func (baseAccount *BaseAccount) GetConfigForMCPClientByName(string) (*schemas.MC
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (baseAccount *BaseAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (baseAccount *BaseAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
 // TestMockerPlugin_GetName tests the plugin name
 func TestMockerPlugin_GetName(t *testing.T) {
 	plugin, err := Init(MockerConfig{})

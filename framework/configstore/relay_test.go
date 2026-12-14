@@ -308,6 +308,28 @@ func TestRelayEditPrunesGrantsOnlyWhenARouteIsRemoved(t *testing.T) {
 	assert.Empty(t, rows, "the grant on the removed route is pruned")
 }
 
+// TestRelayCreateThatLosesANameRaceAnswersTheNameIsTaken checks a create whose name another create
+// takes after this one checked it is free: the insert the database refuses is the taken name error,
+// as it is when the check finds the name, not a bare driver error.
+func TestRelayCreateThatLosesANameRaceAnswersTheNameIsTaken(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	rival, err := tables.NewTableRelay(testRelay("tavily"))
+	require.NoError(t, err)
+
+	// Stands in for another create of the same name committing right after this one counted it.
+	raced := false
+	require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("bifrost:test_take_name_after_count", func(tx *gorm.DB) {
+		if _, counted := tx.Statement.Dest.(*int64); counted && !raced && tx.Statement.Table == rival.TableName() {
+			raced = true
+			require.NoError(t, tx.Session(&gorm.Session{NewDB: true}).Create(rival).Error)
+		}
+	}))
+	err = store.CreateRelay(ctx, testRelay("tavily"), "")
+	require.True(t, raced, "the rival create ran between the check and the insert")
+	require.ErrorIs(t, err, ErrRelayExists)
+}
+
 // TestRelayGrantSaveKeepsAGrantPrunedMidSave checks a save still stores its grant when a relay edit
 // prunes the row after the save read it, instead of updating nothing and reporting success.
 func TestRelayGrantSaveKeepsAGrantPrunedMidSave(t *testing.T) {

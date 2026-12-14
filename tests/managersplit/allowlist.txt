@@ -1,6 +1,7 @@
-# Crossings allowed between handlers and managers, checked by TestRepositoryKeepsHandlersAndManagersApart.
-# One entry per line, tab-separated: kind, package, name, "group: reason". A manager write's name is
-# Type.Method followed by "via" and the write it reaches.
+# Crossings allowed between handlers and managers, and store interfaces allowed in core, checked by
+# TestRepositoryKeepsHandlersAndManagersApart. One entry per line, tab-separated: kind, package, name,
+# "group: reason". A manager write's name is Type.Method followed by "via" and the write it reaches;
+# a core store's package is its directory from the repository root.
 # Groups: peer (applying another node's change: no handler runs), boot (config.json loaders, which run
 # before handlers exist), collectionless (a kind with no live-store collection, re-read by its manager),
 # state (node-owned state or a background job, not configuration), cacheaside (a store that owns its
@@ -20,3 +21,8 @@ managerwrite	server	BifrostHTTPServer.RefreshLiveModelsForKey via ConfigStore.Up
 managerwrite	server	BifrostHTTPServer.ReloadProvider via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.UpdateSyncConfig via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.UpsertModelPricingAttributes via ConfigStore.UpsertModelPricingAttributes	queued: the handler runs the transaction; the manager reloads pricing
+corestore	core	SessionAffinityStore	state: the routes and keys session affinity keeps between requests
+corestore	core/agent	PushStore	state: the push configs and deliveries the agent runtime owns
+corestore	core/agent	Store	queued: the agent runtime is to read its registrations through the account
+corestore	core/schemas	MCPCredentialStore	state: the per-call MCP credentials the runtime resolves
+corestore	core/schemas	MCPDiscoveryStore	state: the MCP tool discoveries the runtime makes

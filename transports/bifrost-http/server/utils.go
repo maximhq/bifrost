@@ -289,3 +289,11 @@ func (s *BifrostHTTPServer) updateKeyStatus(
 		logger.Error("failed to refresh %d keys or providers after status updates: %v", len(changed), err)
 	}
 }
+
+// hasClientAndConfigStore reports whether the server has its Bifrost client and a config store.
+// The server builds the client with a relay runtime (RelaysConfig) exactly when it has a config
+// store, so this is also whether the client serves relays: the relay routes, the relay job sweeper
+// and the relay manager methods run only when it holds.
+func (s *BifrostHTTPServer) hasClientAndConfigStore() bool {
+	return s.Client != nil && s.Config != nil && s.Config.ConfigStore != nil
+}

@@ -1280,6 +1280,16 @@ func (account *ComprehensiveTestAccount) GetConfigForMCPClientByName(string) (*s
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (account *ComprehensiveTestAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (account *ComprehensiveTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
 // AllProviderConfigs contains test configurations for all providers
 var AllProviderConfigs = []ComprehensiveTestConfig{
 	{
