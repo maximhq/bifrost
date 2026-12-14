@@ -2111,6 +2111,7 @@ AgentConnectRequest:
   properties:
     agent_name:
       type: string
+      minLength: 1
       description: The per_user_oauth agent to sign in to.
     origin:
       type: string

@@ -2552,10 +2552,11 @@ agent-connections:
     operationId: agent_connections_get
     summary: List agent connections
     description: |
-      Lists the per-user OAuth connections users and virtual keys hold to `per_user_oauth` agents, then the
-      pending, unexpired sign-ins of owners that have no connection yet, newest first. A sign-in for an
-      owner that already has a connection is a reconnect and is reported through that connection. Every
-      filter is repeatable or comma-separated. No row carries a token.
+      Lists the per-user OAuth connections users and virtual keys hold to `per_user_oauth` agents together
+      with the pending, unexpired sign-ins of owners that have no connection yet, as one list sorted newest
+      first and then paged with `limit` and `offset`. A sign-in for an owner that already has a connection
+      is a reconnect and is reported through that connection. Every filter is repeatable or
+      comma-separated. No row carries a token.
     tags:
     - Agent Gateway
     security:
@@ -2634,7 +2635,9 @@ agent-connections-connect:
     summary: Connect your own account to an agent
     description: |
       Starts the signed-in user's own sign-in to a `per_user_oauth` agent, or reuses their pending one, and
-      returns the authorization server's URL for the browser to open. The connection belongs to the user.
+      returns the authorization server's URL for the browser to open. Open `authorize_url` in the same
+      browser that made this request: the callback refuses any other browser. The connection belongs to
+      the user.
 
       Needs a signed-in user who may call the agent; an agent they may not call answers 404, as if it did
       not exist. OSS grants agents to virtual keys only, so on an OSS gateway this answers 403 without a
@@ -2703,7 +2706,8 @@ agent-connection-reauth:
     operationId: agent_connection_reauth_post
     summary: Reconnect an agent connection
     description: Starts a new sign-in for an existing connection, as its owner, and returns the authorization
-      server's URL for the browser to open. Completing it replaces the connection's token. A user's
+      server's URL for the browser to open. Open `authorize_url` in the same browser that made this request,
+      since the callback refuses any other browser. Completing it replaces the connection's token. A user's
       connection is reconnected only by that user; a virtual key's by anyone who can see it.
     tags:
     - Agent Gateway
