@@ -211,6 +211,29 @@ var ignoreGoFields = map[string]string{
 	// Set on every read from the router's meta (the routing rules it was made from) and never stored,
 	// so a config.json entry that sets it changes nothing.
 	"/properties/model_routers/items|migrated_from_routing_rules": "read-only; derived on read from the router's meta, ignored in config.json",
+	// owner is the display form of the owner pair, filled by the read paths; config.json names the
+	// owner with owner_type/owner_id (or the deprecated per-kind ids).
+	"/properties/governance/properties/virtual_keys/items|owner": "response-only; resolved on read from owner_type/owner_id (TableVirtualKey.Owner), not user-configurable via config.json",
+}
+
+// inlineRecordBudgetFields are TableBudget fields that an inline budget under a config.json team or
+// customer never authors: the record it sits under is its owner (ownBudget overwrites every owner
+// column), and usage and overrides are runtime accounting. budget_line documents the inline shape.
+var inlineRecordBudgetFields = []string{
+	"owner_type", "owner_id", "team_id", "customer_id", "business_unit_id", "virtual_key_id",
+	"provider_config_id", "model_config_id", "current_usage", "last_reset", "override_amount",
+	"override_mode", "override_cycles_remaining", "override_cycles_total", "override_anchor_reset",
+}
+
+// init registers inlineRecordBudgetFields for every config.json block that declares records with
+// inline budgets.
+func init() {
+	for _, block := range []string{"teams", "customers"} {
+		path := "/properties/governance/properties/" + block + "/items/properties/budgets/items"
+		for _, field := range inlineRecordBudgetFields {
+			ignoreGoFields[path+"|"+field] = "inline record budget: owned by the enclosing record, runtime fields not authored"
+		}
+	}
 }
 
 // ignoreGoFieldNames are field names (regardless of parent path) that are
@@ -248,6 +271,10 @@ var narrowedEnumPaths = map[string]struct {
 	"/properties/agents/items/properties/runtime_auth/properties/type": {
 		excluded: []string{"per_user_headers", "per_user_oauth", "token_exchange", "client_credentials", "aws_sigv4"},
 		reason:   "UpstreamAuth reuses MCPAuthType; Agent Gateway accepts only none, headers, and oauth (agent.validateUpstreamAuth)",
+	},
+	"/properties/mcp/properties/client_configs/items/properties/server_type_on_slug": {
+		excluded: []string{""},
+		reason:   "the empty MCPServerTypeOnSlugInherit const is written and read as \"inherit\" on the wire (MCPServerTypeOnSlug.MarshalJSON)",
 	},
 	"/properties/governance/properties/providers/items/properties/custom_provider_config/properties/base_provider_type": {
 		excluded: []string{"baseten", "byteplus", "gemini_interactions", "kimchi", "machgen", "minimax", "sagemaker", "soniox"},

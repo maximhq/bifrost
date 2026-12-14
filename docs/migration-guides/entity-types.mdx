@@ -1,0 +1,89 @@
+---
+title: "Migrating to entity types"
+description: "What changed when teams, customers and business units became entity types: old routes and their replacements, the virtual key owner field, config.json compatibility, and what happens to existing data."
+---
+
+Teams, customers and business units are now records of [entity types](/features/governance/entity-types), managed through one generic API. This page lists what changed and what you need to update.
+
+<Warning>
+  The per-kind `/api/governance/teams*`, `/customers*` and `/business-units*` routes, and the legacy `/api/teams*` aliases, have been removed and answer 404. Update API clients, scripts and Terraform before upgrading.
+</Warning>
+
+## Routes
+
+| Old route | New route |
+| --- | --- |
+| `GET/POST /api/governance/teams` | `GET/POST /api/governance/entities/team` |
+| `GET/PUT/DELETE /api/governance/teams/{team_id}` | `GET/PUT/DELETE /api/governance/entities/team/{team_id}` |
+| `GET/POST /api/governance/customers` | `GET/POST /api/governance/entities/customer` |
+| `GET/PUT/DELETE /api/governance/customers/{customer_id}` | `GET/PUT/DELETE /api/governance/entities/customer/{customer_id}` |
+| `GET/POST /api/governance/business-units` | `GET/POST /api/governance/entities/business_unit` |
+| `GET/PUT/DELETE /api/governance/business-units/{id}` | `GET/PUT/DELETE /api/governance/entities/business_unit/{id}` |
+| `GET /api/governance/teams?customer_id=...` | `GET /api/governance/entities/team?parent_type=customer&parent_id=...` |
+| `GET /api/governance/customers/{id}/teams` | `GET /api/governance/entities/customer/{id}/links` (its `children`) |
+| `POST /api/governance/teams/{id}/customers` | `PUT /api/governance/entities/team/{id}/links` with `{"parent_type": "customer", "parent_id": "..."}` |
+| `DELETE /api/governance/teams/{id}/customers/{customer_id}` | `DELETE /api/governance/entities/team/{id}/links/customer/{customer_id}` |
+| `POST/DELETE /api/governance/business-units/{id}/customers[/{customer_id}]` | `PUT` / `DELETE /api/governance/entities/business_unit/{id}/links[/customer/{customer_id}]` |
+| `GET /api/governance/customers/{id}/business-units` | `GET /api/governance/entities/customer/{id}/links` (its `children`) |
+| `GET/POST /api/governance/teams/{id}/members` | `GET/POST /api/governance/entities/team/{id}/members` |
+| `DELETE /api/governance/teams/{id}/members/{user_id}` | `DELETE /api/governance/entities/team/{id}/members/{user_id}` |
+| `GET/POST /api/governance/business-units/{id}/users` | `GET/POST /api/governance/entities/business_unit/{id}/members` |
+| `DELETE /api/governance/business-units/{id}/users/{user_id}` | `DELETE /api/governance/entities/business_unit/{id}/members/{user_id}` |
+| `/api/governance/business-units/{id}/governance` | Budgets and rate limit on the record: `PUT /api/governance/entities/business_unit/{id}` |
+| `GET/PUT /api/governance/users/{id}/teams`, `GET /api/governance/users/{id}/business-units` | `GET/PUT /api/governance/users/{id}/entities` |
+| `/api/governance/{teams,customers,business-units}/{id}/access-profile[/...]` | `/api/governance/entities/{entity_type}/{id}/access-profile[/...]` |
+| `GET /api/governance/{teams,customers,business-units}/access-profiles` | `GET /api/governance/entity-access-profiles/{entity_type}` |
+| `/api/teams*`, `/api/users/{id}/teams` (deprecated aliases) | Removed; use the routes above |
+
+Response shapes change with the routes: a record is `{entity_type, id, name, budgets, rate_limit, parents, virtual_key_count, ...}`, lists return `{entities, total_count, limit, offset}`, and the users list returns `entities: [{entity_type, id, name}]` instead of `teams` and `business_units`.
+
+## Virtual key owner
+
+Virtual key create and update take one `owner` object instead of `team_id`, `customer_id` and `business_unit_id`:
+
+```json
+// Before
+{ "name": "eng-key", "team_id": "team-eng" }
+
+// After
+{ "name": "eng-key", "owner": { "type": "team", "id": "team-eng" } }
+```
+
+- On update, send `"owner": null` to remove the owner.
+- The old request fields are no longer read: a client that still sends them creates a key **without an owner**.
+- Responses carry `owner: {type, id, name}`, `owner_type` and `owner_id` instead of `team_id`, `customer_id`, `business_unit_id`, `team` and `customer`.
+- List filters: `?owner_type=team&owner_id=team-eng`. `team_id`, `customer_id` and `business_unit_id` still work as shorthands.
+
+Budgets and rate limits returned by the API name their owner the same way, with `owner_type` and `owner_id`.
+
+## Logs
+
+Log rows keep their `team_id`, `customer_id` and `business_unit_id` columns and filters. They also carry `entity_ids` (every record a request is attributed to, as `<entity_type>:<id>`), and every log endpoint accepts a repeatable `entity=<entity_type>:<id>` filter, which also works for custom types.
+
+## Identity providers (Enterprise)
+
+`attributeTeamMappings` and `attributeBusinessUnitMappings` are still accepted and converted to `attributeEntityMappings` rules with `entityType` `team` or `business_unit`. New rules should use `attributeEntityMappings`. Mapping collision and reconcile preview payloads name the entity type (`entity_type`, and `entities: {<entity_type>: {...}}`) instead of team- and business-unit-specific fields.
+
+## Permissions (Enterprise)
+
+Records answer to a resource per type, `Entities:<entity_type>`. Roles that granted `Teams`, `Customers` or `BusinessUnits` are translated to `Entities:team`, `Entities:customer` and `Entities:business_unit`. Defining types requires `EntityTypes`, and the org chart `OrgUnits`.
+
+## config.json and Helm
+
+No change is required. config.json still accepts:
+
+- `governance.teams` and `governance.customers` (and in Enterprise `governance.business_units`). They are written as records, and a team's `customer_id` becomes its primary link into that customer.
+- `team_id`, `customer_id` and `business_unit_id` on `governance.virtual_keys`, and `team_id` and `customer_id` on `governance.budgets`. They are translated to the owner pair on load.
+
+New configs can name owners directly with `owner_type` and `owner_id` on keys, budgets and rate limits, and teams can list their budgets inline under `budgets`.
+
+## What happens to existing data
+
+The upgrade migrates existing data once, on first start:
+
+- Every team, customer and business unit becomes a record with the same id and name.
+- Team-to-customer and business-unit-to-customer associations become links; a team's customer becomes its primary link.
+- Team and business unit memberships keep their source (`manual`, synced from the identity provider, and so on).
+- Virtual keys, budgets and rate limits move to the owner pair.
+
+The old tables are kept for the migration only; nothing reads or writes them afterwards. The `business_unit` type is registered only when the deployment uses business units; deployments without any do not see it. Built-in types can be deleted from the Structure tab of the org chart once nothing depends on them.

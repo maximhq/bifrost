@@ -93,16 +93,17 @@ bifrost models list
 bifrost providers list --query limit=20
 bifrost credentials list openai
 bifrost virtual-keys list --query search=developer
-bifrost teams list
+bifrost entity-types list
+bifrost entities list team               # records of any entity type
 bifrost users list                       # Enterprise
 bifrost resources list                   # discover every first-class resource
 bifrost resources describe access-profiles
 ```
 
 The first-class registry covers OSS resources (providers and credentials,
-virtual keys, teams, customers, routing, model configs, pricing, prompts,
+virtual keys, entity types and records (teams, customers and custom types), routing, model configs, pricing, prompts,
 plugins, skills, webhooks, MCP, logs, notifications, and gateway config) plus
-Enterprise resources (users, projects, business units, access profiles, RBAC,
+Enterprise resources (users, projects, record members, org chart, access profiles, RBAC,
 audit logs, prompt deployments, administrative keys, alerting, guardrails,
 circuit breakers, network trust, cluster, branding, licensing, and edge/device
 policy). `bifrost resources list --output json` is the authoritative list for

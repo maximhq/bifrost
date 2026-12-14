@@ -39,6 +39,8 @@ func (p *RoutingPlugin) resolveGovernanceScope(ctx *schemas.BifrostContext) (rul
 		CustomerID:     bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceCustomerID),
 		CustomerName:   bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceCustomerName),
 		CustomerIDs:    customerIDs,
+		Entities:       schemas.ContextEntityKeys(ctx),
+		EntityNames:    schemas.ContextEntityNameKeys(ctx),
 	}, true
 }
 

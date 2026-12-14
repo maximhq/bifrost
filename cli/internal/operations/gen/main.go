@@ -39,6 +39,39 @@ type openAPIDocument struct {
 	Paths map[string]map[string]openAPIOperation `json:"paths"`
 }
 
+// openAPIMethods are the path item keys that hold operations.
+var openAPIMethods = map[string]bool{"get": true, "put": true, "post": true, "delete": true, "options": true, "head": true, "patch": true, "trace": true}
+
+// UnmarshalJSON reads only the operations of each path item, skipping path-level keys such as
+// parameters and summary, which are not operations.
+func (d *openAPIDocument) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Paths map[string]map[string]json.RawMessage `json:"paths"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.Paths == nil {
+		return nil
+	}
+	d.Paths = make(map[string]map[string]openAPIOperation, len(raw.Paths))
+	for path, item := range raw.Paths {
+		operations := map[string]openAPIOperation{}
+		for key, body := range item {
+			if !openAPIMethods[key] {
+				continue
+			}
+			var operation openAPIOperation
+			if err := json.Unmarshal(body, &operation); err != nil {
+				return fmt.Errorf("path %s %s: %w", path, key, err)
+			}
+			operations[key] = operation
+		}
+		d.Paths[path] = operations
+	}
+	return nil
+}
+
 // exposedSDKBridgeMounts is an explicit product allowlist. Nested SDK bridge
 // mounts are omitted from the CLI operation catalog unless the CLI deliberately
 // exposes them; raw `bifrost request` remains available for every gateway path.

@@ -24,19 +24,20 @@ type BifrostClient struct {
 	APIKey  string // optional bearer token
 }
 
-// BifrostCreateCustomerRequest is the body for POST /api/governance/customers.
+// BifrostCreateCustomerRequest is the body for POST /api/governance/entities/customer.
 type BifrostCreateCustomerRequest struct {
 	Name      string                         `json:"name"`
 	Budgets   []BifrostCreateBudgetRequest   `json:"budgets,omitempty"`
 	RateLimit *BifrostCreateRateLimitRequest `json:"rate_limit,omitempty"`
 }
 
-// BifrostCreateTeamRequest is the body for POST /api/governance/teams.
+// BifrostCreateTeamRequest is the body for POST /api/governance/entities/team.
 // CustomerID links the team to a migrated customer (LiteLLM organization); it is
 // omitted for a standalone team or one whose customer could not be resolved.
 type BifrostCreateTeamRequest struct {
-	Name       string                         `json:"name"`
-	CustomerID *string                        `json:"customer_id,omitempty"`
+	Name string `json:"name"`
+	// CustomerID is linked after the team is created, as the team's primary customer.
+	CustomerID *string                        `json:"-"`
 	Budgets    []BifrostCreateBudgetRequest   `json:"budgets,omitempty"`
 	RateLimit  *BifrostCreateRateLimitRequest `json:"rate_limit,omitempty"`
 }
@@ -53,11 +54,17 @@ type BifrostCreateUserRequest struct {
 // POST /api/governance/virtual-keys. TeamID and CustomerID are mutually
 // exclusive (VK ownership is team XOR customer). The key value is
 // server-generated; the LiteLLM token is not carried.
+// BifrostOwnerRef names the record that owns a virtual key, by entity type and id.
+type BifrostOwnerRef struct {
+	Type string `json:"type"`
+	ID   string `json:"id"`
+}
+
+// BifrostCreateVirtualKeyRequest mirrors the create-virtual-key request body.
 type BifrostCreateVirtualKeyRequest struct {
 	Name            string                           `json:"name"`
 	ProviderConfigs []BifrostVKProviderConfigRequest `json:"provider_configs,omitempty"`
-	TeamID          *string                          `json:"team_id,omitempty"`
-	CustomerID      *string                          `json:"customer_id,omitempty"`
+	Owner           *BifrostOwnerRef                 `json:"owner,omitempty"`
 	Budgets         []BifrostCreateBudgetRequest     `json:"budgets,omitempty"`
 	RateLimit       *BifrostCreateRateLimitRequest   `json:"rate_limit,omitempty"`
 	IsActive        *bool                            `json:"is_active,omitempty"`
@@ -210,38 +217,70 @@ type BifrostVertexKeyConfig struct {
 	AuthCredentials string `json:"auth_credentials"`
 }
 
-// CreateCustomer posts a single customer to POST /api/governance/customers.
+// CreateCustomer creates a customer record. An existing customer of that name (409) counts as success.
 func (c *BifrostClient) CreateCustomer(ctx context.Context, in *BifrostCreateCustomerRequest) error {
-	return c.sendJSON(ctx, http.MethodPost, "/api/governance/customers", in, "customer "+in.Name)
+	return c.sendJSON(ctx, http.MethodPost, "/api/governance/entities/customer", in, "customer "+in.Name)
 }
 
-// CreateTeam posts a single team to POST /api/governance/teams.
+// CreateTeam creates a team record and links it into its customer as the primary one. An existing
+// team of that name (409) is looked up and linked instead.
 func (c *BifrostClient) CreateTeam(ctx context.Context, in *BifrostCreateTeamRequest) error {
-	return c.sendJSON(ctx, http.MethodPost, "/api/governance/teams", in, "team "+in.Name)
+	out, status, err := c.doRequest(ctx, http.MethodPost, "/api/governance/entities/team", in)
+	if err != nil {
+		return fmt.Errorf("POST team %s: %w", in.Name, err)
+	}
+	var teamID string
+	switch {
+	case status == http.StatusConflict:
+		id, ok, err := c.FindTeamByName(ctx, in.Name)
+		if err != nil || !ok {
+			return err
+		}
+		teamID = id
+	case status < 200 || status >= 300:
+		return fmt.Errorf("POST team %s: status %d: %s", in.Name, status, strings.TrimSpace(string(out)))
+	default:
+		var created struct {
+			Entity struct {
+				ID string `json:"id"`
+			} `json:"entity"`
+		}
+		if err := json.Unmarshal(out, &created); err != nil {
+			return fmt.Errorf("decode team %s: %w", in.Name, err)
+		}
+		teamID = created.Entity.ID
+	}
+	if in.CustomerID == nil || *in.CustomerID == "" || teamID == "" {
+		return nil
+	}
+	link := map[string]any{"parent_type": "customer", "parent_id": *in.CustomerID, "is_primary": true}
+	return c.sendJSON(ctx, http.MethodPut, "/api/governance/entities/team/"+teamID+"/links", link, "team "+in.Name+" customer link")
 }
 
-// FindCustomerByName resolves a Bifrost customer id by exact name via
-// GET /api/governance/customers?search=. It returns ok=false (no error) when no
-// customer matches, so the caller can create the team unlinked and warn.
+// FindCustomerByName resolves a customer id by exact name. It returns ok=false (no error) when none
+// matches, so the caller can create the team unlinked and warn.
 func (c *BifrostClient) FindCustomerByName(ctx context.Context, name string) (id string, ok bool, err error) {
-	body, err := c.getJSON(ctx, "/api/governance/customers?search="+url.QueryEscape(name), fmt.Sprintf("find customer %q", name))
+	return c.findRecordByName(ctx, "customer", name)
+}
+
+// findRecordByName resolves a record of one entity type by exact name through the entity list search.
+func (c *BifrostClient) findRecordByName(ctx context.Context, entityType, name string) (string, bool, error) {
+	body, err := c.getJSON(ctx, "/api/governance/entities/"+entityType+"?search="+url.QueryEscape(name), fmt.Sprintf("find %s %q", entityType, name))
 	if err != nil {
 		return "", false, err
 	}
-
 	var out struct {
-		Customers []struct {
+		Entities []struct {
 			ID   string `json:"id"`
 			Name string `json:"name"`
-		} `json:"customers"`
+		} `json:"entities"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
-		return "", false, fmt.Errorf("decode customers: %w", err)
+		return "", false, fmt.Errorf("decode %s records: %w", entityType, err)
 	}
-	// search may match by substring; require an exact name match.
-	for _, cust := range out.Customers {
-		if cust.Name == name {
-			return cust.ID, true, nil
+	for _, r := range out.Entities {
+		if r.Name == name {
+			return r.ID, true, nil
 		}
 	}
 	return "", false, nil
@@ -372,35 +411,16 @@ func (c *BifrostClient) FindUserByEmail(ctx context.Context, email string) (id s
 	return "", false, nil
 }
 
-// FindTeamByName resolves a Bifrost team id by exact name via
-// GET /api/governance/teams?search=. Returns ok=false (no error) when none
-// matches, so the caller can warn and skip the membership link.
+// FindTeamByName resolves a team id by exact name. Returns ok=false (no error) when none matches, so
+// the caller can warn and skip the membership link.
 func (c *BifrostClient) FindTeamByName(ctx context.Context, name string) (id string, ok bool, err error) {
-	body, err := c.getJSON(ctx, "/api/governance/teams?search="+url.QueryEscape(name), fmt.Sprintf("find team %q", name))
-	if err != nil {
-		return "", false, err
-	}
-	var out struct {
-		Teams []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"teams"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		return "", false, fmt.Errorf("decode teams: %w", err)
-	}
-	for _, tm := range out.Teams {
-		if tm.Name == name {
-			return tm.ID, true, nil
-		}
-	}
-	return "", false, nil
+	return c.findRecordByName(ctx, "team", name)
 }
 
-// AddTeamMember links a user to a team via POST /api/teams/{id}/members. An
-// existing membership (409) is treated as success.
+// AddTeamMember adds a user to a team through the members route, an enterprise route; an existing
+// membership (409) is treated as success.
 func (c *BifrostClient) AddTeamMember(ctx context.Context, teamID, userID string) error {
-	return c.sendProvider(ctx, http.MethodPost, "/api/teams/"+teamID+"/members", map[string]string{"user_id": userID}, "team "+teamID+" member "+userID)
+	return c.sendProvider(ctx, http.MethodPost, "/api/governance/entities/team/"+teamID+"/members", map[string]string{"user_id": userID}, "team "+teamID+" member "+userID)
 }
 
 // EnsureProvider creates or upserts a Bifrost provider's config (no keys). A

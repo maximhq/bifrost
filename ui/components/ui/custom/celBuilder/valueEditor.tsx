@@ -3,6 +3,7 @@
  * Smart input component that adapts based on operator and field type
  */
 
+import { EntityRefSelector } from "@/components/entitySelectors/entityRefSelector";
 import { ComboboxSelect, ComboboxSelectOption } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
 import { ModelSelector } from "@/components/ui/modelSelector";
@@ -89,6 +90,29 @@ export function ValueEditor({
 			handleOnChange("");
 		}
 	};
+
+	// Records of any entity type, stored as "<type>:<id>" or a JSON array of them for in / not in.
+	if (valueEditorType === ("entityRef" as ValueEditorType)) {
+		let refs: string[] = [];
+		if (typeof value === "string" && value) {
+			try {
+				const parsed = JSON.parse(value);
+				refs = Array.isArray(parsed) ? parsed.map(String) : [value];
+			} catch {
+				refs = [value];
+			}
+		}
+		return (
+			<EntityRefSelector
+				multiple={isArrayOperator}
+				value={isArrayOperator ? refs : refs.slice(0, 1)}
+				onChange={(next) => handleOnChange(isArrayOperator ? (next.length > 0 ? JSON.stringify(next) : "") : (next[0] ?? ""))}
+				className="w-[360px]"
+				noPortal
+				testIdPrefix="cel-builder-entity"
+			/>
+		);
+	}
 
 	// Handle model field with ModelSelector
 	const isModelField = fieldData?.name === "model";

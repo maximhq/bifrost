@@ -1485,7 +1485,6 @@ func knownPublicCatalogGap(path string) bool {
 		"/api/api-keys":                            {},
 		"/api/api-keys/{}":                         {},
 		"/api/config/metadata":                     {},
-		"/api/governance/users/{}/business-units":  {},
 		"/api/governance/virtual-keys/{}/copy":     {},
 		"/api/governance/virtual-keys/{}/reveal":   {},
 		"/api/large-payload-config":                {},
@@ -1535,11 +1534,11 @@ func TestDynamicResourceDispatch(t *testing.T) {
 		received = request
 		return jsonResponse(request, `{"data":[]}`), nil
 	}))
-	if err := runner.Run(context.Background(), []string{"business-units", "customers", "bu/one", "--output", "raw"}); err != nil {
+	if err := runner.Run(context.Background(), []string{"entities", "members", "business_unit", "bu/one", "--output", "raw"}); err != nil {
 		t.Fatal(err)
 	}
-	if received.URL.EscapedPath() != "/api/governance/business-units/bu%2Fone/customers" {
-		t.Fatalf("business-unit customers path = %q", received.URL.EscapedPath())
+	if received.URL.EscapedPath() != "/api/governance/entities/business_unit/bu%2Fone/members" {
+		t.Fatalf("entity members path = %q", received.URL.EscapedPath())
 	}
 }
 
@@ -1604,7 +1603,7 @@ func TestCompletionIncludesRegistryResources(t *testing.T) {
 		t.Fatal(err)
 	}
 	outputBuffer := runner.Out.(*bytes.Buffer)
-	for _, command := range []string{"business-units", "access-profiles", "virtual-mcps", "guardrails"} {
+	for _, command := range []string{"entities", "entity-types", "access-profiles", "virtual-mcps", "guardrails"} {
 		if !strings.Contains(outputBuffer.String(), "-a "+command+"\n") {
 			t.Fatalf("completion does not include %q", command)
 		}

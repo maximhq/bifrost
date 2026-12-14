@@ -1293,3 +1293,31 @@ func TestRelayStatusCheckSettlesAGenerationPastSixtyFour(t *testing.T) {
 	assert.Equal(t, newest.ID, out.JobID)
 	assert.Equal(t, cstables.ProviderJobAccountingStatusAccounted, store.jobs[newest.ID].AccountingStatus)
 }
+
+// TestEndpointJobSettlementCarriesStartCallEntities: the job row keeps one team and customer, so the
+// settlement row reads the start call's full record set from its Relay Logs row.
+func TestEndpointJobSettlementCarriesStartCallEntities(t *testing.T) {
+	ctx := context.Background()
+	store := newFakeAccountingStore()
+	job := seedEndpointJob(t, store)
+	job.TeamID = schemas.Ptr("team-1")
+	logs := newFakeEndpointLogs()
+	logs.rows["req-1"] = &logstore.RelayLog{
+		ID: "req-1", TeamID: schemas.Ptr("team-1"), BusinessUnitID: schemas.Ptr("bu-1"),
+		TeamIDsParsed:   []string{"team-1", "team-2"},
+		EntityIDsParsed: []string{"team:team-1", "team:team-2", "business_unit:bu-1", "region:emea"},
+	}
+	sweeper := NewRelayJobSweeper(store, &fakeEndpointPoller{status: 200, body: `{"status":"SUCCEEDED","pages":1}`}, logs, &fakeEndpointReporter{}, nil, SweeperConfig{ClaimedBy: "node-1"})
+	sweeper.SweepOnce(ctx)
+
+	var row *logstore.RelayLog
+	for id, r := range logs.rows {
+		if id != "req-1" {
+			row = r
+		}
+	}
+	require.NotNil(t, row, "the settlement row is written")
+	assert.Equal(t, "bu-1", *row.BusinessUnitID)
+	assert.Equal(t, []string{"team-1", "team-2"}, row.TeamIDsParsed)
+	assert.ElementsMatch(t, []string{"team:team-1", "team:team-2", "business_unit:bu-1", "region:emea"}, row.EntityIDsParsed)
+}

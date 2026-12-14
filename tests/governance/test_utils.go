@@ -245,8 +245,7 @@ type CreateVirtualKeyRequest struct {
 	Name              string                  `json:"name"`
 	Description       string                  `json:"description,omitempty"`
 	IsActive          *bool                   `json:"is_active,omitempty"`
-	TeamID            *string                 `json:"team_id,omitempty"`
-	CustomerID        *string                 `json:"customer_id,omitempty"`
+	Owner             *OwnerRef               `json:"owner,omitempty"`
 	Budgets           []BudgetRequest         `json:"budgets,omitempty"`
 	RateLimit         *CreateRateLimitRequest `json:"rate_limit,omitempty"`
 	ProviderConfigs   []ProviderConfigRequest `json:"provider_configs,omitempty"`
@@ -286,10 +285,28 @@ type BudgetResetConfigRequest struct {
 	QuarterStartMonth int `json:"quarter_start_month,omitempty"`
 }
 
-// CreateTeamRequest represents a request to create a team
+// OwnerRef names the entity record that owns a virtual key.
+type OwnerRef struct {
+	Type string `json:"type"`
+	ID   string `json:"id"`
+}
+
+// TeamOwner returns an owner reference to a team record.
+func TeamOwner(id string) *OwnerRef { return &OwnerRef{Type: "team", ID: id} }
+
+// CustomerOwner returns an owner reference to a customer record.
+func CustomerOwner(id string) *OwnerRef { return &OwnerRef{Type: "customer", ID: id} }
+
+// Entity API paths for the built-in team and customer types.
+const (
+	teamsPath     = "/api/governance/entities/team"
+	customersPath = "/api/governance/entities/customer"
+)
+
+// CreateTeamRequest represents a request to create a team record. A team joins a customer
+// through a link, see LinkTeamToCustomer.
 type CreateTeamRequest struct {
 	Name            string                  `json:"name"`
-	CustomerID      *string                 `json:"customer_id,omitempty"`
 	Budgets         []BudgetRequest         `json:"budgets,omitempty"`
 	RateLimit       *CreateRateLimitRequest `json:"rate_limit,omitempty"`
 	CalendarAligned bool                    `json:"calendar_aligned,omitempty"`
@@ -320,8 +337,7 @@ type CreateRateLimitRequest struct {
 // UpdateVirtualKeyRequest represents a request to update a virtual key
 type UpdateVirtualKeyRequest struct {
 	Name            *string                 `json:"name,omitempty"`
-	TeamID          *string                 `json:"team_id,omitempty"`
-	CustomerID      *string                 `json:"customer_id,omitempty"`
+	Owner           *OwnerRef               `json:"owner,omitempty"`
 	Budgets         []BudgetRequest         `json:"budgets,omitempty"`
 	RateLimit       *CreateRateLimitRequest `json:"rate_limit,omitempty"`
 	IsActive        *bool                   `json:"is_active,omitempty"`
@@ -406,7 +422,7 @@ func ExtractIDFromResponse(t *testing.T, resp *APIResponse) string {
 
 	// Navigate through the response to find the ID
 	data := resp.Body
-	parts := []string{"virtual_key", "team", "customer"}
+	parts := []string{"virtual_key", "entity"}
 	for _, part := range parts {
 		if val, ok := data[part]; ok {
 			if nested, ok := val.(map[string]interface{}); ok {
@@ -533,16 +549,53 @@ func (g *GlobalTestData) Cleanup(t *testing.T) {
 
 	// Delete teams
 	for _, teamID := range g.Teams {
-		deleteWithRetry(t, fmt.Sprintf("/api/governance/teams/%s", teamID), "team", teamID)
+		deleteWithRetry(t, teamsPath+"/"+teamID, "team", teamID)
 	}
 
 	// Delete customers
 	for _, customerID := range g.Customers {
-		deleteWithRetry(t, fmt.Sprintf("/api/governance/customers/%s", customerID), "customer", customerID)
+		deleteWithRetry(t, customersPath+"/"+customerID, "customer", customerID)
 	}
 
 	t.Logf("Cleanup completed: deleted %d VKs, %d teams, %d customers",
 		len(g.VirtualKeys), len(g.Teams), len(g.Customers))
+}
+
+// LinkTeamToCustomer links a team record under a customer record, failing the test on error.
+func LinkTeamToCustomer(t *testing.T, teamID, customerID string) {
+	t.Helper()
+	resp := MakeRequest(t, APIRequest{
+		Method: "PUT",
+		Path:   teamsPath + "/" + teamID + "/links",
+		Body:   map[string]any{"parent_type": "customer", "parent_id": customerID, "is_primary": true},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("Failed to link team %s to customer %s: status %d, body %v", teamID, customerID, resp.StatusCode, resp.Body)
+	}
+}
+
+// GetEntity reads one entity record from the database, or nil when it does not exist.
+func GetEntity(t *testing.T, entityType, id string) map[string]interface{} {
+	t.Helper()
+	resp := MakeRequest(t, APIRequest{Method: "GET", Path: "/api/governance/entities/" + entityType + "/" + id})
+	if resp.StatusCode == 404 {
+		return nil
+	}
+	if resp.StatusCode != 200 {
+		t.Fatalf("Failed to get %s %s: status %d, body %v", entityType, id, resp.StatusCode, resp.Body)
+	}
+	entity, _ := resp.Body["entity"].(map[string]interface{})
+	return entity
+}
+
+// VKOwnerID returns the id of a virtual key's owner when it is of ownerType, or "".
+func VKOwnerID(vk map[string]interface{}, ownerType string) string {
+	owner, ok := vk["owner"].(map[string]interface{})
+	if !ok || owner["type"] != ownerType {
+		return ""
+	}
+	id, _ := owner["id"].(string)
+	return id
 }
 
 // WaitForCondition polls a condition function until it returns true or times out
@@ -641,7 +694,7 @@ func ParseDuration(duration string) (time.Duration, error) {
 }
 
 // ListItemsFromResponse extracts a paginated list field (e.g. "virtual_keys",
-// "teams", "customers", "budgets", "rate_limits") from a list-endpoint
+// "entities", "budgets", "rate_limits") from a list-endpoint
 // response. The governance list endpoints return arrays plus pagination
 // metadata (count/limit/offset/total_count), not maps keyed by id/value.
 func ListItemsFromResponse(t *testing.T, body map[string]interface{}, field string) []map[string]interface{} {
@@ -665,7 +718,7 @@ func ListItemsFromResponse(t *testing.T, body map[string]interface{}, field stri
 
 // FindListItem returns the first item in the named list field whose key
 // equals value, or nil when absent. Typical keys: "value" for virtual keys,
-// "id" for teams, customers, budgets and rate limits.
+// "id" for entity records, budgets and rate limits.
 func FindListItem(t *testing.T, body map[string]interface{}, field, key, value string) map[string]interface{} {
 	t.Helper()
 	for _, item := range ListItemsFromResponse(t, body, field) {
@@ -705,4 +758,17 @@ func defaultProviderConfigs() []ProviderConfigRequest {
 		AllowedModels: []string{"*"},
 		KeyIDs:        []string{"*"},
 	}}
+}
+
+// InMemoryBudget returns a budget from the in-memory governance store, or nil when absent.
+func InMemoryBudget(t *testing.T, budgetID string) map[string]interface{} {
+	t.Helper()
+	if budgetID == "" {
+		return nil
+	}
+	resp := MakeRequest(t, APIRequest{Method: "GET", Path: "/api/governance/budgets?from_memory=true"})
+	if resp.StatusCode != 200 {
+		return nil
+	}
+	return FindListItem(t, resp.Body, "budgets", "id", budgetID)
 }

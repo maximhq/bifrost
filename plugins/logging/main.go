@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -857,6 +858,10 @@ func (p *LoggerPlugin) emitSettlementSpan(ctx context.Context, entry *logstore.L
 	setStrPtr(schemas.AttrBifrostUserID, entry.UserID)
 	setStrPtr(schemas.AttrBifrostUserName, entry.UserName)
 	setStrPtr(schemas.AttrBifrostAlias, entry.Alias)
+	// Every record of any type the row is attributed to, like live LLM spans carry.
+	if len(entry.EntityIDsParsed) > 0 {
+		tracer.SetAttribute(handle, schemas.AttrBifrostEntityIDs, slices.Clone(entry.EntityIDsParsed))
+	}
 
 	tracer.EndSpan(handle, schemas.SpanStatusOk, "")
 	tracer.CompleteAndFlushTrace(traceID)

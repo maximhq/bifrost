@@ -21,7 +21,7 @@ func TestVKSwitchTeamAfterBudgetExhaustion(t *testing.T) {
 	team1Budget := 0.01 // $0.01
 	createTeam1Resp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
 			Name: team1Name,
 			Budgets: []BudgetRequest{{
@@ -31,7 +31,7 @@ func TestVKSwitchTeamAfterBudgetExhaustion(t *testing.T) {
 		},
 	})
 
-	if createTeam1Resp.StatusCode != 200 {
+	if createTeam1Resp.StatusCode != 201 {
 		t.Fatalf("Failed to create team1: status %d", createTeam1Resp.StatusCode)
 	}
 
@@ -43,7 +43,7 @@ func TestVKSwitchTeamAfterBudgetExhaustion(t *testing.T) {
 	team2Budget := 10.0 // $10
 	createTeam2Resp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
 			Name: team2Name,
 			Budgets: []BudgetRequest{{
@@ -53,7 +53,7 @@ func TestVKSwitchTeamAfterBudgetExhaustion(t *testing.T) {
 		},
 	})
 
-	if createTeam2Resp.StatusCode != 200 {
+	if createTeam2Resp.StatusCode != 201 {
 		t.Fatalf("Failed to create team2: status %d", createTeam2Resp.StatusCode)
 	}
 
@@ -70,7 +70,7 @@ func TestVKSwitchTeamAfterBudgetExhaustion(t *testing.T) {
 		Body: CreateVirtualKeyRequest{
 			Name:            vkName,
 			ProviderConfigs: defaultProviderConfigs(),
-			TeamID:          &team1ID,
+			Owner:           TeamOwner(team1ID),
 		},
 	})
 
@@ -138,7 +138,7 @@ func TestVKSwitchTeamAfterBudgetExhaustion(t *testing.T) {
 		Method: "PUT",
 		Path:   "/api/governance/virtual-keys/" + vkID,
 		Body: UpdateVirtualKeyRequest{
-			TeamID: &team2ID,
+			Owner: TeamOwner(team2ID),
 		},
 	})
 
@@ -187,7 +187,7 @@ func TestVKSwitchCustomerAfterBudgetExhaustion(t *testing.T) {
 	customer1Budget := 0.01 // $0.01
 	createCustomer1Resp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: customer1Name,
 			Budgets: []BudgetRequest{{
@@ -197,7 +197,7 @@ func TestVKSwitchCustomerAfterBudgetExhaustion(t *testing.T) {
 		},
 	})
 
-	if createCustomer1Resp.StatusCode != 200 {
+	if createCustomer1Resp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer1: status %d", createCustomer1Resp.StatusCode)
 	}
 
@@ -209,7 +209,7 @@ func TestVKSwitchCustomerAfterBudgetExhaustion(t *testing.T) {
 	customer2Budget := 10.0 // $10
 	createCustomer2Resp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: customer2Name,
 			Budgets: []BudgetRequest{{
@@ -219,7 +219,7 @@ func TestVKSwitchCustomerAfterBudgetExhaustion(t *testing.T) {
 		},
 	})
 
-	if createCustomer2Resp.StatusCode != 200 {
+	if createCustomer2Resp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer2: status %d", createCustomer2Resp.StatusCode)
 	}
 
@@ -236,7 +236,7 @@ func TestVKSwitchCustomerAfterBudgetExhaustion(t *testing.T) {
 		Body: CreateVirtualKeyRequest{
 			Name:            vkName,
 			ProviderConfigs: defaultProviderConfigs(),
-			CustomerID:      &customer1ID,
+			Owner:           CustomerOwner(customer1ID),
 		},
 	})
 
@@ -303,7 +303,7 @@ func TestVKSwitchCustomerAfterBudgetExhaustion(t *testing.T) {
 		Method: "PUT",
 		Path:   "/api/governance/virtual-keys/" + vkID,
 		Body: UpdateVirtualKeyRequest{
-			CustomerID: &customer2ID,
+			Owner: CustomerOwner(customer2ID),
 		},
 	})
 
@@ -349,7 +349,7 @@ func TestHierarchicalChainBudgetSwitch(t *testing.T) {
 	customer1Name := "test-customer1-hierarchy-" + generateRandomID()
 	createCustomer1Resp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: customer1Name,
 			Budgets: []BudgetRequest{{
@@ -359,7 +359,7 @@ func TestHierarchicalChainBudgetSwitch(t *testing.T) {
 		},
 	})
 
-	if createCustomer1Resp.StatusCode != 200 {
+	if createCustomer1Resp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer1: status %d", createCustomer1Resp.StatusCode)
 	}
 
@@ -370,10 +370,9 @@ func TestHierarchicalChainBudgetSwitch(t *testing.T) {
 	team1Name := "test-team1-hierarchy-" + generateRandomID()
 	createTeam1Resp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
-			Name:       team1Name,
-			CustomerID: &customer1ID,
+			Name: team1Name,
 			Budgets: []BudgetRequest{{
 				MaxLimit:      100.0, // High budget - customer is limiting
 				ResetDuration: "1h",
@@ -381,18 +380,19 @@ func TestHierarchicalChainBudgetSwitch(t *testing.T) {
 		},
 	})
 
-	if createTeam1Resp.StatusCode != 200 {
+	if createTeam1Resp.StatusCode != 201 {
 		t.Fatalf("Failed to create team1: status %d", createTeam1Resp.StatusCode)
 	}
 
 	team1ID := ExtractIDFromResponse(t, createTeam1Resp)
 	testData.AddTeam(team1ID)
+	LinkTeamToCustomer(t, team1ID, customer1ID)
 
 	// Create Customer 2 with higher budget
 	customer2Name := "test-customer2-hierarchy-" + generateRandomID()
 	createCustomer2Resp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: customer2Name,
 			Budgets: []BudgetRequest{{
@@ -402,7 +402,7 @@ func TestHierarchicalChainBudgetSwitch(t *testing.T) {
 		},
 	})
 
-	if createCustomer2Resp.StatusCode != 200 {
+	if createCustomer2Resp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer2: status %d", createCustomer2Resp.StatusCode)
 	}
 
@@ -413,10 +413,9 @@ func TestHierarchicalChainBudgetSwitch(t *testing.T) {
 	team2Name := "test-team2-hierarchy-" + generateRandomID()
 	createTeam2Resp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
-			Name:       team2Name,
-			CustomerID: &customer2ID,
+			Name: team2Name,
 			Budgets: []BudgetRequest{{
 				MaxLimit:      100.0, // High budget
 				ResetDuration: "1h",
@@ -424,12 +423,13 @@ func TestHierarchicalChainBudgetSwitch(t *testing.T) {
 		},
 	})
 
-	if createTeam2Resp.StatusCode != 200 {
+	if createTeam2Resp.StatusCode != 201 {
 		t.Fatalf("Failed to create team2: status %d", createTeam2Resp.StatusCode)
 	}
 
 	team2ID := ExtractIDFromResponse(t, createTeam2Resp)
 	testData.AddTeam(team2ID)
+	LinkTeamToCustomer(t, team2ID, customer2ID)
 
 	t.Logf("Created hierarchy: Customer1(low budget)->Team1 and Customer2(high budget)->Team2")
 
@@ -441,7 +441,7 @@ func TestHierarchicalChainBudgetSwitch(t *testing.T) {
 		Body: CreateVirtualKeyRequest{
 			Name:            vkName,
 			ProviderConfigs: defaultProviderConfigs(),
-			TeamID:          &team1ID,
+			Owner:           TeamOwner(team1ID),
 		},
 	})
 
@@ -504,7 +504,7 @@ func TestHierarchicalChainBudgetSwitch(t *testing.T) {
 		Method: "PUT",
 		Path:   "/api/governance/virtual-keys/" + vkID,
 		Body: UpdateVirtualKeyRequest{
-			TeamID: &team2ID,
+			Owner: TeamOwner(team2ID),
 		},
 	})
 
@@ -675,7 +675,7 @@ func TestTeamBudgetUpdateAfterExhaustion(t *testing.T) {
 	initialBudget := 0.01 // $0.01
 	createTeamResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
 			Name: teamName,
 			Budgets: []BudgetRequest{{
@@ -685,7 +685,7 @@ func TestTeamBudgetUpdateAfterExhaustion(t *testing.T) {
 		},
 	})
 
-	if createTeamResp.StatusCode != 200 {
+	if createTeamResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d", createTeamResp.StatusCode)
 	}
 
@@ -700,7 +700,7 @@ func TestTeamBudgetUpdateAfterExhaustion(t *testing.T) {
 		Body: CreateVirtualKeyRequest{
 			Name:            vkName,
 			ProviderConfigs: defaultProviderConfigs(),
-			TeamID:          &teamID,
+			Owner:           TeamOwner(teamID),
 		},
 	})
 
@@ -765,7 +765,7 @@ func TestTeamBudgetUpdateAfterExhaustion(t *testing.T) {
 	resetDuration := "1h"
 	updateResp := MakeRequest(t, APIRequest{
 		Method: "PUT",
-		Path:   "/api/governance/teams/" + teamID,
+		Path:   teamsPath + "/" + teamID,
 		Body: UpdateTeamRequest{
 			Budgets: &[]BudgetRequest{{
 				MaxLimit:      newBudget,
@@ -817,7 +817,7 @@ func TestCustomerBudgetUpdateAfterExhaustion(t *testing.T) {
 	initialBudget := 0.01 // $0.01
 	createCustomerResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: customerName,
 			Budgets: []BudgetRequest{{
@@ -827,7 +827,7 @@ func TestCustomerBudgetUpdateAfterExhaustion(t *testing.T) {
 		},
 	})
 
-	if createCustomerResp.StatusCode != 200 {
+	if createCustomerResp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer: status %d", createCustomerResp.StatusCode)
 	}
 
@@ -838,19 +838,19 @@ func TestCustomerBudgetUpdateAfterExhaustion(t *testing.T) {
 	teamName := "test-team-customer-update-" + generateRandomID()
 	createTeamResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
-			Name:       teamName,
-			CustomerID: &customerID,
+			Name: teamName,
 		},
 	})
 
-	if createTeamResp.StatusCode != 200 {
+	if createTeamResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d", createTeamResp.StatusCode)
 	}
 
 	teamID := ExtractIDFromResponse(t, createTeamResp)
 	testData.AddTeam(teamID)
+	LinkTeamToCustomer(t, teamID, customerID)
 
 	// Create VK under team
 	vkName := "test-vk-customer-budget-update-" + generateRandomID()
@@ -860,7 +860,7 @@ func TestCustomerBudgetUpdateAfterExhaustion(t *testing.T) {
 		Body: CreateVirtualKeyRequest{
 			Name:            vkName,
 			ProviderConfigs: defaultProviderConfigs(),
-			TeamID:          &teamID,
+			Owner:           TeamOwner(teamID),
 		},
 	})
 
@@ -925,7 +925,7 @@ func TestCustomerBudgetUpdateAfterExhaustion(t *testing.T) {
 	resetDuration := "1h"
 	updateResp := MakeRequest(t, APIRequest{
 		Method: "PUT",
-		Path:   "/api/governance/customers/" + customerID,
+		Path:   customersPath + "/" + customerID,
 		Body: UpdateCustomerRequest{
 			Budgets: []BudgetRequest{{
 				MaxLimit:      newBudget,
@@ -1289,7 +1289,7 @@ func TestTeamDeletionDeletesBudget(t *testing.T) {
 	teamName := "test-team-delete-budget-" + generateRandomID()
 	createTeamResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
 			Name: teamName,
 			Budgets: []BudgetRequest{{
@@ -1299,7 +1299,7 @@ func TestTeamDeletionDeletesBudget(t *testing.T) {
 		},
 	})
 
-	if createTeamResp.StatusCode != 200 {
+	if createTeamResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d", createTeamResp.StatusCode)
 	}
 
@@ -1308,20 +1308,15 @@ func TestTeamDeletionDeletesBudget(t *testing.T) {
 
 	t.Logf("Created team with budget")
 
-	// Get budget ID from in-memory store
-	getTeamsResp1 := MakeRequest(t, APIRequest{
-		Method: "GET",
-		Path:   "/api/governance/teams?from_memory=true",
-	})
-
+	// Read the budget ID from the record, then confirm it is in memory
 	getBudgetsResp1 := MakeRequest(t, APIRequest{
 		Method: "GET",
 		Path:   "/api/governance/budgets?from_memory=true",
 	})
 
-	teamData1 := FindListItem(t, getTeamsResp1.Body, "teams", "id", teamID)
+	teamData1 := GetEntity(t, "team", teamID)
 	if teamData1 == nil {
-		t.Fatalf("Team %s not found in memory before deletion", teamID)
+		t.Fatalf("Team %s not found before deletion", teamID)
 	}
 	// Teams now expose a `budgets` array instead of a single `budget_id`.
 	budgetsList, ok := teamData1["budgets"].([]interface{})
@@ -1339,7 +1334,7 @@ func TestTeamDeletionDeletesBudget(t *testing.T) {
 	// Delete team
 	deleteResp := MakeRequest(t, APIRequest{
 		Method: "DELETE",
-		Path:   "/api/governance/teams/" + teamID,
+		Path:   teamsPath + "/" + teamID,
 	})
 
 	if deleteResp.StatusCode != 200 {
@@ -1350,18 +1345,13 @@ func TestTeamDeletionDeletesBudget(t *testing.T) {
 
 	time.Sleep(500 * time.Millisecond)
 
-	// Verify team and budget are removed from memory
-	getTeamsResp2 := MakeRequest(t, APIRequest{
-		Method: "GET",
-		Path:   "/api/governance/teams?from_memory=true",
-	})
-
-	teamStillExists := FindListItem(t, getTeamsResp2.Body, "teams", "id", teamID) != nil
+	// Verify the team is gone and its budget left memory
+	teamStillExists := GetEntity(t, "team", teamID) != nil
 	if teamStillExists {
-		t.Fatalf("Team still exists in memory after deletion")
+		t.Fatalf("Team still exists after deletion")
 	}
 
-	t.Logf("Team removed from memory ✓")
+	t.Logf("Team removed ✓")
 
 	// Verify budget is also removed from memory
 	getBudgetsResp2 := MakeRequest(t, APIRequest{
@@ -1392,7 +1382,7 @@ func TestCustomerDeletionDeletesBudget(t *testing.T) {
 	customerName := "test-customer-delete-budget-" + generateRandomID()
 	createCustomerResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: customerName,
 			Budgets: []BudgetRequest{{
@@ -1402,7 +1392,7 @@ func TestCustomerDeletionDeletesBudget(t *testing.T) {
 		},
 	})
 
-	if createCustomerResp.StatusCode != 200 {
+	if createCustomerResp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer: status %d", createCustomerResp.StatusCode)
 	}
 
@@ -1411,20 +1401,15 @@ func TestCustomerDeletionDeletesBudget(t *testing.T) {
 
 	t.Logf("Created customer with budget")
 
-	// Get budget ID from in-memory store
-	getCustomersResp1 := MakeRequest(t, APIRequest{
-		Method: "GET",
-		Path:   "/api/governance/customers?from_memory=true",
-	})
-
+	// Read the budget ID from the record, then confirm it is in memory
 	getBudgetsResp1 := MakeRequest(t, APIRequest{
 		Method: "GET",
 		Path:   "/api/governance/budgets?from_memory=true",
 	})
 
-	customerData1 := FindListItem(t, getCustomersResp1.Body, "customers", "id", customerID)
+	customerData1 := GetEntity(t, "customer", customerID)
 	if customerData1 == nil {
-		t.Fatalf("Customer %s not found in memory before deletion", customerID)
+		t.Fatalf("Customer %s not found before deletion", customerID)
 	}
 	budgetID := FirstBudgetID(customerData1)
 	if budgetID == "" {
@@ -1440,7 +1425,7 @@ func TestCustomerDeletionDeletesBudget(t *testing.T) {
 	// Delete customer
 	deleteResp := MakeRequest(t, APIRequest{
 		Method: "DELETE",
-		Path:   "/api/governance/customers/" + customerID,
+		Path:   customersPath + "/" + customerID,
 	})
 
 	if deleteResp.StatusCode != 200 {
@@ -1451,18 +1436,13 @@ func TestCustomerDeletionDeletesBudget(t *testing.T) {
 
 	time.Sleep(500 * time.Millisecond)
 
-	// Verify customer is removed from memory
-	getCustomersResp2 := MakeRequest(t, APIRequest{
-		Method: "GET",
-		Path:   "/api/governance/customers?from_memory=true",
-	})
-
-	customerStillExists := FindListItem(t, getCustomersResp2.Body, "customers", "id", customerID) != nil
+	// Verify the customer is gone
+	customerStillExists := GetEntity(t, "customer", customerID) != nil
 	if customerStillExists {
-		t.Fatalf("Customer still exists in memory after deletion")
+		t.Fatalf("Customer still exists after deletion")
 	}
 
-	t.Logf("Customer removed from memory ✓")
+	t.Logf("Customer removed ✓")
 
 	// Verify budget is also removed from memory
 	getBudgetsResp2 := MakeRequest(t, APIRequest{
@@ -1487,7 +1467,7 @@ func TestCustomerDeletionDeletesBudget(t *testing.T) {
 // SCENARIO 10: Team/Customer Deletion Sets VK entity_id = nil
 // ============================================================================
 
-// TestTeamDeletionSetsVKTeamIDToNil verifies that deleting a team sets team_id=nil on associated VKs
+// TestTeamDeletionSetsVKTeamIDToNil verifies that deleting a team clears the owner of the VKs it owned
 func TestTeamDeletionSetsVKTeamIDToNil(t *testing.T) {
 	t.Parallel()
 	testData := NewGlobalTestData()
@@ -1497,13 +1477,13 @@ func TestTeamDeletionSetsVKTeamIDToNil(t *testing.T) {
 	teamName := "test-team-vk-nil-" + generateRandomID()
 	createTeamResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
 			Name: teamName,
 		},
 	})
 
-	if createTeamResp.StatusCode != 200 {
+	if createTeamResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d", createTeamResp.StatusCode)
 	}
 
@@ -1518,7 +1498,7 @@ func TestTeamDeletionSetsVKTeamIDToNil(t *testing.T) {
 		Body: CreateVirtualKeyRequest{
 			Name:            vkName,
 			ProviderConfigs: defaultProviderConfigs(),
-			TeamID:          &teamID,
+			Owner:           TeamOwner(teamID),
 		},
 	})
 
@@ -1534,7 +1514,7 @@ func TestTeamDeletionSetsVKTeamIDToNil(t *testing.T) {
 
 	t.Logf("Created team and VK assigned to it")
 
-	// Verify VK has team_id set
+	// Verify VK is owned by the team
 	getDataResp1 := MakeRequest(t, APIRequest{
 		Method: "GET",
 		Path:   "/api/governance/virtual-keys?from_memory=true",
@@ -1545,17 +1525,16 @@ func TestTeamDeletionSetsVKTeamIDToNil(t *testing.T) {
 		t.Fatalf("VK not found in in-memory store")
 	}
 
-	teamIDFromVK1, hasTeamID := vkData1["team_id"].(string)
-	if !hasTeamID || teamIDFromVK1 != teamID {
-		t.Fatalf("VK team_id not set correctly before team deletion")
+	if VKOwnerID(vkData1, "team") != teamID {
+		t.Fatalf("VK team owner not set correctly before team deletion")
 	}
 
-	t.Logf("VK has team_id=%s ✓", teamID)
+	t.Logf("VK owned by team %s ✓", teamID)
 
 	// Delete team
 	deleteResp := MakeRequest(t, APIRequest{
 		Method: "DELETE",
-		Path:   "/api/governance/teams/" + teamID,
+		Path:   teamsPath + "/" + teamID,
 	})
 
 	if deleteResp.StatusCode != 200 {
@@ -1566,7 +1545,7 @@ func TestTeamDeletionSetsVKTeamIDToNil(t *testing.T) {
 
 	time.Sleep(500 * time.Millisecond)
 
-	// Verify VK still exists but team_id is nil
+	// Verify VK still exists but has no owner
 	getDataResp2 := MakeRequest(t, APIRequest{
 		Method: "GET",
 		Path:   "/api/governance/virtual-keys?from_memory=true",
@@ -1577,16 +1556,15 @@ func TestTeamDeletionSetsVKTeamIDToNil(t *testing.T) {
 		t.Fatalf("VK should still exist after team deletion")
 	}
 
-	teamIDFromVK2, hasTeamID2 := vkData2["team_id"].(string)
-	if hasTeamID2 && teamIDFromVK2 != "" {
-		t.Fatalf("VK team_id should be nil after team deletion, got: %s", teamIDFromVK2)
+	if owner, ok := vkData2["owner"]; ok && owner != nil {
+		t.Fatalf("VK owner should be cleared after team deletion, got: %v", owner)
 	}
 
-	t.Logf("VK team_id is now nil ✓")
-	t.Logf("Team deletion sets VK team_id to nil verified ✓")
+	t.Logf("VK owner is now cleared ✓")
+	t.Logf("Team deletion clears VK owner verified ✓")
 }
 
-// TestCustomerDeletionSetsVKCustomerIDToNil verifies that deleting a customer sets customer_id=nil on associated VKs
+// TestCustomerDeletionSetsVKCustomerIDToNil verifies that deleting a customer clears the owner of the VKs it owned
 func TestCustomerDeletionSetsVKCustomerIDToNil(t *testing.T) {
 	t.Parallel()
 	testData := NewGlobalTestData()
@@ -1596,13 +1574,13 @@ func TestCustomerDeletionSetsVKCustomerIDToNil(t *testing.T) {
 	customerName := "test-customer-vk-nil-" + generateRandomID()
 	createCustomerResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: customerName,
 		},
 	})
 
-	if createCustomerResp.StatusCode != 200 {
+	if createCustomerResp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer: status %d", createCustomerResp.StatusCode)
 	}
 
@@ -1617,7 +1595,7 @@ func TestCustomerDeletionSetsVKCustomerIDToNil(t *testing.T) {
 		Body: CreateVirtualKeyRequest{
 			Name:            vkName,
 			ProviderConfigs: defaultProviderConfigs(),
-			CustomerID:      &customerID,
+			Owner:           CustomerOwner(customerID),
 		},
 	})
 
@@ -1633,7 +1611,7 @@ func TestCustomerDeletionSetsVKCustomerIDToNil(t *testing.T) {
 
 	t.Logf("Created customer and VK assigned to it")
 
-	// Verify VK has customer_id set
+	// Verify VK is owned by the customer
 	getDataResp1 := MakeRequest(t, APIRequest{
 		Method: "GET",
 		Path:   "/api/governance/virtual-keys?from_memory=true",
@@ -1644,17 +1622,16 @@ func TestCustomerDeletionSetsVKCustomerIDToNil(t *testing.T) {
 		t.Fatalf("VK not found in in-memory store")
 	}
 
-	customerIDFromVK1, hasCustomerID := vkData1["customer_id"].(string)
-	if !hasCustomerID || customerIDFromVK1 != customerID {
-		t.Fatalf("VK customer_id not set correctly before customer deletion")
+	if VKOwnerID(vkData1, "customer") != customerID {
+		t.Fatalf("VK customer owner not set correctly before customer deletion")
 	}
 
-	t.Logf("VK has customer_id=%s ✓", customerID)
+	t.Logf("VK owned by customer %s ✓", customerID)
 
 	// Delete customer
 	deleteResp := MakeRequest(t, APIRequest{
 		Method: "DELETE",
-		Path:   "/api/governance/customers/" + customerID,
+		Path:   customersPath + "/" + customerID,
 	})
 
 	if deleteResp.StatusCode != 200 {
@@ -1665,7 +1642,7 @@ func TestCustomerDeletionSetsVKCustomerIDToNil(t *testing.T) {
 
 	time.Sleep(500 * time.Millisecond)
 
-	// Verify VK still exists but customer_id is nil
+	// Verify VK still exists but has no owner
 	getDataResp2 := MakeRequest(t, APIRequest{
 		Method: "GET",
 		Path:   "/api/governance/virtual-keys?from_memory=true",
@@ -1676,13 +1653,12 @@ func TestCustomerDeletionSetsVKCustomerIDToNil(t *testing.T) {
 		t.Fatalf("VK should still exist after customer deletion")
 	}
 
-	customerIDFromVK2, hasCustomerID2 := vkData2["customer_id"].(string)
-	if hasCustomerID2 && customerIDFromVK2 != "" {
-		t.Fatalf("VK customer_id should be nil after customer deletion, got: %s", customerIDFromVK2)
+	if owner, ok := vkData2["owner"]; ok && owner != nil {
+		t.Fatalf("VK owner should be cleared after customer deletion, got: %v", owner)
 	}
 
-	t.Logf("VK customer_id is now nil ✓")
-	t.Logf("Customer deletion sets VK customer_id to nil verified ✓")
+	t.Logf("VK owner is now cleared ✓")
+	t.Logf("Customer deletion clears VK owner verified ✓")
 }
 
 // ============================================================================

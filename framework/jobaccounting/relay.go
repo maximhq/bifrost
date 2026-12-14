@@ -665,7 +665,7 @@ func (e *relayLogsRecord) Write(ctx context.Context) error {
 	if entry.RoutePath == "" {
 		entry.RoutePath = job.Endpoint
 	}
-	// The job keeps only the start call's team and customer, so those are the records it can name.
+	// The job's own team and customer join whatever records the start call's row carried.
 	entry.ApplyEntityContext(nil)
 	if _, err := e.logs.BatchCreateRelayLogsIfNotExists(ctx, []*logstore.RelayLog{entry}); err != nil {
 		return err
@@ -688,6 +688,7 @@ func copyStartAttribution(entry, start *logstore.RelayLog) {
 	entry.TeamIDsParsed, entry.TeamNamesParsed = start.TeamIDsParsed, start.TeamNamesParsed
 	entry.CustomerIDsParsed, entry.CustomerNamesParsed = start.CustomerIDsParsed, start.CustomerNamesParsed
 	entry.BusinessUnitIDsParsed, entry.BusinessUnitNamesParsed = start.BusinessUnitIDsParsed, start.BusinessUnitNamesParsed
+	entry.EntityIDsParsed = start.EntityIDsParsed
 }
 
 // relayStartRowWait is how long a settlement waits for its start call's Relay Logs row, which is

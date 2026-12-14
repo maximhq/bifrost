@@ -1,0 +1,1153 @@
+# Organization records: entity types, records, links and (Enterprise) members.
+# Mounted from openapi.yaml. Handlers: transports/bifrost-http/handlers/entities.go and the
+# enterprise entity type, member and attachment handlers.
+
+_parameters:
+  entity_type:
+    name: entity_type
+    in: path
+    required: true
+    description: Entity type slug, for example `team`, `customer`, `business_unit` or a custom type.
+    schema:
+      type: string
+      pattern: '^[a-z][a-z0-9_]{0,31}$'
+  entity_id:
+    name: entity_id
+    in: path
+    required: true
+    description: Record ID
+    schema:
+      type: string
+  user_id:
+    name: user_id
+    in: path
+    required: true
+    description: User ID
+    schema:
+      type: string
+
+entity-types:
+  get:
+    operationId: listEntityTypes
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `EntityTypes:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: List entity types
+    description: |
+      Returns every entity type with how many records it holds, ordered for display. Built-in
+      types are `team` (takes users) and `customer` (contains teams). `business_unit` appears
+      only on deployments that use business units, and Enterprise admins can add their own types.
+
+      A type either takes users (`attachment: users`) or contains records of other types
+      (`attachment: entities`, listed in `member_types`).
+    tags:
+      - Governance
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/ListEntityTypesResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+  post:
+    operationId: createEntityType
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `EntityTypes:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Create entity type
+    description: |
+      Defines a new entity type. `parent_types` adds the new type to the member types of each
+      named type, which must contain records (`attachment: entities`). Creating the slug
+      `business_unit` registers the built-in business unit type instead and ignores the other
+      fields. A change that would let a type contain itself is refused with 409 and the loop.
+    tags:
+      - Governance
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../../schemas/management/entities.yaml#/CreateEntityTypeRequest"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "201":
+        description: Entity type created
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/EntityTypeMutationResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "409":
+        description: A type with this slug already exists, or the change would create a loop
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+entity-type-by-slug:
+  put:
+    operationId: updateEntityType
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `EntityTypes:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Update entity type
+    description: |
+      Renames a type or changes its icon or display order. Attachment and member types change
+      through the attachment and relations routes; sending them here is refused with 400.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../../schemas/management/entities.yaml#/UpdateEntityTypeRequest"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Entity type updated
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/EntityTypeMutationResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        description: Entity type not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+  delete:
+    operationId: deleteEntityType
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `EntityTypes:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Delete entity type
+    description: |
+      Deletes a type with every record of it, their links, memberships, budgets and rate limits,
+      and the attribute mapping rules that name it. Built-in types can be deleted too. Refused
+      with 409 while virtual keys are owned by records of the type, or while another type
+      contains only this one.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Entity type deleted
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/MessageResponse"
+      "404":
+        description: Entity type not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "409":
+        description: Records of the type own virtual keys, or another type holds only this one
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+entity-type-attachment:
+  put:
+    operationId: changeEntityTypeAttachment
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `EntityTypes:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Change what an entity type holds
+    description: |
+      Switches a type between taking users and containing records of other types. Previews by
+      default: the response lists the users who keep, lose or gain membership, the links and
+      direct memberships that would be removed, budget changes and mapping rules affected. Send
+      `dry_run=false` to apply. `links` places existing records under the type's records when it
+      starts to contain them.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+      - name: dry_run
+        in: query
+        description: >-
+          Preview the change without applying it (the default). Send `false` to apply it; the response
+          then carries the same impact under `impact`.
+        schema:
+          type: boolean
+          default: true
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../../schemas/management/entities.yaml#/EntityTypeAttachmentRequest"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: >-
+          With dry_run (the default), the impact of the change. With dry_run=false, a message and the
+          impact that was applied.
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "../../schemas/management/entities.yaml#/EntityTypeChangeImpact"
+                - $ref: "../../schemas/management/entities.yaml#/EntityTypeChangeResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        description: Entity type not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "409":
+        description: The change would let a type contain itself; loop_path names the loop.
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/EntityTypeChangeImpact"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+entity-type-relations:
+  post:
+    operationId: addEntityTypeRelation
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `EntityTypes:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Let an entity type contain another type
+    description: |
+      Adds a member type to a type that contains records. Previews by default; send
+      `dry_run=false` to apply. `links` places existing records under this type's records.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+      - name: dry_run
+        in: query
+        description: >-
+          Preview the change without applying it (the default). Send `false` to apply it; the response
+          then carries the same impact under `impact`.
+        schema:
+          type: boolean
+          default: true
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../../schemas/management/entities.yaml#/AddEntityTypeRelationRequest"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: >-
+          With dry_run (the default), the impact of the change. With dry_run=false, a message and the
+          impact that was applied.
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "../../schemas/management/entities.yaml#/EntityTypeChangeImpact"
+                - $ref: "../../schemas/management/entities.yaml#/EntityTypeChangeResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        description: Entity type not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "409":
+        description: The change would let a type contain itself; loop_path names the loop.
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/EntityTypeChangeImpact"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+entity-type-relation-by-member:
+  delete:
+    operationId: removeEntityTypeRelation
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `EntityTypes:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Stop an entity type containing another type
+    description: |
+      Removes a member type. Links from records of that type into records of this type go with
+      it. Previews by default; send `dry_run=false` to apply.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+      - name: member_type
+        in: path
+        required: true
+        description: Slug of the member type to remove
+        schema:
+          type: string
+      - name: dry_run
+        in: query
+        description: >-
+          Preview the change without applying it (the default). Send `false` to apply it; the response
+          then carries the same impact under `impact`.
+        schema:
+          type: boolean
+          default: true
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: >-
+          With dry_run (the default), the impact of the change. With dry_run=false, a message and the
+          impact that was applied.
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "../../schemas/management/entities.yaml#/EntityTypeChangeImpact"
+                - $ref: "../../schemas/management/entities.yaml#/EntityTypeChangeResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        description: Entity type not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "409":
+        description: The change would let a type contain itself; loop_path names the loop.
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/EntityTypeChangeImpact"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+entities:
+  get:
+    operationId: listEntities
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Entities:<entity_type>:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: List records of an entity type
+    description: |
+      Lists the records of one entity type with their budgets, rate limit, virtual key count and
+      the records they are linked into (`parents`). Ordered by `created_at` ascending.
+
+      **Pagination:** without `limit` every matching record is returned. With `limit`, one page
+      of that size starting at `offset`; page until `offset >= total_count`.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+      - name: search
+        in: query
+        description: Case-insensitive substring match against the record name
+        schema:
+          type: string
+      - name: parent_type
+        in: query
+        description: With parent_id, only records linked directly into that parent record
+        schema:
+          type: string
+      - name: parent_id
+        in: query
+        description: With parent_type, only records linked directly into that parent record
+        schema:
+          type: string
+      - name: limit
+        in: query
+        description: Page size. Omit or send 0 for every record.
+        schema:
+          type: integer
+          minimum: 0
+      - name: offset
+        in: query
+        description: Number of records to skip; applies only with limit
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/ListEntitiesResponse"
+      "404":
+        description: Unknown entity type
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+  post:
+    operationId: createEntity
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Entities:<entity_type>:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Create record
+    description: |
+      Creates a record of the type, optionally with the budgets and rate limit it funds itself
+      with. An `id` is generated when omitted. Link it into a parent with the links route.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../../schemas/management/entities.yaml#/EntityRequest"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "201":
+        description: Record created
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/EntityMutationResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        description: Unknown entity type
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+entities-by-id:
+  get:
+    operationId: getEntity
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Entities:<entity_type>:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get record
+    description: |
+      Returns one record with its budgets, rate limit, virtual key count and parents.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+      - $ref: "#/_parameters/entity_id"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/EntityResponse"
+      "404":
+        description: Unknown entity type or record not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+  put:
+    operationId: updateEntity
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Entities:<entity_type>:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Update record
+    description: |
+      Changes a record's name, source ID, calendar alignment, budgets or rate limit. Fields left
+      out are unchanged. `budgets` replaces the record's budgets (send [] to remove them); a
+      `rate_limit` with neither maximum removes it. A record governed by an access profile
+      (Enterprise) cannot carry its own budgets or rate limit (409).
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+      - $ref: "#/_parameters/entity_id"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../../schemas/management/entities.yaml#/EntityRequest"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Record updated
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/EntityMutationResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        description: Unknown entity type or record not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "409":
+        description: An access profile governs this record
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "503":
+        description: Could not verify whether an access profile governs the record
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+  delete:
+    operationId: deleteEntity
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Entities:<entity_type>:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Delete record
+    description: |
+      Deletes a record with its links, memberships, budgets and rate limit. Virtual keys it owned
+      are left without an owner.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+      - $ref: "#/_parameters/entity_id"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Record deleted
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/MessageResponse"
+      "404":
+        description: Unknown entity type or record not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+entity-links:
+  get:
+    operationId: getEntityLinks
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Entities:<entity_type>:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get record links
+    description: |
+      Returns the links from this record into its parents and from its children into it.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+      - $ref: "#/_parameters/entity_id"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/EntityLinksResponse"
+      "404":
+        description: Unknown entity type
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+  put:
+    operationId: linkEntity
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Entities:<entity_type>:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Link record into a parent
+    description: |
+      Links the record into a parent record, or updates an existing link. The parent's type must
+      contain the record's type. `is_primary` marks the parent a record rolls up to first, for
+      example a team's customer.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+      - $ref: "#/_parameters/entity_id"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../../schemas/management/entities.yaml#/PutEntityLinkRequest"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Linked
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/MessageResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        description: Unknown entity type, record or parent not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+entity-link-by-parent:
+  delete:
+    operationId: unlinkEntity
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Entities:<entity_type>:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Unlink record from a parent
+    description: |
+      Removes the link from the record into one parent record.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+      - $ref: "#/_parameters/entity_id"
+      - name: parent_type
+        in: path
+        required: true
+        description: Entity type slug of the parent record
+        schema:
+          type: string
+      - name: parent_id
+        in: path
+        required: true
+        description: Parent record ID
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Unlinked
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/MessageResponse"
+      "404":
+        description: Unknown entity type or link not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+entity-members:
+  get:
+    operationId: listEntityMembers
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Entities:<entity_type>:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: List record members
+    description: |
+      For a type that takes users, the users who belong to the record directly, with how each
+      was added (`source`). For a type that contains records, the users who belong to any record
+      under it, with the records they are reached `through`. Sorted by name.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+      - $ref: "#/_parameters/entity_id"
+      - name: search
+        in: query
+        description: Case-insensitive match against the user's name or email
+        schema:
+          type: string
+      - name: limit
+        in: query
+        description: Page size, 1 to 100 (default 50). Values above 100 are clamped to 100.
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 100
+          default: 50
+      - name: offset
+        in: query
+        description: Number of members to skip
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/ListEntityMembersResponse"
+      "404":
+        description: Unknown entity type or record not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+  post:
+    operationId: addEntityMember
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Entities:<entity_type>:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Add member to record
+    description: |
+      Adds a user to a record of a type that takes users, as a manual membership.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+      - $ref: "#/_parameters/entity_id"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../../schemas/management/entities.yaml#/AddEntityMemberRequest"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Member added
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/MessageResponse"
+      "400":
+        description: user_id missing, or the type contains records rather than users
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "404":
+        description: Unknown entity type, record or user
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "409":
+        description: The user is already a member
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+entity-member-by-id:
+  delete:
+    operationId: removeEntityMember
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Entities:<entity_type>:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Remove member from record
+    description: |
+      Removes a user's direct membership of a record. A membership the identity provider syncs
+      comes back on the next sync unless the provider stops sending it.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+      - $ref: "#/_parameters/entity_id"
+      - $ref: "#/_parameters/user_id"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Member removed
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/MessageResponse"
+      "400":
+        description: The type contains records rather than users
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "404":
+        description: Unknown entity type, record not found, or the user is not a member
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+entity-membership-why:
+  get:
+    operationId: explainEntityMembership
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Entities:<entity_type>:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Explain why a user belongs to a record
+    description: |
+      Returns every path through which the user belongs to the record: a one-step path is a
+      direct membership, a longer one runs from a record the user belongs to up through its
+      parents.
+    tags:
+      - Governance
+    parameters:
+      - $ref: "#/_parameters/entity_type"
+      - $ref: "#/_parameters/entity_id"
+      - $ref: "#/_parameters/user_id"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/EntityMembershipExplanation"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+user-entities:
+  get:
+    operationId: getUserEntities
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Users:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: List the records a user belongs to
+    description: |
+      Every record the user belongs to, directly or through a containing record, with the
+      membership source and the paths that explain it.
+    tags:
+      - Users
+    parameters:
+      - $ref: "#/_parameters/user_id"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/UserEntitiesResponse"
+      "404":
+        description: User not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+  put:
+    operationId: replaceUserEntities
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Users:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Replace a user's manual memberships
+    description: |
+      Replaces the user's manual memberships across every type that takes users. Memberships an
+      identity provider synced, and records the caller cannot see, are kept.
+    tags:
+      - Users
+    parameters:
+      - $ref: "#/_parameters/user_id"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../../schemas/management/entities.yaml#/ReplaceUserEntitiesRequest"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Memberships updated
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/MessageResponse"
+      "400":
+        description: A named type does not take users
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "404":
+        description: User or record not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
