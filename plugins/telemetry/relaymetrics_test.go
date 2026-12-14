@@ -270,3 +270,40 @@ func TestRelaySettlementCountsCostOnly(t *testing.T) {
 		t.Fatalf("relay cost = %v, want the job's 0.3", cost)
 	}
 }
+
+// A relay span's records fill the configured entity_<type> labels, which sit between the relay
+// labels and the custom ones.
+func TestRelayMetricsCarryEntityLabels(t *testing.T) {
+	p, err := Init(&Config{EntityLabelTypes: []string{"department"}}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer p.Cleanup()
+	start := time.Now()
+	attrs := map[string]any{
+		schemas.AttrBifrostRelayName: "tavily", schemas.AttrHTTPRequestMethod: "POST", schemas.AttrHTTPResponseStatusCode: 200,
+	}
+	schemas.SetEntityAttrs([]schemas.EntityRef{{Type: "department", ID: "d1", Name: "Sales"}}, func(k string, v any) { attrs[k] = v })
+	trace := &schemas.Trace{Spans: []*schemas.Span{
+		{Kind: schemas.SpanKindRelay, Status: schemas.SpanStatusOk, StartTime: start, EndTime: start.Add(time.Second), Attributes: attrs},
+	}}
+	if err := p.Inject(context.Background(), trace); err != nil {
+		t.Fatal(err)
+	}
+	families, err := p.registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() != "bifrost_relay_operation_duration_seconds" {
+			continue
+		}
+		for _, l := range family.GetMetric()[0].GetLabel() {
+			if l.GetName() == "entity_department" && l.GetValue() == "Sales" {
+				return
+			}
+		}
+		t.Fatalf("entity_department=Sales missing from %v", family.GetMetric()[0].GetLabel())
+	}
+	t.Fatal("bifrost_relay_operation_duration_seconds not gathered")
+}

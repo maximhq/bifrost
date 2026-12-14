@@ -431,6 +431,36 @@ func TestGenerateRateLimitHashCoversExcludeCachedReadTokens(t *testing.T) {
 	require.Equal(t, plain, cleared, "the flag off hashes exactly as a limit without it")
 }
 
+// TestBudgetAndRateLimitHashesCoverTheirOwner: moving a listed budget or rate limit to another record
+// in config.json is a change, and one without an owner hashes as it did before owners existed.
+func TestBudgetAndRateLimitHashesCoverTheirOwner(t *testing.T) {
+	owned := func(ownerType, ownerID string) (*string, *string) { return &ownerType, &ownerID }
+
+	budget := tables.TableBudget{ID: "budget-1", MaxLimit: 10, ResetDuration: "1M"}
+	plainBudget, err := GenerateBudgetHash(budget)
+	require.NoError(t, err)
+	budget.OwnerType, budget.OwnerID = owned("team", "team-1")
+	teamBudget, err := GenerateBudgetHash(budget)
+	require.NoError(t, err)
+	budget.OwnerType, budget.OwnerID = owned("team", "team-2")
+	otherBudget, err := GenerateBudgetHash(budget)
+	require.NoError(t, err)
+	require.NotEqual(t, plainBudget, teamBudget, "giving a budget an owner is a change")
+	require.NotEqual(t, teamBudget, otherBudget, "moving a budget to another record is a change")
+
+	plainLimit, err := GenerateRateLimitHash(cachedReadHashLimit())
+	require.NoError(t, err)
+	limit := cachedReadHashLimit()
+	limit.OwnerType, limit.OwnerID = owned("customer", "cust-1")
+	ownedLimit, err := GenerateRateLimitHash(limit)
+	require.NoError(t, err)
+	require.NotEqual(t, plainLimit, ownedLimit, "giving a rate limit an owner is a change")
+	limit.OwnerType, limit.OwnerID = nil, nil
+	cleared, err := GenerateRateLimitHash(limit)
+	require.NoError(t, err)
+	require.Equal(t, plainLimit, cleared, "a limit without an owner hashes as before")
+}
+
 // TestRateLimitFromConfigJSONWithoutTheCachedReadFlagKeepsItsHash pins how a config.json rate limit
 // written before exclude_cached_read_tokens existed loads: it decodes as counting cached reads and
 // hashes to the value every earlier build stored, so the next start finds it unchanged and does not

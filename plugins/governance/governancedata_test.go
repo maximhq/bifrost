@@ -38,8 +38,8 @@ func TestGovernanceDataFromRowsServesFullRowsWithLiveUsage(t *testing.T) {
 	fromEnv := buildVirtualKey("vk-env", "env.GOVERNANCE_TEST_KEY_VALUE", "key read from the environment", true)
 
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Entities:    []configstoreTables.TableEntity{*customer, *team},
-		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
+		Records:     []configstoreTables.TableEntity{*customer, *team},
+		RecordLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk, *fromEnv},
 		Budgets:     []configstoreTables.TableBudget{*budget},
 	}, nil)
@@ -242,7 +242,7 @@ func TestGetGovernanceDataHoldsTheRecords(t *testing.T) {
 	budget := buildBudget("vk-budget", 100, "1d")
 	rateLimit := buildRateLimit("mc-rate-limit", 1000, 10)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Entities: []configstoreTables.TableEntity{
+		Records: []configstoreTables.TableEntity{
 			*buildCustomer("cust-2", "Second", nil), *buildCustomer("cust-1", "First", nil),
 			*buildTeam("team-2", "Second", nil), *buildTeam("team-1", "First", nil),
 		},

@@ -658,16 +658,18 @@ curl -X DELETE http://localhost:8080/api/governance/entities/team/{team_id}
 ```json
 {
   "governance": {
-    "teams": [
+    "entities": [
       {
+        "type": "team",
         "id": "team-eng-001",
         "name": "Engineering Team",
-        "customer_id": "customer-acme-corp"
+        "parents": [{ "type": "customer", "id": "customer-acme-corp", "primary": true }]
       },
       {
-        "id": "team-sales-001", 
+        "type": "team",
+        "id": "team-sales-001",
         "name": "Sales Team",
-        "customer_id": "customer-acme-corp"
+        "parents": [{ "type": "customer", "id": "customer-acme-corp", "primary": true }]
       }
     ],
     "budgets": [
@@ -694,7 +696,7 @@ curl -X DELETE http://localhost:8080/api/governance/entities/team/{team_id}
 }
 ```
 
-Team budgets are owned from the budget side: set `owner_type: "team"` and `owner_id` on each entry in `governance.budgets` (the older `team_id` field is still read), or list them inline under the team's `budgets`. Do not add `budget_id` to a team. A team can own multiple budgets as long as their reset durations are unique.
+A team's budgets are listed inline under the record's `budgets`, or owned from the budget side by setting `owner_type: "team"` and `owner_id` on an entry in `governance.budgets`. A team can own multiple budgets as long as their reset durations are unique. See [Entity types and records](/deployment-guides/config-json/governance#entity-types-and-records).
 
 </Tab>
 </Tabs>
@@ -789,32 +791,18 @@ curl -X DELETE http://localhost:8080/api/governance/entities/customer/{customer_
 ```json
 {
   "governance": {
-    "customers": [
+    "entities": [
       {
+        "type": "customer",
         "id": "customer-acme-corp",
         "name": "Acme Corporation",
-        "budget_id": "budget-customer-acme"
+        "budgets": [{ "id": "budget-customer-acme", "max_limit": 2000.00, "reset_duration": "1M" }]
       },
       {
+        "type": "customer",
         "id": "customer-beta-inc",
         "name": "Beta Inc",
-        "budget_id": "budget-customer-beta"
-      }
-    ],
-    "budgets": [
-      {
-        "id": "budget-customer-acme",
-        "max_limit": 2000.00,
-        "reset_duration": "1M",
-        "current_usage": 0.0,
-        "last_reset": "2025-01-01T00:00:00Z"
-      },
-      {
-        "id": "budget-customer-beta",
-        "max_limit": 1500.00,
-        "reset_duration": "1M",
-        "current_usage": 0.0,
-        "last_reset": "2025-01-01T00:00:00Z"
+        "budgets": [{ "id": "budget-customer-beta", "max_limit": 1500.00, "reset_duration": "1M" }]
       }
     ]
   }

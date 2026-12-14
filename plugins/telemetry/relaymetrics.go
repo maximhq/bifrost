@@ -28,6 +28,10 @@ func (p *PrometheusPlugin) recordRelayMetrics(trace *schemas.Trace) {
 			continue
 		}
 		values := make([]string, len(p.relayLabels), len(p.relayLabels)+len(p.relayCustomLabels))
+		var sets []schemas.EntityAttrSet
+		if len(p.entityLabelTypes) > 0 {
+			sets = spanEntitySets(span)
+		}
 		for i, name := range p.relayLabels {
 			switch name {
 			case "relay_name":
@@ -43,6 +47,10 @@ func (p *PrometheusPlugin) recordRelayMetrics(trace *schemas.Trace) {
 			case "error_type":
 				values[i] = spanErrorType(span)
 			default:
+				if value, ok := entityLabelValue(sets, name); ok {
+					values[i] = value
+					continue
+				}
 				values[i] = schemas.GetStringAttr(span.Attributes, identityLabelAttrs[name])
 			}
 		}

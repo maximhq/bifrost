@@ -62,3 +62,29 @@ func TestEntityRankingsRankAnyEntityType(t *testing.T) {
 	assert.False(t, IsValidRankingDimension("entity:bad slug"))
 	assert.False(t, IsValidRankingDimension("entity:"))
 }
+
+// TestDistinctEntityIDsListRecordsSeenInLogs lists every record recent logs carry in entity_ids,
+// once each, narrowed by a search over the key and capped by the limit.
+func TestDistinctEntityIDsListRecordsSeenInLogs(t *testing.T) {
+	ctx := context.Background()
+	store := newTestSQLiteStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	require.NoError(t, store.BatchCreateIfNotExists(ctx, []*Log{
+		{ID: "a", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", EntityIDsParsed: []string{"region:emea", "team:t1"}},
+		{ID: "b", Timestamp: now, Provider: "openai", Model: "gpt", Status: "success", EntityIDsParsed: []string{"region:emea", "department:sales"}},
+		{ID: "c", Timestamp: now.AddDate(0, 0, -(defaultFilterDataCutoffDays + 1)), Provider: "openai", Model: "gpt", Status: "success", EntityIDsParsed: []string{"region:old"}},
+	}))
+
+	all, err := store.GetDistinctEntityIDs(ctx, 50, "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"department:sales", "region:emea", "team:t1"}, all, "rows past the filter-data window are left out")
+
+	regions, err := store.GetDistinctEntityIDs(ctx, 50, "REGION")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"region:emea"}, regions, "a search keeps only keys containing it")
+
+	capped, err := store.GetDistinctEntityIDs(ctx, 1, "")
+	require.NoError(t, err)
+	assert.Len(t, capped, 1)
+	assert.Equal(t, []string{"a:b"}, splitEntityIDValues([]string{`["a:b"]`, "not json"}, "", 0), "a malformed row is skipped")
+}

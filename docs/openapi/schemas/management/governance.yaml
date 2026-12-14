@@ -3878,9 +3878,8 @@ ModelRouterRouting:
       description: Whether the router takes requests. On create, routing that leaves it out turns a conditional router on and leaves a classifier router off.
     scope:
       type: string
-      enum: [global, team, customer, virtual_key, user]
       default: global
-      description: Scope level. The team, customer or virtual key named by scope_id must exist (400 otherwise); a user scope_id is not checked.
+      description: Scope level, as for routing rules (global, virtual_key, user or an entity type slug). The virtual key or entity record named by scope_id must exist (400 otherwise); a user scope_id is not checked.
     scope_id:
       type: [string, 'null']
       description: ID of the scope's entity. Required when scope is not global; dropped for global.
@@ -3914,11 +3913,10 @@ ModelRouterRoutingUpdate:
       description: Whether the router takes requests.
     scope:
       type: string
-      enum: [global, team, customer, virtual_key, user]
-      description: Scope level. Changing to global drops scope_id. A scope where another router has this router's name is 409.
+      description: Scope level, global, virtual_key, user or an entity type slug. Changing to global drops scope_id. A scope where another router has this router's name is 409.
     scope_id:
       type: [string, 'null']
-      description: ID of the scope's entity. When scope or scope_id is sent, the team, customer or virtual key must exist (400 otherwise); a user scope_id is not checked.
+      description: ID of the scope's entity. When scope or scope_id is sent, the virtual key or entity record must exist (400 otherwise); a user scope_id is not checked.
     cel_expression:
       type: string
       description: CEL condition over the request as it reaches this router; empty takes every request in the scope. Cannot use complexity_tier. Sent without query, it clears the stored builder state.

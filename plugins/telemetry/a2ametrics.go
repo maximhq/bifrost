@@ -20,7 +20,9 @@ var identityLabelAttrs = map[string]string{
 }
 
 // recordA2AMetrics observes completed operation spans once, matching OTel's wire
-// latency preference and keeping task, message and session IDs out of labels.
+// latency preference and keeping task, message and session IDs out of labels. The
+// configured entity_<type> labels hold the span's record names. The
+// configured entity_<type> labels follow the fixed ones.
 func (p *PrometheusPlugin) recordA2AMetrics(trace *schemas.Trace) {
 	for _, span := range trace.Spans {
 		if span == nil || span.Kind != schemas.SpanKindA2AOperation {
@@ -31,6 +33,10 @@ func (p *PrometheusPlugin) recordA2AMetrics(trace *schemas.Trace) {
 			continue
 		}
 		values := make([]string, len(p.a2aLabels))
+		var sets []schemas.EntityAttrSet
+		if len(p.entityLabelTypes) > 0 {
+			sets = spanEntitySets(span)
+		}
 		for i, name := range p.a2aLabels {
 			switch name {
 			case "operation":
@@ -42,6 +48,10 @@ func (p *PrometheusPlugin) recordA2AMetrics(trace *schemas.Trace) {
 			case "error_type":
 				values[i] = spanErrorType(span)
 			default:
+				if value, ok := entityLabelValue(sets, name); ok {
+					values[i] = value
+					continue
+				}
 				values[i] = schemas.GetStringAttr(span.Attributes, identityLabelAttrs[name])
 			}
 		}

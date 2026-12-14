@@ -971,6 +971,7 @@ func (p *LoggerPlugin) recordVideoJobLifecycle(entry *logstore.Log, result *sche
 		UserID:           entry.UserID,
 		TeamID:           entry.TeamID,
 		CustomerID:       entry.CustomerID,
+		EntityIDs:        stringSlicePtr(entry.EntityIDsParsed),
 		BudgetIDs:        stringSlicePtr(entry.BudgetIDsParsed),
 		RateLimitIDs:     stringSlicePtr(entry.RateLimitIDsParsed),
 	}
@@ -1114,6 +1115,7 @@ func batchJobFromEntry(entry *logstore.Log, batchID string, model string, endpoi
 		UserID:           entry.UserID,
 		TeamID:           entry.TeamID,
 		CustomerID:       entry.CustomerID,
+		EntityIDs:        stringSlicePtr(entry.EntityIDsParsed),
 		BudgetIDs:        stringSlicePtr(entry.BudgetIDsParsed),
 		RateLimitIDs:     stringSlicePtr(entry.RateLimitIDsParsed),
 	}

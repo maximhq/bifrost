@@ -278,7 +278,8 @@ func (provider *DatabricksProvider) authHeader(ctx context.Context, key schemas.
 }
 
 // gatewayTagsHeader returns the Databricks-Ai-Gateway-Request-Tags value for this request when
-// the key forwards governance labels, or "" when there is nothing to send. The header is
+// the key forwards governance labels (the key, team and customer names, and an entity.<type> tag
+// per type the request has records of), or "" when there is nothing to send. The header is
 // returned rather than stored on the context: the context's extra-headers map is owned by the
 // caller and shared with every other reader (a fallback provider, concurrent goroutines), so it
 // must never be mutated here. A caller-supplied tag header wins: it is more specific than the
@@ -303,6 +304,12 @@ func (provider *DatabricksProvider) gatewayTagsHeader(ctx *schemas.BifrostContex
 	} {
 		if v, ok := ctx.Value(ctxKey).(string); ok && v != "" {
 			tags[label] = v
+		}
+	}
+	// One entity.<type> tag per type the request has records of, holding their names.
+	for _, set := range schemas.EntityAttrSets(schemas.ContextEntityRefs(ctx)) {
+		if names := set.NamesCSV(); strings.Trim(names, ",") != "" {
+			tags[schemas.EntityAttrKey(set.Type)] = names
 		}
 	}
 	if len(tags) == 0 {

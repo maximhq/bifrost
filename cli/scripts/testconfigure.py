@@ -410,7 +410,7 @@ class CLIProcessTests(unittest.TestCase):
                     (["org-chart", "summary"], "GET", "/api/governance/org-chart/summary", False),
                     (["identity-providers", "list"], "GET", "/api/scim/providers", False),
                     (["provisioning", "reconcile", "--yes"], "POST", "/api/scim/provision/reconcile", True),
-                    (["teams", "attach-access-profile", "team/one"], "POST", "/api/governance/teams/team%2Fone/access-profile", True),
+                    (["entities", "attach-access-profile", "team", "team/one"], "POST", "/api/governance/entities/team/team%2Fone/access-profile", True),
                     (["mcp-clients", "refresh-tools", "client/one"], "POST", "/api/mcp/client/client%2Fone/refresh-tools", False),
                     (["warp-config", "update"], "PUT", "/api/warp/config", True),
                 ]

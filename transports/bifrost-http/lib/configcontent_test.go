@@ -7,8 +7,8 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/featureflags"
 	"github.com/maximhq/bifrost/framework/livestore"
-	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -20,14 +20,16 @@ const configContentJSON = `"client": {"log_retention_days": 11},
 		{"id": "k1", "name": "first", "value": "sk-1", "models": ["*"], "weight": 1}
 	]}},
 	"governance": {
-		"budgets": [{"id": "budget-team", "max_limit": 50, "reset_duration": "1d", "team_id": "team-1"}],
+		"budgets": [{"id": "budget-team", "max_limit": 50, "reset_duration": "1d", "owner_type": "team", "owner_id": "team-1"}],
 		"rate_limits": [
 			{"id": "rl-mc", "request_max_limit": 10, "request_reset_duration": "1m"},
-			{"id": "rl-provider", "request_max_limit": 100, "request_reset_duration": "1m"}
+			{"id": "rl-provider", "request_max_limit": 100, "request_reset_duration": "1m"},
+			{"id": "rl-team", "request_max_limit": 20, "request_reset_duration": "1m", "owner_type": "team", "owner_id": "team-1"}
 		],
-		"customers": [{"id": "customer-1", "name": "acme"}],
-		"teams": [{"id": "team-1", "name": "platform"}],
-		"virtual_keys": [{"id": "vk-1", "name": "app", "value": "sk-bf-app", "is_active": true, "team_id": "team-1",
+		"entity_types": [{"slug": "region", "name": "Region", "attachment": "entities", "member_types": ["team"]}],
+		"entities": [{"type": "customer", "id": "customer-1", "name": "acme"}, {"type": "region", "id": "emea", "name": "EMEA"},
+			{"type": "team", "id": "team-1", "name": "platform", "parents": [{"type": "region", "id": "emea", "primary": true}]}],
+		"virtual_keys": [{"id": "vk-1", "name": "app", "value": "sk-bf-app", "is_active": true, "owner": {"type": "team", "id": "team-1"},
 			"provider_configs": [{"provider": "openai", "weight": 1, "allowed_models": ["*"]}]}],
 		"model_configs": [{"id": "mc-1", "model_name": "gpt-4o", "provider": "openai", "rate_limit_id": "rl-mc"}],
 		"providers": [{"name": "openai", "rate_limit_id": "rl-provider"}],
@@ -48,7 +50,7 @@ const configContentJSON = `"client": {"log_retention_days": 11},
 
 // TestConfigJSONContentPerMode pins, in one place, which config.json content kinds each mode
 // loads. With a config store every kind does, through the database. Without one only providers
-// and governance reach the live store, routing rules excepted, and MCP clients, virtual MCPs,
+// and governance (entity types and records included) reach the live store, routing rules excepted, and MCP clients, virtual MCPs,
 // webhooks, agents, relays, model routers and routing rules are skipped as their loaders have
 // always done. Relays have no collection, so they are read from the config store the relay
 // manager is built from. Datasheet overrides and feature flags are tables their owners fill in
@@ -76,9 +78,25 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 		_, modelConfig := c.ModelConfigs.Get("mc-1")
 		_, pricingOverride := c.PricingOverrides.Get("po-1")
 
+		region, regionLoaded := c.EntityTypes.Get("region")
+		_, emea := c.Entities.Get(registry.EntityKey("region", "emea"))
+		teamInRegion := false
+		for _, link := range c.EntityLinks.List(livestore.EntityLinksByParent, registry.EntityKey("region", "emea")) {
+			teamInRegion = teamInRegion || (link.ChildType == schemas.EntityTypeTeam && link.ChildID == "team-1" && link.Primary)
+		}
+		require.True(t, regionLoaded && emea && teamInRegion, "%s: declared entity types, their records and parents load", tc.mode)
+		require.Equal(t, []string{schemas.EntityTypeTeam}, region.MemberTypes, tc.mode)
+
 		require.True(t, providerLoaded, "%s: providers load", tc.mode)
 		require.True(t, key && team && customer && budget && rateLimit && modelConfig && pricingOverride, "%s: governance loads", tc.mode)
 		require.Equal(t, "rl-provider", provider.RateLimitID, "%s: provider governance loads", tc.mode)
+
+		vk, _ := c.VirtualKeys.Get("vk-1")
+		require.Equal(t, schemas.EntityTypeTeam, vk.OwnerType, "%s: a key's owner loads", tc.mode)
+		require.Equal(t, "team-1", vk.OwnerID, tc.mode)
+		teamRecord, _ := c.Entities.Get(registry.EntityKey(schemas.EntityTypeTeam, "team-1"))
+		require.Contains(t, teamRecord.BudgetIDs, "budget-team", "%s: a budget naming a record as owner is the record's", tc.mode)
+		require.Equal(t, "rl-team", teamRecord.RateLimitID, "%s: a rate limit naming a record as owner is the record's", tc.mode)
 
 		want := 0
 		if tc.stored {

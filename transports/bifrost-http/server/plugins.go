@@ -123,6 +123,7 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 				if extraConfig.VirtualKeyLabelsEnabled != nil {
 					telConfig.VirtualKeyLabelsEnabled = extraConfig.VirtualKeyLabelsEnabled
 				}
+				telConfig.EntityLabelTypes = extraConfig.EntityLabelTypes
 				pluginCustomLabels = extraConfig.CustomLabels
 			}
 		}

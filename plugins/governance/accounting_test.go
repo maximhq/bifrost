@@ -460,7 +460,7 @@ func TestAccounting_ChargesExactlyWhatWasChecked(t *testing.T) {
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
-		Entities:     []configstoreTables.TableEntity{*team},
+		Records:      []configstoreTables.TableEntity{*team},
 		Providers:    []configstoreTables.TableProvider{*buildProviderWithGovernance("openai", nil, providerRL)},
 		ModelConfigs: []configstoreTables.TableModelConfig{*buildModelConfig("mc1", "gpt-4o", nil, nil, modelRL)},
 		RateLimits: []configstoreTables.TableRateLimit{

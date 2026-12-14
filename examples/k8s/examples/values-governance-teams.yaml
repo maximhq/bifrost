@@ -5,6 +5,8 @@ bifrost:
         max_limit: 250
         reset_duration: "1M"
         calendar_aligned: true
+        owner_type: "team"
+        owner_id: "team-platform"
 
     rateLimits:
       - id: "rl-team-default"
@@ -13,16 +15,17 @@ bifrost:
         request_max_limit: 5000
         request_reset_duration: "1h"
 
-    customers:
-      - id: "customer-acme"
+    entities:
+      - type: "customer"
+        id: "customer-acme"
         name: "Acme Corp"
-        budget_id: "budget-team-default"
         rate_limit_id: "rl-team-default"
-
-    teams:
-      - id: "team-platform"
+      - type: "team"
+        id: "team-platform"
         name: "Platform Team"
-        customer_id: "customer-acme"
-        budget_id: "budget-team-default"
+        parents:
+          - type: "customer"
+            id: "customer-acme"
+            primary: true
         rate_limit_id: "rl-team-default"
 

@@ -50,7 +50,7 @@ helm upgrade bifrost bifrost/bifrost --reuse-values -f governance-auth-values.ya
 
 ## Budgets
 
-Spending caps that reset on a configurable period. Team-owned budgets declare `team_id` on the budget itself; teams do not declare `budget_id`.
+Spending caps that reset on a configurable period. A budget listed here names the record that owns it with `owner_type` and `owner_id`; a record can also list its budgets inline (see [Entity types and records](#entity-types-and-records)).
 
 | Reset duration | Syntax |
 |----------------|--------|
@@ -81,19 +81,21 @@ bifrost:
       - id: "budget-enterprise"
         max_limit: 5000        # $5000 per month
         reset_duration: "1M"
-        team_id: "team-platform"
+        owner_type: "team"
+        owner_id: "team-platform"
 
       - id: "budget-ml"
         max_limit: 500         # $500 per month
         reset_duration: "1M"
-        team_id: "team-ml"
+        owner_type: "team"
+        owner_id: "team-ml"
 ```
 
 ---
 
 ## Rate Limits
 
-Token and request-count caps per time window. Referenced by ID from virtual keys, teams, customers, or providers.
+Token and request-count caps per time window. Referenced by ID from virtual keys, records in `entities`, or providers.
 
 ```yaml
 bifrost:
@@ -126,35 +128,57 @@ bifrost:
 
 ---
 
-## Customers & Teams
+## Entity Types and Records
 
-Optional organizational hierarchy. Virtual keys can be assigned to customers or teams, inheriting their budgets and rate limits.
+Teams, customers, business units (Enterprise) and custom types are records in `bifrost.governance.entities`, rendered into `governance.entities`. `bifrost.governance.entityTypes` (rendered into `governance.entity_types`) creates custom types or adjusts built-in ones. List names are camelCase; keys inside each item are written as in config.json. See [Entity types and records](/deployment-guides/config-json/governance#entity-types-and-records) for every field.
 
 ```yaml
 bifrost:
   governance:
-    customers:
-      - id: "customer-acme"
+    entityTypes:
+      - slug: "department"
+        name: "Department"
+        attachment: "entities"
+        member_types: ["team"]
+
+    entities:
+      - type: "customer"
+        id: "customer-acme"
         name: "Acme Corp"
-        budget_id: "budget-production"
         rate_limit_id: "rate-limit-high"
+        budgets:
+          - id: "budget-acme"
+            max_limit: 2000
+            reset_duration: "1M"
 
-      - id: "customer-startup"
-        name: "Startup Inc"
-        budget_id: "budget-dev"
-        rate_limit_id: "rate-limit-standard"
+      - type: "department"
+        id: "dept-research"
+        name: "Research"
 
-    teams:
-      - id: "team-platform"
+      - type: "team"
+        id: "team-platform"
         name: "Platform Team"
-        customer_id: "customer-acme"
         rate_limit_id: "rate-limit-high"
+        parents:
+          - type: "customer"
+            id: "customer-acme"
+            primary: true
 
-      - id: "team-ml"
+      - type: "team"
+        id: "team-ml"
         name: "ML Team"
-        customer_id: "customer-acme"
         rate_limit_id: "rate-limit-standard"
+        parents:
+          - type: "customer"
+            id: "customer-acme"
+            primary: true
+          - type: "department"
+            id: "dept-research"
 ```
+
+<Warning>
+Chart 2.2.0 removed `bifrost.governance.teams`, `customers` and `businessUnits`, and `team_id`, `customer_id` and `business_unit_id` on virtual keys and budgets. The chart fails to render values that still use them. See [Migrating to entity types](/migration-guides/entity-types#helm).
+</Warning>
 
 ---
 
@@ -210,7 +234,9 @@ bifrost:
         name: "Platform Team Key"
         value: "vk-platform-team-token"
         is_active: true
-        team_id: "team-platform"       # inherits team budget/rate-limit
+        owner:                         # inherits team budget/rate-limit
+          type: "team"
+          id: "team-platform"
         provider_configs:
           - provider: "openai"
             weight: 1
@@ -247,7 +273,9 @@ bifrost:
         name: "Contractor (expires end of year)"
         value: "vk-contractor-token"
         is_active: true
-        business_unit_id: "bu-research"   # mutually exclusive with team_id and customer_id
+        owner:                            # a key has one owner
+          type: "business_unit"
+          id: "bu-research"
         expires_at: "2026-12-31T23:59:59Z"
         delete_after_expire: true         # delete the key once expires_at passes
         disable_content_logging: true     # keep request/response content out of the logs for this key
@@ -261,7 +289,7 @@ bifrost:
 | `expires_at` | RFC3339 expiry. Once passed, requests with the key are rejected |
 | `delete_after_expire` | Delete the key once `expires_at` passes. Omit to follow `bifrost.client.deleteExpiredVirtualKeys` (default `false`); `true` or `false` overrides it for this key |
 | `disable_content_logging` | Per-key override of `bifrost.client.disableContentLogging`. Omit to inherit; `false` forces content into the log store even when the client setting is `true`. A project's own `disable_content_logging` overrides it for requests scoped to that project |
-| `business_unit_id` | Owning business unit. Mutually exclusive with `team_id` and `customer_id` |
+| `owner` | The record that owns the key, as `{type, id}`: a team, customer, business unit (Enterprise) or a record of a custom type |
 
 To delete expired keys globally, set `bifrost.client.deleteExpiredVirtualKeys: true` (renders into `client.delete_expired_virtual_keys`). A daily job then removes every expired key except those with `delete_after_expire: false`.
 

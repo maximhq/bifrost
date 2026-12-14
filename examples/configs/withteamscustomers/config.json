@@ -21,32 +21,44 @@
           "name": "openai-key-1",
           "value": "sk-dummy",
           "weight": 1,
-          "models": ["*"]
+          "models": [
+            "*"
+          ]
         }
       ]
     }
   },
   "governance": {
-    "customers": [
+    "entities": [
       {
+        "type": "customer",
         "id": "cust-acme",
         "name": "Acme Corporation",
-        "budget_id": "b-cust-acme",
         "rate_limit_id": "rl-cust-acme"
-      }
-    ],
-    "teams": [
-      {
-        "id": "team-eng",
-        "name": "Engineering",
-        "customer_id": "cust-acme",
-        "budget_id": "b-team-eng"
       },
       {
+        "type": "team",
+        "id": "team-eng",
+        "name": "Engineering",
+        "parents": [
+          {
+            "type": "customer",
+            "id": "cust-acme",
+            "primary": true
+          }
+        ]
+      },
+      {
+        "type": "team",
         "id": "team-sales",
         "name": "Sales",
-        "customer_id": "cust-acme",
-        "budget_id": "b-team-sales"
+        "parents": [
+          {
+            "type": "customer",
+            "id": "cust-acme",
+            "primary": true
+          }
+        ]
       }
     ],
     "virtual_keys": [
@@ -55,22 +67,66 @@
         "name": "Engineering VK",
         "value": "sk-bf-eng-1",
         "is_active": true,
-        "team_id": "team-eng",
+        "owner": {
+          "type": "team",
+          "id": "team-eng"
+        },
         "rate_limit_id": "rl-vk-eng"
       }
     ],
     "budgets": [
-      {"id": "b-cust-acme",  "max_limit": 5000, "reset_duration": "1M", "calendar_aligned": true},
-      {"id": "b-team-eng",   "max_limit": 1000, "reset_duration": "1M"},
-      {"id": "b-team-sales", "max_limit": 500,  "reset_duration": "1M"}
+      {
+        "id": "b-cust-acme",
+        "max_limit": 5000,
+        "reset_duration": "1M",
+        "calendar_aligned": true,
+        "owner_type": "customer",
+        "owner_id": "cust-acme"
+      },
+      {
+        "id": "b-team-eng",
+        "max_limit": 1000,
+        "reset_duration": "1M",
+        "owner_type": "team",
+        "owner_id": "team-eng"
+      },
+      {
+        "id": "b-team-sales",
+        "max_limit": 500,
+        "reset_duration": "1M",
+        "owner_type": "team",
+        "owner_id": "team-sales"
+      }
     ],
     "rate_limits": [
-      {"id": "rl-cust-acme", "token_max_limit": 10000000, "token_reset_duration": "1h", "request_max_limit": 10000, "request_reset_duration": "1h"},
-      {"id": "rl-vk-eng",    "token_max_limit": 500000,   "token_reset_duration": "1h", "request_max_limit": 500,   "request_reset_duration": "1h"}
+      {
+        "id": "rl-cust-acme",
+        "token_max_limit": 10000000,
+        "token_reset_duration": "1h",
+        "request_max_limit": 10000,
+        "request_reset_duration": "1h"
+      },
+      {
+        "id": "rl-vk-eng",
+        "token_max_limit": 500000,
+        "token_reset_duration": "1h",
+        "request_max_limit": 500,
+        "request_reset_duration": "1h"
+      }
     ],
     "model_configs": [
-      {"id": "mc-gpt4",  "model_name": "gpt-4o",      "provider": "openai", "budget_id": "b-team-eng"},
-      {"id": "mc-gpt35", "model_name": "gpt-3.5-turbo", "provider": "openai", "rate_limit_id": "rl-vk-eng"}
+      {
+        "id": "mc-gpt4",
+        "model_name": "gpt-4o",
+        "provider": "openai",
+        "budget_id": "b-team-eng"
+      },
+      {
+        "id": "mc-gpt35",
+        "model_name": "gpt-3.5-turbo",
+        "provider": "openai",
+        "rate_limit_id": "rl-vk-eng"
+      }
     ]
   }
 }

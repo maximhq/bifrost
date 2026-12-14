@@ -44,6 +44,21 @@ func matchID(t *testing.T, matcher *ModelRouterMatcher, evaluation *EvaluationCo
 	return id
 }
 
+// TestModelRouterMatcherEntityTypeScope pins that a router scoped to a record of a custom entity
+// type takes requests that belong to that record, and a closer type's router wins over a farther one's.
+func TestModelRouterMatcherEntityTypeScope(t *testing.T) {
+	matcher := newTestModelRouterMatcher(t)
+	require.NoError(t, matcher.Set("region", "Region", routerRouting("region", "emea", 0, "")))
+	require.NoError(t, matcher.Set("department", "Department", routerRouting("department", "eng", 0, "")))
+	evaluate := func(entities ...string) *EvaluationContext {
+		return &EvaluationContext{Model: "gpt-4o", Scope: GovernanceScope{CustomerID: "cust-1", Entities: entities, EntityTypeDepth: testTypeDepths}}
+	}
+
+	assert.Equal(t, "region", matchID(t, matcher, evaluate("region:emea")), "a request in the record takes its router")
+	assert.Equal(t, "department", matchID(t, matcher, evaluate("region:emea", "department:eng")), "the closer type's router wins")
+	assert.Equal(t, "", matchID(t, matcher, evaluate("region:apac")), "another record's router never matches")
+}
+
 // TestModelRouterMatcherOrder pins that routers are walked in the routing
 // rules' order: narrowest scope first, then priority, the first match only.
 func TestModelRouterMatcherOrder(t *testing.T) {

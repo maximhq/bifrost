@@ -643,6 +643,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_entity_tables"}, run: migrationAddEntityTables},
 	{IDs: []string{"add_owner_columns"}, run: migrationAddOwnerColumns},
 	{IDs: []string{"drop_entity_type_plural_name"}, run: migrationDropEntityTypePluralName},
+	{IDs: []string{"add_batch_jobs_entity_ids_column"}, run: migrationAddBatchJobsEntityIDsColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -1063,6 +1064,41 @@ func migrationAddBatchJobsAttributionColumns(ctx context.Context, db *gorm.DB, l
 				if err := mig.DropColumn(&tables.TableProviderJob{}, column); err != nil {
 					return fmt.Errorf("failed to drop %s column from batch_jobs: %w", column, err)
 				}
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %s", migrationName, err.Error())
+	}
+	return nil
+}
+
+// migrationAddBatchJobsEntityIDsColumn adds entity_ids to batch_jobs: every record of any entity type
+// a job is attributed to at create time, so its settled cost carries them as well as team and customer.
+func migrationAddBatchJobsEntityIDsColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_batch_jobs_entity_ids_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			mig := tx.WithContext(ctx).Migrator()
+			if mig.HasColumn(&tables.TableProviderJob{}, "entity_ids") {
+				return nil
+			}
+			if err := mig.AddColumn(&tables.TableProviderJob{}, "entity_ids"); err != nil {
+				return fmt.Errorf("failed to add entity_ids column to batch_jobs: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			mig := tx.WithContext(ctx).Migrator()
+			if !mig.HasColumn(&tables.TableProviderJob{}, "entity_ids") {
+				return nil
+			}
+			if err := mig.DropColumn(&tables.TableProviderJob{}, "entity_ids"); err != nil {
+				return fmt.Errorf("failed to drop entity_ids column from batch_jobs: %w", err)
 			}
 			return nil
 		},
@@ -4298,7 +4334,7 @@ func migrationAddAdditionalConfigHashColumns(ctx context.Context, db *gorm.DB, l
 				logger.Info("[configstore] %s: processing %d customers", migrationName, len(customers))
 				for _, customer := range customers {
 					if customer.ConfigHash == "" {
-						hash, err := GenerateCustomerHash(legacyCustomerConfig(customer))
+						hash, err := generateRetiredCustomerHash(legacyCustomerConfig(customer))
 						if err != nil {
 							return fmt.Errorf("failed to generate hash for customer %s: %w", customer.ID, err)
 						}
@@ -4322,7 +4358,7 @@ func migrationAddAdditionalConfigHashColumns(ctx context.Context, db *gorm.DB, l
 				logger.Info("[configstore] %s: processing %d teams", migrationName, len(teams))
 				for _, team := range teams {
 					if team.ConfigHash == "" {
-						hash, err := GenerateTeamHash(legacyTeamConfig(team))
+						hash, err := generateRetiredTeamHash(legacyTeamConfig(team))
 						if err != nil {
 							return fmt.Errorf("failed to generate hash for team %s: %w", team.ID, err)
 						}
@@ -9111,7 +9147,7 @@ func migrationAddTeamBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB, log
 				}
 			}
 
-			// Refresh config_hash for teams whose budgets just got linked. GenerateTeamHash
+			// Refresh config_hash for teams whose budgets just got linked. generateRetiredTeamHash
 			// now includes sorted budget IDs, so hashes written by the earlier
 			// migrationAddConfigHashColumn (which ran before budgets were associated)
 			// are stale and would cause phantom drift on the next config.json sync.
@@ -9124,7 +9160,7 @@ func migrationAddTeamBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB, log
 				if len(team.Budgets) == 0 {
 					continue // hash did not change; skip
 				}
-				hash, err := GenerateTeamHash(legacyTeamConfig(team))
+				hash, err := generateRetiredTeamHash(legacyTeamConfig(team))
 				if err != nil {
 					return fmt.Errorf("failed to generate hash for team %s: %w", team.ID, err)
 				}
@@ -11886,7 +11922,7 @@ func migrationAddCustomerBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB,
 				}
 			}
 
-			// Refresh config_hash for customers whose budgets just got linked. GenerateCustomerHash
+			// Refresh config_hash for customers whose budgets just got linked. generateRetiredCustomerHash
 			// now includes sorted budget IDs, so hashes written before multi-budget support are stale.
 			var customersToRehash []tables.LegacyCustomer
 			if err := tx.Preload("Budgets").Find(&customersToRehash).Error; err != nil {
@@ -11897,7 +11933,7 @@ func migrationAddCustomerBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB,
 				if len(c.Budgets) == 0 {
 					continue
 				}
-				hash, err := GenerateCustomerHash(legacyCustomerConfig(c))
+				hash, err := generateRetiredCustomerHash(legacyCustomerConfig(c))
 				if err != nil {
 					return fmt.Errorf("failed to generate hash for customer %s: %w", c.ID, err)
 				}
@@ -11968,7 +12004,7 @@ func migrationNullLegacyCustomerBudgetID(ctx context.Context, db *gorm.DB, logge
 				return nil
 			}
 			// Customers the defensive backfill below will attach a budget to.
-			// GenerateCustomerHash includes sorted budget IDs, so their stored
+			// generateRetiredCustomerHash includes sorted budget IDs, so their stored
 			// config_hash goes stale once the budget is linked and must be refreshed.
 			var affectedCustomerIDs []string
 			if err := tx.Raw(`
@@ -12007,7 +12043,7 @@ func migrationNullLegacyCustomerBudgetID(ctx context.Context, db *gorm.DB, logge
 				if err := tx.Preload("Budgets").First(&customer, "id = ?", customerID).Error; err != nil {
 					return fmt.Errorf("failed to reload customer %s for hash refresh: %w", customerID, err)
 				}
-				hash, err := GenerateCustomerHash(legacyCustomerConfig(customer))
+				hash, err := generateRetiredCustomerHash(legacyCustomerConfig(customer))
 				if err != nil {
 					return fmt.Errorf("failed to generate hash for customer %s: %w", customerID, err)
 				}

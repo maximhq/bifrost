@@ -104,3 +104,29 @@ func VirtualKeyOwner(vk *registry.VirtualKey) (entitygraph.Ref, bool) {
 	}
 	return entitygraph.Ref{Type: vk.OwnerType, ID: vk.OwnerID}, true
 }
+
+// EntityTypeDepth reports how far an entity type sits from people in the store's organization, so
+// other plugins can order records of different types from most to least specific.
+func (p *GovernancePlugin) EntityTypeDepth(entityType string) (int, bool) {
+	reader, ok := p.store.(interface{ EntityGraph() *entitygraph.Graph })
+	if !ok {
+		return 0, false
+	}
+	g := reader.EntityGraph()
+	if g == nil {
+		return 0, false
+	}
+	if _, ok := g.Type(entityType); !ok {
+		return 0, false
+	}
+	return g.Depth(entityType), true
+}
+
+// StampVirtualKeyOrganization puts the team and customer a key sits under on ctx, the way resolution
+// stamps them, for paths that look a key up outside resolution.
+func (gs *LocalGovernanceStore) StampVirtualKeyOrganization(ctx *schemas.BifrostContext, vk *registry.VirtualKey) {
+	if ctx == nil || vk == nil {
+		return
+	}
+	keyOrganizationOf(gs.live, vk).stamp(ctx)
+}

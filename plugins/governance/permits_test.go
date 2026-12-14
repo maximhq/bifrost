@@ -87,8 +87,8 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 	// orgConfig is the team and customer above every key here, with vk.
 	orgConfig := func(vk *configstoreTables.TableVirtualKey) *configstore.GovernanceConfig {
 		return &configstore.GovernanceConfig{
-			Entities:    []configstoreTables.TableEntity{*customer, *team},
-			EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
+			Records:     []configstoreTables.TableEntity{*customer, *team},
+			RecordLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 			VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		}
 	}
@@ -158,7 +158,7 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		// The key's row names a team the store does not hold: the team is written with its budget,
 		// then its record alone is dropped from the live store.
 		cfg := orgConfig(vk)
-		cfg.Entities = append(cfg.Entities, *buildTeam(missing, "Gone", &configstoreTables.TableBudget{ID: "budget-gone"}))
+		cfg.Records = append(cfg.Records, *buildTeam(missing, "Gone", &configstoreTables.TableBudget{ID: "budget-gone"}))
 		h := newLiveHarness(t, cfg, nil)
 		h.refresh(entityRef(schemas.EntityTypeTeam, missing, true))
 		gs := h.mustGovernanceStore(NewMockLogger(), nil)
@@ -821,8 +821,8 @@ func TestResolveAccessCompletesTheIdentity(t *testing.T) {
 	logger := NewMockLogger()
 	local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Entities:    []configstoreTables.TableEntity{*team, *customer},
-		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
+		Records:     []configstoreTables.TableEntity{*team, *customer},
+		RecordLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 	}, nil, &liveFixture{})
 	require.NoError(t, err)
 	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
@@ -1016,7 +1016,7 @@ func TestResolveAccessStampsTeamContentLogging(t *testing.T) {
 		logger := NewMockLogger()
 		h := newLiveHarness(t, &configstore.GovernanceConfig{
 			VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-			Entities:    []configstoreTables.TableEntity{team},
+			Records:     []configstoreTables.TableEntity{team},
 		}, &liveFixture{})
 		local := h.mustGovernanceStore(logger, nil)
 		plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)

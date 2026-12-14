@@ -941,3 +941,38 @@ func TestConditionMatchesEntityRecords(t *testing.T) {
 		assert.Equal(t, tc.expected, matched, "%s with %+v", tc.expr, tc.scope)
 	}
 }
+
+// testTypeDepths is an organization where departments hold people and regions hold customers.
+func testTypeDepths(entityType string) (int, bool) {
+	depth, ok := map[string]int{"team": 1, "department": 1, "customer": 2, "region": 3}[entityType]
+	return depth, ok
+}
+
+// Records of other entity types join the chain by how far their type sits from people, while team and
+// customer keep their place and still come from the single-valued scope.
+func TestBuildScopeChain_EntityRecordsOrderedByTypeDepth(t *testing.T) {
+	chain := buildScopeChain(GovernanceScope{
+		VirtualKeyID:    "vk-1",
+		UserID:          "user-1",
+		TeamID:          "team-1",
+		CustomerID:      "cust-1",
+		Entities:        []string{"region:emea", "team:team-2", "department:eng", "customer:cust-1", "department:ops"},
+		EntityTypeDepth: testTypeDepths,
+	})
+
+	assert.Equal(t, []string{
+		"virtual_key(vk-1)", "user(user-1)", "team(team-1)", "department(eng)", "department(ops)",
+		"customer(cust-1)", "region(emea)", "global",
+	}, scopeChainToStrings(chain))
+}
+
+// Without type depths, other records still match, after the team and customer.
+func TestBuildScopeChain_EntityRecordsWithoutDepthsComeLast(t *testing.T) {
+	chain := buildScopeChain(GovernanceScope{
+		TeamID:     "team-1",
+		CustomerID: "cust-1",
+		Entities:   []string{"region:emea", "department:eng"},
+	})
+
+	assert.Equal(t, []string{"team(team-1)", "customer(cust-1)", "region(emea)", "department(eng)", "global"}, scopeChainToStrings(chain))
+}
