@@ -413,4 +413,25 @@ func TestPermitTypePrettyStringNamesEveryKind(t *testing.T) {
 	// A kind with no case of its own still renders: a refusal that loses its subject cannot be acted
 	// on at all, so the identifier is better than nothing.
 	assert.Equal(t, "something_else", PermitType("something_else").PrettyString())
+
+	// A profile on an entity type a deployment defines reads in words too.
+	assert.Equal(t, "cost center access profile", EntityAccessProfilePermit("cost_center").PrettyString())
+}
+
+// Deriving the profile permit kind from an entity type gives the built-in types the exact kinds they
+// already have, and reverses for every entity type but never for a user's own profile.
+func TestEntityAccessProfilePermit(t *testing.T) {
+	assert.Equal(t, PermitTeamAccessProfile, EntityAccessProfilePermit(schemas.EntityTypeTeam))
+	assert.Equal(t, PermitBusinessUnitAccessProfile, EntityAccessProfilePermit(schemas.EntityTypeBusinessUnit))
+	assert.Equal(t, PermitCustomerAccessProfile, EntityAccessProfilePermit(schemas.EntityTypeCustomer))
+
+	for _, entityType := range []string{schemas.EntityTypeTeam, schemas.EntityTypeBusinessUnit, "department"} {
+		got, ok := EntityOfAccessProfilePermit(EntityAccessProfilePermit(entityType))
+		assert.True(t, ok)
+		assert.Equal(t, entityType, got)
+	}
+	for _, kind := range []PermitType{PermitAccessProfile, PermitVirtualKey, PermitProject, "_access_profile"} {
+		_, ok := EntityOfAccessProfilePermit(kind)
+		assert.False(t, ok, "%q names no entity's profile", kind)
+	}
 }
