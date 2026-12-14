@@ -76,6 +76,10 @@
 - **Databricks Scoped OAuth Secrets** - Databricks service principals whose OAuth secret is limited to specific scopes work without configuration: Bifrost retries the token request with the scopes its routes need, and a scope 403 is reported as the provider's own message
 - **Virtual MCPs on Virtual Keys** - The virtual key details sheet lists the Virtual MCPs assigned to the key
 - **FIPS-Approved Key Derivation** - In FIPS 140-3 mode, the encryption data key is derived with PBKDF2-HMAC-SHA-256 and passwords are hashed with PBKDF2-HMAC-SHA-256. Standard builds keep writing the earlier formats, and both formats stay readable, so a rolling deploy is safe
+- **Every Record Is a Routing Level** - Routing rules and model routers match at every record a request belongs to, teams and customers included, not only one team and one customer. A user in two teams is checked against the first team's rules, then the second's. Record levels are ordered by type depth, then by the order records arrive, with the virtual key's own team (or the user's first team) leading its type, so single-team requests route as before
+  <Warning>
+  A user in several teams or under several customers can now match rules scoped to any of them. Review team and customer scoped rules and routers before upgrading if your users belong to more than one team.
+  </Warning>
 
 ## 🐞 Fixed
 
