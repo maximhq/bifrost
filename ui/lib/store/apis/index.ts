@@ -8,6 +8,7 @@ export * from "./brandingApi";
 export * from "./configApi";
 export * from "./featureFlagsApi";
 export * from "./devApi";
+export * from "./entitiesApi";
 export * from "./governanceApi";
 export * from "./logsApi";
 export * from "./mcpApi";
