@@ -514,98 +514,105 @@ export default function MCPLogsPage() {
 			) : showEmptyState ? (
 				<MCPEmptyState error={displayError} />
 			) : (
-				<div className="no-padding-parent no-border-parent bg-background flex h-[calc(var(--app-content-viewport)_-_var(--app-bottom-padding))] w-full gap-3">
-					{/* Sidebar Filters */}
-					<MCPFilterSidebar filters={filters} onFiltersChange={setFilters} />
+				// Below lg the page scrolls and each section keeps its natural height, as on the LLM
+				// logs page; from lg up the fixed-height, inner-scrolling layout is unchanged.
+				<div className="no-padding-parent no-border-parent h-[calc(var(--app-content-viewport)_-_var(--app-bottom-padding))] overflow-y-auto lg:overflow-y-visible">
+					<div className="bg-background flex min-h-full w-full gap-3 lg:h-full">
+						{/* Sidebar Filters */}
+						<MCPFilterSidebar filters={filters} onFiltersChange={setFilters} />
 
-					{/* Main Content */}
-					<div className="bg-card flex min-w-0 flex-1 flex-col gap-2 overflow-hidden rounded-md border">
-						<div className="@container/mcp-logs-header p-4 pb-0">
-							<McpHeaderView
-								canSearchContent={canSearchContent}
-								filters={filters}
-								onFiltersChange={setFilters}
-								period={urlState.period}
-								onPeriodChange={handlePeriodChange}
-								polling={polling}
-								onPollToggle={handlePollToggle}
-								onRefresh={refreshAllData}
-								loading={logsIsFetching}
-								columnEntries={columnEntries}
-								columnLabels={MCP_COLUMN_LABELS}
-								onToggleColumnVisibility={toggleColumnVisibility}
-								onResetColumns={resetColumns}
-							/>
-						</div>
-						<div className="px-4">
-							{/* The stats and histograms resolve independently, so the strip is dimmed until they all agree
-							    on the current filters, as on the LLM and Relay pages. */}
-							<MCPMetricStrip
-								stats={statsData}
-								histogram={histogram}
-								costHistogram={costHistogram}
-								latencyHistogram={latencyHistogram}
-								loading={statsIsFetching || histogramIsFetching || costHistogramIsFetching || latencyHistogramIsFetching}
-								error={statsError}
-							/>
-
-							<div className="mt-2">
-								<LogsVolumeChart
-									data={histogram ?? null}
-									loading={histogramIsLoading}
-									onTimeRangeChange={handleTimeRangeChange}
-									onResetZoom={handleResetZoom}
-									isZoomed={isZoomed}
-									startTime={urlState.start_time}
-									endTime={urlState.end_time}
+						{/* Main Content */}
+						<div className="bg-card flex min-w-0 flex-1 flex-col gap-2 rounded-md border lg:overflow-hidden">
+							<div className="@container/mcp-logs-header p-4 pb-0">
+								<McpHeaderView
+									canSearchContent={canSearchContent}
+									filters={filters}
+									onFiltersChange={setFilters}
 									period={urlState.period}
-									isOpen={isChartOpen}
-									onOpenChange={setIsChartOpen}
+									onPeriodChange={handlePeriodChange}
+									polling={polling}
+									onPollToggle={handlePollToggle}
+									onRefresh={refreshAllData}
+									loading={logsIsFetching}
+									columnEntries={columnEntries}
+									columnLabels={MCP_COLUMN_LABELS}
+									onToggleColumnVisibility={toggleColumnVisibility}
+									onResetColumns={resetColumns}
 								/>
 							</div>
+							<div className="px-4">
+								{/* The stats and histograms resolve independently, so the strip is dimmed until they all agree
+							    on the current filters, as on the LLM and Relay pages. */}
+								<MCPMetricStrip
+									stats={statsData}
+									histogram={histogram}
+									costHistogram={costHistogram}
+									latencyHistogram={latencyHistogram}
+									loading={statsIsFetching || histogramIsFetching || costHistogramIsFetching || latencyHistogramIsFetching}
+									error={statsError}
+								/>
 
-							{displayError && (
-								<Alert variant="destructive" className="shrink-0">
-									<AlertCircle className="h-4 w-4" />
-									<AlertDescription>{displayError}</AlertDescription>
-								</Alert>
-							)}
+								<div className="mt-2">
+									<LogsVolumeChart
+										data={histogram ?? null}
+										loading={histogramIsLoading}
+										onTimeRangeChange={handleTimeRangeChange}
+										onResetZoom={handleResetZoom}
+										isZoomed={isZoomed}
+										startTime={urlState.start_time}
+										endTime={urlState.end_time}
+										period={urlState.period}
+										isOpen={isChartOpen}
+										onOpenChange={setIsChartOpen}
+									/>
+								</div>
+
+								{displayError && (
+									<Alert variant="destructive" className="shrink-0">
+										<AlertCircle className="h-4 w-4" />
+										<AlertDescription>{displayError}</AlertDescription>
+									</Alert>
+								)}
+							</div>
+
+							{/* Keeps the table usable on a scrolling page instead of a few rows tall. */}
+							<div className="flex min-h-[28rem] flex-1 flex-col lg:min-h-0">
+								<MCPLogsDataTable
+									columns={columns}
+									data={logs}
+									totalItems={totalItems}
+									loading={logsIsFetching}
+									pagination={pagination}
+									onPaginationChange={setPagination}
+									onRowClick={(row, columnId) => {
+										if (columnId === "actions") return;
+										setUrlState({ selected_log: row.id }, { history: "replace" });
+									}}
+									onRefresh={refreshAllData}
+									polling={polling}
+									columnEntries={columnEntries}
+									columnOrder={columnOrder}
+									columnVisibility={columnVisibility}
+									columnPinning={columnPinning}
+									onToggleColumnVisibility={toggleColumnVisibility}
+									onTogglePin={toggleColumnPin}
+									onReorderColumns={reorderColumns}
+								/>
+							</div>
 						</div>
 
-						<MCPLogsDataTable
-							columns={columns}
-							data={logs}
-							totalItems={totalItems}
-							loading={logsIsFetching}
-							pagination={pagination}
-							onPaginationChange={setPagination}
-							onRowClick={(row, columnId) => {
-								if (columnId === "actions") return;
-								setUrlState({ selected_log: row.id }, { history: "replace" });
-							}}
-							onRefresh={refreshAllData}
-							polling={polling}
-							columnEntries={columnEntries}
-							columnOrder={columnOrder}
-							columnVisibility={columnVisibility}
-							columnPinning={columnPinning}
-							onToggleColumnVisibility={toggleColumnVisibility}
-							onTogglePin={toggleColumnPin}
-							onReorderColumns={reorderColumns}
+						{/* Log Detail Sheet */}
+						<MCPLogDetailSheet
+							log={selectedLog}
+							open={selectedLogId !== null}
+							onOpenChange={(open) => !open && setUrlState({ selected_log: "" }, { history: "replace" })}
+							handleDelete={hasDeleteAccess ? handleDelete : undefined}
+							canReveal={hasRevealAccess}
+							onNavigate={handleLogNavigate}
+							hasPrev={selectedLogIndex > 0 || (selectedLogIndex !== -1 && pagination.offset > 0)}
+							hasNext={selectedLogIndex !== -1 && (selectedLogIndex < logs.length - 1 || pagination.offset + pagination.limit < totalItems)}
 						/>
 					</div>
-
-					{/* Log Detail Sheet */}
-					<MCPLogDetailSheet
-						log={selectedLog}
-						open={selectedLogId !== null}
-						onOpenChange={(open) => !open && setUrlState({ selected_log: "" }, { history: "replace" })}
-						handleDelete={hasDeleteAccess ? handleDelete : undefined}
-						canReveal={hasRevealAccess}
-						onNavigate={handleLogNavigate}
-						hasPrev={selectedLogIndex > 0 || (selectedLogIndex !== -1 && pagination.offset > 0)}
-						hasNext={selectedLogIndex !== -1 && (selectedLogIndex < logs.length - 1 || pagination.offset + pagination.limit < totalItems)}
-					/>
 				</div>
 			)}
 		</div>
