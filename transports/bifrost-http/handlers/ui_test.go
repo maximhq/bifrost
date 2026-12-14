@@ -212,3 +212,33 @@ func TestServeDashboardMissingAssetBody(t *testing.T) {
 	ctx := serveUITest(h, "/assets/index-abc.js")
 	assert.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
 }
+
+func TestUIDevServerAddr(t *testing.T) {
+	cases := map[string]string{
+		"":       "localhost:3000",
+		" 3101 ": "localhost:3101",
+		"65535":  "localhost:65535",
+		"0":      "localhost:3000",
+		"65536":  "localhost:3000",
+		"70000":  "localhost:3000",
+		"-1":     "localhost:3000",
+		"+3101":  "localhost:3000",
+		"abc":    "localhost:3000",
+		"3101.5": "localhost:3000",
+	}
+	for raw, want := range cases {
+		t.Setenv("BIFROST_UI_PORT", raw)
+		assert.Equal(t, want, uiDevServerAddr(), "BIFROST_UI_PORT=%q", raw)
+	}
+}
+
+func TestNewUIHandler_DevModeUsesConfiguredUIPort(t *testing.T) {
+	t.Setenv("BIFROST_UI_DEV", "true")
+	t.Setenv("BIFROST_UI_PORT", "3101")
+	if !IsDevMode() {
+		t.Skip("dev mode needs the dev build tag")
+	}
+	h := NewUIHandler(uiTestFS(), nil, "")
+	assert.Equal(t, "localhost:3101", h.uiDevAddr)
+	assert.Equal(t, "localhost:3101", h.uiDevClient.Addr)
+}
