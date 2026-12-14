@@ -182,7 +182,7 @@ func NewJHandler() (a, b *J, err error) { return }
 // error and refuses a missing required dependency, so the server logs a wiring fault at boot and
 // goes on without that handler's routes.
 func TestRepositoryHandlerConstructorsReturnAnError(t *testing.T) {
-	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", "handlers"))
+	files, err := ParseDir(filepath.Join("..", "..", "..", "transports", "bifrost-http", "handlers"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +272,7 @@ func (h *NHandler) eleven() bool { return h.manager == nil }
 // guarantees it, so the check is dead. A dependency absent in some modes is accepted as nil by its
 // constructor, which keeps its check out of this rule.
 func TestRepositoryHandlerMethodsHoldNoNilCheckOnARequiredDependency(t *testing.T) {
-	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", "handlers"))
+	files, err := ParseDir(filepath.Join("..", "..", "..", "transports", "bifrost-http", "handlers"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +337,7 @@ func (h *LHandler) use() { (h).store.Get() }
 // TestRepositoryHandlerConstructorsStoreNoUnreadDependency fails on a field a handler constructor
 // fills from one of its parameters that no handler method reads: the parameter and the field go.
 func TestRepositoryHandlerConstructorsStoreNoUnreadDependency(t *testing.T) {
-	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", "handlers"))
+	files, err := ParseDir(filepath.Join("..", "..", "..", "transports", "bifrost-http", "handlers"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +383,7 @@ func TestCompareNamesUnlistedAndStaleEntries(t *testing.T) {
 // configuration through the account. When a crossing cannot move, or a core store holds state the
 // runtime owns, add it to allowlist.txt with its group and reason.
 func TestRepositoryKeepsHandlersAndManagersApart(t *testing.T) {
-	repo := filepath.Join("..", "..")
+	repo := filepath.Join("..", "..", "..")
 	handlers, server, lib := parseTransport(t, "handlers"), parseTransport(t, "server"), parseTransport(t, "lib")
 	findings := HandlerRefreshes("handlers", handlers)
 	findings = append(findings, HandlerConfigRefreshes("handlers", handlers, LiveStoreRefreshers(lib, "Config"))...)
@@ -412,7 +412,7 @@ func TestRepositoryKeepsHandlersAndManagersApart(t *testing.T) {
 // parseTransport parses the non-test files of one package of the HTTP transport.
 func parseTransport(t *testing.T, dir string) []*ast.File {
 	t.Helper()
-	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", dir))
+	files, err := ParseDir(filepath.Join("..", "..", "..", "transports", "bifrost-http", dir))
 	if err != nil {
 		t.Fatal(err)
 	}

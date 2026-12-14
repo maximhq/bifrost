@@ -3,8 +3,8 @@
 // refreshes the live store itself, directly or through a method of the configuration type that
 // does, and a manager method that writes the config store, directly, through a function or method
 // of its own package, or through a method of the configuration type that does. What it finds is
-// checked against an allowlist that gives each exception its reason. It is a module of its own
-// under tests/, with no dependencies, so any module can run the same rule over its own tree.
+// checked against an allowlist that gives each exception its reason. It is a package of the
+// tests/lint module, which has no dependencies, so any module can run the same rule over its own tree.
 //
 // It also reports a handler constructor (an exported New...Handler function) whose last result is
 // not an error: a constructor refuses a missing required dependency, so a server wired without it
