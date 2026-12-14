@@ -6719,6 +6719,29 @@ func TestRollbackFrameworkConfigURLPublicOnlyColumnsKeepsTheMarks(t *testing.T) 
 	assert.True(t, cfg.PricingURLPublicOnly, "the mark on the API-saved URL survives")
 }
 
+// TestMigrationAddDisableBifrostUserAgentColumn pins that the migration adds the column, that an
+// existing row reads back as false so an upgrade keeps sending the Bifrost User-Agent, and that a
+// re-run is harmless.
+func TestMigrationAddDisableBifrostUserAgentColumn(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableClientConfig{}))
+	require.NoError(t, db.Create(&tables.TableClientConfig{}).Error)
+	mg := db.Migrator()
+	require.NoError(t, mg.DropColumn(&tables.TableClientConfig{}, "disable_bifrost_user_agent"))
+	require.False(t, mg.HasColumn(&tables.TableClientConfig{}, "disable_bifrost_user_agent"))
+
+	require.NoError(t, migrationAddDisableBifrostUserAgentColumn(ctx, db, testMigrationLogger))
+	require.True(t, mg.HasColumn(&tables.TableClientConfig{}, "disable_bifrost_user_agent"))
+
+	var cfg tables.TableClientConfig
+	require.NoError(t, db.First(&cfg).Error)
+	assert.False(t, cfg.DisableBifrostUserAgent, "an existing row keeps the User-Agent on")
+
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_disable_bifrost_user_agent_column").Error)
+	require.NoError(t, migrationAddDisableBifrostUserAgentColumn(ctx, db, testMigrationLogger))
+}
+
 // TestRateLimitExcludeCachedReadTokensColumnUpgradesAPopulatedDatabase: on a database that already
 // holds a rate limit and has no exclude_cached_read_tokens column, the migration chain adds the
 // column, the existing row reads false with its limits and usage untouched, and running the chain
