@@ -10,6 +10,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
@@ -48,7 +49,7 @@ func (s *BifrostHTTPServer) InitializeRelays(ctx context.Context, managers Manag
 		logger.Warn("failed to load relays: %v", err)
 	}
 	s.relays = manager
-	if h, ok := CreateHandler(handlers.NewRelaysHandler(manager, managers, s.Config, managers)); ok {
+	if h, ok := CreateHandler(handlers.NewRelaysHandler(manager, managers, s.Config)); ok {
 		s.RelaysHandler = h
 		// The server resolves redacted keys for the LLM logs filter data; Relay Logs use the same.
 		h.SetRedactedKeysResolver(s)
@@ -147,27 +148,45 @@ func (s *BifrostHTTPServer) endpointUsageReporter() jobaccounting.RelayUsageRepo
 
 var errRelaysNotInitialized = errors.New("relays are not initialized")
 
-// CreateRelay is the handlers.RelayManager this server passes to its relays handler: a plain
-// manager call, which a clustered server wraps with a broadcast.
+// CreateRelay is the handlers.RelayManager this server passes to its relays handler: it creates the
+// relay through the relay runtime, then re-reads the stored row into the live store (see
+// refreshRow). It returns the stored config; once the row is saved, a failed re-read is returned
+// with it as a *lib.SavedNotAppliedError, and memory keeps its previous state.
 func (s *BifrostHTTPServer) CreateRelay(ctx context.Context, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error) {
 	if s.relays == nil {
 		return nil, errRelaysNotInitialized
 	}
-	return s.relays.Create(ctx, cfg)
+	stored, err := s.relays.Create(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return stored, s.refreshRow(ctx, livestore.KindRelay, stored.Name)
 }
 
-// UpdateRelay replaces one relay locally.
+// UpdateRelay replaces one relay through the relay runtime, then re-reads the stored row into the
+// live store (see refreshRow). It returns the written config; once the row is saved, a failed
+// re-read is returned with it as a *lib.SavedNotAppliedError, and the record keeps its previous
+// state.
 func (s *BifrostHTTPServer) UpdateRelay(ctx context.Context, name string, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error) {
 	if s.relays == nil {
 		return nil, errRelaysNotInitialized
 	}
-	return s.relays.Update(ctx, name, cfg)
+	updated, err := s.relays.Update(ctx, name, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return updated, s.refreshRow(ctx, livestore.KindRelay, name)
 }
 
-// DeleteRelay deletes one relay locally and returns the keys whose grants it took away.
-func (s *BifrostHTTPServer) DeleteRelay(ctx context.Context, name string) ([]string, error) {
+// DeleteRelay deletes one relay through the relay runtime, then drops the relay's record by name,
+// reading nothing, and the keys that held a grant of it are re-read in the same refresh (see
+// removeRecord). Once the delete has committed, a failed re-read is a *lib.SavedNotAppliedError.
+func (s *BifrostHTTPServer) DeleteRelay(ctx context.Context, name string) error {
 	if s.relays == nil {
-		return nil, errRelaysNotInitialized
+		return errRelaysNotInitialized
 	}
-	return s.relays.Delete(ctx, name)
+	if err := s.relays.Delete(ctx, name); err != nil {
+		return err
+	}
+	return s.removeRecord(ctx, livestore.KindRelay, name)
 }
