@@ -1,3 +1,4 @@
+import type { ModelRouter } from "@/lib/types/complexityRouter";
 import type { ParseKeys } from "i18next";
 
 // ─── Scope config ──────────────────────────────────────────────────────────
@@ -37,3 +38,35 @@ export const DAGRE_MARGIN = 48;
 
 /** Default padding when fitting the graph to the viewport (fraction of viewport). */
 export const FIT_VIEW_PADDING = 0.14;
+// TreeRoute is what the tree draws for one model router: its condition, where
+// it sits (scope and priority), whether it is on and chained, and its targets.
+// A classifier router's targets each carry the tier they serve.
+export interface TreeRoute {
+	id: string;
+	name: string;
+	cel_expression: string;
+	targets: { provider?: string; model?: string; weight: number; tier?: string }[];
+	scope: string;
+	scope_id?: string;
+	priority: number;
+	enabled: boolean;
+	chain: boolean;
+}
+
+// treeRoutes turns the saved routers into what the tree draws, in the order
+// they are tried within a scope: lowest priority first.
+export function treeRoutes(routers: ModelRouter[]): TreeRoute[] {
+	return routers
+		.map((router) => ({
+			id: router.id,
+			name: router.name,
+			cel_expression: router.routing.cel_expression ?? "",
+			targets: (router.targets ?? []).map(({ provider, model, weight, tier }) => ({ provider, model, weight, tier })),
+			scope: router.routing.scope,
+			scope_id: router.routing.scope_id ?? undefined,
+			priority: router.routing.priority,
+			enabled: router.routing.enabled,
+			chain: router.routing.chain ?? false,
+		}))
+		.sort((a, b) => a.priority - b.priority);
+}

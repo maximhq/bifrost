@@ -247,7 +247,8 @@
 			"prompt": "Prompt erstellen",
 			"promptFolder": "Prompt-Ordner erstellen",
 			"skill": "Skill erstellen",
-			"apiKey": "API-Schlüssel erstellen"
+			"apiKey": "API-Schlüssel erstellen",
+			"modelRouter": "Router erstellen"
 		},
 		"toast": {
 			"linkCopied": "Link kopiert",
@@ -571,7 +572,9 @@
 			"no_bifrost_mcp": {
 				"summary": "Warp ist auf dieser Bereitstellung nicht eingerichtet.",
 				"cause": "Warp benötigt den Bifrost MCP, um die Konfiguration dieser Bereitstellung zu lesen, und er ist nicht geladen.",
-				"suggestions": ["Bitte einen Administrator, die Bifrost-URL in den Client-Einstellungen festzulegen."]
+				"suggestions": [
+					"Bitte einen Administrator, die Bifrost-URL in den Client-Einstellungen festzulegen."
+				]
 			},
 			"not_configured": {
 				"summary": "Warp ist noch nicht konfiguriert.",

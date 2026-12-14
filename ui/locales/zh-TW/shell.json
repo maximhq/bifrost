@@ -247,7 +247,8 @@
 			"prompt": "建立提示詞",
 			"promptFolder": "建立提示詞資料夾",
 			"skill": "建立技能",
-			"apiKey": "建立 API 金鑰"
+			"apiKey": "建立 API 金鑰",
+			"modelRouter": "建立路由器"
 		},
 		"toast": {
 			"linkCopied": "已複製連結",
@@ -571,7 +572,9 @@
 			"no_bifrost_mcp": {
 				"summary": "此部署尚未設定 Warp。",
 				"cause": "Warp 需要 Bifrost MCP 才能讀取此部署的設定，但它尚未載入。",
-				"suggestions": ["請管理員在用戶端設定中設定 Bifrost URL。"]
+				"suggestions": [
+					"請管理員在用戶端設定中設定 Bifrost URL。"
+				]
 			},
 			"not_configured": {
 				"summary": "Warp 尚未設定。",

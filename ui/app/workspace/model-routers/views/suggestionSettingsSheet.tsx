@@ -30,7 +30,7 @@ import { useCallback, useMemo } from "react";
 import { Control, Controller, FieldErrors, Path, UseFormRegister, UseFormSetValue, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { getLocale } from "@/lib/i18n";
-import { AnalyzerFormValues, fromLocalDateTime, nextSuggestionRun, suggestionEvery } from "../formSchema";
+import { AnalyzerFormValues, fromLocalDateTime, nextSuggestionRun, suggestionEvery } from "./classifierFormSchema";
 import { FieldLabel } from "./formPrimitives";
 import { DecisionTierCard } from "./sections";
 
