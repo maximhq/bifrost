@@ -379,7 +379,6 @@ import (
 	"github.com/google/uuid"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 	bifrost "github.com/maximhq/bifrost/core"
-	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -397,6 +396,7 @@ import (
 	"github.com/maximhq/bifrost/framework/oauth2"
 	"github.com/maximhq/bifrost/framework/objectstore"
 	"github.com/maximhq/bifrost/framework/postgresconn"
+	"github.com/maximhq/bifrost/framework/storehooks"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	otelPlugin "github.com/maximhq/bifrost/plugins/otel"
@@ -1118,7 +1118,7 @@ func (m *MockConfigStore) GetProtectedMCPLibrarySlugs(ctx context.Context) ([]st
 }
 
 // DeleteMCPClientConfig drops the client with this ID.
-func (m *MockConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) error {
+func (m *MockConfigStore) DeleteMCPClientConfig(ctx context.Context, id string, tx ...*gorm.DB) error {
 	filtered := make([]*schemas.MCPClientConfig, 0, len(m.mcpClients))
 	for _, client := range m.mcpClients {
 		if client == nil || client.ID != id {
@@ -15996,25 +15996,25 @@ func TestLoadDefaultPlugins_PreservesPlacementAndOrder(t *testing.T) {
 		},
 	}
 
-	config := &Config{ConfigStore: mock}
+	config := &Config{ConfigStore: mock, boot: &bootConfig{}}
 	loadPlugins(context.Background(), config, &ConfigData{})
-	require.Len(t, config.PluginConfigs, 3)
+	require.Len(t, config.boot.plugins, 3)
 
 	// Verify pre_builtin plugin
-	require.NotNil(t, config.PluginConfigs[0].Placement, "Placement should not be nil for plugin-pre")
-	require.Equal(t, schemas.PluginPlacementPreBuiltin, *config.PluginConfigs[0].Placement)
-	require.NotNil(t, config.PluginConfigs[0].Order)
-	require.Equal(t, 2, *config.PluginConfigs[0].Order)
+	require.NotNil(t, config.boot.plugins[0].Placement, "Placement should not be nil for plugin-pre")
+	require.Equal(t, schemas.PluginPlacementPreBuiltin, *config.boot.plugins[0].Placement)
+	require.NotNil(t, config.boot.plugins[0].Order)
+	require.Equal(t, 2, *config.boot.plugins[0].Order)
 
 	// Verify post_builtin plugin
-	require.NotNil(t, config.PluginConfigs[1].Placement, "Placement should not be nil for plugin-post")
-	require.Equal(t, schemas.PluginPlacementPostBuiltin, *config.PluginConfigs[1].Placement)
-	require.NotNil(t, config.PluginConfigs[1].Order)
-	require.Equal(t, 5, *config.PluginConfigs[1].Order)
+	require.NotNil(t, config.boot.plugins[1].Placement, "Placement should not be nil for plugin-post")
+	require.Equal(t, schemas.PluginPlacementPostBuiltin, *config.boot.plugins[1].Placement)
+	require.NotNil(t, config.boot.plugins[1].Order)
+	require.Equal(t, 5, *config.boot.plugins[1].Order)
 
 	// Verify nil placement/order are preserved as nil (not silently defaulted here)
-	require.Nil(t, config.PluginConfigs[2].Placement, "nil Placement in DB should stay nil in PluginConfig")
-	require.Nil(t, config.PluginConfigs[2].Order, "nil Order in DB should stay nil in PluginConfig")
+	require.Nil(t, config.boot.plugins[2].Placement, "nil Placement in DB should stay nil in PluginConfig")
+	require.Nil(t, config.boot.plugins[2].Order, "nil Order in DB should stay nil in PluginConfig")
 }
 
 // TestGetPluginOrder_MatchesSortedOrder verifies GetPluginOrder returns names
@@ -16091,10 +16091,10 @@ func TestMergePluginsFromFile_PlacementChange(t *testing.T) {
 		},
 	}
 
-	config := &Config{ConfigStore: mock}
+	config := &Config{ConfigStore: mock, boot: &bootConfig{}}
 	loadPlugins(context.Background(), config, &ConfigData{})
-	require.Len(t, config.PluginConfigs, 1)
-	require.Equal(t, schemas.PluginPlacementPostBuiltin, *config.PluginConfigs[0].Placement)
+	require.Len(t, config.boot.plugins, 1)
+	require.Equal(t, schemas.PluginPlacementPostBuiltin, *config.boot.plugins[0].Placement)
 
 	// Config file says plugin-a should be pre_builtin with order 1, same version
 	configData := &ConfigData{
@@ -16113,11 +16113,11 @@ func TestMergePluginsFromFile_PlacementChange(t *testing.T) {
 	mergePlugins(context.Background(), config, configData, map[string]string{"plugin-a": "stale-hash"})
 
 	// Should have been replaced because placement changed
-	require.Len(t, config.PluginConfigs, 1)
-	require.NotNil(t, config.PluginConfigs[0].Placement)
-	require.Equal(t, schemas.PluginPlacementPreBuiltin, *config.PluginConfigs[0].Placement, "placement should be updated from file")
-	require.NotNil(t, config.PluginConfigs[0].Order)
-	require.Equal(t, 1, *config.PluginConfigs[0].Order, "order should be updated from file")
+	require.Len(t, config.boot.plugins, 1)
+	require.NotNil(t, config.boot.plugins[0].Placement)
+	require.Equal(t, schemas.PluginPlacementPreBuiltin, *config.boot.plugins[0].Placement, "placement should be updated from file")
+	require.NotNil(t, config.boot.plugins[0].Order)
+	require.Equal(t, 1, *config.boot.plugins[0].Order, "order should be updated from file")
 }
 
 // TestMergePluginsFromFile_NoChangeSkipsMerge verifies that mergePlugins
@@ -16143,7 +16143,7 @@ func TestMergePluginsFromFile_NoChangeSkipsMerge(t *testing.T) {
 		},
 	}
 
-	config := &Config{ConfigStore: mock}
+	config := &Config{ConfigStore: mock, boot: &bootConfig{}}
 	loadPlugins(context.Background(), config, &ConfigData{})
 
 	// Config file has same version, placement, order but different config value
@@ -16164,7 +16164,7 @@ func TestMergePluginsFromFile_NoChangeSkipsMerge(t *testing.T) {
 	mergePlugins(context.Background(), config, configData, nil)
 
 	// Should NOT have been replaced (no baseline hash recorded)
-	configMap, ok := config.PluginConfigs[0].Config.(map[string]any)
+	configMap, ok := config.boot.plugins[0].Config.(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, "db-value", configMap["setting"], "config should remain from DB when version and placement are unchanged")
 }
@@ -16174,12 +16174,12 @@ func TestSourceOfTruthConfigJSON_PluginsMissingLeavesDBUntouched(t *testing.T) {
 	initTestLogger()
 	store := NewMockConfigStore()
 	store.plugins = []*tables.TablePlugin{{Name: "db-plugin", Enabled: true, Config: map[string]any{"setting": "db"}}}
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 
 	loadPlugins(context.Background(), config, &ConfigData{SourceOfTruth: SourceOfTruthConfigJSON})
 
-	require.Len(t, config.PluginConfigs, 1)
-	require.Equal(t, "db-plugin", config.PluginConfigs[0].Name)
+	require.Len(t, config.boot.plugins, 1)
+	require.Equal(t, "db-plugin", config.boot.plugins[0].Name)
 	require.Len(t, store.plugins, 1)
 }
 
@@ -16188,7 +16188,7 @@ func TestSourceOfTruthConfigJSON_PluginsPresentEmptyPrunesDB(t *testing.T) {
 	initTestLogger()
 	store := NewMockConfigStore()
 	store.plugins = []*tables.TablePlugin{{Name: "db-plugin", Enabled: true, Config: map[string]any{"setting": "db"}}}
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 	configData := &ConfigData{
 		SourceOfTruth: SourceOfTruthConfigJSON,
 		Plugins:       []*schemas.PluginConfig{},
@@ -16196,7 +16196,7 @@ func TestSourceOfTruthConfigJSON_PluginsPresentEmptyPrunesDB(t *testing.T) {
 
 	loadPlugins(context.Background(), config, configData)
 
-	require.Empty(t, config.PluginConfigs)
+	require.Empty(t, config.boot.plugins)
 	require.Empty(t, store.plugins)
 }
 
@@ -16213,7 +16213,7 @@ func TestSourceOfTruthConfigJSON_PluginsPresentFileOverridesDB(t *testing.T) {
 		Version: dbVersion,
 		Config:  map[string]any{"setting": "db-value"},
 	}}
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 	fileVersion := schemas.Ptr(int16(1))
 	configData := &ConfigData{
 		SourceOfTruth: SourceOfTruthConfigJSON,
@@ -16227,10 +16227,10 @@ func TestSourceOfTruthConfigJSON_PluginsPresentFileOverridesDB(t *testing.T) {
 
 	loadPlugins(context.Background(), config, configData)
 
-	require.Len(t, config.PluginConfigs, 1)
-	require.Equal(t, "my-plugin", config.PluginConfigs[0].Name)
-	require.False(t, config.PluginConfigs[0].Enabled, "enabled should reflect file value")
-	configMap, ok := config.PluginConfigs[0].Config.(map[string]any)
+	require.Len(t, config.boot.plugins, 1)
+	require.Equal(t, "my-plugin", config.boot.plugins[0].Name)
+	require.False(t, config.boot.plugins[0].Enabled, "enabled should reflect file value")
+	configMap, ok := config.boot.plugins[0].Config.(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, "file-value", configMap["setting"], "config should be file value when source_of_truth=config.json regardless of DB version")
 	require.Len(t, store.plugins, 1)
@@ -16251,7 +16251,7 @@ func TestSourceOfTruthConfigJSON_FileVersionGreaterThanDB(t *testing.T) {
 		Version: dbVersion,
 		Config:  map[string]any{"setting": "db-value"},
 	}}
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 	fileVersion := schemas.Ptr(int16(10))
 	configData := &ConfigData{
 		SourceOfTruth: SourceOfTruthConfigJSON,
@@ -16265,10 +16265,10 @@ func TestSourceOfTruthConfigJSON_FileVersionGreaterThanDB(t *testing.T) {
 
 	loadPlugins(context.Background(), config, configData)
 
-	require.Len(t, config.PluginConfigs, 1)
-	require.Equal(t, "my-plugin", config.PluginConfigs[0].Name)
-	require.False(t, config.PluginConfigs[0].Enabled, "enabled should reflect file value")
-	configMap, ok := config.PluginConfigs[0].Config.(map[string]any)
+	require.Len(t, config.boot.plugins, 1)
+	require.Equal(t, "my-plugin", config.boot.plugins[0].Name)
+	require.False(t, config.boot.plugins[0].Enabled, "enabled should reflect file value")
+	configMap, ok := config.boot.plugins[0].Config.(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, "file-value", configMap["setting"], "config should be file value when source_of_truth=config.json")
 	require.Len(t, store.plugins, 1)
@@ -16289,7 +16289,7 @@ func TestSourceOfTruthConfigJSON_FileVersionEqualToDBVersion(t *testing.T) {
 		Version: sameVersion,
 		Config:  map[string]any{"setting": "db-value"},
 	}}
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 	configData := &ConfigData{
 		SourceOfTruth: SourceOfTruthConfigJSON,
 		Plugins: []*schemas.PluginConfig{{
@@ -16302,10 +16302,10 @@ func TestSourceOfTruthConfigJSON_FileVersionEqualToDBVersion(t *testing.T) {
 
 	loadPlugins(context.Background(), config, configData)
 
-	require.Len(t, config.PluginConfigs, 1)
-	require.Equal(t, "my-plugin", config.PluginConfigs[0].Name)
-	require.False(t, config.PluginConfigs[0].Enabled, "enabled should reflect file value")
-	configMap, ok := config.PluginConfigs[0].Config.(map[string]any)
+	require.Len(t, config.boot.plugins, 1)
+	require.Equal(t, "my-plugin", config.boot.plugins[0].Name)
+	require.False(t, config.boot.plugins[0].Enabled, "enabled should reflect file value")
+	configMap, ok := config.boot.plugins[0].Config.(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, "file-value", configMap["setting"], "config should be file value when source_of_truth=config.json even at equal version")
 	require.Len(t, store.plugins, 1)
@@ -16320,7 +16320,7 @@ func TestSourceOfTruthConfigJSON_PluginInFileNotInDB(t *testing.T) {
 	initTestLogger()
 	store := NewMockConfigStore()
 	// No plugins in DB
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 	fileVersion := schemas.Ptr(int16(1))
 	configData := &ConfigData{
 		SourceOfTruth: SourceOfTruthConfigJSON,
@@ -16334,10 +16334,10 @@ func TestSourceOfTruthConfigJSON_PluginInFileNotInDB(t *testing.T) {
 
 	loadPlugins(context.Background(), config, configData)
 
-	require.Len(t, config.PluginConfigs, 1)
-	require.Equal(t, "new-plugin", config.PluginConfigs[0].Name)
-	require.True(t, config.PluginConfigs[0].Enabled)
-	configMap, ok := config.PluginConfigs[0].Config.(map[string]any)
+	require.Len(t, config.boot.plugins, 1)
+	require.Equal(t, "new-plugin", config.boot.plugins[0].Name)
+	require.True(t, config.boot.plugins[0].Enabled)
+	configMap, ok := config.boot.plugins[0].Config.(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, "file-value", configMap["setting"])
 	require.Len(t, store.plugins, 1)
@@ -16355,7 +16355,7 @@ func TestSourceOfTruthConfigJSON_PluginInDBNotInFile(t *testing.T) {
 		Version: int16(1),
 		Config:  map[string]any{"setting": "db-value"},
 	}}
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 	// Non-nil empty slice so sectionPresent("plugins") returns true
 	configData := &ConfigData{
 		SourceOfTruth: SourceOfTruthConfigJSON,
@@ -16364,7 +16364,7 @@ func TestSourceOfTruthConfigJSON_PluginInDBNotInFile(t *testing.T) {
 
 	loadPlugins(context.Background(), config, configData)
 
-	require.Empty(t, config.PluginConfigs, "plugin only in DB should be removed when not in file")
+	require.Empty(t, config.boot.plugins, "plugin only in DB should be removed when not in file")
 	require.Empty(t, store.plugins, "store should have no plugins after sync with empty file plugins")
 }
 
@@ -16820,6 +16820,59 @@ func TestSQLite_SourceOfTruthConfigJSON_ModelConfigOwnedBudgetPruned(t *testing.
 	require.True(t, modelIDs["file-model"], "file model config should be preserved")
 	require.False(t, budgetIDs["api-budget"], "API budget should be pruned")
 	require.False(t, modelIDs["api-model"], "API model config should be pruned")
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_RateLimitPruneUnlinksThroughTheUpdateCallbacks checks that the
+// config.json prune unlinks a rate limit the file dropped from the model configs naming it with a GORM
+// update, so the callbacks registered on the config store's pools see that write.
+func TestSQLite_SourceOfTruthConfigJSON_RateLimitPruneUnlinksThroughTheUpdateCallbacks(t *testing.T) {
+	initTestLogger()
+	const prunedID = "callback-pruned-rl"
+	var unlinks atomic.Int64
+	// The hook stays registered for the process, so it counts only the unlink naming prunedID.
+	storehooks.RegisterPoolOpened(func(role storehooks.Role, db *gorm.DB) {
+		if role != storehooks.RoleConfig {
+			return
+		}
+		_ = db.Callback().Update().After("gorm:update").Register("test:count_rate_limit_unlinks", func(tx *gorm.DB) {
+			if tx.Statement == nil || tx.Statement.Table != "governance_model_configs" {
+				return
+			}
+			for _, v := range tx.Statement.Vars {
+				if v == prunedID {
+					unlinks.Add(1)
+				}
+			}
+		})
+	})
+	tempDir := createTempDir(t)
+	tokenMax := int64(1000)
+	tokenDur := "1h"
+	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+	configData.Governance = &configstore.GovernanceConfig{
+		RateLimits: []tables.TableRateLimit{{ID: "file-rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}},
+	}
+	createConfigFile(t, tempDir, configData)
+
+	ctx := context.Background()
+	config1, err := LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	require.NoError(t, config1.ConfigStore.CreateRateLimit(ctx, &tables.TableRateLimit{ID: prunedID, TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}))
+	require.NoError(t, config1.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{ID: "api-model", ModelName: "gpt-api", Scope: "global", RateLimitID: stringPtr(prunedID)}))
+	config1.Close(ctx)
+
+	configData.SourceOfTruth = SourceOfTruthConfigJSON
+	createConfigFile(t, tempDir, configData)
+	config2, err := LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	defer config2.Close(ctx)
+
+	require.EqualValues(t, 1, unlinks.Load(), "the prune unlinks the dropped rate limit through the update callbacks")
+	gov, err := config2.ConfigStore.GetGovernanceConfig(ctx)
+	require.NoError(t, err)
+	for _, rl := range gov.RateLimits {
+		require.NotEqual(t, prunedID, rl.ID, "the rate limit the file dropped is pruned")
+	}
 }
 
 // TestSQLite_SourceOfTruthConfigJSON_KeepsModelConfigsOfScopesTheFileCannotDeclare: config.json
@@ -22418,6 +22471,15 @@ func addProviderWithKeys(ctx context.Context, store configstore.ConfigStore, pro
 	return nil
 }
 
+// deleteProviderRow deletes a provider's row and drops it from cfg's live store, as a provider
+// delete and its removal do; a failed delete drops nothing.
+func deleteProviderRow(ctx context.Context, cfg *Config, provider schemas.ModelProvider) error {
+	if err := cfg.ConfigStore.DeleteProvider(ctx, provider); err != nil {
+		return err
+	}
+	return cfg.removeProvider(ctx, provider)
+}
+
 // addProviderRow writes an empty provider row and refreshes it into cfg's live store, as a provider
 // create and its reload do; a failed write refreshes nothing.
 func addProviderRow(ctx context.Context, cfg *Config, provider schemas.ModelProvider) error {
@@ -22428,8 +22490,8 @@ func addProviderRow(ctx context.Context, cfg *Config, provider schemas.ModelProv
 }
 
 // TestProviderPrefixRegistration_ConfigLifecycle checks that a provider's "name/model" prefix is
-// recognized once a written provider is refreshed into memory and stops being recognized once
-// RemoveProvider drops it, and that a failed write leaves it as it was. A provider written to the
+// recognized once a written provider is refreshed into memory and stops being recognized once its
+// delete drops it, and that a failed write leaves it as it was. A provider written to the
 // database elsewhere and then refreshed into this config registers its prefix the same way.
 func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	initTestLogger()
@@ -22448,14 +22510,14 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	}
 
 	cfg.ConfigStore = &mockConfigStoreDeleteProvider{ConfigStore: store, deleteProviderErr: errors.New("delete failed")}
-	if err := cfg.RemoveProvider(ctx, provider); err == nil {
+	if err := deleteProviderRow(ctx, cfg, provider); err == nil {
 		t.Fatal("expected persistence failure")
 	}
 	if !schemas.IsKnownProvider(string(provider)) {
 		t.Fatal("failed removal unregistered the retained configuration")
 	}
 	cfg.ConfigStore = store
-	if err := cfg.RemoveProvider(ctx, provider); err != nil {
+	if err := deleteProviderRow(ctx, cfg, provider); err != nil {
 		t.Fatal(err)
 	}
 	if schemas.IsKnownProvider(string(provider)) {
@@ -22482,17 +22544,13 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	if !schemas.IsKnownProvider(string(provider)) {
 		t.Fatal("refreshed configuration did not register its prefix")
 	}
-	if err := cfg.RemoveProvider(ctx, provider); err != nil {
+	if err := deleteProviderRow(ctx, cfg, provider); err != nil {
 		t.Fatal(err)
 	}
 	if schemas.IsKnownProvider(string(provider)) {
 		t.Fatal("configuration removed after its rows were deleted left a registered prefix")
 	}
 }
-
-// =============================================================================
-// RemoveProvider Tests
-// =============================================================================
 
 // mockConfigStoreDeleteProvider wraps a config store so a test can make DeleteProvider fail.
 type mockConfigStoreDeleteProvider struct {
@@ -22506,103 +22564,6 @@ func (m *mockConfigStoreDeleteProvider) DeleteProvider(ctx context.Context, prov
 		return m.deleteProviderErr
 	}
 	return m.ConfigStore.DeleteProvider(ctx, provider, tx...)
-}
-
-func TestRemoveProvider_Success(t *testing.T) {
-	initTestLogger()
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {},
-	}, map[schemas.ModelProvider][]schemas.Key{
-		"test-provider": {testProviderKey()},
-	})
-
-	err := cfg.RemoveProvider(context.Background(), "test-provider")
-	if err != nil {
-		t.Fatalf("expected no error, got: %v", err)
-	}
-	if cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should be removed from the live store after successful delete")
-	}
-}
-
-func TestRemoveProvider_NotFound(t *testing.T) {
-	initTestLogger()
-	cfg := providerStore(t, nil, nil)
-
-	err := cfg.RemoveProvider(context.Background(), "nonexistent-provider")
-	if !errors.Is(err, ErrNotFound) {
-		t.Fatalf("expected ErrNotFound, got: %v", err)
-	}
-}
-
-func TestRemoveProvider_RepeatedDelete(t *testing.T) {
-	initTestLogger()
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {},
-	}, map[schemas.ModelProvider][]schemas.Key{
-		"test-provider": {testProviderKey()},
-	})
-	if err := cfg.RemoveProvider(context.Background(), "test-provider"); err != nil {
-		t.Fatalf("first delete: %v", err)
-	}
-	if err := cfg.RemoveProvider(context.Background(), "test-provider"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("repeated delete: err = %v, want ErrNotFound", err)
-	}
-}
-
-func TestRemoveProvider_StoreRowGoneStillClearsMemory(t *testing.T) {
-	initTestLogger()
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {},
-	}, map[schemas.ModelProvider][]schemas.Key{
-		"test-provider": {testProviderKey()},
-	})
-	cfg.ConfigStore = &mockConfigStoreDeleteProvider{ConfigStore: cfg.ConfigStore, deleteProviderErr: configstore.ErrNotFound}
-
-	for _, attempt := range []string{"row gone, still in memory", "gone from both"} {
-		if err := cfg.RemoveProvider(context.Background(), "test-provider"); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("%s: err = %v, want ErrNotFound", attempt, err)
-		}
-		if cfg.IsProviderConfigured("test-provider") {
-			t.Fatalf("%s: provider should be removed from memory", attempt)
-		}
-	}
-}
-
-func TestRemoveProvider_DBError_DoesNotRemoveFromMemory(t *testing.T) {
-	initTestLogger()
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {},
-	}, map[schemas.ModelProvider][]schemas.Key{
-		"test-provider": {testProviderKey()},
-	})
-	cfg.ConfigStore = &mockConfigStoreDeleteProvider{ConfigStore: cfg.ConfigStore, deleteProviderErr: errors.New("connection refused")}
-
-	err := cfg.RemoveProvider(context.Background(), "test-provider")
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-
-	if !cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should still be in memory when DB delete fails")
-	}
-}
-
-func TestRemoveProvider_NilConfigStore_Refuses(t *testing.T) {
-	initTestLogger()
-	cfg := withProviders(t, &Config{}, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {},
-	}, map[schemas.ModelProvider][]schemas.Key{
-		"test-provider": {testProviderKey()},
-	})
-
-	err := cfg.RemoveProvider(context.Background(), "test-provider")
-	if !errors.Is(err, ErrNoConfigStore) {
-		t.Fatalf("expected ErrNoConfigStore, got: %v", err)
-	}
-	if !cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should stay when ConfigStore is nil")
-	}
 }
 
 // =============================================================================
@@ -22830,7 +22791,7 @@ func TestLoadConfig_NoConfigFile_FreshStart(t *testing.T) {
 	// Verify governance/MCP are nil or empty (no config file)
 	// MCP and governance may be nil when no config and no DB data
 	// Plugins should be empty
-	require.Empty(t, config.PluginConfigs, "PluginConfigs should be empty with no config")
+	require.Empty(t, pluginsOf(config), "no plugin should be held with no config")
 
 	// Verify WebSocket defaults
 	require.NotNil(t, config.WebSocketConfig, "WebSocketConfig should have defaults")
@@ -22942,8 +22903,8 @@ func TestLoadConfig_FullConfigFile_FreshDB(t *testing.T) {
 	require.Len(t, storedGovernance(t, config).VirtualKeys, 1, "Should have 1 virtual key")
 	require.NotNil(t, config.MCPConfig, "MCPConfig should be loaded")
 	require.Len(t, mcpClientsOf(config), 1, "Should have 1 MCP client")
-	require.Len(t, config.PluginConfigs, 1, "Should have 1 plugin")
-	require.Equal(t, "test-plugin", config.PluginConfigs[0].Name)
+	require.Len(t, pluginsOf(config), 1, "Should have 1 plugin")
+	require.Equal(t, "test-plugin", pluginsOf(config)[0].Name)
 
 	// Verify persisted to DB
 	dbProviders, err := config.ConfigStore.GetProvidersConfig(ctx)
@@ -22981,7 +22942,7 @@ func TestLoadConfig_PartialConfigFile_OnlyProviders(t *testing.T) {
 	assertDefaultClientConfigValues(t, *config.ClientSettings())
 
 	// Verify other sections are nil/empty
-	require.Empty(t, config.PluginConfigs, "Plugins should be empty")
+	require.Empty(t, pluginsOf(config), "Plugins should be empty")
 
 	// Verify WebSocket defaults applied
 	require.NotNil(t, config.WebSocketConfig, "WebSocketConfig should have defaults")
@@ -23067,8 +23028,8 @@ func TestLoadConfig_PartialConfigFile_OnlyPlugins(t *testing.T) {
 	defer config.Close(ctx)
 
 	// Verify plugins loaded from file
-	require.Len(t, config.PluginConfigs, 1, "Should have 1 plugin")
-	require.Equal(t, "my-plugin", config.PluginConfigs[0].Name)
+	require.Len(t, pluginsOf(config), 1, "Should have 1 plugin")
+	require.Equal(t, "my-plugin", pluginsOf(config)[0].Name)
 
 	// Verify client gets defaults
 	assertDefaultClientConfigValues(t, *config.ClientSettings())
@@ -23133,7 +23094,7 @@ func TestLoadConfig_PartialConfigFile_ClientAndProviders(t *testing.T) {
 	require.Len(t, providersOf(config), 2, "Should have 2 providers")
 
 	// Verify other sections empty/nil
-	require.Empty(t, config.PluginConfigs, "Plugins should be empty")
+	require.Empty(t, pluginsOf(config), "Plugins should be empty")
 }
 
 // TestLoadConfig_ConfigFile_NoConfigStoreSection tests config.json without config_store section
@@ -23936,17 +23897,17 @@ func TestLoadPlugins_OtelPluginSpanFilterPassthrough(t *testing.T) {
 		},
 	}
 
-	cfg := &Config{}
+	cfg := &Config{boot: &bootConfig{}}
 	loadPlugins(ctx, cfg, configData)
 
 	var found *schemas.PluginConfig
-	for _, pc := range cfg.PluginConfigs {
+	for _, pc := range cfg.boot.plugins {
 		if pc.Name == otelPlugin.PluginName {
 			found = pc
 			break
 		}
 	}
-	require.NotNil(t, found, "OTEL plugin should be present in PluginConfigs after loadPlugins")
+	require.NotNil(t, found, "OTEL plugin should be in the boot plugin set after loadPlugins")
 
 	pluginCfg, ok := found.Config.(map[string]any)
 	require.True(t, ok, "OTEL plugin Config should be map[string]any")
@@ -27794,7 +27755,7 @@ func newOpenAPIUpdateTestConfig(t *testing.T, failRebuilds bool) (*Config, *sche
 }
 
 // storeMCPClientEdit writes client to its stored row the way the update handler does before it
-// calls UpdateMCPClient.
+// calls ReloadMCPClient.
 func storeMCPClientEdit(t *testing.T, cfg *Config, client *schemas.MCPClientConfig) {
 	t.Helper()
 	row, err := mcpClientConfigToTable(client)
@@ -27802,48 +27763,51 @@ func storeMCPClientEdit(t *testing.T, cfg *Config, client *schemas.MCPClientConf
 	require.NoError(t, cfg.ConfigStore.UpdateMCPClientConfig(context.Background(), client.ID, &row))
 }
 
-// TestUpdateMCPClient_SharedConnectFailureStillAppliesFields: when the runtime
-// saved an update but could not reconnect with it, the management copy (the
-// live store) takes the update too, so it agrees with the database and the
-// runtime instead of serving the old document and merging later edits against it.
-func TestUpdateMCPClient_SharedConnectFailureStillAppliesFields(t *testing.T) {
+// TestReloadMCPClient_FailedConnectStillAppliesFields: when the runtime took
+// an edit but could not reconnect with it, the reload answers a
+// *NotAppliedError and the management copy (the live store) holds the edit
+// too, so it agrees with the database and the runtime instead of serving the
+// old document and merging later edits against it.
+func TestReloadMCPClient_FailedConnectStillAppliesFields(t *testing.T) {
 	cfg, stored := newOpenAPIUpdateTestConfig(t, true)
 	update := *stored
 	update.OpenAPIConfig = &schemas.MCPOpenAPIConfig{Spec: "spec-b"}
 	update.ToolsToExecute = schemas.WhiteList{"listPets"}
 	storeMCPClientEdit(t, cfg, &update)
-	err := cfg.UpdateMCPClient(context.Background(), stored.ID)
-	require.ErrorIs(t, err, mcp.ErrMCPSharedConnectFailedAfterUpdate)
+	err := cfg.ReloadMCPClient(context.Background(), stored.ID)
+	require.ErrorContains(t, err, "client updated, but rebuilding the OpenAPI server from the new configuration failed")
+	assert.True(t, IsNotApplied(err), "a connect that fails is a failed build, not a failed re-read")
+	assert.True(t, IsSavedNotApplied(err), "and the route answers it as saved but not applied")
 	got, ok := cfg.liveMCPClient(stored.ID)
 	require.True(t, ok)
 	assert.Equal(t, "spec-b", got.Config.OpenAPIConfig.Spec)
 	assert.Equal(t, schemas.WhiteList{"listPets"}, got.Config.ToolsToExecute)
 }
 
-// TestUpdateMCPClient_RequirePublicTargetOnlyTightens: the management copy can
+// TestReloadMCPClient_RequirePublicTargetOnlyTightens: the management copy can
 // gain the public-target restriction from an update but never loses it.
-func TestUpdateMCPClient_RequirePublicTargetOnlyTightens(t *testing.T) {
+func TestReloadMCPClient_RequirePublicTargetOnlyTightens(t *testing.T) {
 	cfg, stored := newOpenAPIUpdateTestConfig(t, false)
 	update := *stored
 	update.RequirePublicTarget = true
 	storeMCPClientEdit(t, cfg, &update)
-	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
 	got, ok := cfg.liveMCPClient(stored.ID)
 	require.True(t, ok)
 	assert.True(t, got.Config.RequirePublicTarget)
 
 	update.RequirePublicTarget = false
 	storeMCPClientEdit(t, cfg, &update)
-	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
 	got, ok = cfg.liveMCPClient(stored.ID)
 	require.True(t, ok)
 	assert.True(t, got.Config.RequirePublicTarget)
 }
 
-// TestUpdateMCPClient_KeepsTheDescription: an update carries the description into the live store
-// and the runtime, and a later update of another field that sends the same description (as the
-// handler does when the request omits it) keeps it in both.
-func TestUpdateMCPClient_KeepsTheDescription(t *testing.T) {
+// TestReloadMCPClient_KeepsTheDescription: a reload carries the description into the live store
+// and the runtime, and a later reload of another field's edit that stores the same description (as
+// the handler does when the request omits it) keeps it in both.
+func TestReloadMCPClient_KeepsTheDescription(t *testing.T) {
 	cfg, stored := newOpenAPIUpdateTestConfig(t, false)
 	runtimeDescription := func() string {
 		clients, err := cfg.client.GetMCPClients()
@@ -27860,13 +27824,13 @@ func TestUpdateMCPClient_KeepsTheDescription(t *testing.T) {
 	update := *stored
 	update.Description = "Pets: list, adopt and return"
 	storeMCPClientEdit(t, cfg, &update)
-	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
 	assert.Equal(t, "Pets: list, adopt and return", liveDescription(), "the live store")
 	assert.Equal(t, "Pets: list, adopt and return", runtimeDescription(), "the runtime")
 
 	update.ToolsToExecute = schemas.WhiteList{"listPets"}
 	storeMCPClientEdit(t, cfg, &update)
-	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
 	assert.Equal(t, "Pets: list, adopt and return", liveDescription(), "the live store keeps it")
 	assert.Equal(t, "Pets: list, adopt and return", runtimeDescription(), "the runtime keeps it")
 }
@@ -28114,10 +28078,10 @@ func TestLoadMCPConfig_UpgradeFillKeepsEveryStoredField(t *testing.T) {
 	assert.Equal(t, configstore.MCPClientConfigFromTable(after), *cfg.boot.mcpClients[0], "the client the boot keeps matches the row written")
 }
 
-// TestUpdateMCPClient_UnsetPerUserDiscoveryKeepsStored: an update that leaves
+// TestReloadMCPClient_UnsetPerUserDiscoveryKeepsStored: an update that leaves
 // per_user_discovery unset keeps the stored value, matching the database and
 // the runtime, instead of clearing the management copy.
-func TestUpdateMCPClient_UnsetPerUserDiscoveryKeepsStored(t *testing.T) {
+func TestReloadMCPClient_UnsetPerUserDiscoveryKeepsStored(t *testing.T) {
 	cfg, stored := newOpenAPIUpdateTestConfig(t, false)
 	stored.PerUserDiscovery = schemas.Ptr(false)
 	storeMCPClientEdit(t, cfg, stored)
@@ -28125,7 +28089,7 @@ func TestUpdateMCPClient_UnsetPerUserDiscoveryKeepsStored(t *testing.T) {
 	update := *stored
 	update.PerUserDiscovery = nil
 	storeMCPClientEdit(t, cfg, &update)
-	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
 	live, ok := cfg.liveMCPClient(stored.ID)
 	require.True(t, ok)
 	got := live.Config.PerUserDiscovery

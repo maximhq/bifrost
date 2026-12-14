@@ -41,12 +41,13 @@ const configContentJSON = `"client": {"log_retention_days": 11},
 	"relays": [{"name": "search", "base_url": "https://search.example.com", "auth": {"type": "none"}}],
 	"model_routers": [{"id": "support", "name": "Support",
 		"keywords": {"simple_keywords": ["hello"], "medium_keywords": ["refactor"], "complex_keywords": ["design"]}}],
+	"plugins": [{"name": "audit-hook", "enabled": true, "config": {"level": "info"}}],
 	"datasheet_overrides": [{"provider": "openai", "model": "gpt-4o", "mode": "chat", "pricing_patch": {"input_cost_per_token": 0.000001}}],
 	"feature_flags": {"flags": {"config-content-flag": {"enabled": true}}}`
 
 // TestConfigJSONContentPerMode pins, in one place, which config.json content kinds each mode
-// loads. With a config store every kind does, through the database. Without one only providers
-// and governance reach the live store, routing rules excepted, and MCP clients, virtual MCPs,
+// loads. With a config store every kind does, through the database. Without one only providers,
+// governance and plugins reach the live store, routing rules excepted, and MCP clients, virtual MCPs,
 // webhooks, agents, relays, model routers and routing rules are skipped as their loaders have
 // always done. Datasheet overrides and feature flags are tables their owners fill in both modes,
 // read through the model catalog and the feature flag store. It also pins that the boot struct is
@@ -75,6 +76,9 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 		require.True(t, providerLoaded, "%s: providers load", tc.mode)
 		require.True(t, key && team && customer && budget && rateLimit && modelConfig && pricingOverride, "%s: governance loads", tc.mode)
 		require.Equal(t, "rl-provider", provider.RateLimitID, "%s: provider governance loads", tc.mode)
+		plugin, pluginLoaded := c.Plugins.Get("audit-hook")
+		require.True(t, pluginLoaded, "%s: plugins load", tc.mode)
+		require.Equal(t, map[string]any{"level": "info"}, plugin.Config, "%s: a plugin record holds its config", tc.mode)
 
 		want := 0
 		if tc.stored {

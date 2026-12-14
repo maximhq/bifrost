@@ -81,7 +81,7 @@
 		"toastMaxVsResponse": "Die maximalen Payloadgrößen müssen größer oder gleich der Antwortchwestgrenze sein.",
 		"toastSaveClientFailed": "Fehler beim Speichern des Clientkonfigurations: {{error}}",
 		"toastSaveLargePayloadFailed": "Fehler beim Speichern der großen Payload-Konfiguration: {{error}}",
-		"toastSavedWithRestart": "Einstellungen aktualisiert. Die Änderungen an den großen Payloads erfordern eine Neustart für Anwendung.",
+		"toastSavedWithRestart": "Einstellungen aktualisiert. Das Ein- oder Ausschalten der Large-Payload-Optimierung wird nach einem Neustart wirksam.",
 		"toastSaved": "Client-Einstellungen wurden erfolgreich aktualisiert.",
 		"droppedRequests_one": "Hat die Anforderung an {{count}} abgebrochen, seit der letzten Neustart.",
 		"droppedRequests_other": "Hat die Anforderungen an {{count}} abgebrochen, seit dem letzten Neustart.",

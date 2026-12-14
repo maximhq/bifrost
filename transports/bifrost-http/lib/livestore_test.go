@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -102,6 +103,17 @@ func mcpClientsOf(c *Config) []*schemas.MCPClientConfig {
 		out = append(out, &config)
 		return true
 	})
+	return out
+}
+
+// pluginsOf returns the plugins c's live store holds, in name order.
+func pluginsOf(c *Config) []*registry.Plugin {
+	var out []*registry.Plugin
+	c.LiveStore.Collections.Plugins.Range(func(p *registry.Plugin) bool {
+		out = append(out, p)
+		return true
+	})
+	slices.SortFunc(out, func(a, b *registry.Plugin) int { return strings.Compare(a.Name, b.Name) })
 	return out
 }
 
@@ -431,11 +443,11 @@ func newNoopProviderClient(t *testing.T, c *Config) *bifrost.Bifrost {
 	return client
 }
 
-// TestAddMCPClientAgainKeepsTheHeldClient checks a repeated add of a client the runtime and memory
-// already hold, whose record the runtime refuses (a client name may not hold a hyphen): memory
-// keeps the client the runtime still serves, since this call did not add it.
-// Only a client the failed add itself loaded is dropped again.
-func TestAddMCPClientAgainKeepsTheHeldClient(t *testing.T) {
+// TestReloadMCPClientRefusedByTheRuntimeKeepsBoth checks a reload of a client the runtime and
+// memory already hold, whose stored record the runtime refuses (a client name may not hold a
+// hyphen): the reload answers a *NotAppliedError, memory holds the stored record, so the next
+// reload builds it again, and the runtime keeps serving the client it held.
+func TestReloadMCPClientRefusedByTheRuntimeKeepsBoth(t *testing.T) {
 	ctx := context.Background()
 	upstream := mcpserver.NewMCPServer("docs", "1.0.0", mcpserver.WithToolCapabilities(true))
 	upstream.AddTool(mcp.NewTool("search"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -451,17 +463,22 @@ func TestAddMCPClientAgainKeepsTheHeldClient(t *testing.T) {
 		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
 	}
 	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
-	require.NoError(t, c.AddMCPClient(ctx, client.ID))
+	require.NoError(t, c.ReloadMCPClient(ctx, client.ID))
 
 	row, err := c.ConfigStore.GetMCPClientByID(ctx, client.ID)
 	require.NoError(t, err)
 	row.Name = "docs-renamed"
 	require.NoError(t, c.ConfigStore.UpdateMCPClientConfig(ctx, client.ID, row))
-	require.ErrorContains(t, c.AddMCPClient(ctx, client.ID), "invalid name for MCP client", "the runtime refuses the held client's new record")
-	_, ok := c.liveMCPClient(client.ID)
-	require.True(t, ok, "a failed repeat add dropped the client the runtime still serves from memory")
-	_, err = NewBaseAccount(c).GetConfigForMCPClient(client.ID)
-	require.NoError(t, err, "the account still serves the client")
+	err = c.ReloadMCPClient(ctx, client.ID)
+	require.ErrorContains(t, err, "invalid name for MCP client", "the runtime refuses the held client's new record")
+	require.True(t, IsNotApplied(err), "a refused record is a failed build, answered saved but not applied")
+	held, ok := c.liveMCPClient(client.ID)
+	require.True(t, ok, "memory holds the stored record")
+	require.Equal(t, "docs-renamed", held.Config.Name)
+	served, err := c.client.GetMCPClients()
+	require.NoError(t, err)
+	require.Len(t, served, 1, "the runtime keeps the client it held")
+	require.Equal(t, schemas.MCPConnectionStateHealthy, served[0].State, "and keeps serving it")
 }
 
 // newDiscoveryRestoreConfig returns a Config with a database, a discovery store and a runtime
@@ -530,17 +547,17 @@ func requireServesTheRowsTools(t *testing.T, client *bifrost.Bifrost, id string)
 	require.FailNow(t, "the runtime does not hold the client", id)
 }
 
-// TestAddMCPClientServesTheDiscoveryItsRowHolds checks a client connected while Bifrost runs whose
+// TestReloadMCPClientServesTheDiscoveryItsRowHolds checks a client connected while Bifrost runs whose
 // row already holds its discovery: one verified when it was created, or created by another process
 // over the same database. It serves the row's tools at once, as after a restart, without
 // discovering them again, though no admin credential could discover them yet.
-func TestAddMCPClientServesTheDiscoveryItsRowHolds(t *testing.T) {
+func TestReloadMCPClientServesTheDiscoveryItsRowHolds(t *testing.T) {
 	ctx := context.Background()
 	c, client := newDiscoveryRestoreConfig(t)
 	stored := tokenExchangeClient()
 	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, stored, &schemas.MCPDiscovery{Tools: tokenExchangeTools()}))
 
-	require.NoError(t, c.AddMCPClient(ctx, stored.ID))
+	require.NoError(t, c.ReloadMCPClient(ctx, stored.ID))
 	requireServesTheRowsTools(t, client, stored.ID)
 }
 
@@ -553,7 +570,7 @@ func TestUpdateMCPClientCredentialsServesTheDiscoveryItsRowHolds(t *testing.T) {
 	stored := tokenExchangeClient()
 	stored.PendingVerification = true
 	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, stored, nil))
-	require.NoError(t, c.AddMCPClient(ctx, stored.ID))
+	require.NoError(t, c.ReloadMCPClient(ctx, stored.ID))
 	clients, err := client.GetMCPClients()
 	require.NoError(t, err)
 	require.Len(t, clients, 1)
@@ -587,7 +604,7 @@ func TestMCPClientWritesReachMemoryThroughTheDatabase(t *testing.T) {
 	_, ok := c.liveMCPClient(client.ID)
 	require.False(t, ok, "a written row is not in memory until the runtime has taken the client")
 
-	require.NoError(t, c.AddMCPClient(ctx, client.ID))
+	require.NoError(t, c.ReloadMCPClient(ctx, client.ID))
 	account := NewBaseAccount(c)
 	ids, err := account.GetConfiguredMCPClients()
 	require.NoError(t, err)
@@ -599,7 +616,7 @@ func TestMCPClientWritesReachMemoryThroughTheDatabase(t *testing.T) {
 	renamed := *client
 	renamed.Name = "docs_renamed"
 	storeMCPClientEdit(t, c, &renamed)
-	require.NoError(t, c.UpdateMCPClient(ctx, client.ID))
+	require.NoError(t, c.ReloadMCPClient(ctx, client.ID))
 	_, ok = c.LiveStore.Collections.MCPClients.GetBy(registry.MCPClientByName, "docs_renamed")
 	require.True(t, ok, "the edited row is in memory")
 	_, ok = c.LiveStore.Collections.MCPClients.GetBy(registry.MCPClientByName, "docs")

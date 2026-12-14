@@ -1,6 +1,7 @@
 import { LoadErrorView } from "@/components/loadErrorView";
 import PageTitle, { PageTagBadge } from "@/components/pageTitle";
 import { PIN_SHADOW_RIGHT } from "@/components/table/columnPinning";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -17,7 +18,7 @@ import { showLoadError } from "@/lib/utils/loadError";
 import { truncateCELExpression } from "@/lib/utils/routing";
 import { useDebouncedValue } from "@/hooks/useDebounce";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { ChevronLeft, ChevronRight, GitBranch, Plus, Search } from "lucide-react";
+import { ChevronLeft, ChevronRight, GitBranch, Plus, Search, Sparkles } from "lucide-react";
 import { Link } from "@tanstack/react-router";
 import { parseAsString, parseAsStringEnum, useQueryState } from "nuqs";
 import { useCallback, useEffect, useState } from "react";
@@ -59,6 +60,26 @@ interface RoutersTableProps {
 
 // PAGE_SIZE is how many routers a page of the list shows.
 const PAGE_SIZE = 25;
+
+// RoutingRulesMigrationNotice tells an installation whose routing rules became
+// routers what they became. It cannot be dismissed. It shows when the first
+// page of the unfiltered list holds a router made from routing rules: the list
+// is lowest priority first, and those routers keep their rules' priorities
+// ahead of the routers already in their scope, so they are there unless more
+// than a page of routers sorts before them. The query is the one the table
+// makes for that page, so it adds no request there.
+function RoutingRulesMigrationNotice() {
+	const { t } = useTranslation("models", { keyPrefix: "routing.modelRouters.migrationNotice" });
+	const { data } = useGetModelRoutersQuery({ limit: PAGE_SIZE, offset: 0, include_keywords: false });
+	if (!data?.routers.some((router) => router.migrated_from_routing_rules)) return null;
+	return (
+		<Alert variant="info" data-testid="model-routers-migration-notice">
+			<Sparkles className="h-4 w-4" />
+			<AlertTitle>{t("title")}</AlertTitle>
+			<AlertDescription>{t("description")}</AlertDescription>
+		</Alert>
+	);
+}
 
 // The status filter: every router, or only the ones on or off.
 const STATUS_FILTERS = ["all", "enabled", "disabled"] as const;
@@ -238,6 +259,8 @@ export function RoutersTable({ onOpenRouter, onCreate }: RoutersTableProps) {
 	return (
 		<div className="flex min-h-0 flex-col gap-4 overflow-y-auto" data-testid="model-routers-view">
 			<PageTitle title={t("title")}>{t("pageDescription")}</PageTitle>
+
+			<RoutingRulesMigrationNotice />
 
 			{/* Toolbar: search on the left, actions on the right, as the projects list lays it out. */}
 			<div className="flex flex-wrap items-center gap-3">

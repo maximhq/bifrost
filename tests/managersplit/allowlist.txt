@@ -1,14 +1,16 @@
 # Crossings allowed between handlers and managers, and store interfaces allowed in core, checked by
-# TestRepositoryKeepsHandlersAndManagersApart. One entry per line, tab-separated: kind, package, name,
-# "group: reason". A manager write's name is Type.Method followed by "via" and the write it reaches;
-# a core store's package is its directory from the repository root.
+# TestRepositoryKeepsHandlersAndManagersApart, and rollbacks a handler makes after its manager failed,
+# checked by TestRepositoryHandlersRollBackNothingAfterACommit. One entry per line, tab-separated:
+# kind, package, name, "group: reason". A manager write's and a rollback's name is Type.Method
+# followed by "via" and the write it reaches; a core store's package is its directory from the
+# repository root.
 # Groups: peer (applying another node's change: no handler runs), boot (config.json loaders, which run
 # before handlers exist), collectionless (a kind with no live-store collection, re-read by its manager),
 # state (node-owned state or a background job, not configuration), cacheaside (a store that owns its
 # table and its cache), telemetry (request-path telemetry), queued (a crossing to move: the database
-# work goes to the handler and the memory work to the manager).
+# work goes to the handler and the memory work to the manager, and a rollback goes once the runtime
+# it waits on keeps its previous build).
 
-handlerrefresh	handlers	ProviderHandler.addProvider via Config.RemoveProvider	queued: the rollback of a create whose reload failed, which goes once a failed runtime is kept and marked
 managerwrite	server	BifrostHTTPServer.OnKeyAdded via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.OnKeyUpdated via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.RefreshLiveModelsForAllKeys via ConfigStore.UpdateStatus	state: the key status a model listing records

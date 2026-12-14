@@ -1030,7 +1030,9 @@ bifrost:
     governance:
       enabled: false
       config:
-        is_vk_mandatory: false
+        # Deprecated and ignored: is_vk_mandatory is not rendered and has no effect. To require
+        # a credential on inference requests, set bifrost.client.enforceAuthOnInference.
+        # is_vk_mandatory: false
         required_headers: []
         is_enterprise: false
 
@@ -2239,7 +2241,7 @@ bifrost:
   #       enabled: true
   #       primary_provider: "azure"
   #       primary_model: "gpt-4-ptu"
-  #       primary_key_ids: []          # leave empty for a single shared circuit
+  #       primary_key_ids: ["*"]       # every key, one shared circuit; list key UUIDs to track each, empty covers no key
   #       fallback_provider: "openai"
   #       fallback_model: "gpt-4o"
   #       condition:

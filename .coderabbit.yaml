@@ -137,6 +137,10 @@ reviews:
           LoadConfig. No setting is an exception. Flag a database step of the save (the restart-required flag, the
           session flush after an auth change) skipped because the reload failed. The model catalog download a framework
           settings save starts is not a step of the save: its failure is logged and the next sync retries it.
+        - A setting that applies without a restart is read where it is used: its accessor each time, or a function set
+          on lib.Config before the server starts (StreamingDecompressThreshold, called on every compressed request).
+          Flag a value copied into a field or a closure at boot, and a dashboard restart notice shown for a setting
+          that applies at once.
         - Records hold only what their loader fills: flag a record type reused with fields its loader never sets, and
           settings and provider keys merged back into one value (functions that need keys take them as a parameter).
           Flag a snapshot or adapter that builds table-typed views filling only some columns from records (hand out
@@ -287,6 +291,36 @@ reviews:
         telemetry. Each one is listed in tests/managersplit/allowlist.txt with its reason, and
         TestRepositoryKeepsHandlersAndManagersApart fails on a crossing the allowlist does not name; ask for the move or
         the entry.
+    - path: "{core,transports/bifrost-http/handlers,transports/bifrost-http/server,transports/bifrost-http/lib,plugins/routing}/**/*.go"
+      instructions: |
+        Rule: Runtimes behave alike (AGENTS.md "Runtimes behave alike", skill .claude/skills/live-store/SKILL.md
+        section "Runtime kinds"). Whatever a saved record builds on a node (a provider's instance, an MCP client's
+        connection, a relay's endpoint, an agent's runtime, a model router's classifiers, a plugin's instance) is
+        validated before the write, never rolled back after it, and built by its manager once memory holds the record.
+        A stdio MCP client is the one kind written without a dial, since its server cannot be reached without starting its
+        process: its record is validated and its command looked up on PATH before the write.
+
+        Review only code the PR adds or changes. Flag:
+        - a handler that writes the config store again in the branch of its manager's failure (a rollback, a restore
+          of the previous row, a delete of the row it wrote), or that answers a *lib.NotAppliedError with anything but
+          SendReloadFailure;
+        - a create path that skips the validator its update runs (RelayManager.ValidateRelay, AgentManager.ValidateAgent,
+          PluginManager.ValidatePlugin);
+        - a create, or an update that renames, that runs its validator or any other check that builds, fetches or dials
+          (a relay's endpoint build, an agent's card fetch, a model router's classifier check, an MCP client's token
+          request or dial) before it checks that the name is free, so a taken name would answer that check's error
+          instead of 409;
+        - an MCP client connection change (a create, an enable, an edit to what the connection is built from) written
+          before it is dialed, other than a stdio create, enable or edit (its command is looked up on PATH, not
+          dialed) or a client the check does not dial (an OpenAPI or in-process client, a disabled client, one waiting
+          for its admin step, a per-user client whose callers bring their own credential), or a new exception not
+          listed in AGENTS.md;
+        - a manager Reload<X> or Remove<X> for one of these kinds that does not re-read the row (refreshRow) or drop the
+          record (removeRecord) before it has the runtime build, or that returns a failed build as anything but a
+          *lib.NotAppliedError, or a failed re-read as anything but a *lib.SavedNotAppliedError;
+        - a core Reload<X> that stops or replaces the running runtime before the new one is built, or drops it when a
+          build fails.
+        TestAFailedBuildKeepsThePreviousRuntime and TestRepositoryHandlersRollBackNothingAfterACommit pin this.
     - path: "{core/mcp/**,core/internal/mcptests/**,framework/mcpcatalog/**,framework/oauth2/**,framework/modelcatalog/mcp_library_sync.go,plugins/governance/mcp*.go,transports/bifrost-http/handlers/mcp*.go,transports/bifrost-http/handlers/bifrostmcp.go,transports/bifrost-http/handlers/virtualmcp.go,transports/bifrost-http/lib/config_virtual_mcp.go}"
       instructions: |
         Rule: Every MCP change ships with MCP harness cases (AGENTS.md "Every MCP change ships with MCP harness cases",
@@ -447,6 +481,19 @@ reviews:
           splits. Flag a script that returns early on an error status, and a case that expects a 500.
         - A new step type comes with a test in collections/collection-scripts.test.mjs when its script logic is easy to get
           wrong.
+    - path: "{framework,core,plugins,transports}/**/*.go"
+      instructions: |
+        Rule: Config store writes go through GORM (AGENTS.md "Config store writes go through GORM").
+
+        Review only writes the PR adds or changes.
+        - Flag a raw statement (`Exec`, `Raw`) in run-time code that inserts, updates, deletes or truncates rows of a
+          config table outside a migration (the SQLite store's cleanup of duplicate and null keys, which runs at open
+          before its migrations, is one) and the governance store's batched PostgreSQL updates (the usage dump and the
+          rate limit reset) of usage, reset and override bookkeeping columns: counters, reset boundaries and epochs,
+          override cycles (a test fixture's setup or cleanup is not a run-time write; a batch that also sets a
+          configuration column is flagged). Ask for the GORM equivalent (`Model` or `Table` with `Where`, then
+          `UpdateColumn` or `Delete`; `Association` for a relation), so the callbacks on the config store pools see
+          the write.
     - path: "core/**"
       instructions: |
         The Go SDK guide (docs/quickstart/go-sdk/setting-up.mdx) implements every schemas.Account method
@@ -459,7 +506,7 @@ reviews:
         Flag channel lifecycle changes that do not follow the ProviderQueue atomic closing/sync.Once pattern.
         Core runtimes read configuration only through schemas.Account, which the transport serves from the live store (AGENTS.md, "Core runtimes read configuration through the account"). Flag a core runtime that reads or writes a config store, keeps a copy of a value the account returned or edits one in place (a default is read through a method such as RelayConfig.AuthType), rebuilds a handle from anything but the account, or a new interface in core/** named Store or ending in Store that tests/managersplit/allowlist.txt does not list as state the runtime owns. bifrost.Init builds the relay runtime (BifrostConfig.RelayConfig, with the global proxy and the job lookup) and the transport reaches it only through the Bifrost relay methods (ValidateRelay, ReloadRelay, RemoveRelay, ReloadRelays, RelayNames, ServeRelay, PollRelayJob); the relay handlers reach it through their RelayManager (ValidateRelay, ServeRelay), which the server implements over the client; flag transport code that builds a relay runtime itself, holds one handed out of the client or declares an interface over it, and a relay handler that holds the client or the runtime.
         For provider changes, verify converters remain pure, OpenAI helper changes account for delegated providers, streaming paths use the streaming client, fasthttp requests/responses are acquired and released correctly, and response/error metadata is preserved.
-        MCP runtime (core/mcp): bifrost.Init builds it from BifrostConfig.MCPConfig (or on first use), the client holds it privately, and the transport reaches it only through the Bifrost MCP methods; ReloadMCPClient makes a client follow its record (connected, edited, or removed when the account no longer serves it) and RemoveMCPClient drops one. mcp.ValidateClientConfig is the one MCP client record validator: a create or update runs it on the record it is about to store (400 on a refusal) and the runtime runs it again before it adds or edits a client, keeping the held client on a refusal. Flag an exported manager field or setter on the client, an interface over the MCP manager, a second validator for MCP client records or a check only the write or the runtime runs, and code outside core/ that builds an MCP manager for a client (core's own tests attach one through core/internal/mcpattach). Providers follow the same verbs: ReloadProvider builds, rebuilds or stops a provider by what the account lists (GetConfiguredProviders), and RemoveProvider stops one, answering nil for a provider with no runtime state left (a retry finishes a removal that stopped halfway and returns the error of a cleanup that still fails); flag a caller that matches a provider error's text to tell a missing provider apart.
+        MCP runtime (core/mcp): bifrost.Init builds it from BifrostConfig.MCPConfig (or on first use), the client holds it privately, and the transport reaches it only through the Bifrost MCP methods; ReloadMCPClient makes a client follow its record (connected, edited, or removed when the account no longer serves it) and RemoveMCPClient drops one. mcp.ValidateClientConfig is the one MCP client record validator: a create or update runs it on the record it is about to store (400 on a refusal) and the runtime runs it again before it adds or edits a client, keeping the held client on a refusal. VerifyMCPClient checks a record the way a build connects it (an HTTP or SSE client dialed with its own credential, initialized and listed; a stdio command looked up on PATH, not started) and keeps no connection (a client_credentials token it mints stays cached, and a held per-call client's negotiated protocol version is noted, as a connect does), and a client added from the account whose first connect fails is kept unstable with its connection checker retrying; flag a check that connects differently from the build or leaves state behind, and a failed first connect that drops the client. Flag an exported manager field or setter on the client, an interface over the MCP manager, a second validator for MCP client records or a check only the write or the runtime runs, and code outside core/ that builds an MCP manager for a client (core's own tests attach one through core/internal/mcpattach). Providers follow the same verbs: ReloadProvider builds, rebuilds or stops a provider by what the account lists (GetConfiguredProviders), and RemoveProvider stops one, answering nil for a provider with no runtime state left (a retry finishes a removal that stopped halfway and returns the error of a cleanup that still fails); flag a caller that matches a provider error's text to tell a missing provider apart.
         Agent Gateway runtime (core/agent): bifrost.Init builds it (BifrostConfig.AgentConfig) with the client's tracer, which the server builds before Init, and the client's plugin pipeline; the transport reaches it only through the Bifrost agent methods, and the agent gateway handler and the gRPC binding reach it through their AgentManager, which the server implements over the client. It reads registrations only through schemas.Account (GetConfiguredAgents, GetConfigForAgent) and writes none. Flag a config-store read or write in core/agent, a copy or in-place edit of a registration the account returned, a runtime rebuilt before its manager says the record changed, transport code that builds an agent runtime itself or holds one, an agent handler or gRPC binding that holds the client or the runtime, a new store interface for it other than the runtime-owned schemas.AgentPushStore, a second registration validator for creates or updates or a check of the stored record that only the write or the build runs (agent.ValidateRegistration is the one validator: the handler runs it through AgentManager.ValidateAgent and the runtime runs it again before it builds an agent, keeping the previous runtime on failure; the resolved credential check and an enabled agent's upstream probe are the node taking the write's own, as AGENTS.md says), and masked credentials merged anywhere but AgentRegistration.MergeRedacted.
     - path: "framework/**"
       instructions: |
@@ -471,10 +518,15 @@ reviews:
         For logstore/configstore changes, check migration behavior, duration serialization, and map-copy race prevention.
         When migrations are added or changed, verify they avoid deadlocks on large tables and create indexes concurrently.
         If a migration cannot be rolled back, explicitly flag it as non-rollbackable.
-        Live-store links: a record type that names another kind's record links to it where the kind registers (`ChildOf`/`ChildIDsOf` for owned children a parent's refresh re-reads, `References`/`ReferencesByIndex` for records a parent's removal must follow). Flag a new record field naming another kind's record with no link, a new held table or reference column missing from `heldTables` or `unkeyedReferences` in TestEveryReferenceIsALink (framework/livestore/registry/linkcontract_test.go), an `unlinkedReferences` entry whose reason the code does not bear out, a write that reads which records name a part of a record it drops (the keys granted a relay route) to reload them, where the part should be a child kind the records link to (`KindRelayRoute`), and engine code in framework/livestore (outside registry.go and the registry package) that names a specific kind.
+        Live-store links: a record type that names another kind's record links to it where the kind registers (`ChildOf`/`ChildIDsOf` for owned children a parent's refresh re-reads, `References`/`ReferencesByIndex` for records a parent's removal must follow). Flag a new record field naming another kind's record with no link, a new held table or reference column missing from `heldTables` or `unkeyedReferences` in TestEveryReferenceIsALink (framework/livestore/registry/linkcontract_test.go), an `unlinkedReferences` entry whose reason the code does not bear out, a write that reads which records name a part of a record it drops (the keys granted a relay route) to reload them, where the part should be a child kind the records link to (`KindRelayRoute`), and engine code in framework/livestore (outside registry.go and the registry package) that names a specific kind. A grant never blocks the delete of what it names: it goes in the delete's transaction, through a cascading foreign key or the store delete, which takes the caller's transaction so a build with grant tables of its own removes theirs in it (`DeleteProvider`, `DeleteProviderKey`, `DeleteMCPClientConfig`). Flag a grant table whose foreign key refuses the delete and that no store delete clears.
     - path: "transports/**"
       instructions: |
         Treat transports/config.schema.json as the source of truth for config fields.
+        A list of key IDs reads as a virtual key provider config's key_ids does: ["*"] covers every key and an empty or
+        missing list covers none (a circuit breaker policy's primary_key_ids too). Flag a schema description that says
+        an empty list means every key, except one that states what config.json's "version": 1 does (the version's own
+        description, or a virtual key key_ids description that gives each version's meaning): under version 1 an
+        empty or omitted virtual key key_ids list allows every key.
         Apply HTTP/API security review: authentication and authorization checks, fail-closed behavior, input size limits, request validation, SSRF/path traversal/header injection defenses, CORS/cookie safety, and secret redaction in logs/errors.
         Preserve transport patterns: handlers are dependency-injected structs with RegisterRoutes, route middleware is applied through lib.ChainMiddlewares, SDK integration compatibility must remain drop-in, and config changes must update transports/config.schema.json first.
         Verify HTTP handlers preserve SDK compatibility, middleware ordering, context conversion, and route-level middleware behavior.
@@ -505,10 +557,32 @@ reviews:
         Verify tests import fixtures from tests/e2e/core/fixtures/base.fixture and use data-testid selectors.
         Preserve E2E patterns: page objects extend BasePage, unique test data should avoid parallel collisions, created resources should be cleaned up, and API payload field order must remain intentional.
         Do not marshal API payloads through Records, maps, Object.fromEntries, or JSON round trips because field order matters.
+    - path: "helm-charts/**"
+      instructions: |
+        The chart renders only the config fields the gateway reads (transports/config.schema.json is the source of
+        truth). Flag a template or value that renders a field nothing reads. A field the gateway stops reading stays
+        accepted in values.schema.json, marked deprecated with a description naming its replacement, is no longer
+        rendered by templates/_helpers.tpl, and .github/workflows/scripts/validate-helm-config-fields.sh asserts it is
+        absent from the rendered config.
+        A list of key IDs (a circuit breaker policy's primary_key_ids, a virtual key provider config's key_ids) reads
+        the same as in transports/config.schema.json: ["*"] covers every key and an empty or missing list covers none.
+        Flag a values.schema.json description or values.yaml comment that says an empty list means every key.
     - path: "docs/**"
       instructions: |
+        Helm and deployment examples set only values the chart renders; flag one that sets a value values.schema.json
+        marks deprecated instead of the setting its description names.
+        A page or OpenAPI schema that documents a list of key IDs says that ["*"] covers every key and an empty list
+        covers none; flag one that says an empty list means every key, except where it documents config.json's
+        "version": 1, under which an empty or omitted virtual key key_ids list allows every key and which such a page states.
         Check docs for parity with code, config.schema.json, and provider behavior.
         Verify new or renamed Mintlify pages are reflected in docs/docs.json where appropriate.
+        In docs/openapi, a write route documents every answer its handler can send: its 500 through
+        $ref "#/components/responses/SavedNotApplied" when the write can be saved but not applied, except a write
+        that returns a value shown once (a rotated key, a webhook secret), which answers 2xx with the value and
+        loaded: false instead (a bulk rotation answers loaded as a map from each rotated key's ID to whether memory
+        followed it); the loaded field on an answer that carries one; and the 404 it answers when the row it
+        names is missing. Flag a change
+        to the bundles (openapi.json, openapi-oss.json) without the same change in the YAML sources.
 
 knowledge_base:
   code_guidelines:

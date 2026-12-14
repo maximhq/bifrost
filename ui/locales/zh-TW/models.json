@@ -2447,6 +2447,10 @@
 			"noDescription": "無描述",
 			"migrated": "已遷移",
 			"migratedHint": "在升級至 v3.0 時由您的路由規則建立。",
+			"migrationNotice": {
+				"title": "您的路由規則已移轉至路由器",
+				"description": "路由規則現在是條件路由器。帶有複雜度層級條件的路由規則現在是分類器路由器。每個移轉的路由器都保留其規則的優先順序。"
+			},
 			"deleted": "路由器已刪除",
 			"deleteTitle": "刪除 {{name}}？",
 			"deleteDescription": "路由器將停止接手請求，並連同其模型和路由一併刪除。此動作無法復原。",
@@ -2526,16 +2530,14 @@
 					"scopeEntity": "{{scope}}：{{name}}"
 				},
 				"status": {
-					"offTitle": "此路由器已關閉",
-					"offDetail": "開啟後，它將開始處理與其路由相符的請求。",
-					"onTitle": "此路由器已開啟",
+					"offTitle": "此路由器已停用",
+					"offDetail": "停用期間不處理任何請求。",
+					"onTitle": "此路由器已啟用",
 					"noTrafficTitle": "沒有流量路由到這裡",
 					"noTrafficDetail": "此時間範圍內沒有請求與此路由器的路由相符。",
 					"servingTitle": "正在接手請求",
 					"servingDetail": "與其路由相符的請求會被分類，並傳送到對應層級的模型。",
-					"conditionalServingDetail": "與其路由相符的請求會依權重傳送到其目標。",
-					"viewRequests": "檢視請求",
-					"turnOn": "開啟"
+					"conditionalServingDetail": "與其路由相符的請求會依權重傳送到其目標。"
 				}
 			},
 			"models": {

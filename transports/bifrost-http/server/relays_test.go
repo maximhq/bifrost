@@ -399,12 +399,11 @@ func serveRelayRoute(r *router.Router, method, path, body string) *fasthttp.Requ
 	return ctx
 }
 
-// TestRelayCreateWhoseEndpointDoesNotCompileIsUndone checks the relay create route when the relay
-// passes the create checks before its write but its endpoint does not compile once stored (the
-// global proxy became unreadable): the row is deleted again, memory holds no record, nothing is
-// served and the caller gets a 400 naming the global proxy, so a retry once the proxy reads again
-// creates the relay.
-func TestRelayCreateWhoseEndpointDoesNotCompileIsUndone(t *testing.T) {
+// TestRelayCreateWhoseEndpointDoesNotCompileOnceStoredIsKept checks the relay create route when the
+// relay passes the create checks before its write but its endpoint does not compile once stored (the
+// global proxy became unreadable): the row and the record are kept, nothing is served, and the answer
+// is the saved-but-not-applied 500. Once the proxy reads again, the next reload serves the relay.
+func TestRelayCreateWhoseEndpointDoesNotCompileOnceStoredIsKept(t *testing.T) {
 	server, _ := relayServer(t)
 	broken := &atomic.Bool{}
 	server.Config.ConfigStore = proxyAfterCreateStore{ConfigStore: server.Config.ConfigStore, broken: broken}
@@ -418,19 +417,17 @@ func TestRelayCreateWhoseEndpointDoesNotCompileIsUndone(t *testing.T) {
 	const body = `{"name":"search","base_url":"https://search.example.com","auth":{"type":"bearer"},"credential":{"value":"sk-search"}}`
 
 	create := serveRelayRoute(routes, fasthttp.MethodPost, "/api/relays", body)
-	require.Equal(t, fasthttp.StatusBadRequest, create.Response.StatusCode(), string(create.Response.Body()))
-	require.Contains(t, string(create.Response.Body()), "global proxy")
+	require.Equal(t, fasthttp.StatusInternalServerError, create.Response.StatusCode(), string(create.Response.Body()))
+	require.Contains(t, string(create.Response.Body()), handlers.SavedNotAppliedCode)
 	_, err := server.Config.ConfigStore.GetRelay(context.Background(), "search")
-	require.ErrorIs(t, err, configstore.ErrNotFound, "the stored row is deleted again")
+	require.NoError(t, err, "the row is kept")
 	_, ok := liveRelay(server, "search")
-	require.False(t, ok, "memory holds no record of the relay")
+	require.True(t, ok, "memory holds the record")
 	require.Empty(t, server.Client.RelayNames(), "nothing is served")
 
 	broken.Store(false)
-	server.Config.ConfigStore = server.Config.ConfigStore.(proxyAfterCreateStore).ConfigStore
-	retry := serveRelayRoute(routes, fasthttp.MethodPost, "/api/relays", body)
-	require.Equal(t, fasthttp.StatusCreated, retry.Response.StatusCode(), string(retry.Response.Body()))
-	require.Equal(t, []string{"search"}, server.Client.RelayNames(), "a retry creates the relay")
+	require.NoError(t, server.ReloadRelay(context.Background(), "search"))
+	require.Equal(t, []string{"search"}, server.Client.RelayNames(), "a reload once the proxy reads again serves the relay")
 }
 
 // TestRelayEditThatDropsARouteRereadsTheKeysGrantedIt checks the relay update route when an edit

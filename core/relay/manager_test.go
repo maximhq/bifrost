@@ -499,7 +499,8 @@ func (a *relayAccount) GetConfigForRelay(name string) (*schemas.RelayConfig, err
 // that each endpoint keeps the account's value itself and leaves it unchanged (an unset auth type
 // stays unset and reads as bearer); that ReloadRelay rebuilds one relay from the account's new
 // value, keeps the endpoint built before when the new value does not compile, and removes it once
-// the account serves none; and that a manager with no account serves none.
+// the account serves none; that Reload reports a relay that does not compile and keeps the endpoint
+// built before for it, if any; and that a manager with no account serves none.
 func TestManagerBuildsEndpointsFromTheAccount(t *testing.T) {
 	account := &relayAccount{}
 	first := bearerConfig("search", "https://search.example.com")
@@ -531,6 +532,15 @@ func TestManagerBuildsEndpointsFromTheAccount(t *testing.T) {
 	account.set(bad, docs)
 	require.ErrorContains(t, m.Reload(), "search", "a relay that does not compile is reported")
 	assert.Equal(t, []string{"docs"}, m.Names(), "the others go live")
+
+	account.set(second, docs)
+	require.NoError(t, m.Reload())
+	account.set(bad, docs)
+	require.ErrorContains(t, m.Reload(), "search", "a relay that does not compile is reported")
+	kept := m.get("search")
+	require.NotNil(t, kept, "a relay that does not compile keeps the endpoint built before")
+	assert.Same(t, second, kept.cfg)
+	assert.Same(t, docs, m.get("docs").cfg)
 
 	none := NewManager(nil, nil)
 	require.NoError(t, upsert(none, docs))

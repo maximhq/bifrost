@@ -335,13 +335,13 @@ BudgetRequest:
       format: date-time
     budget:
       $ref: "#/BudgetRequestBudgetSnapshot"
-    live_reload:
-      type: string
+    loaded:
+      type: boolean
       description: |
-        `retrying` when the approval is saved but applying it to live governance state failed and is being
-        retried in the background. Omitted otherwise.
-      enum:
-        - retrying
+        Returned only by the approve answer: whether the gateway applied the approved override. `false` when
+        the approval is saved but not applied yet, so the previous limit is still enforced until the virtual
+        key or the requester's access profile is saved again or Bifrost restarts. Nothing retries it in the
+        background.
 
 BudgetRequestBudgetSnapshot:
   type: object

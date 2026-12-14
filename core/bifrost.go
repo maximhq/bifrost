@@ -4842,11 +4842,15 @@ func (bifrost *Bifrost) ensureLazyMCPManager() {
 }
 
 // ReloadMCPClient makes the MCP client with this ID follow the configuration the Account serves for
-// it, once that configuration changed there: a client not running yet is connected, a running one is
-// edited (its connection is kept when nothing it dials with changed and redialed when something
-// did), and one the Account no longer serves is removed. The configuration is checked with
-// mcp.ValidateClientConfig first, the check a write runs before storing it, so a configuration it
-// refuses leaves a running client as it was and its error is returned.
+// it, once that configuration changed there: a client not running yet is connected (kept, unstable,
+// with a connection checker retrying, when that connect fails), a running one is edited, and one
+// the Account no longer serves is removed. An edit keeps the client's connection unless it enables
+// the client, flips its session stickiness, changes the protocol version it negotiates, or changes
+// what an OpenAPI client is built from; a change to the headers, TLS settings or credentials a
+// running client dials with is applied by UpdateMCPClientCredentials, which redials it. The
+// configuration is checked with mcp.ValidateClientConfig first, the check a write runs before
+// storing it, so a configuration it refuses leaves a running client as it was and its error is
+// returned.
 //
 // Example:
 //
@@ -4991,6 +4995,21 @@ func (bifrost *Bifrost) CloseAndMarkNeedsReauth(id string) error {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
 	return bifrost.mcpManager.CloseAndMarkNeedsReauth(id)
+}
+
+// VerifyMCPClient checks that an MCP client configuration connects, as a build of it would, without
+// adding the client or keeping a connection, and returns what the server offered. A write runs it
+// before it stores a client or a change to how one connects, so a configuration the upstream refuses
+// is never stored. A stdio client is not started: its command is looked up on PATH, a command
+// not found being an error wrapping schemas.ErrMCPStdioCommandUnavailable, and nil discovery is
+// returned for one found. It answers nil, nil for a client a build would not dial (see
+// mcp.MCPManager.VerifyClient).
+func (bifrost *Bifrost) VerifyMCPClient(ctx context.Context, config *schemas.MCPClientConfig) (*schemas.MCPDiscovery, error) {
+	bifrost.ensureLazyMCPManager()
+	if bifrost.mcpManager == nil {
+		return nil, fmt.Errorf("MCP manager is not initialized")
+	}
+	return bifrost.mcpManager.VerifyClient(ctx, config)
 }
 
 // VerifyPerUserOAuthConnection delegates to the MCP manager to verify an MCP
@@ -5264,25 +5283,22 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 // It initializes the request queue and starts worker goroutines for processing requests.
 // Note: This function assumes the caller has already acquired the appropriate mutex for the provider.
 func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, config *schemas.ProviderConfig) error {
+	// The instance is built before the queue is stored, so a provider that cannot be built leaves no
+	// queue behind for a request to wait on with no worker reading it.
+	provider, err := bifrost.createBaseProvider(providerKey, config)
+	if err != nil {
+		return fmt.Errorf("failed to create provider for the given key: %v", err)
+	}
+
 	// Create ProviderQueue with lifecycle management
 	pq := &ProviderQueue{
 		queue:      make(chan *ChannelMessage, config.ConcurrencyAndBufferSize.BufferSize),
 		done:       make(chan struct{}),
 		signalOnce: sync.Once{},
 	}
-
+	currentWaitGroup := &sync.WaitGroup{}
 	bifrost.requestQueues.Store(providerKey, pq)
-
-	// Start specified number of workers
-	bifrost.waitGroups.Store(providerKey, &sync.WaitGroup{})
-
-	provider, err := bifrost.createBaseProvider(providerKey, config)
-	if err != nil {
-		return fmt.Errorf("failed to create provider for the given key: %v", err)
-	}
-
-	waitGroupValue, _ := bifrost.waitGroups.Load(providerKey)
-	currentWaitGroup := waitGroupValue.(*sync.WaitGroup)
+	bifrost.waitGroups.Store(providerKey, currentWaitGroup)
 
 	// Atomically append provider to the providers slice
 	for {
@@ -11412,7 +11428,8 @@ func (bifrost *Bifrost) RemoveRelay(name string) error {
 
 // ReloadRelays rebuilds every relay from the account, replacing the whole set; a relay without a
 // proxy of its own resolves the inherited global proxy again, so it runs after that proxy changes. A
-// relay that does not compile is left out and reported; the rest are served.
+// relay that does not compile is reported and keeps the endpoint built before, if any; the rest are
+// served.
 func (bifrost *Bifrost) ReloadRelays() error {
 	if bifrost.relayManager == nil {
 		return errRelaysNotConfigured

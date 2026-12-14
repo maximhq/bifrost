@@ -2449,6 +2449,10 @@
 			"noDescription": "Nessuna descrizione",
 			"migrated": "Migrato",
 			"migratedHint": "Creato dalle tue regole di routing durante l’aggiornamento alla v3.0.",
+			"migrationNotice": {
+				"title": "Le tue regole di routing sono state spostate nei router",
+				"description": "Le regole di routing ora sono router condizionali. Le regole di routing con una condizione sul livello di complessità ora sono router classificatori. Ogni router migrato mantiene la priorità della sua regola."
+			},
 			"deleted": "Router eliminato",
 			"deleteTitle": "Eliminare {{name}}?",
 			"deleteDescription": "Il router smette di prendere richieste e viene eliminato insieme ai suoi modelli e al suo routing. L'operazione non può essere annullata.",
@@ -2530,16 +2534,14 @@
 					"scopeEntity": "{{scope}}: {{name}}"
 				},
 				"status": {
-					"offTitle": "Questo router è disattivato",
-					"offDetail": "Attivalo per iniziare a prendere in carico le richieste che corrispondono al suo routing.",
-					"onTitle": "Questo router è attivato",
+					"offTitle": "Questo router è disabilitato",
+					"offDetail": "Non prende in carico richieste finché è disabilitato.",
+					"onTitle": "Questo router è abilitato",
 					"noTrafficTitle": "Nessun traffico instradato qui",
 					"noTrafficDetail": "In questo periodo nessuna richiesta ha corrisposto al routing di questo router.",
 					"servingTitle": "Sta prendendo richieste",
 					"servingDetail": "Le richieste che corrispondono al suo routing vengono classificate e inviate al modello del loro livello.",
-					"conditionalServingDetail": "Le richieste che corrispondono al suo routing vengono inviate alle sue destinazioni in base al peso.",
-					"viewRequests": "Visualizza richieste",
-					"turnOn": "Attiva"
+					"conditionalServingDetail": "Le richieste che corrispondono al suo routing vengono inviate alle sue destinazioni in base al peso."
 				}
 			},
 			"models": {
