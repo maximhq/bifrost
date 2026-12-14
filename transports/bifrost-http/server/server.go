@@ -1592,6 +1592,7 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 			Logger:             logger,
 
 			UsageEstimationTokenizers: config.UsageEstimationTokenizers,
+			SendBackCost:              config.SendBackCost,
 		})
 		if err := s.Client.UpdateToolManagerConfig(
 			config.MCPAgentDepth,
@@ -3677,6 +3678,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		MCPPerUserDiscoveryStore: perUserDiscoveryStore,
 
 		UsageEstimationTokenizers: clientSettings.UsageEstimationTokenizers,
+		SendBackCost:              clientSettings.SendBackCost,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to initialize bifrost: %v", err)

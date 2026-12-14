@@ -641,6 +641,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_model_router_meta_column"}, run: migrationAddModelRouterMetaColumn},
 	{IDs: []string{"add_disable_bifrost_user_agent_column"}, run: migrationAddDisableBifrostUserAgentColumn},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
+	{IDs: []string{"add_client_config_send_back_cost_column"}, run: migrationAddClientConfigSendBackCostColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -19279,4 +19280,25 @@ func rewritePluginConfig(tx *gorm.DB, pluginName string, change func(config map[
 	}
 	return true, tx.Table("config_plugins").Where("id = ?", row.ID).
 		Updates(map[string]any{"config_json": configJSON, "encryption_status": status}).Error
+}
+
+// migrationAddClientConfigSendBackCostColumn adds the send_back_cost column to config_client.
+func migrationAddClientConfigSendBackCostColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_client_config_send_back_cost_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "send_back_cost")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			// Reversible: without the column the setting reads as off, as before.
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableClientConfig{}, "send_back_cost")
+		},
+	})
 }
