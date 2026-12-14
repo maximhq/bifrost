@@ -1097,6 +1097,11 @@ func prepareOAuthClient(ctx context.Context, spec oauthClientSpec) (*oauthClient
 	dynamicallyRegistered := false
 	if !clientID.IsSet() {
 		dynamicallyRegistered = true
+		// Entered endpoints skip discovery: an entered metadata document naming the
+		// token endpoint in use lends its registration endpoint.
+		if registrationURL == nil && spec.MetadataURL != "" && discovered != nil {
+			registrationURL = discovered.RegistrationURL
+		}
 		// Check if registration URL is available
 		if registrationURL == nil || *registrationURL == "" {
 			return nil, fmt.Errorf("client_id is required when the OAuth provider does not support dynamic client registration (RFC 7591). Please provide client_id manually or use an OAuth provider that supports dynamic registration")

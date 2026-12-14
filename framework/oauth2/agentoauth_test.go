@@ -183,6 +183,38 @@ func TestPrepareAgentOAuthClient_UsesTheEnteredClient(t *testing.T) {
 	assert.Zero(t, as.registrations.Load())
 }
 
+// TestPrepareAgentOAuthClient_RegistersAtTheEnteredDocumentsEndpoint pins
+// that entered endpoints without a client register at the registration
+// endpoint the entered metadata document advertises when the document names
+// the entered token endpoint, and that a document for another token endpoint
+// lends none.
+func TestPrepareAgentOAuthClient_RegistersAtTheEnteredDocumentsEndpoint(t *testing.T) {
+	as := newAgentAuthServer(t)
+	p := newCachingProvider(t, newAgentOAuthStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
+
+	client, err := p.PrepareAgentOAuthClient(context.Background(), "github", AgentOAuthClientSpec{
+		MetadataURL:  as.URL + "/custom/metadata",
+		AuthorizeURL: as.URL + "/authorize",
+		TokenURL:     as.URL + "/token",
+		RedirectURI:  agentTestRedirect,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), as.registrations.Load())
+	assert.True(t, client.DynamicallyRegistered)
+	assert.Equal(t, "registered-1", client.GetResolvedClientID())
+	require.NotNil(t, client.RegistrationURL)
+	assert.Equal(t, as.URL+"/register", *client.RegistrationURL)
+
+	_, err = p.PrepareAgentOAuthClient(context.Background(), "gitlab", AgentOAuthClientSpec{
+		MetadataURL:  as.URL + "/custom/metadata",
+		AuthorizeURL: as.URL + "/authorize",
+		TokenURL:     as.URL + "/other-token",
+		RedirectURI:  agentTestRedirect,
+	})
+	assert.ErrorContains(t, err, "client_id is required")
+	assert.Equal(t, int32(1), as.registrations.Load(), "no registration at a document naming another token endpoint")
+}
+
 // TestPrepareAgentOAuthClient_RefusesAnotherRedirect pins that a client
 // registered while Bifrost was reached at one URL is not used to sign in at
 // another, which its authorization server would refuse.
