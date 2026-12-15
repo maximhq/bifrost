@@ -32,6 +32,11 @@ const behaviours = {
 	"upstream-503": () => ({ status: 503, headers: {}, body: errorBody("service unavailable", "server_error", "service_unavailable") }),
 	"upstream-429": () => ({ status: 429, headers: { "Retry-After": "7" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
 	"upstream-429-ms": () => ({ status: 429, headers: { "retry-after-ms": "2500" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
+	// A billing-service outage: 503 with type billing_service_error, which the gateway treats as the
+	// key's quota and rotates to another key. upstream-billing-503-msg says the same in its message only,
+	// under type server_error, so it stays an ordinary transient 503.
+	"upstream-billing-503": () => ({ status: 503, headers: {}, body: errorBody("Billing service temporarily unavailable. Please retry later.", "billing_service_error", null) }),
+	"upstream-billing-503-msg": () => ({ status: 503, headers: {}, body: errorBody("billing service temporarily unavailable", "server_error", "service_unavailable") }),
 	"upstream-ok": () => completionResponse("upstream-ok"),
 	"upstream-zero-cost": () => completionResponse("upstream-zero-cost", { cost: 0 }),
 };
