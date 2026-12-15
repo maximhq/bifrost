@@ -69,6 +69,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/vertex"
 	"github.com/maximhq/bifrost/core/providers/vllm"
 	"github.com/maximhq/bifrost/core/providers/wafer"
+	"github.com/maximhq/bifrost/core/providers/wally"
 	"github.com/maximhq/bifrost/core/providers/xai"
 	"github.com/maximhq/bifrost/core/relay"
 	schemas "github.com/maximhq/bifrost/core/schemas"
@@ -5232,6 +5233,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 		return deepseek.NewDeepSeekProvider(config, bifrost.logger)
 	case schemas.Wafer:
 		return wafer.NewWaferProvider(config, bifrost.logger)
+	case schemas.Wally:
+		return wally.NewWallyProvider(config, bifrost.logger)
 	case schemas.MiniMax:
 		return minimax.NewMiniMaxProvider(config, bifrost.logger)
 	case schemas.BytePlus:
