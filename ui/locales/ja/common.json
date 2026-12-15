@@ -377,6 +377,7 @@
 	},
 	"validation": {
 		"modeIsRequired": "モードは必須です",
+		"agentIdPClientIdInvalid": "クライアントIDは255文字以内で、空白や制御文字を含めることはできません",
 		"valueMustBeAPositiveWholeNumber": "正の整数である必要があります",
 		"mustBeAJsonObject": "JSON オブジェクトである必要があります",
 		"providerCannotBePatched": "provider はエントリを識別するため変更できません",

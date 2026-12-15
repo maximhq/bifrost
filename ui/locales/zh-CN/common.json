@@ -377,6 +377,7 @@
 	},
 	"validation": {
 		"modeIsRequired": "模式为必填项",
+		"agentIdPClientIdInvalid": "客户端 ID 最多 255 个字符，且不能包含空格或控制字符",
 		"valueMustBeAPositiveWholeNumber": "必须是正整数",
 		"mustBeAJsonObject": "必须是 JSON 对象",
 		"providerCannotBePatched": "provider 用于标识条目，不能修改",

@@ -45,6 +45,9 @@ export interface AgentLogSummary {
 	push_config_id?: string;
 	// The delegating agent's A2A task (its x-bf-agent-correlation-id): links a subagent operation to its caller.
 	caller_correlation_id?: string;
+	// The identity-provider client that called on the user's behalf, and the agent linked to it when the row was written.
+	calling_agent_client_id?: string;
+	calling_agent_name?: string;
 	delivery_id?: string;
 	attempt_id?: string;
 	event_sequence?: number;
@@ -94,6 +97,7 @@ export interface AgentLogFilters {
 	customer_id?: string[];
 	business_unit_id?: string[];
 	project_id?: string[];
+	calling_agent_client_id?: string[];
 	request_id?: string;
 	trace_id?: string;
 	task_id?: string;

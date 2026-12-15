@@ -176,3 +176,61 @@ test.describe("Agent Task conversation history", () => {
     });
   }
 });
+
+test.describe("Agent log calling agent", () => {
+  const callingAgentLog = {
+    ...root,
+    id: "calling-agent-log",
+    request_id: "request-calling-agent",
+    session_child_count: 0,
+    calling_agent_client_id: "0oa-research-client",
+    calling_agent_name: "research-agent",
+  };
+
+  test.beforeEach(async ({ page }) => {
+    await page.route("**/api/agents/history**", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname.endsWith("/stats")) {
+        return route.fulfill({ json: { total_entries: 1, success_count: 1, error_count: 0, success_rate: 100, average_latency: 0 } });
+      }
+      if (url.pathname.endsWith("/histogram")) return route.fulfill({ json: { buckets: [], bucket_size_seconds: 60 } });
+      if (url.pathname.endsWith("/filterdata")) {
+        const callingAgents = url.searchParams.get("dimensions") === "calling_agents";
+        return route.fulfill({ json: callingAgents ? { calling_agents: [{ id: "0oa-research-client", name: "research-agent" }] } : {} });
+      }
+      if (url.pathname.endsWith(`/history/${callingAgentLog.id}`)) return route.fulfill({ json: { ...callingAgentLog, events: [] } });
+      if (!url.pathname.endsWith("/history")) return route.continue();
+      return route.fulfill({
+        json: {
+          logs: [{ ...callingAgentLog, events: [] }],
+          pagination: { limit: 50, offset: 0, sort_by: "timestamp", order: "desc", total_count: 1, selected_offset: 0 },
+        },
+      });
+    });
+  });
+
+  test("shows the calling agent and its client ID in the log details", async ({ page }) => {
+    await page.goto(`/workspace/agent-logs?polling=false&period=30d&selected_log=${callingAgentLog.id}`);
+    const dialog = page.getByRole("dialog");
+    await dialog.getByText("More details", { exact: true }).click();
+    await expect(dialog.getByTestId("agent-logs-detail-calling-agent")).toContainText("research-agent");
+    await expect(dialog.getByText("0oa-research-client", { exact: true })).toBeVisible();
+  });
+
+  test("filters by calling agent through the client ID", async ({ page }) => {
+    await page.goto("/workspace/agent-logs?polling=false&period=30d");
+    const filterData = page.waitForRequest((request) => new URL(request.url()).pathname.endsWith("/filterdata"));
+    await page.getByTestId("agent-logs-filter-calling-agent").click();
+    expect(new URL((await filterData).url()).searchParams.get("dimensions")).toBe("calling_agents");
+    // The agent is listed by its name and found by its client ID.
+    await page.getByTestId("a2a-calling-agent-client-id-filter-search").fill("0oa-research");
+    await expect(page.getByTestId("a2a-calling-agent-client-id-filter-checkbox-0oa-research-client")).toBeVisible();
+    const filtered = page.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return url.pathname.endsWith("/history") && url.searchParams.getAll("calling_agent_client_id").includes("0oa-research-client");
+    });
+    await page.getByTestId("a2a-calling-agent-client-id-filter-checkbox-0oa-research-client").click();
+    await filtered;
+    await expect(page).toHaveURL(/calling_agent_client_id=0oa-research-client/);
+  });
+});

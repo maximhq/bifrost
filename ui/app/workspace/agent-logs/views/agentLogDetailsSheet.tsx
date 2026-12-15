@@ -1138,6 +1138,35 @@ export function AgentLogDetailView({
 										}
 									/>
 								))}
+								{displayLog.calling_agent_client_id && (
+									<>
+										<LogEntryDetailsView
+											className="w-full"
+											label={t("agentLogs.logSheet.callingAgent")}
+											testId="agent-logs-detail-calling-agent"
+											value={
+												displayLog.calling_agent_name ? (
+													<span className="font-mono">{displayLog.calling_agent_name}</span>
+												) : (
+													<span className="text-muted-foreground text-xs">{t("agentLogs.logSheet.callingAgentNotLinked")}</span>
+												)
+											}
+										/>
+										<LogEntryDetailsView
+											className="w-full"
+											label={t("agentLogs.logSheet.callingAgentClientId")}
+											value={
+												<InteractiveValue
+													value={displayLog.calling_agent_client_id}
+													label={t("agentLogs.logSheet.callingAgentClientId")}
+													filter={{ calling_agent_client_id: [displayLog.calling_agent_client_id] }}
+													onFilter={onFilter}
+													className="font-mono text-xs"
+												/>
+											}
+										/>
+									</>
+								)}
 							</div>
 						</div>
 						{diagnosticSections
