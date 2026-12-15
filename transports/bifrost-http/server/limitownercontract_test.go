@@ -130,13 +130,17 @@ type limitOwnerRow struct {
 // limitOwnerRows lists every owner kind whose routes switch the calendar.
 func limitOwnerRows() []limitOwnerRow {
 	ctx := context.Background()
-	limitsOf := func(budgets []configstoreTables.TableBudget, rateLimitID *string) ([]string, []string) {
+	// limitsOf lists a holder's budgets and rate limits: its token limit and its request limits.
+	limitsOf := func(budgets []configstoreTables.TableBudget, rateLimitID *string, requestLimits []configstoreTables.TableRateLimit) ([]string, []string) {
 		var budgetIDs, rateLimitIDs []string
 		for _, b := range budgets {
 			budgetIDs = append(budgetIDs, b.ID)
 		}
 		if rateLimitID != nil {
 			rateLimitIDs = append(rateLimitIDs, *rateLimitID)
+		}
+		for _, rl := range requestLimits {
+			rateLimitIDs = append(rateLimitIDs, rl.ID)
 		}
 		return budgetIDs, rateLimitIDs
 	}
@@ -159,7 +163,7 @@ func limitOwnerRows() []limitOwnerRow {
 					limits: func(t *testing.T) ([]string, []string) {
 						var budgetIDs, rateLimitIDs []string
 						for _, mc := range tiers(t) {
-							b, rl := limitsOf(mc.Budgets, mc.RateLimitID)
+							b, rl := limitsOf(mc.Budgets, mc.RateLimitID, mc.RequestLimits)
 							budgetIDs, rateLimitIDs = append(budgetIDs, b...), append(rateLimitIDs, rl...)
 						}
 						return budgetIDs, rateLimitIDs
@@ -195,7 +199,7 @@ func limitOwnerRows() []limitOwnerRow {
 					path: "/api/governance/teams/" + id,
 					limits: func(t *testing.T) ([]string, []string) {
 						team := read(t)
-						return limitsOf(team.Budgets, team.RateLimitID)
+						return limitsOf(team.Budgets, team.RateLimitID, team.RequestLimits)
 					},
 					flags: func(t *testing.T) map[string]bool { return map[string]bool{"team": read(t).CalendarAligned} },
 				}
@@ -216,7 +220,7 @@ func limitOwnerRows() []limitOwnerRow {
 					path: "/api/governance/customers/" + id,
 					limits: func(t *testing.T) ([]string, []string) {
 						customer := read(t)
-						return limitsOf(customer.Budgets, customer.RateLimitID)
+						return limitsOf(customer.Budgets, customer.RateLimitID, customer.RequestLimits)
 					},
 					flags: func(t *testing.T) map[string]bool { return map[string]bool{"customer": read(t).CalendarAligned} },
 				}
@@ -235,8 +239,11 @@ func limitOwnerRows() []limitOwnerRow {
 					return mc
 				}
 				return limitOwner{
-					path:   "/api/governance/providers/openai",
-					limits: func(t *testing.T) ([]string, []string) { mc := read(t); return limitsOf(mc.Budgets, mc.RateLimitID) },
+					path: "/api/governance/providers/openai",
+					limits: func(t *testing.T) ([]string, []string) {
+						mc := read(t)
+						return limitsOf(mc.Budgets, mc.RateLimitID, mc.RequestLimits)
+					},
 					flags: func(t *testing.T) map[string]bool {
 						return map[string]bool{"provider governance": read(t).CalendarAligned}
 					},
@@ -304,8 +311,13 @@ func requireWindowsAdopted(t *testing.T, server *BifrostHTTPServer, gs *governan
 		live := gs.LoadRateLimit(ctx, id)
 		require.Equal(t, int64(17), live.TokenCurrentUsage, "rate limit %s keeps its token usage", id)
 		require.Equal(t, int64(19), live.RequestCurrentUsage, "rate limit %s keeps its request usage", id)
-		require.True(t, live.TokenLastReset.Equal(lastReset), "rate limit %s token window starts at %s, not %s", id, lastReset, live.TokenLastReset)
-		require.True(t, live.RequestLastReset.Equal(lastReset), "rate limit %s request window starts at %s, not %s", id, lastReset, live.RequestLastReset)
+		// A token limit and a request limit each have one window.
+		if live.TokenResetDuration != nil {
+			require.True(t, live.TokenLastReset.Equal(lastReset), "rate limit %s token window starts at %s, not %s", id, lastReset, live.TokenLastReset)
+		}
+		if live.RequestResetDuration != nil {
+			require.True(t, live.RequestLastReset.Equal(lastReset), "rate limit %s request window starts at %s, not %s", id, lastReset, live.RequestLastReset)
+		}
 		require.Zero(t, live.TokenUsageResetEpoch, "rate limit %s: no reset happened", id)
 		require.Zero(t, live.RequestUsageResetEpoch, "rate limit %s: no reset happened", id)
 	}
@@ -500,7 +512,8 @@ type responseRow struct {
 	// response and what memory held for the limits the seeding counted usage on, which the write
 	// must keep.
 	write func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore, r *router.Router) (status int, body string, counted heldUsage)
-	// budgets and rateLimits are how many of each the response shows.
+	// budgets and rateLimits are how many of each the response shows; a holder's token limit and each
+	// of its request limits count as rate limits.
 	budgets, rateLimits int
 }
 
@@ -543,7 +556,7 @@ func responseRows() []responseRow {
 				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/virtual-keys", contractKeyBody)
 				return status, body, heldUsage{}
 			},
-			budgets: 3, rateLimits: 3,
+			budgets: 3, rateLimits: 6,
 		},
 		{
 			name: "virtual key update",
@@ -553,7 +566,7 @@ func responseRows() []responseRow {
 				status, body := callGovernanceRoute(r, fasthttp.MethodPut, "/api/governance/virtual-keys/"+createdID(t, answer, "virtual_key"), `{"name":"app renamed",`+raised+`}`)
 				return status, body, counted
 			},
-			budgets: 3, rateLimits: 3,
+			budgets: 3, rateLimits: 6,
 		},
 		{
 			name: "virtual key rotate",
@@ -563,7 +576,7 @@ func responseRows() []responseRow {
 				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/virtual-keys/"+createdID(t, answer, "virtual_key")+"/rotate", ``)
 				return status, body, counted
 			},
-			budgets: 3, rateLimits: 3,
+			budgets: 3, rateLimits: 6,
 		},
 		{
 			name: "virtual key bulk rotate",
@@ -573,7 +586,7 @@ func responseRows() []responseRow {
 				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/virtual-keys/rotate", `{"ids":["`+createdID(t, answer, "virtual_key")+`"]}`)
 				return status, body, counted
 			},
-			budgets: 3, rateLimits: 3,
+			budgets: 3, rateLimits: 6,
 		},
 		{
 			name: "virtual key budget override",
@@ -623,7 +636,7 @@ func responseRows() []responseRow {
 				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/teams", teamBody)
 				return status, body, heldUsage{}
 			},
-			budgets: 1, rateLimits: 1,
+			budgets: 1, rateLimits: 2,
 		},
 		{
 			name: "team update",
@@ -632,7 +645,7 @@ func responseRows() []responseRow {
 				status, body := callGovernanceRoute(r, fasthttp.MethodPut, "/api/governance/teams/"+createdID(t, answer, "team"), `{"name":"Platform renamed",`+raised+`}`)
 				return status, body, counted
 			},
-			budgets: 1, rateLimits: 1,
+			budgets: 1, rateLimits: 2,
 		},
 		{
 			name: "customer create",
@@ -640,7 +653,7 @@ func responseRows() []responseRow {
 				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/customers", customerBody)
 				return status, body, heldUsage{}
 			},
-			budgets: 1, rateLimits: 1,
+			budgets: 1, rateLimits: 2,
 		},
 		{
 			name: "customer update",
@@ -649,7 +662,7 @@ func responseRows() []responseRow {
 				status, body := callGovernanceRoute(r, fasthttp.MethodPut, "/api/governance/customers/"+createdID(t, answer, "customer"), `{"name":"Acme renamed",`+raised+`}`)
 				return status, body, counted
 			},
-			budgets: 1, rateLimits: 1,
+			budgets: 1, rateLimits: 2,
 		},
 		{
 			name: "model config create",
@@ -657,7 +670,7 @@ func responseRows() []responseRow {
 				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/model-configs", modelBody)
 				return status, body, heldUsage{}
 			},
-			budgets: 1, rateLimits: 1,
+			budgets: 1, rateLimits: 2,
 		},
 		{
 			name: "model config update",
@@ -666,7 +679,7 @@ func responseRows() []responseRow {
 				status, body := callGovernanceRoute(r, fasthttp.MethodPut, "/api/governance/model-configs/"+createdID(t, answer, "model_config"), `{"model_name":"gpt-4o",`+raised+`}`)
 				return status, body, counted
 			},
-			budgets: 1, rateLimits: 1,
+			budgets: 1, rateLimits: 2,
 		},
 		{
 			name: "provider governance update",
@@ -676,7 +689,7 @@ func responseRows() []responseRow {
 				status, body := callGovernanceRoute(r, fasthttp.MethodPut, "/api/governance/providers/openai", `{`+raised+`}`)
 				return status, body, counted
 			},
-			budgets: 1, rateLimits: 1,
+			budgets: 1, rateLimits: 2,
 		},
 	}
 }
