@@ -999,6 +999,9 @@ func TestGetDashboard(t *testing.T) {
 				if response.Overview.Models == nil || response.ModelRankings.Histogram == nil {
 					t.Fatal("expected shared model histogram to populate both sections")
 				}
+				if response.DimensionRankings["metadata_user"] == nil || response.DimensionRankings["user"] == nil {
+					t.Fatal("expected both metadata and governance user rankings")
+				}
 				if len(response.DimensionRankings) != len(dashboardRankingDimensions) {
 					t.Fatalf("expected %d dimension rankings, got %d", len(dashboardRankingDimensions), len(response.DimensionRankings))
 				}

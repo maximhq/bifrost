@@ -379235,6 +379235,157 @@
           }
         }
       ]
+    },
+    {
+      "name": "496. Metadata user rankings (#11080 / PR #11231)",
+      "description": "GET /api/logs/rankings/by-dimension accepts dimension=metadata_user and GET /api/logs/dashboard returns dimension_rankings.metadata_user, ranking requests by the string a caller sends in x-bf-dim-user (stored as metadata.user). The first case sends one cheap openai/gpt-4o-mini chat completion (max_tokens 8) with a label and a session id unique to the run, polls the rankings until the label appears, and pins its name and request count, that the governance user dimension does not list it, and that the dashboard scoped to the session returns exactly that label under metadata_user and not under user. Red before the change: the rankings endpoint answers 400 for an unknown dimension and the dashboard has no metadata_user key. The second case pins that the 400 for an unknown dimension lists metadata_user among the valid values. Numbers, empty strings and missing labels are excluded on every log store backend; those rows are covered by TestJSONFieldDimensionRankings in framework/logstore.",
+      "item": [
+        {
+          "name": "openai gpt-4o-mini metadata user: x-bf-dim-user is ranked by dimension=metadata_user and on the dashboard - #11080",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var run = Date.now() + '-' + Math.random().toString(36).slice(2, 8);",
+                  "pm.variables.set('metadata_user_label', 'harness-metadata-user-' + run);",
+                  "pm.variables.set('metadata_user_session', 'harness-metadata-user-session-' + run);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('openai gpt-4o-mini metadata user: chat completion succeeded', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200); });",
+                  "var BASE = pm.variables.replaceIn('{{baseUrl}}');",
+                  "var LABEL = pm.variables.get('metadata_user_label');",
+                  "var SESSION = pm.variables.get('metadata_user_session');",
+                  "function getJSON(path, cb) {",
+                  "  pm.sendRequest({ url: BASE + path, method: 'GET' }, function (err, res) {",
+                  "    var j = null; if (!err && res && res.code === 200) { try { j = res.json(); } catch (e) { j = null; } }",
+                  "    cb(err, res, j);",
+                  "  });",
+                  "}",
+                  "function describe(err, res) { return err ? String(err) : (res ? res.code + ' ' + res.text() : 'no response'); }",
+                  "function rowFor(rows, id) { return (rows || []).filter(function (r) { return r.id === id; })[0]; }",
+                  "// The log row is written by the batching writer, so poll the rankings until the label shows up.",
+                  "var tries = 0;",
+                  "(function poll() {",
+                  "  getJSON('/api/logs/rankings/by-dimension?dimension=metadata_user&period=1h&all=true', function (err, res, j) {",
+                  "    var row = rowFor(j && j.rankings, LABEL);",
+                  "    if (!row && res && res.code === 200 && tries++ < 15) { return setTimeout(poll, 1000); }",
+                  "    pm.test('metadata user rankings: dimension=metadata_user ranks the x-bf-dim-user label', function () {",
+                  "      pm.expect(res && res.code, 'rankings failed: ' + describe(err, res)).to.eql(200);",
+                  "      pm.expect(row, 'no row for ' + LABEL + ': ' + describe(err, res)).to.be.an('object');",
+                  "      pm.expect(row.name, JSON.stringify(row)).to.eql(LABEL);",
+                  "      pm.expect(row.total_requests, JSON.stringify(row)).to.eql(1);",
+                  "      pm.expect(row.total_tokens, JSON.stringify(row)).to.be.above(0);",
+                  "    });",
+                  "    getJSON('/api/logs/rankings/by-dimension?dimension=user&period=1h&all=true', function (uerr, ures, uj) {",
+                  "      pm.test('metadata user rankings: the governance user dimension does not list the label', function () {",
+                  "        pm.expect(ures && ures.code, 'user rankings failed: ' + describe(uerr, ures)).to.eql(200);",
+                  "        pm.expect(rowFor(uj && uj.rankings, LABEL), describe(uerr, ures)).to.be.undefined;",
+                  "      });",
+                  "      getJSON('/api/logs/dashboard?period=1h&session_id=' + encodeURIComponent(SESSION), function (derr, dres, dj) {",
+                  "        var dims = (dj && dj.dimension_rankings) || {};",
+                  "        pm.test('metadata user rankings: the dashboard returns dimension_rankings.metadata_user for the request', function () {",
+                  "          pm.expect(dres && dres.code, 'dashboard failed: ' + describe(derr, dres)).to.eql(200);",
+                  "          var rows = (dims.metadata_user && dims.metadata_user.rankings) || [];",
+                  "          pm.expect(rows.map(function (r) { return r.id; }), describe(derr, dres)).to.eql([LABEL]);",
+                  "          pm.expect(rows[0].total_requests, JSON.stringify(rows[0])).to.eql(1);",
+                  "        });",
+                  "        pm.test('metadata user rankings: the dashboard keeps the label out of the governance user rankings', function () {",
+                  "          pm.expect(rowFor(dims.user && dims.user.rankings, LABEL), describe(derr, dres)).to.be.undefined;",
+                  "        });",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "})();"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-dim-user",
+                "value": "{{metadata_user_label}}"
+              },
+              {
+                "key": "x-bf-session-id",
+                "value": "{{metadata_user_session}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}],\"max_tokens\":8}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai gpt-4o-mini metadata user: an unknown dimension lists metadata_user [EXPECT-400] - #11080",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('an unknown dimension is a 400', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(400); });",
+                  "pm.test('the error lists metadata_user among the valid values', function () {",
+                  "  pm.expect(pm.response.text()).to.include('Invalid dimension: metadata_users');",
+                  "  pm.expect(pm.response.text()).to.include('user, metadata_user, virtual_key');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/logs/rankings/by-dimension?dimension=metadata_users&period=1h",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "rankings",
+                "by-dimension"
+              ],
+              "query": [
+                {
+                  "key": "dimension",
+                  "value": "metadata_users"
+                },
+                {
+                  "key": "period",
+                  "value": "1h"
+                }
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

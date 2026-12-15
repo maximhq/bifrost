@@ -2875,13 +2875,15 @@ logs-rankings-by-dimension:
         | `Dashboard:View` | RBAC role or API key scope |
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
-    summary: Get rankings by governance dimension
+    summary: Get rankings by dimension
     description: |
-      Returns the entities of one governance dimension ranked by spend, tokens
-      and request volume, with trend percentages versus the previous comparable
-      period. Requests carrying no value for the dimension are reported under an
-      `Unassigned` entry rather than dropped, so the rows reconcile with real
-      traffic.
+      Returns usage and trends by dimension. Use `user` for governance users
+      or `metadata_user` for the label in `metadata.user`. The latter skips
+      missing, empty and non-string values. The label comes from the request's
+      logging headers (`x-bf-lh-user` or a configured logging header, which
+      take precedence over `x-bf-dim-user`), unless the virtual key's metadata
+      sets `user`, which overrides them. Labels sent by the caller are
+      self-reported and do not establish identity.
 
       Note that the accepted `dimension` values differ from the ones the
       `/by-dimension` histogram endpoints take: rankings use `project` where the
@@ -2892,7 +2894,7 @@ logs-rankings-by-dimension:
       - name: dimension
         in: query
         required: true
-        description: The governance dimension to rank by.
+        description: The dimension to rank by.
         schema:
           $ref: "../../schemas/management/logging.yaml#/RankingDimension"
       - $ref: "#/_histogram-parameters/providers"
@@ -3035,7 +3037,7 @@ logs-dashboard:
     description: |
       Returns every metric shown on the workspace dashboard in a single
       response: overview totals and histograms, provider usage, model rankings,
-      dimension rankings (team, user, virtual key, customer, business unit), and
+      dimension rankings (including governance and metadata users), and
       MCP usage. Intended for external integrations that want the full dashboard
       in one call rather than orchestrating the individual endpoints.
 

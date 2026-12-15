@@ -46,6 +46,7 @@ import (
 // a breakdown of errors already filters to status=error, so a bucketed
 // "99% Unassigned" row would only be noise.
 const (
+	RankingDimensionMetadataUser    RankingDimension = "metadata_user"
 	RankingDimensionErrorType       RankingDimension = "error_type"
 	RankingDimensionErrorCode       RankingDimension = "error_code"
 	RankingDimensionFailReason      RankingDimension = "fail_reason"
@@ -98,6 +99,7 @@ type jsonFieldDimensionShape struct {
 var failedLogStatuses = []string{"error", "cancelled"}
 
 var jsonFieldDimensions = map[RankingDimension]jsonFieldDimensionShape{
+	RankingDimensionMetadataUser:    {column: "metadata", field: "user"},
 	RankingDimensionErrorType:       {column: "error_details", nestedUnder: "error", field: "type", failedOnly: true},
 	RankingDimensionErrorCode:       {column: "error_details", nestedUnder: "error", field: "code", failedOnly: true},
 	RankingDimensionFailReason:      {column: "attempt_trail", field: "fail_reason", fannedOut: true},
@@ -124,6 +126,10 @@ func jsonFieldDimensionSource(dialect string, dimension RankingDimension) (dimen
 		}
 		return dimensionReadSource{IDExpr: expr, NameCol: expr}, true
 	}
+	if !shape.fannedOut && shape.nestedUnder == "" {
+		expr, ok := jsonTopLevelStringExpr(dialect, shape.column, shape.field)
+		return dimensionReadSource{IDExpr: expr, NameCol: expr}, ok
+	}
 	if !shape.fannedOut {
 		expr, ok := jsonObjectFieldExpr(dialect, shape.column, shape.nestedUnder, shape.field)
 		if !ok {
@@ -139,6 +145,22 @@ func jsonFieldDimensionSource(dialect string, dimension RankingDimension) (dimen
 		return dimensionReadSource{}, false
 	}
 	return dimensionReadSource{FromSQL: from, IDExpr: "dim_id", NameCol: "dim_id", FannedOut: true}, true
+}
+
+// jsonTopLevelStringExpr accepts only string labels, keeping numbers and
+// structured metadata distinct from caller-provided names on every backend.
+func jsonTopLevelStringExpr(dialect, column, field string) (string, bool) {
+	switch dialect {
+	case "postgres":
+		return fmt.Sprintf(`(CASE WHEN %[1]s IS JSON OBJECT THEN CASE WHEN json_typeof(%[1]s::json -> '%[2]s') = 'string' THEN %[1]s::json ->> '%[2]s' END END)`, column, field), true
+	case "sqlite":
+		return fmt.Sprintf(`(CASE WHEN json_valid(%[1]s) THEN CASE WHEN json_type(%[1]s, '$.%[2]s') = 'text' THEN json_extract(%[1]s, '$.%[2]s') END END)`, column, field), true
+	case "clickhouse":
+		// JSONType gates the extraction because some ClickHouse versions return
+		// a number's text from JSONExtractString instead of ''.
+		return fmt.Sprintf(`if(isValidJSON(ifNull(%[1]s, '')) AND JSONType(ifNull(%[1]s, ''), '%[2]s') = 'String', JSONExtractString(ifNull(%[1]s, ''), '%[2]s'), '')`, column, field), true
+	}
+	return "", false
 }
 
 // jsonObjectFieldExpr returns a SQL expression yielding one field nested one
