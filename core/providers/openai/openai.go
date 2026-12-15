@@ -1949,6 +1949,14 @@ func HandleOpenAIChatCompletionStreaming(
 						providerUtils.WaitForStreamUsage(ctx) && trailingUsageSeen {
 						break
 					}
+					// A prompt_progress frame carries no choices by design (the llama.cpp/vLLM
+					// convention: an empty choices array beside the top-level prompt_progress
+					// object). Forward those untouched so a prefill bar renders live through
+					// the gateway; they are not answer-bearing and skip the delta machinery
+					// below. Every other choiceless frame (a usage-only tail) stays skipped.
+					if response.PromptProgress != nil {
+						providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, &response, nil, nil, nil, nil), responseChan, postHookSpanFinalizer)
+					}
 					continue
 				}
 
