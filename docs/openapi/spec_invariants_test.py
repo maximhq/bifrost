@@ -259,11 +259,13 @@ def test_force_sync_pricing_errors():
         assert "failed to force pricing sync" in post["description"], filename
 
 
-def test_force_sync_pricing_audit_scope():
-    """Both editions must distinguish request-scoped changes from Enterprise audit logs."""
+def test_force_sync_pricing_edition_scope():
+    """Describe peer notifications and audit logging by edition in both bundles."""
     description = load(PATHS_DIR / "config.yaml")["force-sync-pricing"]["post"]["description"]
     text = " ".join(description.lower().split())
-    for term in ("bifrost oss", "request context", "bifrost enterprise", "audit log", "pricing.synced", "pricing.partially_synced"):
+    assert "bifrost oss does not notify peers" in text, "OSS force-sync must not imply peer notifications"
+    assert "bifrost enterprise notifies peers" in text, "identify Enterprise as the sender of peer notifications"
+    for term in ("request context", "audit log", "pricing.synced", "pricing.partially_synced"):
         assert term in text, f"missing {term!r} in pricing sync description"
     for filename in ("openapi.json", "openapi-oss.json"):
         bundle = json.loads((HERE / filename).read_text(encoding="utf-8"))
@@ -1500,7 +1502,7 @@ check("vertex aws_workload_identity matches config.schema.json", test_vertex_aws
 check("vk_rotation_cooldown bounds match config.schema.json", test_vk_rotation_cooldown_bounds_match_config_schema)
 check("pricing_sync_interval bounds agree across config, Helm and OpenAPI", test_pricing_sync_interval_bounds)
 check("pricing force-sync distinguishes feed failures from saved writes that failed to reload", test_force_sync_pricing_errors)
-check("pricing force-sync distinguishes OSS request changes from Enterprise audit logs", test_force_sync_pricing_audit_scope)
+check("pricing force-sync describes peer notifications and audit logging by edition", test_force_sync_pricing_edition_scope)
 check("bulk rotate ids schema rejects empty arrays", test_bulk_rotate_ids_requires_min_items)
 check("virtual key request contract uses budgets and provider-scoped key_ids", test_virtual_key_request_contract_is_current)
 check("virtual key metadata contract: nullable update, reserved keys, no templated filter param", test_virtual_key_metadata_contract)

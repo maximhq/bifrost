@@ -225,8 +225,11 @@ force-sync-pricing:
       Syncs pricing and model parameters immediately, even when pricing_sync_interval is 0.
       A manual sync leaves automatic sync disabled if it was off.
       If either feed fails to sync, the request returns HTTP 500.
-      Bifrost retains committed writes and notifies peers even when the rows are identical.
-      If neither feed commits a write, Bifrost sends no peer notification.
+      Bifrost keeps any committed rows even if the request fails.
+
+      Bifrost OSS does not notify peers. Other nodes must reload independently, even if they share the database.
+      In a cluster, Bifrost Enterprise notifies peers once to reload both feeds if either feed
+      commits rows, even if the values are unchanged. If neither feed writes rows, it sends no notification.
 
       Bifrost OSS keeps audit changes only in the request context.
       With audit logging enabled, Bifrost Enterprise records `pricing.synced` after a full sync.

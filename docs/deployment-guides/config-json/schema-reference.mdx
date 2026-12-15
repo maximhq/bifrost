@@ -435,7 +435,10 @@ When `error.code` is `saved_not_applied`, Bifrost saved the prices but one of tw
 - **Reloading base prices.** Bifrost retries the database read without repeating the write. If the retries fail, the gateway may still serve the previous prices.
 - **Refreshing pricing overrides.** The new base prices are already in memory. The gateway may still apply the previous overrides to them.
 
-Bifrost keeps any committed writes and notifies peers to reload them, even if the rows are identical to those already stored. If neither feed commits a write, Bifrost sends no peer notification.
+Bifrost keeps any committed rows even if the request fails. What other nodes see depends on the edition.
+
+- **Bifrost OSS** does not notify peers. Other nodes keep their in-memory data until they reload independently, even if they share the database.
+- **Bifrost Enterprise** notifies peers in the cluster once to reload both datasheets if either feed commits rows, even if the values are unchanged. If neither feed writes rows, it sends no notification.
 
 Bifrost OSS keeps audit changes only in the request context. In Bifrost Enterprise with [audit logging](/enterprise/audit-logs) enabled, a successful manual sync records `pricing.synced`. If the request fails after a write, `pricing.partially_synced` uses the `pricing_updated` and `model_parameters_updated` flags to show which feeds committed rows. A request that writes no rows produces neither pricing event.
 
