@@ -25,7 +25,8 @@ import {
 import { useGetModelRoutersQuery } from "@/lib/store/apis/governanceApi";
 import type { LogFilters } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
-import { metadataFilterValueCount, normalizeMetadataFilters, toggleMetadataFilterValue } from "@/lib/utils/metadataFilters";
+import { countActiveLogFilters } from "@/lib/utils/logFilterCount";
+import { normalizeMetadataFilters, toggleMetadataFilterValue } from "@/lib/utils/metadataFilters";
 import { getRangeForPeriod } from "@/lib/utils/timeRange";
 import "@enterprise/lib/registrations/logs";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
@@ -69,15 +70,7 @@ export function LogsFilterSidebar({ filters, onFiltersChange }: LogsSidebarProps
 		});
 	}, []);
 
-	const activeFilterCount = useMemo(() => {
-		const excludedKeys = ["start_time", "end_time", "content_search", "request_id", "metadata_filters", "period", "polling"];
-		let count = Object.entries(filters).reduce((c, [key, value]) => {
-			if (excludedKeys.includes(key)) return c;
-			if (Array.isArray(value)) return c + value.length;
-			return c + (value ? 1 : 0);
-		}, 0);
-		return count + metadataFilterValueCount(filters.metadata_filters);
-	}, [filters]);
+	const activeFilterCount = useMemo(() => countActiveLogFilters(filters), [filters]);
 
 	const handleReset = useCallback(() => {
 		onFiltersChange({
