@@ -2449,6 +2449,10 @@
 			"noDescription": "No description",
 			"migrated": "Migrated",
 			"migratedHint": "Created from your routing rules during the upgrade to v3.0.",
+			"migrationNotice": {
+				"title": "Your routing rules have moved to routers",
+				"description": "Routing rules are now conditional routers. Routing rules with a complexity tier condition are now classifier routers. Each migrated router keeps its rule's priority."
+			},
 			"deleted": "Router deleted",
 			"deleteTitle": "Delete {{name}}?",
 			"deleteDescription": "The router stops taking requests and is deleted with its models and routing. This cannot be undone.",
@@ -2530,16 +2534,14 @@
 					"scopeEntity": "{{scope}}: {{name}}"
 				},
 				"status": {
-					"offTitle": "This router is off",
-					"offDetail": "Turn it on to start taking the requests its routing matches.",
-					"onTitle": "This router is on",
+					"offTitle": "This router is disabled",
+					"offDetail": "It takes no requests while disabled.",
+					"onTitle": "This router is enabled",
 					"noTrafficTitle": "No traffic routed here",
 					"noTrafficDetail": "No request matched this router's routing in this period.",
 					"servingTitle": "Taking requests",
 					"servingDetail": "Requests that match its routing are classified and sent to their tier's model.",
-					"conditionalServingDetail": "Requests that match its routing are sent to its targets by weight.",
-					"viewRequests": "View requests",
-					"turnOn": "Turn on"
+					"conditionalServingDetail": "Requests that match its routing are sent to its targets by weight."
 				}
 			},
 			"models": {

@@ -635,8 +635,11 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_agent_push_config_secret_storage_column"}, run: migrationAddAgentPushConfigSecretStorageColumn},
 	{IDs: []string{safeguardsClassifierMigrationID}, run: migrateSafeguardsClassifierColumns},
 	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
+	{IDs: []string{"keep_virtual_key_metric_labels"}, run: migrationKeepVirtualKeyMetricLabels},
+	{IDs: []string{"keep_virtual_key_otel_metric_labels"}, run: migrationKeepVirtualKeyOtelMetricLabels},
 	{IDs: []string{"add_model_router_modes"}, run: migrationAddModelRouterModes},
 	{IDs: []string{"add_model_router_meta_column"}, run: migrationAddModelRouterMetaColumn},
+	{IDs: []string{"add_disable_bifrost_user_agent_column"}, run: migrationAddDisableBifrostUserAgentColumn},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 
@@ -16991,6 +16994,35 @@ func migrationAddRawRequestResponseModeColumn(ctx context.Context, db *gorm.DB, 
 	return nil
 }
 
+// migrationAddDisableBifrostUserAgentColumn adds the disable_bifrost_user_agent column to config_client.
+// It defaults to false, so an existing row keeps sending the Bifrost User-Agent after an upgrade.
+func migrationAddDisableBifrostUserAgentColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_disable_bifrost_user_agent_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "disable_bifrost_user_agent"); err != nil {
+				return fmt.Errorf("failed to add disable_bifrost_user_agent column: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			// Reversible: without the column the User-Agent is back on, the default.
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableClientConfig{}, "disable_bifrost_user_agent")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("failed to run migration %s: %w", migrationName, err)
+	}
+	return nil
+}
+
 // migrationAdd100kTokenPricingColumns adds the rates for prompts above 100k
 // tokens (Claude Haiku 5.5). Nullable so models without them keep base rates.
 func migrationAdd100kTokenPricingColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
@@ -19090,4 +19122,161 @@ func migrationRoutingRulesToModelRouters(ctx context.Context, db *gorm.DB, logge
 		return fmt.Errorf("error running %s migration: %w", migrationName, err)
 	}
 	return nil
+}
+
+// virtualKeyLabelsMigrationHash marks a telemetry plugin row this migration created. It is not a
+// config.json hash, so a config.json entry for the plugin still takes precedence over the row.
+const virtualKeyLabelsMigrationHash = "keep_virtual_key_metric_labels"
+
+// migrationKeepVirtualKeyMetricLabels turns virtual_key_labels_enabled on in the telemetry
+// plugin's stored config when the database already holds virtual keys, so their metrics keep
+// the virtual_key_id and virtual_key_name labels. A stored value is left as it is, and a
+// database without virtual keys gets the default, which is off.
+func migrationKeepVirtualKeyMetricLabels(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	const migrationName = "keep_virtual_key_metric_labels"
+	const pluginName, field = "telemetry", "virtual_key_labels_enabled"
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if held, err := holdsVirtualKeys(tx); err != nil || !held {
+				return err
+			}
+			found, err := rewritePluginConfig(tx, pluginName, func(config map[string]any) bool {
+				if _, set := config[field]; set {
+					return false
+				}
+				config[field] = true
+				return true
+			})
+			if err != nil || found {
+				return err
+			}
+			configJSON, status, err := encodePluginConfig(map[string]any{field: true})
+			if err != nil {
+				return fmt.Errorf("failed to encode the telemetry plugin config: %w", err)
+			}
+			now := time.Now().UTC()
+			return tx.Table("config_plugins").Create(map[string]any{
+				"name": pluginName, "enabled": true, "config_json": configJSON, "encryption_status": status,
+				"config_hash": virtualKeyLabelsMigrationHash, "version": 1, "is_custom": false,
+				"created_at": now, "updated_at": now,
+			}).Error
+		},
+		// The stored value is an explicit setting from here on, so there is nothing to undo.
+		Rollback: func(tx *gorm.DB) error { return nil },
+	})
+}
+
+// migrationKeepVirtualKeyOtelMetricLabels turns virtual_key_labels_enabled on in every stored
+// profile of the otel plugin when the database already holds virtual keys, so their metrics keep
+// the virtual_key_id and virtual_key_name labels. A profile that stores a value keeps it, and
+// profiles created later get the default, which is off.
+func migrationKeepVirtualKeyOtelMetricLabels(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	const migrationName = "keep_virtual_key_otel_metric_labels"
+	const field = "virtual_key_labels_enabled"
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if held, err := holdsVirtualKeys(tx); err != nil || !held {
+				return err
+			}
+			_, err := rewritePluginConfig(tx, "otel", func(config map[string]any) bool {
+				// A config without a profiles list is itself the one profile.
+				profiles := []any{config}
+				if list, ok := config["profiles"].([]any); ok {
+					profiles = list
+				} else if len(config) == 0 {
+					return false
+				}
+				changed := false
+				for _, entry := range profiles {
+					profile, ok := entry.(map[string]any)
+					if !ok {
+						continue
+					}
+					if _, set := profile[field]; !set {
+						profile[field] = true
+						changed = true
+					}
+				}
+				return changed
+			})
+			return err
+		},
+		// The stored value is an explicit setting from here on, so there is nothing to undo.
+		Rollback: func(tx *gorm.DB) error { return nil },
+	})
+}
+
+// holdsVirtualKeys reports whether the database has at least one virtual key.
+func holdsVirtualKeys(tx *gorm.DB) (bool, error) {
+	if !tx.Migrator().HasTable(&tables.TableVirtualKey{}) || !tx.Migrator().HasTable(&tables.TablePlugin{}) {
+		return false, nil
+	}
+	// One row is enough to know; a count would scan every virtual key.
+	var keyIDs []string
+	if err := tx.Model(&tables.TableVirtualKey{}).Limit(1).Pluck("id", &keyIDs).Error; err != nil {
+		return false, fmt.Errorf("failed to look for virtual keys: %w", err)
+	}
+	return len(keyIDs) > 0, nil
+}
+
+// encodePluginConfig returns config as a plugin row stores it, with its encryption status.
+func encodePluginConfig(config map[string]any) (string, string, error) {
+	data, err := json.Marshal(config)
+	if err != nil {
+		return "", "", err
+	}
+	if !encrypt.IsEnabled() {
+		return string(data), tables.EncryptionStatusPlainText, nil
+	}
+	encrypted, err := encrypt.Encrypt(string(data))
+	return encrypted, tables.EncryptionStatusEncrypted, err
+}
+
+// rewritePluginConfig passes the stored config of the named plugin to change and saves it when
+// change reports true. It reports whether the plugin has a row.
+func rewritePluginConfig(tx *gorm.DB, pluginName string, change func(config map[string]any) bool) (bool, error) {
+	var rows []struct {
+		ID               uint
+		ConfigJSON       string
+		EncryptionStatus string
+	}
+	if err := tx.Table("config_plugins").Select("id, config_json, encryption_status").Where("name = ?", pluginName).Scan(&rows).Error; err != nil {
+		return false, fmt.Errorf("failed to read the %s plugin config: %w", pluginName, err)
+	}
+	if len(rows) == 0 {
+		return false, nil
+	}
+	row := rows[0]
+	if row.EncryptionStatus == tables.EncryptionStatusEncrypted && row.ConfigJSON != "" {
+		if !encrypt.IsEnabled() {
+			return true, fmt.Errorf("encryption must be enabled before migrating the encrypted %s plugin config", pluginName)
+		}
+		decrypted, err := encrypt.Decrypt(row.ConfigJSON)
+		if err != nil {
+			return true, fmt.Errorf("failed to decrypt the %s plugin config: %w", pluginName, err)
+		}
+		row.ConfigJSON = decrypted
+	}
+	config := map[string]any{}
+	if row.ConfigJSON != "" {
+		if err := json.Unmarshal([]byte(row.ConfigJSON), &config); err != nil {
+			return true, fmt.Errorf("failed to parse the %s plugin config: %w", pluginName, err)
+		}
+	}
+	if config == nil {
+		config = map[string]any{}
+	}
+	if !change(config) {
+		return true, nil
+	}
+	configJSON, status, err := encodePluginConfig(config)
+	if err != nil {
+		return true, fmt.Errorf("failed to encode the %s plugin config: %w", pluginName, err)
+	}
+	return true, tx.Table("config_plugins").Where("id = ?", row.ID).
+		Updates(map[string]any{"config_json": configJSON, "encryption_status": status}).Error
 }

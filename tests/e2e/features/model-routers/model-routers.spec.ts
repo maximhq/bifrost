@@ -306,23 +306,13 @@ test.describe('Routers', () => {
     await expect(page.getByTestId('model-router-fact-models')).toContainText('0 models · 0 of 3 tiers')
     await expect(page.getByTestId('model-router-fact-routing')).toContainText('Priority 1')
     await expect(page.getByTestId('model-router-metric-requests')).toContainText('No requests yet')
-    await expect(page.getByTestId('model-router-status')).toContainText('This router is off')
-    await expect(page.getByTestId('model-router-view-requests-button')).toHaveAttribute('href', /model_router_ids=.*billing/)
+    await expect(page.getByTestId('model-router-status')).toContainText('This router is disabled')
+    await page.getByTestId('model-router-actions-btn').click()
+    await expect(page.getByTestId('model-router-view-logs-btn')).toHaveAttribute('href', /model_router_ids=.*billing/)
+    await page.keyboard.press('Escape')
 
     await page.getByTestId('model-router-setup-models-action').click()
     await expect(page.getByTestId('model-router-sheet').getByTestId('model-router-targets')).toBeVisible()
-  })
-
-  test('should turn a router on from its overview in one click, sending only the switch', async ({ page }) => {
-    await page.goto('/workspace/model-routers?router=billing')
-    await page.getByTestId('model-router-status-turn-on-button').click()
-    await expect.poll(() => routingBodies.length).toBe(1)
-    expect(routingBodies[0]).toEqual({ enabled: true })
-    // The overview reads the router as on: its turn-on button is gone.
-    await expect(page.getByTestId('model-router-status-turn-on-button')).toHaveCount(0)
-    await expect(page.getByTestId('model-router-sheet')).toHaveCount(0)
-    expect(targetBodies).toHaveLength(0)
-    expect(updateBodies).toHaveLength(0)
   })
 
   test('should show a busy router its requests split by tier as shares and their cost against the week before', async ({ page }) => {
@@ -342,9 +332,10 @@ test.describe('Routers', () => {
     await expect(page.getByTestId('model-router-fact-condition')).toHaveText('model == "support-assistant"')
     await expect(page.getByTestId('model-router-fact-routing')).toContainText('Team: Help desk · Priority 2')
     await expect(page.getByTestId('model-router-status')).toContainText('Taking requests')
-    // The figures are not links; the status line is the way into the logs.
+    // The figures are not links; the actions menu is the way into the logs.
     await expect(page.getByTestId('model-router-metric-cost')).not.toHaveAttribute('role', 'button')
-    await page.getByTestId('model-router-view-requests-button').click()
+    await page.getByTestId('model-router-actions-btn').click()
+    await page.getByTestId('model-router-view-logs-btn').click()
     await expect(page).toHaveURL(/\/workspace\/logs.*model_router_ids/)
   })
 
@@ -397,7 +388,7 @@ test.describe('Routers', () => {
     // The new router opens on its overview, read back as the gateway saved it.
     await expect(page.getByTestId('model-router-detail')).toBeVisible()
     await expect(page.getByTestId('model-router-tab-overview')).toHaveAttribute('data-state', 'active')
-    await expect(page.getByTestId('model-router-status')).toContainText('This router is off')
+    await expect(page.getByTestId('model-router-status')).toContainText('This router is disabled')
   })
 
   test('should keep the classifier folded on the Classifier tab until asked', async ({ page }) => {

@@ -83,7 +83,7 @@ virtual-mcps:
       '409':
         $ref: '../../openapi.yaml#/components/responses/Conflict'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -160,7 +160,7 @@ virtual-mcps-by-id:
       '409':
         $ref: '../../openapi.yaml#/components/responses/Conflict'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -191,7 +191,7 @@ virtual-mcps-by-id:
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -234,7 +234,7 @@ virtual-mcps-virtual-key:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -270,6 +270,6 @@ virtual-mcps-virtual-key:
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'

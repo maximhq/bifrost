@@ -10,24 +10,12 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
-
-// rotationTestGovernanceManager reloads the rotated key straight from the
-// store, which is all RotateVirtualKey needs from the manager here.
-type rotationTestGovernanceManager struct {
-	pricingOverrideTestGovernanceManager
-	store configstore.ConfigStore
-}
-
-func (m rotationTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
-	return m.store.GetVirtualKey(ctx, id)
-}
 
 func newRotationTestStore(t *testing.T) *configstore.RDBConfigStore {
 	t.Helper()
@@ -88,7 +76,7 @@ func TestRotateVirtualKeyRevokesItsOAuthGrants(t *testing.T) {
 		ExpiresAt: time.Now().Add(time.Minute), CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}).Error)
 
-	rotator, err := NewVirtualKeyRotator(store, rotationTestGovernanceManager{store: store}, livestoretest.Loaded(t))
+	rotator, err := NewVirtualKeyRotator(store, pricingOverrideTestGovernanceManager{}, livestoretest.Loaded(t))
 	require.NoError(t, err)
 	rotated, err := rotator.RotateVirtualKey(ctx, "vk-rotated")
 	require.NoError(t, err)
@@ -130,7 +118,7 @@ func TestRotateVirtualKeyLeavesKeyUntouchedWhenGrantRevocationFails(t *testing.T
 		},
 		revokeErr: errors.New("grants table unavailable"),
 	}
-	manager := &mockRotateGovernanceManager{store: store}
+	manager := &mockRotateGovernanceManager{}
 
 	rotator, err := NewVirtualKeyRotator(store, manager, livestoretest.Loaded(t))
 	require.NoError(t, err)
@@ -165,7 +153,7 @@ func TestRotateVirtualKeyRollsBackGrantRevocationWhenKeyUpdateFails(t *testing.T
 	seedRotationRefreshToken(t, rdb, "grant-1", string(schemas.MCPAuthModeVK), "vk-rotated")
 
 	store := failingUpdateStore{rdb}
-	rotator, err := NewVirtualKeyRotator(store, rotationTestGovernanceManager{store: rdb}, livestoretest.Loaded(t))
+	rotator, err := NewVirtualKeyRotator(store, pricingOverrideTestGovernanceManager{}, livestoretest.Loaded(t))
 	require.NoError(t, err)
 	_, err = rotator.RotateVirtualKey(ctx, "vk-rotated")
 

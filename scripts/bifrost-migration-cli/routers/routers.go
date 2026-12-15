@@ -99,8 +99,9 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 		return fmt.Errorf("read %s: %w", input, err)
 	}
 	decl := doc.declared()
-	if !decl.hasRoutingRules && !decl.hasComplexity {
-		fmt.Fprintf(out, "nothing to migrate: %s declares no routing rules and no Complexity Router settings\n", input)
+	onlyTierBoundaries := !decl.hasRoutingRules && !decl.hasComplexity
+	if onlyTierBoundaries && !decl.setsTierBoundaries() {
+		fmt.Fprintf(out, "nothing to migrate: %s declares no routing rules, no Complexity Router settings and no model router tier_boundaries\n", input)
 		return nil
 	}
 
@@ -108,9 +109,17 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 	if outPath == "" {
 		outPath = migratedPath(input)
 	}
-	source, fromStore, err := findStore(opts, decl, input)
-	if err != nil {
-		return err
+	// A file whose only removed key is a router's tier_boundaries has no rules to match, so no
+	// config store is read. The store is still found when it can be, so --out cannot name its files.
+	var source storeSource
+	fromStore := false
+	if onlyTierBoundaries {
+		source, _, _ = findStore(opts, decl, input)
+	} else {
+		var err error
+		if source, fromStore, err = findStore(opts, decl, input); err != nil {
+			return err
+		}
 	}
 	if !opts.Print && !opts.DryRun {
 		if err := checkOutPath(outPath, input, source); err != nil {
@@ -119,7 +128,10 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 	}
 
 	var p *plan
-	if fromStore {
+	switch {
+	case onlyTierBoundaries:
+		p = &plan{}
+	case fromStore:
 		fmt.Fprintf(out, "config store: %s, read-only\n", source.label)
 		stored, err := readStore(ctx, source)
 		if err != nil {
@@ -129,7 +141,7 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-	} else {
+	default:
 		if decl.storeDisabled {
 			fmt.Fprintln(out, "WARN this gateway runs without a config store (config_store.enabled is false); model routers load only with one, so the routers below route nothing until a config store is enabled")
 		}
@@ -139,6 +151,7 @@ func Run(ctx context.Context, opts Options, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
+	p.removeTierBoundaries(decl)
 	for _, line := range p.lines {
 		fmt.Fprintln(out, line)
 	}
@@ -205,7 +218,7 @@ func checkOutPath(outPath, input string, source storeSource) error {
 	protected := []struct{ path, what string }{{input, "the input file, which is kept as it is for a rollback"}}
 	if source.sqlite != "" {
 		for _, suffix := range []string{"", "-wal", "-shm"} {
-			protected = append(protected, struct{ path, what string }{source.sqlite + suffix, "a file of the config store being read"})
+			protected = append(protected, struct{ path, what string }{source.sqlite + suffix, "a file of the config store"})
 		}
 	}
 	for _, p := range protected {

@@ -1,12 +1,16 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/plugins/compat"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
@@ -119,6 +123,9 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 				}
 				if extraConfig.UserLabelsEnabled != nil {
 					telConfig.UserLabelsEnabled = extraConfig.UserLabelsEnabled
+				}
+				if extraConfig.VirtualKeyLabelsEnabled != nil {
+					telConfig.VirtualKeyLabelsEnabled = extraConfig.VirtualKeyLabelsEnabled
 				}
 				pluginCustomLabels = extraConfig.CustomLabels
 			}
@@ -238,14 +245,60 @@ func (s *BifrostHTTPServer) LoadPlugins(ctx context.Context) error {
 	return nil
 }
 
-// getPluginConfig retrieves a plugin's config from PluginConfigs by name
-func (s *BifrostHTTPServer) getPluginConfig(name string) *schemas.PluginConfig {
-	for _, cfg := range s.Config.PluginConfigs {
-		if cfg.Name == name {
-			return cfg
-		}
+// getPluginConfig returns the saved plugin called name, as the live store holds it, or nil when no
+// plugin by that name is saved.
+func (s *BifrostHTTPServer) getPluginConfig(name string) *registry.Plugin {
+	if s.Config.LiveStore == nil {
+		return nil
 	}
-	return nil
+	plugin, ok := s.Config.LiveStore.Collections.Plugins.Get(name)
+	if !ok {
+		return nil
+	}
+	return plugin
+}
+
+// SavedPlugins returns every saved plugin the live store holds, in the order they were saved in
+// (registry.Plugin.Position), which is the order boot loads them in.
+func (s *BifrostHTTPServer) SavedPlugins() []*registry.Plugin {
+	if s.Config.LiveStore == nil {
+		return nil
+	}
+	var out []*registry.Plugin
+	s.Config.LiveStore.Collections.Plugins.Range(func(p *registry.Plugin) bool {
+		out = append(out, p)
+		return true
+	})
+	slices.SortFunc(out, func(a, b *registry.Plugin) int {
+		return cmp.Or(cmp.Compare(a.Position, b.Position), strings.Compare(a.Name, b.Name))
+	})
+	return out
+}
+
+// ValidatePlugin implements handlers.PluginManager: it checks a plugin's config before it is saved,
+// as config.json's plugins are checked. An enabled semantic_cache plugin's config is validated (see
+// semanticCacheConfig); a disabled plugin is never loaded, so its config is not checked. A refused
+// config wraps lib.ErrInvalidPluginConfig.
+func (s *BifrostHTTPServer) ValidatePlugin(name string, enabled bool, config map[string]any) error {
+	if !enabled || name != semanticcache.PluginName {
+		return nil
+	}
+	_, err := s.semanticCacheConfig(config)
+	return err
+}
+
+// semanticCacheConfig returns a copy of a semantic_cache plugin's config, validated and normalized
+// as config.json's is (a direct-only cache drops its embedding settings), so the config it was given,
+// which can be a record memory holds, is never changed. A refused config wraps
+// lib.ErrInvalidPluginConfig.
+func (s *BifrostHTTPServer) semanticCacheConfig(config any) (any, error) {
+	if m, ok := config.(map[string]any); ok {
+		config = maps.Clone(m)
+	}
+	if err := s.Config.ValidateSemanticCacheConfig(&schemas.PluginConfig{Name: semanticcache.PluginName, Config: config}); err != nil {
+		return nil, fmt.Errorf("%w: %w", lib.ErrInvalidPluginConfig, err)
+	}
+	return config, nil
 }
 
 // IsFixedBuiltinPlugin implements handlers.PluginManager: the built-in plugins Bifrost configures
@@ -312,7 +365,7 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	}
 	s.Config.SetPluginOrderInfo(routing.PluginName, builtinPlacement, schemas.Ptr(5))
 
-	// 6. OTEL (if configured in PluginConfigs)
+	// 6. OTEL (if a plugin is saved for it)
 	otelConfig := s.getPluginConfig(otel.PluginName)
 	if otelConfig != nil && otelConfig.Enabled {
 		s.registerPluginWithStatus(ctx, otel.PluginName, nil, otelConfig.Config, false)
@@ -321,10 +374,15 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	}
 	s.Config.SetPluginOrderInfo(otel.PluginName, builtinPlacement, schemas.Ptr(6))
 
-	// 7. Semantic Cache (if configured in PluginConfigs)
-	semanticCacheConfig := s.getPluginConfig(semanticcache.PluginName)
-	if semanticCacheConfig != nil && semanticCacheConfig.Enabled {
-		s.registerPluginWithStatus(ctx, semanticcache.PluginName, nil, semanticCacheConfig.Config, false)
+	// 7. Semantic Cache (if a plugin is saved for it)
+	semanticCacheRecord := s.getPluginConfig(semanticcache.PluginName)
+	if semanticCacheRecord != nil && semanticCacheRecord.Enabled {
+		cacheConfig, err := s.semanticCacheConfig(semanticCacheRecord.Config)
+		if err != nil {
+			logger.Warn("failed to validate semantic cache config: %v", err)
+			cacheConfig = semanticCacheRecord.Config
+		}
+		s.registerPluginWithStatus(ctx, semanticcache.PluginName, nil, cacheConfig, false)
 	} else {
 		s.markPluginDisabled(semanticcache.PluginName)
 	}
@@ -334,7 +392,7 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	s.registerPluginWithStatus(ctx, compat.PluginName, nil, new(compat.Config(s.Config.ClientSettings().Compat)), false)
 	s.Config.SetPluginOrderInfo(compat.PluginName, builtinPlacement, schemas.Ptr(8))
 
-	// 9. Maxim (if configured in PluginConfigs)
+	// 9. Maxim (if a plugin is saved for it)
 	maximConfig := s.getPluginConfig(maxim.PluginName)
 	if maximConfig != nil && maximConfig.Enabled {
 		s.registerPluginWithStatus(ctx, maxim.PluginName, nil, maximConfig.Config, false)
@@ -360,9 +418,9 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	return nil
 }
 
-// loadCustomPlugins loads plugins from PluginConfigs
+// loadCustomPlugins loads the saved plugins that are not built in, in the order they were saved in.
 func (s *BifrostHTTPServer) loadCustomPlugins(ctx context.Context) error {
-	for _, cfg := range s.Config.PluginConfigs {
+	for _, cfg := range s.SavedPlugins() {
 		// Skip built-ins (already loaded)
 		if lib.IsBuiltinPlugin(cfg.Name) {
 			continue

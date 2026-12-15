@@ -4,7 +4,6 @@ import { formatPctChange, type MetricsState } from "@/app/workspace/logs/views/m
 import { Fact, FactStrip } from "@/components/factStrip";
 import { MetricSegment, MetricStripCard, MetricTooltipBody, MetricTooltipRow, MetricTrailing } from "@/components/metricStrip";
 import { SetupChecklist, type SetupChecklistItem } from "@/components/setupChecklist";
-import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { getProviderLabel } from "@/lib/constants/logs";
@@ -23,7 +22,6 @@ import { getScopeLabel } from "@/lib/utils/labels";
 import { COMPACT_NUMBER_FORMAT, formatCurrencyNumber } from "@/lib/utils/numbers";
 import NumberFlow from "@number-flow/react";
 import { Info } from "lucide-react";
-import { Link } from "@tanstack/react-router";
 import { Trans, useTranslation } from "react-i18next";
 import { targetName } from "./formParts";
 import type { RouterTab } from "./routerDetailView";
@@ -33,7 +31,6 @@ import {
 	type RouterTraffic,
 	type TierCount,
 	type TrafficFilter,
-	trafficLogsSearch,
 	type TargetCount,
 	useRouterTargetSplit,
 	useRouterTierSplit,
@@ -215,9 +212,6 @@ interface OverviewTabProps {
 	onNavigate: (tab: RouterTab) => void;
 	// Opens the router's sheet, where its routing and where it sends requests are edited.
 	onEdit: () => void;
-	canUpdate: boolean;
-	// Turns the router on, from the status line of a router that is off.
-	onTurnOn: () => void;
 }
 
 // OverviewTab answers, at a glance, what the router has taken lately, what it
@@ -227,7 +221,7 @@ interface OverviewTabProps {
 // something is missing, a strip of facts that each open the tab or the sheet
 // they are edited in, and one line on whether the router is serving, with the
 // way into its requests and, while it is off, the way to turn it on.
-export function OverviewTab({ router, traffic, trafficState, trafficFilter, onNavigate, onEdit, canUpdate, onTurnOn }: OverviewTabProps) {
+export function OverviewTab({ router, traffic, trafficState, trafficFilter, onNavigate, onEdit }: OverviewTabProps) {
 	const { t } = useTranslation("models", { keyPrefix: "routing.modelRouters.overview" });
 	const { t: tcpx } = useTranslation("models", { keyPrefix: "routing.complexityUi" });
 	const { t: tmr } = useTranslation("models", { keyPrefix: "routing.modelRouters" });
@@ -325,8 +319,6 @@ export function OverviewTab({ router, traffic, trafficState, trafficFilter, onNa
 		noTraffic: { title: t("status.noTrafficTitle"), detail: t("status.noTrafficDetail") },
 		serving: { title: t("status.servingTitle"), detail: servingDetail },
 	}[overviewStatus(routing.enabled, trafficState, requests)];
-	// Turning on sends only the switch, so the router's routing stays as saved.
-	const showTurnOn = canUpdate && !routing.enabled;
 
 	// A conditional router's targets, heaviest first, each with its share when it has several.
 	const targets = [...(router.targets ?? [])].sort((a, b) => b.weight - a.weight);
@@ -543,22 +535,6 @@ export function OverviewTab({ router, traffic, trafficState, trafficFilter, onNa
 						<span className="text-sm font-semibold">{status.title}</span>
 						<span className="text-muted-foreground text-xs">{status.detail}</span>
 					</div>
-					<Button asChild variant="outline" size="sm" className="h-7 shrink-0 text-xs" data-testid="model-router-view-requests-button">
-						<Link to="/workspace/logs" search={{ model_router_ids: [router.id], ...trafficLogsSearch(trafficFilter.selection) }}>
-							{t("status.viewRequests")}
-						</Link>
-					</Button>
-					{showTurnOn && (
-						<Button
-							type="button"
-							size="sm"
-							className="h-7 shrink-0 text-xs"
-							onClick={onTurnOn}
-							data-testid="model-router-status-turn-on-button"
-						>
-							{t("status.turnOn")}
-						</Button>
-					)}
 				</div>
 			</Card>
 		</div>

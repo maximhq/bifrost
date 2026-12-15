@@ -404,7 +404,7 @@ bifrost:
     enableLogging: true
     disableContentLogging: false    # set true for HIPAA/compliance
     logRetentionDays: 365
-    enforceGovernanceHeader: true
+    enforceAuthOnInference: true    # require a virtual key (or other credential) on inference requests
     maxRequestBodySizeMb: 100
     allowedOrigins:
       - "https://yourcompany.com"
@@ -450,8 +450,6 @@ bifrost:
     governance:
       enabled: true
       version: 1
-      config:
-        is_vk_mandatory: true
     semanticCache:
       enabled: true
       version: 1

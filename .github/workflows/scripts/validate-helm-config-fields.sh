@@ -158,6 +158,7 @@ bifrost:
     enableLogging: true
     disableContentLogging: true
     disableDbPingsInHealth: true
+    disableBifrostUserAgent: true
     logRetentionDays: 30
     enforceGovernanceHeader: true
     maxRequestBodySizeMb: 50
@@ -198,6 +199,7 @@ assert_field 'client.allowed_origins' '.client.allowed_origins'
 assert_field_value 'client.enable_logging' '.client.enable_logging' 'true'
 assert_field_value 'client.disable_content_logging' '.client.disable_content_logging' 'true'
 assert_field_value 'client.disable_db_pings_in_health' '.client.disable_db_pings_in_health' 'true'
+assert_field_value 'client.disable_bifrost_user_agent' '.client.disable_bifrost_user_agent' 'true'
 assert_field_value 'client.log_retention_days' '.client.log_retention_days' '30'
 assert_field_value 'client.enforce_governance_header' '.client.enforce_governance_header' 'true'
 assert_field_value 'client.max_request_body_size_mb' '.client.max_request_body_size_mb' '50'
@@ -756,7 +758,12 @@ assert_field_value 'plugins: logging name' '.plugins.[1].name' '"logging"'
 
 # Governance plugin
 assert_field_value 'plugins: governance name' '.plugins.[2].name' '"governance"'
-assert_field_value 'plugins: governance is_vk_mandatory' '.plugins.[2].config.is_vk_mandatory' 'true'
+if python3 -c "import json, sys; sys.exit(0 if 'is_vk_mandatory' not in json.load(open('$TMPDIR/config.json'))['plugins'][2]['config'] else 1)"; then
+  report_result 'plugins: governance is_vk_mandatory not rendered (deprecated)' 0
+else
+  report_result 'plugins: governance is_vk_mandatory not rendered (deprecated)' 1
+  echo -e "${YELLOW}    the governance plugin config carries is_vk_mandatory, which the plugin ignores${NC}"
+fi
 assert_field 'plugins: governance required_headers' '.plugins.[2].config.required_headers'
 assert_field_value 'plugins: governance is_enterprise' '.plugins.[2].config.is_enterprise' 'true'
 

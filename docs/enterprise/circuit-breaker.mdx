@@ -58,6 +58,7 @@ Add a `circuit_breaker_config` block at the root of your `config.json`:
         "enabled": true,
         "primary_provider": "azure",
         "primary_model": "gpt-4o-ptu",
+        "primary_key_ids": ["*"],
         "fallback_provider": "azure",
         "fallback_model": "gpt-4o-paygo",
         "condition": {
@@ -85,7 +86,7 @@ Add a `circuit_breaker_config` block at the root of your `config.json`:
 | `enabled` | boolean | No | `true` | When `false`, the policy is registered but all hooks skip it |
 | `primary_provider` | string | Yes | — | Provider to monitor (e.g. `azure`, `openai`) |
 | `primary_model` | string | Yes | — | Model name as it appears in requests (e.g. `gpt-4o-ptu`) |
-| `primary_key_ids` | string[] | No | `[]` | API key UUIDs to track individually. See [Key-Level Sub-Circuits](#key-level-sub-circuits) |
+| `primary_key_ids` | string[] | No | `[]` | Keys the policy covers: `["*"]` for every key, or the API key UUIDs to track individually. An empty or missing list covers no key, so the policy never opens. See [Key-Level Sub-Circuits](#key-level-sub-circuits) |
 | `fallback_provider` | string | Yes | — | Provider to route to when the circuit is open |
 | `fallback_model` | string | Yes | — | Model to request from the fallback provider |
 | `condition` | object | Yes | — | Signal condition that opens the circuit. See [Signals](#signals) |
@@ -124,7 +125,7 @@ Signals define what Bifrost watches for in the provider's HTTP response. Each si
 
 ## Key-Level Sub-Circuits
 
-By default, a policy uses a single shared circuit for all API keys serving the configured primary provider and model. If one key is degraded, the circuit opens and _all_ requests to that provider+model route to the fallback — even requests that could have been served by a healthy key.
+With `"primary_key_ids": ["*"]`, a policy uses a single shared circuit for all API keys serving the configured primary provider and model. If one key is degraded, the circuit opens and _all_ requests to that provider+model route to the fallback, even requests that could have been served by a healthy key.
 
 Set `primary_key_ids` to a list of key UUIDs to enable per-key tracking:
 
@@ -135,6 +136,12 @@ Set `primary_key_ids` to a list of key UUIDs to enable per-key tracking:
 ```
 
 With sub-circuits, each key gets its own circuit state. The main circuit opens only when **all listed keys** have tripped. Until that point, healthy keys continue to receive traffic while degraded keys are excluded.
+
+Deleting a provider key removes it from every policy that lists it, without a restart. The policy goes on with the keys it has left, and covers no key once the last one is deleted.
+
+<Note>
+In earlier versions, a policy with no `primary_key_ids` covered every key. Policies already saved that way still do after the upgrade, and new ones need `["*"]` in `config.json`, Helm values and API requests. With `source_of_truth: "config.json"`, the file replaces the saved policies on every start, so add `["*"]` to it before you upgrade.
+</Note>
 
 ---
 
@@ -180,6 +187,7 @@ Azure OpenAI Provisioned Throughput Units (PTU) offer predictable latency at fix
         "enabled": true,
         "primary_provider": "azure",
         "primary_model": "gpt-4o-ptu",
+        "primary_key_ids": ["*"],
         "fallback_provider": "azure",
         "fallback_model": "gpt-4o-paygo",
         "condition": {

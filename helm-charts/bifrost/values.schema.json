@@ -830,7 +830,7 @@
                     "type": "object",
                     "properties": {
                       "key": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "pattern": "\\S" }, { "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }], "not": { "pattern": "^\\s*[aA][wW][sS]:" } },
-                      "field": { "type": "string", "enum": ["provider", "model", "status", "object_type", "virtual_key_id", "virtual_key_name", "selected_key_id", "selected_key_name", "routing_rule_id", "routing_rule_name", "alias", "app", "stream", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] },
+                      "field": { "type": "string", "enum": ["provider", "model", "status", "object_type", "virtual_key_id", "virtual_key_name", "selected_key_id", "selected_key_name", "routing_rule_id", "routing_rule_name", "model_router_id", "model_router_name", "alias", "app", "stream", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] },
                       "value": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }
                     },
                     "required": ["key"],
@@ -916,6 +916,11 @@
             "dumpErrorsInConsoleLogs": {
               "type": "boolean",
               "description": "Dump full error details to the server console logs. Useful for debugging; may be noisy in production.",
+              "default": false
+            },
+            "disableBifrostUserAgent": {
+              "type": "boolean",
+              "description": "Stop sending the bifrost/<version> User-Agent on provider API calls and relay requests, so they get the HTTP library default instead. Takes effect on restart.",
               "default": false
             },
             "webhookConfig": {
@@ -1746,6 +1751,11 @@
                       "default": false,
                       "description": "Add user_id and user_name labels to every bifrost_* metric. Off by default: these are unbounded, so they multiply metric series by end-user count on top of a virtual_key_id label that already reaches tens of thousands of values in large deployments. Prometheus holds every label combination in memory for the retention period and cannot drop a label afterwards."
                     },
+                    "virtual_key_labels_enabled": {
+                      "type": "boolean",
+                      "default": false,
+                      "description": "Add virtual_key_id and virtual_key_name labels to the bifrost_* metrics, including the MCP, A2A and relay metrics. Off by default: with them on, metric series, scrape size and memory grow with the number of virtual keys. With them off, metrics are still broken down by provider, model, team, customer, business unit and project. Changing this restarts the plugin's counters."
+                    },
                     "push_gateway": {
                       "type": "object",
                       "description": "Configuration for pushing metrics to a Prometheus Push Gateway for multi-node cluster deployments",
@@ -1811,7 +1821,9 @@
                   "type": "object",
                   "properties": {
                     "is_vk_mandatory": {
-                      "type": "boolean"
+                      "type": "boolean",
+                      "description": "DEPRECATED and ignored: not rendered and has no effect. Use bifrost.client.enforceAuthOnInference to require a credential on inference requests.",
+                      "deprecated": true
                     },
                     "required_headers": {
                       "type": "array",
@@ -3064,19 +3076,6 @@
               "items": {
                 "$ref": "#/$defs/project"
               }
-            },
-            "routingRules": {
-              "type": "array",
-              "items": {
-                "type": "object"
-              },
-              "deprecated": true,
-              "description": "Deprecated and ignored: routing rules became model routers (bifrost.modelRouters). Rendered as governance.routing_rules so the gateway logs a warning and drops it; rules an earlier release saved in the config store become model routers when it starts. Run `npx @maximhq/bifrost-migration-cli routers --values <values file> --config-db <database>` to write the values with these rules as bifrost.modelRouters."
-            },
-            "complexityAnalyzerConfig": {
-              "type": ["object", "null"],
-              "deprecated": true,
-              "description": "Deprecated and ignored: the Complexity Router's settings are carried by each classifier model router (bifrost.modelRouters). Rendered as governance.complexity_analyzer_config so the gateway logs a warning and drops it. The migration CLI copies them into the routers made from routing rules that read complexity_tier."
             },
             "authConfig": {
               "$ref": "#/$defs/authConfig"
@@ -5746,7 +5745,7 @@
                   },
                   "primary_key_ids": {
                     "type": "array",
-                    "description": "Optional key UUIDs to monitor individually; empty uses a single shared circuit",
+                    "description": "Keys the policy covers: [\"*\"] for every key with a single shared circuit, or key UUIDs to monitor individually; empty covers no key",
                     "items": {
                       "type": "string"
                     }
@@ -8433,6 +8432,16 @@
           "type": "boolean",
           "default": false,
           "description": "Export the per-component overhead histogram bifrost_overhead_component_microseconds (overhead latency split by the overhead_component attribute). Off by default. Requires metrics_enabled and an active trace, since the breakdown is computed from completed spans."
+        },
+        "virtual_key_labels_enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Add virtual_key_id and virtual_key_name to this profile's metrics. Off by default: the metrics SDK keeps a limited number of label sets per metric (2,000 by default) and merges every further one into a single series with no labels, so with many virtual keys the per-provider and per-model breakdowns are lost as well."
+        },
+        "user_labels_enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Add user_id and user_name to this profile's LLM metrics. Off by default, for the same reason as virtual_key_labels_enabled: label sets then grow with the number of users."
         }
       },
       "allOf": [
