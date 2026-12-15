@@ -231,6 +231,8 @@ type Server struct {
 	headers atomic.Pointer[http.Header]
 
 	recordAuthorizations bool
+	oauthMetadataURL     string
+	oauthScopes          []string
 	callsMu              sync.Mutex
 	calls                []Call
 	rejectNext           int
@@ -250,6 +252,14 @@ type Option func(*Server)
 // protocol call, read back with Calls and Authorizations.
 func WithAuthorizationLog() Option {
 	return func(s *Server) { s.recordAuthorizations = true }
+}
+
+// WithOAuthScheme makes the card ask callers to sign in with the OAuth
+// authorization-code flow at the authorization server whose metadata
+// (RFC 8414) is at metadataURL, for scopes. The fixture itself accepts any
+// token; WithAuthorizationLog shows which one each call carried.
+func WithOAuthScheme(metadataURL string, scopes ...string) Option {
+	return func(s *Server) { s.oauthMetadataURL, s.oauthScopes = metadataURL, scopes }
 }
 
 // Authorizations returns the Authorization header of every protocol call
@@ -327,11 +337,26 @@ func Start(bind, host string, options ...Option) (*Server, error) {
 		return nil, fmt.Errorf("listen for lifecycle fixture: %w", err)
 	}
 	baseURL := fmt.Sprintf("http://%s", net.JoinHostPort(host, strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)))
+	gate := make(chan struct{})
+	server := &Server{CardURL: baseURL + a2asrv.WellKnownAgentCardPath, gate: gate}
+	for _, option := range options {
+		option(server)
+	}
 	publicCard := card(baseURL)
+	if server.oauthMetadataURL != "" {
+		scopes := make(map[string]string, len(server.oauthScopes))
+		for _, scope := range server.oauthScopes {
+			scopes[scope] = ""
+		}
+		publicCard.SecuritySchemes = a2a.NamedSecuritySchemes{"user": a2a.OAuth2SecurityScheme{
+			Oauth2MetadataURL: server.oauthMetadataURL,
+			Flows:             a2a.AuthorizationCodeOAuthFlow{Scopes: scopes, PKCERequired: true},
+		}}
+		publicCard.SecurityRequirements = a2a.SecurityRequirementsOptions{{"user": server.oauthScopes}}
+	}
 	extendedCard := *publicCard
 	extendedCard.Description = "Extended static lifecycle fixture card"
 	exec := newExecutor()
-	gate := make(chan struct{})
 	exec.gate = gate
 	handler := a2asrv.NewHandler(
 		exec,
@@ -343,10 +368,6 @@ func Start(bind, host string, options ...Option) (*Server, error) {
 			push.NewHTTPPushSender(&push.HTTPSenderConfig{AllowPrivateNetworks: true, Timeout: 10 * time.Second}),
 		),
 	)
-	server := &Server{CardURL: baseURL + a2asrv.WellKnownAgentCardPath, gate: gate}
-	for _, option := range options {
-		option(server)
-	}
 	jsonrpc := a2asrv.NewJSONRPCHandler(handler)
 	mux := http.NewServeMux()
 	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(publicCard))

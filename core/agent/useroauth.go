@@ -78,21 +78,90 @@ func (m *Manager) userAccessToken(call runtimeCall) (string, error) {
 // error that sends them to it. The link is in the error's ErrorInfo metadata
 // only, never in its message, so logs that record messages never hold it.
 func (m *Manager) signInRequired(call runtimeCall, mode schemas.MCPAuthMode) error {
-	name := call.agent.name
+	initiation, _, err := m.startSignIn(call.caller, call.agent, call.resourceURL, mode, "")
+	if err != nil {
+		return err
+	}
+	return a2a.NewError(a2a.ErrUnauthenticated, fmt.Sprintf("sign in to agent %s to continue: open the sign-in link in this error's details", call.agent.name)).
+		WithErrorInfoMeta(map[string]string{"agent": call.agent.name, "authorizationUrl": initiation.AuthorizeURL})
+}
+
+// StartUserSignIn starts, or reuses, the sign-in of the caller on ctx (its
+// user, else its virtual key) at the named per_user_oauth agent and returns
+// the flow's ID. origin is where the callback returns the caller. It answers
+// ErrNotFound for an agent that does not exist or does not use
+// per_user_oauth, and an A2A error saying why a sign-in cannot start.
+func (m *Manager) StartUserSignIn(ctx *schemas.BifrostContext, name, origin string) (string, error) {
+	runtime, ok := m.runtimes.load(name)
+	if !ok || runtime.config.runtimeAuth == nil || runtime.config.runtimeAuth.Type != schemas.MCPAuthTypePerUserOauth {
+		return "", ErrNotFound
+	}
+	if m.userOAuth == nil {
+		return "", a2a.NewError(a2a.ErrInternalError, "per-user OAuth is not available on this gateway")
+	}
+	mode, _, ok := userOAuthOwner(ctx)
+	if !ok {
+		return "", a2a.NewError(a2a.ErrUnauthenticated, fmt.Sprintf("agent %s needs each caller to sign in: send a virtual key or sign in to Bifrost, then retry", name))
+	}
+	lease, err := runtime.acquire(ctx, m)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) || ctx.Err() != nil {
+			return "", err
+		}
+		if m.logger != nil {
+			m.logger.Warn("failed to reach agent %s to start a sign-in: %v", name, err)
+		}
+		return "", a2a.NewError(a2a.ErrInternalError, fmt.Sprintf("the sign-in to agent %s could not be started: the gateway logs say why", name))
+	}
+	resourceURL := lease.generation.resourceURL
+	lease.release()
+	_, flowID, err := m.startSignIn(ctx, &runtime.config, resourceURL, mode, origin)
+	return flowID, err
+}
+
+// userOAuthClientStore is the part of a Store that keeps per_user_oauth
+// agents' prepared clients; the gateway's config store implements it.
+type userOAuthClientStore interface {
+	ResetAgentOauthClient(ctx context.Context, name string) error
+}
+
+// ResetUserOAuthClient deletes the named per_user_oauth agent's prepared
+// OAuth client and pending sign-ins and asks every caller to sign in again,
+// so the next sign-in prepares the client for the gateway's current URL. The
+// store decides under the registration row lock, disabled agents included,
+// and answers its own not-found error for an agent that does not exist or
+// does not use per_user_oauth.
+func (m *Manager) ResetUserOAuthClient(ctx context.Context, name string) error {
+	store, ok := m.store.(userOAuthClientStore)
+	if !ok {
+		return errors.New("this gateway's store does not keep per-user OAuth clients")
+	}
+	if err := store.ResetAgentOauthClient(ctx, name); err != nil {
+		return err
+	}
+	m.evictCallerTokens(name)
+	return nil
+}
+
+// startSignIn starts the sign-in of the caller on ctx, as mode, at the agent
+// whose HTTP endpoint is resourceURL. A failure is an A2A error whose message
+// names no configuration; the gateway log says why.
+func (m *Manager) startSignIn(ctx *schemas.BifrostContext, agent *runtimeConfig, resourceURL string, mode schemas.MCPAuthMode, origin string) (*schemas.OAuth2FlowInitiation, string, error) {
+	name := agent.name
 	base := m.externalBaseURL()
 	if base == "" {
 		if m.logger != nil {
 			m.logger.Warn("agent %s uses per_user_oauth but a2a_external_client_url is not set, so callers cannot sign in", name)
 		}
-		return a2a.NewError(a2a.ErrInternalError, fmt.Sprintf("agent %s needs callers to sign in, but this gateway has no external URL to receive the sign-in", name))
+		return nil, "", a2a.NewError(a2a.ErrInternalError, fmt.Sprintf("agent %s needs callers to sign in, but this gateway has no external URL to receive the sign-in", name))
 	}
-	config := call.agent.runtimeAuth.PerUserOAuth
+	config := agent.runtimeAuth.PerUserOAuth
 	if config == nil {
 		config = &schemas.AgentPerUserOAuth{}
 	}
 	spec := schemas.AgentOAuthClientSpec{
-		AgentCardURL:              call.agent.agentCardURL,
-		ResourceURL:               call.resourceURL,
+		AgentCardURL:              agent.agentCardURL,
+		ResourceURL:               resourceURL,
 		MetadataURL:               config.AuthorizationServerMetadataURL,
 		AuthorizeURL:              config.AuthorizeURL,
 		TokenURL:                  config.TokenURL,
@@ -108,21 +177,20 @@ func (m *Manager) signInRequired(call runtimeCall, mode schemas.MCPAuthMode) err
 	if config.RegistrationURL != "" {
 		spec.RegistrationURL = &config.RegistrationURL
 	}
-	initiation, _, err := m.userOAuth.InitiateAgentUserOAuthFlow(call.caller, name, spec, mode, "")
+	initiation, flowID, err := m.userOAuth.InitiateAgentUserOAuthFlow(ctx, name, spec, mode, origin)
 	if errors.Is(err, schemas.ErrAgentOAuthRedirectChanged) {
-		return a2a.NewError(a2a.ErrInternalError, fmt.Sprintf("the OAuth client for agent %s was registered for a different Bifrost URL: an admin must re-register it", name))
+		return nil, "", a2a.NewError(a2a.ErrInternalError, fmt.Sprintf("the OAuth client for agent %s was registered for a different Bifrost URL: an admin must re-register it", name))
 	}
 	if errors.Is(err, schemas.ErrAgentOAuthSettingsChanged) {
-		return a2a.NewError(a2a.ErrUnauthenticated, fmt.Sprintf("the settings of agent %s changed while its sign-in was prepared: retry the request", name))
+		return nil, "", a2a.NewError(a2a.ErrUnauthenticated, fmt.Sprintf("the settings of agent %s changed while its sign-in was prepared: retry the request", name))
 	}
 	if err != nil {
 		if m.logger != nil {
 			m.logger.Warn("failed to start a sign-in at agent %s: %v", name, err)
 		}
-		return a2a.NewError(a2a.ErrInternalError, fmt.Sprintf("the sign-in to agent %s could not be started: the gateway logs say why", name))
+		return nil, "", a2a.NewError(a2a.ErrInternalError, fmt.Sprintf("the sign-in to agent %s could not be started: the gateway logs say why", name))
 	}
-	return a2a.NewError(a2a.ErrUnauthenticated, fmt.Sprintf("sign in to agent %s to continue: open the sign-in link in this error's details", name)).
-		WithErrorInfoMeta(map[string]string{"agent": name, "authorizationUrl": initiation.AuthorizeURL})
+	return initiation, flowID, nil
 }
 
 // reportRejectedUserToken tells the provider the agent answered 401 to the

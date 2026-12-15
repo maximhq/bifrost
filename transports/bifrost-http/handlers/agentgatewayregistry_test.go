@@ -115,6 +115,10 @@ func (fixedAgentRegistrationManager) DeleteAgentRegistration(context.Context, st
 	return nil
 }
 
+func (fixedAgentRegistrationManager) ResetAgentOAuthClient(context.Context, string) error {
+	return nil
+}
+
 // TestAgentRefreshFailureStillReloadsGrantedKeys checks that an agent create or update whose own
 // refresh fails still reloads the virtual keys that gained or lost the agent's grant before
 // answering 500; a delete makes no key reload of its own, since its manager's removal re-reads the
@@ -168,10 +172,12 @@ func TestAgentRefreshFailureStillReloadsGrantedKeys(t *testing.T) {
 	require.Empty(t, reloader.reloadedBatches, "a delete makes no key reload of its own")
 }
 
-// deleteResultRegistrations answers every delete with err, as a deployment's registration manager
-// does when the delete is saved but a follow-up of its own fails, or when the delete itself fails.
+// deleteResultRegistrations answers every delete with err and every OAuth client reset with
+// resetErr, as a deployment's registration manager does when the write is saved but a follow-up
+// of its own fails, or when the write itself fails.
 type deleteResultRegistrations struct {
-	err error
+	err      error
+	resetErr error
 }
 
 // CreateAgentRegistration is not reached by the delete route.
@@ -187,6 +193,11 @@ func (deleteResultRegistrations) UpdateAgentRegistration(context.Context, string
 // DeleteAgentRegistration answers with the configured result.
 func (m deleteResultRegistrations) DeleteAgentRegistration(context.Context, string) error {
 	return m.err
+}
+
+// ResetAgentOAuthClient answers with the configured reset result.
+func (m deleteResultRegistrations) ResetAgentOAuthClient(context.Context, string) error {
+	return m.resetErr
 }
 
 // TestAgentDeleteAnswersASavedButStaleDelete checks the delete route against a registration manager

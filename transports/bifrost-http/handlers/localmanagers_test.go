@@ -29,6 +29,11 @@ func (m localAgentManager) DeleteAgentRegistration(ctx context.Context, name str
 	return m.runtime.Delete(ctx, name)
 }
 
+// ResetAgentOAuthClient resets the agent's prepared OAuth client through the runtime.
+func (m localAgentManager) ResetAgentOAuthClient(ctx context.Context, name string) error {
+	return m.runtime.ResetUserOAuthClient(ctx, name)
+}
+
 // localRelayManager is the RelayManager the tests wire when the test is not about the manager: it
 // hands each write straight to the relay runtime.
 type localRelayManager struct {

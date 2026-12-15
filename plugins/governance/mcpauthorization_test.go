@@ -173,3 +173,9 @@ func TestPreMCPHookRefusesAConnectNameWithoutCoresMark(t *testing.T) {
 func TestIsMCPAllowedForUser_AllowsNoUser(t *testing.T) {
 	require.False(t, (&GovernancePlugin{}).IsMCPAllowedForUser(context.Background(), "alpha", "alice"))
 }
+
+// TestIsAgentAllowedForUser_AllowsNoUser: agents are granted to virtual keys
+// only, so no user is allowed any agent.
+func TestIsAgentAllowedForUser_AllowsNoUser(t *testing.T) {
+	require.False(t, (&GovernancePlugin{}).IsAgentAllowedForUser(context.Background(), "tasks", "alice"))
+}
