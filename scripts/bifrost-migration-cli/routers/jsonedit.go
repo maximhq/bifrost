@@ -140,6 +140,10 @@ func (d *jsonDocument) apply(p *plan) ([]byte, error) {
 			return nil, err
 		}
 	}
+	for index, previous := range p.previousPriority {
+		router := gjson.GetBytes(out, fmt.Sprintf("%s.%d", jsonRoutersPath, index))
+		out = d.addKey(out, router, "migration", []byte(fmt.Sprintf(`{"previous_priority":%d}`, previous)))
+	}
 	items, err := routersJSON(p.routers)
 	if err != nil {
 		return nil, err

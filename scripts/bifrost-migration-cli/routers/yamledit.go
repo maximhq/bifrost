@@ -262,14 +262,14 @@ func (d *yamlDocument) edit(p *plan) ([]byte, error) {
 	// The routers are queued before the priorities: a priority added under the last router's
 	// routing goes in at the line the routers are appended at, and goes in above them.
 	if len(p.routers) > 0 {
-		edit, err := d.routersEdit(bifrost, p.routers, p.moved, unit)
+		edit, err := d.routersEdit(bifrost, p, unit)
 		if err != nil {
 			return nil, err
 		}
 		edits = append(edits, edit)
 	}
 	if !rewritten {
-		moved, err := d.priorityEdits(p.moved)
+		moved, err := d.priorityEdits(p)
 		if err != nil {
 			return nil, err
 		}
@@ -500,18 +500,36 @@ func lastLine(node *yaml.Node) int {
 // priorityEdits sets the moved routers' priorities under bifrost.modelRouters: a priority the
 // routing names is rewritten in place, and one it omits, which is read as 0, is added to it.
 // Changes that fall on one line are made to that line together.
-func (d *yamlDocument) priorityEdits(moved map[int]int) ([]lineEdit, error) {
+func (d *yamlDocument) priorityEdits(p *plan) ([]lineEdit, error) {
 	type change struct {
 		start, end int
 		text       string
 	}
 	byLine := map[int][]change{}
 	var edits []lineEdit
-	for index, priority := range moved {
+	for index, priority := range p.moved {
 		if d.routers == nil || d.routers.Kind != yaml.SequenceNode || index >= len(d.routers.Content) {
 			return nil, fmt.Errorf("%s[%d] is not in the file", yamlRoutersKey, index)
 		}
-		routing := mappingValue(d.routers.Content[index], "routing")
+		item := d.routers.Content[index]
+		if previous, ok := p.previousPriority[index]; ok {
+			hint := fmt.Sprintf("migration: {previous_priority: %d}", previous)
+			if item.Style&yaml.FlowStyle != 0 {
+				line := item.Line - 1
+				// Insert before the first key, including in a multi-line flow mapping.
+				at := byteOffset(d.lines[line], item.Column)
+				byLine[line] = append(byLine[line], change{start: at, end: at, text: hint + ", "})
+			} else {
+				at := lastLine(item) + 1
+				// A trailing literal (for example CEL) spans lines past its key.
+				for at < len(d.lines) && indentOf(d.lines[at]) >= item.Column {
+					at++
+				}
+				indent := strings.Repeat(" ", item.Content[0].Column-1)
+				edits = append(edits, lineEdit{start: at, end: at, lines: []string{indent + hint}})
+			}
+		}
+		routing := mappingValue(item, "routing")
 		if routing == nil || routing.Kind != yaml.MappingNode {
 			return nil, fmt.Errorf("%s[%d].routing is not in the file", yamlRoutersKey, index)
 		}
@@ -579,7 +597,8 @@ func setNodePriority(router *yaml.Node, priority int) error {
 // in block form, or by writing the key again, with its items (their moved priorities set) and the
 // new ones in block form and the comment on its line kept, when it is empty, null or written
 // inline. Without the key, it is added as bifrost's last key.
-func (d *yamlDocument) routersEdit(bifrost yamlPath, routers []configstore.ModelRouter, moved map[int]int, unit int) (lineEdit, error) {
+func (d *yamlDocument) routersEdit(bifrost yamlPath, p *plan, unit int) (lineEdit, error) {
+	routers, moved := p.routers, p.moved
 	path, ok := d.find(bifrost, "modelRouters")
 	if !ok {
 		start, end := d.blockRange(bifrost)
@@ -614,6 +633,14 @@ func (d *yamlDocument) routersEdit(bifrost yamlPath, routers []configstore.Model
 	for index, priority := range moved {
 		if index >= len(existing) {
 			return lineEdit{}, fmt.Errorf("%s[%d] is not in the file", yamlRoutersKey, index)
+		}
+		if previous, ok := p.previousPriority[index]; ok {
+			var hint yaml.Node
+			if err := hint.Encode(map[string]int{"previous_priority": previous}); err != nil {
+				return lineEdit{}, err
+			}
+			item := existing[index]
+			item.Content = append(item.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "migration"}, &hint)
 		}
 		if err := setNodePriority(existing[index], priority); err != nil {
 			return lineEdit{}, fmt.Errorf("%s[%d]: %w", yamlRoutersKey, index, err)

@@ -167,6 +167,23 @@ func TestYAMLDocumentAddsAnOmittedPriority(t *testing.T) {
 	assert.Contains(t, out, "    - {id: inline, routing: {enabled: true, scope: global, priority: 5}}\n")
 }
 
+func TestYAMLDocumentPreservesPreviousPriorities(t *testing.T) {
+	in := `bifrost:
+  governance:
+    routingRules: []
+  modelRouters:
+    - id: block
+      routing:
+        priority: 0
+        cel_expression: |
+          model == "start"
+    - {id: inline, routing: {scope: global, priority: 1}}
+`
+	out := applyYAML(t, in, &plan{moved: map[int]int{0: 4, 1: 5}, previousPriority: map[int]int{0: 0, 1: 1}})
+	assert.Contains(t, out, "      migration: {previous_priority: 0}")
+	assert.Contains(t, out, "{migration: {previous_priority: 1}, id: inline")
+}
+
 // TestYAMLDocumentAddsAPriorityAboveTheRoutersAppended pins that a priority added under the routing
 // of the list's last router stays with that router when the new routers are appended after it.
 func TestYAMLDocumentAddsAPriorityAboveTheRoutersAppended(t *testing.T) {

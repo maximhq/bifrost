@@ -93,6 +93,12 @@ func verifyEdit(input, output []byte, p *plan, l layout) error {
 				return err
 			}
 			routing["priority"] = value
+			if previous, ok := p.previousPriority[index]; ok {
+				if err := l.decode([]byte(fmt.Sprint(previous)), &value); err != nil {
+					return err
+				}
+				item["migration"] = map[string]any{"previous_priority": value}
+			}
 		}
 		for _, router := range p.routers {
 			data, err := routerJSON(router)
