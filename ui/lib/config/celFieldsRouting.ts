@@ -122,6 +122,7 @@ export const baseRoutingFields: CELFieldDefinition[] = [
 				opt("count_tokens", "routing.cel.requestTypes.count_tokens"),
 				opt("rerank", "routing.cel.requestTypes.rerank"),
 				opt("decisions", "routing.cel.requestTypes.decisions"),
+				opt("extraction", "routing.cel.requestTypes.extraction"),
 				opt("video_generation", "routing.cel.requestTypes.video_generation"),
 			],
 		},

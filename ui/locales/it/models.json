@@ -475,6 +475,7 @@
 				"image_variation": "Variazione immagine",
 				"count_tokens": "Conteggio token",
 				"decisions": "Decisioni",
+				"extraction": "Estrazione",
 				"live": "Live",
 				"passthrough": "Passthrough",
 				"passthrough_stream": "Streaming passthrough"
@@ -2390,6 +2391,7 @@
 				"count_tokens": "Conteggio token",
 				"rerank": "Rerank",
 				"decisions": "Decisioni",
+				"extraction": "Estrazione",
 				"video_generation": "Generazione di video"
 			},
 			"fields": {

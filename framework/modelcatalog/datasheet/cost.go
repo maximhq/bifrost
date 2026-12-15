@@ -902,6 +902,8 @@ func (s *Store) computeCostFromInput(input costInput, routingInfo schemas.Routin
 		cost = computeRerankCost(pricing, input.usage, input.tier)
 	case schemas.DecisionRequest:
 		cost = computeDecisionCost(pricing, input.usage, input.tier)
+	case schemas.ExtractionRequest:
+		cost = computeTextCost(pricing, input.usage, input.tier)
 	case schemas.SpeechRequest:
 		cost = computeSpeechCost(pricing, input.usage, input.audioSeconds, input.audioTextInputChars, input.tier)
 	case schemas.TranscriptionRequest:
@@ -1003,6 +1005,9 @@ func extractCostInput(result *schemas.BifrostResponse) costInput {
 
 	case result.DecisionResponse != nil && result.DecisionResponse.Usage != nil:
 		input.usage = result.DecisionResponse.Usage
+
+	case result.ExtractionResponse != nil && result.ExtractionResponse.Usage != nil:
+		input.usage = result.ExtractionResponse.Usage
 
 	case result.SpeechResponse != nil && result.SpeechResponse.Usage != nil:
 		input.usage = speechUsageToBifrostUsage(result.SpeechResponse.Usage)
@@ -2928,7 +2933,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 	}
 
 	// An image model called over chat/responses (e.g. Gemini generateContent with no IMAGE modality) has only an image_generation row
-	if hasFallbackMode && requestType != schemas.DecisionRequest {
+	if hasFallbackMode && requestType != schemas.DecisionRequest && requestType != schemas.ExtractionRequest {
 		imageMode := normalizeRequestType(schemas.ImageGenerationRequest)
 		s.logger.Debug("primary lookup failed, trying image generation mode for the same model")
 		if pricing, ok = s.pricingData.Get(makeKeyNormalized(model, provider, imageMode)); ok {

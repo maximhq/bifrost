@@ -1386,6 +1386,7 @@
 		"embedding": "Эмбеддинг",
 		"rerank": "Переранжирование",
 		"decisions": "Решения",
+		"extraction": "Извлечение",
 		"speech": "Синтез речи",
 		"speech_stream": "Поток синтеза речи",
 		"speech_session": "Сессия синтеза речи",

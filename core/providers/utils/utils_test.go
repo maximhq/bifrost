@@ -240,6 +240,40 @@ func TestEnrichError_OverwritesWithProvidedResponse(t *testing.T) {
 	t.Log("✓ EnrichError sets RawRequest and RawResponse from provided bodies")
 }
 
+// TestEnrichError_NonJSONBodiesStayEncodable checks that a body that is not JSON
+// (an HTML page, a multipart request) is kept as text, so the whole error can
+// still be encoded, while a JSON body stays compacted json.RawMessage.
+func TestEnrichError_NonJSONBodiesStayEncodable(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	bifrostErr := &schemas.BifrostError{
+		StatusCode: schemas.Ptr(502),
+		Error:      &schemas.ErrorField{Message: "bad upstream"},
+	}
+	requestBody := []byte("--boundary\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nabc\r\n--boundary--")
+	responseBody := []byte(`<html>gateway hiccup</html>`)
+
+	enriched := EnrichError(ctx, bifrostErr, requestBody, responseBody, true, true)
+
+	if got, ok := enriched.ExtraFields.RawRequest.(string); !ok || got != string(requestBody) {
+		t.Errorf("RawRequest = %#v, want the multipart body as a string", enriched.ExtraFields.RawRequest)
+	}
+	if got, ok := enriched.ExtraFields.RawResponse.(string); !ok || got != string(responseBody) {
+		t.Errorf("RawResponse = %#v, want the HTML body as a string", enriched.ExtraFields.RawResponse)
+	}
+	if _, err := json.Marshal(enriched); err != nil {
+		t.Fatalf("encode error: %v", err)
+	}
+
+	jsonErr := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "x"}}
+	enriched = EnrichError(ctx, jsonErr, []byte(`{"model": "m"}`), []byte(`{"error": "boom"}`), true, true)
+	if got, ok := enriched.ExtraFields.RawRequest.(json.RawMessage); !ok || string(got) != `{"model":"m"}` {
+		t.Errorf("RawRequest = %#v, want compacted json.RawMessage", enriched.ExtraFields.RawRequest)
+	}
+	if got, ok := enriched.ExtraFields.RawResponse.(json.RawMessage); !ok || string(got) != `{"error":"boom"}` {
+		t.Errorf("RawResponse = %#v, want compacted json.RawMessage", enriched.ExtraFields.RawResponse)
+	}
+}
+
 func TestEnrichError_SetsLatency(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	bifrostErr := &schemas.BifrostError{
