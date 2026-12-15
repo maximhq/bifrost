@@ -26,6 +26,7 @@ Audit log entries can be signed with an HMAC key, retained for a configurable nu
 | **Retention**        | Configure how long audit log entries are kept.                                                |
 | **IP omission**      | Keep the audit trail without recording client IP addresses.                                   |
 | **Legacy view**     | Read audit events recorded in the config store before they moved to the log store. |
+| **SIEM connectors** | Stream events to Splunk, Sumo Logic or Amazon Security Lake as they happen. See [Audit log connectors](/enterprise/audit-log-connectors/overview). |
 | **Object storage archival** | Periodically archive audit events to S3/GCS in time-windowed, size-bounded JSONL objects for long-term, off-box, compliance-grade retention. |
 
 ---
@@ -53,6 +54,7 @@ Audit log entries can be signed with an HMAC key, retained for a configurable nu
 | `retention_days` | integer | Days to retain audit log entries **in the database**. `0` disables retention-based cleanup. Does not affect archived objects (see [Archiving to Object Storage](#archiving-to-object-storage)). |
 | `omit_ip_addresses` | boolean | When `true`, audit logs stop recording client IP addresses and never return them. Every other field is kept. Default: `false`. See [Omitting IP Addresses](#omitting-ip-addresses). |
 | `include_reads` | boolean | When `true`, every GET request is audited. When `false`, reads are audited only when they disclose a secret or export data. Default: `false`. See [What gets recorded](#what-gets-recorded). |
+| `connectors` | array | Optional. Audit log connectors that stream events to Splunk, Sumo Logic or Amazon Security Lake. See [Audit log connectors](/enterprise/audit-log-connectors/overview#set-up-a-connector-in-configjson). |
 | `object_storage` | object  | Optional. When set, archives audit events to S3/GCS in addition to the database. Setting it is what enables archival — there is no separate on/off flag. See [Archiving to Object Storage](#archiving-to-object-storage). |
 | `archive_interval` | string | Archival window size, as a Go duration string (e.g. `"6h"`). Also the nominal period of the archival job. Default: `"24h"`. Minimum: `"5m"` (lower values are clamped up). |
 | `archive_grace_period` | string | How long a window is held open past its end before it may be archived, absorbing clock skew and late inserts. Must be **strictly less than** `archive_interval`. Default: `"15m"`. |
@@ -76,11 +78,13 @@ Every create, update and delete on the management API writes an audit event, inc
 
 Reads are not recorded by default, since dashboard polling would bury the changes. These reads are still recorded:
 
-- Revealing or copying a virtual key (`/reveal`, `/copy`).
+- Revealing or copying a virtual key (`/reveal`, `/copy`), named `virtual_key.secret_revealed` and `virtual_key.secret_copied`.
 - Exporting audit logs and downloading skill bundles.
 - SSO login callbacks, and any request a handler tags with an explicit action or a high severity.
 
 Set `include_reads` to `true` to record every GET as before.
+
+Messages to the Bifrost MCP on `POST /v1/mcp` are reads too. A tool call runs as a request to the route the tool maps to, and that request is recorded under its own event name with the caller as initiator, so calling `createVirtualKey` through the Bifrost MCP writes a `virtual_key.created` row. With `include_reads` on, each message also gets a row of its own: `bifrost_mcp.initialized`, `bifrost_mcp.tools_listed`, `bifrost_mcp.tool_called` (action `access`, the tool's name as target ID) or `bifrost_mcp.message_received` for any other method.
 
 Each event also carries what changed, who acted and how:
 
@@ -119,7 +123,9 @@ Changes your identity provider pushes over SCIM are recorded as system events (`
 
 A request that has no named event still gets a name derived from the route. A write below an entity is named after the sub-route with action `update`, so it never reads as the entity itself being deleted. Route-derived names are not listed in the [event reference](#event-reference).
 
-POST routes that only test or preview something are recorded with action `read`, so a dry run never reads as a change. `POST /api/cluster/diagnostic` reads `cluster.diagnostic_run`, and webhook tests, previews, verify and discovery calls read `.tested`, `.previewed`, `.verified` and `.config_discovered` (or `.endpoints_discovered`, `.claims_discovered`).
+POST routes that only test or preview something are recorded with action `read`, so a dry run never reads as a change. `POST /api/cluster/diagnostic` reads `cluster.diagnostic_run`, and webhook tests, previews, verify and discovery calls read `.tested`, `.previewed`, `.verified` and `.config_discovered` (or `.endpoints_discovered`, `.claims_discovered`). Relay usage previews and OpenAPI spec fetches read `relay.usage_previewed` and `relay.openapi_spec_fetched`, model router classifications and suggestion impact previews read `model_router.classified` and `model_router.impact_previewed`, and starting a provider sign-in reads `provider.sign_in_started`. The sign-in's device code polling is not recorded.
+
+Derived names use the entity a route acts on: `DELETE /api/warp/conversations/{id}` reads `warp_conversation.deleted`, routes under `/api/routing/model-routers/{id}` read `model_router.*`, and routes under `/api/scim/providers/{name}` read `identity_provider.*` with the provider as target. A Warp chat message reads `warp_conversation.message_sent`.
 
 Role assignment, role permission changes, API key creation and updates, identity provider changes, license uploads, SCIM provisioning token rotation, trusted network changes, Edge app approvals and changes to the Edge legacy CA key cutoff are recorded at severity `high`.
 
@@ -174,6 +180,8 @@ Every event Bifrost records by name, grouped by area. Events marked "System even
 | `virtual_key.user_detached`           | A user's access to a virtual key is removed.                                             |
 | `virtual_key.budget_override_updated` | A temporary budget override is set on a virtual key.                                     |
 | `virtual_key.budget_override_removed` | A virtual key's budget override is cleared.                                              |
+| `virtual_key.secret_revealed`         | Someone reveals a virtual key's value in the dashboard.                                  |
+| `virtual_key.secret_copied`           | Someone copies a virtual key's value from the dashboard.                                 |
 
 ### Providers, models and pricing
 
@@ -406,6 +414,7 @@ Every event Bifrost records by name, grouped by area. Events marked "System even
 | `network_trust.removed`                | A network range is removed from the trusted networks list. Severity `high`.                       |
 | `app.approval_updated`                 | An app is approved or blocked for Edge devices, one at a time or in a batch. Severity `high`.     |
 | `mcp_server.approval_updated`          | An MCP server is approved or blocked for Edge devices, one at a time or in a batch.               |
+| `edge_app_setting.updated`             | A user changes one of their own Edge app settings, such as a default model.                       |
 
 ### Logs, alerts and webhooks
 
@@ -462,6 +471,7 @@ Every event Bifrost records by name, grouped by area. Events marked "System even
 | `audit.settings_changed` | System event. The `audit_logs` settings differ from the previous boot. Severity `high`. |
 | `audit.logging_disabled` | System event. Bifrost boots with audit logging turned off. Written once, on the first such boot. Severity `high`. |
 | `audit.retention_purged` | System event. Retention deletes audit rows older than the retention period.           |
+| `audit.connector_updated` | An [audit log connector](/enterprise/audit-log-connectors/overview) is saved: turned on or off, or its settings changed. Secrets are masked in the diff. Severity `high`. |
 
 ## Signing keys
 

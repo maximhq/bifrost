@@ -1372,6 +1372,15 @@ type ResponsesParametersReasoning struct {
 	Summary         *string `json:"summary"`                    // "auto" | "concise" | "detailed"
 	MaxTokens       *int    `json:"max_tokens,omitempty"`       // Maximum number of tokens to generate for the reasoning output (required for anthropic)
 	Type            *string `json:"type,omitempty"`             // Anthropic thinking.type: "between_tools" (no up-front thinking); independent of effort
+
+	BlockBinding *ReasoningBlockBinding `json:"block_binding,omitempty"` // Anthropic thinking.block_binding; sent only to hosts that take it
+}
+
+// ReasoningBlockBinding is Anthropic's thinking.block_binding: what the host does with a replayed
+// thinking block bound to a different conversation. Anthropic-family hosts with the
+// thinking-binding-controls beta receive it with thinking on; every other provider ignores it.
+type ReasoningBlockBinding struct {
+	PrefixMismatchBehavior *string `json:"prefix_mismatch_behavior,omitempty"` // "error" | "drop_block"
 }
 
 type ResponsesResponseConversationStruct struct {
