@@ -76,8 +76,8 @@ Base Labels:
 - `alias`: Alias resolved to this model (empty if none)
 - `method`: Request type (`chat`, `text`, `embedding`, `speech`, `transcription`)
 - `app`: Calling client classified from the User-Agent (`Claude Code`, `Cursor`, `Codex CLI`, ..., `API`, or `Other`); empty when no User-Agent was sent
-- `virtual_key_id`: Virtual key ID
-- `virtual_key_name`: Virtual key name
+- `virtual_key_id`: Virtual key ID (only when `virtual_key_labels_enabled` is on, see below)
+- `virtual_key_name`: Virtual key name (only when `virtual_key_labels_enabled` is on, see below)
 - `routing_engine_used`: Comma-separated routing engines used (`routing-rule`, `governance`, `loadbalancing`, `model-catalog`, `core`). `core` is emitted when the Bifrost orchestrator itself makes a routing decision — i.e. a fallback transition or a retry transition.
 - `routing_rule_id`: Routing rule ID that matched the request
 - `routing_rule_name`: Routing rule name that matched the request
@@ -91,6 +91,8 @@ Base Labels:
 - custom labels: Custom labels configured in the Bifrost configuration
 
 `user_id` / `user_name` are not Base Labels. They are opt-in via the telemetry plugin's `user_labels_enabled` config field, because user identity has unbounded cardinality and multiplies series count. See [Prometheus → User Labels](/features/observability/prometheus#user-labels).
+
+`virtual_key_id` / `virtual_key_name` are opt-in via the telemetry plugin's `virtual_key_labels_enabled` config field (default `false`), because series count grows with the number of virtual keys. The setting also controls these labels on the MCP, A2A and relay metrics. See [Prometheus → Virtual Key Labels](/features/observability/prometheus#virtual-key-labels).
 
 <Note>
 `bifrost_overhead_component_microseconds` is off by default. Enable it with the telemetry plugin's `overhead_breakdown_enabled` config field (a sibling of `metrics_enabled`). It carries the Base Labels above plus an `overhead_component` label whose value is one of ten fixed categories (`serialization`, `conversion`, `plugins`, `middleware`, `routing`, `processing`, `networking`, `streaming`, `miscellaneous`, `other`), the same categories the Bifrost UI's log-detail overhead breakdown groups into; summing the components for a given label set reconstructs `bifrost_overhead_latency_microseconds`. Because the breakdown is derived from completed trace spans, it only populates when tracing is active for the request. See [Prometheus → Overhead Breakdown](/features/observability/prometheus#overhead-breakdown).
@@ -119,7 +121,7 @@ MCP Labels:
 - `mcp_tool_name`: Tool name invoked
 - `mcp_method`: MCP method — `tools/call`
 - `error_type`: `auth_required` or `_OTHER` on failure; empty on success
-- MCP governance labels: `virtual_key_id` / `virtual_key_name`, `team_id` / `team_name`, `customer_id` / `customer_name`, `business_unit_id` / `business_unit_name`
+- MCP governance labels: `virtual_key_id` / `virtual_key_name` (only when `virtual_key_labels_enabled` is on), `team_id` / `team_name`, `customer_id` / `customer_name`, `business_unit_id` / `business_unit_name`
 
 <Note>
   Only tool executions are recorded — lifecycle operations (`ping` / `list_tools`) and codemode tools are skipped. Unlike the LLM metrics, MCP metrics do **not** carry `provider` / `model` or a `network_transport` label.
