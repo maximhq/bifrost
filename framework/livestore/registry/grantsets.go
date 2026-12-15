@@ -29,7 +29,8 @@ type GrantSet struct {
 	// VirtualMCPIDs are the virtual MCPs assigned to the owner, ascending.
 	VirtualMCPIDs []uint
 	Agents        []string
-	Relays        []string
+	// Relays are the owner's relay grants, each with the routes it allows.
+	Relays []schemas.RelayPermit
 }
 
 // ProviderGrant is one provider config's grant: the provider, its weight, which models it allows
@@ -45,11 +46,16 @@ type ProviderGrant struct {
 }
 
 // MCPGrant is one MCP config's grant: the client, as its row was read when the owner was, and the
-// tools it may execute.
+// tools it may execute. ClientRowID and ClientName are set only when the holder's rows reference
+// the client's row (a virtual key's configs, and holders whose rows preload the client). A grant
+// set built from rows that reference the client by client_id alone carries ClientID only, and a
+// reader that needs the name looks the client up by ClientID in the MCP clients collection.
 type MCPGrant struct {
-	// ClientRowID is the client's row ID, the config's mcp_client_id.
+	// ClientRowID is the client's row ID, the config's mcp_client_id; 0 when the holder's rows
+	// name the client by client_id only.
 	ClientRowID uint
-	// ClientID and ClientName are the client's client_id and name.
+	// ClientID is the client's client_id, always set. ClientName is its name, "" when the holder's
+	// rows name the client by client_id only.
 	ClientID   string
 	ClientName string
 	Tools      schemas.WhiteList
@@ -113,6 +119,36 @@ func GrantedAgents(g *GrantSet) []string {
 	return g.Agents
 }
 
+// GrantedRelays lists the relays g grants, by name.
+func GrantedRelays(g *GrantSet) []string {
+	if g == nil || len(g.Relays) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(g.Relays))
+	for _, r := range g.Relays {
+		out = append(out, r.Relay)
+	}
+	return out
+}
+
+// GrantedRelayRoutes lists the relay routes g grants by ID, by primary key (RelayRouteKey). A grant
+// of every route of a relay names none.
+func GrantedRelayRoutes(g *GrantSet) []string {
+	if g == nil {
+		return nil
+	}
+	var out []string
+	for _, r := range g.Relays {
+		if r.Routes.IsUnrestricted() {
+			continue
+		}
+		for _, id := range r.Routes {
+			out = append(out, RelayRouteKey(r.Relay, id))
+		}
+	}
+	return out
+}
+
 // GrantedVirtualMCPs lists the virtual MCPs assigned in g, by primary key (VirtualMCPKey).
 func GrantedVirtualMCPs(g *GrantSet) []string {
 	if g == nil || len(g.VirtualMCPIDs) == 0 {
@@ -160,7 +196,11 @@ func SealGrantSet(g *GrantSet) *GrantSet {
 		w.Num(uint64(id))
 	}
 	w.Strs(g.Agents)
-	w.Strs(g.Relays)
+	w.Count(len(g.Relays), g.Relays == nil)
+	for i := range g.Relays {
+		w.Str(g.Relays[i].Relay)
+		w.Strs(g.Relays[i].Routes)
+	}
 	g.ID = w.Sum()
 	return g
 }

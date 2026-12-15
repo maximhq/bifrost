@@ -34,6 +34,17 @@ type GeminiInteractionsTarget struct {
 	SendBackRawResponse        bool
 	Logger                     schemas.Logger
 	PollAPIVersion             string // version segment job accounting's passthrough poll reads the run under ("" for Gemini, whose base URL carries it)
+	// CheckBody, when set, is given the create body as it will be sent; an error it returns is
+	// answered instead of sending the body.
+	CheckBody func(body []byte) *schemas.BifrostError
+}
+
+// checkCreateBody runs the target's CheckBody on a create body.
+func (t *GeminiInteractionsTarget) checkCreateBody(body []byte) *schemas.BifrostError {
+	if t.CheckBody == nil {
+		return nil
+	}
+	return t.CheckBody(body)
 }
 
 // interactionJob names the stored run an Interactions response reports on, for job accounting to
@@ -384,6 +395,9 @@ func InteractionsResponses(ctx *schemas.BifrostContext, t *GeminiInteractionsTar
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
+	if bifrostErr := t.checkCreateBody(body); bifrostErr != nil {
+		return nil, bifrostErr
+	}
 	respBody, latency, headers, bifrostErr := executeGeminiInteractionsUnary(ctx, t, http.MethodPost, t.url("", nil), body)
 	if bifrostErr != nil {
 		return nil, bifrostErr
@@ -520,6 +534,9 @@ func InteractionsResponsesStream(ctx *schemas.BifrostContext, t *GeminiInteracti
 	}
 	body, bifrostErr := buildGeminiInteractionsBody(ctx, request, true)
 	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	if bifrostErr := t.checkCreateBody(body); bifrostErr != nil {
 		return nil, bifrostErr
 	}
 	query := url.Values{"alt": []string{"sse"}}

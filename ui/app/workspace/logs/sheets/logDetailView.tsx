@@ -50,7 +50,7 @@ import {
 } from "@/lib/constants/logs";
 import { getLogRoutingPanel } from "@/lib/registries/logs";
 import { useGetLogsQuery, useGetProvidersQuery } from "@/lib/store";
-import { COMPLEXITY_MECHANISM_LABELS } from "@/lib/types/complexityRouter";
+import { COMPLEXITY_MECHANISM_LABELS } from "@/lib/types/modelRouters";
 import {
 	BatchRequestCounts,
 	ContentBlock,
@@ -88,6 +88,7 @@ import CollapsibleBox from "../views/collapsibleBox";
 import ImageView from "../views/imageView";
 import LogChatMessageView, { LogChatFileBlockView } from "../views/logChatMessageView";
 import LogEntryDetailsView from "../views/logEntryDetailsView";
+import { SafeguardsBadge, SafeguardsDetail, safeguardToolNames } from "../views/safeguardsDetail";
 import LogLevelTabs from "../views/logLevelTabs";
 import OCRView from "../views/ocrView";
 import PassthroughBodyBox from "../views/passthroughBodyBox";
@@ -350,6 +351,7 @@ const OUTPUT_COST_LABELS: [keyof OutputCostDetails, ParseKeys<"observability">][
 	["reasoning_cost", "logs.detail.costDetails.reasoning"],
 	["citation_cost", "logs.detail.costDetails.citations"],
 	["search_queries_cost", "logs.detail.costDetails.webSearch"],
+	["avatar_cost", "logs.detail.costDetails.avatar"],
 ];
 
 // Lists the non-zero cost categories; undefined when there are none or text is the only one.
@@ -1096,6 +1098,7 @@ export function LogDetailView({
 								</Badge>
 								{showsPassthroughTag(log) && <PassthroughTag testId="logdetails-passthrough-tag" />}
 								<StatusPill status={log.status as Status} />
+								<SafeguardsBadge log={log} />
 								{statusCode != null && (
 									<Badge
 										variant="outline"
@@ -1104,14 +1107,20 @@ export function LogDetailView({
 										{statusCode}
 									</Badge>
 								)}
-								{log.routing_rule && (
+								{log.model_router_id && (
 									<Link
 										to="/workspace/logs"
-										search={(prev) => ({ ...prev, offset: 0, selected_log: "", routing_rule_ids: [log.routing_rule!.id] })}
-										data-testid="logdetails-header-routing-rule-link"
+										search={(prev) => ({
+											...prev,
+											offset: 0,
+											selected_log: "",
+											model_router_ids: [log.model_router_id!],
+											routing_rule_ids: [],
+										})}
+										data-testid="logdetails-header-model-router-link"
 									>
 										<Badge variant="outline" className="bg-card text-muted-foreground rounded-sm px-2 py-0.5 font-normal hover:underline">
-											{t("logs.detail.rule")}: {log.routing_rule.name}
+											{t("labels.modelRouter")}: {log.model_router_name || log.model_router_id}
 										</Badge>
 									</Link>
 								)}
@@ -1196,18 +1205,24 @@ export function LogDetailView({
 									<CopyInlineButton text={log.cache_debug.cache_id} testId="logdetails-copy-cache-id-button" />
 								</div>
 							)}
-							{log.routing_rule && (
+							{log.model_router_id && (
 								<div className="mt-1 flex items-center gap-2">
 									<div className="text-muted-foreground w-24 shrink-0 text-[10.5px] font-semibold tracking-wider uppercase">
-										{t("logs.detail.rule")}
+										{t("labels.modelRouter")}
 									</div>
 									<Link
 										to="/workspace/logs"
-										search={(prev) => ({ ...prev, offset: 0, selected_log: "", routing_rule_ids: [log.routing_rule!.id] })}
+										search={(prev) => ({
+											...prev,
+											offset: 0,
+											selected_log: "",
+											model_router_ids: [log.model_router_id!],
+											routing_rule_ids: [],
+										})}
 										className="truncate text-[13px] font-medium text-blue-600 hover:underline dark:text-blue-400"
-										data-testid="logdetails-header-rule-link"
+										data-testid="logdetails-header-router-link"
 									>
-										&ldquo;{log.routing_rule.name}&rdquo;
+										&ldquo;{log.model_router_name || log.model_router_id}&rdquo;
 									</Link>
 								</div>
 							)}
@@ -1772,22 +1787,6 @@ export function LogDetailView({
 										}
 									/>
 								)}
-								{log.routing_rule && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={t("labels.routingRule")}
-										value={
-											<Link
-												to="/workspace/logs"
-												search={(prev) => ({ ...prev, offset: 0, selected_log: "", routing_rule_ids: [log.routing_rule!.id] })}
-												className="text-blue-600 hover:underline dark:text-blue-400"
-												data-testid="logdetails-routing-rule-link"
-											>
-												{log.routing_rule.name}
-											</Link>
-										}
-									/>
-								)}
 								{log.model_router_id && (
 									<LogEntryDetailsView
 										className="w-full"
@@ -1795,7 +1794,13 @@ export function LogDetailView({
 										value={
 											<Link
 												to="/workspace/logs"
-												search={(prev) => ({ ...prev, offset: 0, selected_log: "", model_router_ids: [log.model_router_id!] })}
+												search={(prev) => ({
+													...prev,
+													offset: 0,
+													selected_log: "",
+													model_router_ids: [log.model_router_id!],
+													routing_rule_ids: [],
+												})}
 												className="text-blue-600 hover:underline dark:text-blue-400"
 												data-testid="logdetails-model-router-link"
 											>
@@ -2572,6 +2577,15 @@ export function LogDetailView({
 											</div>
 										))}
 									</div>
+								</div>
+							</>
+						)}
+						{!isContainer && (log.safeguards?.outcome || log.safeguards?.stage) && (
+							<>
+								<DottedSeparator />
+								<div className="space-y-4" data-testid="logdetails-safeguards">
+									<BlockHeader title={t("logs.detail.safeguards")} />
+									<SafeguardsDetail safeguards={log.safeguards} toolNames={safeguardToolNames(log)} />
 								</div>
 							</>
 						)}

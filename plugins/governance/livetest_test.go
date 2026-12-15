@@ -523,7 +523,7 @@ func (h *liveHarness) ensureMCPClient(clientID, name, slug string, allowByDefaul
 		ID: clientID, Name: name, EndpointSlug: slug, AllowByDefault: allowByDefault,
 		ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("https://" + clientID + ".example/mcp"),
 		AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
-	}); err != nil {
+	}, nil); err != nil {
 		return 0, err
 	}
 	if err := h.db.Select("id").Where("client_id = ?", clientID).First(&row).Error; err != nil {
@@ -847,11 +847,11 @@ func (h *liveHarness) writeVirtualKey(vk *configstoreTables.TableVirtualKey, lis
 			return err
 		}
 	}
-	for _, g := range vk.RelayGrants {
+	for _, g := range vk.DeclaredRelayConfigs() {
 		if err := h.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&configstoreTables.TableRelay{Name: g.RelayName, ConfigJSON: "{}"}).Error; err != nil {
 			return err
 		}
-		if err := h.db.Omit(clause.Associations).Create(&configstoreTables.TableVirtualKeyRelayGrant{VirtualKeyID: vk.ID, RelayName: g.RelayName}).Error; err != nil {
+		if err := h.db.Omit(clause.Associations).Create(&configstoreTables.TableVirtualKeyRelayGrant{VirtualKeyID: vk.ID, RelayName: g.RelayName, Routes: g.Routes}).Error; err != nil {
 			return err
 		}
 	}

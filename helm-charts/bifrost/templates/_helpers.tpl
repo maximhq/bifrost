@@ -388,6 +388,8 @@ false
 {{- if .provider }}{{- $_ := set $warp "provider" .provider }}{{- end }}
 {{- if .model }}{{- $_ := set $warp "model" .model }}{{- end }}
 {{- if .apiKeyId }}{{- $_ := set $warp "api_key_id" .apiKeyId }}{{- end }}
+{{- /* An empty string clears the stored key, so render it whenever set. */ -}}
+{{- if hasKey . "virtualKeyId" }}{{- $_ := set $warp "virtual_key_id" .virtualKeyId }}{{- end }}
 {{- if hasKey . "additionalModels" }}
 {{- $models := list }}
 {{- range .additionalModels }}
@@ -478,6 +480,9 @@ false
 {{- if hasKey .Values.bifrost.client "retainContentInObjectStorage" }}
 {{- $_ := set $client "retain_content_in_object_storage" .Values.bifrost.client.retainContentInObjectStorage }}
 {{- end }}
+{{- if hasKey .Values.bifrost.client "objectStorageTags" }}
+{{- $_ := set $client "object_storage_tags" .Values.bifrost.client.objectStorageTags }}
+{{- end }}
 {{- if hasKey .Values.bifrost.client "allowPerRequestContentStorageOverride" }}
 {{- $_ := set $client "allow_per_request_content_storage_override" .Values.bifrost.client.allowPerRequestContentStorageOverride }}
 {{- end }}
@@ -492,6 +497,9 @@ false
 {{- end }}
 {{- if hasKey .Values.bifrost.client "dumpErrorsInConsoleLogs" }}
 {{- $_ := set $client "dump_errors_in_console_logs" .Values.bifrost.client.dumpErrorsInConsoleLogs }}
+{{- end }}
+{{- if hasKey .Values.bifrost.client "disableBifrostUserAgent" }}
+{{- $_ := set $client "disable_bifrost_user_agent" .Values.bifrost.client.disableBifrostUserAgent }}
 {{- end }}
 {{- if .Values.bifrost.client.webhookConfig }}
 {{- $webhookConfig := dict }}
@@ -865,6 +873,7 @@ false
 {{- if .provider_configs }}{{- $_ := set $vk "provider_configs" .provider_configs }}{{- end }}
 {{- if .mcp_configs }}{{- $_ := set $vk "mcp_configs" .mcp_configs }}{{- end }}
 {{- /* Rendered as declared; [] must survive so the key hash records an explicit empty list. */ -}}
+{{- if hasKey . "relay_configs" }}{{- $_ := set $vk "relay_configs" (default (list) .relay_configs) }}{{- end }}
 {{- if hasKey . "relay_grants" }}{{- $_ := set $vk "relay_grants" (default (list) .relay_grants) }}{{- end }}
 {{- $vks = append $vks $vk }}
 {{- end }}
@@ -872,9 +881,6 @@ false
 {{- end }}
 {{- if hasKey .Values.bifrost.governance "projects" }}
 {{- $_ := set $governance "projects" (default (list) .Values.bifrost.governance.projects) }}
-{{- end }}
-{{- if .Values.bifrost.governance.routingRules }}
-{{- $_ := set $governance "routing_rules" .Values.bifrost.governance.routingRules }}
 {{- end }}
 {{- if .Values.bifrost.governance.modelConfigs }}
 {{- $_ := set $governance "model_configs" .Values.bifrost.governance.modelConfigs }}
@@ -884,9 +890,6 @@ false
 {{- end }}
 {{- if .Values.bifrost.governance.pricingOverrides }}
 {{- $_ := set $governance "pricing_overrides" .Values.bifrost.governance.pricingOverrides }}
-{{- end }}
-{{- if .Values.bifrost.governance.complexityAnalyzerConfig }}
-{{- $_ := set $governance "complexity_analyzer_config" .Values.bifrost.governance.complexityAnalyzerConfig }}
 {{- end }}
 {{- if .Values.bifrost.governance.authConfig }}
 {{- $authConfig := dict }}
@@ -910,7 +913,7 @@ false
 {{- $_ := set $governance "auth_config" $authConfig }}
 {{- end }}
 {{- end }}
-{{- if or $governance.budgets $governance.rate_limits $governance.customers $governance.teams $governance.business_units $governance.roles $governance.virtual_keys (hasKey $governance "projects") $governance.routing_rules $governance.model_configs $governance.providers $governance.pricing_overrides $governance.complexity_analyzer_config $governance.auth_config }}
+{{- if or $governance.budgets $governance.rate_limits $governance.customers $governance.teams $governance.business_units $governance.roles $governance.virtual_keys (hasKey $governance "projects") $governance.model_configs $governance.providers $governance.pricing_overrides $governance.auth_config }}
 {{- $_ := set $config "governance" $governance }}
 {{- end }}
 {{- end }}
@@ -1402,6 +1405,9 @@ false
 {{- if and .Values.storage.logsStore.objectStorage .Values.storage.logsStore.objectStorage.enabled }}
 {{- $os := .Values.storage.logsStore.objectStorage }}
 {{- $osConfig := dict "type" $os.type "bucket" $os.bucket }}
+{{- if $os.id }}
+{{- $_ := set $osConfig "id" $os.id }}
+{{- end }}
 {{- if $os.prefix }}
 {{- $_ := set $osConfig "prefix" $os.prefix }}
 {{- end }}
@@ -1471,6 +1477,14 @@ false
 {{- end }}
 {{- end }}
 {{- $_ := set (index $config "logs_store") "object_storage" $osConfig }}
+{{- if .Values.storage.logsStore.objectStoragePeers }}
+{{- if not $os.id }}
+{{- fail "ERROR: storage.logsStore.objectStorage.id is required when storage.logsStore.objectStoragePeers is set, so log rows can name the store that holds their payload." }}
+{{- end }}
+{{- $_ := set (index $config "logs_store") "object_storage_peers" .Values.storage.logsStore.objectStoragePeers }}
+{{- end }}
+{{- else if .Values.storage.logsStore.objectStoragePeers }}
+{{- fail "ERROR: storage.logsStore.objectStoragePeers requires storage.logsStore.objectStorage.enabled: true with an id." }}
 {{- end }}
 {{- if .Values.storage.logsStore.objectStorageExcludeFields }}
 {{- $_ := set (index $config "logs_store") "object_storage_exclude_fields" .Values.storage.logsStore.objectStorageExcludeFields }}
@@ -1820,6 +1834,9 @@ false
 {{- if $client.endpointSlug }}
 {{- $_ := set $cc "endpoint_slug" $client.endpointSlug }}
 {{- end }}
+{{- with $client.description }}
+{{- $_ := set $cc "description" . }}
+{{- end }}
 {{- /* Map tlsConfig -> tls_config (only for http/sse/websocket connection types) */ -}}
 {{- if and $client.tlsConfig (or (eq $client.connectionType "http") (eq $client.connectionType "sse") (eq $client.connectionType "websocket")) }}
 {{- $tls := dict }}
@@ -1977,9 +1994,6 @@ false
 {{- end }}
 {{- if .Values.bifrost.plugins.governance.enabled }}
 {{- $governanceConfig := dict }}
-{{- if hasKey .Values.bifrost.plugins.governance.config "is_vk_mandatory" }}
-{{- $_ := set $governanceConfig "is_vk_mandatory" .Values.bifrost.plugins.governance.config.is_vk_mandatory }}
-{{- end }}
 {{- if .Values.bifrost.plugins.governance.config.required_headers }}
 {{- $_ := set $governanceConfig "required_headers" .Values.bifrost.plugins.governance.config.required_headers }}
 {{- end }}
@@ -2133,6 +2147,12 @@ false
 {{- end }}
 {{- if hasKey $inputConfig "overhead_breakdown_enabled" }}
 {{- $_ := set $otelConfig "overhead_breakdown_enabled" $inputConfig.overhead_breakdown_enabled }}
+{{- end }}
+{{- if hasKey $inputConfig "virtual_key_labels_enabled" }}
+{{- $_ := set $otelConfig "virtual_key_labels_enabled" $inputConfig.virtual_key_labels_enabled }}
+{{- end }}
+{{- if hasKey $inputConfig "user_labels_enabled" }}
+{{- $_ := set $otelConfig "user_labels_enabled" $inputConfig.user_labels_enabled }}
 {{- end }}
 {{- end }}
 {{- $plugin := dict "enabled" true "name" "otel" "config" $otelConfig }}

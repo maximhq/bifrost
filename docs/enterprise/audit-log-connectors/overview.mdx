@@ -1,0 +1,147 @@
+---
+title: "Audit Log Connectors"
+description: "Stream Bifrost Enterprise audit events to Splunk, Sumo Logic, or Amazon Security Lake as they happen."
+icon: "plug"
+keywords: ["audit logs", "siem", "splunk", "sumo logic", "security lake", "ocsf", "connectors"]
+---
+
+## Overview
+
+Audit log connectors send every [audit event](/enterprise/audit-logs) to a SIEM or security data lake shortly after it is recorded: within a few seconds for Splunk and Sumo Logic, and on the next flush for Security Lake, which is every 5 minutes by default. Your security team can then alert on, search, and retain the audit trail in the tools they already use.
+
+Bifrost has three connectors:
+
+| Connector | `type` value | What Bifrost sends | Setup |
+| --- | --- | --- | --- |
+| [Splunk](/enterprise/audit-log-connectors/splunk) | `splunk` | JSON events to an HTTP Event Collector (HEC) | HEC URL and token |
+| [Sumo Logic](/enterprise/audit-log-connectors/sumo-logic) | `sumologic` | JSON lines to an HTTP Logs & Metrics Source | Source URL |
+| [Amazon Security Lake](/enterprise/audit-log-connectors/security-lake) | `securitylake` | OCSF API Activity records as Parquet objects in S3 | Custom source location, provider role and external ID |
+
+You can turn on any combination of them. Each connector receives its own copy of every event.
+
+Connectors add to the audit log. They do not replace it. Bifrost keeps writing every event to its own store and to [object storage archives](/enterprise/audit-logs#archiving-to-object-storage) when those are configured, so the dashboard and exports keep working whatever a connector does.
+
+<Note>
+Connectors forward events recorded after they are turned on. They do not backfill older events. To move history into a SIEM, [export](/enterprise/audit-logs#exporting-audit-logs) it from the dashboard and import the file.
+</Note>
+
+---
+
+## Set up a connector in the dashboard
+
+1. Open **Audit Logs** and select **Connectors** in the page header.
+2. Pick the connector from the list on the left.
+3. Fill in its settings. Each connector page below lists the fields.
+4. Select **Send test event** to send one synthetic event with the settings in the form. Nothing is saved yet. The test event has the tag `bifrost_connector_test`, so you can find it at the destination and filter it out of dashboards.
+5. Turn on **Enabled** and select **Save**.
+
+Saving a connector applies it on every node in a cluster. There is no restart.
+
+<Frame caption="A Splunk connector defined in config.json and since edited in the dashboard. The status card shows cluster-wide totals.">
+  <img src="/media/enterprise-audit-connectors-splunk.png" alt="Audit log connectors page with the Splunk connector selected" />
+</Frame>
+
+Viewing connectors needs the `View` permission on the **AuditLogs** resource. Saving and sending test events need `Update`. See [Roles and permissions](/enterprise/rbac).
+
+## Set up a connector in config.json
+
+Declare connectors under `audit_logs.connectors`. Each entry takes the connector `type`, `enabled`, and a `config` object with the same fields as the dashboard form.
+
+```json
+{
+  "audit_logs": {
+    "hmac_key": "env.AUDIT_HMAC_KEY",
+    "connectors": [
+      {
+        "type": "splunk",
+        "enabled": true,
+        "config": {
+          "endpoint": "https://splunk.example.com:8088",
+          "token": "env.SPLUNK_HEC_TOKEN",
+          "index": "bifrost_audit"
+        }
+      },
+      {
+        "type": "securitylake",
+        "enabled": true,
+        "config": {
+          "location": "s3://aws-security-data-lake-us-east-1-abcd1234/ext/bifrost-audit/1.0/",
+          "region": "us-east-1",
+          "account_id": "123456789012",
+          "role_arn": "arn:aws:iam::123456789012:role/AmazonSecurityLake-Provider-bifrost-audit",
+          "external_id": "env.SECURITY_LAKE_EXTERNAL_ID"
+        }
+      }
+    ]
+  }
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `type` | string | `splunk`, `sumologic` or `securitylake`. Each type may appear once. |
+| `enabled` | boolean | When `false`, the connector is saved but sends nothing. |
+| `config` | object | The connector's settings. See the [Splunk](/enterprise/audit-log-connectors/splunk#configuration), [Sumo Logic](/enterprise/audit-log-connectors/sumo-logic#configuration) and [Security Lake](/enterprise/audit-log-connectors/security-lake#configuration) pages. |
+
+Secret fields accept a literal value, an `env.NAME` reference, or a `vault.` path when [secret management](/enterprise/secret-management) is set up. Bifrost resolves references each time it loads the connector, so rotating the environment variable or vault secret takes effect on the next restart.
+
+Bifrost reads `audit_logs.connectors` at startup and writes each entry to its config store.
+
+- An entry is written when it is new or when its text in the file changed since the last startup. If an admin edits the same connector in the dashboard and the file stays the same, the dashboard edit survives restarts.
+- Connectors that are only in the dashboard are kept, unless config.json is the source of truth for your deployment. In that case the file always wins and connectors missing from it are removed.
+- An invalid entry is logged and skipped. Bifrost still starts, and the connector keeps its previous settings.
+
+When a connector comes from config.json, its dashboard page says so. It also notes when someone has since changed it in the dashboard, and when config.json is the source of truth and dashboard edits will be overwritten at the next restart.
+
+---
+
+## Secrets
+
+Connector secrets are the Splunk HEC token and CA certificate, the Sumo Logic source URL, and the Security Lake external ID and access keys.
+
+- **Storage.** Bifrost encrypts connector settings in its config store when config store encryption is on. When vault writes are turned on in [secret management](/enterprise/secret-management), literal secrets are written to vault and the config store keeps only the vault path.
+- **Display.** The dashboard and API never return a secret. They return it masked, showing only its first and last four characters, or the `env.` or `vault.` reference it came from.
+- **Saving a form without retyping secrets.** Sending a masked value back unchanged keeps the stored secret.
+- **Changing the destination.** A stored secret is only reused for the destination it was saved for. If you change where a Splunk connector sends events (the endpoint host or scheme, the CA certificate, or turning off certificate checks), you must enter the HEC token again. The same applies to the Security Lake external ID and access keys when the location, region, account ID or role changes. This stops someone with edit access from redirecting a saved credential to a server they control.
+- **References only from config.json.** The dashboard and API reject `env.` and `vault.` references in connector secrets, including on test sends. A reference resolves a value from the gateway's environment or vault, so allowing it from the dashboard would let an editor send any gateway secret to an endpoint of their choice. Declare references in config.json instead. A connector loaded from config.json keeps its references when you save it from the dashboard, as long as its destination stays the same.
+
+---
+
+## Delivery
+
+Each node in a cluster sends the events it records. Events reach the destination in batches.
+
+| | Splunk and Sumo Logic | Security Lake |
+| --- | --- | --- |
+| Batching | Every 2 seconds, or sooner when a batch reaches 1 MiB uncompressed. Batches are gzip compressed. | Every `flush_interval_seconds` (default 300), or sooner when 50,000 records are waiting. One Parquet object per event day per flush per node. |
+| Retries | Up to 5 attempts per batch, starting 250 ms apart and doubling, on network errors, timeouts, HTTP 408, 429 and 5xx. Other 4xx answers are not retried. | Up to 5 attempts per object, 1, 2, 4 and 8 seconds apart. |
+| Buffer per node | 8,192 events or 32 MiB waiting to send | 200,000 records or 128 MiB |
+| Largest event | 1 MiB | 1 MiB |
+
+Delivery is best effort. Events can be lost, and a batch sent again after a Splunk [indexer acknowledgement](/enterprise/audit-log-connectors/splunk#indexer-acknowledgement) timeout can arrive twice. When a batch still fails after its last attempt, or the buffer is full because the destination is down or slow, Bifrost drops those events and counts them as **Dropped**. Dropped events stay in the Bifrost audit log, so you can export and import them by hand. Bifrost does not replay them.
+
+When you disable a connector, change its settings, or stop a node, Bifrost sends what it has buffered before it stops: up to 5 seconds for Splunk and Sumo Logic, and up to 10 seconds for Security Lake.
+
+### Only high severity events
+
+Turn on **High severity only** (`high_severity_only: true`) to forward only events with severity `high`. These are the changes with the largest effect, such as granting a role, creating an admin API key, changing an identity provider, changing audit log settings, or changing a connector. Routine changes such as creating a virtual key are `info` and are skipped. The Bifrost audit log still records every event.
+
+### Delivery status
+
+Each connector page shows its status:
+
+| Field | Meaning |
+| --- | --- |
+| State | `active`, `disabled`, or `error` when the connector could not start with its saved settings. |
+| Sent | Events the destination accepted since the connector was last saved. |
+| Dropped | Events Bifrost gave up on since the connector was last saved. A failed test event also counts. |
+| Last success | When the destination last accepted a batch. |
+| Last error | The most recent delivery error, such as `destination answered 403` or `put object: AWS error AccessDenied`. |
+
+Sent and Dropped add up the counts of every node in the cluster, so every node shows the same numbers. Each node adds its counts every 5 seconds. Saving the connector starts both counters from zero.
+
+---
+
+## Auditing connector changes
+
+Saving a connector records an `audit.connector_updated` event with severity `high`, with the settings before and after the change and secrets masked. Redirecting or turning off the audit stream is as sensitive as turning off audit logging, so alert on this event.

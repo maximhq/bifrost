@@ -2481,6 +2481,62 @@
         "developer-tools"
       ],
       "icon_url": "https://spala.ai/brand/spala-logo-512.png"
+    },
+    {
+      "name": "Desearch",
+      "description": "Search the public web with Desearch. The web-search tool accepts a text query and returns a list of result links.",
+      "category": "Search",
+      "connection_type": "http",
+      "connection_url": "https://mcp.desearch.ai/mcp",
+      "auth_type": "headers",
+      "required_header_keys": [
+        "x-api-key"
+      ],
+      "docs_url": "https://www.desearch.ai/docs/guide/sdk/mcp",
+      "publisher": "Desearch",
+      "tags": [
+        "search",
+        "web-search"
+      ],
+      "icon_url": "https://mcp.desearch.ai/icon-64.png"
+    },
+    {
+      "name": "MimikFlow",
+      "description": "Connect AI tools to MimikFlow, an AI SDR, to work hot leads: buying signals, post engagers and profile visitors, multichannel follow-up on LinkedIn, email and WhatsApp, who to call first, replies to approve and booked meetings. Hosted remotely by MimikFlow; requires a MimikFlow account.",
+      "category": "Sales",
+      "connection_type": "http",
+      "connection_url": "https://mimikflow.com/api/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://mimikflow.com/features/mcp",
+      "publisher": "MimikFlow",
+      "tags": [
+        "mimikflow",
+        "sales",
+        "lead-generation",
+        "prospecting",
+        "outreach",
+        "hosted"
+      ],
+      "icon_url": "https://raw.githubusercontent.com/mohamedalani/mimikflow-mcp/f660de6/logo-400.png"
+    },
+    {
+      "name": "LogBrew",
+      "description": "Connect AI tools to LogBrew to read production errors with their stack traces, logs, traces, and releases, query product analytics, and triage issues. Hosted remotely by LogBrew.",
+      "category": "Developer Tools",
+      "connection_type": "http",
+      "connection_url": "https://logbrew.co/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://docs.logbrew.co/guides/mcp",
+      "publisher": "LogBrew",
+      "tags": [
+        "logbrew",
+        "errors",
+        "logs",
+        "tracing",
+        "observability",
+        "developer-tools"
+      ],
+      "icon_url": "/images/mcp-servers/logbrew.svg"
     }
   ]
 }

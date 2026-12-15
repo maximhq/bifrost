@@ -922,6 +922,54 @@ func TestResolveAccessStampsContentLoggingDecision(t *testing.T) {
 	}
 }
 
+// Resolving access to a virtual key marks the request as one whose caller may not name storage
+// locations a provider key does not list (the bucket rule providers apply before signing). Only
+// the settled grant sets it: an unresolvable credential and a request with no key leave it unset.
+func TestResolveAccessStampsCallerStorageRestriction(t *testing.T) {
+	// Mirrors schemas.BifrostContextKeyRestrictCallerStorageLocations (same string value).
+	restrictKey := schemas.BifrostContextKey("bifrost-restrict-caller-storage-locations")
+
+	t.Run("a resolved virtual key is restricted", func(t *testing.T) {
+		vk := buildVKForMCPStamping(nil)
+		plugin := newAccessTestPlugin(t, vk, &permitStore{})
+		ctx := emptyCtx()
+		ctx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, mcpTestVKValue), nil, nil, nil, nil, nil, nil))
+
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		require.Equal(t, vk.ID, ctx.Value(schemas.BifrostContextKeyGovernanceVirtualKeyID), "the key resolved")
+		assert.Equal(t, true, ctx.Value(restrictKey), "a virtual-key caller must carry the storage restriction")
+	})
+	// Core runs the pre-request hooks, where access is first resolved, with reserved writes
+	// blocked, so the mark must land through that block.
+	t.Run("a resolved virtual key is restricted while reserved writes are blocked", func(t *testing.T) {
+		vk := buildVKForMCPStamping(nil)
+		plugin := newAccessTestPlugin(t, vk, &permitStore{})
+		ctx := emptyCtx()
+		ctx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, mcpTestVKValue), nil, nil, nil, nil, nil, nil))
+		ctx.BlockRestrictedWrites()
+		defer ctx.UnblockRestrictedWrites()
+
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, true, ctx.Value(restrictKey), "the storage restriction was dropped by the reserved-write block")
+	})
+	t.Run("an unresolvable credential is not marked", func(t *testing.T) {
+		plugin := newAccessTestPlugin(t, buildVKForMCPStamping(nil), &permitStore{})
+		ctx := presentCtx("sk-bf-unknown")
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		assert.Nil(t, ctx.Value(restrictKey))
+	})
+	t.Run("a request with no key is not marked", func(t *testing.T) {
+		plugin := newAccessTestPlugin(t, buildVKForMCPStamping(nil), &permitStore{})
+		ctx := emptyCtx()
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		assert.Nil(t, ctx.Value(restrictKey))
+	})
+}
+
 // A key that turns content off also marks the request's root span, which is how connectors that
 // never see the request context (they are handed the finished trace) learn to strip content. The
 // mark is one-directional: a key that keeps content on, or inherits, leaves the span alone so it

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
-	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -233,21 +232,16 @@ func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 	logger = noopTestLogger{}
 	defer func() { logger = prevLogger }()
 	ctx := context.Background()
-	cs, err := configstore.NewConfigStore(ctx, &configstore.Config{
-		Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
-		Config: &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
-	}, noopTestLogger{})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = cs.Close(ctx) })
+	loggerPlugin := &logging.LoggerPlugin{}
+	loggerPlugin.SetBatchUsageReporter(removableGovernancePlugin{})
 	ls, err := logstore.NewLogStore(ctx, &logstore.Config{
 		Enabled: true, Type: logstore.LogStoreTypeSQLite,
 		Config: &logstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "logs.db")},
 	}, noopTestLogger{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ls.Close(ctx) })
-	loggerPlugin := &logging.LoggerPlugin{}
-	loggerPlugin.SetBatchUsageReporter(removableGovernancePlugin{})
-	cfg := &lib.Config{LiveStore: liveStoreForTest(t), SharedTables: &lib.SharedTables{}, ConfigStore: cs, LogsStore: ls}
+	cfg := libtest.Config(t, nil, nil)
+	cfg.LogsStore = ls
 	cfg.BasePlugins.Store(&[]schemas.BasePlugin{removableGovernancePlugin{}, loggerPlugin})
 	cfg.UpdatePluginOverallStatus(governance.PluginName, governance.PluginName, schemas.PluginStatusActive, nil, nil)
 	client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
@@ -261,7 +255,6 @@ func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 		Ctx:               bifrostCtx,
 		Config:            cfg,
 		Client:            client,
-		relays:            relay.NewManager(nil, nil),
 		TracingMiddleware: handlers.NewTracingMiddleware(tracer),
 	}
 	running, cancel := context.WithCancel(ctx)
@@ -273,7 +266,94 @@ func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 
 	assert.ErrorIs(t, running.Err(), context.Canceled, "the sweeper holding the removed plugin is stopped")
 	assert.NotNil(t, s.endpointSweeperCancel, "a replacement sweeper is started")
-	assert.True(t, s.relays.HasJobLookup(), "the replacement sweeper wired the relay job lookup")
 	assert.Nil(t, s.endpointUsageReporter(), "and no reporter is left for a new one")
 	assert.True(t, reflect.ValueOf(loggerPlugin).Elem().FieldByName("batchUsageReporter").IsNil(), "logging plugin batch reporter is cleared after governance removal")
+}
+
+// The response sweeper retrieves a background response through the Responses retrieve call, pinned
+// to the key that created it: a stored response belongs to the account of its creating key. A
+// provider error keeps its status so the settler can tell a deleted response from an outage, and a
+// provider with no retrieve at all is a final answer, not something to keep asking.
+func TestResponsePollerRetrievesTheResponseWithTheCreatingKey(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prevLogger }()
+
+	var mu sync.Mutex
+	var seenKeys, seenPaths []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenKeys = append(seenKeys, r.Header.Get("Authorization"))
+		seenPaths = append(seenPaths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/v1/responses/resp_srv" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"Response with id 'resp_gone' not found.","type":"invalid_request_error","code":null}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"resp_srv","object":"response","background":true,"status":"completed","model":"gpt-4o-2024-08-06","output":[],"usage":{"input_tokens":1000,"output_tokens":50,"total_tokens":1050}}`))
+	}))
+	defer upstream.Close()
+
+	cfg := libtest.FileOnly(t, &lib.Config{
+		ModelCatalog: catalogForTest(t, nil),
+	}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {
+			NetworkConfig: &schemas.NetworkConfig{
+				BaseURL:                        upstream.URL,
+				AllowPrivateNetwork:            true,
+				DefaultRequestTimeoutInSeconds: 5,
+			},
+		},
+		schemas.Anthropic: {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {
+			{ID: "key-other", Value: *schemas.NewSecretVar("sk-other"), Models: schemas.WhiteList{"*"}, Weight: 1},
+			{ID: "key-creator", Value: *schemas.NewSecretVar("sk-creator"), Models: schemas.WhiteList{"*"}, Weight: 1},
+		},
+		schemas.Anthropic: {{ID: "key-anthropic", Value: *schemas.NewSecretVar("sk-ant"), Models: schemas.WhiteList{"*"}, Weight: 1}},
+	})
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: lib.NewBaseAccount(cfg),
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	job := func(provider schemas.ModelProvider, id, keyID string) *cstables.TableProviderJob {
+		return &cstables.TableProviderJob{
+			Kind:          cstables.ProviderJobKindResponse,
+			Provider:      string(provider),
+			JobID:         id,
+			Model:         "gpt-4o",
+			SelectedKeyID: keyID,
+		}
+	}
+	poller := &bifrostResponsePoller{client: client}
+
+	// Several polls, so a key picked by weight rather than by the pin would show up.
+	for range 4 {
+		resp, err := poller.RetrieveResponse(context.Background(), job(schemas.OpenAI, "resp_srv", "key-creator"))
+		require.NoError(t, err)
+		require.NotNil(t, resp.ID)
+		assert.Equal(t, "resp_srv", *resp.ID)
+		require.NotNil(t, resp.Status)
+		assert.Equal(t, "completed", *resp.Status)
+		require.NotNil(t, resp.Usage)
+		assert.Equal(t, 1050, resp.Usage.TotalTokens)
+	}
+	mu.Lock()
+	assert.Equal(t, []string{"Bearer sk-creator", "Bearer sk-creator", "Bearer sk-creator", "Bearer sk-creator"}, seenKeys, "every poll uses the key that created the response")
+	assert.Equal(t, "GET /v1/responses/resp_srv", seenPaths[0])
+	mu.Unlock()
+
+	_, err = poller.RetrieveResponse(context.Background(), job(schemas.OpenAI, "resp_gone", "key-creator"))
+	require.Error(t, err)
+	assert.Equal(t, http.StatusNotFound, jobaccounting.ProviderCallStatus(err))
+	assert.Equal(t, jobaccounting.ProviderCallGone, jobaccounting.ClassifyProviderCall(err))
+
+	_, err = poller.RetrieveResponse(context.Background(), job(schemas.Anthropic, "resp_elsewhere", "key-anthropic"))
+	require.Error(t, err)
+	assert.Equal(t, jobaccounting.ProviderCallRejected, jobaccounting.ClassifyProviderCall(err), "a provider with no retrieve is not asked again")
 }

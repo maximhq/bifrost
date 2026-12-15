@@ -68,7 +68,17 @@ func pricingSettings(rec *configstoreTables.TableFrameworkConfig) *modelcatalog.
 		MCPLibrarySyncInterval: int64Or(rec.MCPLibrarySyncInterval, int64(modelcatalog.DefaultSyncInterval.Seconds())),
 		LiveModelsSyncInterval: int64Or(rec.LiveModelsSyncInterval, int64(modelcatalog.DefaultLiveModelsSyncInterval.Seconds())),
 		OpenAPIURL:             nonEmptyOpenAPIURL(rec.OpenAPIURL),
+
+		// A mark holds only while its URL comes from rec: the built-in default is never public-only.
+		PricingURLPublicOnly:         rec.PricingURLPublicOnly && isSet(rec.PricingURL),
+		ModelParametersURLPublicOnly: rec.ModelParametersURLPublicOnly && isSet(rec.ModelParametersURL),
+		MCPLibraryURLPublicOnly:      rec.MCPLibraryURLPublicOnly && isSet(rec.MCPLibraryURL),
 	}
+}
+
+// isSet reports whether v holds a non-empty value.
+func isSet(v *string) bool {
+	return v != nil && *v != ""
 }
 
 // stringOr returns v, or a pointer to fallback when v is nil or empty.
@@ -110,30 +120,16 @@ func (c *Config) AuthSettings() *configstore.AuthConfig {
 	return c.LiveStore.Singletons.AuthSettings.Get()
 }
 
-// ComplexitySettings returns the complexity analyzer settings, nil when none are stored, so the
-// analyzer runs on its built-in defaults: the live store's complexity settings record, or while
-// LoadConfig runs before the store loads the settings it is assembling. The routing plugin starts
-// from it and is handed it again after every save. The value is shared and must not be changed.
-func (c *Config) ComplexitySettings() *configstore.ComplexityAnalyzerConfig {
-	if c.boot != nil {
-		if c.boot.governance == nil {
-			return nil
-		}
-		return c.boot.governance.ComplexityAnalyzerConfig
-	}
-	return c.LiveStore.Singletons.ComplexitySettings.Get()
-}
-
 // settingsRef names the one record of a settings kind.
 func settingsRef(kind livestore.Kind) livestore.Ref {
 	return livestore.Ref{Kind: kind, ID: livestore.SettingsID}
 }
 
 // RefreshClientSettings re-reads the client settings record after its row was written, through
-// RefreshLiveStore: AdminRetry unless opts are given (a peer applying a change made elsewhere
-// passes DBLookupRetry). A read that still fails keeps the previous record and returns a
-// *SavedNotAppliedError, and so does a missing row: the client settings row is written at boot and
-// never deleted, so a missing one is a failed read, not a removal.
+// RefreshLiveStore with RefreshRetry unless opts are given. A read that still fails keeps the
+// previous record and returns a *SavedNotAppliedError, and so does a missing row: the client
+// settings row is written at boot and never deleted, so a missing one is a failed read, not a
+// removal (livestore.KeepMissing).
 func (c *Config) RefreshClientSettings(ctx context.Context, opts ...livestore.RefreshOption) error {
 	return c.refreshSettings(ctx, livestore.KindClientSettings, keepMissingRow(opts))
 }
@@ -158,19 +154,14 @@ func (c *Config) RefreshAuthSettings(ctx context.Context, opts ...livestore.Refr
 	return c.refreshSettings(ctx, livestore.KindAuthSettings, opts)
 }
 
-// RefreshComplexitySettings re-reads the complexity analyzer settings record after its rows were
-// written, as RefreshClientSettings does; with nothing stored the record is removed.
-func (c *Config) RefreshComplexitySettings(ctx context.Context, opts ...livestore.RefreshOption) error {
-	return c.refreshSettings(ctx, livestore.KindComplexitySettings, opts)
-}
-
-// keepMissingRow returns opts, AdminRetry when there are none, for a refresh that keeps the record of
-// a row it does not find. Options that wait for the row, as DBLookupRetry's do, still apply.
+// keepMissingRow returns opts, RefreshRetry when there are none, with livestore.KeepMissing, for a
+// refresh that keeps the record of a row it does not find. The retries the options give still run
+// before the row is reported missing.
 func keepMissingRow(opts []livestore.RefreshOption) []livestore.RefreshOption {
 	if len(opts) == 0 {
-		opts = AdminRetry()
+		opts = RefreshRetry()
 	}
-	return append([]livestore.RefreshOption{livestore.RetryMissing(0, 0)}, opts...)
+	return append([]livestore.RefreshOption{livestore.KeepMissing()}, opts...)
 }
 
 // refreshSettings re-reads the record of a settings kind through RefreshLiveStore with opts.
@@ -195,9 +186,6 @@ func (b *bootConfig) settingsRecords(live *livestore.Store) []livestore.Record {
 	}
 	if b.governance != nil && b.governance.AuthConfig != nil {
 		recs = append(recs, livestore.Rec(settings.AuthSettings.Collection, b.governance.AuthConfig))
-	}
-	if b.governance != nil && b.governance.ComplexityAnalyzerConfig != nil {
-		recs = append(recs, livestore.Rec(settings.ComplexitySettings.Collection, b.governance.ComplexityAnalyzerConfig))
 	}
 	return recs
 }

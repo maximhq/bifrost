@@ -539,6 +539,10 @@ func materializeBedrockDocument(
 		if ctx == nil {
 			ctx = context.Background()
 		}
+		if ctx.Value(remoteMediaSkipKey{}) != nil {
+			document.Source.Bytes = new(string)
+			return document, nil
+		}
 		fetchedMediaType, fetchedBase64, err := providerUtils.FetchAndEncodeURL(ctx, *fileURL)
 		if err != nil {
 			return nil, err
@@ -1697,7 +1701,7 @@ func applyBedrockThinkingDisplayUpdates(bedrockReq *BedrockConverseRequest, caps
 // thinking config that can carry it (adaptive or enabled), with its beta in
 // additionalModelRequestFields.anthropic_beta, where Bedrock's edge leaves it for the model.
 // Converse honors the setting but returns no input_transformations.
-func applyBedrockThinkingBlockBinding(fields *schemas.OrderedMap, binding *anthropic.AnthropicThinkingBlockBinding) {
+func applyBedrockThinkingBlockBinding(fields *schemas.OrderedMap, binding *schemas.ReasoningBlockBinding) {
 	if fields == nil || binding == nil || binding.PrefixMismatchBehavior == nil || !anthropic.ProviderFeatures[schemas.Bedrock].ThinkingBinding {
 		return
 	}
@@ -1705,23 +1709,78 @@ func applyBedrockThinkingBlockBinding(fields *schemas.OrderedMap, binding *anthr
 	if !ok {
 		return
 	}
-	thinking, ok := raw.(map[string]any)
-	if !ok || (thinking["type"] != "adaptive" && thinking["type"] != "enabled") {
+	if thinkingType, _ := converseThinkingFields(raw); thinkingType != "adaptive" && thinkingType != "enabled" {
 		return
 	}
-	thinking = maps.Clone(thinking) // the merge copies only the top level; never write into the caller's map
-	thinking["block_binding"] = map[string]any{"prefix_mismatch_behavior": *binding.PrefixMismatchBehavior}
-	fields.Set("thinking", thinking)
+	value := map[string]any{"prefix_mismatch_behavior": *binding.PrefixMismatchBehavior}
+	// The merge copies only the top level, so write into a copy, never the caller's object.
+	switch thinking := raw.(type) {
+	case map[string]any:
+		thinking = maps.Clone(thinking)
+		thinking["block_binding"] = value
+		fields.Set("thinking", thinking)
+	case *schemas.OrderedMap:
+		thinking = thinking.Clone()
+		thinking.Set("block_binding", value)
+		fields.Set("thinking", thinking)
+	}
 	appendAnthropicBetaToFields(fields, anthropic.AnthropicThinkingBindingControlsBetaHeader)
+}
+
+// converseThinkingFields reads a Converse thinking object's type and whether it carries
+// block_binding. It is a plain map when built here or sent as HTTP extra params, and an
+// *OrderedMap when a Go SDK caller passes one in additionalModelRequestFieldPaths.
+func converseThinkingFields(raw any) (thinkingType any, hasBinding bool) {
+	switch thinking := raw.(type) {
+	case map[string]any:
+		_, hasBinding = thinking["block_binding"]
+		return thinking["type"], hasBinding
+	case *schemas.OrderedMap:
+		thinkingType, _ = thinking.Get("type")
+		_, hasBinding = thinking.Get("block_binding")
+		return thinkingType, hasBinding
+	}
+	return nil, false
+}
+
+// converseThinkingBlockBinding reads a Converse thinking.block_binding, which arrives as an
+// *OrderedMap (HTTP unmarshal) or a map (in-process). Nil when absent or not an object.
+func converseThinkingBlockBinding(value interface{}) *schemas.ReasoningBlockBinding {
+	binding, ok := schemas.SafeExtractOrderedMap(value)
+	if !ok || binding == nil {
+		return nil
+	}
+	out := &schemas.ReasoningBlockBinding{}
+	if behavior, set := binding.Get("prefix_mismatch_behavior"); set {
+		if s, ok := schemas.SafeExtractString(behavior); ok {
+			out.PrefixMismatchBehavior = &s
+		}
+	}
+	return out
 }
 
 // applyBedrockDropBlockRetry gives a Converse request, on the retry after a "bound to a
 // different conversation" 400, the "drop_block" binding so the host drops only the bad block.
 // A model that thinks with no thinking config (Fable, Mythos) gets the adaptive default it
 // already ran, since Converse refuses the binding without thinking.type. A caller's own
-// binding is never replaced.
+// binding is never replaced. The first attempt records whether that retry could change it:
+// applyBedrockThinkingBlockBinding binds only an adaptive or enabled thinking config.
 func applyBedrockDropBlockRetry(ctx *schemas.BifrostContext, req *BedrockConverseRequest, model string) {
-	if req == nil || !anthropic.ThinkingDropBlockRetry(ctx) || !schemas.IsAnthropicModelFamily(ctx, model) {
+	if req == nil {
+		return
+	}
+	if !anthropic.ThinkingDropBlockRetry(ctx) {
+		noBindingSlot := false
+		if req.AdditionalModelRequestFields != nil {
+			if raw, ok := req.AdditionalModelRequestFields.Get("thinking"); ok {
+				thinkingType, _ := converseThinkingFields(raw)
+				noBindingSlot = thinkingType != "adaptive" && thinkingType != "enabled"
+			}
+		}
+		anthropic.MarkThinkingDropBlockNoop(ctx, noBindingSlot)
+		return
+	}
+	if !schemas.IsAnthropicModelFamily(ctx, model) {
 		return
 	}
 	if req.AdditionalModelRequestFields == nil {
@@ -1730,15 +1789,13 @@ func applyBedrockDropBlockRetry(ctx *schemas.BifrostContext, req *BedrockConvers
 	raw, ok := req.AdditionalModelRequestFields.Get("thinking")
 	if !ok {
 		req.AdditionalModelRequestFields.Set("thinking", map[string]any{"type": "adaptive"})
-	} else if thinking, isMap := raw.(map[string]any); isMap {
-		if _, set := thinking["block_binding"]; set {
-			return
-		}
+	} else if _, set := converseThinkingFields(raw); set {
+		return
 	}
 	applyBedrockThinkingBlockBinding(req.AdditionalModelRequestFields, dropBlockThinkingBinding)
 }
 
-var dropBlockThinkingBinding = &anthropic.AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new(anthropic.AnthropicPrefixMismatchDropBlock)}
+var dropBlockThinkingBinding = &schemas.ReasoningBlockBinding{PrefixMismatchBehavior: new(anthropic.AnthropicPrefixMismatchDropBlock)}
 
 // applyBedrockFineGrainedToolStreaming opts a Claude Converse request into
 // fine-grained tool streaming. Without it Claude emits tool input one complete
@@ -2074,15 +2131,25 @@ func bedrockTopLevelCacheControl(extraParams map[string]interface{}) *schemas.Ca
 	return cc
 }
 
+// converseLiftedParams are the extra params the Converse converters move into typed request
+// fields (stop, applyBedrockExtraParams) and then delete from the extra params they merge.
+var converseLiftedParams = [...]string{"stop", "guardrailConfig", "additionalModelRequestFieldPaths",
+	"additionalModelResponseFieldPaths", "performanceConfig", "promptVariables", "requestMetadata"}
+
 // withoutConverseOnlyParams returns extraParams minus the keys Converse has no slot for:
 // "cache_control" (turned into a cachePoint by the caller) and "safeguards" (a request that
 // reaches Converse was gated off InvokeModel, and Bedrock rejects the field there). It clones
-// only when one of them is present: the map belongs to the Bifrost request, which fallbacks
-// reuse, so it is never written.
+// when one of them, or a key the converters lift and delete (converseLiftedParams), is present:
+// the map belongs to the Bifrost request, which retries, fallbacks and key selection convert
+// again, so it is never written.
 func withoutConverseOnlyParams(extraParams map[string]interface{}) map[string]interface{} {
 	_, hasCacheControl := extraParams["cache_control"]
 	_, hasSafeguards := extraParams["safeguards"]
-	if !hasCacheControl && !hasSafeguards {
+	lifted := false
+	for i := 0; !lifted && i < len(converseLiftedParams); i++ {
+		_, lifted = extraParams[converseLiftedParams[i]]
+	}
+	if !hasCacheControl && !hasSafeguards && !lifted {
 		return extraParams
 	}
 	out := maps.Clone(extraParams)
@@ -2771,6 +2838,8 @@ func convertImageToBedrockSource(ctx context.Context, model, imageURL string) (*
 
 	if urlTypeInfo.Type == schemas.ImageContentTypeBase64 && urlTypeInfo.DataURLWithoutPrefix != nil {
 		encoded = urlTypeInfo.DataURLWithoutPrefix
+	} else if ctx.Value(remoteMediaSkipKey{}) != nil {
+		encoded = new(string)
 	} else {
 		fetchedMediaType, fetchedB64, fetchErr := providerUtils.FetchAndEncodeURL(ctx, sanitizedURL)
 		if fetchErr != nil {
@@ -4972,44 +5041,4 @@ func downgradeExtendedCacheTTLInBedrockRequest(req *BedrockConverseRequest) {
 			downgrade(req.ToolConfig.Tools[i].CachePoint)
 		}
 	}
-}
-
-// heldStreamRaw keeps the raw payloads of upstream stream events that produced no chunk of their
-// own (messageStop, metadata, a text block's contentBlockStop), so each rides on a later chunk that
-// has no payload of its own instead of being dropped from the raw record. It lives in the stream
-// goroutine, is used only when raw responses are sent back, and holds a few small events at most.
-//
-// A chunk that carries its own event never takes a held one: raw text plugins edit a single-event
-// payload in place, and a second event in it would leave the chunk's text unsynced. A held event
-// that meets no chunk without a payload before the stream ends goes out on the stream's last chunk.
-type heldStreamRaw struct {
-	payloads []string
-}
-
-// hold copies payload, since the decoder reuses its buffer for the next event.
-func (h *heldStreamRaw) hold(payload []byte) {
-	if h.payloads == nil {
-		h.payloads = make([]string, 0, 4) // a stream's end holds about three
-	}
-	h.payloads = append(h.payloads, string(payload))
-}
-
-// attach gives extra the oldest held payload; with last set it gives it every remaining one, a
-// blank line apart. Several events in one chunk are not a single stream event, so the chunk then
-// declares no raw format and raw text plugins leave it alone.
-func (h *heldStreamRaw) attach(extra *schemas.BifrostResponseExtraFields, last bool) {
-	if len(h.payloads) == 0 || extra.RawResponse != nil {
-		return
-	}
-	n := 1
-	if last {
-		n = len(h.payloads)
-	}
-	if n == 1 {
-		extra.RawResponse = h.payloads[0]
-		extra.RawResponseFormat = schemas.RawResponseFormatBedrockConverseStreamEvent
-	} else {
-		extra.RawResponse = strings.Join(h.payloads[:n], "\n\n")
-	}
-	h.payloads = h.payloads[n:]
 }

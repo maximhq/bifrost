@@ -4,9 +4,30 @@
 
 Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost) - a high-performance AI gateway with unified interface for multiple providers.
 
-**Latest Version:** 2.1.52
+**Latest Version:** 2.1.53
 
 ## Changelog
+
+### Upcoming
+
+- Added `bifrost.client.disableBifrostUserAgent` (`client.disable_bifrost_user_agent`) to stop sending the `bifrost/<version>` User-Agent on provider API calls and relay requests. Takes effect on restart.
+- Deprecated `bifrost.plugins.governance.config.is_vk_mandatory`: the chart no longer renders it, since the governance plugin never read it. To require a virtual key or another credential on inference requests, use `bifrost.client.enforceAuthOnInference`.
+- **Breaking:** `bifrost.circuitBreakerConfig.policies[].primary_key_ids` covers no key when it is empty or missing, so the policy never opens. Set `["*"]` for every key, which is what an empty list meant before.
+- Removed `bifrost.governance.routingRules` and `bifrost.governance.complexityAnalyzerConfig` (`governance.routing_rules`, `governance.complexity_analyzer_config`): routing rules and the Complexity Router are replaced by model routers (`bifrost.modelRouters`, `model_routers`). `helm upgrade` fails while a values file sets either key, as the gateway refuses them in config.json. Rules an earlier release saved in the config store become model routers when the gateway starts. To move the rules in a values file, run `npx @maximhq/bifrost-migration-cli routers --values <values.yaml> --config-db <config store>`, which also removes `tier_boundaries` from the routers the file declares.
+- `bifrost.modelRouters[]` (`model_routers`) now matches config.json: `mode` (`classifier`, the default, or `conditional`), target `provider_key_name` and `ttft_timeout_ms`, target `tier` for classifier routers only, and routing `chain` and `empty_target`. `keywords` takes only `simple_keywords`, `medium_keywords` and `complex_keywords`, and `tier_boundaries` is no longer accepted.
+- Added `model_router_id` and `model_router_name` to the fields `bifrost.client.objectStorageTags` (`client.object_storage_tags`) can tag log objects with.
+
+### 2.1.53
+
+- Added `relay_configs` (`relay_configs`) to `bifrost.governance.virtualKeys[]`, `bifrost.governance.projects[]` and `bifrost.accessProfiles[]` to grant relays per route.
+- Added `bifrost.relays[].routes[].id` (`relays[].routes[].id`) to pin a route ID that `relay_configs` can reference.
+- Deprecated `relay_grants` on virtual keys, projects and access profiles in favour of `relay_configs`, which takes precedence when both are set.
+- Added `raw_request_response_mode` (`all` or `errors_only`) to `bifrost.providers.<name>` and `bifrost.governance.providers[]` (`raw_request_response_mode`).
+- Added `storage.logsStore.objectStorage.id` (`logs_store.object_storage.id`) and `storage.logsStore.objectStoragePeers` (`logs_store.object_storage_peers`) for read-only object stores of other regions. The chart refuses peers without `objectStorage.enabled` and an `id`.
+- Added `bifrost.warp.virtualKeyId` (`warp.virtual_key_id`) for the virtual key Warp uses when the caller has no user identity.
+- Added `bifrost.client.objectStorageTags` (`client.object_storage_tags`) to tag log objects in object storage per table, at most 10 per table.
+- Added `bifrost.client.mcpOAuthClientName`, `mcpOAuthClientUri` and `mcpOAuthLogoUri` (`client.mcp_oauth_client_name`, `mcp_oauth_client_uri`, `mcp_oauth_logo_uri`) for the client details sent to upstream MCP authorization servers.
+- Added `rbac.licenseCheck.create` (default `true`), which renders a ClusterRole and ClusterRoleBinding granting `get` on the `kube-system` namespace and OpenShift `clusterversions/version`. These are the chart's first cluster-scoped objects; set it to `false` if the account running `helm upgrade` cannot create them.
 
 ### 2.1.52
 
@@ -1264,6 +1285,7 @@ bifrost:
 | --------------------------------------------- | ------------------------------------------- | ------- |
 | `bifrost.client.disableDbPingsInHealth`       | Disable DB pings in health check            | `false` |
 | `bifrost.client.dumpErrorsInConsoleLogs`      | Dump full error details to server console   | `false` |
+| `bifrost.client.disableBifrostUserAgent`      | Stop sending the Bifrost User-Agent         | `false` |
 | `bifrost.client.headerFilterConfig.allowlist` | Headers allowed to forward to LLM providers | `[]`    |
 | `bifrost.client.headerFilterConfig.denylist`  | Headers blocked from forwarding             | `[]`    |
 

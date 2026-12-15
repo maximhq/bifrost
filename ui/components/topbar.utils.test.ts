@@ -7,7 +7,7 @@ describe("deriveTitleFromPathname", () => {
 	});
 
 	it("splits hyphenated segments into words", () => {
-		expect(deriveTitleFromPathname("/workspace/routing-rules")).toBe("Routing Rules");
+		expect(deriveTitleFromPathname("/workspace/model-routers")).toBe("Model Routers");
 	});
 
 	it("shouts known acronyms", () => {
@@ -32,7 +32,7 @@ describe("deriveTitleFromPathname", () => {
 	});
 
 	it("uses the override table for routes the slug mislabels", () => {
-		expect(deriveTitleFromPathname("/workspace/routing-rules/tree")).toBe("Routing Tree");
+		expect(deriveTitleFromPathname("/workspace/model-routers/tree")).toBe("Routing Tree");
 		expect(deriveTitleFromPathname("/workspace/scim")).toBe("User Provisioning");
 		expect(deriveTitleFromPathname("/workspace/providers")).toBe("Model Providers");
 		expect(deriveTitleFromPathname("/workspace/governance/rbac")).toBe("Roles & Permissions");
