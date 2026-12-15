@@ -125,10 +125,12 @@ func TestPrepareAgentOAuthClient_RegistersOncePerAgent(t *testing.T) {
 	spec := AgentOAuthClientSpec{MetadataURL: as.URL + "/.well-known/oauth-authorization-server", ClientName: "Bifrost Agent Gateway", RedirectURI: agentTestRedirect}
 
 	clientIDs := make([]string, len(nodes))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	var wg sync.WaitGroup
 	for i, node := range nodes {
 		wg.Go(func() {
-			client, err := node.PrepareAgentOAuthClient(context.Background(), "github", spec)
+			client, err := node.PrepareAgentOAuthClient(ctx, "github", spec)
 			if assert.NoError(t, err) {
 				clientIDs[i] = client.GetResolvedClientID()
 			}
@@ -137,7 +139,10 @@ func TestPrepareAgentOAuthClient_RegistersOncePerAgent(t *testing.T) {
 	select {
 	case <-as.registering:
 	case <-time.After(10 * time.Second):
+		// Stop the preparations before failing, so none outlives the store.
+		cancel()
 		close(as.registerGate)
+		wg.Wait()
 		t.Fatal("neither preparation reached client registration")
 	}
 	select {
