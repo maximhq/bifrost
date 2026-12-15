@@ -177,6 +177,16 @@ async function createDbClient(url) {
   };
 }
 
+/** A model router response with its routing laid flat, as the model_routers row stores it. */
+function modelRouterFields(b) {
+  const routing = b.routing || {};
+  const fields = { id: b.id, name: b.name, mode: b.mode };
+  ['enabled', 'scope', 'priority', 'cel_expression'].forEach((k) => {
+    if (k in routing) fields[k] = routing[k];
+  });
+  return fields;
+}
+
 // ─── URL → Table mapping ──────────────────────────────────────────────────────
 //
 // logsDb: true  →  query is routed to the logs DB (logs_store) instead of the
@@ -206,12 +216,15 @@ const URL_TABLE_MAP = [
     bodyId:     (b) => b && (b.id || (b.virtual_key && b.virtual_key.id)),
     bodyFields: (b) => b && (b.virtual_key || b),
   },
+  // A router's routing is stored on its own row, so its fields are compared next to the router's.
+  // The id pattern also covers /{id}/routing, /{id}/targets and /{id}/reset, which answer with the
+  // saved router.
   {
-    pattern: /\/api\/governance\/routing-rules\/([^/?#]+)/,
-    table: 'routing_rules', idParam: 1, idColumn: 'id',
-    verifyFields: ['id', 'name', 'enabled', 'provider', 'scope'],
-    bodyId:     (b) => b && (b.id || (b.rule && b.rule.id)),
-    bodyFields: (b) => b && (b.rule || b),
+    pattern: /\/api\/routing\/model-routers\/([^/?#]+)(?:\/(?:routing|targets|reset))?$/,
+    table: 'model_routers', idParam: 1, idColumn: 'id',
+    verifyFields: ['id', 'name', 'mode', 'enabled', 'scope', 'priority', 'cel_expression'],
+    bodyId:     (b) => b && b.id,
+    bodyFields: (b) => b && modelRouterFields(b),
   },
   {
     pattern: /\/api\/governance\/model-configs\/([^/?#]+)/,
@@ -288,11 +301,25 @@ const URL_TABLE_MAP = [
     bodyFields: (b) => b && (b.virtual_key || b),
   },
   {
-    pattern: /\/api\/governance\/routing-rules$/,
-    table: 'routing_rules', idParam: null, idColumn: 'id',
-    verifyFields: ['id', 'name', 'enabled', 'provider', 'scope'],
-    bodyId:     (b) => b && (b.id || (b.rule && b.rule.id)),
-    bodyFields: (b) => b && (b.rule || b),
+    pattern: /\/api\/routing\/model-routers$/,
+    table: 'model_routers', idParam: null, idColumn: 'id',
+    verifyFields: ['id', 'name', 'mode', 'enabled', 'scope', 'priority', 'cel_expression'],
+    bodyId:     (b) => b && b.id,
+    bodyFields: (b) => b && modelRouterFields(b),
+  },
+  // Serves a new router's defaults; no row backs it.
+  {
+    pattern: /\/api\/routing\/model-routers\/defaults$/,
+    skipReason: 'model router defaults are built in, not stored in DB',
+  },
+  // A router's classifier status, its warmup retry and a classify call answer without the router.
+  {
+    pattern: /\/api\/routing\/model-routers\/[^/?#]+\/status/,
+    skipReason: 'a model router status answer is not a stored router',
+  },
+  {
+    pattern: /\/api\/routing\/model-routers\/[^/?#]+\/classify$/,
+    skipReason: 'a model router classify answer is not a stored router',
   },
   {
     pattern: /\/api\/governance\/model-configs$/,
