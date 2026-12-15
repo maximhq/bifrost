@@ -2,6 +2,7 @@ package modelcatalog
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -162,6 +163,78 @@ func TestStartupSyncTracksOnlyCompleteUpdates(t *testing.T) {
 	require.NoError(t, os.WriteFile(params, []byte(`{"gpt-4o":{"max_output_tokens":16384}}`), 0o600))
 	mc = initDatasheetOverrideCatalog(t, cs, dir)
 	require.Eventually(t, func() bool { return !mc.datasheet.LastSyncedAt().IsZero() }, 5*time.Second, 10*time.Millisecond)
+}
+
+type failingPricingReloadStore struct {
+	configstore.ConfigStore
+	fail  atomic.Bool
+	reads atomic.Int32
+}
+
+func (s *failingPricingReloadStore) GetModelPrices(ctx context.Context) ([]tables.TableModelPricing, error) {
+	// Always allow startup to read the existing prices before the first fetch.
+	if s.reads.Add(1) > 1 && s.fail.Load() {
+		return nil, errors.New("pricing read unavailable")
+	}
+	return s.ConfigStore.GetModelPrices(ctx)
+}
+
+func TestAutomaticPricingReloadRetriesAfterCommit(t *testing.T) {
+	for _, startup := range []bool{false, true} {
+		name := "periodic"
+		if startup {
+			name = "background startup"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writePrice := func(model string) {
+				t.Helper()
+				row := `{"` + model + `":{"provider":"openai","mode":"chat","input_cost_per_token":0.0000025}}`
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "pricing.json"), []byte(row), 0o600))
+			}
+			writePrice("old-model")
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "params.json"), []byte(`{"old-model":{"max_output_tokens":16384}}`), 0o600))
+			cs, err := configstore.NewConfigStore(t.Context(), &configstore.Config{
+				Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+				Config: &configstore.SQLiteConfig{Path: filepath.Join(dir, "config.db")},
+			}, bifrost.NewNoOpLogger())
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = cs.Close(context.Background()) })
+			store := &failingPricingReloadStore{ConfigStore: cs}
+			mc := initDatasheetOverrideCatalog(t, store, dir)
+			writePrice("committed-model")
+			if startup {
+				require.NoError(t, mc.Cleanup())
+				store = &failingPricingReloadStore{ConfigStore: cs}
+				store.fail.Store(true)
+				mc = initDatasheetOverrideCatalog(t, store, dir)
+				require.Eventually(t, func() bool { return !mc.datasheet.SyncDue(time.Now()) }, 5*time.Second, 10*time.Millisecond)
+			} else {
+				store.fail.Store(true)
+				mc.datasheet.MarkSynced(time.Time{})
+				mc.syncTick(t.Context())
+			}
+			require.NotNil(t, mc.GetPricingEntryForModel("old-model", "openai"))
+			require.Nil(t, mc.GetPricingEntryForModel("committed-model", "openai"))
+			require.True(t, mc.datasheet.LastSyncedAt().IsZero())
+
+			// Retry only the local read, even if it takes more than one tick.
+			writePrice("later-model")
+			var hooks atomic.Int32
+			mc.SetAfterSyncHook(func(context.Context) { hooks.Add(1) })
+			before := store.reads.Load()
+			mc.syncTick(t.Context())
+			require.Equal(t, before+1, store.reads.Load())
+			store.fail.Store(false)
+			mc.syncTick(t.Context())
+			require.NotNil(t, mc.GetPricingEntryForModel("committed-model", "openai"))
+			require.Nil(t, mc.GetPricingEntryForModel("later-model", "openai"))
+			mc.syncTick(t.Context())
+			require.Equal(t, before+2, store.reads.Load(), "stop retrying once the committed rows are visible")
+			require.Zero(t, hooks.Load())
+			require.True(t, mc.datasheet.LastSyncedAt().IsZero())
+		})
+	}
 }
 
 // newSyncTestCatalog builds a catalog whose pricing and model-parameters URLs

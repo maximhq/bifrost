@@ -70,6 +70,9 @@ type ModelCatalog struct {
 	shouldSyncGate func(ctx context.Context) bool
 	afterSyncHook  func(ctx context.Context)
 
+	// A committed batch can need another local read before the next download.
+	pricingReloadPending atomic.Bool
+
 	// Background sync orchestration. The ticker, distributed lock, and gossip
 	// hook live at this level — datasheet.Store has no internal scheduler.
 	syncTicker *time.Ticker
@@ -600,8 +603,9 @@ func (mc *ModelCatalog) syncWorker(ctx context.Context, ticker *time.Ticker) {
 
 func (mc *ModelCatalog) syncTick(ctx context.Context) {
 	pricingDue := mc.datasheet.SyncDue(time.Now())
+	reloadPending := mc.pricingReloadPending.Load() && mc.datasheet.SyncInterval() > 0
 	mcpLibraryDue := mc.isMCPLibrarySyncDue()
-	if !pricingDue && !mcpLibraryDue {
+	if !pricingDue && !reloadPending && !mcpLibraryDue {
 		return
 	}
 	mc.logger.Debug("starting model catalog background sync")
@@ -620,10 +624,21 @@ func (mc *ModelCatalog) syncTick(ctx context.Context) {
 		pricingDue = false
 	}
 	var outerWg sync.WaitGroup
-	if pricingDue {
+	if pricingDue || reloadPending {
 		outerWg.Add(1)
 		go func() {
 			defer outerWg.Done()
+			// Reading committed rows is local to this node. It needs no
+			// leadership, new download, write or peer notification.
+			if reloadPending && mc.pricingReloadPending.Swap(false) {
+				if err := mc.ReloadPricing(ctx); err != nil {
+					mc.pricingReloadPending.Store(true)
+					mc.logger.Error("failed to reload committed pricing data: %v", err)
+				}
+			}
+			if !pricingDue {
+				return
+			}
 			if err := mc.withDistributedLock(ctx, "model_catalog_pricing_sync", 10, func() error {
 				return mc.reloadPricing(ctx, datasheet.AutomaticSync, false)
 			}); err != nil {
@@ -671,6 +686,9 @@ func (mc *ModelCatalog) runPricingSync(ctx context.Context, mode datasheet.SyncM
 		return feedSyncResult{}, nil
 	}
 	updated, err := mc.datasheet.SyncPricing(ctx, mode)
+	if updated && err != nil {
+		mc.pricingReloadPending.Store(true)
+	}
 	return feedSyncResult{attempted: true, updated: updated}, err
 }
 

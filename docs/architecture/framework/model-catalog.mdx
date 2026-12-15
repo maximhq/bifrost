@@ -31,6 +31,8 @@ The two datasheets commit independently. If a sync fails after either write, `*m
 
 The scheduler tracks automatic attempts separately. If one feed is empty or falls back to stored rows, the next scheduled download waits for the configured interval. If the node loses leadership and skips a feed, the next check can retry as soon as the node regains leadership.
 
+With automatic sync enabled, a node that saves prices but fails to reload them into memory retries the database read on each five-minute check until it succeeds. This local retry leaves the download schedule unchanged and sends no peer notification.
+
 ### **2. Multi-Modal Cost Calculation**
 
 It supports diverse pricing models across different AI operation types:
