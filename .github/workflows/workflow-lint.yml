@@ -256,6 +256,45 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
 
+  vulngate-tool-tests:
+    name: Vulnerability gate tool unit tests
+    # Same environment rule as check-egress-allowlist above.
+    environment: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || !contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association)) && 'pr-testing' || 'ci-trusted-branch' }}
+    runs-on: builder-8-32
+    timeout-minutes: 10
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            objects.githubusercontent.com:443
+            proxy.golang.org:443
+            release-assets.githubusercontent.com:443
+            storage.googleapis.com:443
+            sum.golang.org:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: .github/workflows/scripts/vulngate/go.mod
+          cache: false
+
+      # Offline tests: fixture reports, fake scanners, a file module proxy and
+      # a local advisory database. None of them reaches the real database.
+      - name: Test the vulnerability gate tool
+        working-directory: .github/workflows/scripts/vulngate
+        run: |
+          GOWORK=off go vet ./...
+          GOWORK=off go test -count=1 ./...
+
   trivy-acceptances:
     name: Written misconfiguration acceptances hold under the pinned trivy
     # Same environment rule as check-egress-allowlist above.
