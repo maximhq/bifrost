@@ -431,10 +431,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "enforce_vk_object_ownership must be true or false")
 		return
 	}
-	// The access-profile user key settings are plain bools that default to false, so a JSON null would
-	// decode as false and silently hand user key creation or deletion back to access profiles. Refuse
-	// it; omit the field to keep the stored value.
-	for _, field := range []string{"skip_access_profile_user_virtual_key_creation", "skip_access_profile_user_virtual_key_deletion"} {
+	// The access-profile user key settings and mcp_allow_free_calls_when_budget_exhausted are plain bools
+	// that default to false, so a JSON null would decode as false and silently turn them off (handing
+	// user key creation or deletion back to access profiles). Refuse it; omit the field to keep the
+	// stored value.
+	for _, field := range []string{"skip_access_profile_user_virtual_key_creation", "skip_access_profile_user_virtual_key_deletion", "mcp_allow_free_calls_when_budget_exhausted"} {
 		if raw, present := clientConfigFields[field]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			SendError(ctx, fasthttp.StatusBadRequest, field+" must be true or false")
 			return
@@ -922,6 +923,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		updatedConfig.MCPToolSyncInterval = payload.ClientConfig.MCPToolSyncInterval
 	}
 	updatedConfig.MCPEnableTempTokenAuth = payload.ClientConfig.MCPEnableTempTokenAuth
+	// Copied only when sent, so a partial save doesn't silently let exhausted budgets refuse free MCP calls
+	// again. Governance reads the live value on the next call.
+	if _, present := clientConfigFields["mcp_allow_free_calls_when_budget_exhausted"]; present {
+		updatedConfig.MCPAllowFreeCallsWhenBudgetExhausted = payload.ClientConfig.MCPAllowFreeCallsWhenBudgetExhausted
+	}
 	if allowlistChanged {
 		updatedConfig.MCPOAuthPrivateAllowlist = payload.ClientConfig.MCPOAuthPrivateAllowlist
 	}

@@ -8841,6 +8841,12 @@ func (c *Config) HasSafeguardModels() bool {
 	return found
 }
 
+// ShouldAllowFreeMCPCallsWhenBudgetExhausted reports client.mcp_allow_free_calls_when_budget_exhausted;
+// unset means off.
+func (c *Config) ShouldAllowFreeMCPCallsWhenBudgetExhausted() bool {
+	return c.ClientSettings().MCPAllowFreeCallsWhenBudgetExhausted
+}
+
 // ShouldSendExtraFieldsInHeaders reports client.extra_fields_placement == "headers"; unset means body.
 func (c *Config) ShouldSendExtraFieldsInHeaders() bool {
 	return c.ClientSettings().ExtraFieldsPlacement == configstoreTables.ExtraFieldsPlacementHeaders
