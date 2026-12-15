@@ -199792,7 +199792,7 @@
     },
     {
       "name": "154. Provider 5xx failover and 429 retry-hint propagation (provider error fixture)",
-      "description": "Local fixture regression, no live provider calls. Start tests/e2e/api/runners/provider-error-fixture.mjs, start an isolated gateway on tests/e2e/api/provider_config/provider-error-fixture.config.json (openai base_url -> the fixture, max_retries 0), and run with providerErrorFixture=1; every case is skipped otherwise. The fixture answers by model name: upstream-503 returns HTTP 503, upstream-429 returns 429 with Retry-After: 7, upstream-429-ms returns 429 with retry-after-ms: 2500, upstream-ok returns a chat completion. Bifrost does not emit a Retry-After HTTP header: the provider hint is carried in the error body as extra_fields.retry_after_ms (clamped to 1s..5m), and that is what 154.3/154.4 pin. 154.1 and 154.7 talk to the fixture directly to reset and read per-model hit counts, which proves a failover tried the primary once and the fallback once. 154.11 sends a request whose upstream answers 200 with a ~5 KB Set-Cookie (upstream-large-headers), a header block larger than the 4 KB client read buffer, and expects the completion; 154.12 reads the hit count to prove it took one attempt.",
+      "description": "Local fixture regression, no live provider calls. Start tests/e2e/api/runners/provider-error-fixture.mjs, start an isolated gateway on tests/e2e/api/provider_config/provider-error-fixture.config.json (openai base_url -> the fixture, max_retries 0), and run with providerErrorFixture=1; every case is skipped otherwise. The fixture answers by model name: upstream-503 returns HTTP 503, upstream-429 returns 429 with Retry-After: 7, upstream-429-ms returns 429 with retry-after-ms: 2500, upstream-ok returns a chat completion. Bifrost does not emit a Retry-After HTTP header: the provider hint is carried in the error body as extra_fields.retry_after_ms (clamped to 1s..5m), and that is what 154.3/154.4 pin. 154.1 and 154.7 talk to the fixture directly to reset and read per-model hit counts, which proves a failover tried the primary once and the fallback once. 154.11 sends a request whose upstream answers 200 with a ~5 KB Set-Cookie (upstream-large-headers), a header block larger than the 4 KB client read buffer, and expects the completion; it reads the fixture hit count before and after, so it proves one attempt without depending on 154.1's reset.",
       "item": [
         {
           "name": "154.1 fixture hit counters reset",
@@ -200271,7 +200271,7 @@
           }
         },
         {
-          "name": "154.11 openai upstream 200 with a ~5 KB Set-Cookie header block is served (large response headers)",
+          "name": "154.11 openai/upstream-large-headers 200 with a ~5 KB Set-Cookie header block is served in one attempt (large response headers) - #11106",
           "request": {
             "method": "POST",
             "header": [
@@ -200302,8 +200302,19 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "function largeHeaderHits(cb) {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8791/__hits', method: 'GET' }, function (err, res) {",
+                  "    pm.test('the provider error fixture answers on 127.0.0.1:8791', function () {",
+                  "      pm.expect(err, 'start it with: node tests/e2e/api/runners/provider-error-fixture.mjs').to.equal(null);",
+                  "      pm.expect(res.code, res.text()).to.equal(200);",
+                  "    });",
+                  "    cb(!err && res && res.code === 200 ? (res.json().data[0].hits['upstream-large-headers'] || 0) : null);",
+                  "  });",
+                  "}",
                   "if (pm.variables.get('providerErrorFixture') !== '1') {",
                   "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  largeHeaderHits(function (n) { pm.variables.set('largeHeaderHitsBefore', n === null ? '' : String(n)); });",
                   "}"
                 ]
               }
@@ -200318,44 +200329,27 @@
                   "pm.test('the completion is returned', function () {",
                   "  pm.expect(j.choices[0].message.content, pm.response.text()).to.equal('hello');",
                   "  pm.expect(j.model || '', pm.response.text()).to.match(/upstream-large-headers/);",
+                  "});",
+                  "function largeHeaderHits(cb) {",
+                  "  pm.sendRequest({ url: 'http://127.0.0.1:8791/__hits', method: 'GET' }, function (err, res) {",
+                  "    pm.test('the provider error fixture answers on 127.0.0.1:8791', function () {",
+                  "      pm.expect(err, 'start it with: node tests/e2e/api/runners/provider-error-fixture.mjs').to.equal(null);",
+                  "      pm.expect(res.code, res.text()).to.equal(200);",
+                  "    });",
+                  "    cb(!err && res && res.code === 200 ? (res.json().data[0].hits['upstream-large-headers'] || 0) : null);",
+                  "  });",
+                  "}",
+                  "var before = pm.variables.get('largeHeaderHitsBefore');",
+                  "largeHeaderHits(function (n) {",
+                  "  pm.test('the upstream was called once for this request', function () {",
+                  "    pm.expect(before, 'no hit count was read before the request').to.not.equal('');",
+                  "    pm.expect(n - Number(before), 'hits before ' + before + ', after ' + n).to.equal(1);",
+                  "  });",
                   "});"
                 ]
               }
             }
           ]
-        },
-        {
-          "name": "154.12 fixture hit count proves the large-header response took one attempt (large response headers)",
-          "event": [
-            {
-              "listen": "prerequest",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
-                  "  pm.execution.skipRequest();",
-                  "}"
-                ]
-              }
-            },
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var h = pm.response.json().data[0].hits;",
-                  "pm.test('the upstream was called once', function () {",
-                  "  pm.expect(h['upstream-large-headers'], JSON.stringify(h)).to.equal(1);",
-                  "});"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "GET",
-            "header": [],
-            "url": "http://127.0.0.1:8791/__hits"
-          }
         }
       ]
     },
