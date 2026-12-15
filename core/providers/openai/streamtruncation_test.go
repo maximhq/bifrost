@@ -3383,3 +3383,96 @@ func TestChatStreamProgressFramesConsumeUniqueChunkIndexes(t *testing.T) {
 		t.Errorf("chunk indexes not unique/increasing: progress=%d content=%d (a progress-first stream must not reuse index 0 for the first content delta)", progressIdxSeen, contentIdxSeen)
 	}
 }
+
+// Review finding: forwarding a progress frame with the chunk index but without
+// the timing bookkeeping left ExtraFields.Latency at zero - telemetry keys
+// StreamFirstTokenLatency off ChunkIndex == 0, so a progress-first stream would
+// report a zero first-token latency, and later progress frames zero inter-token
+// latency. These rows pin BOTH orders against a delayed fixture server: the
+// lower bounds are sleep-guaranteed (a slow CI can only exceed them, never
+// undercut them), and the wall-clock gap between the progress frame and the
+// content delta pins the provider loop's incremental delivery - frames must
+// surface as the fixture writes them, not batched at stream end.
+func TestChatStreamProgressFramesRecordTiming(t *testing.T) {
+	const frame = `{"id":"chatcmpl-timing","object":"chat.completion.chunk","created":1,"model":"repro-model",`
+	roleFrame := `"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`
+	progressFrame := `"choices":[],"prompt_progress":{"total":100,"cache":0,"processed":50,"time_ms":500}}`
+	contentFrame := `"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}`
+	finishFrame := `"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
+	usageFrame := `"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}`
+
+	run := func(t *testing.T, withRole bool) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flush := w.(http.Flusher)
+			send := func(payload string) {
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+				flush.Flush()
+			}
+			time.Sleep(40 * time.Millisecond)
+			if withRole {
+				send(frame + roleFrame)
+				time.Sleep(40 * time.Millisecond)
+			}
+			send(frame + progressFrame)
+			time.Sleep(40 * time.Millisecond)
+			send(frame + contentFrame)
+			send(frame + finishFrame)
+			send(frame + usageFrame)
+			send("[DONE]")
+		}))
+		defer server.Close()
+
+		provider := newStreamTestProvider(server.URL)
+		stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+		if bifrostErr != nil {
+			t.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+		// Receive-time stamping: collectChunks drains the channel only after the stream
+		// closes, so arrival gaps must be measured as chunks surface, not afterwards.
+		timeout := time.NewTimer(20 * time.Second)
+		defer timeout.Stop()
+		var progressLatency, contentLatency int64 = -1, -1
+		var progressWall, contentWall time.Time
+	drain:
+		for {
+			select {
+			case chunk, ok := <-stream:
+				if !ok {
+					break drain
+				}
+				if chunk == nil || chunk.BifrostChatResponse == nil {
+					continue
+				}
+				resp := chunk.BifrostChatResponse
+				now := time.Now()
+				if resp.PromptProgress != nil && progressLatency < 0 {
+					progressLatency = resp.ExtraFields.Latency
+					progressWall = now
+				}
+				if len(resp.Choices) > 0 {
+					delta := resp.Choices[0].ChatStreamResponseChoice
+					if delta != nil && delta.Delta != nil && delta.Delta.Content != nil &&
+						*delta.Delta.Content == "hello" && contentLatency < 0 {
+						contentLatency = resp.ExtraFields.Latency
+						contentWall = now
+					}
+				}
+			case <-timeout.C:
+				t.Fatal("timed out waiting for the provider stream to close")
+			}
+		}
+		if progressLatency < 0 || contentLatency < 0 {
+			t.Fatalf("expected a progress frame and the content delta (progress=%d content=%d)", progressLatency, contentLatency)
+		}
+		if progressLatency < 25 || contentLatency < 25 {
+			t.Errorf("timing bookkeeping missing on progress frames: progress.Latency=%dms content.Latency=%dms (want >= 25 behind the 40ms fixture gaps)", progressLatency, contentLatency)
+		}
+		if gap := contentWall.Sub(progressWall); gap < 25*time.Millisecond {
+			t.Errorf("progress and content surfaced %v apart - the provider loop batched them instead of delivering incrementally", gap)
+		}
+	}
+	t.Run("progress first", func(t *testing.T) { run(t, false) })
+	t.Run("role first", func(t *testing.T) { run(t, true) })
+}

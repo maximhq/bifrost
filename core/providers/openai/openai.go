@@ -1962,6 +1962,11 @@ func HandleOpenAIChatCompletionStreaming(
 						// answer even though direct SSE delivery still carried it.
 						chunkIndex++
 						response.ExtraFields.ChunkIndex = chunkIndex
+						// Same bookkeeping records frame timing: telemetry keys its first-token
+						// metric off ChunkIndex 0, so an index-bearing but un-timed frame would
+						// report a zero-latency stream start (and zero inter-token latencies).
+						response.ExtraFields.Latency = time.Since(lastChunkTime).Milliseconds()
+						lastChunkTime = time.Now()
 						providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, &response, nil, nil, nil, nil), responseChan, postHookSpanFinalizer)
 					}
 					continue
