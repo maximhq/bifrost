@@ -913,6 +913,13 @@
 			"updateFailed": "Failed to update pricing configuration",
 			"ignoreProviderCost": "Ignore Provider-Reported Cost",
 			"ignoreProviderCostHelp": "Discard the cost the provider returns in its usage object and calculate it in Bifrost from model pricing and pricing overrides. Use this when a provider reports cost in its own units, such as credits or a non-USD currency. Models without pricing or an override are logged at $0.",
+			"clientDisconnect": "When the client disconnects",
+			"clientDisconnectHelp": "Bifrost cancels the upstream call by default, and some providers still bill the whole response. Choose Complete to let the call finish so its real usage is logged, or Complete if billed to do so only for models whose datasheet says the provider bills the full response on cancellation.",
+			"clientDisconnectUnary": "Non-streaming requests",
+			"clientDisconnectStream": "Streaming requests",
+			"clientDisconnectCancel": "Cancel (default)",
+			"clientDisconnectComplete": "Complete",
+			"clientDisconnectCompleteIfBilled": "Complete if billed",
 			"save": "Save Pricing Configuration"
 		},
 		"passthrough": {

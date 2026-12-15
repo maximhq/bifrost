@@ -2468,7 +2468,7 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 		// write-failure detector too few chances to fire before the stream finished).
 		// A periodic no-op heartbeat forces an extra write attempt during otherwise-idle
 		// gaps, closing that window without touching fasthttp's connection internals.
-		heartbeatDone, heartbeatExited := lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, reader.SendHeartbeat, cancel)
+		heartbeatDone, heartbeatExited := lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, reader.SendHeartbeat, func() { lib.CancelOnClientDisconnect(bifrostCtx, cancel) })
 
 		defer func() {
 			// Must run before reader.Done(): closing eventCh while the heartbeat goroutine
@@ -2606,13 +2606,16 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 			sent := reader.SendEvent(eventType, chunkJSON)
 			streamClientWriteNs += time.Since(writeStart).Nanoseconds()
 			if !sent {
-				cancel() // Client disconnected, cancel upstream stream
+				// Client disconnected: cancel upstream, unless on_client_disconnect keeps it running.
+				lib.CancelOnClientDisconnect(bifrostCtx, cancel)
 				// Drain remaining chunks so the provider goroutine's defer
 				// (HandleStreamCancellation -> PostLLMHook -> storeOrEnqueueEntry) finishes
 				// before our own defer fires traceCompleter. Without this, Inject runs
 				// against an empty pendingLogsToInject and the cancellation log is orphaned.
+				// A call kept running drains to its natural end, so its real usage is logged.
 				for range stream {
 				}
+				cancel()
 				return
 			}
 		}

@@ -127,13 +127,14 @@ type ProviderResponse struct {
 	CustomProviderConfig     *schemas.CustomProviderConfig    `json:"custom_provider_config,omitempty"` // Custom provider configuration
 	OpenAIConfig             *schemas.OpenAIConfig            `json:"openai_config,omitempty"`          // OpenAI-specific configuration
 	SafeguardsClassifier     *schemas.SafeguardsClassifier    `json:"safeguards_classifier,omitempty"`
-	PromptCache              *schemas.PromptCacheConfig       `json:"prompt_cache,omitempty"`   // Prompt-cache breakpoint injection
-	InjectedTools            []schemas.InjectedTool           `json:"injected_tools,omitempty"` // MCP tools injected and auto-executed server side
-	Passthrough              *schemas.PassthroughPolicy       `json:"passthrough,omitempty"`    // Routes the HTTP passthrough endpoints may forward
-	ProviderStatus           ProviderStatus                   `json:"provider_status"`          // Health/initialization status of the provider
-	Status                   string                           `json:"status,omitempty"`         // Operational status (e.g., list_models_failed)
-	Description              string                           `json:"description,omitempty"`    // Error/status description
-	ConfigHash               string                           `json:"config_hash,omitempty"`    // Hash of config.json version, used for change detection
+	PromptCache              *schemas.PromptCacheConfig       `json:"prompt_cache,omitempty"`         // Prompt-cache breakpoint injection
+	InjectedTools            []schemas.InjectedTool           `json:"injected_tools,omitempty"`       // MCP tools injected and auto-executed server side
+	Passthrough              *schemas.PassthroughPolicy       `json:"passthrough,omitempty"`          // Routes the HTTP passthrough endpoints may forward
+	OnClientDisconnect       *schemas.ClientDisconnectPolicy  `json:"on_client_disconnect,omitempty"` // Whether upstream calls keep running after the client disconnects
+	ProviderStatus           ProviderStatus                   `json:"provider_status"`                // Health/initialization status of the provider
+	Status                   string                           `json:"status,omitempty"`               // Operational status (e.g., list_models_failed)
+	Description              string                           `json:"description,omitempty"`          // Error/status description
+	ConfigHash               string                           `json:"config_hash,omitempty"`          // Hash of config.json version, used for change detection
 }
 
 // ProviderNetworkConfigResponse is a provider's network config as the API returns it: the
@@ -187,9 +188,10 @@ type providerCreatePayload struct {
 	CustomProviderConfig     *schemas.CustomProviderConfig     `json:"custom_provider_config,omitempty"`
 	OpenAIConfig             *schemas.OpenAIConfig             `json:"openai_config,omitempty"` // OpenAI-specific configuration
 	SafeguardsClassifier     *schemas.SafeguardsClassifier     `json:"safeguards_classifier,omitempty"`
-	PromptCache              *schemas.PromptCacheConfig        `json:"prompt_cache,omitempty"`   // Prompt-cache breakpoint injection
-	InjectedTools            []schemas.InjectedTool            `json:"injected_tools,omitempty"` // MCP tools injected and auto-executed server side
-	Passthrough              *schemas.PassthroughPolicy        `json:"passthrough,omitempty"`    // Routes the HTTP passthrough endpoints may forward
+	PromptCache              *schemas.PromptCacheConfig        `json:"prompt_cache,omitempty"`         // Prompt-cache breakpoint injection
+	InjectedTools            []schemas.InjectedTool            `json:"injected_tools,omitempty"`       // MCP tools injected and auto-executed server side
+	Passthrough              *schemas.PassthroughPolicy        `json:"passthrough,omitempty"`          // Routes the HTTP passthrough endpoints may forward
+	OnClientDisconnect       *schemas.ClientDisconnectPolicy   `json:"on_client_disconnect,omitempty"` // Whether upstream calls keep running after the client disconnects
 }
 
 type providerUpdatePayload struct {
@@ -204,9 +206,10 @@ type providerUpdatePayload struct {
 	CustomProviderConfig     *schemas.CustomProviderConfig    `json:"custom_provider_config,omitempty"`
 	OpenAIConfig             *schemas.OpenAIConfig            `json:"openai_config,omitempty"` // OpenAI-specific configuration
 	SafeguardsClassifier     *schemas.SafeguardsClassifier    `json:"safeguards_classifier,omitempty"`
-	PromptCache              *schemas.PromptCacheConfig       `json:"prompt_cache,omitempty"`   // Prompt-cache breakpoint injection
-	InjectedTools            []schemas.InjectedTool           `json:"injected_tools,omitempty"` // MCP tools injected and auto-executed server side
-	Passthrough              *schemas.PassthroughPolicy       `json:"passthrough,omitempty"`    // Routes the HTTP passthrough endpoints may forward
+	PromptCache              *schemas.PromptCacheConfig       `json:"prompt_cache,omitempty"`         // Prompt-cache breakpoint injection
+	InjectedTools            []schemas.InjectedTool           `json:"injected_tools,omitempty"`       // MCP tools injected and auto-executed server side
+	Passthrough              *schemas.PassthroughPolicy       `json:"passthrough,omitempty"`          // Routes the HTTP passthrough endpoints may forward
+	OnClientDisconnect       *schemas.ClientDisconnectPolicy  `json:"on_client_disconnect,omitempty"` // Whether upstream calls keep running after the client disconnects
 }
 
 // rawRequestResponseModeOrDefault returns the mode, or "all" when unset.
@@ -260,6 +263,9 @@ func applyProviderConfigUpdates(config *configstore.ProviderConfig, payload *pro
 	}
 	if carried("passthrough") {
 		config.Passthrough = payload.Passthrough
+	}
+	if carried("on_client_disconnect") {
+		config.OnClientDisconnect = payload.OnClientDisconnect
 	}
 }
 
@@ -508,6 +514,7 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 		PromptCache:              payload.PromptCache,
 		InjectedTools:            payload.InjectedTools,
 		Passthrough:              payload.Passthrough,
+		OnClientDisconnect:       payload.OnClientDisconnect,
 	}
 	if requireGenuineAuthForInterception(ctx, configstore.ProviderConfig{}, config) {
 		return
@@ -542,6 +549,10 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 	}
 	if err := config.Passthrough.Validate(); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid passthrough config: %v", err))
+		return
+	}
+	if err := config.OnClientDisconnect.Validate(); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid on_client_disconnect config: %v", err))
 		return
 	}
 	// Add provider to store (env vars will be processed by store)
@@ -677,6 +688,7 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 		PromptCache:              oldConfigRaw.PromptCache,
 		InjectedTools:            oldConfigRaw.InjectedTools,
 		Passthrough:              oldConfigRaw.Passthrough,
+		OnClientDisconnect:       oldConfigRaw.OnClientDisconnect,
 		StoreRawRequestResponse:  oldConfigRaw.StoreRawRequestResponse,
 		IgnoreProviderCost:       oldConfigRaw.IgnoreProviderCost,
 		RawRequestResponseMode:   oldConfigRaw.RawRequestResponseMode,
@@ -727,6 +739,10 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	}
 	if err := payload.Passthrough.Validate(); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid passthrough config: %v", err))
+		return
+	}
+	if err := payload.OnClientDisconnect.Validate(); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid on_client_disconnect config: %v", err))
 		return
 	}
 	if payload.RawRequestResponseMode != nil && !payload.RawRequestResponseMode.IsValid() {
@@ -1754,6 +1770,7 @@ func (h *ProviderHandler) getProviderResponseFromConfig(provider schemas.ModelPr
 		PromptCache:              config.PromptCache,
 		InjectedTools:            config.InjectedTools,
 		Passthrough:              config.Passthrough,
+		OnClientDisconnect:       config.OnClientDisconnect,
 		ProviderStatus:           status,
 		Status:                   config.Status,
 		Description:              config.Description,

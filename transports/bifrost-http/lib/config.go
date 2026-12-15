@@ -2277,6 +2277,9 @@ func processProvider(
 	if err := providerCfgInFile.Passthrough.Validate(); err != nil {
 		return fmt.Errorf("invalid passthrough for provider %s: %w", provider, err)
 	}
+	if err := providerCfgInFile.OnClientDisconnect.Validate(); err != nil {
+		return fmt.Errorf("invalid on_client_disconnect for provider %s: %w", provider, err)
+	}
 	if !providerCfgInFile.RawRequestResponseMode.IsValid() {
 		return fmt.Errorf("invalid raw_request_response_mode %q for provider %s: must be \"all\" or \"errors_only\"", providerCfgInFile.RawRequestResponseMode, provider)
 	}
@@ -2323,6 +2326,9 @@ func processAuthoritativeProvider(
 	}
 	if err := providerCfgInFile.Passthrough.Validate(); err != nil {
 		logger.Warn("invalid passthrough for provider %s (writing through): %v", provider, err)
+	}
+	if err := providerCfgInFile.OnClientDisconnect.Validate(); err != nil {
+		logger.Warn("invalid on_client_disconnect for provider %s (writing through): %v", provider, err)
 	}
 	if !providerCfgInFile.RawRequestResponseMode.IsValid() {
 		logger.Warn("invalid raw_request_response_mode %q for provider %s (writing through): must be \"all\" or \"errors_only\"", providerCfgInFile.RawRequestResponseMode, provider)

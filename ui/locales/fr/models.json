@@ -912,6 +912,13 @@
 			"updateFailed": "Échec de la mise à jour de la configuration de tarification",
 			"ignoreProviderCost": "Ignorer le coût indiqué par le fournisseur",
 			"ignoreProviderCostHelp": "Ignore le coût renvoyé par le fournisseur dans son objet d’usage et le calcule dans Bifrost à partir de la tarification des modèles et des remplacements de tarification. À utiliser lorsqu’un fournisseur indique le coût dans ses propres unités, comme des crédits ou une devise autre que l’USD. Les modèles sans tarification ni remplacement sont consignés à 0 $.",
+			"clientDisconnect": "Quand le client se déconnecte",
+			"clientDisconnectHelp": "Par défaut, Bifrost annule l'appel au fournisseur, et certains fournisseurs facturent quand même la réponse complète. Choisissez Terminer pour laisser l'appel aller à son terme et journaliser l'usage réel, ou Terminer si facturé pour ne le faire que pour les modèles dont la fiche indique que le fournisseur facture la réponse complète en cas d'annulation.",
+			"clientDisconnectUnary": "Requêtes sans streaming",
+			"clientDisconnectStream": "Requêtes en streaming",
+			"clientDisconnectCancel": "Annuler (par défaut)",
+			"clientDisconnectComplete": "Terminer",
+			"clientDisconnectCompleteIfBilled": "Terminer si facturé",
 			"save": "Enregistrer la configuration de tarification"
 		},
 		"passthrough": {

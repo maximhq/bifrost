@@ -3093,7 +3093,7 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			sendHeartbeat := func() bool {
 				return reader.SendHeartbeatWithFraming(heartbeatFraming)
 			}
-			heartbeatDone, heartbeatExited = lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, sendHeartbeat, cancel)
+			heartbeatDone, heartbeatExited = lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, sendHeartbeat, func() { lib.CancelOnClientDisconnect(bifrostCtx, cancel) })
 		}
 
 		defer func() {
@@ -3225,6 +3225,14 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			shouldSendDoneMarker = false
 		}
 
+		// Drain before trace completion and the deferred review cleanup, which
+		// cancels the context. A kept generation still needs to report final usage.
+		drainDisconnected := func() {
+			lib.CancelOnClientDisconnect(bifrostCtx, cancel)
+			for range streamChan {
+			}
+		}
+
 		// Process streaming responses
 		var reviewStream *safeguardStream
 		reviewChecked := false
@@ -3245,11 +3253,15 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 				case <-bifrostCtx.Done():
 					return
 				case <-reader.Closed():
-					cancel()
+					drainDisconnected()
 					return
 				case verdicts := <-completed:
 					if err := reviewStream.settled(verdicts); err != nil {
-						cancel()
+						if errors.Is(err, context.Canceled) {
+							drainDisconnected()
+						} else {
+							cancel()
+						}
 						return
 					}
 					completed = reviewStream.complete
@@ -3412,6 +3424,10 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 				}
 				if reviewStream != nil {
 					if err := reviewStream.converted(eventType, convertedResponse, stripExtraFields); err != nil {
+						if errors.Is(err, context.Canceled) {
+							drainDisconnected()
+							return
+						}
 						sendConvertedStreamError(newBifrostError(err, "safeguard stream failed"))
 						cancel()
 						return
@@ -3425,7 +3441,12 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 					// We need to cast to BedrockStreamEvent to determine event type and structure
 					if bedrockEvent, ok := convertedResponse.(*bedrock.BedrockStreamEvent); ok {
 						if !sendBedrockEventStream(reader, eventStreamEncoder, bedrockEvent, g.logger) {
-							cancel()
+							select {
+							case <-reader.Closed():
+								drainDisconnected()
+							default:
+								cancel() // encoder failure
+							}
 							return
 						}
 					}
@@ -3474,13 +3495,7 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 				}
 
 				if !sent {
-					cancel() // Client disconnected, cancel upstream stream
-					// Drain remaining chunks so the provider goroutine's defer
-					// (HandleStreamCancellation -> PostLLMHook -> storeOrEnqueueEntry) finishes
-					// before our own defer fires traceCompleter. Without this, Inject runs
-					// against an empty pendingLogsToInject and the cancellation log is orphaned.
-					for range streamChan {
-					}
+					drainDisconnected()
 					return
 				}
 				clientWriteNs += time.Since(writeStart).Nanoseconds()

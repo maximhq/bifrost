@@ -913,6 +913,13 @@
 			"updateFailed": "가격 구성을 업데이트하지 못했어요",
 			"ignoreProviderCost": "공급자 보고 비용 무시",
 			"ignoreProviderCostHelp": "공급자가 사용량 객체에 담아 반환하는 비용을 버리고, 모델 가격과 가격 재정의를 바탕으로 Bifrost에서 직접 계산해요. 공급자가 크레딧이나 USD 이외의 통화처럼 자체 단위로 비용을 보고할 때 사용하세요. 가격 또는 재정의가 없는 모델은 $0으로 기록돼요.",
+			"clientDisconnect": "클라이언트 연결이 끊어졌을 때",
+			"clientDisconnectHelp": "Bifrost는 기본적으로 업스트림 호출을 취소하지만, 일부 공급자는 그래도 전체 응답을 청구합니다. 완료를 선택하면 호출을 끝까지 실행해 실제 사용량을 기록하고, 청구 시 완료를 선택하면 데이터시트상 취소 시에도 공급자가 전체 응답을 청구하는 모델에서만 그렇게 합니다.",
+			"clientDisconnectUnary": "비스트리밍 요청",
+			"clientDisconnectStream": "스트리밍 요청",
+			"clientDisconnectCancel": "취소(기본값)",
+			"clientDisconnectComplete": "완료",
+			"clientDisconnectCompleteIfBilled": "청구 시 완료",
 			"save": "가격 구성 저장"
 		},
 		"passthrough": {

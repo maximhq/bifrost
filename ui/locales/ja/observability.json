@@ -327,6 +327,7 @@
 			"incompletePricing": "公表された料金がない、または提供者が確認していない寸法から価格が設定されているため、この費用は不足している可能性があります。",
 			"copyRequestBody": "リクエストボディをコピー",
 			"deleteLog": "ログを削除",
+			"clientDisconnect": "クライアント切断",
 			"async": "非同期",
 			"directCache": "ダイレクトキャッシュ",
 			"semanticCache": "セマンティックキャッシュ",

@@ -334,6 +334,7 @@
 			"incompletePricing": "Priced with no published rate, or from dimensions the provider never confirmed, so this cost may be short.",
 			"copyRequestBody": "Copy request body",
 			"deleteLog": "Delete log",
+			"clientDisconnect": "Client disconnect",
 			"async": "Async",
 			"directCache": "Direct Cache",
 			"semanticCache": "Semantic Cache",
