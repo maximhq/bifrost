@@ -4587,6 +4587,28 @@ func TestExtractDecisionImages_ForwardsURLsForTheProviderToJudge(t *testing.T) {
 	}
 }
 
+// TestAsBifrostBadRequestErrorCarriesCodeAndParam pins that a converter rejection built with
+// InvalidParamErrorf keeps its code and param through any wrapping, and that the plain
+// InvalidRequestErrorf form still leaves both unset.
+func TestAsBifrostBadRequestErrorCarriesCodeAndParam(t *testing.T) {
+	err := fmt.Errorf("failed to convert input: %w", InvalidParamErrorf("invalid_value", "input", "model %q does not take audio", "m"))
+	bifrostErr, ok := AsBifrostBadRequestError(err)
+	if !ok {
+		t.Fatalf("err = %v, want a 400 invalid-request error", err)
+	}
+	if bifrostErr.Error.Code == nil || *bifrostErr.Error.Code != "invalid_value" || bifrostErr.Error.Param != "input" {
+		t.Errorf("code = %v, param = %v, want invalid_value and input", bifrostErr.Error.Code, bifrostErr.Error.Param)
+	}
+	if bifrostErr.Error.Message != `model "m" does not take audio` {
+		t.Errorf("message = %q", bifrostErr.Error.Message)
+	}
+
+	plain, _ := AsBifrostBadRequestError(InvalidRequestErrorf("bad"))
+	if plain.Error.Code != nil || plain.Error.Param != nil {
+		t.Errorf("plain rejection grew code %v / param %v", plain.Error.Code, plain.Error.Param)
+	}
+}
+
 // BenchmarkStreamGoroutineExit measures the CloseStream + EnsureStreamFinalizerCalled
 // pair every provider goroutine runs on exit, for a stream whose terminal path already
 // completed its span (the common case).

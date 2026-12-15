@@ -1156,12 +1156,14 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 							FileID:   block.FileID,
 						}
 					}
-					if block.Audio != nil {
+					// Either input_audio shape: the nested object, or a flat audio_url data URL.
+					// A file_id-only block has no bytes to inline and keeps no InputAudio.
+					if data, format, ok := block.InlineAudio(); ok {
 						chatBlocks[i].InputAudio = &ChatInputAudio{
-							Data: block.Audio.Data,
+							Data: data,
 						}
-						if block.Audio.Format != "" {
-							chatBlocks[i].InputAudio.Format = &block.Audio.Format
+						if format != "" {
+							chatBlocks[i].InputAudio.Format = &format
 						}
 					}
 				}

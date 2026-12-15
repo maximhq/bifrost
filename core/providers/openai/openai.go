@@ -2139,6 +2139,9 @@ func HandleOpenAIResponsesRequest(
 		ctx,
 		request,
 		func() (*OpenAIResponsesRequest, error) {
+			if err := checkResponsesInputMedia(ctx, request); err != nil {
+				return nil, err
+			}
 			return ToOpenAIResponsesRequest(ctx, request), nil
 		})
 	if bifrostErr != nil {
@@ -2313,6 +2316,9 @@ func HandleOpenAIResponsesStreaming(
 		ctx,
 		request,
 		func() (*OpenAIResponsesRequest, error) {
+			if err := checkResponsesInputMedia(ctx, request); err != nil {
+				return nil, err
+			}
 			reqBody := ToOpenAIResponsesRequest(ctx, request)
 			if reqBody != nil {
 				reqBody.Stream = schemas.Ptr(true)
@@ -5517,6 +5523,9 @@ func HandleOpenAICountTokensRequest(
 		ctx,
 		request,
 		func() (*OpenAIResponsesRequest, error) {
+			if err := checkResponsesInputMedia(ctx, request); err != nil {
+				return nil, err
+			}
 			return ToOpenAIResponsesRequest(ctx, request), nil
 		})
 	if bifrostErr != nil {

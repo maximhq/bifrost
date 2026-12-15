@@ -564,6 +564,68 @@ test.describe("LLM Logs", () => {
       });
     });
 
+    test.describe("Responses audio input", () => {
+      // Serves a Responses row whose input holds the given content blocks, as the only row of the
+      // logs page, and by id.
+      async function mockResponsesAudioLog(page: Page, content: Record<string, unknown>[]) {
+        const timestamp = new Date().toISOString();
+        const log = {
+          id: `synthetic-responses-audio-${Date.now()}`,
+          object: "response",
+          timestamp,
+          created_at: timestamp,
+          provider: "openai",
+          model: "gpt-6.3-astra",
+          number_of_retries: 0,
+          fallback_index: 0,
+          status: "success",
+          stream: false,
+          latency: 300,
+          cost: 0,
+          responses_input_history: [{ type: "message", role: "user", content }],
+          responses_output: [],
+        };
+        await page.route((url) => url.pathname === "/api/logs", async (route) => {
+          if (route.request().method() !== "GET") return route.continue();
+          await route.fulfill({ json: {
+            logs: [log],
+            pagination: { limit: 50, offset: 0, sort_by: "timestamp", order: "desc" },
+            stats: {
+              total_requests: 1,
+              success_rate: 100,
+              user_facing_success_rate: 100,
+              user_facing_total_requests: 1,
+              average_latency: 300,
+              total_tokens: 0,
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_cost: 0,
+            },
+            has_logs: true,
+          } });
+        });
+        await page.route((url) => url.pathname === `/api/logs/${log.id}`, async (route) => {
+          if (route.request().method() !== "GET") return route.continue();
+          await route.fulfill({ json: log });
+        });
+      }
+
+      test("should play flat and nested input_audio blocks and skip raw pcm", async ({ page, logsPage }) => {
+        await mockResponsesAudioLog(page, [
+          { type: "input_text", text: "Transcribe both clips." },
+          { type: "input_audio", audio_url: "data:audio/wav;base64,UklGRg==" },
+          { type: "input_audio", input_audio: { data: "SUQz", format: "mp3" } },
+          { type: "input_audio", audio_url: "data:audio/pcm;base64,AAAA", format: { type: "audio/pcm", sample_rate: 24000 } },
+        ]);
+        await logsPage.goto();
+        await logsPage.viewLogDetails(0);
+        const players = logsPage.logDetailSheet.getByTestId("responses-item-audio-player");
+        await expect(players).toHaveCount(2);
+        await expect(players.nth(0)).toHaveAttribute("src", "data:audio/wav;base64,UklGRg==");
+        await expect(players.nth(1)).toHaveAttribute("src", "data:audio/mpeg;base64,SUQz");
+      });
+    });
+
     test.describe("Speech stream rows", () => {
       // Serves a speech stream row as the only row of the logs page, and by id.
       async function mockSpeechLog(page: Page, overrides: Record<string, unknown>) {

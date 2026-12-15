@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import type { ResponsesMessage } from "@/lib/types/logs";
+import type { ResponsesMessage, ResponsesMessageContentBlock } from "@/lib/types/logs";
 
-import { extractResponsesItemPayload, summarizeResponsesToolCall } from "./responsesItems";
+import { extractResponsesItemPayload, responsesAudioSrc, summarizeResponsesToolCall } from "./responsesItems";
 
 const item = (value: Record<string, unknown>) => value as unknown as ResponsesMessage;
 
@@ -157,5 +157,31 @@ describe("summarizeResponsesToolCall", () => {
 	it("returns nothing for items that carry no identifying detail", () => {
 		expect(summarizeResponsesToolCall(item({ type: "function_call", name: "get_weather", arguments: "{}" }))).toBeUndefined();
 		expect(summarizeResponsesToolCall(item({ type: "message", role: "assistant" }))).toBeUndefined();
+	});
+});
+
+describe("responsesAudioSrc", () => {
+	const block = (value: Record<string, unknown>) => value as unknown as ResponsesMessageContentBlock;
+
+	it("plays a flat audio_url data URL as sent", () => {
+		expect(responsesAudioSrc(block({ type: "input_audio", audio_url: "data:audio/wav;base64,UklGRg==" }))).toBe(
+			"data:audio/wav;base64,UklGRg==",
+		);
+	});
+
+	it("builds a data URL from the nested input_audio object, mapping mp3 to audio/mpeg", () => {
+		expect(responsesAudioSrc(block({ type: "input_audio", input_audio: { format: "mp3", data: "SUQz" } }))).toBe(
+			"data:audio/mpeg;base64,SUQz",
+		);
+	});
+
+	it("returns nothing for raw PCM, a file_id reference, or a non-audio block", () => {
+		expect(
+			responsesAudioSrc(
+				block({ type: "input_audio", audio_url: "data:audio/pcm;base64,AAAA", format: { type: "audio/pcm", sample_rate: 24000 } }),
+			),
+		).toBeUndefined();
+		expect(responsesAudioSrc(block({ type: "input_audio", file_id: "file-abc123" }))).toBeUndefined();
+		expect(responsesAudioSrc(block({ type: "input_image", image_url: "data:image/png;base64,AAAA" }))).toBeUndefined();
 	});
 });

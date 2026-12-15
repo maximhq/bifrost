@@ -3158,3 +3158,37 @@ func TestToolChoiceAllowedTools_CustomEntryNameSurvivesResponses(t *testing.T) {
 		t.Fatalf("chat entry = %+v", back)
 	}
 }
+
+// TestToChatMessages_ConvertsFlatInputAudio pins that a Responses request falling back to a
+// chat-shaped provider carries a flat audio_url block as chat input_audio, and that a file_id-only
+// block (no bytes to inline) and a raw PCM block (chat has no field for its sample rate) do not
+// become input_audio.
+func TestToChatMessages_ConvertsFlatInputAudio(t *testing.T) {
+	messages := []ResponsesMessage{{
+		Role: Ptr(ResponsesInputMessageRoleUser),
+		Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{
+			{Type: ResponsesInputMessageContentBlockTypeText, Text: Ptr("transcribe")},
+			{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/mpeg;base64,SUQz")},
+			{Type: ResponsesInputMessageContentBlockTypeAudio, FileID: Ptr("file-abc123")},
+			{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/pcm;base64,AAAA"), AudioFormat: &ResponsesInputAudioFormat{Type: "audio/pcm", SampleRate: Ptr(24000)}},
+		}},
+	}}
+
+	chatMessages := ToChatMessages(messages, nil)
+	if len(chatMessages) != 1 || chatMessages[0].Content == nil || len(chatMessages[0].Content.ContentBlocks) != 4 {
+		t.Fatalf("expected one message with 4 blocks, got %+v", chatMessages)
+	}
+	audio := chatMessages[0].Content.ContentBlocks[1]
+	if audio.Type != ChatContentBlockTypeInputAudio || audio.InputAudio == nil {
+		t.Fatalf("expected an input_audio block, got %+v", audio)
+	}
+	if audio.InputAudio.Data != "SUQz" || audio.InputAudio.Format == nil || *audio.InputAudio.Format != "mp3" {
+		t.Fatalf("audio_url not inlined: data=%q format=%v", audio.InputAudio.Data, audio.InputAudio.Format)
+	}
+	if chatMessages[0].Content.ContentBlocks[2].InputAudio != nil {
+		t.Fatalf("file_id-only audio must not become an empty input_audio")
+	}
+	if pcm := chatMessages[0].Content.ContentBlocks[3].InputAudio; pcm != nil {
+		t.Fatalf("raw pcm audio must not become input_audio without its sample rate, got format %v", pcm.Format)
+	}
+}
