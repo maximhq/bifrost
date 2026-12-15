@@ -462,7 +462,7 @@
                           "stop": {
                             "type": "string",
                             "deprecated": true,
-                            "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -862,7 +862,7 @@
                           "stop": {
                             "type": "string",
                             "deprecated": true,
-                            "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -12494,7 +12494,7 @@
                           "stop": {
                             "type": "string",
                             "deprecated": true,
-                            "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -12830,7 +12830,7 @@
                           "stop": {
                             "type": "string",
                             "deprecated": true,
-                            "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -13146,7 +13146,7 @@
                           "stop": {
                             "type": "string",
                             "deprecated": true,
-                            "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -13477,7 +13477,7 @@
                           "stop": {
                             "type": "string",
                             "deprecated": true,
-                            "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -29134,7 +29134,7 @@
                           "stop": {
                             "type": "string",
                             "deprecated": true,
-                            "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -30617,7 +30617,7 @@
                           "stop": {
                             "type": "string",
                             "deprecated": true,
-                            "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -30930,7 +30930,7 @@
                           "stop": {
                             "type": "string",
                             "deprecated": true,
-                            "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -33741,7 +33741,7 @@
                           "stop": {
                             "type": "string",
                             "deprecated": true,
-                            "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -34054,7 +34054,7 @@
                           "stop": {
                             "type": "string",
                             "deprecated": true,
-                            "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -36976,7 +36976,7 @@
                           "stop": {
                             "type": "string",
                             "deprecated": true,
-                            "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -37289,7 +37289,7 @@
                           "stop": {
                             "type": "string",
                             "deprecated": true,
-                            "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                            "description": "Deprecated; use stop_sequence. Removed in the next release."
                           },
                           "log_probs": {
                             "type": "object",
@@ -138555,7 +138555,7 @@
                 "stop": {
                   "type": "string",
                   "deprecated": true,
-                  "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                  "description": "Deprecated; use stop_sequence. Removed in the next release."
                 },
                 "log_probs": {
                   "type": "object",
@@ -139192,7 +139192,7 @@
                 "stop": {
                   "type": "string",
                   "deprecated": true,
-                  "description": "Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release."
+                  "description": "Deprecated; use stop_sequence. Removed in the next release."
                 },
                 "log_probs": {
                   "type": "object",
@@ -141464,7 +141464,7 @@
           },
           "fallback_has_prefill_claim": {
             "type": "boolean",
-            "description": "Whether a retry should append an assistant message echoing the refused content."
+            "description": "How to shape a retry. true means append an assistant message echoing the refused content; false means resend the original body unchanged. Absent means unknown (some hosts do not send it yet), so do not treat it as false and try the append shape first."
           }
         }
       },

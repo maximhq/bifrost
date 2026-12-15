@@ -494,7 +494,7 @@ BifrostResponseChoice:
     stop:
       type: string
       deprecated: true
-      description: Same value as stop_sequence on non-streaming responses. Deprecated; use stop_sequence. Removed in the next release.
+      description: Deprecated; use stop_sequence. Removed in the next release.
     log_probs:
       $ref: '#/BifrostLogProbs'
     text:
