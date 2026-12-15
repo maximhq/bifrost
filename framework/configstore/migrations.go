@@ -626,6 +626,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{safeguardsClassifierMigrationID}, run: migrateSafeguardsClassifierColumns},
 	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
 	{IDs: []string{"add_regional_processing_uplift_columns"}, run: migrationAddRegionalProcessingUpliftColumns},
+	{IDs: []string{"add_mcp_oauth_return_url_columns"}, run: migrationAddMCPOAuthReturnURLColumns},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18358,6 +18359,50 @@ func migrationAddMCPClientDescriptionColumn(ctx context.Context, db *gorm.DB, lo
 			tx = tx.WithContext(ctx)
 			if err := dropColumnIfExists(tx, logger, &tables.TableMCPClient{}, "Description"); err != nil {
 				return fmt.Errorf("drop description column from config_mcp_clients: %w", err)
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddMCPOAuthReturnURLColumns adds mcp_oauth_flows.return_url, the caller's page an OAuth
+// callback redirects to, and the allowlist of origins it may name. Existing flows get "" and keep
+// returning to the Bifrost page.
+func migrationAddMCPOAuthReturnURLColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_mcp_oauth_return_url_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	columns := []struct {
+		model  any
+		column string
+	}{
+		{&tables.TableMCPOauthFlow{}, "return_url"},
+		{&tables.TableClientConfig{}, "mcp_oauth_return_url_allowlist_json"},
+	}
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, c := range columns {
+				if err := addColumnIfNotExists(tx, logger, c.model, c.column); err != nil {
+					return fmt.Errorf("failed to add %s column: %w", c.column, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			for _, c := range columns {
+				if err := dropColumnIfExists(tx, logger, c.model, c.column); err != nil {
+					return fmt.Errorf("failed to drop %s column: %w", c.column, err)
+				}
 			}
 			return nil
 		},
