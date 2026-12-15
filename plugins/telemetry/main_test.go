@@ -2813,6 +2813,20 @@ func newShutdownBarrierPlugin(t *testing.T) (*livestore.Store, *PrometheusPlugin
 	return store, p, labels
 }
 
+// admitObservation admits one observation the way PostLLMHook does and returns its release. The
+// release is idempotent and is also registered with t.Cleanup, which runs before the fixture's
+// Cleanup, so a failed assertion cannot leave Cleanup waiting on work the test never released.
+func admitObservation(t *testing.T, p *PrometheusPlugin) func() {
+	t.Helper()
+	if !p.beginObservation() {
+		t.Fatal("observation refused before Cleanup")
+	}
+	var once sync.Once
+	release := func() { once.Do(p.inflight.Done) }
+	t.Cleanup(release)
+	return release
+}
+
 // startCleanup runs Cleanup in the background and returns once it has refused new in-flight work,
 // which is after it unsubscribed from the store. The returned channel closes when Cleanup returns.
 func startCleanup(t *testing.T, p *PrometheusPlugin) <-chan struct{} {
@@ -2857,15 +2871,13 @@ func requireCleanupBlocked(t *testing.T, p *PrometheusPlugin, returned <-chan st
 // pending and the final push would carry the deleted key's series.
 func TestCleanupJoinsCapturedSubscriberCallback(t *testing.T) {
 	_, p, _ := newShutdownBarrierPlugin(t)
-	if !p.beginObservation() { // the callback's entry, before Cleanup begins
-		t.Fatal("work refused before Cleanup")
-	}
+	release := admitObservation(t, p) // the callback's entry, before Cleanup begins
 	returned := startCleanup(t, p)
 	requireCleanupBlocked(t, p, returned)
 
 	p.enqueueVirtualKeyDelete("vk-1") // the callback queues its id after the unsubscribe
 	requireCleanupBlocked(t, p, returned)
-	p.inflight.Done()
+	release()
 
 	select {
 	case <-returned:
@@ -2881,9 +2893,7 @@ func TestCleanupJoinsCapturedSubscriberCallback(t *testing.T) {
 // removed meanwhile, must be drained before Cleanup returns.
 func TestCleanupJoinsAcceptedObservation(t *testing.T) {
 	store, p, labels := newShutdownBarrierPlugin(t)
-	if !p.beginObservation() { // what PostLLMHook does before it starts the goroutine
-		t.Fatal("work refused before Cleanup")
-	}
+	release := admitObservation(t, p) // what PostLLMHook does before it starts the goroutine
 	observed, pending := p.virtualKeyMetricLabels(labels, p.virtualKeyLabels.bifrost)
 	if pending.id != "vk-1" {
 		t.Fatalf("pending = %q, want the live key id", pending.id)
@@ -2899,7 +2909,7 @@ func TestCleanupJoinsAcceptedObservation(t *testing.T) {
 	p.UpstreamRequestsTotal.WithLabelValues(observed...).Inc() // recreates the series
 	p.settleVirtualKeyMetrics(pending)
 	requireCleanupBlocked(t, p, returned)
-	p.inflight.Done()
+	release()
 
 	select {
 	case <-returned:
@@ -3063,9 +3073,7 @@ func TestVirtualKeyGuardBlanksOnlyKeyLabels(t *testing.T) {
 // with the series gone: settlement rechecks the store once Cleanup has begun.
 func TestCleanupRecheckKeyWhenNotificationIsSuppressed(t *testing.T) {
 	store, p, labels := newShutdownBarrierPlugin(t)
-	if !p.beginObservation() {
-		t.Fatal("observation refused before Cleanup")
-	}
+	release := admitObservation(t, p)
 	observed, pending := p.virtualKeyMetricLabels(labels, p.virtualKeyLabels.bifrost)
 	returned := startCleanup(t, p)
 	if err := store.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}); err != nil {
@@ -3076,8 +3084,12 @@ func TestCleanupRecheckKeyWhenNotificationIsSuppressed(t *testing.T) {
 	}
 	p.UpstreamRequestsTotal.WithLabelValues(observed...).Inc()
 	p.settleVirtualKeyMetrics(pending)
-	p.inflight.Done()
-	<-returned
+	release()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Cleanup did not return after the observation finished")
+	}
 	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 0 {
 		t.Fatalf("series after Cleanup = %d, want 0", got)
 	}
@@ -3086,9 +3098,7 @@ func TestCleanupRecheckKeyWhenNotificationIsSuppressed(t *testing.T) {
 // A notification the collection delivers while subscribed is counted and drained by Cleanup.
 func TestCleanupDrainsDeliveredNotification(t *testing.T) {
 	store, p, labels := newShutdownBarrierPlugin(t)
-	if !p.beginObservation() {
-		t.Fatal("observation refused before Cleanup")
-	}
+	release := admitObservation(t, p)
 	observed, pending := p.virtualKeyMetricLabels(labels, p.virtualKeyLabels.bifrost)
 	if err := store.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}); err != nil {
 		t.Fatal(err)
@@ -3099,7 +3109,7 @@ func TestCleanupDrainsDeliveredNotification(t *testing.T) {
 	p.flushVirtualKeyDeletes()
 	p.UpstreamRequestsTotal.WithLabelValues(observed...).Inc() // recreates the series after the delete
 	p.settleVirtualKeyMetrics(pending)
-	p.inflight.Done()
+	release()
 	if err := p.Cleanup(); err != nil {
 		t.Fatal(err)
 	}
