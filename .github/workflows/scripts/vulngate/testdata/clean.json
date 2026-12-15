@@ -1,0 +1,2 @@
+{"config":{"protocol_version":"v1.0.0","scanner_name":"govulncheck","scanner_version":"v1.9.0","db":"https://vuln.go.dev","scan_level":"symbol","scan_mode":"source"}}
+{"SBOM":{"go_version":"go1.27.4","modules":[{"path":"github.com/maximhq/bifrost/tools/vulngate"}],"roots":["github.com/maximhq/bifrost/tools/vulngate"]}}

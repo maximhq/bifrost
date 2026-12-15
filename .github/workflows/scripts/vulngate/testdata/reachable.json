@@ -1,0 +1,4 @@
+{"config":{"protocol_version":"v1.0.0","scanner_name":"govulncheck","scanner_version":"v1.9.0","db":"https://vuln.go.dev","scan_level":"symbol","scan_mode":"source"}}
+{"SBOM":{"go_version":"go1.27.4","modules":[{"path":"github.com/maximhq/bifrost/tools/vulngate"},{"path":"example.com/dep","version":"v1.2.2"}],"roots":["github.com/maximhq/bifrost/tools/vulngate"]}}
+{"osv":{"id":"GO-2099-0001"}}
+{"finding":{"osv":"GO-2099-0001","fixed_version":"v1.2.7","trace":[{"module":"example.com/dep","version":"v1.2.2","package":"example.com/dep","function":"Decode"},{"module":"github.com/maximhq/bifrost/tools/vulngate","package":"github.com/maximhq/bifrost/tools/vulngate","function":"main"}]}}
