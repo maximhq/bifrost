@@ -56,6 +56,24 @@ func TestAttributeRoutingEmbeddingCostBillsProviderBudget(t *testing.T) {
 	assert.InDelta(t, 0.00002, usage, 1e-12)
 }
 
+// TestAttributeRoutingEmbeddingCostSkipsMCPBudgets checks that a warmup embed, which is model traffic,
+// is not charged to a budget that only MCP traffic charges.
+func TestAttributeRoutingEmbeddingCostSkipsMCPBudgets(t *testing.T) {
+	logger := NewMockLogger()
+	budget := buildBudgetWithUsage("provider-mcp-budget", 1000.0, 0.0, "1d")
+	budget.Scope = configstoreTables.LimitScopeMCP
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		Budgets:   []configstoreTables.TableBudget{*budget},
+		Providers: []configstoreTables.TableProvider{{Name: "openai", BudgetID: &budget.ID}},
+	}, nil, nil)
+	require.NoError(t, err)
+	plugin := &GovernancePlugin{ctx: context.Background(), store: store, modelCatalog: newOfflinePricingCatalog(t), logger: logger}
+
+	plugin.AttributeRoutingEmbeddingCost("openai", "text-embedding-3-small", 1000)
+
+	assert.Zero(t, store.GetGovernanceData(context.Background()).Budgets["provider-mcp-budget"].CurrentUsage)
+}
+
 func TestAttributeRoutingEmbeddingCostWithoutStoreOrCatalog(t *testing.T) {
 	// A plugin whose catalog or store never got wired must not panic; the
 	// usage is simply unattributable.
