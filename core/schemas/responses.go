@@ -406,6 +406,8 @@ func (resp *BifrostResponsesResponse) WithDefaults() *BifrostResponsesResponse {
 	result.Prompt = resp.Prompt
 	result.StreamOptions = resp.StreamOptions
 	result.StopReason = resp.StopReason
+	result.StopSequence = resp.StopSequence
+	result.StopDetails = resp.StopDetails
 	result.ExtraFields = resp.ExtraFields
 	result.SearchResults = resp.SearchResults
 	result.Videos = resp.Videos

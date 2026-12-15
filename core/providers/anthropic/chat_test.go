@@ -11,6 +11,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestToAnthropicChatRequest_PreservesPropertyOrder(t *testing.T) {
@@ -2973,19 +2974,25 @@ func TestToAnthropicChatRequest_AllowedToolsNoneNameableStillMeansNone(t *testin
 	assert.Len(t, filtered, 2, "both server tools are still there")
 }
 
-// TestStopSequence_ChatResponseEgress verifies that a chat response's StopString becomes
-// stop_reason "stop_sequence" with the matched string, while a plain stop maps to end_turn.
+// TestStopSequence_ChatResponseEgress verifies that a chat choice's matched sequence becomes
+// stop_reason "stop_sequence", preferring StopSequence over the deprecated StopString.
 func TestStopSequence_ChatResponseEgress(t *testing.T) {
 	t.Parallel()
 
+	refusal := &schemas.ResponsesStopDetails{Type: "refusal", Category: schemas.Ptr("cyber")}
 	tests := []struct {
-		name       string
-		stopString *string
-		wantReason AnthropicStopReason
-		wantSeq    *string
+		name         string
+		stopSequence *string
+		stopString   *string
+		stopDetails  *schemas.ResponsesStopDetails
+		wantReason   AnthropicStopReason
+		wantSeq      *string
 	}{
-		{"matched sequence", schemas.Ptr("###"), AnthropicStopReasonStopSequence, schemas.Ptr("###")},
-		{"plain stop", nil, AnthropicStopReasonEndTurn, nil},
+		{"matched sequence", schemas.Ptr("###"), nil, nil, AnthropicStopReasonStopSequence, schemas.Ptr("###")},
+		{"deprecated stop string fallback", nil, schemas.Ptr("###"), nil, AnthropicStopReasonStopSequence, schemas.Ptr("###")},
+		{"stop sequence wins over stop string", schemas.Ptr("5"), schemas.Ptr("###"), nil, AnthropicStopReasonStopSequence, schemas.Ptr("5")},
+		{"plain stop", nil, nil, nil, AnthropicStopReasonEndTurn, nil},
+		{"stop details carried", nil, nil, refusal, AnthropicStopReasonEndTurn, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2994,6 +3001,8 @@ func TestStopSequence_ChatResponseEgress(t *testing.T) {
 				Model: "claude-sonnet-4-5",
 				Choices: []schemas.BifrostResponseChoice{{
 					FinishReason: schemas.Ptr(string(schemas.BifrostFinishReasonStop)),
+					StopSequence: tt.stopSequence,
+					StopDetails:  tt.stopDetails,
 					ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
 						Message: &schemas.ChatMessage{
 							Role:    schemas.ChatMessageRoleAssistant,
@@ -3004,8 +3013,129 @@ func TestStopSequence_ChatResponseEgress(t *testing.T) {
 				}},
 			})
 			assertStopFields(t, result.StopReason, result.StopSequence, tt.wantReason, tt.wantSeq)
+			if tt.stopDetails == nil {
+				assert.Nil(t, result.StopDetails)
+			} else {
+				require.NotNil(t, result.StopDetails)
+				assert.Equal(t, "refusal", result.StopDetails.Type)
+				assert.Equal(t, "cyber", *result.StopDetails.Category)
+			}
 		})
 	}
+}
+
+// Anthropic's stop_sequence and stop_details must land on the chat choice, with the
+// deprecated "stop" key mirroring the sequence for one release.
+func TestStopSequence_ChatResponseIngress(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		stopReason  AnthropicStopReason
+		stopSeq     *string
+		stopDetails *AnthropicStopDetails
+		wantSeq     *string
+		wantDetails bool
+	}{
+		{"matched sequence", AnthropicStopReasonStopSequence, schemas.Ptr("5"), nil, schemas.Ptr("5"), false},
+		{"natural end ignores a stray sequence", AnthropicStopReasonEndTurn, schemas.Ptr("5"), nil, nil, false},
+		{"refusal carries stop details", AnthropicStopReasonRefusal, nil, &AnthropicStopDetails{Type: "refusal", Category: schemas.Ptr("cyber"), Explanation: schemas.Ptr("declined")}, nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resp := (&AnthropicMessageResponse{
+				ID:           "msg_1",
+				Model:        "claude-haiku-4-5",
+				Role:         "assistant",
+				Content:      []AnthropicContentBlock{{Type: AnthropicContentBlockTypeText, Text: schemas.Ptr("1 2 3 4 ")}},
+				StopReason:   tt.stopReason,
+				StopSequence: tt.stopSeq,
+				StopDetails:  tt.stopDetails,
+			}).ToBifrostChatResponse(ctx)
+			require.Len(t, resp.Choices, 1)
+			choice := resp.Choices[0]
+			assert.Equal(t, tt.wantSeq, choice.StopSequence)
+			require.NotNil(t, choice.ChatNonStreamResponseChoice)
+			assert.Equal(t, tt.wantSeq, choice.StopString, "deprecated stop mirrors stop_sequence")
+			if tt.wantDetails {
+				require.NotNil(t, choice.StopDetails)
+				assert.Equal(t, "refusal", choice.StopDetails.Type)
+				assert.Equal(t, "cyber", *choice.StopDetails.Category)
+				assert.Equal(t, "declined", *choice.StopDetails.Explanation)
+			} else {
+				assert.Nil(t, choice.StopDetails)
+			}
+		})
+	}
+}
+
+// The streamed terminal chunk must carry the matched sequence and refusal detail from
+// message_delta, the same way the non-stream choice does.
+func TestStopSequence_ChatStreamIngress(t *testing.T) {
+	tests := []struct {
+		name        string
+		delta       string
+		wantSeq     *string
+		wantDetails bool
+	}{
+		{"matched sequence", `{"stop_reason":"stop_sequence","stop_sequence":"5"}`, schemas.Ptr("5"), false},
+		{"refusal", `{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber"}}`, nil, true},
+		{"natural end", `{"stop_reason":"end_turn","stop_sequence":null}`, nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stop := "event: content_block_stop\n" +
+				`data: {"type":"content_block_stop","index":0}` + "\n\n" +
+				"event: message_delta\n" +
+				`data: {"type":"message_delta","delta":` + tt.delta + `,"usage":{"output_tokens":3}}` + "\n\n" +
+				"event: message_stop\n" +
+				`data: {"type":"message_stop"}` + "\n\n"
+			server := anthropicSSEServer(t, anthropicMessageStart+anthropicTextDelta+stop, false)
+			defer server.Close()
+
+			provider := newTruncationTestProvider(server.URL)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			stream, bifrostErr := provider.ChatCompletionStream(ctx, truncationPassthroughPostHook, nil,
+				schemas.Key{Value: *schemas.NewSecretVar("test-key")}, truncationChatRequest())
+			require.Nil(t, bifrostErr)
+
+			chunks := collectTruncationChunks(t, stream)
+			require.NotEmpty(t, chunks)
+			final := chunks[len(chunks)-1].BifrostChatResponse
+			require.NotNil(t, final)
+			require.Len(t, final.Choices, 1)
+			choice := final.Choices[0]
+			assert.Equal(t, tt.wantSeq, choice.StopSequence)
+			if tt.wantDetails {
+				require.NotNil(t, choice.StopDetails)
+				assert.Equal(t, "cyber", *choice.StopDetails.Category)
+			} else {
+				assert.Nil(t, choice.StopDetails)
+			}
+		})
+	}
+}
+
+// A chat terminal chunk rendered as an Anthropic message_delta must report stop_sequence and
+// stop_details instead of a bare end_turn.
+func TestStopSequence_ChatStreamEgress(t *testing.T) {
+	t.Parallel()
+
+	out := ToAnthropicChatStreamResponse(&schemas.BifrostChatResponse{
+		Choices: []schemas.BifrostResponseChoice{{
+			FinishReason:             schemas.Ptr(string(schemas.BifrostFinishReasonStop)),
+			StopSequence:             schemas.Ptr("5"),
+			StopDetails:              &schemas.ResponsesStopDetails{Type: "refusal", Category: schemas.Ptr("cyber")},
+			ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{}},
+		}},
+	})
+	data := out[strings.Index(out, "{"):]
+	assert.Equal(t, "message_delta", gjson.Get(data, "type").String(), out)
+	assert.Equal(t, "stop_sequence", gjson.Get(data, "delta.stop_reason").String(), out)
+	assert.Equal(t, "5", gjson.Get(data, "delta.stop_sequence").String(), out)
+	assert.Equal(t, "cyber", gjson.Get(data, "delta.stop_details.category").String(), out)
 }
 
 // Anthropic takes images in a tool_result; audio a tool returned becomes a placeholder beside them.

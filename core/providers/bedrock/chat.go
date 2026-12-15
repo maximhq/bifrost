@@ -307,16 +307,24 @@ func (response *BedrockConverseResponse) ToBifrostChatResponse(ctx context.Conte
 		}
 	}
 
+	// Converse folds stop_sequence into "stop"; the matched string only rides in additionalModelResponseFields.
+	var stopSequence *string
+	if bedrockStopReasonIsLossy(response.StopReason) {
+		stopSequence = bedrockMatchedStopSequence(response.AdditionalModelResponseFields)
+	}
+
 	// Create the response choice
 	choices := []schemas.BifrostResponseChoice{
 		{
-			Index: 0,
+			Index:        0,
+			StopSequence: stopSequence,
 			ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
 				Message: &schemas.ChatMessage{
 					Role:                 schemas.ChatMessageRoleAssistant,
 					Content:              &messageContent,
 					ChatAssistantMessage: assistantMessage,
 				},
+				StopString: stopSequence,
 			},
 			FinishReason: func() *string {
 				mapped := convertBedrockStopReason(response.StopReason)

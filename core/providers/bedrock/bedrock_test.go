@@ -2794,6 +2794,24 @@ func TestConverseResponseStopSequenceRoundTrip(t *testing.T) {
 		assert.JSONEq(t, `{"stop_sequence":"three"}`, string(result.AdditionalModelResponseFields))
 	})
 
+	t.Run("ChatCompletions_StopSequenceOnChoice", func(t *testing.T) {
+		chatResp, err := converseStopSequenceResponse("stop_sequence", json.RawMessage(`{"stop_sequence":"three"}`)).ToBifrostChatResponse(ctx, "anthropic.claude-haiku-4-5")
+		require.NoError(t, err)
+		require.Len(t, chatResp.Choices, 1)
+		choice := chatResp.Choices[0]
+		require.NotNil(t, choice.FinishReason)
+		assert.Equal(t, "stop", *choice.FinishReason)
+		require.NotNil(t, choice.StopSequence, "/v1/chat/completions must report the matched sequence like /v1/responses does")
+		assert.Equal(t, "three", *choice.StopSequence)
+		require.NotNil(t, choice.ChatNonStreamResponseChoice)
+		require.NotNil(t, choice.StopString, "deprecated stop mirrors stop_sequence")
+		assert.Equal(t, "three", *choice.StopString)
+
+		endTurn, err := converseStopSequenceResponse("end_turn", json.RawMessage(`{"stop_sequence":"three"}`)).ToBifrostChatResponse(ctx, "anthropic.claude-haiku-4-5")
+		require.NoError(t, err)
+		assert.Nil(t, endTurn.Choices[0].StopSequence, "a natural end reports no matched sequence")
+	})
+
 	t.Run("BedrockUpstream_StopSequenceWithoutFields", func(t *testing.T) {
 		bifrostResp, err := converseStopSequenceResponse("stop_sequence", nil).ToBifrostResponsesResponse(ctx)
 		require.NoError(t, err)

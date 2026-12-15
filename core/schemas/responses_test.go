@@ -3170,3 +3170,31 @@ func BenchmarkDeepCopyResponsesMessage(b *testing.B) {
 		})
 	}
 }
+
+// /v1/responses goes through WithDefaults, so the matched stop sequence and refusal detail
+// must survive it on both the plain response and the streamed terminal event.
+func TestWithDefaultsPreservesStopSequenceAndStopDetails(t *testing.T) {
+	details := &ResponsesStopDetails{Type: "refusal", Category: Ptr("cyber"), Explanation: Ptr("declined")}
+	resp := &BifrostResponsesResponse{
+		StopReason:   Ptr("stop"),
+		StopSequence: Ptr("5"),
+		StopDetails:  details,
+	}
+
+	got := resp.WithDefaults()
+	require.NotNil(t, got)
+	require.NotNil(t, got.StopSequence)
+	assert.Equal(t, "5", *got.StopSequence)
+	assert.Equal(t, details, got.StopDetails)
+
+	stream := (&BifrostResponsesStreamResponse{
+		Type:     ResponsesStreamResponseTypeCompleted,
+		Response: resp,
+	}).WithDefaults()
+	require.NotNil(t, stream)
+	require.NotNil(t, stream.Response)
+	encoded, err := Marshal(stream)
+	require.NoError(t, err)
+	assert.Equal(t, "5", gjson.GetBytes(encoded, "response.stop_sequence").String(), string(encoded))
+	assert.Equal(t, "cyber", gjson.GetBytes(encoded, "response.stop_details.category").String(), string(encoded))
+}

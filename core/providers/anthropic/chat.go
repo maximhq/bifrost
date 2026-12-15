@@ -1482,12 +1482,20 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 		ChatAssistantMessage: assistantMessage,
 	}
 
+	// Anthropic only reports a real match when stop_reason is stop_sequence.
+	var stopSequence *string
+	if response.StopReason == AnthropicStopReasonStopSequence {
+		stopSequence = response.StopSequence
+	}
+
 	// Create choice
 	choice := schemas.BifrostResponseChoice{
-		Index: 0,
+		Index:        0,
+		StopSequence: stopSequence,
+		StopDetails:  stopDetailsToBifrost(response.StopDetails),
 		ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
 			Message:    &message,
-			StopString: response.StopSequence,
+			StopString: stopSequence,
 		},
 		FinishReason: func() *string {
 			if response.StopReason != "" {
@@ -1626,13 +1634,14 @@ func ToAnthropicChatResponse(bifrostResp *schemas.BifrostChatResponse) *Anthropi
 	if len(bifrostResp.Choices) > 0 {
 		choice := bifrostResp.Choices[0] // Anthropic typically returns one choice
 
-		var stopString *string
-		if choice.ChatNonStreamResponseChoice != nil {
-			stopString = choice.StopString
+		stopSequence := choice.StopSequence
+		if stopSequence == nil && choice.ChatNonStreamResponseChoice != nil {
+			stopSequence = choice.StopString
 		}
 		if choice.FinishReason != nil {
-			anthropicResp.StopReason, anthropicResp.StopSequence = anthropicStopReasonWithSequence(ConvertBifrostFinishReasonToAnthropic(*choice.FinishReason), stopString)
+			anthropicResp.StopReason, anthropicResp.StopSequence = anthropicStopReasonWithSequence(ConvertBifrostFinishReasonToAnthropic(*choice.FinishReason), stopSequence)
 		}
+		anthropicResp.StopDetails = stopDetailsToAnthropic(choice.StopDetails)
 
 		// Add reasoning content
 		if choice.ChatNonStreamResponseChoice != nil && choice.Message != nil && choice.Message.ChatAssistantMessage != nil && choice.Message.ChatAssistantMessage.ReasoningDetails != nil {
@@ -2229,11 +2238,13 @@ func ToAnthropicChatStreamResponse(bifrostResp *schemas.BifrostChatResponse) str
 				}
 			} else if choice.FinishReason != nil && *choice.FinishReason != "" {
 				// Handle finish reason - map back to Anthropic format
-				stopReason := ConvertBifrostFinishReasonToAnthropic(*choice.FinishReason)
+				stopReason, stopSequence := anthropicStopReasonWithSequence(ConvertBifrostFinishReasonToAnthropic(*choice.FinishReason), choice.StopSequence)
 				streamResp.Type = "message_delta"
 				streamResp.Delta = &AnthropicStreamDelta{
-					Type:       "message_delta",
-					StopReason: &stopReason,
+					Type:         "message_delta",
+					StopReason:   &stopReason,
+					StopSequence: stopSequence,
+					StopDetails:  stopDetailsToAnthropic(choice.StopDetails),
 				}
 			}
 

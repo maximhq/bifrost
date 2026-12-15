@@ -1,12 +1,15 @@
 package bedrock
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/require"
 )
 
 // encodeConverseStream runs each Bifrost stream event through the Converse stream
@@ -523,4 +526,39 @@ func TestConverseStreamEmptySummarySignatureReasoningItemEmitsStop(t *testing.T)
 	if got := encodedEventTypes(events); !reflect.DeepEqual(got, want) {
 		t.Fatalf("event sequence mismatch:\n  want %v\n  got  %v", want, got)
 	}
+}
+
+// The Converse chat stream must put the matched sequence from messageStop's
+// additionalModelResponseFields on the final chunk, as the Responses stream does.
+func TestConverseChatStreamCarriesStopSequence(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+		w.WriteHeader(http.StatusOK)
+		writeEventStreamEvent(t, w, "messageStart", []byte(`{"role":"assistant"}`))
+		writeEventStreamEvent(t, w, "contentBlockDelta", []byte(`{"delta":{"text":"1 2 3 4 "},"contentBlockIndex":0}`))
+		writeEventStreamEvent(t, w, "contentBlockStop", []byte(`{"contentBlockIndex":0}`))
+		writeEventStreamEvent(t, w, "messageStop", []byte(`{"stopReason":"stop_sequence","additionalModelResponseFields":{"stop_sequence":"5"}}`))
+		writeEventStreamEvent(t, w, "metadata", []byte(`{"usage":{"inputTokens":5,"outputTokens":4,"totalTokens":9},"metrics":{"latencyMs":10}}`))
+	}))
+	defer ts.Close()
+
+	provider := newTestProviderWithServer(t, ts)
+	req := testChatRequest()
+	req.Model = testConverseStreamModel
+	stream, bifrostErr := provider.ChatCompletionStream(testBedrockCtx(), noopPostHookRunner, nil, testBedrockKey(), req)
+	require.Nil(t, bifrostErr)
+
+	var final *schemas.BifrostChatResponse
+	for chunk := range stream {
+		require.Nil(t, chunk.BifrostError)
+		if chunk.BifrostChatResponse != nil {
+			final = chunk.BifrostChatResponse
+		}
+	}
+	require.NotNil(t, final)
+	require.Len(t, final.Choices, 1)
+	require.NotNil(t, final.Choices[0].FinishReason)
+	require.Equal(t, "stop", *final.Choices[0].FinishReason)
+	require.NotNil(t, final.Choices[0].StopSequence, "final chunk must carry the matched sequence")
+	require.Equal(t, "5", *final.Choices[0].StopSequence)
 }
