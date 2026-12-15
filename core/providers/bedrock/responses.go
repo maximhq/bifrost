@@ -3007,9 +3007,10 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				name := *tool.Name
 				toolSpecName := bedrockAliasToolName(ctx, name)
 
-				// Use the tool description if available, otherwise use a generic description
+				// Use the tool description if available, otherwise use a generic description.
+				// Converse rejects an empty one, so "" counts as missing.
 				description := "Function tool"
-				if tool.Description != nil {
+				if tool.Description != nil && *tool.Description != "" {
 					description = *tool.Description
 				}
 
