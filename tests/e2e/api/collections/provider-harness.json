@@ -368027,6 +368027,7 @@
                   "  pm.expect(model.context_length, 'context length missing: ' + text).to.be.a('number').and.to.be.above(0);",
                   "  pm.expect(model.supported_methods, 'callable methods missing: ' + text).to.be.an('array').that.is.not.empty;",
                   "  pm.expect(model.supported_methods.indexOf('text_completion'), 'text completion method missing: ' + text).to.not.eql(-1);",
+                  "  pm.expect(model.supported_methods.indexOf('chat_completion'), 'chat completion method missing: ' + text).to.not.eql(-1);",
                   "  ['completion', 'vision', 'tools', 'thinking'].forEach(function (capability) {",
                   "    pm.expect(model.supported_methods.indexOf(capability), capability + ' exposed as a callable method: ' + text).to.eql(-1);",
                   "  });",

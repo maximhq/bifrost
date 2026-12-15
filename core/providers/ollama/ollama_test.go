@@ -257,7 +257,7 @@ func TestOllamaListModelsUsesNativeTags(t *testing.T) {
 	require.Equal(t, "library", *qwen.OwnedBy)
 	require.NotNil(t, qwen.Name)
 	require.Equal(t, "qwen3.8:27b", *qwen.Name)
-	require.Equal(t, []string{"text_completion"}, qwen.SupportedMethods)
+	require.ElementsMatch(t, []string{"chat_completion", "chat_completion_stream", "responses", "responses_stream", "text_completion", "text_completion_stream"}, qwen.SupportedMethods)
 	require.Equal(t, []string{"tools", "thinking"}, qwen.SupportedParameters)
 	require.NotNil(t, qwen.Architecture)
 	require.Equal(t, []string{"text", "image"}, qwen.Architecture.InputModalities)
@@ -524,7 +524,7 @@ func TestOllamaListModelsMapsCapabilitiesToCallableMetadata(t *testing.T) {
 	response := native.ToBifrostListModelsResponse(schemas.Ollama, schemas.WhiteList{"*"}, nil, nil, true)
 	require.Len(t, response.Data, 1)
 	model := response.Data[0]
-	require.ElementsMatch(t, []string{"text_completion", "embedding"}, model.SupportedMethods)
+	require.ElementsMatch(t, []string{"chat_completion", "chat_completion_stream", "responses", "responses_stream", "text_completion", "text_completion_stream", "embedding"}, model.SupportedMethods)
 	require.NotContains(t, model.SupportedMethods, "vision")
 	require.NotContains(t, model.SupportedMethods, "tools")
 	require.NotContains(t, model.SupportedMethods, "thinking")
