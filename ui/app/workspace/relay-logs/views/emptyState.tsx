@@ -116,7 +116,7 @@ curl -X POST "${baseUrl}/relay/<relay-name>/<path>" \\
 						<li className="flex items-start gap-2">
 							<span className="text-primary">2.</span>
 							<span>
-								<Trans t={t} i18nKey="relayLogs.empty.prereq2" components={{ code: codeTag }} />
+								<Trans t={t} i18nKey="relayLogs.empty.prereq2" shouldUnescape components={{ code: codeTag }} />
 							</span>
 						</li>
 						<li className="flex items-start gap-2">
