@@ -1,3 +1,5 @@
+[fix]: bound graceful shutdown by its 30s timeout so an open stream no longer blocks exit (#11278) [@ronaksingh27](https://github.com/ronaksingh27)
+
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security

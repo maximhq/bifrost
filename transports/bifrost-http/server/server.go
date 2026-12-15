@@ -4376,8 +4376,8 @@ func (s *BifrostHTTPServer) Start() error {
 		// Create shutdown context with timeout
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		// Perform graceful shutdown
-		if err := s.Server.Shutdown(); err != nil {
+		// Perform graceful shutdown, bounded by shutdownCtx so an open stream cannot hold it forever
+		if err := drainHTTPServer(shutdownCtx, s.Server); err != nil {
 			logger.Error("error during graceful shutdown: %v", err)
 		} else {
 			logger.Info("server gracefully shutdown")
@@ -4536,6 +4536,15 @@ func (s *BifrostHTTPServer) stopClientGateways() {
 // its size; parsed later from the stream, the file spills after 8 KB. RequestBodyMiddleware reads
 // every non-multipart body into memory as before and enforces MaxRequestBodySize, which a
 // streaming server no longer does itself.
+// drainHTTPServer stops srv from accepting connections and waits for the open ones to
+// finish, but no longer than ctx allows. fasthttp's Shutdown waits indefinitely, so a
+// single long-lived stream (a chat completion stream, an MCP SSE stream) blocked the
+// whole shutdown until the runtime sent SIGKILL. On ctx expiry the remaining
+// connections are left to the process exit and ctx's error is returned.
+func drainHTTPServer(ctx context.Context, srv *fasthttp.Server) error {
+	return srv.ShutdownWithContext(ctx)
+}
+
 func newFastHTTPServer(root fasthttp.RequestHandler, maxRequestBodySizeMB, readBufferSize int, warn func(format string, args ...any)) *fasthttp.Server {
 	return &fasthttp.Server{
 		Handler:                      root,
