@@ -392,6 +392,7 @@ The fixture answers by model name: `upstream-500` returns HTTP 500, `upstream-50
 `upstream-429` returns 429 with `Retry-After: 7`, `upstream-429-ms` returns 429 with
 `retry-after-ms: 2500`, `upstream-billing-503` returns 503 with type `billing_service_error`,
 `upstream-billing-503-msg` returns 503 that names billing only in its message (type `server_error`),
+(both also answer embeddings with that error),
 `upstream-ok` returns a chat completion, and `upstream-slow` returns the
 same completion after two seconds. A request with `"stream": true` that a model answers with a
 completion gets it as server-sent chunks ending in `data: [DONE]`. Bifrost does not emit a

@@ -268,6 +268,12 @@ const server = http.createServer((req, res) => {
 			if (!valid) {
 				return send(400, {}, errorBody("input must be a string or a non-empty array of strings", "invalid_request_error", "invalid_input"));
 			}
+			// An embedding request whose model names an error behaviour gets that error, so retries and key
+			// rotation can be pinned on embeddings as on chat.
+			const failing = Object.hasOwn(behaviours, model.split("~")[0]) ? behaviours[model.split("~")[0]]() : undefined;
+			if (failing && failing.status !== 200) {
+				return send(failing.status, failing.headers, failing.body);
+			}
 			const inputs = Array.isArray(input) ? input : [input];
 			return send(200, {}, JSON.stringify({
 				object: "list",
