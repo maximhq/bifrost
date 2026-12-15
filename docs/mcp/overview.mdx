@@ -503,6 +503,8 @@ Bifrost supports the MCP protocol versions `2025-06-18`, `2025-11-25` and `2026-
 
 Versions are agreed per connection, so MCP clients and servers on different versions can work together through Bifrost.
 
+Before `2026-07-28`, a tool's structured result must be a JSON object. When a server on `2026-07-28` returns another kind, such as an array, MCP clients on earlier versions get it as text, and the tool is listed to them without its output schema.
+
 ### Max Protocol Version
 
 The max protocol version is the newest MCP protocol version Bifrost offers an upstream server when it connects. The server can still negotiate an older one; a server that answers with a newer one fails to connect. `auto` means the newest version Bifrost supports (currently `2026-07-28`); the other values are `2026-07-28`, `2025-11-25`, and `2025-06-18`.

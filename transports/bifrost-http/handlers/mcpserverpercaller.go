@@ -219,7 +219,7 @@ func (h *MCPServerHandler) perCallerToolHandler(name string, connect bool) serve
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		own, ok := callersTool(h.toolExecutor.GetAvailableMCPTools(ctx), name)
 		if !ok && connect {
-			return h.runTool(ctx, name, false, request), nil
+			return h.runTool(ctx, name, nil, request), nil
 		}
 		if !ok {
 			return nil, server.NewHandlerError(jsonRPCError{
@@ -227,7 +227,7 @@ func (h *MCPServerHandler) perCallerToolHandler(name string, connect bool) serve
 				message: fmt.Errorf("tool '%s' not found: %w", name, server.ErrToolNotFound).Error(),
 			})
 		}
-		return h.runTool(ctx, name, own.MCP != nil && len(own.MCP.OutputSchema) > 0, request), nil
+		return h.runTool(ctx, name, declaredOutputSchema(own), request), nil
 	}
 }
 
