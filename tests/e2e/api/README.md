@@ -390,9 +390,10 @@ newman run tests/e2e/api/collections/provider-harness.json \
 
 The fixture answers by model name: `upstream-500` returns HTTP 500, `upstream-503` returns HTTP 503,
 `upstream-429` returns 429 with `Retry-After: 7`, `upstream-429-ms` returns 429 with
-`retry-after-ms: 2500`, `upstream-ok` returns a chat completion, and `upstream-slow` returns the
-same completion after two seconds. A request with `"stream": true` that a model answers with a
-completion gets it as server-sent chunks ending in `data: [DONE]`. Bifrost does not emit a
+`retry-after-ms: 2500`, `upstream-ok` returns a chat completion, `upstream-large-headers` returns it
+with a ~5 KB `Set-Cookie` header, and `upstream-slow` returns the same completion after two seconds.
+A request with `"stream": true` that a model answers with a completion gets it as server-sent
+chunks ending in `data: [DONE]`. Bifrost does not emit a
 `Retry-After` HTTP header; it carries the provider hint in the error body as
 `extra_fields.retry_after_ms`, which the cases assert. The fixture also counts hits per model
 (`GET /__hits`, `POST /__reset`), so a failover case can prove the primary was tried once and the

@@ -65,6 +65,9 @@ behaviours["upstream-usage-truncated"] = () => ({ ...behaviours["upstream-ok"]()
 // upstream-cut starts answering as upstream-ok does and drops the connection partway: a stream gets its first
 // content chunk and then a closed socket, a non-streamed request a closed socket.
 behaviours["upstream-cut"] = () => ({ ...behaviours["upstream-ok"](), cut: true });
+// upstream-large-headers answers as upstream-ok does with a ~5 KB Set-Cookie, so its header block is larger
+// than a 4 KB client read buffer, as behind a CDN that adds its own cookies.
+behaviours["upstream-large-headers"] = () => ({ ...completionResponse("upstream-large-headers"), headers: { "Set-Cookie": `edge=${"a".repeat(5000)}; Path=/` } });
 
 // A streamed chat request (stream: true) that a behaviour answers with a completion gets the same
 // answer as server-sent chunks: the role, the content, the finish reason, the usage when
