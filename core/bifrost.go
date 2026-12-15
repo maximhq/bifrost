@@ -8732,6 +8732,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// fallback still holds the previous attempt's alias (clearCtxForFallback keeps
 		// it), and would pin the primary's alias onto the fallback's error.
 		attemptRoutingInfo.ApplyRequestRouting(req.Context)
+		layerFallbackIdentity(req.Context, &attemptRoutingInfo)
 		// lastAttemptFinalizer captures the LAST attempt's postHookSpanFinalizer for the
 		// worker-level error fallback below. Single-threaded write (assigned by the retry
 		// loop's per-attempt closure) and single-threaded read (after retries finish), so
@@ -8931,6 +8932,11 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				applyRawCaptureSignals(req.Context, config)
 				applyProviderProxySignal(req.Context, config)
 				attemptRoutingInfo = schemas.BuildRoutingInfo(req.Context, provider.GetProviderKey(), originalModelRequested, k)
+				// As on the stream path: the response must carry its fallback identity before
+				// post-hooks see it, since the orchestrator's SetFallbackRoutingInfo runs after
+				// plugins may have handed the response to background workers.
+				layerFallbackIdentity(req.Context, &attemptRoutingInfo)
+				req.Context.SetValue(schemas.BifrostContextKeyRoutingInfo, attemptRoutingInfo)
 				if injectedTools != nil {
 					return bifrost.runInjectedTools(provider, config, req, k, injectedTools)
 				}

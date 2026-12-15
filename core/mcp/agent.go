@@ -148,6 +148,7 @@ func (a *AgentModeExecutor) executeAgent(
 ) (interface{}, *schemas.BifrostError) {
 	// Get initial response from adapter
 	currentResponse := adapter.getInitialResponse()
+	initialResponse := currentResponse
 
 	// Create conversation history starting with original messages
 	conversationHistory := adapter.getConversationHistory()
@@ -408,7 +409,7 @@ func (a *AgentModeExecutor) executeAgent(
 				return currentResponse, nil
 			}
 			// Apply accumulated usage before building the final response
-			adapter.applyUsage(currentResponse, accumulatedUsage)
+			currentResponse = adapter.withUsage(currentResponse, accumulatedUsage)
 			// The synthesized response replaces this turn too, so its text and reasoning are carried.
 			adapter.carryForward(currentResponse, answeredToolCalls(autoExecutableTools, guidedTools))
 			// Create response with all executed tool results from all iterations, and non-auto-executable tool calls
@@ -441,7 +442,10 @@ func (a *AgentModeExecutor) executeAgent(
 		accumulatedUsage = schemas.MergeBifrostLLMUsage(accumulatedUsage, adapter.extractUsage(currentResponse))
 	}
 
-	adapter.applyUsage(currentResponse, accumulatedUsage)
+	// A first turn that called no tools already carries its own usage.
+	if currentResponse != initialResponse {
+		currentResponse = adapter.withUsage(currentResponse, accumulatedUsage)
+	}
 	// Usage covers every turn, so the content must too: earlier turns' text and reasoning
 	// come first, ahead of the last turn's own.
 	adapter.applyCarriedContent(currentResponse)
