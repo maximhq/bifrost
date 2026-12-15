@@ -1802,6 +1802,31 @@ components:
         application/json:
           schema:
             $ref: "./schemas/inference/common.yaml#/BifrostError"
+    SavedNotApplied:
+      description: |
+        The operation failed. If the database write committed but Bifrost could not
+        reload the saved data into memory, `error.code` is `saved_not_applied`.
+        A feed failure can also return HTTP 500 without this code.
+      content:
+        application/json:
+          schema:
+            $ref: "./schemas/inference/common.yaml#/BifrostError"
+          examples:
+            savedNotApplied:
+              summary: Pricing was saved but the in-memory reload failed
+              value:
+                is_bifrost_error: false
+                status_code: 500
+                error:
+                  code: saved_not_applied
+                  message: Pricing updated in database but failed to reload in-memory state
+            feedFailure:
+              summary: A datasheet failed to sync
+              value:
+                is_bifrost_error: false
+                status_code: 500
+                error:
+                  message: failed to force pricing sync
     ConfigStoreUnavailable:
       description: Config store not available
       content:

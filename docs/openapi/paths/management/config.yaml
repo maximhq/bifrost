@@ -225,8 +225,10 @@ force-sync-pricing:
       Syncs pricing and model parameters immediately, even when pricing_sync_interval is 0.
       A manual sync leaves automatic sync disabled if it was off.
       A full sync records `pricing.synced`. If either sync fails, the request returns 500.
-      Any committed updates are retained, peers are notified, and `pricing.partially_synced`
-      identifies the updated datasheets. No change event is recorded if neither was updated.
+      If pricing rows were saved but the in-memory reload failed, `error.code` is `saved_not_applied`.
+      Bifrost retains committed writes and notifies peers even when the rows are identical.
+      On failure, `pricing.partially_synced` identifies the feeds that committed writes.
+      If neither feed commits a write, Bifrost sends no notification and records no change event.
     tags:
       - Configuration
     security:
@@ -240,7 +242,7 @@ force-sync-pricing:
             schema:
               $ref: '../../schemas/management/common.yaml#/SuccessResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         description: Config store not available
         content:

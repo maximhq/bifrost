@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/maximhq/bifrost/framework/livestore"
@@ -222,6 +223,22 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 	}()
 
 	logger.Info("initializing model catalog...")
+	// Either startup fetch can finish in the background when stored rows
+	// are available. The second attempt records the outcome of both feeds.
+	var startupAttempts, startupWrites atomic.Int32
+	recordStartupSync := func(result feedSyncResult, err error) error {
+		if err == nil && result.updated {
+			startupWrites.Add(1)
+		}
+		if result.attempted && startupAttempts.Add(1) == 2 {
+			if startupWrites.Load() == 2 {
+				mc.datasheet.MarkSynced(time.Now())
+			} else {
+				mc.datasheet.MarkSyncAttempted(time.Now())
+			}
+		}
+		return err
+	}
 	if configStore != nil {
 		var wg sync.WaitGroup
 		var pricingErr, paramsErr error
@@ -241,8 +258,7 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 				go func() {
 					defer mc.wg.Done()
 					if err := mc.withDistributedLock(syncCtx, "model_catalog_pricing_startup_sync", 10, func() error {
-						_, err := mc.runPricingSync(syncCtx, datasheet.AutomaticSync)
-						return err
+						return recordStartupSync(mc.runPricingSync(syncCtx, datasheet.AutomaticSync))
 					}); err != nil {
 						logger.Warn("background startup pricing sync failed: %v", err)
 					} else {
@@ -251,8 +267,7 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 				}()
 			} else {
 				if err := mc.withDistributedLock(ctx, "model_catalog_pricing_startup_sync", 10, func() error {
-					_, err := mc.runPricingSync(ctx, datasheet.AutomaticSync)
-					return err
+					return recordStartupSync(mc.runPricingSync(ctx, datasheet.AutomaticSync))
 				}); err != nil {
 					pricingErr = fmt.Errorf("failed to sync pricing data: %w", err)
 				}
@@ -273,14 +288,14 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 				mc.wg.Add(1)
 				go func() {
 					defer mc.wg.Done()
-					if _, err := mc.runParamsSync(syncCtx, datasheet.AutomaticSync); err != nil {
+					if err := recordStartupSync(mc.runParamsSync(syncCtx, datasheet.AutomaticSync)); err != nil {
 						logger.Warn("background startup model parameters sync failed: %v", err)
 					} else {
 						logger.Info("background startup model parameters sync completed successfully")
 					}
 				}()
 			} else {
-				if _, err := mc.runParamsSync(ctx, datasheet.AutomaticSync); err != nil {
+				if err := recordStartupSync(mc.runParamsSync(ctx, datasheet.AutomaticSync)); err != nil {
 					paramsErr = fmt.Errorf("failed to sync model parameters data: %w", err)
 				}
 			}
@@ -344,16 +359,13 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 			}
 		}
 	} else if syncInterval != 0 {
-		if err := mc.datasheet.LoadFromURLIntoMemory(ctx); err != nil {
+		// Parameter indexing uses the pricing rows to backfill endpoint support.
+		if err := recordStartupSync(mc.runPricingSync(ctx, datasheet.AutomaticSync)); err != nil {
 			return nil, fmt.Errorf("failed to load pricing data into memory: %w", err)
 		}
-		if err := mc.datasheet.LoadModelParamsFromURLIntoMemory(ctx); err != nil {
+		if err := recordStartupSync(mc.runParamsSync(ctx, datasheet.AutomaticSync)); err != nil {
 			return nil, fmt.Errorf("failed to load model parameters from URL: %w", err)
 		}
-	}
-
-	if syncInterval != 0 {
-		mc.datasheet.MarkSynced(time.Now())
 	}
 	mc.startSyncWorker(syncCtx, syncInterval, mcpLibrarySyncInterval)
 	initSucceeded = true
@@ -474,11 +486,11 @@ func (mc *ModelCatalog) ForceReloadPricing(ctx context.Context) error {
 func (mc *ModelCatalog) reloadPricing(ctx context.Context, mode datasheet.SyncMode, refreshOverrides bool) error {
 	var wg sync.WaitGroup
 	var pricingErr, paramsErr error
-	var pricingUpdated, paramsUpdated bool
+	var pricing, params feedSyncResult
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		pricingUpdated, pricingErr = mc.runPricingSync(ctx, mode)
+		pricing, pricingErr = mc.runPricingSync(ctx, mode)
 		if pricingErr != nil {
 			pricingErr = fmt.Errorf("failed to sync pricing data: %w", pricingErr)
 			return
@@ -491,7 +503,7 @@ func (mc *ModelCatalog) reloadPricing(ctx context.Context, mode datasheet.SyncMo
 	}()
 	go func() {
 		defer wg.Done()
-		paramsUpdated, paramsErr = mc.runParamsSync(ctx, mode)
+		params, paramsErr = mc.runParamsSync(ctx, mode)
 		if paramsErr != nil {
 			paramsErr = fmt.Errorf("failed to sync model parameters: %w", paramsErr)
 		}
@@ -499,25 +511,27 @@ func (mc *ModelCatalog) reloadPricing(ctx context.Context, mode datasheet.SyncMo
 	wg.Wait()
 
 	// The two writes commit independently. Peers reload both tables in one
-	// pass, even when only one changed or a local reload failed.
-	updated := pricingUpdated || paramsUpdated
+	// pass, even when only one feed wrote rows or a local reload failed.
+	updated := pricing.updated || params.updated
 	if updated && mc.afterSyncHook != nil {
 		mc.afterSyncHook(ctx)
 	}
 
 	err := errors.Join(pricingErr, paramsErr)
-	if err == nil {
-		if pricingUpdated && paramsUpdated {
-			mc.datasheet.MarkSynced(time.Now())
-		} else if mode == datasheet.ManualSync {
-			err = fmt.Errorf("manual datasheet sync was skipped on this node")
-		}
+	if err == nil && pricing.updated && params.updated {
+		mc.datasheet.MarkSynced(time.Now())
+	} else if mode == datasheet.AutomaticSync && pricing.attempted && params.attempted && (err == nil || updated) {
+		// Wait a full interval before rewriting a healthy feed. A node that
+		// lost leadership mid-cycle leaves the skipped work due.
+		mc.datasheet.MarkSyncAttempted(time.Now())
+	} else if mode == datasheet.ManualSync && err == nil {
+		err = fmt.Errorf("manual datasheet sync was skipped on this node")
 	}
 	if err != nil && updated {
 		return &PartialSyncError{
-			PricingUpdated:         pricingUpdated,
-			ModelParametersUpdated: paramsUpdated,
-			ReloadFailed:           pricingUpdated && pricingErr != nil,
+			PricingUpdated:         pricing.updated,
+			ModelParametersUpdated: params.updated,
+			ReloadFailed:           pricing.updated && pricingErr != nil,
 			Err:                    err,
 		}
 	}
@@ -585,8 +599,7 @@ func (mc *ModelCatalog) syncWorker(ctx context.Context, ticker *time.Ticker) {
 }
 
 func (mc *ModelCatalog) syncTick(ctx context.Context) {
-	interval := mc.datasheet.SyncInterval()
-	pricingDue := interval > 0 && time.Since(mc.datasheet.LastSyncedAt()) >= interval
+	pricingDue := mc.datasheet.SyncDue(time.Now())
 	mcpLibraryDue := mc.isMCPLibrarySyncDue()
 	if !pricingDue && !mcpLibraryDue {
 		return
@@ -600,7 +613,7 @@ func (mc *ModelCatalog) syncTick(ctx context.Context) {
 	// skips it before taking the lock and neither fires the after-sync hook nor
 	// marks itself synced. Firing the hook there made every node broadcast a
 	// reload each cycle, so N nodes cost N*(N-1) full catalog reads instead of
-	// N-1. Leaving lastSyncedAt untouched means a node that later becomes leader
+	// N-1. Leaving the schedule untouched means a node that later becomes leader
 	// finds the sync overdue and runs it on its next tick.
 	if pricingDue && !mc.syncGateOpen(ctx) {
 		mc.logger.Debug("model catalog pricing sync skipped by sync gate")
@@ -646,33 +659,41 @@ func (mc *ModelCatalog) syncGateOpen(ctx context.Context) bool {
 	return mc.shouldSyncGate == nil || mc.shouldSyncGate(ctx)
 }
 
+// A feed can run and retain its stored rows. A closed gate skips the attempt.
+type feedSyncResult struct {
+	attempted bool
+	updated   bool
+}
+
 // runPricingSync checks the gate before fetching fresh prices.
-func (mc *ModelCatalog) runPricingSync(ctx context.Context, mode datasheet.SyncMode) (updated bool, err error) {
+func (mc *ModelCatalog) runPricingSync(ctx context.Context, mode datasheet.SyncMode) (feedSyncResult, error) {
 	if !mc.syncGateOpen(ctx) {
-		return false, nil
+		return feedSyncResult{}, nil
 	}
-	return mc.datasheet.SyncPricing(ctx, mode)
+	updated, err := mc.datasheet.SyncPricing(ctx, mode)
+	return feedSyncResult{attempted: true, updated: updated}, err
 }
 
 // runParamsSync serializes the DB snapshot, upsert and cache publication across
 // gateways. After waiting for the lock, check that this node still owns the sync.
-func (mc *ModelCatalog) runParamsSync(ctx context.Context, mode datasheet.SyncMode) (updated bool, err error) {
+func (mc *ModelCatalog) runParamsSync(ctx context.Context, mode datasheet.SyncMode) (feedSyncResult, error) {
 	if !mc.syncGateOpen(ctx) {
 		mc.logger.Debug("model parameters sync cancelled by custom gate")
-		return false, nil
+		return feedSyncResult{}, nil
 	}
-	if mc.configStore == nil {
-		return mc.datasheet.SyncModelParameters(ctx, mode)
+	if mc.configStore != nil {
+		heldCtx, release, err := mc.distributedLockManager.AcquireWithRetry(ctx, "model_catalog_params_sync", 10)
+		if err != nil {
+			return feedSyncResult{}, fmt.Errorf("failed to acquire model parameters sync lock: %w", err)
+		}
+		defer release()
+		if !mc.syncGateOpen(heldCtx) {
+			return feedSyncResult{}, nil
+		}
+		ctx = heldCtx
 	}
-	heldCtx, release, err := mc.distributedLockManager.AcquireWithRetry(ctx, "model_catalog_params_sync", 10)
-	if err != nil {
-		return false, fmt.Errorf("failed to acquire model parameters sync lock: %w", err)
-	}
-	defer release()
-	if !mc.syncGateOpen(heldCtx) {
-		return false, nil
-	}
-	return mc.datasheet.SyncModelParameters(heldCtx, mode)
+	updated, err := mc.datasheet.SyncModelParameters(ctx, mode)
+	return feedSyncResult{attempted: true, updated: updated}, err
 }
 
 // withDistributedLock acquires a named distributed lock and runs fn under

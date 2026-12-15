@@ -40783,7 +40783,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Settings:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Force pricing sync",
-        "description": "Syncs pricing and model parameters immediately, even when pricing_sync_interval is 0.\nA manual sync leaves automatic sync disabled if it was off.\nA full sync records `pricing.synced`. If either sync fails, the request returns 500.\nAny committed updates are retained, peers are notified, and `pricing.partially_synced`\nidentifies the updated datasheets. No change event is recorded if neither was updated.\n",
+        "description": "Syncs pricing and model parameters immediately, even when pricing_sync_interval is 0.\nA manual sync leaves automatic sync disabled if it was off.\nA full sync records `pricing.synced`. If either sync fails, the request returns 500.\nIf pricing rows were saved but the in-memory reload failed, `error.code` is `saved_not_applied`.\nBifrost retains committed writes and notifies peers even when the rows are identical.\nOn failure, `pricing.partially_synced` identifies the feeds that committed writes.\nIf neither feed commits a write, Bifrost sends no notification and records no change event.\n",
         "tags": [
           "Configuration"
         ],
@@ -40807,11 +40807,34 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "The operation failed. If the database write committed but Bifrost could not\nreload the saved data into memory, `error.code` is `saved_not_applied`.\nA feed failure can also return HTTP 500 without this code.\n",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BifrostError"
+                },
+                "examples": {
+                  "savedNotApplied": {
+                    "summary": "Pricing was saved but the in-memory reload failed",
+                    "value": {
+                      "is_bifrost_error": false,
+                      "status_code": 500,
+                      "error": {
+                        "code": "saved_not_applied",
+                        "message": "Pricing updated in database but failed to reload in-memory state"
+                      }
+                    }
+                  },
+                  "feedFailure": {
+                    "summary": "A datasheet failed to sync",
+                    "value": {
+                      "is_bifrost_error": false,
+                      "status_code": 500,
+                      "error": {
+                        "message": "failed to force pricing sync"
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -99549,6 +99572,39 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/BifrostError"
+            }
+          }
+        }
+      },
+      "SavedNotApplied": {
+        "description": "The operation failed. If the database write committed but Bifrost could not\nreload the saved data into memory, `error.code` is `saved_not_applied`.\nA feed failure can also return HTTP 500 without this code.\n",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/BifrostError"
+            },
+            "examples": {
+              "savedNotApplied": {
+                "summary": "Pricing was saved but the in-memory reload failed",
+                "value": {
+                  "is_bifrost_error": false,
+                  "status_code": 500,
+                  "error": {
+                    "code": "saved_not_applied",
+                    "message": "Pricing updated in database but failed to reload in-memory state"
+                  }
+                }
+              },
+              "feedFailure": {
+                "summary": "A datasheet failed to sync",
+                "value": {
+                  "is_bifrost_error": false,
+                  "status_code": 500,
+                  "error": {
+                    "message": "failed to force pricing sync"
+                  }
+                }
+              }
             }
           }
         }

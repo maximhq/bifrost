@@ -241,6 +241,20 @@ def test_pricing_sync_interval_bounds():
             assert not validator.is_valid(seconds), f"{where} accepted pricing_sync_interval={seconds}"
 
 
+def test_force_sync_pricing_errors():
+    """Both failure modes use HTTP 500. Only a failed reload carries saved_not_applied."""
+    operation = load(PATHS_DIR / "config.yaml")["force-sync-pricing"]["post"]
+    response = operation["responses"]["500"]
+    assert response.get("$ref") == "../../openapi.yaml#/components/responses/SavedNotApplied", response
+    for filename in ("openapi.json", "openapi-oss.json"):
+        bundle = json.loads((HERE / filename).read_text(encoding="utf-8"))
+        response = bundle["paths"]["/api/pricing/force-sync"]["post"]["responses"]["500"]
+        media = response["content"]["application/json"]
+        assert media["schema"].get("$ref") == "#/components/schemas/BifrostError", filename
+        codes = {ex["value"]["error"].get("code") for ex in media.get("examples", {}).values()}
+        assert codes == {"saved_not_applied", None}, f"{filename} force-sync 500 codes: {codes}"
+
+
 def test_bulk_rotate_ids_requires_min_items():
     """The bulk rotate handler 400s on an empty ids array; the schema must say so via
     minItems in both the YAML source and the bundle, or generated clients allow []."""
@@ -1470,6 +1484,7 @@ check("secret-capable values accept bare strings (EnvVar oneOf)", test_secret_ca
 check("vertex aws_workload_identity matches config.schema.json", test_vertex_aws_workload_identity_contract)
 check("vk_rotation_cooldown bounds match config.schema.json", test_vk_rotation_cooldown_bounds_match_config_schema)
 check("pricing_sync_interval bounds agree across config, Helm and OpenAPI", test_pricing_sync_interval_bounds)
+check("pricing force-sync distinguishes feed failures from saved writes that failed to reload", test_force_sync_pricing_errors)
 check("bulk rotate ids schema rejects empty arrays", test_bulk_rotate_ids_requires_min_items)
 check("virtual key request contract uses budgets and provider-scoped key_ids", test_virtual_key_request_contract_is_current)
 check("virtual key metadata contract: nullable update, reserved keys, no templated filter param", test_virtual_key_metadata_contract)

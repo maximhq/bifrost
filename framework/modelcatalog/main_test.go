@@ -128,6 +128,42 @@ func TestInitRejectsPricingIntervalOverflow(t *testing.T) {
 	require.ErrorContains(t, err, "pricing_sync_interval")
 }
 
+func TestStartupSyncTracksOnlyCompleteUpdates(t *testing.T) {
+	dir := t.TempDir()
+	pricing := filepath.Join(dir, "pricing.json")
+	require.NoError(t, os.WriteFile(pricing, []byte(`{"gpt-4o":{"provider":"openai","mode":"chat","input_cost_per_token":0.0000025}}`), 0o600))
+	params := filepath.Join(dir, "params.json")
+	require.NoError(t, os.WriteFile(params, []byte("{}"), 0o600))
+
+	cfg := &Config{PricingURL: new("file://" + pricing), ModelParametersURL: new("file://" + params)}
+	memory, err := Init(t.Context(), cfg, nil, livestoretest.New(t), bifrost.NewNoOpLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = memory.Cleanup() })
+	require.True(t, memory.hasPricingData())
+	require.True(t, memory.datasheet.LastSyncedAt().IsZero())
+	require.False(t, memory.datasheet.SyncDue(time.Now()))
+	require.NoError(t, memory.Cleanup())
+
+	cs, err := configstore.NewConfigStore(t.Context(), &configstore.Config{
+		Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+		Config: &configstore.SQLiteConfig{Path: filepath.Join(dir, "config.db")},
+	}, bifrost.NewNoOpLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cs.Close(context.Background()) })
+
+	mc := initDatasheetOverrideCatalog(t, cs, dir)
+	require.True(t, mc.hasPricingData())
+	require.True(t, mc.datasheet.LastSyncedAt().IsZero())
+	require.False(t, mc.datasheet.SyncDue(time.Now()))
+	require.NoError(t, mc.Cleanup())
+
+	// On restart the stored prices refresh in the background while the
+	// first parameters download blocks startup.
+	require.NoError(t, os.WriteFile(params, []byte(`{"gpt-4o":{"max_output_tokens":16384}}`), 0o600))
+	mc = initDatasheetOverrideCatalog(t, cs, dir)
+	require.Eventually(t, func() bool { return !mc.datasheet.LastSyncedAt().IsZero() }, 5*time.Second, 10*time.Millisecond)
+}
+
 // newSyncTestCatalog builds a catalog whose pricing and model-parameters URLs
 // point at local files, with no config store. A lock manager without a store
 // grants every lock, so syncTick runs without a database.
@@ -278,6 +314,27 @@ func TestSyncTickGateOpenFiresHookOnce(t *testing.T) {
 	require.False(t, mc.datasheet.LastSyncedAt().IsZero(), "leader did not mark itself synced")
 }
 
+func TestSyncTickPartialUpdateRespectsInterval(t *testing.T) {
+	for _, empty := range []string{"pricing", "parameters"} {
+		t.Run(empty+" empty", func(t *testing.T) {
+			mc, hooks := newSyncTestCatalog(t, true)
+			url := mc.datasheet.URL()
+			if empty == "parameters" {
+				url = mc.datasheet.ModelParametersURL()
+			}
+			require.NoError(t, os.WriteFile(strings.TrimPrefix(url, "file://"), []byte("{}"), 0o600))
+
+			mc.syncTick(t.Context())
+			require.Equal(t, 1, *hooks, "peers must reload the feed that wrote rows")
+			mc.syncTick(t.Context())
+			require.Equal(t, 1, *hooks, "the healthy feed must wait for the configured interval")
+			require.True(t, mc.datasheet.LastSyncedAt().IsZero())
+			require.False(t, mc.datasheet.SyncDue(time.Now().Add(5*time.Minute)))
+			require.True(t, mc.datasheet.SyncDue(time.Now().Add(time.Hour)))
+		})
+	}
+}
+
 func TestSyncTickOnlyNotifiesForFreshRows(t *testing.T) {
 	mc, hooks := newSyncTestCatalog(t, true)
 	// An empty parameter feed keeps the old rows without failing an automatic sync.
@@ -288,8 +345,10 @@ func TestSyncTickOnlyNotifiesForFreshRows(t *testing.T) {
 	require.True(t, mc.datasheet.LastSyncedAt().IsZero())
 
 	require.NoError(t, os.WriteFile(strings.TrimPrefix(mc.datasheet.URL(), "file://"), []byte("{}"), 0o600))
+	mc.datasheet.MarkSyncAttempted(time.Now().Add(-time.Hour))
 	mc.syncTick(t.Context())
 	require.Equal(t, 1, *hooks, "neither feed provided an update")
+	require.False(t, mc.datasheet.SyncDue(time.Now()))
 	require.NotNil(t, mc.GetPricingEntryForModel("gpt-4o", "openai"))
 	require.True(t, mc.datasheet.LastSyncedAt().IsZero())
 }
@@ -310,6 +369,11 @@ func TestSyncTickGateFlipMidSyncFiresHookButDoesNotMarkSynced(t *testing.T) {
 	require.Equal(t, int32(3), gateCalls.Load())
 	require.Equal(t, 1, *hookCalls, "peers must reload the half that was written")
 	require.True(t, mc.datasheet.LastSyncedAt().IsZero(), "half-skipped cycle marked the node synced")
+
+	mc.SetShouldSyncGate(func(context.Context) bool { return true })
+	mc.syncTick(t.Context())
+	require.Equal(t, 2, *hookCalls, "the new leader must retry the skipped feed immediately")
+	require.False(t, mc.datasheet.LastSyncedAt().IsZero())
 }
 
 func TestForceReloadPricingGateClosedSkipsHook(t *testing.T) {
@@ -347,6 +411,7 @@ func TestForceReloadPricingPartialSuccessNotifiesPeers(t *testing.T) {
 			require.False(t, partial.ReloadFailed)
 			require.Equal(t, 1, *hooks)
 			require.True(t, mc.datasheet.LastSyncedAt().IsZero())
+			require.True(t, mc.datasheet.SyncDue(time.Now()), "a failed manual sync leaves the automatic schedule alone")
 		})
 	}
 }

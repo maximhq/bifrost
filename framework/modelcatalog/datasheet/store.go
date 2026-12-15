@@ -114,12 +114,12 @@ type Store struct {
 	ignoreProviderCost   *livestore.Table[schemas.ModelProvider, struct{}]
 
 	// Sync configuration owned here so UpdateSyncConfig is atomic w.r.t. the
-	// URL accessors in sync.go. The composer's ticker reads SyncInterval()
-	// and LastSyncedAt() to schedule.
+	// URL accessors in sync.go and the composer's scheduling check.
 	syncCfgMu          sync.RWMutex
 	url                string
 	modelParametersURL string
 	syncInterval       time.Duration
+	lastSyncAttemptAt  time.Time
 	lastSyncedAt       time.Time
 	// Whether url / modelParametersURL was saved through the API (see Config).
 	urlPublicOnly       bool
@@ -201,18 +201,32 @@ func (s *Store) SyncInterval() time.Duration {
 	return s.syncInterval
 }
 
-// LastSyncedAt returns the last successful URL→DB sync timestamp; zero
-// before any sync has completed.
+// SyncDue reports whether the automatic interval has elapsed.
+func (s *Store) SyncDue(now time.Time) bool {
+	s.syncCfgMu.RLock()
+	defer s.syncCfgMu.RUnlock()
+	return s.syncInterval > 0 && now.Sub(s.lastSyncAttemptAt) >= s.syncInterval
+}
+
+// MarkSyncAttempted schedules the next automatic refresh even when one feed
+// kept its existing rows. Only a full sync advances LastSyncedAt.
+func (s *Store) MarkSyncAttempted(t time.Time) {
+	s.syncCfgMu.Lock()
+	s.lastSyncAttemptAt = t
+	s.syncCfgMu.Unlock()
+}
+
+// LastSyncedAt returns the last time both feeds synced successfully.
 func (s *Store) LastSyncedAt() time.Time {
 	s.syncCfgMu.RLock()
 	defer s.syncCfgMu.RUnlock()
 	return s.lastSyncedAt
 }
 
-// MarkSynced records the timestamp of a successful sync — called by the
-// composer's ticker after a successful tick.
+// MarkSynced starts a new interval after a full automatic or manual sync.
 func (s *Store) MarkSynced(t time.Time) {
 	s.syncCfgMu.Lock()
+	s.lastSyncAttemptAt = t
 	s.lastSyncedAt = t
 	s.syncCfgMu.Unlock()
 }

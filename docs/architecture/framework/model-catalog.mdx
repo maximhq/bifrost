@@ -29,6 +29,8 @@ Set `PricingSyncInterval` to a pointer to `0` to load only stored data at startu
 
 The two datasheets commit independently. If a sync fails after either write, `*modelcatalog.PartialSyncError` identifies the retained updates. The after-sync hook fires once so peers can reload both tables. A partial update leaves the last successful sync time unchanged.
 
+The scheduler tracks automatic attempts separately. If one feed is empty or falls back to stored rows, the next scheduled download waits for the configured interval. If the node loses leadership and skips a feed, the next check can retry as soon as the node regains leadership.
+
 ### **2. Multi-Modal Cost Calculation**
 
 It supports diverse pricing models across different AI operation types:
