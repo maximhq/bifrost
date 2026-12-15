@@ -16,6 +16,7 @@ import (
 func parseVertexError(resp *fasthttp.Response) *schemas.BifrostError {
 	bifrostErr := parseVertexErrorBody(resp)
 	providerUtils.ApplyRetryAfter(bifrostErr, &resp.Header)
+	providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 	return bifrostErr
 }
 

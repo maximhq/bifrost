@@ -388269,6 +388269,156 @@
           ]
         }
       ]
+    },
+    {
+      "name": "467. Upstream request IDs in retry logs (upstream-request-id)",
+      "description": "When Bifrost retries a failed attempt (a fail-soft retry such as the encrypted-reasoning strip or the thinking drop_block resend, or a transient 429/5xx retry), the console WARN line and the request's routing log name the provider's own ID for the refused request: request-id (Anthropic, Claude on Azure Foundry), x-request-id (OpenAI), apim-request-id (Azure), x-amzn-requestid (AWS). The IDs are read from the upstream error response when it is parsed (core/providers/utils/requestid.go), not from the shared response-header context slot, which can hold another attempt's headers.\n\nOnce the retry answers, the client and the log row see only the retry's response, so the retry line is the only record of the refused request. Each case replays a forged encrypted reasoning item that OpenAI refuses with a 400, then reads the log row and checks the Retry line names OpenAI's x-request-id. Red before the change: the line ended at 'invalid_request_error HTTP 400'.",
+      "item": [
+        {
+          "name": "openai/gpt-5.4-mini /openai/v1/responses strip-and-retry routing log names the upstream x-request-id - upstream-request-id",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var reqId = pm.variables.replaceIn('{{$guid}}');",
+                  "pm.variables.set('upstreamRequestIdNonStream', reqId);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: reqId });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// OpenAI refuses the forged encrypted reasoning with a 400; Bifrost strips it and retries. The retry",
+                  "// line in the request's routing log must name OpenAI's own x-request-id for the refused attempt, the only",
+                  "// record of it once the retry answers. Before upstream request IDs were logged the line ended at the status.",
+                  "var body = pm.response.text() || '';",
+                  "var reqId = pm.variables.get('upstreamRequestIdNonStream');",
+                  "pm.test('the stripped retry answers', function () {",
+                  "  pm.expect(pm.response.code, 'request failed: ' + body.slice(0, 500)).to.equal(200);",
+                  "  pm.expect(body, 'the upstream rejection reached the client').to.not.include('invalid_encrypted_content');",
+                  "});",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var engine = (!err && res.code === 200) ? String(res.json().routing_engine_logs || '') : '';",
+                  "    if (engine.indexOf('Retry 1/') !== -1) {",
+                  "      pm.test('the retry line names the upstream request OpenAI refused', function () {",
+                  "        pm.expect(engine, 'retry line does not name OpenAI x-request-id: ' + engine.slice(0, 600)).to.match(/Retry 1\\/\\d+ for openai\\/gpt-5\\.4-mini \\(previous attempt failed: [^;)]*upstream x-request-id=[^\\s;)]+/);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('log row records the retry', function () { pm.expect.fail('log ' + reqId + ' never recorded a retry: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)) + ' ' + engine.slice(0, 300))); });",
+                  "  });",
+                  "}",
+                  "pm.test('request id was set', function () { pm.expect(reqId, 'prerequest did not set a request id').to.be.a('string').and.not.empty; });",
+                  "if (reqId) { checkLog(0); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-5.4-mini\",\"input\":[{\"type\":\"reasoning\",\"id\":\"rs_bfharness0000000000000000000000000000000000001\",\"summary\":[],\"encrypted_content\":\"gAAAAABqdgntZpz92rFHmQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0IvQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0IvQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0IvQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0IvQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0IvQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0IvQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0IvQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0Iv\"},{\"type\":\"message\",\"id\":\"msg_bfharness01\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"391\"}]},{\"role\":\"user\",\"content\":\"Reply with just the number 782.\"}],\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":256}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai/gpt-5.4-mini /openai/v1/responses streaming strip-and-retry routing log names the upstream x-request-id - upstream-request-id",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var reqId = pm.variables.replaceIn('{{$guid}}');",
+                  "pm.variables.set('upstreamRequestIdStream', reqId);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: reqId });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// OpenAI refuses the forged encrypted reasoning with a 400; Bifrost strips it and retries. The retry",
+                  "// line in the request's routing log must name OpenAI's own x-request-id for the refused attempt, the only",
+                  "// record of it once the retry answers. Before upstream request IDs were logged the line ended at the status.",
+                  "var body = pm.response.text() || '';",
+                  "var reqId = pm.variables.get('upstreamRequestIdStream');",
+                  "pm.test('the stripped retry answers the stream', function () {",
+                  "  pm.expect(pm.response.code, 'request failed: ' + body.slice(0, 500)).to.equal(200);",
+                  "  pm.expect(body, 'the upstream rejection reached the client').to.not.include('invalid_encrypted_content');",
+                  "});",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var engine = (!err && res.code === 200) ? String(res.json().routing_engine_logs || '') : '';",
+                  "    if (engine.indexOf('Retry 1/') !== -1) {",
+                  "      pm.test('the retry line names the upstream request OpenAI refused', function () {",
+                  "        pm.expect(engine, 'retry line does not name OpenAI x-request-id: ' + engine.slice(0, 600)).to.match(/Retry 1\\/\\d+ for openai\\/gpt-5\\.4-mini \\(previous attempt failed: [^;)]*upstream x-request-id=[^\\s;)]+/);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('log row records the retry', function () { pm.expect.fail('log ' + reqId + ' never recorded a retry: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)) + ' ' + engine.slice(0, 300))); });",
+                  "  });",
+                  "}",
+                  "pm.test('request id was set', function () { pm.expect(reqId, 'prerequest did not set a request id').to.be.a('string').and.not.empty; });",
+                  "if (reqId) { checkLog(0); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-5.4-mini\",\"stream\":true,\"input\":[{\"type\":\"reasoning\",\"id\":\"rs_bfharness0000000000000000000000000000000000001\",\"summary\":[],\"encrypted_content\":\"gAAAAABqdgntZpz92rFHmQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0IvQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0IvQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0IvQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0IvQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0IvQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0IvQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0IvQx7Kd3vTn8LpWs2Yb6Hj9Rf4Mc1Ae5Gu0Iv\"},{\"type\":\"message\",\"id\":\"msg_bfharness01\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"391\"}]},{\"role\":\"user\",\"content\":\"Reply with just the number 782.\"}],\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":256}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

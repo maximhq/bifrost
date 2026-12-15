@@ -263,10 +263,10 @@ func keyValueMayBeEmpty(providerKey schemas.ModelProvider, key *schemas.Key) boo
 // routingErrorSummary produces a sanitized, audit-safe one-line summary of a
 // BifrostError for emission to the per-request routing engine log trail.
 // It deliberately omits the upstream provider message — which can echo back
-// API keys, tokens, or user input — and surfaces only the error type and HTTP
-// status code. Used by the core fallback orchestrator so the routing log
-// records *why* a fallback was triggered without leaking secrets into log
-// storage or the UI.
+// API keys, tokens, or user input — and surfaces only the error type, HTTP
+// status code and the provider's own request IDs. Used by the core fallback
+// orchestrator so the routing log records *why* a fallback was triggered
+// without leaking secrets into log storage or the UI.
 func routingErrorSummary(e *schemas.BifrostError) string {
 	if e == nil {
 		return "unknown error"
@@ -279,6 +279,9 @@ func routingErrorSummary(e *schemas.BifrostError) string {
 	}
 	if e.StatusCode != nil {
 		parts = append(parts, fmt.Sprintf("HTTP %d", *e.StatusCode))
+	}
+	if ids := providerUtils.FormatProviderRequestIDs(e.ExtraFields.ProviderRequestIDs); ids != "" {
+		parts = append(parts, ids)
 	}
 	if len(parts) == 0 {
 		return "request failed"

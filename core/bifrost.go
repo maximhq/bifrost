@@ -7978,6 +7978,9 @@ func executeRequestWithRetries[T any](
 		}
 
 		errMessage := bifrostError.GetErrorString()
+		if ids := providerUtils.FormatProviderRequestIDs(bifrostError.ExtraFields.ProviderRequestIDs); ids != "" {
+			errMessage += " (" + ids + ")"
+		}
 		if shouldRetry {
 			logger.Debug("attempt failed with a %s error, will retry: %s", class, errMessage)
 		}
