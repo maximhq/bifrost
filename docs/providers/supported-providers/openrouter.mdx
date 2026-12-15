@@ -25,12 +25,12 @@ OpenRouter is an **OpenAI-compatible provider routing service** that accesses mo
 | Speech (TTS) | ✅ | ❌ | `/v1/audio/speech` |
 | Transcriptions (STT) | ✅ | ❌ | `/v1/audio/transcriptions` |
 | Decisions | ✅ | - | `/v1/decisions` |
-| Image Generation | ❌ | ❌ | - |
+| Image Generation | ✅ | ❌ | `/v1/images` |
 | Files | ❌ | ❌ | - |
 | Batch | ❌ | ❌ | - |
 
 <Note>
-**Unsupported Operations** (❌): Image Generation, Files, Batch, and streaming Speech/Transcriptions are not supported by the upstream OpenRouter API. These return a `BifrostError` with an error code of `"unsupported_operation"`.
+**Unsupported Operations** (❌): Files, Batch, and streaming Speech/Transcriptions are not supported by the upstream OpenRouter API. Streaming Image Generation and Image Edit are not implemented yet. These return a `BifrostError` with an error code of `"unsupported_operation"`.
 
 **Note**: OpenRouter's Responses API is currently in **beta**.
 </Note>
@@ -292,6 +292,47 @@ Streaming Speech and Transcription are not supported by the upstream OpenRouter 
 
 ---
 
+## Image Generation
+
+OpenRouter serves image models (for example `black-forest-labs/flux-3-1-image`) only through its dedicated images endpoint, `POST /api/v1/images`, not through chat completions. Bifrost sends image generation requests there. The body is not OpenAI's `/v1/images/generations`, so it is converted rather than passed through.
+
+**Request Conversion**
+
+| Bifrost | OpenRouter | Notes |
+|---------|------------|-------|
+| `model` | `model` | Sent unchanged, for example `black-forest-labs/flux-3-1-image` |
+| `input.prompt` | `prompt` | Required; an empty prompt is a 400 before any call is made |
+| `params.n` | `n` | |
+| `params.size` | `size` | A resolution tier (`"1K"`, `"2K"`, `"4K"`) or explicit pixels (`"1024x1024"`), as OpenRouter documents. Tiers are upper-cased, `"auto"` is not sent, and any other value is passed through for OpenRouter to reject |
+| `params.aspect_ratio` | `aspect_ratio` | |
+| `params.quality` | `quality` | |
+| `params.background` | `background` | |
+| `params.output_format` | `output_format` | |
+| `params.output_compression` | `output_compression` | |
+| `params.response_format` | `response_format` | `b64_json` (default) or `url` |
+| `params.seed` | `seed` | |
+| `params.user` | `user` | |
+| `params.input_images` | `input_references` | Each entry becomes an `image_url` content part; bare base64 is turned into a data URL, and anything that is not an http(s) or data URL is a 400 |
+| `params.extra_params` | merged into the body | Only with extra-param passthrough enabled, for fields such as `provider` |
+
+<Note>
+Supported sizes depend on the model. For example, the smallest size for `black-forest-labs/flux-3-1-image` on OpenRouter is `1K`; `512` is rejected.
+</Note>
+
+`moderation`, `style`, `negative_prompt`, `num_inference_steps` and `partial_images` have no field on OpenRouter's images endpoint and are not sent.
+
+**Response Conversion**
+
+- The response `id` is the `X-Generation-Id` response header, because OpenRouter's images body carries none.
+- Each `data[]` entry becomes an image with `b64_json` or `url` and its position as `index`. For `url` responses the link is a signed bearer URL that OpenRouter expires within 24 hours.
+- `media_type` of the images sets the response `output_format` (`image/png` becomes `png`).
+- `usage.prompt_tokens`, `completion_tokens` and `total_tokens` map to `input_tokens`, `output_tokens` and `total_tokens`. The output image-token breakdown is `completion_tokens_details.image_tokens` when OpenRouter reports it, otherwise every completion token that is not a reasoning token.
+- `usage.cost`, the amount OpenRouter billed in USD, is carried as `usage.cost.total_cost`, so logs and budgets use the billed price. A cost of zero or null is left unset and Bifrost prices the request from the model catalog.
+
+Errors use the same parsing as the other OpenRouter operations, including the upstream provider's own message from `error.metadata.raw`.
+
+---
+
 ## Decisions
 
 OpenRouter hosts System One decision models, such as TypeSafe's jev family and Cloudflare's Clef. Call them on [`/v1/decisions`](/quickstart/gateway/decisions) with your OpenRouter key:
@@ -323,7 +364,8 @@ OpenRouter decides which models it serves for decisions. A new decision model wo
 
 | Feature | Reason |
 |---------|--------|
-| Image Generation | Not offered by OpenRouter API |
+| Streaming Image Generation | Not implemented (OpenRouter streams a different event shape) |
+| Image Edit | Not implemented (OpenRouter takes edits as `input_references` on its images endpoint) |
 | Streaming Speech/TTS | Not offered by OpenRouter API |
 | Streaming Transcription/STT | Not offered by OpenRouter API |
 | Batch Operations | Not offered by OpenRouter API |
