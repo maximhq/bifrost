@@ -77,7 +77,11 @@ const minMatViewRefreshInterval = 5 * time.Second
 // retries from scratch.
 const (
 	minMatViewRefreshTimeout = 30 * time.Second
-	maxMatViewRefreshTimeout = 30 * time.Minute
+	// maxMatViewRefreshTimeout leaves room for a full refresh over a large logs
+	// table, which rescans the whole table and can legitimately take longer than
+	// half an hour. A pass that cannot finish inside its budget never refreshes
+	// the views at all, so a cap below the real refresh time freezes dashboards.
+	maxMatViewRefreshTimeout = 4 * time.Hour
 	// matViewRefreshTimeoutFloor is the lower bound used when deriving a default
 	// from the refresh interval.
 	matViewRefreshTimeoutFloor = 5 * time.Minute
