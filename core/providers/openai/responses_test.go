@@ -6576,3 +6576,160 @@ func TestResponsesVideoReadReachesTheWire(t *testing.T) {
 	assert.False(t, gjson.GetBytes(raw, "tools").Exists() && len(gjson.GetBytes(raw, "tools").Array()) > 0, "video_read must not reach an earlier model")
 	assert.Equal(t, []string{"video_read"}, resp.ExtraFields.DroppedUnsupportedTools, "the drop reaches the response, which sets x-bifrost-dropped-unsupported-tools")
 }
+
+// TestResponsesPersistentReasoningReachesTheWire drives the provider end to end: on
+// gpt-6.3-astra the persistent block and the clock tool reach OpenAI with no reasoning.effort key
+// at all (OpenAI requires it unset), and replayed run items pass unchanged; on an earlier model
+// both are dropped and reported, so the request runs as ordinary reasoning.
+func TestResponsesPersistentReasoningReachesTheWire(t *testing.T) {
+	var body atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body.Store(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","created_at":1,"status":"incomplete","incomplete_details":{"reason":"reasoning_deadline_exceeded"},"model":"gpt-6.3-astra","output":[{"type":"reasoning_deadline","id":"rd_2","deadline":"2026-12-16T12:00:00Z","reason":"turn_start"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
+	}))
+	t.Cleanup(server.Close)
+	provider := NewOpenAIProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 10, AllowPrivateNetwork: true},
+	}, nil)
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-test"), Models: []string{"*"}}
+
+	const input = `[
+		{"role":"user","content":"Keep refining the plan until it is done."},
+		{"type":"reasoning_deadline","id":"rd_1","deadline":"2026-12-16T12:00:00Z","reason":"activated"},
+		{"type":"clock_call","id":"cc_1","call_id":"call_9"},
+		{"type":"clock_call_output","id":"cco_1","call_id":"call_9","output":"2026-12-15T13:00:01Z"},
+		{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}
+	]`
+	build := func(model string) *schemas.BifrostResponsesRequest {
+		var messages []schemas.ResponsesMessage
+		require.NoError(t, json.Unmarshal([]byte(input), &messages))
+		return &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: model, Input: messages, Params: &schemas.ResponsesParameters{
+			Reasoning: &schemas.ResponsesParametersReasoning{Experimental: &schemas.ResponsesReasoningExperimental{
+				Persistent: &schemas.ResponsesReasoningPersistent{Deadline: schemas.Ptr("24h")},
+			}},
+			Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeClock}},
+		}}
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bErr := provider.Responses(ctx, key, build("gpt-6.3-astra"))
+	require.Nil(t, bErr)
+	raw, _ := body.Load().([]byte)
+	assert.Equal(t, "24h", gjson.GetBytes(raw, "reasoning.experimental.persistent.deadline").String())
+	assert.False(t, gjson.GetBytes(raw, "reasoning.effort").Exists(), "reasoning.effort must be absent, not null: %s", gjson.GetBytes(raw, "reasoning").Raw)
+	assert.JSONEq(t, `[{"type":"clock"}]`, gjson.GetBytes(raw, "tools").Raw)
+	var sent, want []json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(gjson.GetBytes(raw, "input").Raw), &sent))
+	require.NoError(t, json.Unmarshal([]byte(input), &want))
+	require.Len(t, sent, len(want))
+	for i := 1; i < len(want); i++ {
+		assert.JSONEq(t, string(want[i]), string(sent[i]))
+	}
+	require.NotNil(t, resp.IncompleteDetails)
+	assert.Equal(t, schemas.ResponsesResponseIncompleteReasonReasoningDeadlineExceeded, resp.IncompleteDetails.Reason)
+	require.Len(t, resp.Output, 1)
+	assert.True(t, resp.Output[0].IsVerbatimItem())
+	assert.Empty(t, resp.ExtraFields.DroppedCompatPluginParams)
+
+	ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bErr = provider.Responses(ctx, key, build("gpt-6.2-sol"))
+	require.Nil(t, bErr)
+	raw, _ = body.Load().([]byte)
+	assert.False(t, gjson.GetBytes(raw, "reasoning.experimental").Exists())
+	assert.False(t, gjson.GetBytes(raw, "tools").Exists() && len(gjson.GetBytes(raw, "tools").Array()) > 0)
+	assert.Equal(t, []string{"reasoning.experimental"}, resp.ExtraFields.DroppedCompatPluginParams)
+	assert.Equal(t, []string{"clock"}, resp.ExtraFields.DroppedUnsupportedTools)
+	// The configuration_update item carried only persistent reasoning, so it goes with it, and
+	// nothing else in the input changes.
+	assert.NotContains(t, gjson.GetBytes(raw, "input").Raw, "experimental", "the input still carries persistent reasoning")
+	assert.Len(t, gjson.GetBytes(raw, "input").Array(), 4)
+}
+
+// TestConfigurationUpdateLosesPersistentReasoningWhereUnsupported pins that a configuration_update
+// item sent to a model without persistent reasoning keeps every other setting, including a
+// repeated reasoning key, but no experimental block; an item left with nothing else is dropped, and
+// on gpt-6.3-astra the item is sent as is. The drop is reported once.
+func TestConfigurationUpdateLosesPersistentReasoningWhereUnsupported(t *testing.T) {
+	const input = `[
+		{"role":"user","content":"Plan it."},
+		{"type":"configuration_update","reasoning":{"effort":"high","experimental":{"persistent":{"deadline":"24h"}}},"reasoning":{"experimental":{"persistent":{"deadline":"1h"}},"summary":"auto"}},
+		{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}},
+		{"type":"configuration_update","reasoning":{"experim\u0065ntal":{"persistent":{"deadline":"24h"}}}}
+	]`
+	build := func(model string) *schemas.BifrostResponsesRequest {
+		var messages []schemas.ResponsesMessage
+		require.NoError(t, json.Unmarshal([]byte(input), &messages))
+		return &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: model, Input: messages}
+	}
+	sentInput := func(req *OpenAIResponsesRequest) string {
+		raw, err := req.MarshalJSON()
+		require.NoError(t, err)
+		return gjson.GetBytes(raw, "input").Raw
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	sent := sentInput(ToOpenAIResponsesRequest(ctx, build("gpt-6.2-sol")))
+	assert.JSONEq(t, `[
+		{"role":"user","content":"Plan it."},
+		{"type":"configuration_update","reasoning":{"effort":"high"},"reasoning":{"summary":"auto"}}
+	]`, sent)
+	assert.NotContains(t, sent, "experimental")
+	dropped, _ := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string)
+	assert.Equal(t, []string{"reasoning.experimental"}, dropped)
+
+	ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	assert.Equal(t, 3, strings.Count(sentInput(ToOpenAIResponsesRequest(ctx, build("gpt-6.3-astra"))), `"type":"configuration_update"`))
+	assert.Nil(t, ctx.Value(schemas.BifrostContextKeyCompatDroppedParams))
+
+	// A provider that takes no configuration_update items drops them all, and still reports the
+	// persistent reasoning they carried.
+	ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	mantle := build("openai.gpt-6.2-sol")
+	mantle.Provider = schemas.BedrockMantle
+	assert.NotContains(t, sentInput(ToOpenAIResponsesRequest(ctx, mantle)), "configuration_update")
+	dropped, _ = ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string)
+	assert.Equal(t, []string{"reasoning.experimental"}, dropped)
+}
+
+// TestOpenAIResponsesRequestKeepsEffortBesidePersistent pins that only an unset effort is removed:
+// a caller who sets one with persistent reasoning gets it sent, and OpenAI answers for the clash.
+func TestOpenAIResponsesRequestKeepsEffortBesidePersistent(t *testing.T) {
+	persistent := &schemas.ResponsesReasoningExperimental{Persistent: &schemas.ResponsesReasoningPersistent{Deadline: schemas.Ptr("24h")}}
+	req := &OpenAIResponsesRequest{Model: "gpt-6.3-astra", ResponsesParameters: schemas.ResponsesParameters{
+		Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high"), Experimental: persistent},
+	}}
+	raw, err := req.MarshalJSON()
+	require.NoError(t, err)
+	assert.Equal(t, "high", gjson.GetBytes(raw, "reasoning.effort").String())
+
+	// Without persistent reasoning an unset effort keeps today's encoding.
+	req.Reasoning = &schemas.ResponsesParametersReasoning{Summary: schemas.Ptr("auto")}
+	raw, err = req.MarshalJSON()
+	require.NoError(t, err)
+	assert.Equal(t, gjson.Null, gjson.GetBytes(raw, "reasoning.effort").Type)
+	assert.True(t, gjson.GetBytes(raw, "reasoning.effort").Exists())
+
+	// A reasoning.max_tokens budget is not turned into an effort beside persistent reasoning,
+	// since OpenAI rejects one there; without persistent reasoning it still is.
+	budget := func(model string) []byte {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		out := ToOpenAIResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: model, Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Plan it.")},
+		}}, Params: &schemas.ResponsesParameters{
+			Reasoning: &schemas.ResponsesParametersReasoning{MaxTokens: schemas.Ptr(4000), Experimental: persistent},
+		}})
+		raw, err := out.MarshalJSON()
+		require.NoError(t, err)
+		return raw
+	}
+	raw = budget("gpt-6.3-astra")
+	assert.False(t, gjson.GetBytes(raw, "reasoning.effort").Exists(), "no effort beside persistent reasoning: %s", gjson.GetBytes(raw, "reasoning").Raw)
+	assert.False(t, gjson.GetBytes(raw, "reasoning.max_tokens").Exists())
+	assert.True(t, gjson.GetBytes(raw, "reasoning.experimental").Exists())
+	raw = budget("gpt-6.2-sol")
+	assert.NotEmpty(t, gjson.GetBytes(raw, "reasoning.effort").String())
+	assert.False(t, gjson.GetBytes(raw, "reasoning.experimental").Exists())
+}
