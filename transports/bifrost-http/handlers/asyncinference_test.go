@@ -9,6 +9,7 @@ import (
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -28,8 +29,8 @@ func TestAsyncJobAdmission(t *testing.T) {
 		lib.RecordCredential(ctx, grant.NewCredential(grant.CredentialVirtualKey, "sk-bf-test"))
 		return ctx
 	}
-	enforced := &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: true}}
-	open := &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: false}}
+	enforced := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: true}})
+	open := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: false}})
 
 	t.Run("no credential is refused when auth is enforced", func(t *testing.T) {
 		require.Error(t, AsyncJobAdmission(enforced)(newCtx(t)))
@@ -41,10 +42,10 @@ func TestAsyncJobAdmission(t *testing.T) {
 		require.NoError(t, AsyncJobAdmission(open)(newCtx(t)))
 	})
 	t.Run("the setting is read per submit", func(t *testing.T) {
-		config := &lib.Config{ClientConfig: &configstore.ClientConfig{}}
+		config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})
 		admission := AsyncJobAdmission(config)
 		require.NoError(t, admission(newCtx(t)))
-		config.ClientConfig.EnforceAuthOnInference = true
+		libtest.WithSettings(t, config, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: true}})
 		require.Error(t, admission(newCtx(t)))
 	})
 }
@@ -63,31 +64,8 @@ func TestGetResultTTLFromHeaderWithDefault_IsBounded(t *testing.T) {
 	assert.Equal(t, 600, getResultTTLFromHeaderWithDefault(&ctx, 3600))
 }
 
-// A config save replaces ClientConfig under config.Mu. The admission check reads the
-// setting on every submit, so it takes the same lock. Run with -race.
-func TestAsyncJobAdmission_ReadsTheSettingUnderTheConfigLock(t *testing.T) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: true}}
-	admission := AsyncJobAdmission(config)
-	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
-	defer cancel()
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for i := range 2000 {
-			config.Mu.Lock()
-			config.ClientConfig = &configstore.ClientConfig{EnforceAuthOnInference: i%2 == 0}
-			config.Mu.Unlock()
-		}
-	}()
-	for range 2000 {
-		_ = admission(ctx)
-	}
-	<-done
-}
-
 func BenchmarkAsyncJobAdmission(b *testing.B) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: true}}
+	config := libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: true}})
 	admission := AsyncJobAdmission(config)
 	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
 	defer cancel()

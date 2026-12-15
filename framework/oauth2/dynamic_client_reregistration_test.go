@@ -243,6 +243,14 @@ func (s *dcrConfigStore) RecordOAuthFlowIssuer(ctx context.Context, id, state, i
 	return result.RowsAffected > 0, result.Error
 }
 
+// RecordOAuthFlowBrowserBinding mirrors RDBConfigStore's.
+func (s *dcrConfigStore) RecordOAuthFlowBrowserBinding(ctx context.Context, id, state, bindingHash string) (bool, error) {
+	result := s.db.WithContext(ctx).Model(&tables.TableMCPOauthFlow{}).
+		Where("id = ? AND state = ? AND status = ?", id, state, "pending").
+		Update("browser_binding_hash", bindingHash)
+	return result.RowsAffected > 0, result.Error
+}
+
 func (s *dcrConfigStore) GetOauthUserSessionByState(ctx context.Context, state string) (*tables.TableMCPOauthFlow, error) {
 	var flow tables.TableMCPOauthFlow
 	if err := s.db.WithContext(ctx).Where("state = ?", state).First(&flow).Error; err != nil {
@@ -280,7 +288,8 @@ func (s *dcrConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(ctx conte
 	return &flow, nil
 }
 
-func (s *dcrConfigStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
+// GetMCPClientByID reads the client's row.
+func (s *dcrConfigStore) GetMCPClientByID(ctx context.Context, id string) (*tables.TableMCPClient, error) {
 	var client tables.TableMCPClient
 	if err := s.db.WithContext(ctx).Where("client_id = ?", id).First(&client).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -288,7 +297,7 @@ func (s *dcrConfigStore) GetMCPClientConfigByID(ctx context.Context, id string) 
 		}
 		return nil, err
 	}
-	return &schemas.MCPClientConfig{ID: client.ClientID, Name: client.Name, OauthConfigID: client.OauthConfigID, RequirePublicTarget: client.RequirePublicTarget}, nil
+	return &client, nil
 }
 
 func (s *dcrConfigStore) GetMCPClientByOauthConfigID(ctx context.Context, oauthConfigID string) (*tables.TableMCPClient, error) {

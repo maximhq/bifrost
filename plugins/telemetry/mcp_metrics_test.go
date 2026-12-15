@@ -18,10 +18,10 @@ func TestInitFiltersCustomLabelsCollidingWithMCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if containsLabel(p.customLabels, "mcp_client") || containsLabel(p.customLabels, "error_type") {
+	if schemas.MetricLabelIn(p.customLabels, "mcp_client") || schemas.MetricLabelIn(p.customLabels, "error_type") {
 		t.Fatalf("MCP-colliding custom labels not filtered: %v", p.customLabels)
 	}
-	if !containsLabel(p.customLabels, "keep_me") {
+	if !schemas.MetricLabelIn(p.customLabels, "keep_me") {
 		t.Fatalf("non-colliding custom label was dropped: %v", p.customLabels)
 	}
 }
@@ -66,7 +66,7 @@ func mcpHookContext() *schemas.BifrostContext {
 // TestPostMCPHookRecordsToolDuration verifies a successful execute-tool call records one
 // histogram sample using the wire latency (ms→s) with the semconv + governance labels.
 func TestPostMCPHookRecordsToolDuration(t *testing.T) {
-	p := newTestPlugin(t)
+	p := newKeyLabelPlugin(t)
 	ctx := mcpHookContext()
 
 	req := &schemas.BifrostMCPRequest{RequestType: schemas.MCPRequestTypeChatToolCall}

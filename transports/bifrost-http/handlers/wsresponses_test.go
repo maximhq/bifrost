@@ -463,7 +463,11 @@ func TestEndSessionReleasesThePinnedPoolConnection(t *testing.T) {
 
 // wsTwoKeyAccount exposes OpenAI with two equally weighted keys, both served from baseURL, so a
 // turn that rotates keys is visible to the fake upstream by its Authorization header alone.
-type wsTwoKeyAccount struct{ baseURL string }
+// wsTwoKeyAccount serves one OpenAI provider at baseURL, with passthrough as its passthrough policy.
+type wsTwoKeyAccount struct {
+	baseURL     string
+	passthrough *schemas.PassthroughPolicy
+}
 
 func (wsTwoKeyAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
 	return []schemas.ModelProvider{schemas.OpenAI}, nil
@@ -488,6 +492,7 @@ func (a wsTwoKeyAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas
 	return &schemas.ProviderConfig{
 		NetworkConfig:            networkConfig,
 		ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
+		Passthrough:              a.passthrough,
 	}, nil
 }
 
@@ -503,6 +508,26 @@ func (a wsTwoKeyAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig
 
 // GetConfigForMCPClientByName finds no MCP client: this account configures none.
 func (a wsTwoKeyAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a wsTwoKeyAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a wsTwoKeyAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a wsTwoKeyAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a wsTwoKeyAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
 	return nil, nil
 }
 

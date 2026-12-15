@@ -292,6 +292,8 @@ func (provider *VertexProvider) interactionsTarget(ctx *schemas.BifrostContext, 
 		SendBackRawResponse:        providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
 		Logger:                     provider.logger,
 		PollAPIVersion:             vertexInteractionsAPIVersion,
+		// Vertex reads every gs:// URI in a create with the key's credentials.
+		CheckBody: func(body []byte) *schemas.BifrostError { return sentBodyGCSRefusal(key, body) },
 	}
 	// A key with only an API key would fall through to the host's default credentials below.
 	if key.Value.GetValue() != "" && vertexCredentialIdentity(key) == "" {

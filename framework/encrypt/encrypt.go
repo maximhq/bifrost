@@ -294,6 +294,35 @@ func Encrypt(plaintext string) (string, error) {
 	return base64.StdEncoding.EncodeToString(ciphertext), nil
 }
 
+// EncryptStrict encrypts every plaintext under one snapshot of the current
+// key and returns the ciphertexts in input order; an empty plaintext stays
+// empty. Unlike Encrypt it never passes plaintext through: with no key it
+// returns ErrEncryptionKeyNotInitialized, and on any encryption error it
+// returns no values, so a caller cannot persist a partial or plaintext result.
+// Time and space are O(total plaintext length).
+func EncryptStrict(plaintexts ...string) ([]string, error) {
+	set := keys.Load()
+	if set == nil {
+		return nil, ErrEncryptionKeyNotInitialized
+	}
+	aesGCM, err := newGCM(set.write)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(plaintexts))
+	for i, plaintext := range plaintexts {
+		if plaintext == "" {
+			continue
+		}
+		nonce := make([]byte, aesGCM.NonceSize(), aesGCM.NonceSize()+len(plaintext)+aesGCM.Overhead())
+		if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+			return nil, fmt.Errorf("failed to read nonce: %w", err)
+		}
+		out[i] = base64.StdEncoding.EncodeToString(aesGCM.Seal(nonce, nonce, []byte(plaintext), nil))
+	}
+	return out, nil
+}
+
 // newGCM returns an AES-256-GCM AEAD for key.
 func newGCM(key []byte) (cipher.AEAD, error) {
 	block, err := aes.NewCipher(key)

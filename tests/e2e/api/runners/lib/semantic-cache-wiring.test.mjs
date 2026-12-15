@@ -263,6 +263,19 @@ test("log rows: cache_debug, its equality with the response, and plugin_logs ent
   assert.match(g.tests[0].error, /expected no semantic_cache warn entry/);
 });
 
+test("plugin_logs excludes fails on an entry carrying the excluded text", () => {
+  const bounded = "semantic search skipped: failed to generate embedding: authentication failed (status=401 type=invalid_request_error)";
+  const leaky = 'semantic search skipped: failed to generate embedding: {"is_bifrost_error":false,"error":{"message":"Incorrect API key provided"}}';
+  const spec = { plugin: "semantic_cache", level: "warn", includes: "failed to generate embedding", excludes: ['"is_bifrost_error"', "Incorrect API key"] };
+  const ok = fakePm({ body: JSON.stringify({ plugin_logs: JSON.stringify({ semantic_cache: [{ level: "warn", message: bounded }] }) }), headers: JSON_CT });
+  scwLib(ok.pm).run({ name: "S26 bounded", source: "log", pluginLogs: spec });
+  assert.strictEqual(ok.tests[0].ok, true, ok.tests[0].error);
+  const bad = fakePm({ body: JSON.stringify({ plugin_logs: JSON.stringify({ semantic_cache: [{ level: "warn", message: leaky }] }) }), headers: JSON_CT });
+  scwLib(bad.pm).run({ name: "S26 leaky", source: "log", pluginLogs: spec });
+  assert.strictEqual(bad.tests[0].ok, false, "an entry with the serialized upstream error passed");
+  assert.match(bad.tests[0].error, /expected no semantic_cache warn entry containing/);
+});
+
 test("ids include and exclude saved request ids", () => {
   const body = JSON.stringify({ logs: [{ id: "r-hit" }, { id: "r-other" }] });
   const f = fakePm({ body, headers: JSON_CT, vars: { rid_hit: "r-hit", rid_miss: "r-miss" } });

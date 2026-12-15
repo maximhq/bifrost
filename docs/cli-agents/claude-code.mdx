@@ -560,6 +560,37 @@ Inside a session, `/model <name>` switches to any provider and model configured 
 
 Claude Code can also add Bifrost's models to the `/model` picker. Set `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`; Claude Code then reads `/anthropic/v1/models` at startup and lists IDs that contain `claude` or `anthropic`. Bifrost CLI enables this automatically for sessions it launches.
 
+### Names and descriptions in the `/model` picker
+
+Each model Bifrost lists has an `id`, a `display_name` and an optional `description`. Claude Code shows the name on the left of the picker and the description on the right. A model without a description reads "From gateway".
+
+Bifrost picks the name in this order:
+
+1. A `display_name` attribute set on the model in the model catalog.
+2. The name the provider reports, unless Bifrost generated it from the ID (for example "Claude Fable 5 1").
+3. The catalog name for the base model, such as "Claude Fable 5.1".
+
+The description comes from the catalog `description` attribute first, then from the provider.
+
+To set them, open **Model Catalog**, pick the model and click **Edit Model Attributes**. Fill in **Description**, and add a row under **Other Attributes** with the key `display_name` for a custom name. You can also write both through the API. `PUT /api/models/catalog` replaces the model's whole `additional_attributes` map, so include every attribute you want to keep, such as existing tags, in the request:
+
+```bash
+curl -X PUT http://localhost:8080/api/models/catalog \
+  -H "Content-Type: application/json" \
+  -d '[{
+    "model": "claude-opus-5-5",
+    "provider": "anthropic",
+    "additional_attributes": {
+      "display_name": "Opus 5.5",
+      "description": "Best for long refactors and hard debugging"
+    }
+  }]'
+```
+
+Bifrost reloads the catalog after each save, so the next `/v1/models` call returns the new values. Claude Code caches the list in `~/.claude/cache/gateway-models.json` and refreshes it at startup, so restart Claude Code to see a change.
+
+Attributes are stored per provider. When several providers serve the same model ID, Bifrost returns one row for that ID. A catalog `display_name` or `description` on any of those providers beats the provider-reported values, so setting them on one provider is enough. If you set different values on two providers, the one listed first wins, so keep them the same or set them on one provider only.
+
 ## Auto mode classifier compatibility
 
 Claude Code can perform eligible auto mode classifier checks on the server without separate classifier requests. This requires both a supported Claude Code model name and an upstream platform that has server-side checks enabled.
@@ -588,6 +619,29 @@ To verify the active session, run `/status` in Claude Code. `Auto mode server` s
 4. Make sure `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` is not set to `1`.
 
 If the upstream platform does not support server-side checks, set `CLAUDE_CODE_AUTO_MODE_SERVER=0` to suppress the notice and use Claude Code's local classifier. Those classifier requests remain billable. Anthropic documents the current behavior and version requirements in [Auto mode classifier request charges](https://code.claude.com/docs/en/auto-mode-classifier-billing).
+
+### Gateway review on other models
+
+When Claude Code requests the `dangerous_tool_use` safeguard, Bifrost uses the serving model’s native review if supported. To review calls on other models, set a default classifier in `config.json`. For example:
+
+```json
+{
+  "client": {
+    "safeguards_classifier": {
+      "classifier": { "provider": "openai", "model": "gpt-4.1-mini" },
+      "reviewer": { "provider": "openrouter", "model": "anthropic/claude-sonnet-4" }
+    }
+  }
+}
+```
+
+In the UI, select the provider first, then the model. Each role stores its provider and full model ID separately. In the example above, OpenRouter receives `anthropic/claude-sonnet-4`.
+
+The same pair can be configured under `providers.<provider>.safeguards_classifier`. Each model checks its request header (`x-bf-safeguard-stage1-classifier` or `x-bf-safeguard-stage2-classifier`), then the shared `x-bf-safeguard-classifier` header, the serving provider's settings, and finally the client defaults. Header overrides use `provider/full-model-id`. Both models must resolve. Otherwise Claude Code can use its client-side classifier, configurable with `CLAUDE_CODE_AUTO_MODE_MODEL`.
+
+The classifier model scores the potential harm of each proposed tool call. A native Decisions model answers one ten-level score question per call in a single request, and any native Decisions model, TypeSafe included, can be the classifier. Text models use separate requests unless Decisions emulation is enabled. For scores of 50 or above, the reviewer model checks the action against the user's authorization and the applicable policy. A final score of 50 or above flags the action. An unsuccessful review returns an unavailable verdict for the affected tool. Classifier calls use the caller's model access and are billed as child requests. Routing rules and model routers do not apply to them, so they always reach the configured models.
+
+Text and tool events stream immediately. The final message delta carries all verdicts. The configured classifier providers can receive user messages, tool arguments, project instructions from CLAUDE.md, auto-mode rules, usernames, local paths, and git information. Assistant prose, thinking, and tool results are excluded from the classifier transcript.
 
 ## Provider compatibility
 

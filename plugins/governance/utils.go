@@ -318,6 +318,22 @@ func PresentedAnyCredential(ctx *schemas.BifrostContext) bool {
 	return presentedGrantBearingCredential(ctx) || hasDirectKeyAuth(ctx)
 }
 
+// presentedCredentialFor answers Evaluate's first step for one request: did it carry a credential
+// that counts for what it is asking to do? For a model call that is PresentedAnyCredential. A
+// direct key counts there because the caller is supplying the provider credential the call will
+// run on. A relay call is different: it runs on the credential stored on the relay, and the
+// direct key is never used, so it identifies no one. Only a grant-bearing credential (a virtual
+// key or an authenticated identity) answers the question for a relay.
+func presentedCredentialFor(ctx *schemas.BifrostContext, req *EvaluationRequest) bool {
+	if ctx == nil {
+		return false
+	}
+	if req != nil && req.RequestType == schemas.RelayRequest {
+		return presentedGrantBearingCredential(ctx)
+	}
+	return PresentedAnyCredential(ctx)
+}
+
 // PresentedCredentialResolved reports whether the credential the request presented resolved to
 // usable access. It is the second admission question realtime asks after PresentedAnyCredential:
 // not "was something presented" but "did what was presented turn out to exist". It reads the
@@ -347,6 +363,43 @@ func PresentedCredentialResolved(ctx *schemas.BifrostContext) bool {
 	}
 	access := g.Access()
 	return access != nil && unusablePermit(access) == nil
+}
+
+// RecordedAccessReaches reports whether the access the per-request pipeline recorded lets the
+// request reach provider, and model on it. It is the third admission question realtime asks, after
+// PresentedAnyCredential and PresentedCredentialResolved: the credential exists, but was it given
+// this provider and model? A realtime connection selects the operator's provider key and opens the
+// upstream session before any turn exists, so without this a key denied the model still stands up
+// that session, and only its turns are refused.
+//
+// It is the provider and model gate evaluateAccess applies per turn, skip flags included, read from
+// the recorded access, so admission cannot drift from what the turns enforce. A request with no
+// recorded access (a direct provider key, or no credential on an open deployment) is unrestricted,
+// as it is there. Like the other admission questions it settles no limits, so callers run
+// PreRequestHook first and admission cannot double-count usage against the turns that follow.
+func RecordedAccessReaches(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) (providerAllowed, modelAllowed bool) {
+	if ctx == nil {
+		return true, true
+	}
+	g := ctx.Grant()
+	if g == nil {
+		return true, true
+	}
+	access := g.Access()
+	if access == nil {
+		return true, true
+	}
+	skipProviderCheck := bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipProviderCheck)
+	providerConfigured := access.IsProviderAllowed(string(provider))
+	if !skipProviderCheck && !providerConfigured {
+		return false, false
+	}
+	// As in evaluateAccess, a skipped provider gate the caller has no provider config for leaves
+	// no model allowlist to check against.
+	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipModelCheck) || (skipProviderCheck && !providerConfigured) {
+		return true, true
+	}
+	return true, access.IsModelAllowed(string(provider), model)
 }
 
 // ResolvedVirtualKeyID returns the id of the virtual key the request resolved to, or "" when it

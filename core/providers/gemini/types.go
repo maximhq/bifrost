@@ -2,6 +2,7 @@
 package gemini
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -302,6 +303,8 @@ type FunctionCallingConfig struct {
 	// match [FunctionDeclaration.Name]. With mode set to ANY, model will predict a function
 	// call from the set of function names provided.
 	AllowedFunctionNames []string `json:"allowedFunctionNames,omitempty"`
+	// Optional. Vertex only: stream each function call's arguments as partialArgs pieces.
+	StreamFunctionCallArguments *bool `json:"streamFunctionCallArguments,omitempty"`
 }
 
 // UnmarshalJSON handles both camelCase and snake_case.
@@ -316,7 +319,8 @@ func (f *FunctionCallingConfig) UnmarshalJSON(data []byte) error {
 	type Alias FunctionCallingConfig
 	aux := &struct {
 		*Alias
-		AllowedFunctionNamesSnake []string `json:"allowed_function_names,omitempty"`
+		AllowedFunctionNamesSnake        []string `json:"allowed_function_names,omitempty"`
+		StreamFunctionCallArgumentsSnake *bool    `json:"stream_function_call_arguments,omitempty"`
 	}{
 		Alias: (*Alias)(f),
 	}
@@ -328,6 +332,9 @@ func (f *FunctionCallingConfig) UnmarshalJSON(data []byte) error {
 	// Use snake_case only where camelCase was absent.
 	if f.AllowedFunctionNames == nil && aux.AllowedFunctionNamesSnake != nil {
 		f.AllowedFunctionNames = aux.AllowedFunctionNamesSnake
+	}
+	if f.StreamFunctionCallArguments == nil {
+		f.StreamFunctionCallArguments = aux.StreamFunctionCallArgumentsSnake
 	}
 
 	return nil
@@ -2173,9 +2180,66 @@ type VideoMetadata struct {
 	// default value will be 1.0. The FPS range is (0.0, 24.0].
 	FPS *float64 `json:"fps,omitempty"`
 	// Optional. The end offset of the video.
-	EndOffset time.Duration `json:"endOffset,omitempty"`
+	EndOffset *GeminiDuration `json:"endOffset,omitempty"`
 	// Optional. The start offset of the video.
-	StartOffset time.Duration `json:"startOffset,omitempty"`
+	StartOffset *GeminiDuration `json:"startOffset,omitempty"`
+}
+
+// GeminiDuration is a protobuf Duration in whichever JSON form the caller sent, re-emitted unchanged.
+type GeminiDuration struct {
+	Text   string                // "60s" form, as Google's SDKs send it
+	Object *GeminiDurationObject // {"seconds":60,"nanos":0} form, also accepted by the Gemini API and Vertex
+}
+
+// GeminiDurationObject is the object form of a protobuf Duration.
+type GeminiDurationObject struct {
+	Seconds *int64 `json:"seconds,omitempty"`
+	Nanos   *int32 `json:"nanos,omitempty"`
+}
+
+// UnmarshalJSON accepts both the string and the object form of a protobuf Duration.
+func (d *GeminiDuration) UnmarshalJSON(data []byte) error {
+	*d = GeminiDuration{} // a repeated key decodes into the same value; the last one must win
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		return sonic.Unmarshal(trimmed, &d.Text)
+	}
+	d.Object = &GeminiDurationObject{}
+	return sonic.Unmarshal(trimmed, d.Object)
+}
+
+// MarshalJSON emits the Duration in the form it was received.
+func (d GeminiDuration) MarshalJSON() ([]byte, error) {
+	if d.Object != nil {
+		return providerUtils.MarshalSorted(d.Object)
+	}
+	return sonic.Marshal(d.Text)
+}
+
+// stringForm returns the Duration as a "2.5s" string; the object form converts exactly via nanoseconds.
+func (d *GeminiDuration) stringForm() *string {
+	if d == nil {
+		return nil
+	}
+	if d.Object == nil {
+		return new(d.Text)
+	}
+	var total int64
+	if d.Object.Seconds != nil {
+		total = *d.Object.Seconds * int64(time.Second)
+	}
+	if d.Object.Nanos != nil {
+		total += int64(*d.Object.Nanos)
+	}
+	sign := ""
+	if total < 0 {
+		sign, total = "-", -total
+	}
+	whole := strconv.FormatInt(total/int64(time.Second), 10)
+	if frac := total % int64(time.Second); frac != 0 {
+		whole += "." + strings.TrimRight(fmt.Sprintf("%09d", frac), "0")
+	}
+	return new(sign + whole + "s")
 }
 
 // CodeExecutionResult represents the result of executing the [ExecutableCode]. Only generated when using the [CodeExecution]
@@ -2270,6 +2334,36 @@ type FunctionCall struct {
 	Args json.RawMessage `json:"args,omitempty"`
 	// Required. The name of the function to call. Matches [FunctionDeclaration.Name].
 	Name string `json:"name,omitempty"`
+	// Vertex streamFunctionCallArguments: the argument pieces this part carries.
+	PartialArgs []*PartialArg `json:"partialArgs,omitempty"`
+	// Vertex streamFunctionCallArguments: true while more parts of this call follow.
+	WillContinue *bool `json:"willContinue,omitempty"`
+}
+
+// PartialArg is one streamed piece of a function call's arguments: the value of the JSON
+// leaf at JSONPath ("$.a.b[0]"), or a container marker ("$.tags[]", "$.meta{}") with no
+// value. A string can span several pieces. nullValue arrives as JSON null, so a piece with
+// no value whose path is not a container marker is a null.
+type PartialArg struct {
+	JSONPath     string      `json:"jsonPath,omitempty"`
+	StringValue  *string     `json:"stringValue,omitempty"`
+	NumberValue  json.Number `json:"numberValue,omitempty"`
+	BoolValue    *bool       `json:"boolValue,omitempty"`
+	WillContinue *bool       `json:"willContinue,omitempty"`
+	Null         bool        `json:"-"` // written as "nullValue": null
+}
+
+// MarshalJSON writes a null piece's value as "nullValue": null, the way Vertex sends it.
+func (p PartialArg) MarshalJSON() ([]byte, error) {
+	type plain PartialArg
+	b, err := sonic.Marshal(plain(p))
+	if err != nil || !p.Null {
+		return b, err
+	}
+	if len(b) == 2 {
+		return []byte(`{"nullValue":null}`), nil
+	}
+	return append(b[:len(b)-1], `,"nullValue":null}`...), nil
 }
 
 // FunctionResponse represents a function response.
