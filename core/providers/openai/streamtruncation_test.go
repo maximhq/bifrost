@@ -3384,15 +3384,19 @@ func TestChatStreamProgressFramesConsumeUniqueChunkIndexes(t *testing.T) {
 	}
 }
 
-// Review finding: forwarding a progress frame with the chunk index but without
-// the timing bookkeeping left ExtraFields.Latency at zero - telemetry keys
-// StreamFirstTokenLatency off ChunkIndex == 0, so a progress-first stream would
-// report a zero first-token latency, and later progress frames zero inter-token
-// latency. These rows pin BOTH orders against a delayed fixture server: the
-// lower bounds are sleep-guaranteed (a slow CI can only exceed them, never
-// undercut them), and the wall-clock gap between the progress frame and the
-// content delta pins the provider loop's incremental delivery - frames must
-// surface as the fixture writes them, not batched at stream end.
+// Review findings on this check: (1) the original fix recorded Latency but the
+// first cut of this test left timing bookkeeping unverified below the retry
+// loop; (2) a sleep-only fixture is scheduler-dependent - the provider's
+// 256-slot channel lets it enqueue progress and content back to back, and a
+// descheduled receiver then timestamps both within the asserted gap and fails
+// spuriously. The fixture therefore HANDSHAKES with the consumer, the same
+// determinism scheme as the core-pipeline hold test: content is written only
+// after the consumer has observed the progress frame, so the incremental
+// delivery assertion is structural - those bytes cannot exist on the wire
+// earlier. Every latency lower bound rests on a producer-side sleep between
+// controlled points (which only ever ADDS time, never subtracts), waits are
+// bounded, and cleanup order (defers run LIFO) unblocks the gated handler
+// before the server closes.
 func TestChatStreamProgressFramesRecordTiming(t *testing.T) {
 	const frame = `{"id":"chatcmpl-timing","object":"chat.completion.chunk","created":1,"model":"repro-model",`
 	roleFrame := `"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`
@@ -3402,54 +3406,84 @@ func TestChatStreamProgressFramesRecordTiming(t *testing.T) {
 	usageFrame := `"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}`
 
 	run := func(t *testing.T, withRole bool) {
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("test server ResponseWriter must support Flush")
+				return
+			}
 			w.WriteHeader(http.StatusOK)
-			flush := w.(http.Flusher)
-			send := func(payload string) {
-				_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
-				flush.Flush()
+			write := func(payload string) bool {
+				if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+					return false
+				}
+				flusher.Flush()
+				return true
 			}
-			time.Sleep(40 * time.Millisecond)
 			if withRole {
-				send(frame + roleFrame)
-				time.Sleep(40 * time.Millisecond)
+				if !write(frame + roleFrame) {
+					return
+				}
 			}
-			send(frame + progressFrame)
-			time.Sleep(40 * time.Millisecond)
-			send(frame + contentFrame)
-			send(frame + finishFrame)
-			send(frame + usageFrame)
-			send("[DONE]")
+			time.Sleep(40 * time.Millisecond) // pins the progress frame's Latency floor
+			if !write(frame + progressFrame) {
+				return
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			case <-time.After(15 * time.Second): // bounded wait; the test fails far sooner
+				return
+			}
+			time.Sleep(40 * time.Millisecond) // pins the content frame's Latency floor
+			if !write(frame+contentFrame) || !write(frame+finishFrame) || !write(frame+usageFrame) {
+				return
+			}
+			write("[DONE]")
 		}))
 		defer server.Close()
+		defer closeRelease() // unblock a still-gated handler before Close waits
 
 		provider := newStreamTestProvider(server.URL)
 		stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
 		if bifrostErr != nil {
 			t.Fatalf("stream setup failed: %v", bifrostErr)
 		}
-		// Receive-time stamping: collectChunks drains the channel only after the stream
-		// closes, so arrival gaps must be measured as chunks surface, not afterwards.
-		timeout := time.NewTimer(20 * time.Second)
-		defer timeout.Stop()
-		var progressLatency, contentLatency int64 = -1, -1
+
+		// Receive-time stamping: the assertions measure what the consumer saw,
+		// not what the provider enqueued.
 		var progressWall, contentWall time.Time
-	drain:
+		progressLatency, contentLatency := int64(-1), int64(-1)
+		released := false
+		deadline := time.After(15 * time.Second)
+	collect:
 		for {
 			select {
 			case chunk, ok := <-stream:
 				if !ok {
-					break drain
+					break collect
 				}
 				if chunk == nil || chunk.BifrostChatResponse == nil {
 					continue
+				}
+				if chunk.BifrostError != nil {
+					t.Fatalf("unexpected stream error: %+v", chunk.BifrostError)
 				}
 				resp := chunk.BifrostChatResponse
 				now := time.Now()
 				if resp.PromptProgress != nil && progressLatency < 0 {
 					progressLatency = resp.ExtraFields.Latency
 					progressWall = now
+					if !released {
+						released = true
+						closeRelease() // content is released ONLY after progress was observed
+					}
 				}
 				if len(resp.Choices) > 0 {
 					delta := resp.Choices[0].ChatStreamResponseChoice
@@ -3459,15 +3493,15 @@ func TestChatStreamProgressFramesRecordTiming(t *testing.T) {
 						contentWall = now
 					}
 				}
-			case <-timeout.C:
-				t.Fatal("timed out waiting for the provider stream to close")
+			case <-deadline:
+				t.Fatal("timed out waiting for the progress/content chunks through the provider loop")
 			}
 		}
 		if progressLatency < 0 || contentLatency < 0 {
 			t.Fatalf("expected a progress frame and the content delta (progress=%d content=%d)", progressLatency, contentLatency)
 		}
 		if progressLatency < 25 || contentLatency < 25 {
-			t.Errorf("timing bookkeeping missing on progress frames: progress.Latency=%dms content.Latency=%dms (want >= 25 behind the 40ms fixture gaps)", progressLatency, contentLatency)
+			t.Errorf("timing bookkeeping missing on progress frames: progress.Latency=%dms content.Latency=%dms (want >= 25 behind the fixture's producer-side gaps)", progressLatency, contentLatency)
 		}
 		if gap := contentWall.Sub(progressWall); gap < 25*time.Millisecond {
 			t.Errorf("progress and content surfaced %v apart - the provider loop batched them instead of delivering incrementally", gap)
