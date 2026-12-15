@@ -172,10 +172,14 @@ func (provider *OllamaProvider) listNativeModelsByKey(ctx *schemas.BifrostContex
 	}
 
 	trimmedBody := bytes.Trim(body, " \t\r\n")
-	missingModelsArray := bytes.Equal(trimmedBody, []byte("null"))
-	if !missingModelsArray && bytes.HasPrefix(trimmedBody, []byte("{")) {
-		modelsField := gjson.GetBytes(body, "models")
-		missingModelsArray = (!modelsField.Exists() || !modelsField.IsArray()) && gjson.ValidBytes(body)
+	missingModelsArray := false
+	if len(trimmedBody) > 0 {
+		if trimmedBody[0] == '{' {
+			modelsField := gjson.GetBytes(body, "models")
+			missingModelsArray = (!modelsField.Exists() || !modelsField.IsArray()) && gjson.ValidBytes(body)
+		} else {
+			missingModelsArray = gjson.ValidBytes(body)
+		}
 	}
 	if missingModelsArray {
 		operationErr := providerUtils.NewBifrostOperationError("ollama native model catalog response is missing the models array", nil)

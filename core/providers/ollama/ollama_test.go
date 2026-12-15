@@ -316,7 +316,9 @@ func TestOllamaListModelsFallsBackWhenNativeCatalogIsUnsupported(t *testing.T) {
 	}{
 		"method not allowed":    {status: http.StatusMethodNotAllowed, body: `{"error":"method not allowed"}`},
 		"not implemented":       {status: http.StatusNotImplemented, body: `{"error":"not implemented"}`},
+		"empty object":          {status: http.StatusOK, body: `{}`},
 		"object without models": {status: http.StatusOK, body: `{"object":"list"}`},
+		"array catalog":         {status: http.StatusOK, body: `[]`},
 		"models is null":        {status: http.StatusOK, body: `{"models":null}`},
 		"models is an object":   {status: http.StatusOK, body: `{"models":{"qwen3.8:27b":{}}}`},
 		"bare null":             {status: http.StatusOK, body: `null`},
