@@ -106022,7 +106022,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -107533,7 +107533,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -107969,7 +107969,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -108428,7 +108428,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -108895,7 +108895,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -109376,7 +109376,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -109872,7 +109872,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -110359,7 +110359,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -110830,7 +110830,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -111313,7 +111313,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -111820,7 +111820,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -112325,7 +112325,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -112841,7 +112841,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -113516,7 +113516,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -113980,7 +113980,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -114468,7 +114468,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -115036,7 +115036,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
@@ -115854,7 +115854,7 @@
           {
             "name": "agent_correlation_id",
             "in": "query",
-            "description": "Exact caller-supplied agent correlation ID (the `x-bf-agent-correlation-id` request header)",
+            "description": "Exact caller-supplied agent correlation ID (`x-bf-agent-correlation-id`, falling back to `x-claude-code-agent-id`)",
             "schema": {
               "type": "string"
             }
