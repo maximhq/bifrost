@@ -97,6 +97,11 @@ func TestKnownClaudeMaxOutputTokens(t *testing.T) {
 		"claude-haiku-4-5":                         64000,
 		"anthropic.claude-haiku-4-5-20251001-v1:0": 64000,
 		"claude-sonnet-4-6":                        128000,
+		"claude-opus-5-5":                          128000,
+		"global.anthropic.claude-opus-5-5":         128000,
+		"eu.anthropic.claude-sonnet-5-5":           128000,
+		"eu.anthropic.claude-haiku-5-5":            128000,
+		"global.anthropic.claude-fable-5-1":        128000,
 		"claude-unknown-9":                         0,
 		"gpt-4o":                                   0,
 	} {

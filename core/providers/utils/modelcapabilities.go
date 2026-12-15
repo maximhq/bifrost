@@ -11,14 +11,18 @@ import (
 // knownAnthropicMaxOutputTokens provides static fallback defaults for Claude models
 // when both cache and DB miss handler return nothing. Only Anthropic requires max_tokens.
 var knownAnthropicMaxOutputTokens = map[string]int{
+	"claude-opus-5-5":   128000,
 	"claude-opus-5":     128000,
 	"claude-mythos":     128000,
+	"claude-fable-5-1":  128000,
 	"claude-fable-5":    128000,
 	"claude-opus-4-8":   128000,
 	"claude-opus-4-7":   128000,
 	"claude-opus-4-6":   128000,
+	"claude-sonnet-5-5": 128000,
 	"claude-sonnet-5":   128000,
 	"claude-sonnet-4-6": 128000,
+	"claude-haiku-5-5":  128000,
 	"claude-haiku-4-5":  64000,
 	"claude-sonnet-4-5": 64000,
 	"claude-opus-4-5":   64000,
