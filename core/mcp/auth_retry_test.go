@@ -591,17 +591,23 @@ func TestExecuteTool_AuthFailureRetry_PerUser_SucceedsOnSecondAttempt(t *testing
 		idempotent bool
 		deadline   time.Duration // when set, the call's remaining time
 		retryErr   error         // when set, the replay fails with it once its context ends
+		acquireErr error         // when set, acquiring the connection fails with it once acquireFor passed
+		acquireFor time.Duration
 		exhausted  bool
 	}{
 		{name: "still retry-safe", idempotent: true},
 		{name: "rediscovered as unsafe", idempotent: false},
 		{name: "replay fails before the deadline", idempotent: true, deadline: time.Minute, retryErr: errors.New("upstream failure")},
 		{name: "replay outlasts the deadline", idempotent: true, deadline: 50 * time.Millisecond, retryErr: context.DeadlineExceeded, exhausted: true},
+		{name: "acquire fails before the deadline", idempotent: true, deadline: time.Minute, acquireErr: errors.New("acquire failed")},
+		{name: "acquire outlasts the deadline", idempotent: true, deadline: 50 * time.Millisecond, acquireErr: errors.New("acquire failed"), acquireFor: 100 * time.Millisecond, exhausted: true},
 	}
 	safeTool := cm.stateDiscovery.Tools[toolName]
 	for _, tc := range cases {
 		cm.stateDiscovery.Tools[toolName] = safeTool
+		cm.acquireErr = tc.acquireErr
 		cm.onAcquire = func() {
+			time.Sleep(tc.acquireFor)
 			cm.stateDiscovery.Tools[toolName] = schemas.ChatTool{Function: &schemas.ChatToolFunction{Name: toolName}, Annotations: &schemas.MCPToolAnnotations{Title: "rediscovered", IdempotentHint: boolPtr(tc.idempotent)}}
 		}
 		callCtx := ctx
@@ -622,6 +628,12 @@ func TestExecuteTool_AuthFailureRetry_PerUser_SucceedsOnSecondAttempt(t *testing
 		if !tc.idempotent {
 			if recovered || replayed != nil {
 				t.Errorf("%s: expected no replay, got recovered=%v, replayed with %+v", tc.name, recovered, replayed)
+			}
+			continue
+		}
+		if tc.acquireErr != nil {
+			if recovered || replayed != nil {
+				t.Errorf("%s: expected no replay without a connection, got recovered=%v, replayed with %+v", tc.name, recovered, replayed)
 			}
 			continue
 		}
@@ -1171,6 +1183,46 @@ func TestExecuteTool_AuthFailureRetry_Shared_CanceledWhileJoiningReconnect_Retur
 	}
 	if got := cm.reconnectCalls.Load(); got != 1 {
 		t.Errorf("expected exactly one actual reconnect, got %d", got)
+	}
+}
+
+// TestExecuteTool_AuthFailureRetry_Shared_DeadlineWhileJoiningReconnect_ReportsTimeout:
+// a code mode call whose deadline passes while it joins another reconnect held past it
+// ran out of time during recovery, so it reports the budget as exhausted, without a retry.
+func TestExecuteTool_AuthFailureRetry_Shared_DeadlineWhileJoiningReconnect_ReportsTimeout(t *testing.T) {
+	state, stateDiscovery, toolName := newAuthRetryClientState("sharedclient", "dotool", nil, boolPtr(true))
+
+	conn := client.NewClient(&fakeCallToolTransport{}, client.WithSession())
+
+	reconnectGate := make(chan struct{})
+	defer close(reconnectGate)
+	reconnectSignal := make(chan struct{}, 1)
+	cm := &authRetryClientManager{state: state, stateDiscovery: stateDiscovery, acquireConn: conn, reconnectGate: reconnectGate, reconnectSignal: reconnectSignal}
+	cs := &authRetryCredStore{requiresPerCall: false}
+	tm := newAuthRetryToolsManager(cm, cs)
+
+	// Another reconnect of the same client is in flight and held past the call's deadline.
+	go func() { _ = cm.ReconnectClient(state.ExecutionConfig.ID) }()
+	select {
+	case <-reconnectSignal:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected the other reconnect to start, but it did not")
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(100*time.Millisecond))
+	retried := false
+	recovered, exhausted := tm.RecoverCodeModeToolCall(ctx, state, conn, toolName, transport.NewError(&transport.AuthorizationRequiredError{}), func(context.Context, *client.Client, *schemas.ChatTool) error {
+		retried = true
+		return nil
+	})
+	if recovered || retried {
+		t.Errorf("expected no retry while the joined reconnect is held, got recovered=%v, retried=%v", recovered, retried)
+	}
+	if !exhausted {
+		t.Error("expected budgetExhausted=true for a call whose deadline passed while joining another reconnect")
+	}
+	if got := cm.acquireCalls.Load(); got != 0 {
+		t.Errorf("expected no AcquireClientConn calls, got %d", got)
 	}
 }
 

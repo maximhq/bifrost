@@ -3977,18 +3977,41 @@ const execCodeAfter = (id, title, src, asserts, pre) => request(id, title, "POST
   noAuth: true, noCookies: true, asserts, pre, body: toolCall("executeToolCode", { code: src }),
 });
 
-const CONN31 = folder("CONN-31 Dead session (sticky, code mode)", "Setup: alpha (echo_ro annotated readOnlyHint true and replying \"hi\", echo_tool unannotated); an HTTP client on alpha named conn31, a code-mode client, auth none, needs_session_stickiness true, tools_to_execute [\"*\"]. Both tools are called through executeToolCode. alpha's sessions are killed before the read-only call and again before the two unannotated calls; the second unannotated call waits up to 10s for Bifrost's background reconnect to open a new session.", [
-  ...serveTools("CONN-31", "alpha", [{ ...READ_ONLY_TOOL, reply: HI_REPLY }, { name: "echo_tool" }], "echo_ro (readOnlyHint true, replying \"hi\") and echo_tool"),
+// conn31Probe calls conn31.probe_tool through executeToolCode, 250ms apart for up to about 10s, until
+// a call succeeds: the background reconnect has then put a live connection in place. If no probe
+// succeeds, it fails a test saying the reconnect never arrived.
+const conn31Probe = [
+  "var left = 40;",
+  "function probe() {",
+  `  pm.sendRequest({ url: pm.variables.get('base_url') + '/v1/mcp/tool/execute', method: 'POST', header: { 'Content-Type': 'application/json' }, body: { mode: 'raw', raw: ${lit(JSON.stringify(toolCall("executeToolCode", { code: "result = conn31.probe_tool(text=\"hi\")" })))} } }, function (err, res) {`,
+  "    var ok = !err && res.code === 200 && res.json().is_error !== true;",
+  "    if (ok) { return; }",
+  "    if (--left <= 0) {",
+  "      pm.test('CONN-31 background reconnect arrived', function () { pm.expect.fail('the background reconnect never arrived: probe_tool still failed after 40 tries, last answer: ' + (err ? err : res.code + ' ' + res.text())); });",
+  "      return;",
+  "    }",
+  "    setTimeout(probe, 250);",
+  "  });",
+  "}",
+  "probe();",
+];
+const CONN31_SUCCESS = "Execution completed successfully.\nReturn value: \"hi\"";
+const CONN31_ERROR = "session terminated (404)";
+
+const CONN31 = folder("CONN-31 Dead session (sticky, code mode)", "Setup: alpha (echo_ro annotated readOnlyHint true, echo_tool and probe_tool unannotated, echo_ro and echo_tool replying \"hi\"); an HTTP client on alpha named conn31, a code-mode client, auth none, needs_session_stickiness true, tools_to_execute [\"*\"]; alpha's counters are reset. Every tool is called through executeToolCode. alpha's sessions are killed before the read-only call and again before the two unannotated calls; the second echo_tool call first probes probe_tool for up to 10s until Bifrost's background reconnect has put a live connection in place.", [
+  ...serveTools("CONN-31", "alpha", [{ ...READ_ONLY_TOOL, reply: HI_REPLY }, { name: "echo_tool", reply: HI_REPLY }, { name: "probe_tool" }], "echo_ro (readOnlyHint true), echo_tool and probe_tool, echo_ro and echo_tool replying \"hi\""),
   createClient("CONN-31", httpClient("conn31-c", "conn31", "alpha", { needs_session_stickiness: true, is_code_mode_client: true, tools_to_execute: ["*"] })),
+  mockPost("CONN-31", "alpha", "counters/reset", "setup: reset alpha's counters"),
   saveSessions("CONN-31", "alpha", "conn31_s1"),
   mockPost("CONN-31", "alpha", "sessions/kill", "setup: kill alpha's sessions"),
-  code("CONN-31", "call the read-only tool through executeToolCode", "result = conn31.echo_ro(text=\"hi\")", [A.status(200), noIsError(), contentHas("hi")]),
-  mockGet("CONN-31", "alpha", "the read-only call's reconnect opened two sessions", [sessionsPlus("conn31_s1", 2)]),
+  code("CONN-31", "call the read-only tool through executeToolCode", "result = conn31.echo_ro(text=\"hi\")", [A.status(200), noIsError(), contentEquals(CONN31_SUCCESS)]),
+  mockGet("CONN-31", "alpha", "the read-only call's reconnect opened two sessions and alpha ran echo_ro once", [sessionsPlus("conn31_s1", 2), callsIs("echo_ro", 1)]),
   mockPost("CONN-31", "alpha", "sessions/kill", "setup: kill alpha's sessions again"),
   saveSessions("CONN-31", "alpha", "conn31_s2"),
-  code("CONN-31", "first executeToolCode call of the unannotated tool", "result = conn31.echo_tool(text=\"hi\")", [A.status(200), isError(), contentHas("session terminated")]),
-  execCodeAfter("CONN-31", "second executeToolCode call of the unannotated tool, once the background reconnect has opened a session", "result = conn31.echo_tool(text=\"hi\")", [A.status(200), noIsError()],
-    waitForMock("alpha", "s.counters.sessions >= Number(pm.collectionVariables.get('conn31_s2')) + 2")),
+  code("CONN-31", "first executeToolCode call of the unannotated tool", "result = conn31.echo_tool(text=\"hi\")", [A.status(200), isError(), contentHas(CONN31_ERROR)]),
+  mockGet("CONN-31", "alpha", "alpha did not run echo_tool", [callsIs("echo_tool", 0)]),
+  execCodeAfter("CONN-31", "second executeToolCode call of the unannotated tool, once a probe call succeeds", "result = conn31.echo_tool(text=\"hi\")", [A.status(200), noIsError(), contentEquals(CONN31_SUCCESS)], conn31Probe),
+  mockGet("CONN-31", "alpha", "alpha ran echo_tool once and echo_ro no more", [callsIs("echo_tool", 1), callsIs("echo_ro", 1)]),
   deleteClient("CONN-31", "conn31-c"),
 ]);
 

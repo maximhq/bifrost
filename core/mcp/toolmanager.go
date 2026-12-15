@@ -1341,7 +1341,7 @@ func (m *ToolsManager) recoverCall(
 	conn, release, err := m.clientManager.AcquireClientConn(ctx, state)
 	if err != nil {
 		m.logger.Debug("%s Auth-failure retry could not re-acquire a connection for %s: %v", MCPLogPrefix, label, err)
-		return false, false
+		return false, deadlinePassed(ctx)
 	}
 	defer release()
 
@@ -1461,7 +1461,7 @@ func (m *ToolsManager) recoverSharedConnection(
 			select {
 			case ok := <-joinResult:
 				if !ok {
-					return false, false
+					return false, deadlinePassed(ctx)
 				}
 			case <-ctx.Done():
 				return false, errors.Is(ctx.Err(), context.DeadlineExceeded)
