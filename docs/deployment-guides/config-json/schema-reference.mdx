@@ -428,7 +428,7 @@ If `pricing_url` references a missing environment variable, Bifrost keeps the st
 
 API edits survive a restart while both the file settings and their resolved environment values stay the same. For example, if `pricing_url` is `env.PRICING_URL` and you later define `PRICING_URL`, the next restart applies the resolved URL and any `pricing_sync_interval` specified in the file.
 
-Only a full sync advances the last successful sync time. If either datasheet fails to sync, the endpoint returns HTTP 500.
+Only a full sync advances the last successful sync time. The endpoint returns HTTP 500 if either datasheet fails to sync or the node skips it. A closed sync gate prevents the node from fetching a datasheet even when the source is healthy. In that case the endpoint returns the same `failed to force pricing sync` message as a failed download.
 
 When `error.code` is `saved_not_applied`, Bifrost saved the prices but one of two steps failed.
 

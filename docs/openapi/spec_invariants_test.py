@@ -242,14 +242,19 @@ def test_pricing_sync_interval_bounds():
 
 
 def test_force_sync_pricing_errors():
-    """A failed reload of base prices or pricing overrides can return saved_not_applied."""
+    """A skipped feed gets the generic 500. A failed pricing reload gets saved_not_applied."""
     operation = load(PATHS_DIR / "config.yaml")["force-sync-pricing"]["post"]
     response = operation["responses"]["500"]
     assert response.get("$ref") == "../../openapi.yaml#/components/responses/SavedNotApplied", response
     description = response.get("description", "")
     for text in (operation["description"], description):
+        assert "skipped" in text.lower() and "sync gate" in text.lower(), text
         assert "saved_not_applied" in text, text
         assert "base prices" in text.lower() and "pricing overrides" in text.lower(), text
+    assert any(
+        "sync gate" in row.lower() and "failed to force pricing sync" in row
+        for row in operation["description"].splitlines()
+    ), "missing generic error example for a skipped feed"
     for filename in ("openapi.json", "openapi-oss.json"):
         bundle = json.loads((HERE / filename).read_text(encoding="utf-8"))
         post = bundle["paths"]["/api/pricing/force-sync"]["post"]
@@ -1501,7 +1506,7 @@ check("secret-capable values accept bare strings (EnvVar oneOf)", test_secret_ca
 check("vertex aws_workload_identity matches config.schema.json", test_vertex_aws_workload_identity_contract)
 check("vk_rotation_cooldown bounds match config.schema.json", test_vk_rotation_cooldown_bounds_match_config_schema)
 check("pricing_sync_interval bounds agree across config, Helm and OpenAPI", test_pricing_sync_interval_bounds)
-check("pricing force-sync distinguishes feed failures from saved writes that failed to reload", test_force_sync_pricing_errors)
+check("pricing force-sync distinguishes failed or skipped feeds from failed reloads", test_force_sync_pricing_errors)
 check("pricing force-sync describes peer notifications and audit logging by edition", test_force_sync_pricing_edition_scope)
 check("bulk rotate ids schema rejects empty arrays", test_bulk_rotate_ids_requires_min_items)
 check("virtual key request contract uses budgets and provider-scoped key_ids", test_virtual_key_request_contract_is_current)

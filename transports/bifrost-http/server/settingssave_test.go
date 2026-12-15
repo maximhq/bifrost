@@ -487,6 +487,16 @@ func TestFrameworkSettingsManualPricingSyncWhenDisabled(t *testing.T) {
 		require.Contains(t, string(ctx.Response.Body()), `"pricing_sync_interval":0`)
 	}
 
+	// Both files are valid, but this node cannot sync while its gate is closed.
+	s.Config.ModelCatalog.SetShouldSyncGate(func(context.Context) bool { return false })
+	skipped := serveSettings(r, "POST", "/api/pricing/force-sync", "")
+	require.Equal(t, fasthttp.StatusInternalServerError, skipped.Response.StatusCode())
+	require.Contains(t, string(skipped.Response.Body()), "failed to force pricing sync")
+	require.NotContains(t, string(skipped.Response.Body()), handlers.SavedNotAppliedCode)
+	require.Empty(t, skipped.UserValue(configstore.AuditChangesUserValueKey))
+	require.Zero(t, syncs.Load())
+
+	s.Config.ModelCatalog.SetShouldSyncGate(nil)
 	ctx := serveSettings(r, "POST", "/api/pricing/force-sync", "")
 	requireOK(t, ctx)
 	require.EqualValues(t, 1, syncs.Load())
