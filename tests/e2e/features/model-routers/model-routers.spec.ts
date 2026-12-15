@@ -53,10 +53,9 @@ test.describe('Routers', () => {
       migrated_from_routing_rules: true,
       keywords: KEYWORDS,
       targets: [
-        { provider: 'openai', model: 'gpt-4o', key_id: 'openai-key', weight: 0.7, ttft_timeout_ms: 1500 },
-        { provider: 'openai', model: 'gpt-4o-mini', weight: 0.3, ttft_timeout_ms: 1500 },
+        { provider: 'openai', model: 'gpt-4o', key_id: 'openai-key', weight: 0.7, ttft_timeout_ms: 1500, fallbacks: ['openai/gpt-4o-mini'] },
+        { provider: 'openai', model: 'gpt-4o-mini', weight: 0.3, ttft_timeout_ms: 1500, fallbacks: ['openai/gpt-4o-mini'] },
       ],
-      fallbacks: ['openai/gpt-4o-mini'],
       routing: { enabled: true, chain: true, scope: 'global', priority: 4, cel_expression: 'headers["x-env"] == "prod"' },
     },
   ]
@@ -136,7 +135,6 @@ test.describe('Routers', () => {
         if (endpoint === 'targets') {
           targetBodies.push(body)
           router.targets = body.targets
-          if (body.fallbacks !== undefined) router.fallbacks = body.fallbacks
           return route.fulfill({ json: router })
         }
         routingBodies.push(body)
@@ -352,6 +350,56 @@ test.describe('Routers', () => {
     await expect(page.getByLabel(/is in beta/)).toHaveCount(0)
   })
 
+  test('browser Back follows the router wizard steps and keeps the LLM draft', async ({ page }) => {
+    await page.goto('/workspace/model-routers')
+    await page.getByTestId('model-router-create-button').click()
+    const name = page.getByTestId('model-router-name-input')
+    const next = page.getByTestId('model-router-wizard-next')
+    const llm = page.getByTestId('complexity-router-classifier-option-llm')
+    const prompt = page.getByTestId('complexity-router-llm-prompt-input')
+    await name.fill('Engineering assistant')
+    await next.click()
+    await page.getByTestId('model-router-mode-option-classifier').click()
+    await llm.click()
+    await next.click()
+    await prompt.fill('Choose a tier for this request.')
+
+    await page.goBack()
+    await expect(llm).toHaveAttribute('aria-checked', 'true')
+    await page.goBack()
+    await expect(name).toHaveValue('Engineering assistant')
+
+    await next.click()
+    await next.click()
+    await expect(prompt).toHaveValue('Choose a tier for this request.')
+    await page.getByTestId('model-router-wizard-back').click()
+    await expect(llm).toHaveAttribute('aria-checked', 'true')
+    await page.goBack()
+    await expect(name).toHaveValue('Engineering assistant')
+    await page.goBack()
+    await expect(page.getByTestId('model-router-create-button')).toBeVisible()
+    expect(createdBodies).toHaveLength(0)
+  })
+
+  test('browser Back preserves conditional settings when opening the wizard directly', async ({ page }) => {
+    await page.goto('/workspace/model-routers?action=create')
+    const name = page.getByTestId('model-router-name-input')
+    const next = page.getByTestId('model-router-wizard-next')
+    await name.fill('Premium plan')
+    await next.click()
+    await next.click()
+    const cutoff = page.getByTestId('conditional-router-ttft-input')
+    await cutoff.fill('1200')
+    await page.goBack()
+    await expect(page.getByTestId('model-router-mode-option-conditional')).toHaveAttribute('aria-checked', 'true')
+    await next.click()
+    await expect(cutoff).toHaveValue('1200')
+    await page.getByTestId('model-router-wizard-step-general').click()
+    await expect(name).toHaveValue('Premium plan')
+    await page.goBack()
+    await expect(page.getByTestId('model-router-create-button')).toBeVisible()
+  })
+
   test('should create a router in the wizard and open it', async ({ page }) => {
     await page.goto('/workspace/model-routers')
     await page.getByTestId('model-router-create-button').click()
@@ -389,6 +437,8 @@ test.describe('Routers', () => {
     await expect(page.getByTestId('model-router-detail')).toBeVisible()
     await expect(page.getByTestId('model-router-tab-overview')).toHaveAttribute('data-state', 'active')
     await expect(page.getByTestId('model-router-status')).toContainText('This router is disabled')
+    await page.goBack()
+    await expect(page.getByTestId('model-router-create-button')).toBeVisible()
   })
 
   test('should keep the classifier folded on the Classifier tab until asked', async ({ page }) => {
@@ -564,7 +614,7 @@ test.describe('Routers', () => {
     await page.getByTestId('model-router-sheet-save-button').click()
     await expect.poll(() => targetBodies.length).toBe(1)
     await expect(page.getByTestId('model-router-sheet')).toHaveCount(0)
-    // Only the cutoff changed: no routing is sent, and the fallback chain is left to the gateway.
+    // Only the cutoff changed. Each target keeps its fallback chain.
     expect(routingBodies).toHaveLength(0)
     expect(targetBodies[0]).not.toHaveProperty('fallbacks')
     expect(targetBodies[0].targets).toEqual([
@@ -583,6 +633,12 @@ test.describe('Routers', () => {
     await page.getByTestId('model-router-wizard-next').click()
 
     await expect(page.getByTestId('conditional-router-fields')).toBeVisible()
+    await page.getByTestId('cel-builder-mode-cel').click()
+    await page.getByTestId('cel-builder-cel-textarea').fill('model == "premium"')
+    await page.goBack()
+    await expect(page.getByTestId('model-router-mode-option-conditional')).toBeVisible()
+    await page.getByTestId('model-router-wizard-next').click()
+    await expect(page.getByTestId('cel-builder-cel-textarea')).toHaveValue('model == "premium"')
     await page.getByTestId('conditional-router-chain-switch').click()
     await page.getByTestId('conditional-router-ttft-input').fill('1200')
     await page.getByTestId('conditional-router-fallback-add').click()
@@ -594,9 +650,8 @@ test.describe('Routers', () => {
     expect(createdBodies[0]).toMatchObject({
       name: 'Premium plan',
       mode: 'conditional',
-      routing: { enabled: true, chain: true, scope: 'global', cel_expression: '' },
-      targets: [{ weight: 1, ttft_timeout_ms: 1200 }],
-      fallbacks: ['openai/'],
+      routing: { enabled: true, chain: true, scope: 'global', cel_expression: 'model == "premium"' },
+      targets: [{ weight: 1, ttft_timeout_ms: 1200, fallbacks: ['openai/'] }],
     })
     expect(createdBodies[0].routing).not.toHaveProperty('priority')
     await expect(page).toHaveURL(/router=engineering/)
@@ -634,12 +689,11 @@ test.describe('Routers', () => {
     // Only what changed is sent: the priority alone on the routing endpoint, so a condition or
     // scope saved elsewhere meanwhile is kept.
     expect(routingBodies).toEqual([{ priority: 6 }])
-    // The targets are saved as stored, with the new cutoff; the fallback chain did not change, so it is
-    // not sent and a chain saved elsewhere meanwhile is kept.
+    // Each target keeps its fallback chain when the cutoff changes.
     expect(targetBodies[0]).toEqual({
       targets: [
-        { provider: 'openai', model: 'gpt-4o', key_id: 'openai-key', weight: 0.7, ttft_timeout_ms: 2000 },
-        { provider: 'openai', model: 'gpt-4o-mini', weight: 0.3, ttft_timeout_ms: 2000 },
+        { provider: 'openai', model: 'gpt-4o', key_id: 'openai-key', weight: 0.7, ttft_timeout_ms: 2000, fallbacks: ['openai/gpt-4o-mini'] },
+        { provider: 'openai', model: 'gpt-4o-mini', weight: 0.3, ttft_timeout_ms: 2000, fallbacks: ['openai/gpt-4o-mini'] },
       ],
     })
   })
