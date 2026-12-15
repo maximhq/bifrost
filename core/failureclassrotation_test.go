@@ -1179,3 +1179,77 @@ func TestExecuteRequestWithRetries_SubmittedMachGenTaskIsNotResubmittedOnRotatio
 		t.Errorf("status=%v, want MachGen's 401 kept for the caller", bErr.StatusCode)
 	}
 }
+
+// A per-key billing failure under a 503 (#11287) rotates to the next key instead of the
+// same key being retried until the budget runs out.
+func TestExecuteRequestWithRetries_BillingServiceError503WalksPool(t *testing.T) {
+	ctx := rotationTestContext()
+	keyC := schemas.Key{ID: "key-c", Name: "Key C"}
+	calls := map[string]int{}
+	handler := func(k schemas.Key) (string, *schemas.BifrostError) {
+		calls[k.ID]++
+		if k.ID == keyC.ID {
+			return "ok", nil
+		}
+		return "", providerError(503, "billing_service_error", "", "Billing service temporarily unavailable. Please retry later.")
+	}
+	result, err := executeRequestWithRetries(ctx, createTestConfig(2, 0, 0), handler,
+		poolKeyProvider([]schemas.Key{rotationKeyA, rotationKeyB, keyC}),
+		schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o", nil, NewDefaultLogger(schemas.LogLevelError))
+	if err != nil || result != "ok" {
+		t.Fatalf("result=%q err=%v, want ok from the third key", result, err)
+	}
+	if calls[rotationKeyA.ID] != 1 || calls[rotationKeyB.ID] != 1 {
+		t.Errorf("calls=%v, want one attempt on each billing-failed key", calls)
+	}
+	trail := attemptTrail(t, ctx, 3)
+	for _, rec := range trail[:2] {
+		if rec.FailureClass != schemas.FailureClassQuota || !rec.TriggeredRotation {
+			t.Errorf("class=%q rotation=%v, want quota with rotation", rec.FailureClass, rec.TriggeredRotation)
+		}
+	}
+}
+
+// With no key to rotate to, a 503 billing_service_error keeps the same-key retry it had
+// as a transient failure: its message says to retry later.
+func TestExecuteRequestWithRetries_KeylessBillingServiceErrorStillRetries(t *testing.T) {
+	ctx := rotationTestContext()
+	calls := 0
+	handler := func(k schemas.Key) (string, *schemas.BifrostError) {
+		calls++
+		if calls < 3 {
+			return "", providerError(503, "billing_service_error", "", "Billing service temporarily unavailable. Please retry later.")
+		}
+		return "ok", nil
+	}
+	result, err := executeRequestWithRetries(ctx, createTestConfig(3, 0, 0), handler, nil,
+		schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o", nil, NewDefaultLogger(schemas.LogLevelError))
+	if err != nil || result != "ok" || calls != 3 {
+		t.Fatalf("result=%q err=%v calls=%d, want ok on the third call", result, err, calls)
+	}
+}
+
+// A single configured key (or a pinned key) has a key provider but no other key to move to:
+// a 503 billing_service_error is retried on it within max_retries, as it was when the
+// failure was classed transient, instead of ending the request as exhausted credentials.
+func TestExecuteRequestWithRetries_SingleKeyBillingServiceErrorStillRetries(t *testing.T) {
+	ctx := rotationTestContext()
+	calls := 0
+	handler := func(k schemas.Key) (string, *schemas.BifrostError) {
+		calls++
+		if calls < 3 {
+			return "", providerError(503, "billing_service_error", "", "Billing service temporarily unavailable. Please retry later.")
+		}
+		return "ok", nil
+	}
+	result, err := executeRequestWithRetries(ctx, createTestConfig(3, 0, 0), handler,
+		poolKeyProvider([]schemas.Key{rotationKeyA}),
+		schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o", nil, NewDefaultLogger(schemas.LogLevelError))
+	if err != nil || result != "ok" || calls != 3 {
+		t.Fatalf("result=%q err=%v calls=%d, want ok on the third call to the only key", result, err, calls)
+	}
+	trail := attemptTrail(t, ctx, 3)
+	if trail[0].FailureClass != schemas.FailureClassQuota {
+		t.Errorf("class=%q, want quota", trail[0].FailureClass)
+	}
+}

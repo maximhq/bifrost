@@ -454,7 +454,7 @@ function expandScenario(sc) {
         mutation(`create provider ${step.ref}`, "POST", ["api", "providers"], {
           provider: nameSeg(sid, step.ref),
           custom_provider_config: { base_provider_type: "openai" },
-          network_config: { base_url: "{{fixture_url}}" },
+          network_config: { base_url: "{{fixture_url}}", ...(step.network || {}) },
         });
         // A key is named "<provider>-<key>", which is how targets, fallbacks and pins refer to it.
         for (const k of step.keys || ["k1"]) {
@@ -465,6 +465,9 @@ function expandScenario(sc) {
             value: "test-key",
             models: (step.keyModels || {})[k] || providerModels,
             weight: (step.keyWeights || {})[k] ?? 1,
+            // keyAliases sends a model to another fixture model on this key only, so each key of one
+            // provider can answer the same request differently.
+            ...((step.keyAliases || {})[k] ? { aliases: step.keyAliases[k] } : {}),
           });
         }
         if (step.readd) catalogWait([step.ref]);
@@ -601,6 +604,27 @@ function expandScenario(sc) {
         const name = uniq(step.label);
         items.push(item(nextId("send"), name, sendRequest({ ...step, as: varName }),
           events(requestIdPrerequest(varName), singleTest(name, sendAssertLines(step), cleanupTarget))));
+        break;
+      }
+      case "hits": {
+        // The fixture's attempt count for each model, which a key alias's tag makes the key's own:
+        // a number is exact, [min, max] a range. Every read keeps the counts it saw, and with
+        // since: "last" a read counts only the attempts made after the scenario's previous read, so a
+        // scenario can bound the attempts of a single request.
+        const name = uniq(step.label);
+        const lastVar = `hits_${sid}_last`;
+        const lines = [
+          "var hits = ((pm.response.json().data || [])[0] || {}).hits || {};",
+          `var before = ${step.since === "last" ? `JSON.parse(pm.collectionVariables.get(${JSON.stringify(lastVar)}) || '{}')` : "{}"};`,
+          `pm.collectionVariables.set(${JSON.stringify(lastVar)}, JSON.stringify(hits));`,
+        ];
+        for (const [model, want] of Object.entries(step.expect || {})) {
+          const [min, max] = Array.isArray(want) ? want : [want, want];
+          lines.push(`var hitName = ${resolved(model)}; var got = (hits[hitName] || 0) - (before[hitName] || 0);`);
+          lines.push(`if (got < ${min} || got > ${max}) { throw new Error(hitName + ' was hit ' + got + ' time(s)${step.since === "last" ? " since the previous read" : ""}, expected ${min === max ? min : `${min} to ${max}`}'); }`);
+        }
+        items.push(item(nextId("hits"), name, request("GET", { raw: "{{fixture_url}}/__hits", host: ["{{fixture_url}}"], path: ["__hits"] }, null),
+          events(null, singleTest(name, lines, cleanupTarget))));
         break;
       }
       case "distribution": {
@@ -1486,6 +1510,43 @@ const SCENARIOS = [
         { type: "send", model: M, expect: { status: 503, errorSubstr: "service unavailable", errorNot: "no supported key found", headerProvider: "a", fallbackAttempts: [{ provider: "b", messageSubstr: "no supported key found" }] }, label: "the primary's error comes back, with the fallback's failed attempt" },
         { type: "updateKey", providerRef: "b", keyRef: "b-k1", body: { name: h.p("b-k1"), enabled: true }, label: "enable it again" },
         { type: "send", model: M, expect: { provider: "b", fallback: true, primaryProvider: "a", keyRef: "b-k1" }, label: "the fallback serves on its pinned key" },
+        { type: "cleanup" },
+      ];
+    }),
+
+  scenario("billing-503-rotation", "A 5xx billing_service_error moves to the provider's next key, and a lone key retries it",
+    "Each key aliases the request's model to its own fixture model, so one provider's keys answer differently and the fixture counts each key's attempts. On a provider whose k1 and k2 answer 503 billing_service_error and whose k3 answers, every request is served by k3 and no billing key is tried more than once for that request, on chat, streamed chat, Responses and embeddings alike; the fixture's counts are read after each request. A provider with a single billing key retries it as a transient error up to max_retries on each of those entry points, and a provider whose every key answers it gives the caller the upstream 503 rather than reporting dead credentials. A 503 that names billing only in its message stays an ordinary transient error and is retried on its key.",
+    (h) => {
+      const M = h.m("ok", "m");
+      const up = (kind, keyRef) => `upstream-${kind}~${h.sid}-${keyRef}-{{run_id}}`;
+      const alias = (kind, keyRef) => ({ [M]: up(kind, keyRef) });
+      // Three retries, room to walk a three-key pool, at the shortest backoff the gateway accepts.
+      const network = { max_retries: 3, retry_backoff_initial: 100, retry_backoff_max: 200 };
+      const entryPoints = [
+        { name: "chat", send: {} },
+        { name: "streamed chat", send: { stream: true } },
+        { name: "Responses", send: { endpoint: "responses" } },
+        { name: "embeddings", send: { endpoint: "embeddings" } },
+      ];
+      const perRequest = { [up("ok", "a-k3")]: 1, [up("billing-503", "a-k1")]: [0, 1], [up("billing-503", "a-k2")]: [0, 1] };
+      return [
+        { type: "provider", ref: "a", keys: ["k1", "k2", "k3"], network, keyAliases: { k1: alias("billing-503", "a-k1"), k2: alias("billing-503", "a-k2"), k3: alias("ok", "a-k3") } },
+        { type: "provider", ref: "b", network, keyAliases: { k1: alias("billing-503", "b-k1") } },
+        { type: "provider", ref: "c", keys: ["k1", "k2"], network, keyAliases: { k1: alias("billing-503", "c-k1"), k2: alias("billing-503", "c-k2") } },
+        { type: "provider", ref: "d", network, keyAliases: { k1: alias("billing-503-msg", "d-k1") } },
+        { type: "hits", label: "read the fixture's counts before the first request" },
+        ...entryPoints.flatMap((ep) => [
+          ...[1, 2, 3].flatMap((n) => [
+            { type: "send", ...ep.send, model: h.route("a", M), expect: { provider: "a", keyRef: "a-k3" }, label: `${ep.name} request ${n} on a: the billing keys rotate to k3, which serves` },
+            { type: "hits", since: "last", expect: perRequest, label: `${ep.name} request ${n}: k3 served once and no billing key was tried twice` },
+          ]),
+          { type: "send", ...ep.send, model: h.route("b", M), expect: { status: 503, errorSubstr: "Billing service temporarily unavailable" }, label: `${ep.name} on a lone billing key: the caller gets the upstream 503` },
+          { type: "hits", since: "last", expect: { [up("billing-503", "b-k1")]: 4 }, label: `${ep.name}: the lone key was retried up to max_retries` },
+        ]),
+        { type: "send", model: h.route("c", M), expect: { status: 503, errorSubstr: "Billing service temporarily unavailable" }, label: "every key answers billing_service_error: the caller gets the upstream 503, not dead credentials" },
+        { type: "hits", since: "last", expect: { [up("billing-503", "c-k1")]: [1, 4], [up("billing-503", "c-k2")]: [1, 4] }, label: "both keys were tried" },
+        { type: "send", model: h.route("d", M), expect: { status: 503, errorSubstr: "billing service temporarily unavailable" }, label: "a 503 that names billing only in its message comes back as the upstream 503" },
+        { type: "hits", since: "last", expect: { [up("billing-503-msg", "d-k1")]: 4 }, label: "it stayed transient and was retried on its key up to max_retries" },
         { type: "cleanup" },
       ];
     }),

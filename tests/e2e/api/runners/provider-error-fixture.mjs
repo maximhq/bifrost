@@ -32,6 +32,11 @@ const behaviours = {
 	"upstream-503": () => ({ status: 503, headers: {}, body: errorBody("service unavailable", "server_error", "service_unavailable") }),
 	"upstream-429": () => ({ status: 429, headers: { "Retry-After": "7" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
 	"upstream-429-ms": () => ({ status: 429, headers: { "retry-after-ms": "2500" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
+	// A billing-service outage: 503 with type billing_service_error, which the gateway treats as the
+	// key's quota and rotates to another key. upstream-billing-503-msg says the same in its message only,
+	// under type server_error, so it stays an ordinary transient 503.
+	"upstream-billing-503": () => ({ status: 503, headers: {}, body: errorBody("Billing service temporarily unavailable. Please retry later.", "billing_service_error", null) }),
+	"upstream-billing-503-msg": () => ({ status: 503, headers: {}, body: errorBody("billing service temporarily unavailable", "server_error", "service_unavailable") }),
 	"upstream-ok": () => completionResponse("upstream-ok"),
 	"upstream-zero-cost": () => completionResponse("upstream-zero-cost", { cost: 0 }),
 };
@@ -262,6 +267,12 @@ const server = http.createServer((req, res) => {
 			const valid = typeof input === "string" || (Array.isArray(input) && input.length > 0 && input.every((item) => typeof item === "string"));
 			if (!valid) {
 				return send(400, {}, errorBody("input must be a string or a non-empty array of strings", "invalid_request_error", "invalid_input"));
+			}
+			// An embedding request whose model names an error behaviour gets that error, so retries and key
+			// rotation can be pinned on embeddings as on chat.
+			const failing = Object.hasOwn(behaviours, model.split("~")[0]) ? behaviours[model.split("~")[0]]() : undefined;
+			if (failing && failing.status !== 200) {
+				return send(failing.status, failing.headers, failing.body);
 			}
 			const inputs = Array.isArray(input) ? input : [input];
 			return send(200, {}, JSON.stringify({
