@@ -490,6 +490,75 @@ const GLOBAL_SCENARIOS = [
 
 const SCENARIOS = [...PROVIDERS.flatMap(scenariosFor), ...GLOBAL_SCENARIOS];
 
+function vllmKeyFilterScenario() {
+  const sid = "vllm-management-key-filter";
+  const title = "vLLM management model listing by key (#11129)";
+  const cleanupName = `cleanup: delete provider [${sid}]`;
+  const providerPath = ["api", "providers", "vllm"];
+  const items = [];
+  const add = (tag, method, path, body, script, query = []) => {
+    const name = `${tag} [${sid}]`;
+    items.push(item(`catwiring-${sid}-${tag}`, name, request(method, url(path, query), body),
+      events(null, script(name))));
+  };
+
+  add("create-provider", "POST", ["api", "providers"], {
+    provider: "vllm", network_config: { allow_private_network: true },
+  }, (name) => mutationTest(name, [200, 201], null));
+  for (const side of ["a", "b"]) {
+    const kid = `key-${side}`;
+    const servedName = `alias-${side}`;
+    add(`create-${kid}`, "POST", [...providerPath, "keys"], {
+      id: keyId(sid, kid), name: keyName(sid, kid), models: ["*"], weight: 1,
+      aliases: { [`only-${side}`]: servedName, "shared-vllm": servedName },
+      vllm_key_config: { url: "{{vllm_fixture_url}}", model_name: servedName },
+    }, (name) => mutationTest(name, [200, 201], cleanupName));
+  }
+
+  // First observe both keys in the provider-wide catalog so a missing sibling
+  // model cannot make the later key-specific assertions pass by accident.
+  add("provider-catalog", "GET", ["api", "models"], null, (name) => pollTest(name, [
+    "if (pm.response.code !== 200) { throw new Error(pm.response.text()); }",
+    "var names = pm.response.json().models.map(function (row) { return row.name; });",
+    "if (!['only-a', 'only-b', 'shared-vllm'].every(function (alias) { return names.indexOf(alias) >= 0; })) { throw new Error('waiting for all aliases, got ' + JSON.stringify(names)); }",
+  ], cleanupName), [{ key: "provider", value: "vllm" }, { key: "limit", value: "1000" }]);
+
+  for (const [tag, path] of [["catalog", ["api", "models"]], ["details", ["api", "models", "details"]]]) {
+    for (const sides of [["a"], ["b"], ["a", "b"]]) {
+      const keys = sides.map((side) => keyId(sid, "key-" + side)).join(",");
+      add(tag + "-filtered-to-key-" + sides.join("-"), "GET", path, null, (name) => [
+        `pm.test(${JSON.stringify(name)}, function () {`,
+        "if (pm.response.code !== 200) { throw new Error(pm.response.text()); }",
+        "var rows = pm.response.json().models;",
+        `var selected = pm.variables.replaceIn(${JSON.stringify(keys)}).split(",");`,
+        "function checkAlias(alias, expected) {",
+        "  var matches = rows.filter(function (row) { return row.name === alias; });",
+        "  pm.expect(matches.length, alias).to.equal(expected.length ? 1 : 0);",
+        "  if (expected.length) { pm.expect(matches[0].accessible_by_keys, alias).to.have.members(expected); }",
+        "}",
+        "checkAlias('shared-vllm', selected);",
+        ...["a", "b"].map((side) => {
+          const index = sides.indexOf(side);
+          return `checkAlias('only-${side}', ${index < 0 ? "[]" : `[selected[${index}]]`});`;
+        }),
+        "rows.forEach(function (row) {",
+        "  pm.expect(row.accessible_by_keys, row.name).to.be.an('array').that.is.not.empty;",
+        "  pm.expect(selected, row.name).to.include.members(row.accessible_by_keys);",
+        "});",
+        "});",
+      ], [{ key: "provider", value: "vllm" }, { key: "keys", value: keys }, { key: "limit", value: "1000" }]);
+    }
+  }
+
+  return {
+    name: title,
+    description: "Two wildcard vLLM keys serve different names. Both management endpoints must scope a key-filtered listing to the selected key.",
+    event: events(folderPrerequest(["vllm_fixture_url"]), null),
+    item: [...items, { name: "Cleanup", item: [item(`catwiring-${sid}-cleanup`, cleanupName,
+      request("DELETE", url(providerPath)), events(null, cleanupTest(cleanupName)))] }],
+  };
+}
+
 // The runner supplies a credential-free vLLM fixture that advertises two names for the same model.
 function vllmServedNamesScenario() {
   const sid = "vllm-served-names";
@@ -653,15 +722,16 @@ const collection = buildCollection({
   name: "Bifrost Model Catalog Wiring",
   description:
     "End-to-end wiring tests between the management API and the model catalog. Live-upstream scenarios use " +
-    "run-namespaced custom providers (OpenAI, Anthropic, or Gemini). The local vLLM fixture uses a dedicated " +
-    "gateway started by the runner. Scenarios assert the catalog read endpoints reflect provider and key mutations. Reads that " +
+    "isolated, run-namespaced custom providers backed by a real upstream (OpenAI, Anthropic, or Gemini). The vLLM " +
+    "scenarios use the standard vLLM provider on a dedicated gateway with a local fixture, both started by the runner. " +
+    "Scenarios mutate their providers and keys and assert the catalog read endpoints reflect each mutation. Reads that " +
     "depend on the asynchronously populated live-model cache poll with exponential backoff. " +
     "Machine-generated by runners/build-model-catalog-wiring.mjs — do not hand-edit.",
-  expandedScenarios: [...SCENARIOS.map(expandScenario), vllmServedNamesScenario()],
+  expandedScenarios: [...SCENARIOS.map(expandScenario), vllmKeyFilterScenario(), vllmServedNamesScenario()],
   extraVariables: [{ key: "vllm_fixture_url", value: "", type: "string" }],
   clearProviders: false,
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
 });
 
-writeCollection(resolveOutPath(DEFAULT_OUT), collection, [...SCENARIOS.map((s) => s.id), "vllm-served-names"]);
+writeCollection(resolveOutPath(DEFAULT_OUT), collection, [...SCENARIOS.map((s) => s.id), "vllm-management-key-filter", "vllm-served-names"]);
