@@ -26,6 +26,7 @@ type VirtualKeyListApiResponse = {
     expires_at?: string | null
     delete_after_expire?: boolean
     metadata?: Record<string, string>
+    budgets?: Array<{ id: string; reset_duration: string; override_amount?: number; override_mode?: string }>
   }>
 }
 
@@ -255,6 +256,48 @@ test.describe('Virtual Keys', () => {
 
       const vkExists = await virtualKeysPage.virtualKeyExists(vkData.name)
       expect(vkExists).toBe(true)
+    })
+  })
+
+  test.describe('Virtual Key with a Never-Resetting Budget', () => {
+    test('should save a never budget and lock its override to until removed', async ({ virtualKeysPage, request }) => {
+      const vkData = createVirtualKeyWithBudget([SAMPLE_BUDGETS.lifetime], {
+        name: `Lifetime Budget VK ${Date.now()}`,
+      })
+
+      createdVKs.push(vkData.name)
+      await virtualKeysPage.createVirtualKey(vkData)
+
+      const created = await findVirtualKeyByName(request, vkData.name)
+      expect(created.budgets?.map((budget) => budget.reset_duration)).toEqual(['never'])
+      const budgetId = created.budgets![0].id
+
+      const cycles = await request.put(`/api/governance/virtual-keys/${created.id}/budgets/${budgetId}/override`, {
+        data: { amount: 50, mode: 'cycles', cycles: 2 },
+      })
+      expect(cycles.status(), await cycles.text()).toBe(400)
+      expect(await cycles.text()).toContain('until removed')
+
+      const page = virtualKeysPage.page
+      await virtualKeysPage.viewVirtualKey(vkData.name)
+      await virtualKeysPage.waitForSheetAnimation()
+      await expect(page.getByTestId('vk-budget-lines-line-0').getByRole('combobox')).toHaveText('Never')
+
+      await page.getByTestId(`budget-override-open-${budgetId}`).click()
+      const dialog = page.getByTestId(`budget-override-dialog-${budgetId}`)
+      const mode = dialog.getByTestId('budget-override-mode')
+      await expect(mode).toHaveText('Until removed')
+      await expect(mode).toBeDisabled()
+      await expect(dialog.getByTestId('budget-override-cycles')).toHaveCount(0)
+
+      await dialog.getByTestId('budget-override-amount').fill('50')
+      await dialog.getByTestId('budget-override-save').click()
+      await expect(dialog).toBeHidden()
+
+      await expect
+        .poll(async () => (await findVirtualKeyByName(request, vkData.name)).budgets?.[0])
+        .toMatchObject({ reset_duration: 'never', override_amount: 50, override_mode: 'forever' })
+      await virtualKeysPage.closeSheet()
     })
   })
 

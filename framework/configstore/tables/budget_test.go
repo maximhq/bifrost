@@ -498,3 +498,51 @@ func TestTableBudgetBeforeSaveCountsTheBusinessUnitOwner(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "more than one owner")
 }
+
+// TestNeverResetDurationHelpers pins that "never" parses as the longest window,
+// so it validates and sorts after every finite one, while typos stay rejected.
+func TestNeverResetDurationHelpers(t *testing.T) {
+	assert.True(t, IsNeverResetDuration(ResetDurationNever))
+	assert.False(t, IsNeverResetDuration("Never"), "the value is case-sensitive like every other duration")
+
+	never, err := ParseDuration(ResetDurationNever)
+	require.NoError(t, err)
+	year, err := ParseDuration("1Y")
+	require.NoError(t, err)
+	assert.Greater(t, never, year)
+
+	_, err = ParseDuration("forever")
+	assert.Error(t, err)
+	_, err = ParseDuration("Never")
+	assert.Error(t, err)
+}
+
+// TestNeverBudgetOverridesLastUntilRemoved verifies a never budget takes only an override
+// that lasts until removed, and switching a budget with a cycles override to never keeps
+// the amount but makes it last until removed.
+func TestNeverBudgetOverridesLastUntilRemoved(t *testing.T) {
+	db := setupBudgetTestDB(t)
+
+	never := &TableBudget{ID: "budget-never", MaxLimit: 100, ResetDuration: ResetDurationNever, LastReset: time.Now().UTC()}
+	require.NoError(t, db.Create(never).Error)
+	assert.ErrorIs(t, never.SetOverride(25, BudgetOverrideModeCycles, 2), ErrCyclesOverrideOnNeverBudget)
+	require.NoError(t, never.SetOverride(25, BudgetOverrideModeForever, 0))
+	require.NoError(t, db.Save(never).Error)
+	assert.Equal(t, 125.0, never.EffectiveMaxLimit())
+
+	monthly := &TableBudget{ID: "budget-monthly", MaxLimit: 100, ResetDuration: "1M", LastReset: time.Now().UTC()}
+	require.NoError(t, db.Create(monthly).Error)
+	require.NoError(t, monthly.SetOverride(25, BudgetOverrideModeCycles, 3))
+	require.NoError(t, db.Save(monthly).Error)
+
+	monthly.ResetDuration = ResetDurationNever
+	require.NoError(t, db.Save(monthly).Error)
+	var switched TableBudget
+	require.NoError(t, db.First(&switched, "id = ?", monthly.ID).Error)
+	assert.Equal(t, BudgetOverrideModeForever, switched.OverrideMode)
+	assert.Equal(t, 25.0, switched.OverrideAmount)
+	assert.Zero(t, switched.OverrideCyclesRemaining)
+	assert.Zero(t, switched.OverrideCyclesTotal)
+	assert.Nil(t, switched.OverrideAnchorReset)
+	assert.Equal(t, 125.0, switched.EffectiveMaxLimit())
+}
