@@ -1478,6 +1478,11 @@ def test_agent_requests_match_server_validation():
         ("fragment", "https://as.example.com/token#x", False),
         ("another scheme", "ftp://as.example.com/token", False),
         ("relative", "/token", False),
+        ("valid escape in the path", "https://as.example.com/a%2Fb", True),
+        ("malformed escape in the path", "https://as.example.com/%zz", False),
+        ("escape the server does not check in the query", "https://as.example.com/token?x=%zz", True),
+        ("non-numeric port", "https://as.example.com:abc/token", False),
+        ("IPv6 host with port", "https://[::1]:8080/token", True),
     ]
     fields = agents["AgentPerUserOAuthConfig"]["properties"]
     for field in ("authorization_server_metadata_url", "authorize_url", "token_url", "registration_url", "resource"):

@@ -2705,8 +2705,8 @@ agent-connection-reauth:
   post:
     operationId: agent_connection_reauth_post
     summary: Reconnect an agent connection
-    description: Starts a new sign-in for an existing connection, as its owner, and returns the authorization
-      server's URL for the browser to open. Open `authorize_url` in the same browser that made this request,
+    description: Starts a sign-in for an existing connection, as its owner, or reuses the owner's pending one,
+      and returns the authorization server's URL for the browser to open. Open `authorize_url` in the same browser that made this request,
       since the callback refuses any other browser. Completing it replaces the connection's token. A user's
       connection is reconnected only by that user; a virtual key's by anyone who can see it.
     tags:
@@ -2761,7 +2761,8 @@ agent-connection:
     operationId: agent_connection_delete
     summary: Revoke an agent connection
     description: Deletes a connection's token and the pending sign-ins for its owner and agent, or cancels a
-      pending sign-in. The owner's next call to the agent asks them to sign in again. A user can always
+      pending sign-in. After a connection is revoked, the owner's next call to the agent asks them to sign in
+      again; canceling a pending sign-in keeps any connection the owner already has. A user can always
       revoke their own; another user's is refused unless the deployment allows it, as OSS does.
     tags:
     - Agent Gateway
@@ -2828,8 +2829,9 @@ agent-oauth-reregister:
             schema:
               $ref: ../../openapi.yaml#/components/schemas/BifrostError
       '500':
-        description: '`Failed to re-register the agent''s OAuth client`, or `The agent''s OAuth client was reset
-          in database but failed to reload in-memory state`'
+        description: '`Failed to re-register the agent''s OAuth client`, when nothing was reset. `The agent''s
+          OAuth client was reset in database but failed to reload in-memory state`, with `error.code`
+          `saved_not_applied`, when the reset is saved but this node''s memory has not followed it yet.'
         content:
           application/json:
             schema:

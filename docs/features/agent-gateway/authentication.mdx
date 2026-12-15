@@ -578,7 +578,7 @@ Before a call, an expired token is refreshed with its refresh token. A token tha
 
 If the agent answers `401`, or returns an A2A `Unauthenticated` error for any reason (JSON-RPC `-31401`, HTTP+JSON `UNAUTHENTICATED`, gRPC `UNAUTHENTICATED`), Bifrost does not retry the request. For that caller's token:
 
-- if it was last refreshed, or signed in, more than 60 seconds ago and has a refresh token, it is refreshed once, and the next call uses the new token;
+- if it was last refreshed, or signed in, more than 60 seconds ago and has a refresh token, Bifrost tries to refresh it once. When the refresh succeeds, the next call uses the new token. When the authorization server refuses the refresh token, for example with `invalid_grant`, the token is marked `needs_reauth`, and the caller's next call returns the sign-in error: the caller opens the link and retries;
 - otherwise it is marked `needs_reauth`, and the caller's next call returns the sign-in error.
 
 If the caller's stored token already changed after the request was sent, for example because another call refreshed it, Bifrost only drops its cached copy.
@@ -602,6 +602,8 @@ Bifrost keeps the client it prepared until a registration write or a re-register
 - **Dashboard**: in the agent's sheet, select **Re-register OAuth client** and confirm.
 - **API**: `POST /api/agents/{name}/oauth/reregister`.
 
+For a client you registered by hand (`client_id` set), Bifrost keeps using that `client_id`, so first add the new redirect URI, `<a2a_external_client_url>/api/oauth/callback`, to the client at the authorization server, then re-register. Otherwise the authorization server refuses the new redirect URI.
+
 Re-registering deletes Bifrost's record of the prepared client and the pending sign-ins, and marks the agent's active connections `needs_reauth`. The authorization server keeps the client it registered: delete it there yourself if you no longer want it. If Bifrost had prepared a client before the external URL changed, every sign-in fails with `an admin must re-register it` until you re-register; once you do, the next sign-in prepares a client for the current URL. An agent with no prepared client yet needs no re-register: its first sign-in prepares one for the current URL.
 
 | Status | Meaning |
@@ -612,7 +614,7 @@ Re-registering deletes Bifrost's record of the prepared client and the pending s
 
 ### Manage connections
 
-Open **Agents → Agent Connections** to see each connection a user or virtual key holds to a per-user OAuth agent, and the sign-ins in progress. Filter by agent and status (**Active**, **Needs reconnect**, **Sign-in pending**). **Reconnect** starts a new sign-in for a connection, which replaces its token when it completes; a user's connection can be reconnected only by that user. **Revoke** deletes the stored token and the pending sign-ins for it, and **Cancel sign-in** ends a sign-in in progress.
+Open **Agents → Agent Connections** to see each connection a user or virtual key holds to a per-user OAuth agent, and the sign-ins in progress. Filter by agent and status (**Active**, **Needs reconnect**, **Sign-in pending**). **Reconnect** starts a sign-in for a connection, or reuses the owner's pending one, and completing it replaces the connection's token; a user's connection can be reconnected only by that user. **Revoke** deletes the stored token and the pending sign-ins for it. **Cancel sign-in** ends a sign-in in progress and keeps any connection the owner already has.
 
 <Frame>
   <img
@@ -627,8 +629,8 @@ A sign-in completed from a dashboard session returns to this page. Without a das
 | Method and path | What it does |
 | --- | --- |
 | `GET /api/agents/connections` | Lists connections, then the pending sign-ins of owners without a connection, newest first. Filters: `agent`, `auth_mode` (`user` or `vk`), `user_id`, `virtual_key_id` and `status` (`active`, `needs_reauth`, `pending`), each repeatable or comma-separated. Paged with `limit` (1 to 200, default 50) and `offset`. |
-| `POST /api/agents/connections/connect` | Starts the signed-in user's own sign-in to `agent_name`, or reuses their pending one, and returns `flow_id` and `authorize_url`, the authorization server URL to open. |
-| `POST /api/agents/connections/{id}/reauth` | Starts a new sign-in for a connection and returns `flow_id` and `authorize_url`. |
+| `POST /api/agents/connections/connect` | Starts the signed-in user's own sign-in to `agent_name`, or reuses their pending one, and returns `flow_id` and `authorize_url`, the authorization server URL to open. Open it in the same browser that made the request: the callback refuses any other browser. |
+| `POST /api/agents/connections/{id}/reauth` | Starts a sign-in for a connection, or reuses the owner's pending one, and returns `flow_id` and `authorize_url`. Open it in the same browser that made the request: the callback refuses any other browser. |
 | `DELETE /api/agents/connections/{id}` | Revokes a connection, with its pending sign-ins, or cancels a pending sign-in. Answers `204`. A user can always revoke their own; another user's answers `403` `You can only revoke your own agent connections.` unless the deployment allows it, as OSS does. |
 
 Each listed row has a `kind` of `connection` or `sign_in`, and `can_reconnect` and `can_revoke` say what the caller may do with it.
@@ -642,7 +644,7 @@ Connecting from the dashboard's **Home** tab before a first call is a Bifrost En
 ### Things to know
 
 - **Stored secrets.** When `encryption_key` or `BIFROST_ENCRYPTION_KEY` is set, these are encrypted at rest: the client ID and client secret you enter, as stored on the agent's registration; the client secret of the client Bifrost prepares; and each caller's access and refresh tokens. The prepared client keeps its own copy of the client ID, one you entered included, and that copy and its other fields are not encrypted. An agent saved before the key was set keeps its client ID and secret in plain text until it is saved again. Without either key, all of them are stored in plain text.
-- **Authorization server network access.** Metadata discovery, client registration, token and refresh requests follow the MCP **OAuth Private Network Allowlist**, not `a2a_private_allowlist`, the agent's `credential_origins` or its TLS settings. An authorization server on a private address must be in that allowlist, or sign-in cannot start.
+- **Authorization server network access.** Metadata discovery, client registration, token and refresh requests follow the MCP **OAuth Private Network Allowlist**, not `a2a_private_allowlist`, the agent's `credential_origins` or its TLS settings. An authorization server on a private address must be in that allowlist. Metadata discovery and client registration run when the sign-in starts, so a refused address stops it from starting. With a `client_id` and explicit `authorize_url` and `token_url`, nothing is fetched before the sign-in link is issued, so a refused `token_url` fails later, when the user returns to Bifrost and the token request is made.
 - **Permissions (Enterprise).** Listing connections, connecting and reconnecting need **Agent Gateway** View; re-registering an agent's client needs **Agent Gateway** Update; revoking another user's connection needs **Agent Gateway** Delete. A role sees the connections its data access covers.
 - **Clusters.** Upgrade every node before registering a per-user OAuth agent. A node running an older version does not know the type and fails every call to that agent. Its MCP access reconciles also mark agent connections as needing a new sign-in, which callers then have to do again.
 
